@@ -126,9 +126,11 @@ public sealed class SwitchStatusTests
     [InlineData("    if (local is not null) { switches.Mark(SwitchRecord.Pipe); }")]
     [InlineData("    switches.Mark(SwitchRecord.Stores, source.Snapshot().Count);")]
     [InlineData("            switches.Mark(SwitchRecord.Relay);")]
-    [InlineData("        LastSwitch = () => switches.View is { Entry: var last, Summary: var sum } view ? new SwitchStatus(sum.Line, last.Cause, last.From, last.To, last.Layout,")]
-    [InlineData("last.Keepers, last.KeepersBefore, view.Done) : null,")]
-    [InlineData("    switches.Changed = control.Refresh;")]
+    [InlineData("    SwitchStatus? lastSwitch = null;")]
+    [InlineData("        LastSwitch = () => Volatile.Read(ref lastSwitch),")]
+    [InlineData("        Volatile.Write(ref lastSwitch, switches.View is not { Entry: var last, Summary: var sum, Done: var final } ? null : new SwitchStatus(")]
+    [InlineData("last.Keepers, last.KeepersBefore, final));")]
+    [InlineData("        control.Refresh();")]
     public void The_host_tells_the_measurement_at_each_point_of_its_start_and_its_leaving(string line)
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);

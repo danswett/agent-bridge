@@ -249,6 +249,34 @@ public sealed class SwitchRecordTests : IDisposable
         Assert.Equal(("crash", null, "0xE0434352"), (again.Last!.Cause, again.Last.By, again.Last.Crash));
     }
 
+    // A store whose read answers only when let: the departure it finds is joined after this host is already back.
+    sealed class LateRead(SwitchEntry? found) : ISwitchStore
+    {
+        public readonly ManualResetEventSlim Let = new();
+        public SwitchEntry? Read() { Let.Wait(); return found; }
+        public void Write(SwitchEntry entry) { }
+        public void Append(SwitchEntry entry) { }
+    }
+
+    [Fact]
+    public async Task A_departure_read_after_the_host_is_back_is_told_to_whoever_shows_the_status()
+    {
+        await LeftAsync();
+        var store = new LateRead(SwitchRecord.Read(File_));
+        var told = new List<string?>();
+        var back = Host("new", store: store, log: _ => { });
+        back.Changed = () => { lock (told) { told.Add(back.View?.Entry.Cause); } };
+        back.Mark(SwitchRecord.Pipe);
+        back.Mark(SwitchRecord.Stores, 5);
+        using var patience = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        // Told it is back, before the read answers: nothing of the departure yet.
+        while (true) { lock (told) { if (told.Count > 0) { break; } } await Task.Delay(5, patience.Token); }
+        lock (told) { Assert.Equal(["unknown"], told); }
+        store.Let.Set();
+        while (true) { lock (told) { if (told.Contains("update")) { break; } } await Task.Delay(5, patience.Token); }
+        Assert.Equal("update", back.View!.Entry.Cause);
+    }
+
     // A store that never answers: every read, write and append waits for ever, on the pool.
     sealed class Stuck : ISwitchStore, IDisposable
     {

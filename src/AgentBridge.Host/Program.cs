@@ -544,6 +544,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var switches = new HostSwitch(folder, HostVersion(), Log);
     // Disposed after everything declared below and before hostLock: the exit is marked while the profile is still this host's.
     using var exited = new Released(switches.Exited);
+    // What host.status says of it: one immutable value, built on the pool when a mark changes and only read under HostControl's gate.
+    SwitchStatus? lastSwitch = null;
     var pathHealth = PathHealth.Capture();
     if (pathHealth.Warning is { } pathWarning) { Log(pathWarning); }
     using var stop = new CancellationTokenSource();
@@ -1293,16 +1295,19 @@ async Task<int> ServeAsync(HostHandover handover)
         AbandonUsageProbes = () => usageMonitor?.AbandonProbesForUpdate(),
         PrepareStop = PrepareAppStop,
         PrepareUpdateStop = cancellation => PrepareUpdateStop(cancellation, "app"),
-        // One snapshot: the entry, its summary and whether it is final were published together.
-        LastSwitch = () => switches.View is { Entry: var last, Summary: var sum } view ? new SwitchStatus(sum.Line, last.Cause, last.From, last.To, last.Layout,
-            last.Marks[SwitchRecord.Stores].At, (long?)sum.Away?.TotalMilliseconds, (long?)sum.Relay?.TotalMilliseconds, last.Keepers, last.KeepersBefore, view.Done) : null,
+        LastSwitch = () => Volatile.Read(ref lastSwitch),
         PrepareReplacement = () => runningIntake?.PrepareForReplacement(),
         Restart = () => RestartHost(),
         RestartAsked = () => RestartHost(DiagnosticsRestartCause.App),
         HoldProbes = () => usageMonitor?.HoldProbes(TimeSpan.FromMinutes(15)) == true
             ? "Codex's app-server, started to read its allowance, is still answering or finishing" : null,
     }, Log);
-    switches.Changed = control.Refresh;
+    switches.Changed = () =>
+    {
+        Volatile.Write(ref lastSwitch, switches.View is not { Entry: var last, Summary: var sum, Done: var final } ? null : new SwitchStatus(sum.Line, last.Cause, last.From, last.To, last.Layout,
+            last.Marks[SwitchRecord.Stores].At, (long?)sum.Away?.TotalMilliseconds, (long?)sum.Relay?.TotalMilliseconds, last.Keepers, last.KeepersBefore, final));
+        control.Refresh();
+    };
     diagnostics.Bind(() => control.RelayNow, () => agentReadiness.Snapshot, control.StartedAt, RestartMarker.Consume(identity.Folder, TimeProvider.System.GetUtcNow()));
     agentReadiness.Start();
     // A pass, or keep-awake turned on or off, changes what the app's Settings shows.

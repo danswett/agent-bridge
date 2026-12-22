@@ -93,6 +93,8 @@ public sealed class HostSwitch
             };
             // A host that left before it served, and before this was read: the departure it found is what it leaves.
             if (left) { departure = arrival.Unfinished(); }
+            // Read after this host was back, the view now says more: whoever shows it is told, as for a mark.
+            tell |= arrival.Has(Stores);
             Publish();
             CompleteIfBack();
             Flush();
