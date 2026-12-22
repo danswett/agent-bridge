@@ -98,6 +98,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public Func<Guid, string, string, bool>? HoldFirstPrompt { get; set; }
     // #8257 review: lets go of a held first prompt when the launch is refused after the hold, so it stops counting against the inbox.
     public Action<Guid>? ReleaseFirstPrompt { get; set; }
+    // Whether a first prompt is held for the launch already, so an attempt refused after HoldFirstPrompt lets go only of a hold it took.
+    public Func<Guid, bool>? FirstPromptHeld { get; set; }
     public Func<Guid, string, CancellationToken, Task>? DeliverFirstPrompt { get; set; }
     public bool Composed => HoldFirstPrompt is not null && DeliverFirstPrompt is not null;
 

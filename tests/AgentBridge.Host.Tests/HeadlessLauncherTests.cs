@@ -1080,6 +1080,33 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal((true, nonce), (Store()!.Launch(key)!.Suspended, Store()!.Launch(key)!.Nonce));
     }
 
+    // #8257 review: a suspended replay refused after it took the first prompt's hold lets go of that hold only when it took it; the original
+    // attempt's hold, still owed to its row, is kept.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_refused_suspended_replay_releases_only_a_first_prompt_hold_it_took(bool heldBefore)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Ended();
+        var key = Guid.NewGuid();
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await Open(TimeSpan.FromMilliseconds(50), exited: _ => true).LaunchAsync(Reopen(key, session), CancellationToken.None)).Outcome);
+        store!.Dispose();
+        store = null;
+
+        var holding = new System.Collections.Concurrent.ConcurrentDictionary<Guid, byte>();
+        if (heldBefore) { holding[key] = 0; }
+        var headless = Open(exited: _ => true);
+        headless.HoldFirstPrompt = (request, _, _) => holding.TryAdd(request, 0) || true;
+        headless.FirstPromptHeld = holding.ContainsKey;
+        headless.ReleaseFirstPrompt = request => holding.TryRemove(request, out _);
+        var refused = await headless.LaunchAsync(Reopen(key, session) with { StillFresh = () => "refused: the source's slot went stale" }, CancellationToken.None);
+
+        Assert.Equal((LaunchOutcome.Refused, "refused: the source's slot went stale"), (refused.Outcome, refused.Reason));
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.Equal(heldBefore, holding.ContainsKey(key));
+    }
+
     // #8257 review: recovery's give-up holds the request's claim while it marks the row, so a replay arriving meanwhile is refused as already
     // starting rather than taking the claim and having its own attempt failed under it.
     [Fact]
