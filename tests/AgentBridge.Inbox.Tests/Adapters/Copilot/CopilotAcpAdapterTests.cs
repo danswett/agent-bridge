@@ -80,11 +80,13 @@ public sealed class CopilotAcpAdapterTests
             Assert.Equal(("session/load", "sess_1", @"C:\work", 0), (load.GetProperty("method").GetString(), p.GetProperty("sessionId").GetString(),
                 p.GetProperty("cwd").GetString(), p.GetProperty("mcpServers").GetArrayLength()));
             agent.Update("agent_message_chunk");
+            Commands("""{"name":"compact"}"""); // the load replays the session's commands before it answers
             var id = load.GetProperty("id").GetInt64();
             agent.Say(how == "loaded" ? $$"""{"jsonrpc":"2.0","id":{{id}},"result":null}""" : $$"""{"jsonrpc":"2.0","id":{{id}},"error":{"code":-32002,"message":"not found"}""" + "}");
         }
         await negotiate;
         Assert.Equal(how == "loaded" ? "sess_1" : null, adapter.SessionId);
+        Assert.Equal<string>(how == "loaded" ? ["compact"] : [], adapter.Commands);
         Assert.Equal(how switch { "loaded" => null, "unsupported" => "acp:load-unsupported", _ => "acp:load-failed:" },
             adapter.ResumeFailure?[..Math.Min(adapter.ResumeFailure.Length, how == "failed" ? 16 : 99)]);
         if (how != "loaded") { Assert.True(await agent.Silent()); return; }
@@ -100,7 +102,8 @@ public sealed class CopilotAcpAdapterTests
             p.GetProperty("prompt")[0].GetProperty("type").GetString(), p.GetProperty("prompt")[0].GetProperty("text").GetString()));
         return prompt;
     }
-    Task<List<string>> Events(int count) => adapter.SubscribeAsync(0, default).Take(count).Select(e => e.Kind).ToListAsync().AsTask().WaitAsync(HangGuard);
+    // Background work (#8288 row 9) is read through its own helper below, so the event lists here leave it out.
+    Task<List<string>> Events(int count) => adapter.SubscribeAsync(0, default).Select(e => e.Kind).Where(k => k != "background").Take(count).ToListAsync().AsTask().WaitAsync(HangGuard);
 
     // A reply's attachments (InboxPrompt): its words, then each staged file, an image inline only when the agent declared it takes images,
     // anything else (or with images off) a resource_link to the staged copy. A body that is not a prompt is refused without effect.
@@ -1063,7 +1066,8 @@ public sealed class CopilotAcpAdapterTests
         var negotiate = adapter.NegotiateAsync(default);
         var init = await agent.Next();
         var meta = init.GetProperty("params").GetProperty("clientCapabilities").GetProperty("_meta").GetProperty("github.com/copilot");
-        Assert.Equal<string>(["assistant.turn_start", "assistant.idle"], meta.GetProperty("events").EnumerateArray().Select(e => e.GetString()!));
+        Assert.Equal<string>(["assistant.turn_start", "assistant.idle", "session.idle", "subagent.started", "subagent.completed", "subagent.failed"],
+            meta.GetProperty("events").EnumerateArray().Select(e => e.GetString()!));
         Assert.Equal(JsonValueKind.False, meta.GetProperty("interactive").ValueKind);
         agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}""");
         agent.Reply(await agent.Next(), """{"sessionId":"sess_1"}""");
@@ -1092,7 +1096,7 @@ public sealed class CopilotAcpAdapterTests
         var prompt = await Prompted("after");
         Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
         agent.Reply(prompt, """{"stopReason":"end_turn"}""");
-        var events = await adapter.SubscribeAsync(0, default).Take(5).ToListAsync().AsTask().WaitAsync(HangGuard);
+        var events = await adapter.SubscribeAsync(0, default).Where(e => e.Kind != "background").Take(5).ToListAsync().AsTask().WaitAsync(HangGuard);
         Assert.Equal<string>(["negotiated", "turn-start", "turn-end:idle", "turn-start", "turn-end:end_turn"], events.Select(e => e.Kind));
         Assert.Equal(("acp-run-1", "acp-run-1", "acp-turn-1"), (events[1].TurnId, events[2].TurnId, events[3].TurnId));
         Assert.Null(events[1].OperationId);
@@ -1130,6 +1134,73 @@ public sealed class CopilotAcpAdapterTests
         var second = (await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "question").Skip(1).FirstAsync().AsTask().WaitAsync(HangGuard));
         Assert.Equal("acp-run-2", second.TurnId);
         Assert.Equal(Outcome.Answered, (await adapter.AnswerAsync(second.QuestionId!.Value, Answer(second.QuestionId!.Value, "allow_once"), default)).Outcome);
+    }
+
+    // #8288 row 9 (N9): background work is what the runtime still runs after its loop went idle (assistant.idle) until the session is idle
+    // (session.idle: no background agents or attached shells in flight, CLI 1.0.129 schema), and each subagent from its start to its end.
+    async Task<int> Background(int nth) => await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "background").Skip(nth - 1).FirstAsync()
+        .AsTask().WaitAsync(HangGuard) is not null ? adapter.BackgroundWork : -1;
+    void Subagent(string type, string call, string agentId = "agent-1") => Runtime(type, $$"""{"toolCallId":"{{call}}","agentName":"explore","agentDisplayName":"Explore","agentDescription":"d","executionMode":"background"}""", agentId: agentId);
+
+    [Fact]
+    public async Task Background_work_runs_from_the_loops_idle_until_the_session_is_idle_and_never_holds_a_prompt()
+    {
+        await Ready();
+        Assert.Equal(0, adapter.BackgroundWork);
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        Subagent("subagent.started", "call-1");
+        Assert.Equal(1, await Background(1));
+        Subagent("subagent.started", "call-2", "agent-2");
+        Subagent("subagent.started", "call-2", "agent-2"); // a replay of the same start is the same agent
+        Assert.Equal(2, await Background(2));
+        Runtime("assistant.idle");
+        Assert.Equal(2, adapter.BackgroundWork);
+        Subagent("subagent.completed", "call-1");
+        Assert.Equal(1, await Background(3));
+        Subagent("subagent.failed", "call-2", "agent-2");
+        Runtime("session.idle", "{}", session: "sess_2");
+        await RuntimeTurn(2); // events are read in order: both above were seen
+        Assert.Equal(1, adapter.BackgroundWork); // agents done, but the session is not idle yet: an attached shell may still run
+        Assert.Null(adapter.Running);
+        await adapter.SendAsync(Env("while-background"), default);
+        agent.Reply(await Prompted("while-background"), """{"stopReason":"end_turn"}""");
+        Runtime("session.idle");
+        Assert.Equal(0, await Background(4));
+        Assert.All(await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "background").Take(4).ToListAsync().AsTask().WaitAsync(HangGuard),
+            e => Assert.True(e.TurnId is null && e.OperationId is null));
+    }
+    async Task RuntimeTurn(int nth)
+    {
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "turn-start").Skip(nth - 1).FirstAsync().AsTask().WaitAsync(HangGuard);
+        Runtime("assistant.idle");
+        await adapter.SubscribeAsync(0, default).Where(e => e.Kind.StartsWith("turn-end:")).Skip(nth - 1).FirstAsync().AsTask().WaitAsync(HangGuard);
+    }
+
+    [Fact]
+    public async Task Our_own_prompts_idle_opens_background_work_a_subagents_idle_does_not_and_the_session_idle_clears_what_was_missed()
+    {
+        var prompt = await Working("mine");
+        Runtime("assistant.idle", "{}", agentId: "agent-1");
+        Assert.True(await agent.Silent());
+        Assert.Equal(0, adapter.BackgroundWork);
+        Runtime("assistant.idle");
+        Assert.Equal(1, await Background(1));
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Subagent("subagent.started", "call-9");
+        Runtime("session.idle"); // the session is idle with nothing in flight, so an end it never sent is not waited on
+        Assert.Equal(0, await Background(2));
+    }
+
+    [Fact]
+    public async Task A_closed_transport_leaves_no_background_work_behind()
+    {
+        await Ready();
+        Subagent("subagent.started", "call-1");
+        Assert.Equal(1, await Background(1));
+        agent.Close();
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "unknown").AsTask().WaitAsync(HangGuard);
+        Assert.Equal(0, adapter.BackgroundWork);
     }
 
     // The adapter's backoff and stall waits, each finishing only when a test releases it.
@@ -1205,6 +1276,88 @@ public sealed class CopilotAcpAdapterTests
         var lines = await log.Reader.ReadAllAsync().Take(5).ToListAsync().AsTask().WaitAsync(HangGuard);
         Assert.Equal<string>(["keeper: acp-prompt-error: the prompt goes again after a backoff (acp-turn-1)", "keeper: acp-prompt-error: the prompt goes again after a backoff (acp-turn-1)",
             "keeper: acp-prompt-failed: prompts keep failing (acp-turn-1)", "keeper: acp-prompt-error: the prompt goes again after a backoff (acp-turn-1)", "keeper: acp-recovered (-)"], lines);
+        stop.Cancel();
+        await logging.WaitAsync(HangGuard);
+    }
+    // FABLE-KEEPER-TURN-NEVER-ENDS item 3: the trace keeps the last lines only, each on one line and cut short, and a streamed run as one line.
+    [Fact]
+    public void An_acp_trace_keeps_only_its_latest_lines_each_cut_short_and_a_repeated_line_once_with_its_count()
+    {
+        var trace = new AcpTrace(3) { Clock = () => new DateTimeOffset(2026, 1, 2, 3, 4, 5, 678, TimeSpan.Zero) };
+        foreach (var line in new[] { "a", "b", "c\r\nd", "c\r\nd", new string('e', 300) }) { trace.Add(line); }
+        var kept = trace.Since(0);
+        Assert.Equal<string>(["03:04:05.678 b", "03:04:05.678 c  d (x2)", "03:04:05.678 " + new string('e', AcpTrace.Width)], [.. kept.Select(l => l.Line)]);
+        Assert.Empty(trace.Since(kept[^1].Seq));
+        trace.Add("f");
+        Assert.Equal<string>(["03:04:05.678 f"], [.. trace.Since(kept[^1].Seq).Select(l => l.Line)]);
+    }
+    async Task<(Channel<string> Log, CancellationTokenSource Stop, Task Logging)> Traced(AcpTrace trace, bool clocked = false)
+    {
+        adapter = clocked ? new(new AcpClient(agent) { Trace = trace }, @"C:\work", wait: clock.Wait) : new(new AcpClient(agent) { Trace = trace }, @"C:\work");
+        await Ready();
+        var (log, stop) = (Channel.CreateUnbounded<string>(), new CancellationTokenSource());
+        return (log, stop, AgentBridge.Inbox.Keeper.KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, stop.Token), line => log.Writer.TryWrite(line), stop.Token, trace.Since));
+    }
+    static async Task<List<string>> Logged(Channel<string> log, int count) =>
+        [.. (await log.Reader.ReadAllAsync().Take(count).ToListAsync().AsTask().WaitAsync(HangGuard)).Select(l => l.StartsWith("keeper: acp-trace: ") ? "trace: " + l[(19 + 13)..] : l)];
+    // An error answer is logged with the frames that led to it, by shape only: the prompt's text and the agent's error words stay out.
+    [Fact]
+    public async Task An_error_answer_is_logged_with_the_acp_frames_before_it_by_shape_never_their_text()
+    {
+        var (log, stop, logging) = await Traced(new AcpTrace(), clocked: true);
+        await adapter.SendAsync(Env("secret words"), default);
+        var prompt = await Prompted("secret words");
+        agent.Say("a banner, not a message");
+        Fail(prompt);
+        Assert.Equal<string>(["keeper: acp-prompt-error: the prompt goes again after a backoff (acp-turn-1)", "trace: out: initialize id 0", "trace: in: result id 0",
+            "trace: out: session/new id 1", "trace: in: result id 1", "trace: out: session/prompt id 2", "trace: in: not a message (23 chars)", "trace: in: error id 2 code -32603"],
+            await Logged(log, 8));
+        stop.Cancel();
+        await logging.WaitAsync(HangGuard);
+    }
+    // Q8's read of #8549: what the agent names (a method, a request id, an update kind, an event type, a stop reason) is shown only when it
+    // is a value this client knows; anything else, even a short identifier, is a fixed marker, so an agent-chosen word never reaches the log.
+    [Fact]
+    public async Task An_agent_chosen_name_never_reaches_the_trace_only_known_labels_do()
+    {
+        var (log, stop, logging) = await Traced(new AcpTrace(), clocked: true);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        agent.Say("""{"jsonrpc":"2.0","method":"hunter2","params":{"type":"hunter2","update":{"sessionUpdate":"hunter2"}}}""");
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","type":"hunter2"}}""");
+        agent.Update("hunter2");
+        agent.Say("""{"jsonrpc":"2.0","id":"hunter2","method":"hunter2","params":{}}""");
+        agent.Reply(first, """{"stopReason":"hunter2"}""");
+        await adapter.SendAsync(Env("second"), default);
+        Fail(await Prompted("second"));
+        var lines = new List<string>();
+        while (lines.LastOrDefault()?.Contains("in: error id") != true) { lines.Add(await log.Reader.ReadAsync().AsTask().WaitAsync(HangGuard)); }
+        Assert.DoesNotContain(lines, l => l.Contains("hunter2"));
+        Assert.Contains(lines, l => l.EndsWith("in: other other"));
+        Assert.Contains(lines, l => l.Contains("in: session/update other"));
+        Assert.Contains(lines, l => l.EndsWith("in: other id string(7)"));
+        Assert.Contains(lines, l => l.EndsWith("stopReason other"));
+        stop.Cancel();
+        await logging.WaitAsync(HangGuard);
+    }
+    // An answer that cannot be read, and then the transport closing, are each logged under a fixed code with only the trace since the last dump.
+    [Fact]
+    public async Task An_unreadable_answer_and_a_closed_transport_are_logged_with_only_the_trace_since_the_last_dump()
+    {
+        var (log, stop, logging) = await Traced(new AcpTrace());
+        await adapter.SendAsync(Env("working"), default);
+        var prompt = await Prompted("working");
+        agent.Update("agent_message_chunk");
+        agent.Update("agent_message_chunk");
+        agent.Update("my token is hunter2");
+        agent.Reply(prompt, "{}");
+        Assert.Equal<string>(["keeper: acp-prompt-unknown: no readable answer (malformed, or the transport closed) (acp-turn-1)", "trace: out: initialize id 0",
+            "trace: in: result id 0", "trace: out: session/new id 1", "trace: in: result id 1", "trace: out: session/prompt id 2",
+            "trace: in: session/update agent_message_chunk (x2)", "trace: in: session/update other", "trace: in: result id 2"], await Logged(log, 9));
+        agent.Close();
+        var closed = await Logged(log, 2);
+        Assert.StartsWith("keeper: acp-prompt-unknown: ", closed[0]);
+        Assert.Equal("trace: closed with 0 pending", closed[1]);
         stop.Cancel();
         await logging.WaitAsync(HangGuard);
     }
@@ -1363,6 +1516,57 @@ public sealed class CopilotAcpAdapterTests
         if (sent) { Fail(prompt); } else { agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}}}"""); }
         Assert.Equal(sent ? "turn-end:error" : "unknown", (await Events(4))[^1]);
         if (sent) { await Prompted("second"); } else { Assert.True(await agent.Silent() && !held.IsCompleted); }
+    }
+
+    // #8288 row 2 (N2): the slash commands the runtime lists (ACP available_commands_update) are the session's commands[], each update
+    // replacing the last. A message whose first token is one goes out as its own session/prompt once the session is idle, never by steering.
+    void Commands(string names, string session = "sess_1") => agent.Say(
+        $$$$"""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"{{{{session}}}}","update":{"sessionUpdate":"available_commands_update","availableCommands":[{{{{names}}}}]}}}""");
+    Task Published(int count) => adapter.SubscribeAsync(0, default).Where(e => e.Kind == "commands").Skip(count - 1).FirstAsync().AsTask().WaitAsync(HangGuard);
+
+    [Fact]
+    public async Task The_runtimes_slash_commands_are_published_and_replaced_by_each_update()
+    {
+        await Ready();
+        Assert.Empty(adapter.Commands);
+        Commands("""{"name":"model","description":"Pick a model","input":{"hint":"model id"}},{"name":"compact","description":"Compact"}""");
+        await Published(1);
+        Assert.Equal<string>(["model", "compact"], adapter.Commands);
+        Commands("""{"name":"other"}""", session: "sess_2"); // another session's list is not this one's
+        Commands("""{"name":"help","description":"Help"},{"description":"no name"}""");
+        await Published(2);
+        Assert.Equal<string>(["help"], adapter.Commands);
+        Assert.True(adapter.IsCommand("/help me") && adapter.IsCommand("  /help") && !adapter.IsCommand("/model") && !adapter.IsCommand("help") && !adapter.IsCommand("/helps"));
+        Assert.Null(adapter.Running); // a commands update is not turn content
+    }
+
+    [Fact]
+    public async Task A_listed_slash_command_goes_as_a_session_prompt_when_the_session_is_idle()
+    {
+        await Ready();
+        Commands("""{"name":"compact"}""");
+        await Published(1);
+        var sent = adapter.SendAsync(Env("/compact"), default);
+        var prompt = await Prompted("/compact");
+        Assert.Equal(Outcome.Admitted, (await sent.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "commands", "turn-start", "turn-end:end_turn"], await Events(4));
+    }
+
+    [Fact]
+    public async Task A_listed_slash_command_during_a_turn_is_never_steered_and_goes_once_the_turn_ends()
+    {
+        var prompt = await Working("first");
+        Commands("""{"name":"compact"}""");
+        await Published(1);
+        Assert.Equal((Outcome.Unsupported, "acp:command-next-turn"), await adapter.SteerAsync(Env("/compact", cls: MessageClass.Urgent), default) is var s ? (s.Outcome, s.Reason) : default);
+        Assert.Equal((Outcome.Unsupported, Capabilities.Unsupported(Cap.Steer)), await adapter.SteerAsync(Env("/nope"), default) is var n ? (n.Outcome, n.Reason) : default);
+        var held = adapter.SendAsync(Env("/compact", cls: MessageClass.Urgent), default);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        Assert.Equal((1, 0), adapter.TurnReport is { } t ? (t.Held, t.Urgent) : default); // never counted as urgent mail a steer could take
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        await Prompted("/compact");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
     }
 
     // A caller's long-lived token (a host-lifetime one, say) must not keep an adapter alive: its withdrawal is released once the send leaves the FIFO.

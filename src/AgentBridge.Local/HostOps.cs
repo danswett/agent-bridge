@@ -108,12 +108,18 @@ public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool Plann
     // every held keeper is given back. The host takes no longer than this whatever the app asks; the app's call
     // waits ReplacementCall beyond it.
     public static readonly TimeSpan PersonTurnWait = TimeSpan.FromMinutes(10);
+    // An unattended auto-update gets a shorter wait (#2866): without one it needed every headless session
+    // idle at one instant, which a busy host never was (one VM, Dec 20: refused on 6 tries, a different session in a turn each time).
+    public static readonly TimeSpan AutoTurnWait = TimeSpan.FromMinutes(3);
     public static TimeSpan? TurnWaitFor(TimeSpan? asked) =>
         asked is { } wait && wait > TimeSpan.Zero ? (wait < PersonTurnWait ? wait : PersonTurnWait) : null;
 
     // The refusal past it: DeliveryBusy (the app retries on that prefix), with how many sessions were still in a turn.
     public static string TurnsBusy(int busy, TimeSpan wait) =>
         $"{DeliveryBusy} ({busy} headless session{(busy == 1 ? "" : "s")} still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted, and every session held was resumed)";
+    // The refusal at the stop itself (#9039): DeliveryBusy too, naming the turn that refused it.
+    public static string TurnBusyNow(string why, bool resumed = false) =>
+        $"{DeliveryBusy} ({why}; none was interrupted{(resumed ? ", and every session held was resumed" : "")})";
 }
 
 // host.update.depart's request: the press (an Update now's request) the app is carrying. KeepRunning (D3c, a slot install,
