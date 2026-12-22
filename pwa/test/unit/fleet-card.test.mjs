@@ -28,7 +28,8 @@ test('a Fleet card\'s health is the roster band and its time, never a figure; an
   assert.deepEqual(band({ value: 'tight', state: 'fresh', measuredAt: at, observedAt: at }), { word: 'tight', state: 'fresh', measuredAt: Date.parse(at) });
   assert.deepEqual(band({ value: 'healthy', state: 'stale', observedAt: at }), { word: 'healthy', state: 'stale', measuredAt: null });
   assert.deepEqual(band(undefined), { word: 'not-measured', state: null, measuredAt: null });
-  assert.equal(band({ value: '87%', state: 'fresh' }).word, 'not-measured');
+  assert.deepEqual(band({ value: '87%', state: 'fresh', measuredAt: at }), { word: 'not-measured', state: null, measuredAt: null },
+    'an unsupported band is wholly unmeasured, never "not measured" updated N s ago');
 });
 
 test('a Fleet card keeps the record\'s completeness: a legacy companion is partial, with its total', () => {
@@ -42,6 +43,8 @@ test('a Fleet card keeps the record\'s completeness: a legacy companion is parti
   assert.deepEqual([whole.complete, whole.total], [true, null]);
   assert.equal(rosterCard(entry({ truncated: true, total: -1, sessions: [] })).total, null);
   assert.equal(rosterCard(entry({ truncated: true, total: '9', sessions: [] })).total, null);
+  assert.equal(rosterCard(entry({ truncated: true, total: 10, sessions: rows })).total, null, 'never "64 of 10": a total under the rows is unknown');
+  assert.equal(rosterCard(entry({ truncated: true, total: 64, sessions: rows })).total, 64);
 });
 
 test('a malformed roster row is dropped, never taking the other rows or the card down with it', () => {

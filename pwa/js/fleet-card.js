@@ -21,13 +21,15 @@ export function rosterCard(entry) {
   }));
   // A legacy companion or a discovery hold is partial (roster.md, Dual view): its rows are not all.
   const complete = record.truncated !== true;
-  const total = !complete && Number.isInteger(record.total) && record.total >= 0 ? record.total : null;
+  // A total under the retained rows ("64 of 10") is malformed: the partial total is unknown.
+  const total = !complete && Number.isInteger(record.total) && record.total >= sessions.length ? record.total : null;
   return { sessions, health: loadBand(record.health?.load), complete, total };
 }
 
 // The host's health band and when it was measured; never a figure (roster.md, `health.load`).
+// An unsupported band is wholly unmeasured: no state or time, never "not measured, updated N s ago".
 function loadBand(load) {
-  const word = ['healthy', 'tight', 'full'].includes(load?.value) ? load.value : 'not-measured';
-  const at = Date.parse(load?.measuredAt ?? '');
-  return { word, state: text(load?.state), measuredAt: Number.isFinite(at) ? at : null };
+  if (!['healthy', 'tight', 'full'].includes(load?.value)) { return { word: 'not-measured', state: null, measuredAt: null }; }
+  const at = Date.parse(load.measuredAt ?? '');
+  return { word: load.value, state: text(load.state), measuredAt: Number.isFinite(at) ? at : null };
 }
