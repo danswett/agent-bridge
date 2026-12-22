@@ -25,7 +25,8 @@ namespace AgentBridge.Host;
 internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, Func<string?> readOnly, Func<string, CancellationToken, Task<bool>> wake,
     Func<DateTimeOffset> clock, Action<string> log) : IDisposable
 {
-    // As many held prompts as the store keeps launches (InboxStore.MaxLaunches); one never committed (a refused launch) is let go after HeldFor.
+    // As many held prompts as the store keeps launches (InboxStore.MaxLaunches); one never committed is let go at once when its
+    // launch is refused (Release), or after HeldFor otherwise.
     // One whose keeper committed its session is kept until the store decides, retried in the background while busy for up to RetryFor.
     internal const int MaxHeld = 128;
     internal static readonly TimeSpan HeldFor = TimeSpan.FromHours(1);
@@ -270,6 +271,13 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
             held.TryAdd(launch, (prompt, peer, owner, now, null));
             return true;
         }
+    }
+
+    // #8257 review: a launch refused after its prompt was held lets the hold go now, rather than counting against the account's room for
+    // HeldFor. A hold its keeper already committed is kept: that prompt is still owed to the session.
+    public void Release(Guid launch)
+    {
+        if (held.TryGetValue(launch, out var first) && first.Committed is null) { held.TryRemove(new(launch, first)); }
     }
 
     // After keeper.session commits the session, on each ack (a retry's too). Null when nothing is held for the launch. Busy is retried a few

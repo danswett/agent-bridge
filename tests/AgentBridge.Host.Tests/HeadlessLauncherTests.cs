@@ -927,8 +927,11 @@ public sealed class HeadlessLauncherTests : IDisposable
         headless.HoldFirstPrompt = (request, text, peer) => { holder = "held-by: a console runtime holds it"; return prompt?.Invoke(request, text, peer) ?? true; };
         var key = Guid.NewGuid();
         var before = spawned.Count;
+        var released = new List<Guid>();
+        headless.ReleaseFirstPrompt = released.Add;
         var result = await headless.LaunchAsync(Reopen(key, session) with { Holder = () => holder }, CancellationToken.None);
         Assert.Equal((LaunchOutcome.Refused, "held-by: a console runtime holds it"), (result.Outcome, result.Reason));
+        Assert.Equal(key, Assert.Single(released));
         Assert.Equal(before, spawned.Count);
         Assert.Null(Store()!.Launch(key));
         Assert.Equal((false, old), (Store()!.Launch(old)!.GivenUp, Store()!.LaunchOf(session)));
@@ -942,10 +945,14 @@ public sealed class HeadlessLauncherTests : IDisposable
         if (!OperatingSystem.IsWindows()) { return; }
         var (old, session) = await Ended();
         var headless = Open(exited: _ => true);
+        var released = new List<Guid>();
+        headless.ReleaseFirstPrompt = released.Add;
         var key = Guid.NewGuid();
         var before = spawned.Count;
         var result = await headless.LaunchAsync(Reopen(key, session) with { StillFresh = () => "refused: the source's slot went stale" }, CancellationToken.None);
         Assert.Equal((LaunchOutcome.Refused, "refused: the source's slot went stale"), (result.Outcome, result.Reason));
+        // #8257 review: its first prompt's hold is let go with the refusal, not left to count against the inbox for an hour.
+        Assert.Equal(key, Assert.Single(released));
         Assert.Equal(before, spawned.Count);
         Assert.Null(Store()!.Launch(key));
         Assert.Equal((false, old), (Store()!.Launch(old)!.GivenUp, Store()!.LaunchOf(session)));

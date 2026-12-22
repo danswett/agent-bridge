@@ -96,6 +96,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // keyed by the launch request so a repeat is the same operation, on every keeper.session ack (retries included). Unset: nothing is held.
     // False: the prompt could not be held, so the launch is refused before a keeper is started.
     public Func<Guid, string, string, bool>? HoldFirstPrompt { get; set; }
+    // #8257 review: lets go of a held first prompt when the launch is refused after the hold, so it stops counting against the inbox.
+    public Action<Guid>? ReleaseFirstPrompt { get; set; }
     public Func<Guid, string, CancellationToken, Task>? DeliverFirstPrompt { get; set; }
     public bool Composed => HoldFirstPrompt is not null && DeliverFirstPrompt is not null;
 
@@ -325,6 +327,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             if (Existing()?.Launch(start.Key) is null && !KeepSpawn(start.Key, start.Directory, start.Model, start.AllowAll, start.Depth))
             {
                 pending.TryRemove(new(start.Key, waiting));
+                ReleaseFirstPrompt?.Invoke(start.Key);
                 return new(LaunchOutcome.Refused, "its spawn settings could not be kept, so it was not resumed");
             }
             // #8257 review: its holders read again after the prompt hold and the kept spawn, for a replay too, last before the adopt commits;
@@ -334,6 +337,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 pending.TryRemove(new(start.Key, waiting));
                 if (Existing()?.Launch(start.Key) is null)
                 {
+                    // #8257 review: a fresh adoption's prompt hold goes with it; a replay's row may still owe the original its prompt.
+                    ReleaseFirstPrompt?.Invoke(start.Key);
                     try { File.Delete(SpawnFile(start.Key)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
                 }
                 return new(LaunchOutcome.Refused, holderNow);
@@ -351,6 +356,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (reply.Status == AgentBridge.Inbox.Launch.LaunchStatus.Refused)
         {
             pending.TryRemove(new(start.Key, waiting));
+            if (start.Request.Resume is not null && Existing()?.Launch(start.Key) is null) { ReleaseFirstPrompt?.Invoke(start.Key); }
             return new(LaunchOutcome.Refused, ResumeRefusal(reply.Refused) ?? $"the headless launch was refused ({reply.Refused})");
         }
         // F25 #7807: raced against the keeper's exit, so a keeper that dies before naming a session fails the launch now, not at CommitWait.
