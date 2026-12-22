@@ -8,13 +8,15 @@ function running(state) {
 }
 
 const text = (v) => (typeof v === 'string' && v ? v : null);
+// The record is the relay's, unsigned: a row without a usable id is dropped, not the whole card.
+const rowId = (s) => (typeof s?.id === 'string' && s.id ? s.id : Number.isInteger(s?.id) ? String(s.id) : null);
 
 // entry: a FleetRegistryView snapshot entry, or undefined. null unless the relay holds a live record.
 export function rosterCard(entry) {
   const record = entry?.live ? entry.record : null;
   if (!record) { return null; }
-  const sessions = (Array.isArray(record.sessions) ? record.sessions : []).map((s) => ({
-    id: String(s.id), title: text(s.name), running: running(s.state),
+  const sessions = (Array.isArray(record.sessions) ? record.sessions : []).filter((s) => s && typeof s === 'object' && rowId(s)).map((s) => ({
+    id: rowId(s), title: text(s.name), running: running(s.state),
     model: text(s.model), effort: text(s.effort), context: text(s.contextTier),
   }));
   // A legacy companion or a discovery hold is partial (roster.md, Dual view): its rows are not all.

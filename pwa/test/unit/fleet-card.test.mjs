@@ -43,3 +43,8 @@ test('a Fleet card keeps the record\'s completeness: a legacy companion is parti
   assert.equal(rosterCard(entry({ truncated: true, total: -1, sessions: [] })).total, null);
   assert.equal(rosterCard(entry({ truncated: true, total: '9', sessions: [] })).total, null);
 });
+
+test('a malformed roster row is dropped, never taking the other rows or the card down with it', () => {
+  const card = rosterCard(entry({ sessions: [null, 'x', 7, { name: 'no id', state: 'idle' }, { id: '', state: 'idle' }, { id: {}, state: 'idle' }, { id: 'a', name: 'kept', state: 'working' }] }));
+  assert.deepEqual(card.sessions.map((s) => [s.id, s.title, s.running]), [['a', 'kept', 'working']]);
+});
