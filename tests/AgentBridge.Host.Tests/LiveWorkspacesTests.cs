@@ -12,8 +12,10 @@ public sealed class LiveWorkspacesTests : IDisposable
 
     string Config => Path.Combine(folder, HostSettings.FileName);
 
-    void Approve(params string[] labels) => File.WriteAllText(Config, "{\"launch\":{\"workspaces\":["
-        + string.Join(",", labels.Select(l => $"{{\"label\":\"{l}\",\"path\":\"{Dir(l).Replace("\\", "\\\\")}\"}}")) + "]}}");
+    void Approve(params string[] labels) => Write([.. labels.Select(l => (l, Dir(l)))]);
+
+    void Write(params (string Label, string Path)[] workspaces) => File.WriteAllText(Config, "{\"launch\":{\"workspaces\":["
+        + string.Join(",", workspaces.Select(w => $"{{\"label\":\"{w.Label}\",\"path\":\"{w.Path.Replace("\\", "\\\\")}\"}}")) + "]}}");
 
     string Dir(string label) => Directory.CreateDirectory(Path.Combine(folder, label)).FullName;
 
@@ -52,6 +54,32 @@ public sealed class LiveWorkspacesTests : IDisposable
 
         Approve("started");
         Assert.Equal(["started"], Labels(launcher));
+        Assert.NotEqual("Slipgates", launcher.FleetConfig.DefaultWorkspace);
+    }
+
+    [Fact]
+    public void A_removed_launch_folder_never_makes_a_later_workspace_of_the_same_label_the_default()
+    {
+        Approve("started", "Slipgates");
+        var launcher = Launcher(new LiveWorkspaces(folder, [new("started", Dir("started"), false)]));
+        launcher.ApplyLaunchFolder(new("Slipgates", Dir("Slipgates"), false));
+        Assert.Equal("Slipgates", launcher.FleetConfig.DefaultWorkspace);
+
+        Write(("started", Dir("started")), ("Slipgates", Dir("other")));
+        Assert.NotEqual("Slipgates", launcher.FleetConfig.DefaultWorkspace);
+    }
+
+    [Fact]
+    public void A_launch_folder_seen_removed_is_not_made_the_default_again_by_a_later_approval()
+    {
+        Approve("started", "Slipgates");
+        var launcher = Launcher(new LiveWorkspaces(folder, [new("started", Dir("started"), false)]));
+        launcher.ApplyLaunchFolder(new("Slipgates", Dir("Slipgates"), false));
+        Assert.Equal("Slipgates", launcher.FleetConfig.DefaultWorkspace);
+
+        Approve("started");
+        Assert.NotEqual("Slipgates", launcher.FleetConfig.DefaultWorkspace);
+        Approve("started", "Slipgates");
         Assert.NotEqual("Slipgates", launcher.FleetConfig.DefaultWorkspace);
     }
 

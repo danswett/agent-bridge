@@ -359,16 +359,33 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         queue = new(options.Time, options.Config.QueueMax, options.Config.QueueWait);
     }
 
-    WorkspaceConfig? setupFolder;
-    public void ApplyLaunchFolder(WorkspaceConfig workspace) => Volatile.Write(ref setupFolder, workspace);
+    sealed record SetupFolder(WorkspaceConfig Folder, bool Seen);
+    SetupFolder? setupFolder;
+    public void ApplyLaunchFolder(WorkspaceConfig workspace) => Volatile.Write(ref setupFolder, new(workspace, false));
     LaunchConfig Config => options.CurrentWorkspaces is { } current
         ? WithSetupFolder(options.Config with { Workspaces = current() }, live: true)
         : WithSetupFolder(options.Config, live: false);
-    // The live list is authoritative: a setup folder removed from it since setup is never approved again here (#5156).
-    LaunchConfig WithSetupFolder(LaunchConfig config, bool live) => Volatile.Read(ref setupFolder) is not { } folder ? config
-        : config.Workspaces.Any(w => w.Label == folder.Label) ? config with { DefaultWorkspace = folder.Label }
-        : live ? config
-        : config with { Workspaces = [.. config.Workspaces, folder], DefaultWorkspace = folder.Label };
+    // The live list is authoritative: a setup folder removed from it since setup is never approved again here (#5156). It matches
+    // on label and exact path. Once the live list has held it and is then seen without it, the setup is retired: a later approval,
+    // or another folder reusing the label, never makes it the default again. A read before it is seen (a stale list) retires nothing.
+    LaunchConfig WithSetupFolder(LaunchConfig config, bool live)
+    {
+        if (Volatile.Read(ref setupFolder) is not { } setup) { return config; }
+        var folder = setup.Folder;
+        var paths = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        if (config.Workspaces.Any(w => w.Label == folder.Label && paths.Equals(w.Path, folder.Path)))
+        {
+            if (live && !setup.Seen) { Interlocked.CompareExchange(ref setupFolder, setup with { Seen = true }, setup); }
+            return config with { DefaultWorkspace = folder.Label };
+        }
+        if (live)
+        {
+            if (setup.Seen) { Interlocked.CompareExchange(ref setupFolder, null, setup); }
+            return config;
+        }
+        return config.Workspaces.Any(w => w.Label == folder.Label) ? config
+            : config with { Workspaces = [.. config.Workspaces, folder], DefaultWorkspace = folder.Label };
+    }
 
     // ResumableRetention, when launch.resumableKeep turns it on: a dry run, counting only; moving comes with a cross-process hold
     // that every profile sharing the Copilot home honours (#8170 read). Null, deciding nothing, while discovery is held (a session
