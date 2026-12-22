@@ -1,4 +1,4 @@
-﻿using System.Runtime.CompilerServices;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -112,6 +112,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public DateTimeOffset Seen = since;
         public bool Cancelled;
         public readonly List<Op> Steered = [];
+        // Its session/cancel write, abandoned at the second bound; Released: that write's responding and holdPrompts were given back.
+        public readonly CancellationTokenSource Write = new();
+        public int Released;
     }
     RuntimeTurn? runtime;
     // §11.2 item 5: a runtime turn whose end is never seen would hold mail for ever. One with no session/update for StuckRuntimeTurn (the
@@ -809,12 +812,17 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         while (true)
         {
             await Task.Delay(StuckCheckEvery);
+            bool abandon;
             lock (gate)
             {
                 if (runtime != r) { return; }
                 if (!Stuck(r)) { continue; }
-                if (r.Cancelled) { Settle(EndRuntimeUnderGate(r, true)); return; } // no idle followed the cancel: closed, so mail moves on
+                abandon = r.Cancelled;
+                if (abandon) { Settle(EndRuntimeUnderGate(r, true)); } // no idle followed the cancel: closed, so mail moves on
             }
+            // A cancel still waiting on the transport is abandoned, so it is never written later into the successor's turn, and mail is
+            // released now rather than when the stalled write gives up (#8353).
+            if (abandon) { r.Write.Cancel(); ReleaseCancel(r); return; }
             // After any answer still being written, as CancelAsync does, and decided again under it: the turn may have ended meanwhile and
             // mail moved on, and session/cancel is session-scoped, so a stale one would abort the successor's turn.
             await responding.WaitAsync();
@@ -828,7 +836,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 // cancelling too, so urgent mail is not steered into the turn being aborted (#8353 HIAhr).
                 (r.Cancelled, r.Seen, session, holdPrompts, cancelling) = (true, Clock(), sessionId!, holdPrompts + 1, r.Id);
             }
-            _ = CancelRuntimeAsync(session); // not awaited: a stalled write must not hold off the second bound
+            _ = CancelRuntimeAsync(r, session); // not awaited: a stalled write must not hold off the second bound
         }
     }
     // Under gate: no session/update for the stuck bound, and no open question (a turn waiting on a person is not stuck).
@@ -839,16 +847,19 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         return now - r.Seen >= StuckRuntimeTurn;
     }
     // Holds `responding` and one holdPrompts, taken by the watch. A failed write leaves the transport closing, which ends the turn.
-    async Task CancelRuntimeAsync(string session)
+    async Task CancelRuntimeAsync(RuntimeTurn r, string session)
     {
-        try { await acp.NotifyAsync("session/cancel", new AcpCancel(session), AcpJson.Default.AcpCancel, CancellationToken.None); }
+        try { await acp.NotifyAsync("session/cancel", new AcpCancel(session), AcpJson.Default.AcpCancel, r.Write.Token); }
         catch (Exception e) when (e is not OutOfMemoryException) { }
-        finally
-        {
-            lock (gate) { holdPrompts--; }
-            responding.Release();
-            _ = PumpAsync();
-        }
+        finally { ReleaseCancel(r); }
+    }
+    // Once per turn: by the write's end or, if it is still stalled, by the second bound.
+    void ReleaseCancel(RuntimeTurn r)
+    {
+        if (Interlocked.Exchange(ref r.Released, 1) != 0) { return; }
+        lock (gate) { holdPrompts--; }
+        responding.Release();
+        _ = PumpAsync();
     }
     // session/request_permission for our session becomes one open question, bound to the turn it was asked in. Its id is derived from this
     // incarnation and the agent's request id, so a duplicate keeps its mapping, a replay after it was answered or closed never reopens it,

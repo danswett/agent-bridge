@@ -1576,6 +1576,26 @@ public sealed class CopilotAcpAdapterTests
         Assert.True(await agent.Silent());
     }
 
+    // #8353 threads: a session/cancel whose write is still stalled at the second bound is abandoned there. Mail is released at the bound, and
+    // the stale cancel never reaches the transport later, where its session scope would abort the successor's turn.
+    [Fact]
+    public async Task A_cancel_write_still_stalled_at_the_second_bound_is_abandoned_and_never_written_later()
+    {
+        var held = await StuckRuntimeTurn();
+        agent.HoldOn = "elicitation-not-offered";
+        agent.Say("""{"jsonrpc":"2.0","id":900,"method":"elicitation/create","params":{"sessionId":"sess_1","mode":"form"}}""");
+        await agent.Holding.Task.WaitAsync(HangGuard); // its refusal holds the transport, so the cancel waits behind it
+        Advance(31);
+        await Task.Delay(100); // the watch sends the cancel, which waits for the transport
+        Advance(31);
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-end:aborted").AsTask().WaitAsync(HangGuard);
+        agent.Hold.SetResult();
+        Assert.Equal(900, (await agent.Next()).GetProperty("id").GetInt64());
+        await Prompted("after"); // no session/cancel before it
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.True(await agent.Silent());
+    }
+
     // Q8 P1 on #8353: the watch picks the stuck turn while an answer's response is still being written; the turn's own idle then ends it and
     // mail moves on. The session-scoped cancel must not follow, or it would abort the successor's turn.
     [Fact]
