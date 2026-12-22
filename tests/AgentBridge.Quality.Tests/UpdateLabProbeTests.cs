@@ -132,6 +132,7 @@ public sealed class UpdateLabProbeTests : IDisposable
     }
 
     [Fact]
+    [Trait("Category", "Network")]
     public async Task The_probe_sees_a_host_answer_go_away_and_come_back_and_stops_when_told()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -161,8 +162,9 @@ public sealed class UpdateLabProbeTests : IDisposable
             var refused = new TaskCompletionSource();
             var host = ServeAsync(pipe, ended.Token, ok: false, () => refused.TrySetResult());
             await refused.Task.WaitAsync(TimeSpan.FromSeconds(20));
-            // The probe hangs up on a refusal, which ends this stand-in; a few readings pass before it is checked.
-            await Assert.ThrowsAnyAsync<Exception>(() => host.WaitAsync(TimeSpan.FromSeconds(20)));
+            // The probe hangs up on a refusal, which ends this stand-in with the pipe's close (not the guard's
+            // timeout); a few readings pass before it is checked.
+            await Assert.ThrowsAnyAsync<IOException>(() => host.WaitAsync(TimeSpan.FromSeconds(20)));
             await Task.Delay(300);
         }
         File.WriteAllText(stop, "");
@@ -177,6 +179,7 @@ public sealed class UpdateLabProbeTests : IDisposable
     // holds its end of a pipe whose host has gone, and the next host claims the name as its first
     // instance (LocalServer): Windows lets it, at once, and this fails if that ever stops being so.
     [Fact]
+    [Trait("Category", "Network")]
     public async Task The_probes_end_of_a_pipe_whose_host_has_gone_does_not_keep_the_next_host_from_claiming_the_name()
     {
         if (!OperatingSystem.IsWindows()) return;
