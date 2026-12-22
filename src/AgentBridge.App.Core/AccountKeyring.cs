@@ -150,7 +150,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         {
             try
             {
-                if (AccountKey.UnwrapEpochKey(identity.Key, Context(m, Me, AddHash(Point), hash),
+                if (AccountKey.UnwrapEpochKey(Point, identity.Agree, Context(m, Me, AddHash(Point), hash),
                     wrap.Body, Codec.FromBase64Url(m.Commitment, 32, "commitment")).AsSpan().SequenceEqual(epochKey)) return true;
             }
             catch (Exception e) when (e is AccountKeyException or CryptographicException) { }
