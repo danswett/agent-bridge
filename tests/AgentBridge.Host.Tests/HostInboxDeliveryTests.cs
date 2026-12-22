@@ -53,6 +53,19 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal("inbox:queued", (await delivery.ReplyAsync(Reply(), "phone", default)).Reason);
     }
 
+    // #8075 review: only mail still queued is held behind the turn; a retried reply the runtime already admitted (an injected steer) is not.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_retried_reply_already_admitted_is_not_said_to_be_held_behind_the_turn()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        var delivery = Open(inbox, "s1");
+        delivery.TurnAge = _ => TimeSpan.FromMinutes(5);
+        var reply = Reply();
+        Assert.Equal("inbox:queued; held behind a turn running 5 min", (await delivery.ReplyAsync(reply, "phone", default)).Reason);
+        Assert.Null(inbox.OrCreate()!.Transition(Guid.Parse(reply.Request), 1, new Receipt(ReceiptState.Queued).Move(ReceiptState.ProviderAdmitted)));
+        Assert.Equal((AnswerOutcome.Queued, "inbox:provider-admitted"), await delivery.ReplyAsync(reply, "phone", default) is var r ? (r.Outcome, r.Reason) : default);
+    }
+
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task A_launchs_first_prompt_is_appended_once_under_its_request_for_the_session_its_keeper_named()
     {
