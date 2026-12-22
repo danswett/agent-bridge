@@ -326,15 +326,18 @@ public sealed class HeadlessLauncherTests : IDisposable
     }
 
     // #8458 HmNTu: a retried resume past ResumeWait whose keeper could not be ended spawns no other keeper while that one still runs.
-    [Fact]
-    public async Task A_timed_out_resume_whose_keeper_was_not_ended_is_not_resumed_again_until_it_exits()
+    // Hn7ed: nor one whose end was requested (TerminateProcess does not wait for the exit) while it has not exited yet.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_timed_out_resume_whose_keeper_was_not_ended_is_not_resumed_again_until_it_exits(bool endRequested)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var (key, session) = await Suspended(Open());
         var running = true;
         var before = spawned.Count;
         var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, alive: _ => Volatile.Read(ref running), terminate: _ => false)
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, alive: _ => Volatile.Read(ref running), terminate: _ => endRequested)
         { KeeperCheck = TimeSpan.FromMilliseconds(10), ResumeWait = TimeSpan.FromMilliseconds(100) });
 
         var why = await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));

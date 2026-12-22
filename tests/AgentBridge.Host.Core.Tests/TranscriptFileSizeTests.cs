@@ -187,6 +187,34 @@ public class TranscriptFileSizeTests
         Assert.NotEmpty(tracker.TranscriptAnchor);
     }
 
+    // #8458 Hn7dK: a reset whose anchor read failed, then a same-size rewrite before the next pass, is parsed again, never paired with the
+    // replacement's anchor while it keeps the first parse's Idle.
+    [Fact]
+    public void A_same_size_rewrite_after_an_anchorless_reset_is_parsed_again()
+    {
+        using var f = new Fixture();
+        const string id = "69696969-6969-4696-8696-696969696969";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        tracker.Update(discovered);
+        string[] idle = [Copilot.User("again", 7), Copilot.TurnStart(8), Copilot.TurnEnd(9)];
+        File.WriteAllText(path, "");
+        Fixture.Append(path, idle);
+        tracker.Tail!.AfterParse = () => throw new IOException("anchor read failed");
+        tracker.Update(discovered);
+        tracker.Tail.AfterParse = null;
+        var working = new[] { Copilot.User("again" + new string('x', idle[2].Length + 1), 7), Copilot.TurnStart(8) };
+        File.WriteAllText(path, "");
+        Fixture.Append(path, working);
+        Assert.Equal(new FileInfo(path).Length, idle.Sum(l => l.Length + 1));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(SessionStatus.Working, tracker.Update(discovered).Status);
+        var bytes = File.ReadAllBytes(path);
+        Assert.Equal(bytes[^tracker.TranscriptAnchor!.Length..], tracker.TranscriptAnchor);
+    }
+
     // Q8's P1 at dfb20a52, again on #8458's threads: a metadata event (session.start, session.resume) changes no status, so the default Idle it
     // dates is not the runtime's own idle. A cold start or a reset transcript that holds only metadata gives no consumed length.
     [Theory]
