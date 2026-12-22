@@ -19,6 +19,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
 
     // Each connected keeper's release as the host read it at registration (KeeperRegisterOp.PipeRelease); null when it could not be read.
     readonly ConcurrentDictionary<Guid, string?> releases = new();
+    // Q2 (#8622): each connection already sent keeper.end, forgotten when it closes; a reconnect is not ending.
+    readonly ConcurrentDictionary<Guid, IProtocolChannel> ending = new();
     readonly Lock gate = new();
 
     public void Registered(Guid request, IProtocolChannel channel) => Registered(request, channel, null);
@@ -45,6 +47,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
             lock (gate)
             {
                 if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); releases.TryRemove(request, out var _); }
+                ending.TryRemove(new(request, channel));
             }
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
@@ -127,6 +130,13 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
 
     public Task<bool> EndAsync(Guid request, CancellationToken ct) => SendAsync(request, KeeperServe.End, ct);
 
+    // Q2 (#8622): the launch's keeper is still connected and was never asked to end (by a person's end or a refresh), so a refresh may end and
+    // resume it. One that closed since, which forgets its ending mark, or that was asked to end, is not.
+    public bool Live(Guid request)
+    {
+        lock (gate) { return channels.TryGetValue(request, out var channel) && channel.IsOpen && !(ending.TryGetValue(request, out var asked) && ReferenceEquals(channel, asked)); }
+    }
+
     Task<bool> SendAsync(string session, string name, CancellationToken ct) =>
         launchOf(session) is { } request ? SendAsync(request, name, ct) : Task.FromResult(false);
 
@@ -135,6 +145,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     async Task<bool> SendAsync(Guid request, string name, CancellationToken ct)
     {
         if (!channels.TryGetValue(request, out var channel) || !channel.IsOpen) { return false; }
+        // Marked before the send: a refresh that claims right after a person's end never sees the keeper as not ending. A close forgets it.
+        if (name == KeeperServe.End) { lock (gate) { if (channels.TryGetValue(request, out var now) && ReferenceEquals(now, channel)) { ending[request] = channel; } } }
         // The connection can break between the open check and the send; that is the same as no keeper (the stop then terminates it).
         try { await channel.SendEventAsync(name, null, ct); }
         catch (Exception e) when (e is IOException or ObjectDisposedException) { return false; }

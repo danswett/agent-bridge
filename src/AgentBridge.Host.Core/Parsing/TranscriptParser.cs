@@ -21,7 +21,13 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         S.Reset();
         _record = null;
         _completePrefix = true;
+        QuestionsKnown = true;
     }
+
+    // Whether every question the agent may still be asking was parsed (HaVHz on #8643): a read that started past the
+    // transcript's start saw none asked before it, until a turn starts in what it parsed.
+    public bool QuestionsKnown { get; private set; } = true;
+    bool _skimming;
 
     void ILineSink.Record(TranscriptRecord record) => _record = record;
 
@@ -45,6 +51,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     public void Skim(ReadOnlyMemory<byte> line)
     {
         LoseProvenance();
+        QuestionsKnown = false;
         // Every turn mark (TurnMarks) is a skim marker, so a line that may start a turn is parsed.
         if (!SkimWants(line.Span)) { return; }
         using var doc = TryParse(line);
@@ -52,10 +59,11 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         {
             _line = line;
             _lineAt = Json.Time(d.RootElement, "timestamp");
+            _skimming = true;
             try { Count(d.RootElement); }
             // A backstop: text that still can't be read costs this record, never the session.
             catch (InvalidOperationException) { Unreadable(line.Span); }
-            finally { _line = default; _lineAt = null; }
+            finally { _line = default; _lineAt = null; _skimming = false; }
         }
         else { Unreadable(line.Span); }
     }
@@ -72,6 +80,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     {
         S.TurnId = RecordId;
         S.TurnStartedAt = S.TurnId is null ? null : _lineAt;
+        if (!_skimming) { QuestionsKnown = true; }
     }
 
     // What a record that may start a turn carries (Conversation.TurnMarks); null for an agent
@@ -90,12 +99,15 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     protected virtual void UnreadableTurn() => (S.TurnId, S.TurnStartedAt) = (null, null);
 
     // A line longer than the tail reads, of which only its start was seen: as history decides
-    // (HistoryReader.Examine), by that start alone.
-    void ILineSink.Dropped(ReadOnlySpan<byte> head) { LoseProvenance(); Unreadable(head); }
+    // (HistoryReader.Examine), by that start alone. Counted: the agent wrote it, so it was heard (HaVHU on #8643).
+    void ILineSink.Dropped(ReadOnlySpan<byte> head) { DroppedLines++; LoseProvenance(); Unreadable(head); }
+
+    internal int DroppedLines { get; private set; }
 
     void ILineSink.Skipped()
     {
         LoseProvenance();
+        QuestionsKnown = false;
         // The latest turn may have begun in the bytes never read: its id is not known, and the
         // last one the skim saw is not it.
         (S.TurnId, S.TurnStartedAt) = (null, null);
