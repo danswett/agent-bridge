@@ -119,7 +119,8 @@ internal sealed class DeliveryQueueStore
 
     // A host start's cache warm, outside every lane lock: the first open of each payload costs ~10 s per 2,000 files on a busy
     // machine, and the lane open that follows holds the lane's lock (which health and offers wait on) while it reads them all.
-    // Raw bytes only, never decrypted; any share mode, so a concurrent save, move or delete never fails on it.
+    // Raw bytes only, never decrypted; opened with ReadWrite|Delete sharing so it never blocks a concurrent save, move or delete,
+    // and a file held exclusively or unreadable is skipped.
     internal static void Prefetch(string profile, Func<bool> stop)
     {
         var folder = Path.Combine(profile, "delivery-queue");

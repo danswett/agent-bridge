@@ -700,6 +700,48 @@ public sealed partial class AgentLiteDeliveryTests
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
 
+    // #7358 review: a stop that lands after the warm's own check, as the first wake starts recovery, still keeps the lane closed
+    // and leaves no recovery probe behind to hold back the backlog for 30 s once the stop is called off.
+    [Fact]
+    public async Task A_stop_landing_as_the_first_wake_recovers_keeps_the_lane_closed_and_no_probe_behind()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-warm-gap-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using (var first = DurableComposition(f, folder))
+            { await f.Build(composition: first).DeliverAsync(Envelope("hi"), "hi", default); }
+            f.Status = SessionStatus.Idle;
+            DeliveryDispatchPump? pump = null;
+            var reads = 0;
+            var opened = false;
+            using var reopened = DurableComposition(f, folder, open: () =>
+            {
+                opened = true;
+                return new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), f.Log.Add, f.Clock);
+            }, enabled: () =>
+            {
+                // The first read is the warm's; the second is the open the first wake's recovery asks for.
+                if (++reads == 2) { pump!.BeginStop(); }
+                return true;
+            });
+            await using (pump = new DeliveryDispatchPump(reopened, f, f.Log.Add, startHeld: true))
+            {
+                pump.Start(background: true);
+                await pump.WhenIdleAsync();
+                Assert.True(reads >= 2);
+                Assert.False(opened);
+                Assert.Empty(f.Typed);
+                pump.AbortStop();
+                await pump.WhenIdleAsync();
+                Assert.True(opened);
+                Assert.Single(f.Typed);
+            }
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
     [Theory]
     [InlineData("before")]
     [InlineData("during")]

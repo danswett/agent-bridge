@@ -331,10 +331,13 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal string[] RecoverTargets()
     {
         if (recovery is null) { return []; }
+        long now;
+        long? previous;
         lock (sync)
         {
-            if (disposed) { return []; }
-            var now = Time.GetTimestamp();
+            if (disposed || !Accepting) { return []; }
+            now = Time.GetTimestamp();
+            previous = recoveryProbe;
             if (scheduler is null && recoveryProbe is { } at && Time.GetElapsedTime(at, now) < TimeSpan.FromSeconds(30))
             {
                 recoveryWake ??= Time.CreateTimer(_ => RecoverLater(), null,
@@ -349,7 +352,11 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
             lock (sync) { recoveryWake?.Dispose(); recoveryWake = null; }
             foreach (var target in RecoverTargets()) { Raise(Offered, target); }
         }
-        return Resolve().Scheduler?.PendingTargets() ?? [];
+        var resolved = Resolve();
+        // A stop that lands after the probe is stamped did not probe; leaving the stamp would hold the backlog 30 s after it is called off.
+        if (resolved.Status == LaneStatus.Stopped)
+        { lock (sync) { if (recoveryProbe == now) { recoveryProbe = previous; } } }
+        return resolved.Scheduler?.PendingTargets() ?? [];
     }
     internal bool Initialized { get { lock (sync) { return recovery is null || scheduler is not null || refusal is not null; } } }
 
