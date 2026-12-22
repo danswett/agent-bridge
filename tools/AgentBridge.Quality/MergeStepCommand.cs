@@ -30,13 +30,13 @@ static class MergeStepCommand
     const string Disable = "mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }";
     // Main as the snapshot names it (repository.main), creator included, so arm-check's own reading of the checkpoint judges it.
     internal const string Fresh = """query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { main: ref(qualifiedName: "refs/heads/main") { target { oid ... on Commit { status { context(name: "merge-rule-generation") { state description creator { login } } } } } } } }""";
-    const string Open = """
+    internal const string Open = """
         query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) {
           pullRequests(states: OPEN, baseRefName: "main", first: 50, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) { pageInfo { hasNextPage endCursor } nodes {
             number isDraft isCrossRepository autoMergeRequest { enabledAt }
             commits(last: 1) { nodes { commit { status { context(name: "merge-rule") { state description } } } } } } } } }
         """;
-    const string OpenJq = """.data.repository.pullRequests.nodes[] | select(.isCrossRepository | not) | select(.autoMergeRequest != null or ((.isDraft | not) and ((.commits.nodes[0].commit.status.context // {}) as $v | $v.state == "SUCCESS" or ($v.state == "FAILURE" and ($v.description // "" | test("^Stale: tested base [0-9]+\\.[0-9] h old \\(max [0-9]+(\\.[0-9]+)? h\\)$")))))) | .number""";
+    internal const string OpenJq = """.data.repository.pullRequests.nodes[] | select(.isCrossRepository | not) | select(.autoMergeRequest != null or ((.isDraft | not) and ((.commits.nodes[0].commit.status.context // {}) as $v | $v.state == "SUCCESS" or ($v.state == "FAILURE" and ($v.description // "" | test("^Stale: tested base [0-9]+\\.[0-9] h old \\(max [0-9]+(\\.[0-9]+)? h\\)$")))))) | .number""";
     // A run reads about 1 GraphQL point a page of 50 open pull requests and about 2 a candidate (its snapshot). Below this
     // many points left this hour it reads nothing, as merge-rule-sweep's floor does, so a busy hour can't spend the budget.
     internal const int MinRate = 500;
@@ -86,6 +86,51 @@ static class MergeStepCommand
     // FRESHNESS_REFRESH=on acts; otherwise it only says what it would refresh.
     internal const string StackBase = "query($owner: String!, $name: String!, $head: String!) { repository(owner: $owner, name: $name) { pullRequests(states: OPEN, baseRefName: $head, first: 1) { totalCount } } }";
 
+    static string Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : "";
+
+    // What one snapshot says: the pull request's id, whether it is armed, GitHub's merge state, arm-check's exit code and
+    // lines, its head, and main's commit and checkpoint generation as that snapshot read them.
+    internal sealed record Judged(string Id, bool Armed, string State, int Rc, string Said, string Oid, string Main, string Generation, JsonNode? Pull = null);
+
+    // One pull request's snapshot (a rename's previous path from REST) and main's arm-check on it, printed as "#pr verdict".
+    // Null when it can't be read. It changes nothing on GitHub; landing-plan reads its candidates through it too.
+    internal static Judged? Judge(Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh, string repository, string dir, string pr, TextWriter output,
+        Func<string, string?>? variable = null)
+    {
+        string[] repo = ["-F", "owner=" + repository.Split('/')[0], "-F", "name=" + repository.Split('/')[1]];
+        var read = gh(["api", "graphql", .. repo, "-F", "number=" + pr, "-F", "query=@" + Path.Combine(dir, "quality", "auto-arm-snapshot.graphql")]);
+        if (read.Exit != 0) return null;
+        JsonNode? snapshot;
+        try { snapshot = JsonNode.Parse(read.Out); }
+        catch (JsonException) { return null; }
+        var repositoryNode = snapshot?["data"]?["repository"];
+        var pull = repositoryNode?["pullRequest"];
+        if (pull?["files"]?["nodes"] is JsonArray files && files.Any(f => Text(f?["changeType"]) is "RENAMED" or "COPIED"))
+        {
+            var previous = gh(["api", "--paginate", $"repos/{repository}/pulls/{pr}/files?per_page=100", "--jq", ".[] | select(.previous_filename) | {(.filename): .previous_filename}"]);
+            if (previous.Exit != 0) return null;
+            foreach (var line in previous.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+                foreach (var (path, old) in JsonNode.Parse(line)!.AsObject())
+                    foreach (var file in files.Where(f => Text(f?["path"]) == path))
+                        file!["previousPath"] = Text(old);
+        }
+        var id = Text(pull?["id"]);
+        if (id.Length == 0) return null;
+        var snap = Path.GetTempFileName();
+        using var verdict = new StringWriter();
+        int rc;
+        try
+        {
+            File.WriteAllText(snap, snapshot!.ToJsonString());
+            rc = ArmCheckCommand.Run(["--pr-json", snap, "--repo", dir], verdict, variable);
+        }
+        finally { File.Delete(snap); }
+        var said = verdict.ToString().ReplaceLineEndings("\n").TrimEnd('\n');
+        output.WriteLine($"#{pr} {said}");
+        var target = repositoryNode?["main"]?["target"];
+        return new(id, pull!["autoMergeRequest"] is not null, Text(pull["mergeStateStatus"]), rc, said, Text(pull["headRefOid"]),
+            Text(target?["oid"]), Text(target?["status"]?["context"]?["description"]), pull);
+    }
     internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh,
         Func<string, string, string?> recompute, Func<string, string?>? variable = null, Func<bool>? cancelled = null)
     {
@@ -108,7 +153,6 @@ static class MergeStepCommand
         }
         string[] repo = ["-F", "owner=" + repository.Split('/')[0], "-F", "name=" + repository.Split('/')[1]];
         (int Exit, string Out, string Err) Gh(params string[] a) => gh(a);
-        static string Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : "";
         void Summary(string line)
         {
             if (options.TryGetValue("--summary", out var summary) && summary.Length > 0)
@@ -150,48 +194,9 @@ static class MergeStepCommand
             File.AppendAllText(outputs, $"merged={merged.ToJsonString()}\n" + string.Concat((merged.Count == 1 ? merged[0]!.AsObject() : []).Select(fact => $"{fact.Key}={fact.Value}\n")));
         return failed;
 
-        // One pull request: its snapshot (a rename's previous path from REST), main's arm-check on it, then the act.
-        bool One(string pr)
-        {
-            if (Judge(pr) is not var (repositoryNode, pull, id, rc, said)) return false;
-            output.WriteLine($"#{pr} {said}");
-            var target = repositoryNode?["main"]?["target"];
-            return Act(pr, id, pull["autoMergeRequest"] is not null, Text(pull["mergeStateStatus"]), rc, said, Text(pull["headRefOid"]),
-                Text(target?["oid"]), Text(target?["status"]?["context"]?["description"])) && Refresh(pr, pull, said);
-        }
-
-        // The snapshot as read now and main's arm-check verdict on it, or null when either cannot be read.
-        (JsonNode? Repository, JsonNode Pull, string Id, int Rc, string Said)? Judge(string pr)
-        {
-            var read = Gh(["api", "graphql", .. repo, "-F", "number=" + pr, "-F", "query=@" + Path.Combine(dir, "quality", "auto-arm-snapshot.graphql")]);
-            if (read.Exit != 0) return null;
-            JsonNode? snapshot;
-            try { snapshot = JsonNode.Parse(read.Out); }
-            catch (JsonException) { return null; }
-            var repositoryNode = snapshot?["data"]?["repository"];
-            var pull = repositoryNode?["pullRequest"];
-            if (pull?["files"]?["nodes"] is JsonArray files && files.Any(f => Text(f?["changeType"]) is "RENAMED" or "COPIED"))
-            {
-                var previous = Gh("api", "--paginate", $"repos/{repository}/pulls/{pr}/files?per_page=100", "--jq", ".[] | select(.previous_filename) | {(.filename): .previous_filename}");
-                if (previous.Exit != 0) return null;
-                foreach (var line in previous.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-                    foreach (var (path, old) in JsonNode.Parse(line)!.AsObject())
-                        foreach (var file in files.Where(f => Text(f?["path"]) == path))
-                            file!["previousPath"] = Text(old);
-            }
-            var id = Text(pull?["id"]);
-            if (id.Length == 0) return null;
-            var snap = Path.GetTempFileName();
-            using var verdict = new StringWriter();
-            int rc;
-            try
-            {
-                File.WriteAllText(snap, snapshot!.ToJsonString());
-                rc = ArmCheckCommand.Run(["--pr-json", snap, "--repo", dir], verdict, variable);
-            }
-            finally { File.Delete(snap); }
-            return (repositoryNode, pull!, id, rc, verdict.ToString().ReplaceLineEndings("\n").TrimEnd('\n'));
-        }
+        // One pull request: its snapshot and main's arm-check on it (Judge), then the act and the D6 refresh.
+        bool One(string pr) => Judge(gh, repository, dir, pr, output, variable) is { } j
+            && Act(pr, j.Id, j.Armed, j.State, j.Rc, j.Said, j.Oid, j.Main, j.Generation) && Refresh(pr, j.Pull!, j.Said);
 
         // Only on arm-check's stale-only line. Failing to close is a failed run; closed and not reopened is an error naming it.
         static Match StaleOnly(string said) => Regex.Match(said, @"^arm: no reason=stale head=([0-9a-f]{40}) base=\S+ age-hours=([0-9]+\.[0-9]) run=[0-9]+$", RegexOptions.Multiline);
@@ -220,11 +225,11 @@ static class MergeStepCommand
             // before the close: arm-check must still refuse it only as stale at the judged head, and the guards and the
             // stack-base read must still pass. Residual: GitHub's close takes no expected head, so a change between this read
             // and the close is still closed.
-            var again = Judge(pr);
+            var again = Judge(gh, repository, dir, pr, TextWriter.Null, variable);
             var now = again?.Pull;
             var moved = now is null ? "it could not be read again" : Text(now["state"]) != "OPEN" ? "it is no longer open"
-                : Unsafe(now, head) ?? (StaleOnly(again!.Value.Said) is { Success: true } still && still.Groups[1].Value == head ? null
-                    : $"arm-check no longer refuses it only as stale ({again.Value.Said.Split('\n').LastOrDefault(l => l.StartsWith("arm: ", StringComparison.Ordinal)) ?? again.Value.Said.Split('\n')[^1]})") ?? Stacked(now);
+                : Unsafe(now, head) ?? (StaleOnly(again!.Said) is { Success: true } still && still.Groups[1].Value == head ? null
+                    : $"arm-check no longer refuses it only as stale ({again.Said.Split('\n').LastOrDefault(l => l.StartsWith("arm: ", StringComparison.Ordinal)) ?? again.Said.Split('\n')[^1]})") ?? Stacked(now);
             if (moved is not null || cancelled())
             {
                 output.WriteLine($"#{pr} not refreshed at {head}: {moved ?? "the run was cancelled"} (read again just before closing)");
