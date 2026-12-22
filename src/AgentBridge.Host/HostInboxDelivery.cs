@@ -57,7 +57,9 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     public async Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct)
     {
         var result = await AppendAsync(account(), request, peer, ct, first: false);
+        // Only mail still queued waits for the turn: an admitted one (an injected steer) or one being cancelled is not held behind it.
         return result is { Outcome: AnswerOutcome.Queued, Reason: { } reason } && reason.StartsWith(ReplyResult.InboxQueued, StringComparison.Ordinal) &&
+            reason is not (ReplyResult.InboxQueued + "provider-admitted" or ReplyResult.InboxQueued + "cancel-requested") &&
             Held(request.Id) is { } age ? result with { Reason = $"{reason}; held behind a turn running {(int)age.TotalMinutes} min" } : result;
     }
 
