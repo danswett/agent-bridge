@@ -527,11 +527,9 @@ public sealed class CopilotAcpAdapterTests
         public override long GetTimestamp() => Interlocked.Read(ref Now);
         public void Add(TimeSpan by) => Interlocked.Add(ref Now, by.Ticks);
     }
-    // A clock whose timers fire only when the test steps it past them.
     sealed class Stepped : TimeProvider
     {
-        readonly List<Armed> timers = [];
-        long now;
+        readonly List<Armed> timers = []; long now;
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public override long GetTimestamp() { lock (timers) { return now; } }
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) { var t = new Armed(this, () => callback(state)); t.Change(dueTime, period); return t; }
