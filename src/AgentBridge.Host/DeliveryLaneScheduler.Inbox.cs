@@ -1,3 +1,5 @@
+using AgentBridge.Protocol;
+
 namespace AgentBridge.Host;
 
 // Adoption hand-over, slice 2 (Chief S53, Dec 13; NATIVE #7244 section 4): once the session is inbox-owned and its legacy lane stopped, the
@@ -5,7 +7,8 @@ namespace AgentBridge.Host;
 // parked or a pending ring) settles or reconciles first: that is the one refusal, and the caller retries; `first` (the mailbox's hand-over)
 // runs under the same lock only after that check, so a refusal never follows anything moved. `admit` returns null once the inbox
 // holds the item, so it is then recorded "dropped" with reason "inbox" (its sender sees queued); a revoked item or one without its durable
-// payload stays, reported, never typed (the session's typing is retired).
+// payload stays, reported, never typed (the session's typing is retired); so does one whose stored payload is not the queued offer
+// (payload-mismatch), and agent words on damaged, unrepaired history (mailbox-damaged).
 internal sealed partial class DeliveryLaneScheduler
 {
     internal const string Inbox = "inbox";
@@ -25,7 +28,12 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 var id = Guid.Parse(queued.Header.Id);
                 if (fences.TryGetValue((session, queued.Header.Id), out var authority) && authority.Revoked()) { left.Add((id, "revoked")); continue; }
+                // Damaged, unrepaired history refuses agent words here as it refuses a fresh offer (a restart restores them unchecked).
+                if (journal.Refuses(session, queued.Header)) { left.Add((id, "mailbox-damaged")); continue; }
                 if (load(id) is not { } item || item.Request != id || item.Target != session) { left.Add((id, "payload-unavailable")); continue; }
+                // The stored payload must be this offer: its sender and words, not another item's under the same id.
+                if (item.Sender.From != queued.Header.From || DeliveryEnvelope.NormalizeBody(item.Body) != DeliveryEnvelope.NormalizeBody(queued.Body))
+                { left.Add((id, "payload-mismatch")); continue; }
                 if (admit(item) is { } refused) { left.Add((id, refused)); continue; }
                 Record(session, queued.Header, queued.Body, DeliveryState.Dropped, Inbox);
                 RemoveItem(session, queued.Header.Id);
