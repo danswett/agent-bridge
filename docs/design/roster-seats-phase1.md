@@ -23,7 +23,7 @@ partition). Rows:
 | RowKey | Holds |
 |---|---|
 | `F` | The account **fence**: `generation` (n64, only rises), `killed` (bool) and `killEpochs` (per host device, the highest kill epoch applied from that host; each only rises). |
-| `S~<roleId>` | One seat: `roleClass`, `state`, `holderEpoch`, and the binding (`holderSessionId`, `activationId`, `hostDevice`, `expiresAt`) or none, and a pending binding (`pendingSessionId`, `pendingActivationId`, `pendingEpoch`, `pendingExpiresAt`, `pendingHostDevice`, `pendingQuiesced`) or none ([Succession](#succession)). |
+| `S~<roleId>` | One seat: `roleClass`, `state`, `holderEpoch`, and the binding (`holderSessionId`, `activationId`, `hostDevice`, `expiresAt`) or none, and a pending binding (`pendingSessionId`, `pendingActivationId`, `pendingEpoch`, `pendingExpiresAt`, `pendingHostDevice`, `pendingQuiesced`, `pendingEnded`: its host confirmed that binding ended) or none ([Succession](#succession)). |
 | `C~<roleClass>~<subject key>` | One custody record: `subject`, `roleId`, `state`, `revision`, `expiresAt`. |
 
 **Every mutation is one transaction that also rewrites `F` with `If-Match` on the `F` ETag read
@@ -155,7 +155,8 @@ or `{kind: lane, namespace, key}`, exactly those members.
 | `seat-open` | Person device (`PersonKinds`) or host (owner, Dec 12: hosts open catalog seats at launch) | `roleId`, `roleClass` |
 | `seat-close` | Person device | `roleId`, `final` (boolean) |
 | `seat-unkill` | Person device | none |
-| `seat-quiesce`, `seat-vacate` | Person device | `roleId` ([Succession](#succession)) |
+| `seat-quiesce` | Person device | `roleId` ([Succession](#succession)) |
+| `seat-vacate` | Person device | `roleId`, and the quiescing binding's `epoch`, `holderSessionId`, `activationId` ([Succession](#succession)) |
 
 Device kind is the connection's; where the account's signed device roster is enforced, it must
 also match the device's signed kind. A `seat-result` carries `error`: null on success, or a code
