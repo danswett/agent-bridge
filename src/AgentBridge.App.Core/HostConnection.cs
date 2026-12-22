@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBridge.App.Core.FleetView;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -104,6 +105,9 @@ public sealed class HostConnection : IAsyncDisposable
     // as sent. They come only to the channels in a flow, and are not kept here: a code is the
     // sheet's for as long as it is open, and no one else's.
     public event Action<string, JsonElement>? AgentSignIn;
+    // Raised on the UI thread: a load.update on the channel followed now, to whoever subscribed (FleetLoadWatch).
+    // With its seq on the connection, to order it against a subscribe's answer (CallOrderedAsync).
+    public event Action<MachineLoad, long>? LoadUpdated;
 
     public bool Can(string capability) => Capabilities.Contains(capability);
 
@@ -204,6 +208,15 @@ public sealed class HostConnection : IAsyncDisposable
         if (onlyTo is not null && now.Instance != onlyTo) { throw new HostRestartedException(); }
         instance = now.Instance;
         return now.Channel.CallAsync(op, data, timeout, ct, progress);
+    }
+
+    // The same, with where the answer came among the connection's events (EventsBefore: those numbered above it came after it), so
+    // which of an answer and an event is newer is the wire's order, not the order the UI thread runs their posts in (#7768).
+    public Task<(JsonElement Result, long EventsBefore)> CallOrderedAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default)
+    {
+        var now = Volatile.Read(ref current);
+        if (now is null || !now.Channel.IsOpen) { throw new HostNotRunningException($"not connected to the {Product.HostName}"); }
+        return now.Channel.CallOrderedAsync(op, data, timeout, ct);
     }
 
     // A line for the app's log (the one this connection was given), for what the app measures of
@@ -632,6 +645,8 @@ public sealed class HostConnection : IAsyncDisposable
             Sessions.AbandonSnapshot(ch, at);
             Gapped?.Invoke();
         });
+        // B2 (#7697): a launch.options.changed may be among what was dropped.
+        ui.Post(LaunchOptionsCache.Gap);
         gaps.Release();
     }
 
@@ -784,6 +799,12 @@ public sealed class HostConnection : IAsyncDisposable
                     PostSessions(ch, () => Sessions.EndSnapshot(synced.DiscoveryHeld, ch, seq, synced.Revision, synced.Live));
                     break;
                 }
+            case LaunchProtocol.OptionsChanged:
+                {
+                    var changed = Received.Read<LaunchOptionsChanged>(ev.Data);
+                    ui.Post(() => LaunchOptionsCache.Notice(changed.Version));
+                    break;
+                }
             case Events.DiscoveryChanged:
                 {
                     var d = Received.Read<DiscoveryChanged>(ev.Data);
@@ -795,6 +816,13 @@ public sealed class HostConnection : IAsyncDisposable
                     var name = ev.Name;
                     var data = ev.Data.Clone();
                     PostSessions(ch, () => AgentSignIn?.Invoke(name, data));
+                    break;
+                }
+            case FleetLoadWatch.UpdateEvent:
+                {
+                    var load = Received.Read<MachineLoad>(ev.Data);
+                    var seq = ev.Seq;
+                    PostSessions(ch, () => LoadUpdated?.Invoke(load, seq));
                     break;
                 }
             case UsageProtocol.Update:
@@ -823,11 +851,14 @@ public sealed class HostConnection : IAsyncDisposable
         }
     }
 
+    // B2 (#7697): this host's launch.options as last read, shared by the Launch page.
+    public LaunchOptionsCache LaunchOptionsCache { get; } = new();
+
     void SetState(LinkState state, string? detail)
     {
         State = state;
         StateDetail = detail;
-        if (state != LinkState.Connected) { Hello = null; }
+        if (state != LinkState.Connected) { Hello = null; LaunchOptionsCache.Lost(); }
         Changed?.Invoke();
     }
 
