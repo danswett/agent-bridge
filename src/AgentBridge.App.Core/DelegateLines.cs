@@ -134,8 +134,9 @@ public sealed class DelegateLines : Observable
             var (age, tip) = ($"· {Words.Duration(at, now)}", $"Started {Clock(at)}");
             // Keyed by the batch, not by who is left in it, so it stays in place as they leave. One
             // that became shared as another started was its first delegate's own line: that is kept.
-            if (waiting.Count == 1) { Event(batch.Count > 1 ? $"b|{batch[0].Id}" : $"d|{waiting[0].Id}", null, null, DelegateLabel.SaysDelegate(NameOf(waiting[0])) ? "Started" : "Started delegate", waiting, age, tip, at); }
-            else { Event($"b|{batch[0].Id}", ReferenceEquals(waiting[0], batch[0]) ? $"d|{batch[0].Id}" : null, null, waiting.Count == 2 ? "Started" : $"Started {waiting.Count} delegates:", waiting, age, tip, at); }
+            var was = ReferenceEquals(waiting[0], batch[0]) ? $"d|{batch[0].Id}" : null;
+            if (waiting.Count == 1) { Event(batch.Count > 1 ? $"b|{batch[0].Id}" : $"d|{waiting[0].Id}", batch.Count > 1 ? was : null, null, DelegateLabel.SaysDelegate(NameOf(waiting[0])) ? "Started" : "Started delegate", waiting, age, tip, at); }
+            else { Event($"b|{batch[0].Id}", was, null, waiting.Count == 2 ? "Started" : $"Started {waiting.Count} delegates:", waiting, age, tip, at); }
         }
         // One that reported back here with no start time the host knows, or that started before
         // this gap: its report alone.
