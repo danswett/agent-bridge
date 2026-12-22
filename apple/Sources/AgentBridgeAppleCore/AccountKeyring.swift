@@ -200,6 +200,8 @@ public actor AccountKeyring {
     private let device: NoiseKeyPair
     private let account: String
     private let store: any AccountKeyStore
+    /// This device's own keywrap is known to be on the relay (§4 recovery); checked once per keyring.
+    private var selfWrapped = false
 
     public init(records: any AccountRecords, device: NoiseKeyPair, account: String, store: any AccountKeyStore) {
         (self.records, self.device, self.account, self.store) = (records, device, account, store)
@@ -216,8 +218,15 @@ public actor AccountKeyring {
         let hash = try AccountKeyP1.manifestHash(manifest), me = device.deviceID
         let known = manifest.holders.contains(me) || manifest.pending.contains { $0.id == me }
         var key = try await kept(manifest)
-        if key == nil, known { key = try await unwrap(manifest, hash: hash) }
+        if key == nil, known {
+            switch try await unwrap(manifest, hash: hash) {
+            case .key(let unwrapped): key = unwrapped; selfWrapped = true
+            case .refused(let error): return .unavailable(error)
+            case .missing: break
+            }
+        }
         guard let key else { if !known { try await ask(manifest, version: got.version) }; return .waiting }
+        if manifest.holders.contains(me), !selfWrapped { try await repairSelfWrap(manifest, hash: hash, key: key) }
         if manifest.holders.contains(me), !manifest.pending.isEmpty || manifest.dropped > 0 { try await serve(manifest, version: got.version, hash: hash, key: key) }
         return .ready(epochKey: key, epoch: manifest.epoch)
     }
@@ -237,13 +246,25 @@ public actor AccountKeyring {
         AccountKeyWrapContext(key: keyContext(manifest.epoch), recipient: id, add: AccountKeyP1.addHash(point), manifestHash: hash)
     }
 
-    private func unwrap(_ manifest: AccountKeyManifest, hash: String) async throws -> Data? {
+    private enum Unwrapped { case key(Data), refused(String), missing }
+
+    /// A relay refusal is the caller's to report; a missing or unusable wrap only means none yet.
+    private func unwrap(_ manifest: AccountKeyManifest, hash: String) async throws -> Unwrapped {
         let wrap = try await records.recordGet(kind: "keywrap", id: device.deviceID)
+        if let error = wrap.error, error != "not-found" { return .refused(error) }
         guard wrap.error == nil, let body = wrap.body, body.count == AccountKey.wrapSize,
-              let commitment = BridgeBase64URL.decode(manifest.commitment) else { return nil }
+              let commitment = BridgeBase64URL.decode(manifest.commitment) else { return .missing }
         let context = wrapContext(manifest, id: device.deviceID, point: device.publicKey, hash: hash)
-        guard let key = try? AccountKey.unwrap(device: device, context: context, sealed: body, expectedCommitment: commitment) else { return nil }
-        try await store.put(AccountKey.raw(manifest.epoch, 16) + key, name: AccountKeyP1.storeName(account)); return key
+        guard let key = try? AccountKey.unwrap(device: device, context: context, sealed: body, expectedCommitment: commitment) else { return .missing }
+        try await store.put(AccountKey.raw(manifest.epoch, 16) + key, name: AccountKeyP1.storeName(account)); return .key(key)
+    }
+
+    /// A holder whose own wrap is missing (its creation-time write failed) writes it; a refused read retries next pass.
+    private func repairSelfWrap(_ manifest: AccountKeyManifest, hash: String, key: Data) async throws {
+        let current = try await records.recordGet(kind: "keywrap", id: device.deviceID)
+        if current.error == nil { selfWrapped = true; return }
+        guard current.error == "not-found" else { return }
+        selfWrapped = try await wrapTo(manifest, hash: hash, key: key, id: device.deviceID, point: device.publicKey)
     }
 
     private func create() async throws -> AccountKeyringPull {
@@ -256,8 +277,8 @@ public actor AccountKeyring {
         if put.error == "conflict" { return try await pull() }
         if let error = put.error { return .unavailable(error) }
         try await store.put(rawEpoch + key, name: AccountKeyP1.storeName(account))
-        // Its own wrap (§4), so it can recover the key if this device's storage is cleared.
-        _ = try? await wrapTo(manifest, hash: AccountKeyP1.manifestHash(manifest), key: key, id: device.deviceID, point: device.publicKey)
+        // Its own wrap (§4), so it can recover the key if this device's storage is cleared; a failure is repaired on a later pull.
+        selfWrapped = (try? await wrapTo(manifest, hash: AccountKeyP1.manifestHash(manifest), key: key, id: device.deviceID, point: device.publicKey)) == true
         return .ready(epochKey: key, epoch: epoch)
     }
 

@@ -6,10 +6,12 @@ import Testing
 private actor MemoryRecords: AccountRecords {
     private var rows: [String: (version: Int64, body: Data)]
     private let refusal: String?
+    private var keywrapRefusal: String?
     init(_ rows: [String: (version: Int64, body: Data)] = [:], refusal: String? = nil) { (self.rows, self.refusal) = (rows, refusal) }
 
     func recordGet(kind: String, id: String) -> AccountRecordResult {
-        rows[kind + "/" + id].map { AccountRecordResult(error: refusal, version: $0.version, body: refusal == nil ? $0.body : nil) } ?? AccountRecordResult(error: refusal ?? "not-found", version: 0, body: nil)
+        if kind == "keywrap", let keywrapRefusal { return AccountRecordResult(error: keywrapRefusal, version: 0, body: nil) }
+        return rows[kind + "/" + id].map { AccountRecordResult(error: refusal, version: $0.version, body: refusal == nil ? $0.body : nil) } ?? AccountRecordResult(error: refusal ?? "not-found", version: 0, body: nil)
     }
 
     func recordPut(kind: String, id: String, expectedVersion: Int64, body: Data) -> AccountRecordResult {
@@ -19,6 +21,8 @@ private actor MemoryRecords: AccountRecords {
     }
 
     func body(_ key: String) -> Data? { rows[key]?.body }
+    func drop(_ key: String) { rows[key] = nil }
+    func refuseKeywraps(_ error: String?) { keywrapRefusal = error }
 }
 
 /// tests/fixtures/account-keyring-p1.json: rows pwa/js/account-keyring.js wrote for the public test scalars 3 and 2.
@@ -95,4 +99,22 @@ private func keyring(_ records: MemoryRecords, _ device: NoiseKeyPair, _ store: 
     #expect(await store.values[name] == nil && pending?.count == 2)
     #expect(try await keyring(MemoryRecords(refusal: "needs-device-approval"), NoiseKeyPair(), store).pull() == .unavailable("needs-device-approval"))
     #expect(await store.values.isEmpty)
+}
+
+@Test func aRefusedKeywrapReadIsUnavailableNotWaiting() async throws {
+    let records = P1.records(served: true), store = MemoryAccountKeyStore()
+    await records.refuseKeywraps("needs-device-approval")
+    #expect(try await keyring(records, P1.device(2), store).pull() == .unavailable("needs-device-approval"))
+    #expect(await store.values.isEmpty)
+    await records.refuseKeywraps(nil)
+    #expect(try await keyring(records, P1.device(2), store).pull() == P1.ready)
+}
+
+@Test func aHolderMissingItsOwnWrapWritesItSoAClearedStoreRecovers() async throws {
+    let records = P1.records(served: true), store = MemoryAccountKeyStore()
+    await store.put(P1.hex(P1.epoch) + P1.epochKey, name: AccountKeyP1.storeName(P1.account))
+    await records.drop("keywrap/\(P1.holder)")
+    #expect(try await keyring(records, P1.device(3), store).pull() == P1.ready)
+    #expect(await records.body("keywrap/\(P1.holder)") != nil)
+    #expect(try await keyring(records, P1.device(3)).pull() == P1.ready)
 }
