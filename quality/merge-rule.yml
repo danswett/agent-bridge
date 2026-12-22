@@ -79,6 +79,7 @@ size_cap:
     - { pr: 8610, head: 9998e05d7470d1ac35b81c61a46ec7b6b90b1a71, reason: "QL R11b Dec 22 size grant for the exact head: 410 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8593, head: 10553db6e71584908ddce1343f6e3ed8bf18a8b3, reason: "QL R11b Dec 22 size grant for the exact head: 520 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8196, head: 29b3eb86c00fbf7250001a77c8d70385fe697932, reason: "QL R11b Dec 22 size grant for the exact head: 666 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 7291, head: e943100871105cf03353f527112c8f486c5a25a0, reason: "QL R11b Dec 22 size grant for the exact head: 998 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
 
 # Who posts merge-rule, as GraphQL names it (without REST's "[bot]"): the merge-rule GitHub App
 # (docs/merge-rule-app.md, App ID 5607979), so the evaluator recognises its own earlier post and
