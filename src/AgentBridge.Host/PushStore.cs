@@ -240,10 +240,16 @@ public sealed class PushStore
     void SaveOrForget()
     {
         if (Save() || path is null) { return; }
-        try { File.Delete(path); }
+        try { File.Delete(path); return; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             log($"could not remove the other account's push subscriptions ({e.Message})");
+        }
+        // Held open without delete sharing: emptied in place, it loads as none.
+        try { using (new FileStream(path, FileMode.Truncate, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete)) { } }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log($"could not empty the other account's push subscriptions ({e.Message})");
         }
     }
 

@@ -693,8 +693,9 @@ async Task<int> ServeAsync(HostHandover handover)
     // A temporary fleet raise starts its 4 hours at the host's first read of it, and its lapse is recorded, with no launch needed (#2768).
     _ = LimitRaise.WatchAsync(identity.Folder, LimitRaise.ReadEvery, hostMeter.Time.For("LimitRaise"), agentAudit, Log, stop.Token);
     await using var phoneNotices = new PhoneNoticeRecorder(agentAudit, Log);
+    var pushPath = Path.Combine(identity.Folder, "push-subscriptions.json");
     await using var push = settings.Push
-        ? new PushNotifier(source, machine, PushStore.Load(Path.Combine(identity.Folder, "push-subscriptions.json"), identity.Account?.AccountId, Log), log: Log, trust: trustedPeers)
+        ? new PushNotifier(source, machine, PushStore.Load(pushPath, identity.Account?.AccountId, Log), log: Log, trust: trustedPeers)
         : null;
     if (push is not null)
     {
@@ -1293,12 +1294,13 @@ async Task<int> ServeAsync(HostHandover handover)
             // Before anything says the new account: other machines' readings kept for the one before
             // are never served under it, even while the relay reconnects.
             peerUsage?.Bind(result.AccountId);
-            // Native push requests begun under the account before are discarded, even on a return to it.
-            push?.AccountChanged(result.AccountId);
             // An enrollment attempt for the account before ends first; a Finish already writing completes before it.
             lock (enrollmentGate) { enrollment?.Dispose(); enrollment = null; }
             liveRoster.Clear();
             identity.Save(result);
+            // Only once the new account is saved: native push requests begun under the account
+            // before are discarded, even on a return to it, and its file is forgotten even with push off.
+            PushNotifier.AccountChanged(push, pushPath, result.AccountId, Log);
             File.WriteAllText(Path.Combine(identity.Folder, "relay.txt"), relay.ToString());
             signedInRelay = relay;
             PublishCredential();
@@ -1733,7 +1735,7 @@ async Task<int> ServeAsync(HostHandover handover)
                     samePcPin.AccountChanged(() =>
                     {
                         peerUsage?.Bind(identity.Account!.AccountId);
-                        push?.AccountChanged(identity.Account!.AccountId);
+                        PushNotifier.AccountChanged(push, pushPath, identity.Account!.AccountId, Log);
                         signedInRelay = SavedRelay(identity) ?? signedInRelay;
                         PublishCredential();
                         Log($"signed in as {identity.Account!.Login} by another process");

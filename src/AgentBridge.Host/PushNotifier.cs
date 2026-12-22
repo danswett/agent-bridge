@@ -177,6 +177,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     readonly SemaphoreSlim wake = new(0);
     IPushSender? sender;
     long accountGeneration;
+    // The account the host last signed in as (null until a sign-in while running).
+    string? signedIn;
     // A sender whose connection failed a push: nothing more is tried on it, and the next
     // Attach (a new connection) sends what it could not.
     IPushSender? broken;
@@ -347,8 +349,16 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     // was begun under the one in between, so a native request in flight is not saved.
     public void AccountChanged(string accountId)
     {
-        lock (gate) { Bind(accountId); }
+        lock (gate) { signedIn = accountId; Bind(accountId); }
         Signal();
+    }
+
+    // Program's account switch: the push file is kept to the new account even with push off,
+    // so a later start as the old account cannot bring its registrations back.
+    public static void AccountChanged(PushNotifier? push, string path, string accountId, Action<string>? log = null)
+    {
+        if (push is not null) { push.AccountChanged(accountId); }
+        else { _ = PushStore.Load(path, accountId, log); }
     }
 
     void Bind(string accountId)
@@ -369,6 +379,13 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     {
         lock (gate)
         {
+            // A connection that began before a sign-in still carries the account before: it
+            // never rebinds to it; the reconnect as the new account follows.
+            if (signedIn is not null && next.AccountId != signedIn)
+            {
+                log("ignored a relay connection for the account before the sign-in");
+                return;
+            }
             if (store.Account != next.AccountId) { Bind(next.AccountId); }
             sender = next;
             broken = null;
