@@ -80,6 +80,13 @@ size_cap:
     - { pr: 7747, head: 4e328a950e6d294fa12c8a718f7d6e039cb97c34, reason: "QL R11b Dec 22 size grant (sensitive; stacked on #7746, 320 WHOLE vs its base lane-ci/ci-cluster-2-prs), exact head only, void on growth" }
     - { pr: 7748, head: ab4d38f7cb6ea1d1e4b09fb4f259ab16c0b6361c, reason: "QL R11b Dec 22 size grant (sensitive; stacked on #7747, 477 WHOLE vs its base lane-ci/ci-cluster-3-classify), exact head only, void on growth" }
     - { pr: 8048, head: 2daa0e8eb4ecb95880fbb75c2edfc6d6574f86f4, reason: "QL R11b Dec 22 size grant (sensitive; stacked on #7748, 484 WHOLE vs its base lane-ci/ci-cluster-4-wire), exact head only, void on growth" }
+    - { pr: 9077, head: b886e37f384edb51c5f63dec8770bc81aae2d81d, reason: "QL R11b Dec 22 size grant for the exact head: 604 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 9076, head: 5ae555bc3310f57120e7e57e8132691ee79bf0ca, reason: "QL R12 Dec 22 size grant for the exact head: 574 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8306, head: 884ca71c9e0daaa3a1f8b5414cfcb18bb2bf0c11, reason: "Chief S56 Dec 22 size grant for the exact head: 628 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 7309, head: 97b24039483acbfd5ea4f05145d2ef39e17226fa, reason: "QL R11b Dec 22 size grant for the exact head: 601 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 9104, head: fba43b16892420d1de06423dd5e855bb9a417893, reason: "QL R11b Dec 22 size grant for the exact head: 528 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8257, head: b531241011c6e1fa2164c19965046610fb544457, reason: "Chief S56 Dec 22 size grant for the exact head: 1249 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 7291, head: 96246237468840bd31c5afe7746bf07a21317cda, reason: "Chief S56 Dec 22 size grant for the exact head: 1832 WHOLE sensitive (vs its stacked base), needs two-family security reads, exact head only, void on growth" }
 
 # Who posts merge-rule, as GraphQL names it (without REST's "[bot]"): the merge-rule GitHub App
 # (docs/merge-rule-app.md, App ID 5607979), so the evaluator recognises its own earlier post and
