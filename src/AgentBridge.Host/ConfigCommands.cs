@@ -29,7 +29,7 @@ public static class ConfigCommands
     [
         "permissions.remoteApproval", "permissions.trustedPeers", "permissions.remoteManage", "permissions.escapedApproval", "permissions.escapedApprovalDevices", "permissions.phoneSignIn", "push.enabled", "delivery.readOnly",
         "sessions.restoreOnStart", "fleet.share", "load.enabled",
-        "agents.fleetRoleLaunch", "agents.headless.copilot", "agents.headless.codex",
+        "agents.fleetRoleLaunch", "agents.headless.copilot", "agents.headless.codex", "agents.headless.cancelStuckTurns",
         "launch.enabled", "launch.hiddenConsole", "launch.defaultWorkspace", "launch.defaultAgent", "launch.permissions",
         "launch.worktrees.root", "launch.worktrees.limit", "launch.worktrees.idleHours",
         "launch.profiles", "launch.defaultProfile", "launch.resumeCount", "launch.remoteFolderTrust", "launch.remoteFolderTrustDevices",
@@ -117,7 +117,7 @@ public static class ConfigCommands
         output.WriteLine(File.Exists(path) ? File.ReadAllText(path) : "(no file: every setting is its default, and no workspace is approved)");
         var (settings, problem) = HostSettings.Load(Path.GetDirectoryName(path)!);
         if (problem is not null) { output.WriteLine(problem); }
-        foreach (var p in settings.SectionProblems) { output.WriteLine(p); }
+        foreach (var p in settings.SectionProblems.Concat(settings.Launch.RetentionWarnings)) { output.WriteLine(p); }
         output.WriteLine(settings.LoadStatus);
         return 0;
     }
@@ -206,7 +206,8 @@ public static class ConfigCommands
         }
         if (!Save(path, root, error)) { return 1; }
         output.WriteLine($"{(value is null ? "Unset" : "Set")} {key}." + (key.StartsWith("agentMessaging.", StringComparison.Ordinal) ? " It applies from the next message; no restart is needed."
-            : key is "agents.headless.copilot" or "agents.headless.codex" ? " It applies from the next launch; no restart is needed." : " Restart agent-bridge-host serve to apply it."));
+            : key is "agents.headless.copilot" or "agents.headless.codex" ? " It applies from the next launch; no restart is needed."
+            : key == "agents.headless.cancelStuckTurns" ? " It applies from the host's next check; no restart is needed." : " Restart agent-bridge-host serve to apply it."));
         return 0;
     }
 
