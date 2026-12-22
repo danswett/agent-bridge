@@ -3,8 +3,10 @@
 What every client (PWA, Windows, Apple) must do so a person's session order, pins and groups
 match on all their devices, and a role's successor session takes its predecessor's place.
 This page is the hand-off contract; it points at the normative specs rather than restating
-them. The PWA (`pwa/js/order-roam*.js`, `session-order.js`, `role-seats.js`) and Windows
-(`OrderRoaming.cs`, `SessionOrder.cs`) are the reference implementations.
+them. The PWA (`pwa/js/order-roam*.js`, `session-order.js`) is the reference implementation;
+Windows `SessionOrder.cs` keeps the local order that roaming builds on. Still in review, not in
+this tree: PWA role continuity `pwa/js/role-seats.js` (#8188) and Windows roaming
+`OrderRoaming.cs` (#8200 and the PRs stacked on it).
 
 **Change control.** The #759 owner owns this protocol. A client lane does not change a record
 kind, id, field, limit or merge rule on its own: propose the change on #759 first, and it
@@ -13,8 +15,12 @@ lands here, in the normative spec and in the vectors before any client ships it.
 ## 1. Records
 
 All records go through the relay's account records (`records.get`, `records.put`, CAS on
-`expectedVersion`; 0 means absent; a conflict returns the winner's version). The relay sees
-only ciphertext, size, version and time.
+`expectedVersion`; 0 means absent; a conflict returns the winner's version). The relay never
+sees what a sealed record holds: order, pins, groups, group names and session ids. It does see
+metadata: the account, each record's kind and id (including keywrap recipient ids), the whole
+`p1` manifest in plaintext (holder ids and pending public keys), the order header's epoch,
+writer, counter and predecessor, and sizes, versions, times and traffic patterns
+(account-key.md §5).
 
 | Kind | Id | Sealed | Spec |
 |---|---|---|---|
@@ -65,7 +71,8 @@ A successor session with the same role ID takes its predecessor's place, pin and
   `active`, a holder that is not a valid UUID, and a session said to hold two roles.
 - **Adoption.** The first time a session is seen holding a role: if the role has no row yet,
   the session's own row (place, pin, group) becomes the role's row; either way the session's
-  own row is then dropped and the session is shown at the role's row.
+  own row is then tombstoned (written to `x`, never just deleted locally, so an older copy from
+  another device cannot merge it back) and the session is shown at the role's row.
 - A role's pin counts as its current holder's pin for notification filters.
 - Re-read seats on connect and whenever the session list changes (upsert, remove, synced).
 - **Which ID.** `roleId` is the seat id: a UUID-shaped SHA-256 of the catalog role name
@@ -73,8 +80,8 @@ A successor session with the same role ID takes its predecessor's place, pin and
   changes only the holder and its epoch, never the id. Renaming the catalog role changes it.
   This is not a minted [role-ids.md](../design/role-ids.md) ID.
 - **If minted IDs replace seat ids.** Clients will then remap each role row once, old key to
-  new key. A new key that already has a row keeps it, and the old row is dropped. The mapping
-  will come from the relay; no client derives it.
+  new key. A new key that already has a row keeps it. Either way the old row is tombstoned, as
+  in adoption above. The mapping will come from the relay; no client derives it.
 - **Phase 2.** The seat source becomes person-approved succession. The row key does not change.
 
 ## 5. Per-account scope and consent
@@ -95,11 +102,17 @@ A successor session with the same role ID takes its predecessor's place, pin and
 Pull every 30 seconds while visible and on connect; push an edit after a 1 second debounce;
 merge before every put; on a CAS conflict, pull, merge and put again.
 
+Merging a pulled record and drawing it are separate steps. The merge happens at once; the
+visible list changes only when it is quiet: never under the pointer, during a drag or while a
+row menu is open (session-order-roaming.md §7). The merged record stays staged until then, also
+across a reconnect or reload, and is drawn as one batch.
+
 ## 7. Conformance
 
 - Vectors: [`vectors/order-records.json`](vectors/order-records.json) (seal, open, canonical
   form, limits, refusals) and [`vectors/account-key.json`](vectors/account-key.json). Every
   client must pass both.
-- Reference tests: PWA `order-roam-seal`, `record-seal`, `marker-record`, `account-keyring`,
-  `role-seats` and `session-order`; Windows `OrderRoamingTests`.
+- Reference tests: PWA `order-roam-seal`, `record-seal`, `marker-record`, `account-keyring`
+  and `session-order`. Pending with their PRs: PWA `role-seats` (#8188) and Windows
+  `OrderRoamingTests` (#8200).
 - A new client adds a test that A-to-B account switching uploads nothing of A's under B.

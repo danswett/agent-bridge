@@ -178,6 +178,8 @@ keying unkeyed rows of that list in drawn order (or re-keying it when keys disag
 and ended-session drops stay local. `write` only stages the merged record, and `applyBatch` folds
 it in and redraws: registered rows take their register's order in the slots they hold, and
 unregistered rows stay put. A move made while a record is staged wins the list it moves in.
+`staged` says a record still waits to draw, so an engine made after a reconnect or reload
+releases it too.
 
 A remote change never moves a row under the pointer, during a drag, or with a row menu open, and
 never while a row is grabbed (#1209). It applies as one batch when the pointer leaves the list or on
@@ -190,7 +192,8 @@ label leaves it out. While on, the PWA pulls on connect and every 30 s while vis
 1 s after the person's own edit (a roamed record never echoes back as a push). A pulled record is
 released only when the list reports itself quiet (`SessionListView.quiet`/`onQuiet`). The second
 line shows the §6 wording, and a relay that names no account is "Not fully synced". Turning the
-switch off or signing out forgets that account's key and floors on this device.
+switch off or signing out forgets that account's key and floors on this device, offline too: the
+relay account a local account last connected as is kept until it signs out.
 
 The order (rows, pins, groups, memberships and any staged record) and the switch are kept per
 account on a device, so another account signing in here starts from its own, empty if it has
