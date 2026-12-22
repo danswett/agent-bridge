@@ -87,10 +87,13 @@ public static class Transfers
     // over that connection only when what it holds is not fresh, all at once; one not answering by the deadline (on that clock) counts as failed. Its key is the one its
     // link's handshake proved, which signing checks (SignTransfer). One whose link is not up, proved no key or does not say it serves is asked over a
     // short channel of its own under the same deadline (Fleet.AskTransferAsync), as the PWA does (transferSourcesOf); one that cannot answer there counts as failed too.
-    public static async Task<TransferSources> FromCachesAsync(Fleet fleet, IReadOnlyList<(string HostId, Machine Machine)> machines, TimeSpan deadline, TimeProvider time)
+    // progress hears what has answered so far, each time one more machine with sessions answers before the last: a fresh cache at once,
+    // so one slow machine never holds back what is already known (Copilot review, #8837).
+    public static async Task<TransferSources> FromCachesAsync(Fleet fleet, IReadOnlyList<(string HostId, Machine Machine)> machines, TimeSpan deadline, TimeProvider time,
+        Action<IReadOnlyList<TransferSource>>? progress = null)
     {
         var missing = new List<(string, string)>();
-        var found = await Task.WhenAll(machines.Select(async p =>
+        var asks = machines.Select(async p =>
         {
             var h = p.Machine.Host;
             if (h.State != LinkState.Connected || h.Hello is null || !h.Can(TransferProtocol.ServeCapability) || fleet.TransferKey(p.HostId, h.PeerKey) is not { } key)
@@ -123,8 +126,15 @@ public static class Transfers
             }
             List<ResumableSession> resumable = [.. options.Resumable.Where(r => LaunchProtocol.Agents.Contains(r.Launcher))];
             return resumable.Count == 0 ? null : new TransferSource(p.HostId, p.Machine.Name, key, resumable);
-        }));
-        return new TransferSources([.. found.OfType<TransferSource>()], missing);
+        }).ToList();
+        List<TransferSource> Answered() => [.. asks.Where(a => a.IsCompletedSuccessfully).Select(a => a.Result).OfType<TransferSource>()];
+        var told = 0;
+        while (asks.Any(a => !a.IsCompleted))
+        {
+            if (Answered() is { Count: var n } so && n > told) { told = n; progress?.Invoke(so); }
+            await Task.WhenAny(asks.Where(a => !a.IsCompleted));
+        }
+        return new TransferSources(Answered(), missing);
     }
 
     // One machine asked over a short channel: null when it does not serve or has nothing resumable this app can launch. One whose

@@ -184,17 +184,23 @@ public sealed partial class LaunchViewModel : Observable
     // machine's among them (a source for any other), each other machine's link and their notices.
     string SourcesKey(Machine m) =>
         $"{main.Fleet?.Account}|{main.Fleet?.State}|{(m.IsLocal ? watchedLoopback : m)?.Host.State}|{TakesTransfers(m)}|{main.Fleet?.Presence}" +
-        $"|{string.Join(',', main.AllMachines.Where(o => !o.IsLocal).Select(o => $"{o.Key}:{o.Host.State}:{o.Offline}"))}|{watchedLoopback?.Host.State}|{sourceNotices}";
+        $"|{string.Join(',', main.AllMachines.Where(o => !o.IsLocal).Select(o => $"{o.Key}:{o.Host.State}:{o.Offline}"))}|{string.Join(',', RosterOnly().Select(o => o.HostId))}|{watchedLoopback?.Host.State}|{sourceNotices}";
 
     // Another machine's catalog changed (a session ended there), or its events gapped: what it hands on is read again.
     void OnSourceNotice() => ui.Post(() => { sourceNotices++; Rediscover(); });
 
     // The machines a session may be brought to m from (#7708): every other machine of the account, and this one, through its loopback
     // (as a transfer to this one goes), when m is another. One offline, or this one unlisted by the relay, goes in away: named, never unsaid.
+    // The relay's offline roster's machines with no connection kept (offline since before the app started, or gone Fleet.OfflineKeep):
+    // they cannot answer either, so they are named too, never left out quietly (Copilot review, #8837).
+    IEnumerable<(string HostId, string Name)> RosterOnly() =>
+        main.OfflineMachines.Where(o => o.Id != main.LocalMachineId && main.AllMachines.All(m => m.Key != o.Id)).Select(o => (o.Id, o.Name));
+
     List<(string HostId, Machine Machine)> SourcesFor(Fleet f, Machine m, List<(string HostId, string Name)> away)
     {
         List<(string, Machine)> list = [];
         foreach (var o in main.AllMachines.Where(o => !o.IsLocal && o != m)) { if (o.Offline) { away.Add((o.Key, o.Name)); } else { list.Add((o.Key, o)); } }
+        away.AddRange(RosterOnly());
         if (!m.IsLocal && main.LocalMachineId is { } id) { if (f.Presence.Split(',').Contains(id) && f.Loopback() is { } lb) { list.Add((id, lb)); } else { away.Add((id, main.Local.Name)); } }
         return list;
     }
@@ -594,7 +600,15 @@ public sealed partial class LaunchViewModel : Observable
                 from = SourcesFor(f, m, away);
                 takes.SetResult(TakesTransfers(m));
             });
-            if (await takes.Task) { got = await Transfers.FromCachesAsync(f, from, SourcesDeadline, main.Time); got = got with { Missing = [.. away, .. got.Missing] }; }
+            // What has answered is offered as it comes, before the slowest machine has (Copilot review, #8837): added to what the page
+            // already offers, never in place of it, as one still being asked may hold a session picked. The last answer replaces it.
+            void Partly(IReadOnlyList<TransferSource> so) => ui.Post(() =>
+            {
+                if (run != sourcesRun || load != loads || m != machine || !definitive || SourcesKey(m) != key) { return; }
+                sources = [.. so, .. sources.Where(s => so.All(x => x.HostId != s.HostId))];
+                if (options is not null) { Draw(); }
+            });
+            if (await takes.Task) { got = await Transfers.FromCachesAsync(f, from, SourcesDeadline, main.Time, Partly); got = got with { Missing = [.. away, .. got.Missing] }; }
         }
         ui.Post(() =>
         {

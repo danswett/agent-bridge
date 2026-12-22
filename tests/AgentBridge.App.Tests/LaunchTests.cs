@@ -1456,6 +1456,54 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.SourcesIncompleteText.Contains("Laptop"), "the laptop named");
     }
 
+    // Copilot review (#8837): a machine on the relay's offline roster with no connection kept (gone Fleet.OfflineKeep) is named, and a
+    // session picked on it stays picked rather than becoming "New session" without it having answered.
+    [Fact]
+    public async Task A_machine_let_go_from_the_offline_roster_is_named_and_a_session_picked_on_it_stays_picked()
+    {
+        await LaptopOnlineAsync();
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "the machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines.Single(x => x.Value == "remote-id"));
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered");
+        ui.Post(() => launch.Resume = launch.Resumes.Single(r => r.Value == $"@{LaptopId}/{Brought}"));
+
+        link.Known = [new AgentBridge.Transport.KnownMachine(LaptopId, "Laptop", "host", Make.T0)];
+        link.Always.Remove((LaptopId, "Laptop"));
+        link.Set(FleetState.Connected, ("remote-id", "Build server"));
+        clock.Advance(Fleet.OfflineKeep);
+        link.Set(FleetState.Connected, ("remote-id", "Build server"));
+        await Wait.UntilAsync(() => main.MachineOf(LaptopId) is null, "the laptop's connection let go");
+
+        await Wait.UntilAsync(() => launch.SourcesIncompleteText.Contains("Laptop"), "the laptop named");
+        Assert.Equal($"@{LaptopId}/{Brought}", launch.Resume!.Value);
+    }
+
+    // Copilot review (#8837): what has answered is offered while a slower machine is still being asked.
+    [Fact]
+    public async Task Sessions_one_machine_has_answered_are_offered_before_a_slower_one_answers()
+    {
+        var hold = Hold();
+        await LaptopOnlineAsync();
+        localHost.Capabilities.Add(TransferProtocol.ServeCapability);
+        localHost.On(LaunchProtocol.Options, _ => new LaunchOptions
+        {
+            Agents = [new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }],
+            Workspaces = [new LaunchWorkspace { Label = "here", Path = "/here" }],
+            Resumable = [new ResumableSession { Id = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a", Agent = AgentKind.Claude, Launcher = "claude", Title = "Here" }],
+            Defaults = new LaunchDefaults { Agent = "claude", Workspace = "here", Permissions = LaunchProtocol.Ask },
+        });
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith("@") && r.Label.StartsWith("Here \u00b7 on ")), "this machine's session offered");
+        Assert.False(launch.ShowSourcesIncomplete);
+        hold.SetResult();
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered too");
+    }
+
     // One that does not serve offers nothing, whatever its key: it answered, so it is not named as one that failed.
     [Fact]
     public async Task A_machine_asked_over_a_short_channel_that_does_not_serve_offers_nothing_even_with_no_key()
