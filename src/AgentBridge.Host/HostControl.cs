@@ -416,7 +416,8 @@ public sealed class HostControl
                     if (switching.ValueKind != JsonValueKind.Object || !switching.TryGetProperty("transaction", out var txn) || txn.ValueKind != JsonValueKind.String
                         || !switching.TryGetProperty("generation", out var gen) || gen.ValueKind != JsonValueKind.Number || !gen.TryGetInt64(out var generation))
                     {
-                        throw new ArgumentException($"{HostOps.Restart} for a switch needs its transaction and generation");
+                        log("not restarting for the switch: it has no transaction and generation");
+                        throw new InvalidOperationException($"switch-baseline-refused: {HostOps.Restart} for a switch needs its transaction and generation");
                     }
                     string? refused;
                     try { refused = options.SwitchBaseline is { } baseline ? baseline(txn.GetString()!, generation) : "this host cannot write a switch baseline"; }

@@ -62,7 +62,15 @@ static class SwitchBaseline
         if (file.Length is <= 0 or > 64 * 1024) { return "the pending switch cannot be read"; }
         try
         {
-            using var document = JsonDocument.Parse(File.ReadAllBytes(file.FullName), new() { AllowDuplicateProperties = false, MaxDepth = 16 });
+            byte[] bytes;
+            // Read without blocking recovery: sharing delete lets it still replace or clear the record (UpdateTransaction.Read).
+            using (var stream = new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+            {
+                if (stream.Length is <= 0 or > 64 * 1024) { return "the pending switch cannot be read"; }
+                bytes = new byte[stream.Length];
+                stream.ReadExactly(bytes);
+            }
+            using var document = JsonDocument.Parse(bytes, new() { AllowDuplicateProperties = false, MaxDepth = 16 });
             var record = document.RootElement;
             if (!(record.ValueKind == JsonValueKind.Object
                 && record.TryGetProperty("Transaction", out var id) && id.ValueKind == JsonValueKind.String && id.GetString() == transaction

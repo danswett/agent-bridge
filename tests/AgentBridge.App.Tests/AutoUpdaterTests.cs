@@ -266,34 +266,39 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(host.Sent(HostOps.Restart));
     }
 
-    // Owner, Dec 14 15:09: busy hosts still apply. A turn running, a question or an approval waiting never holds the heal
-    // (sessions re-attach after the restart), as they never hold an install between turns.
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_busy_host_is_healed_over_a_running_turn_a_question_and_an_approval()
+    public async Task It_waits_for_a_quiet_moment_a_turn_running_or_a_question_waiting_is_not_one()
     {
-        await StartOldHostAsync(false, AppRelease, OldHost, Make.Session("s1", SessionStatus.Working), Make.Session("s2", SessionStatus.Waiting),
-            Make.Session("s3") with { Status = SessionStatus.Idle, Question = Make.Approval() });
+        await StartOldHostAsync(false, AppRelease, OldHost, Make.Session("s1", SessionStatus.Working), Make.Session("s2", SessionStatus.Waiting));
 
+        await QuietTicksAsync(4);
+        Assert.Empty(host.Sent(HostOps.Restart));
+
+        await GoIdleAsync("s1");
+        await GoIdleAsync("s2");
         await QuietTicksAsync();
 
         Assert.Single(host.Sent(HostOps.Restart));
     }
 
-    // Only a snapshot not read in full holds it: whether a question waits cannot be told.
+    // A question or an approval waiting is not a quiet moment whatever its session's status says: the host carries it,
+    // and a restart would take it from the devices it is waiting on (the owner's "quiet", not only "no turn running").
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_host_whose_sessions_cannot_be_read_in_full_is_not_healed_yet()
+    public async Task A_question_or_an_approval_waiting_is_not_a_quiet_moment_even_with_no_turn_running()
     {
-        await StartOldHostAsync(false, AppRelease, OldHost, Make.Session("s1", SessionStatus.Working));
-        var unreadable = JsonSerializer.SerializeToNode(Make.Session("s1", SessionStatus.Working), ProtocolJson.Options)!.AsObject();
-        unreadable["status"] = 3;
-        await host.SendAsync(Events.SessionUpsert, unreadable);
-        await Wait.UntilAsync(() => connection.Sessions.Unsure, "the session read past its status");
+        await StartOldHostAsync(false, AppRelease, OldHost, Make.Session("s1") with { Status = SessionStatus.Idle, Question = Make.Approval() });
 
         await QuietTicksAsync(4);
-
         Assert.Empty(host.Sent(HostOps.Restart));
+
+        await GoIdleAsync("s1");
+        // The session was idle already: wait for its question to be gone from what the app reads.
+        await Wait.UntilAsync(() => connection.Sessions.Get("s1")?.Question is null, "the question answered");
+        await QuietTicksAsync();
+
+        Assert.Single(host.Sent(HostOps.Restart));
     }
 
     [Theory]
