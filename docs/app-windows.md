@@ -1191,7 +1191,9 @@ controls consume that same contract; this extraction does not disable or remove 
     files, not only DLLs and executables. A scan timeout names Restart Manager and its deadline, never
     claiming a confirmed holder. Quit and each scan's deadline stop it between Restart Manager
     calls, so it neither bisects further nor names a file (unknown); a call already in flight
-    finishes on its own thread holding the scan, so scans never overlap. The first start after an
+    finishes on its own thread, but the deadline gives the scan lock back, so the next scan can
+    start while that native call is still finishing (#2866). A scan waits for one in progress only
+    until its own deadline, then reports unknown. The first start after an
     update that did not take names holders within the same two-minute budget.
     Waiting carries no Installing credit; a confirmed holder that persists
     keeps the old install intact with recovery text and the existing 10/20/40/60-minute backoff.
