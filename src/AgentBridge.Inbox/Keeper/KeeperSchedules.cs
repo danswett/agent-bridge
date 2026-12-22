@@ -25,6 +25,7 @@ public sealed class KeeperSchedules
     readonly CancellationTokenSource abort = new();
     int started;
     int reloading;
+    int requested;
 
     // After CompleteAsync a notice is dropped: the runtime that raised it has already stopped.
     public void Post(ScheduleNotice notice) => pending.Writer.TryWrite(notice);
@@ -43,21 +44,30 @@ public sealed class KeeperSchedules
 
     // N1d (§11.3): a cancel (InboxStore.CancelSchedule) leaves the session marked for a reload. This reloads it once no turn runs (reload is
     // null while one does, so a cancel waits for the turn) and re-arms the ledger's rest in the reloaded runtime, which clears the mark. One
-    // at a time; false when nothing was pending.
+    // at a time; false when nothing was pending. #8312 HdaKL: a wake that finds one running leaves a request, which the running one checks
+    // after each reload (and again once it lets go), so a cancel marked while it re-arms is still reloaded.
     public async Task<bool> ReloadIfPendingAsync(string session, Func<CancellationToken, Task<Guid?>> reload, Func<Func<string>, string?> arm,
         Func<DateTimeOffset> now, TimeSpan poll, CancellationToken ct)
     {
-        if (Interlocked.Exchange(ref reloading, 1) == 1) { return false; }
-        try
+        Volatile.Write(ref requested, 1);
+        var reloaded = false;
+        while (Volatile.Read(ref requested) == 1 && Interlocked.Exchange(ref reloading, 1) == 0)
         {
-            var marked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!pending.Writer.TryWrite(new Pending(session, marked)) || !await marked.Task.WaitAsync(ct)) { return false; }
-            Guid? epoch;
-            while ((epoch = await reload(ct)) is null) { await Task.Delay(poll, ct); }
-            await RearmAsync(session, epoch.Value, now(), arm).WaitAsync(ct);
-            return true;
+            try
+            {
+                while (Interlocked.Exchange(ref requested, 0) == 1)
+                {
+                    var marked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    if (!pending.Writer.TryWrite(new Pending(session, marked)) || !await marked.Task.WaitAsync(ct)) { continue; }
+                    Guid? epoch;
+                    while ((epoch = await reload(ct)) is null) { await Task.Delay(poll, ct); }
+                    await RearmAsync(session, epoch.Value, now(), arm).WaitAsync(ct);
+                    reloaded = true;
+                }
+            }
+            finally { Volatile.Write(ref reloading, 0); }
         }
-        finally { Volatile.Write(ref reloading, 0); }
+        return reloaded;
     }
 
     // #8303 GUsFm/HH_9i: an orderly stop. No more notices are taken, and every one already posted is written before this returns. Only a
