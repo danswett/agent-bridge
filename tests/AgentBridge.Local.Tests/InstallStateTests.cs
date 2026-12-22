@@ -137,6 +137,17 @@ public sealed class InstallStateTests : IDisposable
         var two = Written(one, one with { Pending = V2, Generation = -50 });
         var three = Written(two, two with { Pending = null, Generation = 2 });
         Assert.Equal((1L, 2L, 3L), (one.Generation, two.Generation, three.Generation));
+        Assert.Equal(4L, Written(three, three with { Generation = long.MinValue }).Generation);
+    }
+
+    [Fact]
+    public void A_generation_that_cannot_rise_is_not_written_and_the_record_stays()
+    {
+        Written(null, new(V1));
+        Record(System.Text.RegularExpressions.Regex.Replace(System.IO.File.ReadAllText(File("state.json")), "\"Generation\":\\s*1", $"\"Generation\": {long.MaxValue}"));
+        var top = InstallStateFile.Read(root).State!;
+        Assert.Equal((null, "the generation cannot rise further"), InstallStateFile.Write(root, top, top with { Pending = V2 }));
+        Assert.Equal(top, InstallStateFile.Read(root).State);
     }
 
     [Fact]

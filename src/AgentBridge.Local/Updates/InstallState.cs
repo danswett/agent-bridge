@@ -207,7 +207,7 @@ public static partial class InstallStateFile
 
     // Writes the next record over the one the caller read: `expected` is that record, or null when the caller found
     // none it could use. Written is null, with the reason, when the record on disk is no longer that one or the write
-    // failed; nothing is thrown and the old record is whole, so the caller looks again. The generation rises by one.
+    // failed; nothing is thrown and the old record is whole, so the caller looks again. The generation rises by one; one that cannot is refused.
     // Members this release does not know are kept. beforeReplace runs with the new bytes durable and the old record
     // still in place (tests stop there).
     public static (InstallState? Written, string? Why) Write(string root, InstallState? expected, InstallState next, Action? beforeReplace = null)
@@ -222,7 +222,9 @@ public static partial class InstallStateFile
             if (writer is null) { return (null, "another writer holds the record"); }
             var disk = Read(root);
             if (expected is null ? disk.Read == StateRead.Ok : disk.State != expected) { return (null, "the record changed since it was read"); }
-            var written = next with { Generation = Math.Max(disk.State?.Generation ?? 0, next.Generation - 1) + 1 };
+            var floor = Math.Max(disk.State?.Generation ?? 0, next.Generation > 0 ? next.Generation - 1 : 0);
+            if (floor == long.MaxValue) { return (null, "the generation cannot rise further"); }
+            var written = next with { Generation = floor + 1 };
             var json = Kept(path);
             json["Current"] = Node(written.Current);
             json["Previous"] = Node(written.Previous);
