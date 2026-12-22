@@ -130,7 +130,10 @@ public sealed class AppUpdateViewModel : Observable
     // bar the person can close, with What's new.
     public string? UpdatedTo { get; private set; }
     public bool HasUpdated => UpdatedTo is not null;
-    public string UpdatedMessage => UpdatedTo is { } v ? $"Updated to version {v}." : "";
+    public string UpdatedMessage => UpdatedTo is { } v ? $"Updated to version {v}.{(Measured?.Invoke() is { } cost ? $" {cost}" : "")}" : "";
+    // #8398: what the update cost, measured (WindowSwitch.Said: "The host was away 7.4 s and the window was gone 3.2 s."),
+    // or null while nothing is known; the bar says the version alone then, as it always did.
+    public Func<string?>? Measured { get; set; }
     public Uri? ReleaseNotes => UpdatedTo is { } v ? ReleaseNotesFor(v) : null;
     public static Uri ReleaseNotesFor(string version) => new($"{AgentBridge.Host.Core.Updates.ReleaseDiscovery.Repository}/releases/tag/v{Uri.EscapeDataString(version)}");
 

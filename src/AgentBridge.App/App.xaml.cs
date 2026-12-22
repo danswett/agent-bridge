@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.App.Core.Feedback;
 using AgentBridge.Local;
@@ -379,7 +379,14 @@ public partial class App : Application
             updateQuitWait = ThreadPool.RegisterWaitForSingleObject(updateQuit, (_, _) => queue.TryEnqueue(AnswerUpdateQuit), null, Timeout.Infinite, executeOnlyOnce: false);
         }
 
-        if (!options.Background && !options.ToastActivated) { window.Activate(); }
+        // #8398: every return of the window measures itself, and says so in the log; not the demo's or a self-test's.
+        var windowSwitch = options.Demo || options.SelfTest is not null ? null : new WindowSwitch(manager.Layout.ProfileFolder, version, AppLog.Write);
+        Program.WindowClosing = windowSwitch is null ? null : cause => windowSwitch.Closing(cause, window?.IsOpen == true);
+        // Usable: once the UI thread has run down what showing the window queued.
+        void Usable() => window?.DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => windowSwitch?.Shown());
+        // An app started in the tray is usable when first opened: the tray, a second start's Show, a toast (Shown counts once).
+        window.Brought = Usable;
+        if (!options.Background && !options.ToastActivated) { window.Activate(); Usable(); }
         // Asked for now, though it runs after the setup: a Stop pressed meanwhile cancels it (StartAsync(stopsSeen)).
         var stopsSeen = manager.Stops;
         _ = StartupChores.RunAsync(setUp, options.Demo ? null : () => StartHostAsync(stopsSeen), AppLog.Write);
@@ -430,11 +437,17 @@ public partial class App : Application
             autoUpdater.StateChanged += () => ui.Post(appUpdate.Changed);
             updater.Changed += () => ui.Post(settings.UpdatesChanged);
             main.AppUpdate = appUpdate;
+            // The host's measured switch (#8398): its line once in this log too, and its number after "Updated to version X.".
+            // From this process's start: a switch that became ready while the app was starting is still one this app saw end.
+            var hostSwitch = new HostSwitchLine(AppLog.Write, new DateTimeOffset(System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime(), TimeSpan.Zero));
+            appUpdate.Measured = () => windowSwitch?.Said(connection.Status?.LastSwitch);
+            if (windowSwitch is not null) { windowSwitch.Changed = () => ui.Post(appUpdate.Changed); }
+            connection.Changed += () => { if (hostSwitch.Heard(connection.Status?.LastSwitch)) { appUpdate.Changed(); } };
             // How the update went (#1167): where the window was open for it, it opens again and says
             // so; an install that didn't take is said in the window either way, with Try again.
             if (announced is { } a)
             {
-                if (a.WindowOpen) { window.Activate(); }
+                if (a.WindowOpen) { window.Activate(); Usable(); }
                 if (a.WindowOpen || !a.Took) { appUpdate.Show(a); }
             }
             // One restart, with one state, whichever control starts it (Creative, 6676653935).
@@ -636,6 +649,7 @@ public partial class App : Application
         updateTimer?.Stop();
         // What was seen since the last tick's flush (SessionOrder.MarkSeen).
         main?.Order.Flush();
+        Program.WindowClosing?.Invoke("quit");
         window?.SavePlacement();
         // Quit while an update stops the host, or before it is applied: the host comes back now, not
         // at the next sign-in, and no update stops it from here on. (Killed instead, the app's next

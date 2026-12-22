@@ -147,6 +147,8 @@ public sealed class RunCompletionTests : IDisposable
             static class LifecycleGuard { public static string Refusal() => State.Agent ? AgentBridge.App.Core.LifecycleGuard.Refusal("run-completion") : null; }
             static class Program {
                 public static RunMarker Marker = null!;
+                // #8398: the measured switch is told the window is going; the fragments only ever call it.
+                public static System.Action<string> WindowClosing = _ => { };
                 {{Methods("Program.cs", "CompleteRun", "EndingForUpdate")}}
             }
             static class AppLog { public static void Write(string text) { } }
