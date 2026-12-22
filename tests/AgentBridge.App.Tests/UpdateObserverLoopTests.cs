@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.Local;
+using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -405,6 +406,33 @@ public sealed class UpdateObserverLoopTests : IDisposable
 
         Assert.Null(new UpdateRequest(root).Take());
         Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
+    }
+
+    // A request past the size bound is consumed as damage before its contents are loaded, even when it would parse.
+    [Fact]
+    public void An_oversized_request_is_consumed_as_damage()
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(Asked());
+        File.WriteAllBytes(Path.Combine(root, UpdateRequest.FileName), [.. bytes, .. Enumerable.Repeat((byte)' ', 5000)]);
+
+        Assert.Null(new UpdateRequest(root).Take());
+        Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
+    }
+
+    // A request that cannot be claimed (held open) is unreadable for this look, not an escape, and waits for the next.
+    [WindowsFact("a rename of a file held open without delete sharing fails only on Windows")]
+    public async Task A_request_that_cannot_be_claimed_is_unreadable_and_kept_for_a_later_look()
+    {
+        new UpdateObserver(root).Ready(Me(), Me());
+        Directory.CreateDirectory(Path.Combine(root, Next.Slot.RelativePath));
+        new UpdateRequest(root).Write(Asked());
+
+        using (new FileStream(Path.Combine(root, UpdateRequest.FileName), FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Assert.Equal("unreadable", await Step());
+        }
+
+        Assert.Equal("admitted", await Step());
     }
 
     // A legacy restoration's mark counts: a generation at or under it is not newer.

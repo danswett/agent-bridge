@@ -120,8 +120,11 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
                 catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { return "unreadable"; }
                 if (admitted is not null) { return intents.Clear(held, admitted, adapters.HelperRunning) is null ? "intent-cleared" : "helper-admitted"; }
                 // Nothing in flight: a requester's helper may be admitted, its intent registered under this same hold
-                // (UpdateRequest). The request is consumed either way.
-                if (new UpdateRequest(root).Take() is { } request)
+                // (UpdateRequest). The request is consumed either way; one that can't be claimed now waits for a later look.
+                UpdateRequest.Request? request;
+                try { request = new UpdateRequest(root).Take(); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return "unreadable"; }
+                if (request is not null)
                 {
                     found = UpdateRequest.Admit(root, held, request, HelperProvenRunning, time) is { } refused ? $"request-refused: {refused}" : "admitted";
                 }
