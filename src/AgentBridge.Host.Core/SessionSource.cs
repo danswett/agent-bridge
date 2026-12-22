@@ -247,13 +247,14 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         return full is null ? null : full with { QueueDeferral = QueueDeferral?.Invoke(id) };
     }
 
-    // What a keeper's deaf check goes by (#8439 part 5): when the agent was last heard, whether it is asking, and whether its transcript's
-    // latest read succeeded (a failed read says nothing about the agent, so it neither starts nor clears a deaf episode), nor does
-    // one that parsed only a tail with no turn start in it, which may have missed a question still open (HaVHz).
+    // What a keeper's deaf check goes by (#8439 part 5): when the agent was last heard, whether it is asking, (#8646) whether a tool it
+    // called is still running, which writes nothing until it ends, and whether its transcript's latest read succeeded (a failed read says
+    // nothing about the agent, so it neither starts nor clears a deaf episode), nor does one that parsed only a tail with no turn start in
+    // it, which may have missed a question still open (HaVHz).
     // No event heard yet is null, never a shown change's time, which a touch can move (Copilot on #8643).
-    public (DateTimeOffset? LastEvent, bool Asking, bool Read)? Heard(string id)
+    public (DateTimeOffset? LastEvent, bool Asking, bool Tool, bool Read)? Heard(string id)
     {
-        lock (_gate) { return _entries.TryGetValue(id, out var e) ? (e.LastEvent, e.Full.Question is not null, e.TranscriptRead && e.QuestionsKnown) : null; }
+        lock (_gate) { return _entries.TryGetValue(id, out var e) ? (e.LastEvent, e.Full.Question is not null, e.Full.Activity.CurrentTool is { Status: ToolStatus.Running }, e.TranscriptRead && e.QuestionsKnown) : null; }
     }
 
     public long? StopSafetyGeneration

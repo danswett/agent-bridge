@@ -1045,7 +1045,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         IReadOnlyList<string> Tick()
         {
             for (var i = 0; i < 2; i++) { headless.Channels.Report(channels[i], KeeperChannelsTests.Turn(requests[i], "acp-turn-1", opened), now); }
-            return headless.KeepersChanged("1.0.1", _ => (heard, asking, true));
+            return headless.KeepersChanged("1.0.1", _ => (heard, asking, false, true));
         }
 
         Assert.Equal(2, Tick().Count);
@@ -1068,6 +1068,38 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.All(requests, r => Assert.True(Store()!.Launch(r)!.Registered));
     }
 
+    // #8646: a tool call running for DeafAfter writes nothing to the transcript, so its turn is not reported deaf; once it ends unheard, it is.
+    [Fact]
+    public async Task A_keeper_whose_agent_runs_one_long_tool_call_is_not_reported_deaf()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var now = DateTimeOffset.UtcNow;
+        var lines = new List<string>();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, clock: () => now, log: lines.Add)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        var request = (await Named(headless)).Key;
+        var session = Store()!.Launch(request)!.Session!;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(request, channel, "1.0.1");
+        var (heard, tool) = (now, true);
+        var opened = now.ToString("O");
+        IReadOnlyList<string> Tick()
+        {
+            headless.Channels.Report(channel, KeeperChannelsTests.Turn(request, "acp-turn-1", opened), now);
+            return headless.KeepersChanged("1.0.1", _ => (heard, false, tool, true));
+        }
+
+        Assert.Single(Tick());
+        now += HeadlessLauncher.DeafAfter + TimeSpan.FromMinutes(5);
+        Assert.Empty(Tick());
+        Assert.False(headless.KeeperOf(session)!.Value.Deaf);
+        Assert.DoesNotContain(lines, l => l.Contains("[keeper-deaf]", StringComparison.Ordinal));
+        tool = false;
+        Assert.Single(Tick());
+        Assert.True(headless.KeeperOf(session)!.Value.Deaf);
+    }
+
     // Copilot on #8643: silence counts only from when the turn opened, and a failed transcript read neither starts nor clears a deaf episode.
     [Fact]
     public async Task A_keeper_is_deaf_only_once_its_turn_and_its_agents_silence_are_both_old_and_its_transcript_was_read()
@@ -1086,7 +1118,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         bool Deaf()
         {
             headless.Channels.Report(channel, KeeperChannelsTests.Turn(request, "acp-turn-1", opened), now);
-            headless.KeepersChanged("1.0.1", _ => (heard, false, read));
+            headless.KeepersChanged("1.0.1", _ => (heard, false, false, read));
             return headless.KeeperOf(session)!.Value.Deaf;
         }
 
@@ -1119,7 +1151,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         bool Deaf()
         {
             headless.Channels.Report(channel, KeeperChannelsTests.Turn(request, "acp-turn-1", opened), now);
-            headless.KeepersChanged("1.0.1", _ => (null, false, true));
+            headless.KeepersChanged("1.0.1", _ => (null, false, false, true));
             return headless.KeeperOf(session)!.Value.Deaf;
         }
 
