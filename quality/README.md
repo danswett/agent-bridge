@@ -2232,7 +2232,8 @@ commit of `history`), each lowered to merge-rule's `size_cap` hard limit for the
 `sensitive_paths` match on a current or previous path, or merge-rule's security marks), unless
 both receipts are clean. Clean is matched positively (fail closed): state success, a description
 starting with the context's `auto_arm.receipt_prefixes` entry (only ever `gpt-` and `claude-sonnet-`),
-any version, then ` CLEAN FULL exact head`, and no `NOT CLEAN` or Opus in any case; Copilot never counts.
+any version and separator, then `CLEAN FULL`, with any sha it names (`@sha` or `at sha`) a prefix of the
+head, and no `NOT CLEAN`, Opus, DELTA, REMERGE, CARRY, PARTIAL or other qualifier in any case; Copilot never counts.
 A sensitive change over 400 still arms, with a warning. The
 native-clients lint red is merge-rule's checks' concern, not this command's. It arms nothing itself.
 

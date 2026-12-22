@@ -105,8 +105,9 @@ hold_labels: [hold, do-not-merge]
 
 # Mechanical arming's decision (agent-bridge-quality arm-check, quality/README.md): a pull request
 # with a closing reference arms only with this label. A receipt is clean only when its description
-# starts with its context's prefix, the model's version, then " CLEAN FULL exact head" (Quality's
-# format; Opus and Copilot never count); a sensitive change needs both. The prefixes may only restate
+# starts with its context's prefix, the model's version, then "CLEAN FULL" at the head (any sha
+# named must match it; a DELTA, PARTIAL or other qualified read, Opus and Copilot never count);
+# a sensitive change needs both. The prefixes may only restate
 # Quality's ruling below; any other value refuses to load.
 auto_arm:
   last_slice_label: last-slice

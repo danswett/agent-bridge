@@ -11,7 +11,8 @@ sealed class AutoArmConfig
 
     /// <summary>
     /// Each receipt context's model prefix: a receipt is clean only when its description starts with
-    /// it, then the model's version, then " CLEAN FULL exact head". Opus and Copilot never count.
+    /// it, then the model's version, then CLEAN and FULL (any ':' or ',' between), and any sha it names
+    /// is the head. DELTA, carry, remerge, partial or qualified reads, Opus and Copilot never count.
     /// </summary>
     public Dictionary<string, string> ReceiptPrefixes { get; set; } = new(StringComparer.Ordinal)
     {
@@ -31,10 +32,22 @@ sealed class AutoArmConfig
                 + $"{contexts[0]}: {Families[0]} and {contexts[1]}: {Families[1]}.");
     }
 
-    public bool Clean(StatusFact? receipt) => receipt is { State: "success", Description: { } text }
+    // Words that make a read less than a FULL read of the head, or not clean at all.
+    static readonly Regex Qualified = new(@"\b(NOT\s+CLEAN|opus|DELTA|REMERGE|CARRY|qualified|own|UNKNOWN|PARTIAL|excluded|permitted)\b",
+        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+    static readonly Regex Sha = new(@"\b[0-9a-f]{7,40}\b", RegexOptions.CultureInvariant);
+
+    // The receipt command's own carry across a plain merge of main (pipeline-rules row 147) names the old head.
+    static readonly Regex Carried = new(@"\s*\(carried from [0-9a-f]{7,40}\)\z", RegexOptions.CultureInvariant);
+
+    // A status sits on the head commit, so a receipt that names no sha is about the head; one that names a sha must name the head.
+    public bool Clean(StatusFact? receipt, string head) => receipt is { State: "success", Description: { } text }
         && ReceiptPrefixes.TryGetValue(receipt.Context, out var prefix)
-        && Regex.IsMatch(text, @"\A" + Regex.Escape(prefix) + @"\S+ CLEAN FULL exact head", RegexOptions.CultureInvariant)
-        && !text.Contains("NOT CLEAN", StringComparison.OrdinalIgnoreCase) && !text.Contains("opus", StringComparison.OrdinalIgnoreCase);
+        && Regex.Match(text, @"\A" + Regex.Escape(prefix) + @"[\w.\-]+[:,]?\s+CLEAN[:,]?\s+FULL\b(?<rest>.*)\z",
+            RegexOptions.CultureInvariant | RegexOptions.Singleline) is { Success: true } match
+        && Sha.Matches(Carried.Replace(match.Groups["rest"].Value, "")).All(s => head.StartsWith(s.Value, StringComparison.Ordinal))
+        && !Qualified.IsMatch(text);
 }
 
 static class ArmCheckCommand
@@ -260,11 +273,12 @@ static class ArmCheckCommand
         // AutoArmConfig.Clean), and no open thread is P1 (its first comment contains "P1").
         var receiptContexts = new[] { config.IndependentReview.Context, config.CopilotWaiver.SecondReview };
         var receipts = receiptContexts.Select(c => MergeRule.LatestReceipt(config, pr, c)).ToArray();
+        var at = head;
         // GraphQL shows only each context's newest status: one not from an allowed poster may hide
         // a failed receipt beneath it (merge-rule reads the REST history then), so it refuses here.
         if (MergeRuleCommand.ReceiptsHidden(config, pr))
             no.Add("incomplete a receipt context's newest status isn't an allowed poster's, so it may hide a failed receipt");
-        foreach (var receipt in receipts.OfType<StatusFact>().Where(r => !config.AutoArm.Clean(r)))
+        foreach (var receipt in receipts.OfType<StatusFact>().Where(r => !config.AutoArm.Clean(r, at)))
             no.Add($"receipt-not-clean {receipt.Context} is {receipt.State} on {head}: {receipt.Description}");
         if (threads.GetProperty("nodes").EnumerateArray().Any(t => !t.GetProperty("isResolved").GetBoolean()
             && t.GetProperty("comments").GetProperty("nodes").EnumerateArray().FirstOrDefault() is { ValueKind: JsonValueKind.Object } first
@@ -311,7 +325,7 @@ static class ArmCheckCommand
             warning = $"sensitive WHOLE={whole} is over the soft {soft}";
 
         // Guard 7: a sensitive change needs both receipts clean, each with its context's model prefix.
-        if (sensitive && !receipts.All(config.AutoArm.Clean))
+        if (sensitive && !receipts.All(r => config.AutoArm.Clean(r, at)))
             no.Add($"families a sensitive change needs both receipts clean on {head}: "
                 + string.Join(", ", config.AutoArm.ReceiptPrefixes.Select(p => $"{p.Key} {p.Value}*")));
         return no;
