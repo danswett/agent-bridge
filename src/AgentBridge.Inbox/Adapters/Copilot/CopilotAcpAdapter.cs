@@ -294,7 +294,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             var (value, current) = Offered(configId, wanted);
             if (current) { continue; }
             if (value is null) { Refused(configId, wanted, "acp:config-not-offered"); continue; }
-            using var bound = new CancellationTokenSource(ConfigureWithin, clock);
+            using var bound = new CancellationTokenSource(ConfigureWithin);
             try
             {
                 var answer = await acp.RequestAsync("session/set_config_option", new(id, configId, value), AcpJson.Default.AcpSetConfigOption, bound.Token);
