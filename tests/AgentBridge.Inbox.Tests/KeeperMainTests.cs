@@ -114,6 +114,13 @@ public sealed class KeeperMainTests
         Assert.Equal(copilot, KeeperArguments.Parse([.. copilot.ToArguments(), "--agent", "copilot"]));
     }
 
+    [Fact] // #8308 review: Effort, Mode and Context come after Agent and Plan, so a positional caller still picks the same agent
+    public void A_positional_agent_and_plan_keep_their_meaning()
+    {
+        var codex = new KeeperArguments(Request, Nonce, Cwd, AcpPermissions.AllowAll, null, null, KeeperArguments.Codex);
+        Assert.Equal((KeeperArguments.Codex, (string?)null), (codex.Agent, codex.Effort));
+    }
+
     static string[] Codex(string permissions, params string[] more) =>
         ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", permissions, "--agent", "codex", .. more];
 
