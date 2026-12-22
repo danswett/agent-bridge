@@ -171,4 +171,39 @@ public sealed partial class MailboxDeliveryTests
         revoked = false; // the account came back; `second` is unchanged
         Assert.False(rig.Mail.Readable(item, () => false));
     }
-}
+
+    // #8824 review: the session source can rebuild inherited authority before the new incarnation is advertised; until it is,
+    // the mail is held (never readable, never latched on an unknown incarnation), then judged on the advertised one.
+    [Fact]
+    public void Inherited_mail_is_held_while_the_live_incarnation_is_not_yet_known()
+    {
+        var resumed = new DoorbellTarget(S, 43, target.StartedAt + 1); DoorbellTarget? now = target; var revoked = false;
+        inherit = (_, _) => (() => true, () => revoked);
+        bound = _ => now;
+        var rig = Open();
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, durable: item).State);
+        current = false; doors.Close(target); now = null;
+        Assert.False(rig.Mail!.Readable(item, () => true));
+        revoked = true;
+        Assert.False(rig.Mail.Readable(item, () => true));
+        Assert.Equal("mailboxed", Assert.Single(rig.Journal.Mailbox(S)).State);
+        revoked = false; doors.Advertise(resumed); now = resumed;
+        Assert.True(rig.Mail.Readable(item, () => false));
+    }
+
+    // #8824 review: when a resume's inherited authority cannot be rebuilt, no doorbell is owed, not even to the filing
+    // incarnation whose proof is still retained (Known holds the mail meanwhile).
+    [Fact]
+    public void No_doorbell_is_owed_to_the_filing_incarnation_while_a_resumes_authority_is_unavailable()
+    {
+        var resumed = new DoorbellTarget(S, 43, target.StartedAt + 1); DoorbellTarget? now = target; var readable = true;
+        inherit = (_, _) => readable ? (() => true, () => false) : null;
+        bound = _ => now;
+        var rig = Open();
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, durable: item).State);
+        Assert.Equal(target, rig.Mail!.Owed(S));
+        now = resumed; readable = false; // the filing incarnation's proof is still retained
+        Assert.Null(rig.Mail.Owed(S));
+    }}

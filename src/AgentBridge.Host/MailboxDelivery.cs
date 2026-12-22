@@ -46,8 +46,9 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     {
         if (MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is not null) { return null; }
         var live = Current?.Invoke(e.Accepted.Session); // before the rebuild, so a relaunch racing it never inherits this latch
-        return Inherit?.Invoke(e, trust.TryGetValue(e.Id, out var held)) is { } r
-            ? (held is not null ? () => held() && r.Current() : r.Current, () => Latched(e.Id, live, r.Revoked)) : null;
+        return Inherit?.Invoke(e, trust.TryGetValue(e.Id, out var held)) is not { } r ? null
+            : Current is not null && live is null ? Held // #8824 review: rebuilt before its incarnation is advertised; held, never latched
+            : (held is not null ? () => held() && r.Current() : r.Current, () => Latched(e.Id, live, r.Revoked));
     }
     bool Latched(Guid id, DoorbellTarget? live, Func<bool> revoked)
     {
@@ -294,10 +295,12 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
 
     // The incarnation owed a doorbell, from the newest unread record (so it survives a restart): still proven, no ring pending
     // or parked (but `rung` allows the caller's own pending ring, for the fence at paste and Enter).
-    // #8824 Q17 P2: mail a newer incarnation inherits is owed to that one, not to the incarnation that filed it.
+    // #8824 Q17 P2: mail a newer incarnation inherits is owed to that one, not to the incarnation that filed it; and to
+    // neither while its inherited authority cannot be rebuilt (#8824 review: Known holds it meanwhile).
     internal DoorbellTarget? Owed(string session, bool rung = false) =>
         journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed") is { Accepted.Mailbox: { Pid: { } pid, StartedAt: { } start } } last
-            && (Successor(last) is { } now && Inherited(last) is not null ? now : new DoorbellTarget(session, pid, start)) is var target && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
+            && (Successor(last) is { } now ? Inherited(last) is null ? (DoorbellTarget?)null : now : new DoorbellTarget(session, pid, start)) is { } target
+            && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
     internal IEnumerable<string> Owing() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Owed(s) is not null).ToArray();
     // #5984: sessions with a due look (a proof window or reminder), so a replaced pump re-arms it.
     internal IEnumerable<string> Waking() =>
