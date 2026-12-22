@@ -48,7 +48,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // Turn-content session/update variants (prompt-turn#session-updates); command, mode, config, info and usage updates may come outside any turn.
     static readonly HashSet<string> TurnContent = ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"];
     // The session events a runtime turn is read from: assistant.turn_start opens one (a run has several model turns) and assistant.idle settles it.
-    static readonly AcpClientMeta Subscribed = new(new(["assistant.turn_start", "assistant.idle"], Interactive: false));
+    // session.idle and the subagent events are its background work (#8288 row 9).
+    static readonly AcpClientMeta Subscribed = new(new(["assistant.turn_start", "assistant.idle", "session.idle", "subagent.started", "subagent.completed",
+        "subagent.failed"], Interactive: false));
     // Only identity, progress and result outlive submission: the payload is dropped once its prompt write was attempted or it was withdrawn.
     sealed class Op(Guid id, string fingerprint, InboxPromptBody prompt)
     {
@@ -107,6 +109,15 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     sealed record RuntimeTurn(string Id, DateTimeOffset Since) { public readonly List<Op> Steered = []; }
     RuntimeTurn? runtime;
     long runs;
+    // #8288 row 9 (N9): background work the session still runs. `settling`: the main loop went idle (assistant.idle) but the session has not
+    // (session.idle defers while background agents or attached shells are in flight, CLI 1.0.129); `agents`: subagents started and not yet
+    // ended, by their parent tool call. session.idle clears both, so an end never seen is not waited on. It never holds a prompt.
+    bool settling;
+    readonly HashSet<string> agents = [];
+    int Background => Math.Max(agents.Count, settling ? 1 : 0);
+    // How much background work is running: nonzero from the loop's idle until the session's, or while a subagent runs. A "background" event
+    // says each change.
+    public int BackgroundWork { get { lock (gate) { return Background; } } }
     string? Live => (current ?? writing)?.Id ?? runtime?.Id; // under gate: the turn a question or tool call now belongs to
     bool early, quiesced, lost, retrying; // early: turn content arrived for `writing` before its write completed
     bool steering; // under gate: a steer is out (marked, written or awaiting its answer); no other is chosen until it settles
@@ -888,8 +899,23 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // starts while our prompt write is in flight is read as ours.
     void OnSessionEvent(JsonElement p)
     {
-        if (p.ValueKind != JsonValueKind.Object || p.TryGetProperty("agentId", out _)) { return; }
+        if (p.ValueKind != JsonValueKind.Object) { return; }
         var data = p.TryGetProperty("data", out var d) ? d : default;
+        var sub = p.TryGetProperty("agentId", out _);
+        lock (gate)
+        {
+            if (sessionId is null || Text(p, "sessionId") != sessionId || lost) { return; }
+            var before = Background;
+            switch (Text(p, "type"))
+            {
+                case "subagent.started" when Text(data, "toolCallId") is { } call && agents.Count < capacity: agents.Add(call); break;
+                case "subagent.completed" or "subagent.failed" when Text(data, "toolCallId") is { } call: agents.Remove(call); break;
+                case "assistant.idle" when !sub: settling = true; break;
+                case "session.idle" when !sub: settling = false; agents.Clear(); break;
+            }
+            if (Background != before) { Emit("background", null, null); }
+        }
+        if (sub) { return; }
         Asked[] orphaned;
         lock (gate)
         {
@@ -1032,6 +1058,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             foreach (var op in held.Where(o => o.Admission.Task.IsCompleted)) { op.Now.Reconciling = true; }
             Emit("unknown", current, null, turnId: runtime?.Id); // a runtime turn's end can no longer be seen either
             runtime = null;
+            settling = false; agents.Clear(); // nor can the end of its background work
             foreach (var q in questions.Values) { Retire(q.Question.Id, q.Turn); Emit("question-closed", null, null, q.Question.Id); } // no response can reach the agent any more
             questions.Clear();
             resolving.Clear(); // nor can its evidence: answered questions stay admitted, never resolved
