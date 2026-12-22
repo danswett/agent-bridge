@@ -119,9 +119,11 @@ static class GrowthSettle
         drawn == turns && !moving && Math.Abs(after - before) < 0.5;
 
     public static async Task<bool> Wait(Func<int?> drawn, int turns, Func<bool> moving, Func<double> offset,
-        Func<TimeSpan, Task> delay, TimeSpan step, TimeSpan timeout)
+        Func<TimeSpan, Task> delay, Func<TimeSpan> elapsed, TimeSpan step, TimeSpan timeout)
     {
-        for (var waited = TimeSpan.Zero; waited < timeout; waited += step)
+        // Elapsed time, not requested delays: a busy dispatcher resumes a step late, and counted steps would overrun the cap.
+        var deadline = elapsed() + timeout;
+        while (elapsed() < deadline)
         {
             var before = offset();
             await delay(step);

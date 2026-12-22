@@ -34,8 +34,10 @@ public sealed class GrowthSettleTests
             (480, true, 168815), (480, true, 168815), (500, true, 168815), (500, false, 169847), (500, false, 169847),
         };
         var at = 0;
+        var clock = TimeSpan.Zero;
         var settled = await GrowthSettle.Wait(() => steps[at].Drawn, 500, () => steps[at].Moving, () => steps[at].Offset,
-            _ => { at = Math.Min(at + 1, steps.Length - 1); return Task.CompletedTask; }, TimeSpan.FromMilliseconds(150), TimeSpan.FromSeconds(30));
+            step => { at = Math.Min(at + 1, steps.Length - 1); clock += step; return Task.CompletedTask; }, () => clock,
+            TimeSpan.FromMilliseconds(150), TimeSpan.FromSeconds(30));
         Assert.True(settled);
         Assert.Equal(169847, steps[at].Offset);
     }
@@ -43,10 +45,38 @@ public sealed class GrowthSettleTests
     [Fact]
     public async Task A_view_that_never_settles_reports_it_once_the_timeout_runs_out()
     {
-        var waited = 0;
+        var (waited, clock) = (0, TimeSpan.Zero);
         var settled = await GrowthSettle.Wait(() => 500, 500, () => true, () => 168815,
-            _ => { waited++; return Task.CompletedTask; }, TimeSpan.FromMilliseconds(150), TimeSpan.FromSeconds(3));
+            step => { waited++; clock += step; return Task.CompletedTask; }, () => clock, TimeSpan.FromMilliseconds(150), TimeSpan.FromSeconds(3));
         Assert.False(settled);
         Assert.Equal(20, waited);
+    }
+
+    // Review on #9314: a busy dispatcher resumes a 150 ms delay late, so counting requested delays ran 200 polls well past the cap.
+    [Fact]
+    public async Task The_timeout_is_elapsed_time_so_late_continuations_do_not_stretch_it()
+    {
+        var (waited, clock) = (0, TimeSpan.Zero);
+        var settled = await GrowthSettle.Wait(() => 500, 500, () => true, () => 168815,
+            _ => { waited++; clock += TimeSpan.FromSeconds(10); return Task.CompletedTask; }, () => clock,
+            TimeSpan.FromMilliseconds(150), TimeSpan.FromSeconds(30));
+        Assert.False(settled);
+        Assert.Equal(3, waited);
+    }
+
+    // Review on #9314: neither a scroll nor an anchor is under way while a reply's correction to the end, or the pass after a
+    // layout, waits in the dispatcher queue: the read could land before it.
+    [Theory, InlineData("reply"), InlineData("layout")]
+    public void The_view_is_moving_while_a_correction_of_ours_waits_its_turn(string queued)
+    {
+        var view = new SessionView();
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (299, 1000);
+        view.Moved(1000);
+        Assert.False(view.ConversationMoving, view.PinState());
+        if (queued == "reply") { view.ReplyForProbe(); } else { view.LayoutEventForProbe(); }
+        Assert.True(view.ConversationMoving, view.PinState());
+        view.DrainForProbe();
+        view.Moved(view.Scroller.ScrollableHeight);
+        Assert.False(view.ConversationMoving, view.PinState());
     }
 }
