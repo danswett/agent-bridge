@@ -58,10 +58,13 @@ public sealed class HeadlessCommandsTests
     }
 
     [Theory]
+    [Trait("Category", "Network")]
     [InlineData(Other, true, null, 0, "converted")]
     [InlineData(Other, true, "in-turn", 4, "refused")]
-    [InlineData(Self, false, null, 4, null)]
+    [InlineData(Self, false, null, 4, "refused")]
+    [InlineData(Unknown, false, null, 4, "refused")]
     [InlineData(Other, true, null, 0, null, false)]
+    [InlineData(Unknown, false, null, 4, null, false)]
     public async Task An_agent_with_its_credential_converts_another_session_audited_but_never_its_own(string target, bool reached, string? refusal, int exit,
         string? audited, bool auditable = true)
     {
@@ -94,13 +97,13 @@ public sealed class HeadlessCommandsTests
         var (code, output, _) = await RunAsync(fixture, ["fleet", "headless", target, "--profile", Path.GetFileName(fixture.Root)], token);
         Assert.Equal((exit, reached ? target : null), (code, asked));
         var result = System.Text.Json.JsonSerializer.Deserialize<ToHeadlessResult>(output, ProtocolJson.Options)!;
-        Assert.Equal(reached ? refusal : "own-session", result.Reason);
-        Assert.Equal(!auditable, said.Any(l => l.StartsWith("agent to-headless unaudited: session=" + Other, StringComparison.Ordinal)));
+        Assert.Equal(reached ? refusal : target == Self ? "own-session" : "no such session", result.Reason);
+        Assert.Equal(!auditable, said.Any(l => l.StartsWith("agent to-headless unaudited: session=" + target, StringComparison.Ordinal)));
         var rows = auditable && Directory.Exists(Path.Combine(profile, "audit")) ? Directory.GetFiles(Path.Combine(profile, "audit"), "agents-*.jsonl").SelectMany(File.ReadAllLines)
             .Select(l => System.Text.Json.JsonSerializer.Deserialize<AgentAuditEntry>(l, ProtocolJson.Options)!).Where(r => r.Action == SessionHeadless.Op).ToArray() : [];
         Assert.Equal(audited is null ? [] : ["attempted", audited], rows.Select(r => r.Outcome));
-        Assert.All(rows, r => Assert.Equal(Other, r.Target));
-        if (rows.Length == 2) { Assert.Equal(refusal ?? "", rows[1].Reason); }
+        Assert.All(rows, r => Assert.Equal(target, r.Target));
+        if (rows.Length == 2) { Assert.Equal(reached ? refusal ?? "" : target == Self ? "own-session" : "no-session", rows[1].Reason); }
     }
 
     // Phase 1 (Chief, Dec 15): --target converts on another host of the account. The sender signs the agent's subject; the receiver
@@ -206,6 +209,7 @@ public sealed class HeadlessCommandsTests
     }
 
     const string Self = "88888888-8888-4888-8888-888888888888";
+    const string Unknown = "77777777-7777-4777-8777-777777777777";
     const string Other = Id;
 
     static async Task<(int, string, string)> RunAsync(Fixture fixture, string[] args, string? token = null)

@@ -1677,8 +1677,9 @@ headless). There `remote-unavailable`, `target-offline`, `peer-not-trusted`, `ki
 `warming-up`, `scope` and `policy` refuse before anything is converted, and `unconfirmed` means
 the answer was lost and the session may have been converted (command exit 1; MCP `unknown`). A
 `target` from a person's channel is refused `scope`. Inside an agent session the
-command without the credential is refused. Every conversion writes `attempted`, then
-`converted` or `refused` (reason code only) to the agent audit log as op `session.to-headless`.
+command without the credential is refused. Every conversion request writes `attempted`, then
+`converted` or `refused` (reason code only) to the agent audit log as op `session.to-headless`,
+including the host's own early refusals (`headless-unavailable`, `no-session`, `own-session`).
 It is never refused for that bookkeeping (owner, Dec 14, 2026): a row that cannot be written is
 logged as `agent to-headless unaudited` for an agent, or counted as for a person's End, and the
 conversion goes ahead. The host refuses unless headless launches are on, launching is on

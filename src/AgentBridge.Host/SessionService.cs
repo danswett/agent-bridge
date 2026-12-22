@@ -995,19 +995,27 @@ public sealed partial class SessionService
         string? self, bool agent = false, string? request = null)
     {
         static ToHeadlessResult Refused(string reason) => new(ToHeadlessOutcome.Refused, reason);
-        if (ToHeadless is null) { return Refused("this host cannot convert sessions to headless"); }
-        if (source.Get(id) is not { } session) { return Refused("no such session"); }
-        if (self is not null && string.Equals(session.Id, self, StringComparison.OrdinalIgnoreCase)) { return Refused("own-session"); }
+        var session = source.Get(id);
+        // Every request is audited, refusals included; a session not found keeps the requested id as its target.
+        var target = session?.Id ?? id;
         request ??= Guid.NewGuid().ToString("D");
-        AgentAuditEntry Row(string outcome, string reason) => new(direction, request, principal, chain, SessionHeadless.Op, session.Id, outcome, reason);
-        // Owner (Dec 14): never refused for the host's own bookkeeping. A failed row is logged or counted and the conversion goes ahead.
+        AgentAuditEntry Row(string outcome, string reason) => new(direction, request, principal, chain, SessionHeadless.Op, target, outcome, reason);
+        // Owner (Dec 14): never refused for the host's own bookkeeping. A failed row is logged or counted and the request goes on.
         void Unaudited()
         {
-            if (agent) { audit?.Say($"agent to-headless unaudited: session={session.Id} request={request}; converted without its audit row"); }
-            else { audit?.RecordUnauditedPerson("to-headless", session.Id); }
+            if (agent) { audit?.Say($"agent to-headless unaudited: session={target} request={request}; an audit row could not be written"); }
+            else { audit?.RecordUnauditedPerson("to-headless", target); }
         }
         var attempted = audit?.Append(Row("attempted", "")) == true;
         if (!attempted) { Unaudited(); }
+        ToHeadlessResult Early(string reason, string code)
+        {
+            if (attempted && !audit!.Append(Row("refused", code))) { Unaudited(); }
+            return Refused(reason);
+        }
+        if (ToHeadless is null) { return Early("this host cannot convert sessions to headless", "headless-unavailable"); }
+        if (session is null) { return Early("no such session", "no-session"); }
+        if (self is not null && string.Equals(session.Id, self, StringComparison.OrdinalIgnoreCase)) { return Early("own-session", "own-session"); }
         var notConverted = await ToHeadless(session.Id);
         // Only a reason code goes in the row: free-text reasons can carry a folder or an error's words.
         if (attempted && !audit!.Append(Row(notConverted is null ? "converted" : "refused", notConverted is null ? "" : ReasonCode().IsMatch(notConverted) ? notConverted : "refused")))
