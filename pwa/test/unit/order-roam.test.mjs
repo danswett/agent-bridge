@@ -36,12 +36,12 @@ function relay() {
   };
 }
 const list = [entry('a', 3), entry('b', 2), entry('c', 1)];
-function device(server) {
-  const order = new SessionOrder({ storage: new MemoryStorage(), now: () => Date.UTC(2026, 11, 16) });
+function device(server, storage = new MemoryStorage()) {
+  const order = new SessionOrder({ storage, now: () => Date.UTC(2026, 11, 16) });
   order.arrange(list);
   const sync = createOrderSync({ transport: server, sealer, order: order.syncStore(), clock: { now: () => 0 } });
   const view = () => { const r = order.arrange(list); return { pinned: ids(r.pinned), sessions: ids(r.sessions) }; };
-  return { order, sync, view };
+  return { order, sync, view, storage };
 }
 
 test('keyBetween is strictly between its bounds, at most 32 digits, or null', () => {
@@ -182,6 +182,42 @@ test('a row pinned again after it ended and came back survives a batch', () => {
   const store = order.syncStore();
   store.applyBatch(store.read());
   assert.deepEqual(order.pinnedKeys, [key('b')]);
+});
+
+// #8194 review: a batch that could not be kept is not drawn, so the list never shows what a reload would lose.
+test('a batch whose save fails is refused and leaves the drawn order as it was', async () => {
+  const server = relay();
+  const one = device(server), two = device(server);
+  one.order.setPinned(key('b'), true);
+  one.order.place(key('c'), key('a'));
+  await one.sync.push();
+  await two.sync.pull();
+  const told = [];
+  two.order.onPinsChange((keys) => told.push(keys));
+  two.storage.setItem = () => { throw new Error('quota'); };
+  assert.throws(() => two.sync.releaseBatch(), { code: 'unavailable' });
+  assert.deepEqual(two.order.pinnedKeys, []);
+  assert.deepEqual(told, [], 'no pin was announced for a batch that was not kept');
+  assert.deepEqual(ids(two.order.arrange(list).sessions), ['a', 'b', 'c']);
+});
+
+// #8194 review: a shared register outlives any count of later endings, so its suppression does too, across a reload.
+test('an ended pinned row stays out after many more rows end and the page reloads', async () => {
+  const server = relay();
+  const one = device(server), two = device(server);
+  one.order.setPinned(key('b'), true);
+  await one.sync.push();
+  one.order.observe({ type: 'remove', hostId: 'h1', session: list[1].session });
+  for (let i = 0; i < 300; i += 1) { one.order.observe({ type: 'remove', hostId: 'h1', session: { id: `gone${i}`, title: 'x' } }); }
+  await two.sync.pull(); two.sync.releaseBatch();
+  two.order.place(key('c'), key('a'));
+  await two.sync.push();
+  await one.sync.pull(); one.sync.releaseBatch();
+  assert.deepEqual(one.order.pinnedKeys, []);
+  const again = new SessionOrder({ storage: one.storage, now: () => Date.UTC(2026, 11, 16) });
+  const store = again.syncStore();
+  store.applyBatch(store.read());
+  assert.deepEqual(again.pinnedKeys, []);
 });
 
 // #8194 review: a drag beside an ungrouped row leaves a group that is only staged, as well as one drawn.
