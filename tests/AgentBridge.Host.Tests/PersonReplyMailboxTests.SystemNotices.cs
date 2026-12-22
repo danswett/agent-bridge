@@ -64,6 +64,8 @@ public sealed partial class PersonReplyMailboxTests
     {
         if (!OperatingSystem.IsWindows()) { return; }
         Assert.Equal(SystemNotice.Unavailable("invalidNotice"), Notices().Notify(S, "k", "half \uD800 a pair"));
+        // HdL5L: nor may a key with an unpaired surrogate, whose ID a different malformed key could share.
+        Assert.Equal(SystemNotice.Unavailable("invalidNotice"), Notices().Notify(S, "k\uD800", "notice"));
         Assert.Empty(Mail());
         Assert.Equal(SystemNoticeOutcome.Filed, Notices().Notify(S, "k", "notice").Outcome);
     }
