@@ -176,6 +176,33 @@ public sealed class KeeperScheduleTests : IDisposable
         Assert.Equal(("report", next), after.Schedules("sess") is [var only] ? (only.Prompt, only.Epoch) : default);
     }
 
+    // #8312 HdaKL: a cancel while a reload re-arms marks afresh, and its wake loses the single-flight; the active reload runs once more.
+    [Fact]
+    public async Task A_cancel_during_a_reload_is_reloaded_by_the_active_one()
+    {
+        var (report, tidy) = TwoSchedules();
+        using (var s = Open()) { Assert.Null(s.CancelSchedule("sess", tidy)); }
+        using var rig = new Rig(Open);
+        Task<bool>? second = null;
+        var reloads = 0;
+        Task<bool> Wake(Func<Func<string>, string?> arm) => rig.Schedules.ReloadIfPendingAsync("sess", _ => Task.FromResult<Guid?>(Guid.NewGuid()),
+            arm, () => DateTimeOffset.MinValue, TimeSpan.FromMilliseconds(1), CancellationToken.None);
+        var first = Wake(text =>
+        {
+            if (Interlocked.Increment(ref reloads) == 1)
+            {
+                using (var s = Open()) { Assert.Null(s.CancelSchedule("sess", report)); }
+                second = Wake(_ => null);
+            }
+            rig.Armed.Add(text());
+            return null;
+        });
+        Assert.True(await first.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.False(await second!.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal((object)0L, Marks());
+        Assert.Equal<string>(["/every 1h report"], rig.Armed);
+    }
+
     [Fact]
     public async Task A_keeper_killed_between_the_cancel_and_the_reload_rearms_only_the_rest_on_restart()
     {
