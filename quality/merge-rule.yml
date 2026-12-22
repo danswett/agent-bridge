@@ -77,7 +77,9 @@ size_cap:
     - { pr: 8041, head: 998de37398af30d3de85973396582bca91824e91, reason: "Chief S55 m4431 Dec 21 size grant for the exact head: 859 WHOLE, exact head only, void on growth" }
     - { pr: 7279, head: ac71c4a67793a0c21ddec090723e2d6b4f8c80bc, reason: "Chief S55 m4431 Dec 21 size grant for the exact head: 1060 WHOLE, exact head only, void on growth" }
     - { pr: 7746, head: 4f03390f777f2729997a2dc3e45e9971bdd15664, reason: "QL R11b Dec 22 size grant (sensitive; tools/AgentBridge.Quality), 471 WHOLE, exact head only, void on growth" }
-    - { pr: 7747, head: 383f6e724ab1cf66c343328910ac38a5510459f0, reason: "QL R11b Dec 22 size grant (sensitive; stacked on #7746, 320 WHOLE vs its base lane-ci/ci-cluster-2-prs), exact head only, void on growth" }
+    - { pr: 7747, head: 4e328a950e6d294fa12c8a718f7d6e039cb97c34, reason: "QL R11b Dec 22 size grant (sensitive; stacked on #7746, 320 WHOLE vs its base lane-ci/ci-cluster-2-prs), exact head only, void on growth" }
+    - { pr: 7748, head: ab4d38f7cb6ea1d1e4b09fb4f259ab16c0b6361c, reason: "QL R11b Dec 22 size grant (sensitive; stacked on #7747, 477 WHOLE vs its base lane-ci/ci-cluster-3-classify), exact head only, void on growth" }
+    - { pr: 8048, head: 2daa0e8eb4ecb95880fbb75c2edfc6d6574f86f4, reason: "QL R11b Dec 22 size grant (sensitive; stacked on #7748, 484 WHOLE vs its base lane-ci/ci-cluster-4-wire), exact head only, void on growth" }
 
 # Who posts merge-rule, as GraphQL names it (without REST's "[bot]"): the merge-rule GitHub App
 # (docs/merge-rule-app.md, App ID 5607979), so the evaluator recognises its own earlier post and
