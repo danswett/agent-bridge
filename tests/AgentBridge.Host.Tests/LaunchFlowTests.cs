@@ -1617,8 +1617,8 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         const string Id = "5a5a5a5a-5a5a-4a5a-8a5a-5a5a5a5a5a5a";
         Live(Id, 5656);
         Resumable("11111111-1111-4111-8111-111111111111", app, "Fix the flaky test");
-        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"),
-            launcher: Launcher(Config(), inputOwnership: new OwnedByInbox(Id))).HandleAsync;
+        var launcher = Launcher(Config(), inputOwnership: new OwnedByInbox(Id));
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"), launcher: launcher).HandleAsync;
         var ch = await OpenAsync();
 
         var options = await RequestAsync(ch, LaunchProtocol.Options, new { });
@@ -1629,6 +1629,10 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var upper = await LaunchAsync(ch, new { resume = Id.ToUpperInvariant(), prompt = "carry on" });
         Assert.Equal(("refused", IInputOwnership.ConsoleRetired, Id), (upper.Outcome_, upper.Code, upper.Session));
         Assert.Empty(starter.Specs);
+        // Copilot review (#8484): the session named is one to open, not one these launches registered, so launch.status never reports it registered.
+        var statuses = launcher.LaunchStatuses();
+        Assert.NotEmpty(statuses);
+        Assert.All(statuses, s => Assert.Equal(("refused", (string?)null), (s.Outcome, s.Session)));
     }
 
     // #8484 review: while discovery is held, whether the keeper's session still runs cannot be told, so the resume waits as any held one does.
