@@ -204,7 +204,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // Convert to headless: a typed session is resumed by a keeper in its own folder, with its model, Allow all only as asked, at the depth
-    // it keeps (unknown, so 1). Nothing reaches its console unless headless and launching are on and the account passes; the exit adopts it; a console that stays is not resumed.
+    // it keeps (unknown, so 1). Nothing reaches its console unless headless and launching are on the account passes and no mail waits for it; the exit adopts it; a console that stays is not resumed.
     // A session that asks for permissions is refused before /exit (#8539): a headless session cannot answer its permission prompts yet.
     [Theory]
     [InlineData("resumed", null)]
@@ -216,6 +216,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [InlineData("not-adopted", "its console exited but it was not adopted (backpressure: launches); resume it at the machine")]
     [InlineData("resume-fails", "its keeper ended without loading the session")]
     [InlineData("held-at-load", "its console exited but another process may hold it (other-holder); resume it at the machine")]
+    [InlineData("mail-waits", "the session still has 2 message(s) waiting for its console; try again once they are delivered")]
     public async Task A_typed_session_converts_to_headless_through_its_console_exit_and_a_resume(string how, string? expected)
     {
         const string Typed = "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e";
@@ -230,20 +231,23 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var launcher = Launcher(how == "disabled" ? Config(c => c with { Enabled = false }) : Config(), headless: converting, headlessOn: () => how != "off",
             account: new Account(how == "account" ? LaunchAccount.Refuse("no premium interactions left") : LaunchAccount.Allowed("fake-pat-headless")));
         var exits = new List<Guid>();
+        var hold = new Hold();
 
         var result = await launcher.ToHeadlessAsync(Typed, allowAll: how != "ask", (key, adopt) =>
         {
             exits.Add(key);
+            Assert.False(hold.Disposed); // new console mail is held off across the exit and the adopt
             if (how == "stays") { return Task.FromResult(new HeadlessExit(false, "console-did-not-exit")); }
             f.Processes.Exit(AgentKind.Copilot, 7200);
             // A runtime that resumed it after the exit check is fenced off from the keeper's load.
             if (how == "held-at-load") { f.Processes.Run(AgentKind.Copilot, 7300, $"copilot --session-id {Typed}", DateTimeOffset.UtcNow); }
             return Task.FromResult(new HeadlessExit(true, adopt()));
-        }, CancellationToken.None);
+        }, CancellationToken.None, session => how == "mail-waits" ? (expected, null) : (null, hold));
 
         Assert.Equal(expected, result);
-        Assert.Equal(how is "account" or "off" or "disabled" or "ask" ? 0 : 1, exits.Count);
-        Assert.Equal(how is "account" or "off" or "disabled" or "stays" or "ask" ? 0 : 1, converting.Adopted.Count);
+        Assert.Equal(how is "account" or "off" or "disabled" or "ask" or "mail-waits" ? 0 : 1, exits.Count);
+        Assert.Equal(how is "account" or "off" or "disabled" or "stays" or "ask" or "mail-waits" ? 0 : 1, converting.Adopted.Count);
+        Assert.Equal(exits.Count == 1, hold.Disposed);
         if (converting.Adopted is [var adopted]) { Assert.Equal(new HeadlessSuspended(exits[0], Typed, app, "gpt-6.1-sol", true, 1), adopted); }
         var resumes = how is "resumed" or "resume-fails" ? 1 : 0;
         Assert.Equal(resumes, converting.Resumed.Count);
@@ -254,6 +258,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         }
         Assert.Empty(starter.Specs);
     }
+
+    sealed class Hold : IDisposable { public bool Disposed; public void Dispose() => Disposed = true; }
 
     // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
     sealed class Playing(Fixture f) : IHeadlessLauncher
