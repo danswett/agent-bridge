@@ -59,7 +59,7 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         string? login;
         try { login = user!.RootElement.ValueKind == JsonValueKind.Object && user.RootElement.TryGetProperty("login", out var l) && l.ValueKind == JsonValueKind.String ? l.GetString() : null; }
         finally { user!.Dispose(); }
-        if (string.IsNullOrEmpty(login)) { return LaunchAccount.Refuse("could not check the account: GitHub did not say whose token this is; no Copilot session was started"); }
+        if (string.IsNullOrEmpty(login)) { return LaunchAccount.Refuse($"could not check {Subject(label)}: GitHub did not say whose token this is; no Copilot session was started"); }
         if (expectedLogin is { Length: > 0 } && !string.Equals(login, expectedLogin, StringComparison.OrdinalIgnoreCase))
         {
             return LaunchAccount.Refuse($"{label} belongs to {login}, not the account this host is set to launch with ({expectedLogin}); no Copilot session was started");
@@ -93,6 +93,9 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         return premium.TryGetProperty("remaining", out var r) && r.ValueKind == JsonValueKind.Number && r.TryGetDouble(out var value) && double.IsFinite(value) ? value : null;
     }
 
+    // The environment variable keeps the plain wording; a named token is named, so its owner can tell which one failed.
+    static string Subject(string label) => label == Variable ? "the account" : $"the account for {label}";
+
     async Task<(JsonDocument? Body, string? Problem)> Get(Uri uri, IReadOnlyList<KeyValuePair<string, string>> headers, string label, CancellationToken cancellationToken)
     {
         UsageHttpResponse response;
@@ -100,7 +103,7 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException && !cancellationToken.IsCancellationRequested)
         {
             // Never the exception's text: a client's message can name what was sent.
-            return (null, $"could not check the account: {(e is TaskCanceledException ? "the request to GitHub timed out" : "GitHub could not be reached")}; no Copilot session was started");
+            return (null, $"could not check {Subject(label)}: {(e is TaskCanceledException ? "the request to GitHub timed out" : "GitHub could not be reached")}; no Copilot session was started");
         }
         if (response.Status is 401 or 403)
         {
@@ -112,9 +115,9 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         }
         if (response.Status is < 200 or >= 300)
         {
-            return (null, $"could not check the account: GitHub answered {response.Status}; no Copilot session was started");
+            return (null, $"could not check {Subject(label)}: GitHub answered {response.Status}; no Copilot session was started");
         }
         try { return (JsonDocument.Parse(response.Body), null); }
-        catch (JsonException) { return (null, "could not check the account: GitHub's answer could not be read; no Copilot session was started"); }
+        catch (JsonException) { return (null, $"could not check {Subject(label)}: GitHub's answer could not be read; no Copilot session was started"); }
     }
 }

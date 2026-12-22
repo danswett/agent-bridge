@@ -89,8 +89,14 @@ public sealed partial class SlotPreparationTests
         }
         var started = false;
         var logs = new List<string>();
+        var told = new List<string>();
         var code = await StableEntryMode.RunGuardedAsync(Path.Combine(Root, "AgentBridge.exe"), [], logs.Add,
-            _ => { started = true; return Task.FromResult(0); });
+            _ => { started = true; return Task.FromResult(0); }, tell: told.Add);
+        // A person opening the app is told why and what to do; the host's launcher, with nobody there, only logs (#8385).
+        Assert.Contains("can't start.", Assert.Single(told), StringComparison.Ordinal);
+        Assert.Contains("slots off", told[0], StringComparison.Ordinal);
+        Assert.Equal(1, await StableEntryMode.RunGuardedAsync(Path.Combine(Root, "agent-bridge-hostw.exe"), [], logs.Add, _ => Task.FromResult(0), tell: told.Add));
+        Assert.Single(told);
         Assert.False(started);
         Assert.Equal(1, code);
         Assert.StartsWith("stable-entry failed: ", logs[^1]);
