@@ -123,6 +123,9 @@ public sealed class LaneScreensTests
         Assert.DoesNotContain("someone", line);
         Assert.Equal(" problem=inbox-owned", LaneScreens.Problem(AgentBridge.Host.InboxOwnedConsoleFence.Refusal));
         Assert.Equal(" problem=other", LaneScreens.Problem("words no one wrote here"));
+        // #7784 review (QqX): a failed read with no problem text still names a closed cause.
+        Assert.Equal(" problem=other", LaneScreens.Problem(null));
+        Assert.Equal(" problem=other", LaneScreens.Problem("  "));
     }
 
     sealed class Screen(Func<Task<ConsoleScreen>> read) : IConsoleInjector

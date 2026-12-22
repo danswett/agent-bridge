@@ -127,7 +127,7 @@ internal sealed class LaneScreens
     ];
     internal static string Problem(string? problem)
     {
-        if (problem is null) { return ""; }
+        if (string.IsNullOrWhiteSpace(problem)) { return " problem=other"; }
         var kind = Problems.FirstOrDefault(p => problem.Contains(p.Sign, StringComparison.Ordinal)).Kind ?? "other";
         var at = problem.IndexOf("(error ", StringComparison.Ordinal);
         var code = at < 0 ? "" : string.Concat(problem.Skip(at + 7).TakeWhile(char.IsAsciiDigit).Take(10));
