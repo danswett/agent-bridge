@@ -236,7 +236,7 @@ public static class FleetLaunchCommands
             var value = args[++i];
             if (flag == "--profile") { profile = value; }
             else if (flag == "--role") { role = value; }
-            else if (flag == "--json") { if (value.Length == 0) { Invalid(flag); } file = value; }
+            else if (flag == "--json") { if (value.Length == 0 || value.Contains('\0')) { Invalid(flag); } file = value; }
             else if (flag == "--prompt-file")
             {
                 if (value.Length == 0 || value.Contains('\0')) { Invalid(flag); }
@@ -275,7 +275,7 @@ public static class FleetLaunchCommands
         }
         // The keeper's ACP runtime applies only the model, so an effort or context (given, or from the role) is refused, never dropped.
         if (values.GetValueOrDefault("headless") is true && (values.GetValueOrDefault("effort") is not null || values.GetValueOrDefault("context") is not null))
-        { throw new ArgumentRefused("--headless takes no effort or context yet (its ACP runtime applies only the model); drop them, or pick a role entry without them"); }
+        { throw new ArgumentRefused("--headless takes no effort or context yet (its ACP runtime applies only the model); drop them, or pick a role entry without them", "headless"); }
         if (promptFile is not null)
         {
             using var promptReader = promptFile == "-" ? null

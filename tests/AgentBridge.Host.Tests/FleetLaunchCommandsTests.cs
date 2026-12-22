@@ -918,6 +918,12 @@ public sealed class FleetLaunchCommandsTests
         var result = await Run([.. HeadlessFlags, .. extra.Split(' ')], (_, _) => throw new Exception("must not connect"));
         Assert.Equal(2, result.Exit);
         Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
+        // #8247 review: the flag refusal names headless, as the equivalent JSON input does.
+        if (extra.Split(' ')[0] is "--effort" or "--context")
+        {
+            Assert.Equal("headless", result.Json.GetProperty("field").GetString());
+            Assert.Contains("fleet launch: bad field headless", result.Error);
+        }
     }
 
     [Theory]
@@ -981,6 +987,9 @@ public sealed class FleetLaunchCommandsTests
         Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
         Assert.False(result.Json.TryGetProperty("remaining", out _));
         Assert.Equal(0, calls);
+        // #8247 review: a NUL path is refused as --json before File.OpenText, so the refusal names it.
+        Assert.Equal("--json", result.Json.GetProperty("field").GetString());
+        Assert.Contains("fleet launch: bad field --json", result.Error);
     }
 
     [Theory]
