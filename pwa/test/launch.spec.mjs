@@ -536,11 +536,13 @@ test.describe('on a phone', () => {
   });
 
   test('a refusal naming a model no longer offered says so and focuses Model, in More options opened for it (#7712)', async ({ page }) => {
-    await openDemo(page);
+    await openDemo(page, '', { more: false });
     await openPanel(page);
+    await expect(panel(page).locator('.launch-more')).not.toHaveAttribute('open');
     await page.evaluate(() => window.agentBridgeDemo.scriptLaunches({ outcome: 'refused', reason: "model not offered by Demo machine: 'gpt-x' for Copilot; it offers a" }));
     await launchButton(page).tap();
     await expect(status(page)).toHaveText("Not launched: Demo machine doesn't offer gpt-x.");
+    await expect(panel(page).locator('.launch-more')).toHaveAttribute('open');
     await expect(field(page, 'model')).toBeFocused();
   });
 

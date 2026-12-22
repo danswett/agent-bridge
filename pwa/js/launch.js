@@ -36,7 +36,7 @@ export function classifyRefusal(reason, code) {
   if (!reason) { return { kind: 'other' }; }
   if (reason.startsWith('no workspace is approved')) { return { kind: 'noFolder', control: 'workspace' }; }
   const m = NOT_OFFERED.exec(reason) ?? NO_WORKSPACE.exec(reason) ?? UNKNOWN.exec(reason);
-  return m ? { kind: 'notOffered', control: m[1], value: m[2] || null } : { kind: 'other' };
+  return m ? { kind: 'notOffered', control: m[1], value: m[1] === 'workspace' ? null : m[2] || null } : { kind: 'other' };
 }
 const MAX_NAME = 256;
 const MAX_ATTACHMENTS = 10;
