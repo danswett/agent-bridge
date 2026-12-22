@@ -220,8 +220,8 @@ public actor AccountKeyring {
         var key = try await kept(manifest)
         if key == nil, known {
             switch try await unwrap(manifest, hash: hash) {
-            case .key(let unwrapped): key = unwrapped; selfWrapped = true
-            case .refused(let error): return .unavailable(error)
+            case let .key(unwrapped): key = unwrapped; selfWrapped = true
+            case let .refused(error): return .unavailable(error)
             case .missing: break
             }
         }
@@ -278,7 +278,8 @@ public actor AccountKeyring {
         if let error = put.error { return .unavailable(error) }
         try await store.put(rawEpoch + key, name: AccountKeyP1.storeName(account))
         // Its own wrap (§4), so it can recover the key if this device's storage is cleared; a failure is repaired on a later pull.
-        selfWrapped = (try? await wrapTo(manifest, hash: AccountKeyP1.manifestHash(manifest), key: key, id: device.deviceID, point: device.publicKey)) == true
+        let wrapped = try? await wrapTo(manifest, hash: AccountKeyP1.manifestHash(manifest), key: key, id: device.deviceID, point: device.publicKey)
+        selfWrapped = wrapped == true
         return .ready(epochKey: key, epoch: epoch)
     }
 
