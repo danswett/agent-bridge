@@ -109,8 +109,8 @@ public static partial class LiteAttachments
     // Why a full local path is still not one to open, on Windows (null when it may be): a DOS device name (CON, NUL, COM1.txt...), which
     // opens the device whatever folder it is in; a drive letter mapped to a share; or a link on the way that leads to a share. Each would
     // have the host open a device, or reach out over the network as the person, for a file an agent only names (#8435). `networkDrive`
-    // says whether a drive root ("Z:\") is a mapped network drive, and `attributes` reads a path's attributes; tests stand in with them.
-    public static string? Refusal(string path, Func<string, bool>? networkDrive = null, Func<string, FileAttributes>? attributes = null)
+    // says whether a drive root ("Z:\") is a mapped network drive (null: cannot tell), and `attributes` reads a path's attributes; tests stand in with them.
+    public static string? Refusal(string path, Func<string, bool?>? networkDrive = null, Func<string, FileAttributes>? attributes = null)
     {
         if (!OperatingSystem.IsWindows()) { return null; }
         // A stream (NUL:foo, CON::$DATA) opens the device as its extension does (COM1.txt): ':' ends the stem as '.' does.
@@ -122,24 +122,33 @@ public static partial class LiteAttachments
     [GeneratedRegex(@"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(COM|LPT)[0-9¹²³])$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex DeviceName();
 
-    static bool NetworkDrive(string root)
+    // Null when the drive's kind cannot be read (no such root, Unknown, or the lookup fails): it may be a share by the time it is opened.
+    static bool? NetworkDrive(string root)
     {
-        try { return new DriveInfo(root).DriveType == DriveType.Network; }
-        catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException) { return false; }
+        try
+        {
+            return new DriveInfo(root).DriveType switch { DriveType.Network => true, DriveType.Unknown or DriveType.NoRootDirectory => null, _ => false };
+        }
+        catch (Exception e) when (e is ArgumentException or IOException or UnauthorizedAccessException) { return null; }
     }
 
     const string NotLocal = "an attachment must be on this machine's own disks, not a network drive or a link to a share";
 
     // Walks `path` from its root, following each link (at most 32), and says why it reaches a share; null when it stays on local disks.
     // A link to a local volume (\\?\Volume{...}\, \\?\C:\) is walked like a drive: a link beneath it can still lead to a share (#8737).
-    static string? Remote(string path, Func<string, bool> networkDrive, Func<string, FileAttributes> attributes, int hops)
+    static string? Remote(string path, Func<string, bool?> networkDrive, Func<string, FileAttributes> attributes, int hops)
     {
         if (hops > 32) { return "an attachment's path has too many links"; }
         var volume = path.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase);
         var drive = path.Length >= 6 && path.StartsWith(@"\\?\", StringComparison.Ordinal) && char.IsAsciiLetter(path[4]) && path[5] == ':';
         if (!volume && !drive && !LocalPath(path)) { return NotLocal; }
         var root = Path.GetPathRoot(path)!;
-        if (networkDrive(drive ? root[4..] : root)) { return NotLocal; }
+        // A volume GUID (\\?\Volume{...}\) names one of this machine's own volumes; DriveInfo cannot read its kind.
+        switch (volume ? false : networkDrive(drive ? root[4..] : root))
+        {
+            case true: return NotLocal;
+            case null: return "cannot tell whether the attachment's drive is one of this machine's own disks";
+        }
         var parts = path[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
         var at = root;
         for (var i = 0; i < parts.Length; i++)

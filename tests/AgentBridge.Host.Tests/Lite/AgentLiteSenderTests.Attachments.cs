@@ -291,6 +291,18 @@ public partial class AgentLiteSenderTests
         Assert.Null(LiteAttachments.Refusal(@"C:\here\notes.txt", _ => false, p => p.EndsWith(".txt") ? throw new FileNotFoundException() : FileAttributes.Directory));
     }
 
+    // A drive whose kind cannot be read (no such root, Unknown, or the lookup fails) may be mapped to a share by the time the file is
+    // opened: it is refused, not taken as local.
+    [Fact]
+    public void A_drive_whose_kind_cannot_be_read_is_refused()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var used = DriveInfo.GetDrives().Select(d => char.ToUpperInvariant(d.Name[0])).ToHashSet();
+        var free = Enumerable.Range('D', 23).Select(c => (char)c).First(c => !used.Contains(c));
+        Assert.Contains("cannot tell", LiteAttachments.Refusal($@"{free}:\notes.txt"));
+        Assert.Contains("cannot tell", LiteAttachments.Refusal(@"C:\notes.txt", _ => null));
+    }
+
     [System.Runtime.InteropServices.DllImport("kernel32", EntryPoint = "GetVolumeNameForVolumeMountPointW", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
     static extern bool GetVolumeNameForVolumeMountPoint(string mountPoint, System.Text.StringBuilder volume, int size);
     [Fact]
