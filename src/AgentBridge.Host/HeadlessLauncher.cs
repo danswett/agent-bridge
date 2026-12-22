@@ -596,9 +596,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     }
 
     // Why a session holds an update, for the log the owner reads: its keeper's open turn, or work in flight its keeper has not said is done.
-    string InTurn(string session) => Channels.ReportedTurnOf(session) is { } open
+    // A turn report older than KeeperTurnReport.Stale is not said to be running: its keeper stopped confirming it.
+    string InTurn(string session) => Channels.TurnOf(session, clock()) is { } open
         ? $"is in a turn (open since {open.Turn.Since.UtcDateTime:HH:mm:ss}Z)"
-        : "has work in flight its keeper has not reported finished";
+        : Channels.ReportedTurnOf(session) is { } last
+            ? $"last reported a turn open since {last.Turn.Since.UtcDateTime:HH:mm:ss}Z and has since stopped confirming its state"
+            : "has work in flight its keeper has not reported finished";
     Dictionary<Guid, string> Connected(InboxStore current) => Channels.Connected()
         .Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: not null } ? (r, k) : default)
         .Where(k => k.k is not null).ToDictionary(k => k.r, k => k.k);

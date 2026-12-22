@@ -624,6 +624,12 @@ public sealed class HeadlessLauncherTests : IDisposable
         Report("t1");
         await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
         Assert.Contains(lines, l => l.Contains($"headless session {session[..8]} is in a turn (open since"));
+        // An open turn its keeper stopped confirming is not said to be running: the log says it was last reported and is unconfirmed.
+        storeNow = now = now.Add(AgentBridge.Inbox.Keeper.KeeperTurnReport.Stale + TimeSpan.FromSeconds(1));
+        lines.Clear();
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
+        Assert.Contains(lines, l => l.Contains($"headless session {session[..8]} last reported a turn open since") && l.Contains("and has since stopped confirming its state"));
+        Assert.DoesNotContain(lines, l => l.Contains("is in a turn"));
         storeNow = now = now.AddHours(9);
         for (var i = 0; i < 6; i++) { Report(null); now = now.Add(AgentBridge.Inbox.Keeper.KeeperTurnReport.Refresh); } // cached idle, sampled every Refresh
         Report(null);
