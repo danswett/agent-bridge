@@ -141,7 +141,10 @@ public sealed partial class SessionCardViewModel : Observable
         // Disposed during a notification already under way (Copilot on #8690), it still never runs.
         var stopped = false;
         void Changed() { if (!stopped && ThumbnailsAskable) { stopped = true; host.Changed -= Changed; then(); } }
+        // Subscribed before it looks again (Copilot on #8687): a host that became askable between the first look and the
+        // subscription raised its only notification unheard; stopped keeps the two from both running it.
         host.Changed += Changed;
+        Changed();
         return new Unwait(() => { stopped = true; host.Changed -= Changed; });
     }
     sealed class Unwait(Action? stop) : IDisposable { public void Dispose() => stop?.Invoke(); }

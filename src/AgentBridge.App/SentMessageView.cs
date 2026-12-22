@@ -64,7 +64,8 @@ public sealed partial class SentMessageView : StackPanel
 
     void WaitForHost()
     {
-        if (askLater is null || hostWait is not null || Card() is not { } card) { return; }
+        // Only while loaded (Copilot on #8687): a recycled, unloaded view must not ask for an old card's images; Loaded asks again.
+        if (!IsLoaded || askLater is null || hostWait is not null || Card() is not { } card) { return; }
         var wait = card.WhenThumbnailsAskable(() => { hostWait?.Dispose(); hostWait = null; var ask = askLater; askLater = null; ask?.Invoke(); });
         // Run at once, it has nothing left to wait for.
         if (askLater is not null) { hostWait = wait; }
@@ -343,7 +344,9 @@ public sealed partial class SentMessageView : StackPanel
                     var before = pictures.Count;
                     // Refused by the tile before this box is touched while an earlier open waits; that open enlarges (#8693, #8718).
                     if (!await tile.ClickAsync(() => pictures.Count, enabled => button.IsEnabled = enabled)) { return; }
-                    if (version != generation) { return; }
+                    // Unloaded during the wait bumps generation only while images are undrawn, so a detached view is refused here
+                    // too (Copilot on #8687): Enlarge reads XamlRoot.
+                    if (version != generation || !IsLoaded || XamlRoot is null) { return; }
                     if (pictures.Count == 0)
                     {
                         button.Content = new TextBlock { Text = $"+{read.Count - 3}\nNot available", TextAlignment = TextAlignment.Center };
