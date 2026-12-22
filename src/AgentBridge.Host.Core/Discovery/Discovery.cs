@@ -236,7 +236,10 @@ internal static class CopilotDiscovery
     // is listed, so the caller keeps the same set for the checks after it exits. Null when there is none; "other-holder" when there is one;
     // "holders-unknown" when the processes, the folder or a lock's runtime cannot be read, or another runtime resumes a session it does not
     // name (--continue, a bare --resume): which one it is cannot be read, and a lock it holds elsewhere may be one it has since left.
-    internal static string? OtherHolder(string copilotHome, string id, AgentProcessObservation observed, ISet<SessionProcess> console)
+    // keeperNamed: as for Find, the session each headless keeper's `copilot --acp` runtime was named (#8665); another such runtime it does not
+    // name is "holders-unknown" (#8006).
+    internal static string? OtherHolder(string copilotHome, string id, AgentProcessObservation observed, ISet<SessionProcess> console,
+        IReadOnlyDictionary<int, string>? keeperNamed = null)
     {
         if (!observed.Listed || !observed.Known || id.Length == 0 || id is "." or ".." || id.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) { return "holders-unknown"; }
         bool Of(AgentProcess p) => p.StartedAt is { } at
@@ -284,6 +287,14 @@ internal static class CopilotDiscovery
         foreach (var p in observed.Processes)
         {
             if (Of(p) || CommandLine.IsNonSessionInvocation(AgentKind.Copilot, p.CommandLine)) { continue; }
+            // #8006: a keeper's `copilot --acp` runtime loads its session with no lock and names none, so only the session its keeper
+            // named (keeperNamed, #8665) says which it is in; one no keeper names may be in any.
+            if (CommandLine.CopilotSessionId(p.CommandLine) is null && CommandLine.IsCopilotAcp(p.CommandLine))
+            {
+                if (keeperNamed is null || !keeperNamed.TryGetValue(p.Id, out var named)) { unknown = "holders-unknown"; continue; }
+                if (string.Equals(named, id, StringComparison.OrdinalIgnoreCase)) { return "other-holder"; }
+                continue;
+            }
             if (string.Equals(CommandLine.CopilotSessionId(p.CommandLine), id, StringComparison.OrdinalIgnoreCase)) { return "other-holder"; }
             switch (ResumeTarget(p.CommandLine))
             {

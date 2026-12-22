@@ -306,8 +306,12 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
     }
 
-    public string? OtherHolder(string id, ISet<SessionProcess> console) =>
-        CopilotDiscovery.OtherHolder(_options.CopilotHome, id, _processes.Observe(AgentKind.Copilot), console);
+    public string? OtherHolder(string id, ISet<SessionProcess> console)
+    {
+        var observed = _processes.Observe(AgentKind.Copilot);
+        var runtimes = observed.Processes.Where(p => CommandLine.CopilotSessionId(p.CommandLine) is null && CommandLine.IsCopilotAcp(p.CommandLine)).ToList();
+        return CopilotDiscovery.OtherHolder(_options.CopilotHome, id, observed, console, runtimes.Count > 0 ? HeadlessSessions?.Invoke(runtimes) : null);
+    }
 
     public SessionFiles? Files(string id)
     {

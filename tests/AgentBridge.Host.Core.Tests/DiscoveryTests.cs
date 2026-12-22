@@ -1287,6 +1287,26 @@ public class DiscoveryTests
         Assert.Equal("other-holder", CopilotDiscovery.OtherHolder(f.CopilotHome, Id, Observe(Loader(9300, later)), console));
     }
 
+    // #8006: another `copilot --acp` runtime may session/load this session with no lock and no session on its command line. Only the
+    // session its keeper named (#8665) says which it holds; one no keeper names may hold any.
+    [Fact]
+    public void Another_acp_runtime_holds_what_its_keeper_named_or_is_unknown()
+    {
+        using var f = new Fixture();
+        const string Id = "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e";
+        var t = DateTimeOffset.UtcNow.AddMinutes(-5);
+        const string Native = @"C:\Users\u\AppData\Roaming\npm\node_modules\@github\copilot\node_modules\@github\copilot-win32-x64\copilot.exe";
+        SystemProcessInspector.ListedProcess own = new("copilot", 9200, t, $"{Native} --acp");
+        SystemProcessInspector.ListedProcess other = new("copilot", 9500, t.AddSeconds(1), $"{Native} --acp");
+        var observed = SystemProcessInspector.Classify(AgentKind.Copilot, "copilot", [own, other], listed: true, windows: true, _ => false).Observation;
+        HashSet<SessionProcess> Console() => [new(9200, own.StartedAt)];
+
+        Assert.Equal("holders-unknown", CopilotDiscovery.OtherHolder(f.CopilotHome, Id, observed, Console()));
+        Assert.Equal("holders-unknown", CopilotDiscovery.OtherHolder(f.CopilotHome, Id, observed, Console(), new Dictionary<int, string> { [9200] = Id }));
+        Assert.Equal("other-holder", CopilotDiscovery.OtherHolder(f.CopilotHome, Id, observed, Console(), new Dictionary<int, string> { [9500] = Id.ToUpperInvariant() }));
+        Assert.Null(CopilotDiscovery.OtherHolder(f.CopilotHome, Id, observed, Console(), new Dictionary<int, string> { [9500] = "11111111-1111-4111-8111-111111111111" }));
+    }
+
     [Theory]
     [InlineData("copilot --resume 5B6C7D8E-9F0A-4B1C-8D2E-3F4A5B6C7D8E", "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e")]
     [InlineData("copilot --resume=5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e --model x", "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e")]
