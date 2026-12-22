@@ -54,7 +54,8 @@ internal sealed class AssistantReceiptSink(string session, AssistantMessageJourn
             if (kind == "assistant.turn_start") { _turnIndex++; return; }
             boundaryKnown = true;
             if (kind != "assistant.message") { return; }
-            if (e.TryGetProperty("data", out var said) && said.ValueKind == JsonValueKind.Object && CopilotParser.MainText(said, null) is not null)
+            // MainText reads a JsonElement: only an assistant message's data object is built into one, never the whole line.
+            if (Find(span, _top, "data"u8, out var said, out _) && said.TokenType == JsonTokenType.StartObject && CopilotParser.MainText(JsonElement.ParseValue(ref said), null) is not null)
             {
                 _worded++;
                 _line = TurnIds.Of(line.Span);
