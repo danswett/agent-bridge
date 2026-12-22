@@ -1202,6 +1202,43 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(key, await headless.RefreshAsync("1.0.1", (_, _) => Task.CompletedTask, CancellationToken.None));
     }
 
+    // Q2 R9 (#8622): a person's end that lands after the refresh captured its candidate and before it claims, and whose keeper then closed
+    // normally (forgetting the connection and its ending mark), is still never resumed: the candidate is checked live under the claim.
+    [Fact]
+    public async Task A_refresh_leaves_a_candidate_a_persons_end_closed_before_the_claim()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var gate = new DeliveryGate();
+        var armed = false;
+        HeadlessLauncher? headless = null;
+        KeeperChannelsTests.Chan? channel = null;
+        string? session = null;
+        // The clock is read after the refresh captured its older keepers and before it claims; the person's end runs there.
+        headless = Open(gate: gate, clock: () =>
+        {
+            if (armed)
+            {
+                armed = false;
+                var person = Guid.NewGuid();
+                Assert.True(gate.TryClaim(session!, person));
+                Assert.True(headless!.Channels.EndAsync(session!, CancellationToken.None).GetAwaiter().GetResult());
+                channel!.Closing.SetResult();
+                gate.Release(session!, person);
+            }
+            return DateTimeOffset.UtcNow;
+        });
+        var (key, named, _) = await Named(headless);
+        session = named;
+        channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel, "1.0.0");
+        armed = true;
+
+        Assert.Null(await headless.RefreshAsync("1.0.1", (_, _) => throw new InvalidOperationException("resumed"), CancellationToken.None));
+        Assert.False(armed);
+        Assert.Equal(["keeper.end"], channel.Sent);
+        Assert.True(Store()!.Launch(key)!.Registered);
+    }
+
     // Ha3Fr: an update's hold never suspends a refresh's replacement keeper, registered but not yet named; its naming then goes through.
     [Fact]
     public async Task An_update_hold_leaves_a_refreshs_replacement_to_name_its_session()

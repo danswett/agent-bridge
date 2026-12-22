@@ -679,8 +679,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 if (Gate is not null) { refreshClaim = (session, claim); }
                 try
                 {
-                    // Q2: a keeper a person's end (claimed and released first) already asked to end is exiting, never resumed.
-                    if (Channels.Ending(request)) { Unclaim(); continue; }
+                    // Q2: the candidate was taken before the claim; a keeper a person's end (claimed and released first) already asked to end, or
+                    // that closed since, is exiting, never resumed. A reconnect since on the current release needs no refresh.
+                    if (!Channels.Live(request) || !Channels.Releases(current).Older.Contains(request)) { Unclaim(); continue; }
                     if (Channels.TurnOf(session, now) is null)
                     {
                         // Owned by this refresh before it is suspended: a bulk resume (the ending keeper's LinkLost) never starts it too.
