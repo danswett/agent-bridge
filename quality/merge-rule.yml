@@ -73,7 +73,7 @@ size_cap:
     - { pr: 7737, head: 339a2a17c628ca00b06572a5ec90dda7518ef63c, reason: "Owner one-time size exception (OWNER YES 14:49 PT Dec 19, carried to the 1-line compile-fix head under OWNER YES 15:43, confirmed by Chief S55 16:23; carried to the main-merge + 1-line XAML fix head under the same 15:43 YES, Chief S55 19:30; carried to the 2-line self-test fix head under the same 15:43 YES, Chief S55 22:03): 778 WHOLE sensitive (cap 778), needs both-family CLEAN, exact head only, any new commit voids it" }
     - { pr: 8316, head: 85fd2749341b0f918ef2a9ea78774ca0b540e2a6, reason: "QL R11b Dec 21 grant (replaces the b4a7cffa/601 S55 row): 606 WHOLE, exact head only, void on growth" }
     - { pr: 8529, head: dd0d101c7a248ebe0f26996922299be99c0dda1b, reason: "Chief S55 m4431 Dec 21 size grant for the exact head: 613 WHOLE, exact head only, void on growth" }
-    - { pr: 8041, head: 998de37398af30d3de85973396582bca91824e91, reason: "Chief S55 m4431 Dec 21 size grant for the exact head: 859 WHOLE, exact head only, void on growth" }
+    - { pr: 8041, head: df8640b0c3fc4dc323f99fcefb158e51646f1d3d, reason: "QL R11b Dec 21 grant (replaces the 998de373/859 S55 row): 894 WHOLE, exact head only, void on growth" }
     - { pr: 7279, head: ac71c4a67793a0c21ddec090723e2d6b4f8c80bc, reason: "Chief S55 m4431 Dec 21 size grant for the exact head: 1060 WHOLE, exact head only, void on growth" }
 
 # Who posts merge-rule, as GraphQL names it (without REST's "[bot]"): the merge-rule GitHub App
