@@ -515,13 +515,14 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(1, ConfigCommands.Run(["config", "set", "agents.headless.copilot", "yes"], root, TextWriter.Null, TextWriter.Null));
     }
 
-    // L1: agents.headless.forms is on unless the person states false, set at the machine only; manage.agents.set (the app's agent
+    // L1: agents.headless.forms is on unless the person states false or null, set at the machine only; manage.agents.set (the app's agent
     // switches and every remote press) cannot name it.
     [Theory]
     [InlineData("""{"version":1}""", true)]
     [InlineData("""{"agents":{"headless":{"copilot":true}}}""", true)]
     [InlineData("""{"agents":{"headless":{"forms":false}}}""", false)]
     [InlineData("""{"agents":{"headless":{"forms":"false"}}}""", false)]
+    [InlineData("""{"agents":{"headless":{"forms":null}}}""", false)]
     public void Headless_forms_are_on_unless_the_person_states_false(string config, bool on)
     {
         Directory.CreateDirectory(root);
