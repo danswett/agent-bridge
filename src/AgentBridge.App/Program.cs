@@ -105,7 +105,7 @@ public static class Program
             try
             {
                 var start = new System.Diagnostics.ProcessStartInfo(restart) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(restart)! };
-                foreach (var a in new[] { "--profile", options.Profile }) { start.ArgumentList.Add(a); }
+                foreach (var a in SettingsViewModel.SlotsOffRestartArguments(options.Profile, options.Background)) { start.ArgumentList.Add(a); }
                 System.Diagnostics.Process.Start(start)?.Dispose();
             }
             catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException or InvalidOperationException) { AppLog.Write($"slots off: {restart} did not start: {e.Message}"); }
