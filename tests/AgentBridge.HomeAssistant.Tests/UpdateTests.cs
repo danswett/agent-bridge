@@ -23,7 +23,19 @@ public sealed class UpdateTests : IDisposable
     readonly string folder = Path.Combine(Path.GetTempPath(), "abhu-" + Guid.NewGuid().ToString("N"));
     readonly FakeHomeAssistant ha = new();
     readonly FakeSessions sessions = new();
-    readonly FakeTimeProvider time = new(FakeSessions.T0);
+    readonly CountingTime time = new(FakeSessions.T0);
+
+    // A fake clock that counts the timers made for each wait, so a test can advance past one only once it is set.
+    sealed class CountingTime(DateTimeOffset start) : FakeTimeProvider(start)
+    {
+        readonly Dictionary<TimeSpan, int> made = [];
+        public int Made(TimeSpan due) { lock (made) { return made.GetValueOrDefault(due); } }
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            lock (made) { made[dueTime] = made.GetValueOrDefault(dueTime) + 1; }
+            return base.CreateTimer(callback, state, dueTime, period);
+        }
+    }
     readonly List<string> log = [];
     readonly FakeUpdates updates = new();
     string? daemon;
@@ -702,6 +714,29 @@ public sealed class UpdateTests : IDisposable
         for (var i = 0; i < 5; i++) { await Pass(c, 10); }
         Assert.Equal("restarting", Stage);
         Assert.Empty(ha.NotifiedNow());
+    }
+
+    // U7c: a host the update did not restart (a switch recovered to it) is not "restarting" for ever: past the wait the
+    // attempt failed, said so, and Install starts again.
+    [Fact]
+    public async Task A_host_still_running_past_the_restart_wait_fails_the_attempt_and_frees_install()
+    {
+        updates.Newer = Release();
+        await using var c = await Ready();
+        await Press(c, "install_update");
+        await Settle(c, () => updates.Applied.Count == 1);
+        Assert.Equal("restarting", Stage);
+        // The hand-over is recorded before the worker starts its wait: advanced sooner, the wait would never end.
+        var wait = TimeSpan.FromMinutes(10);
+        for (var i = 0; i < 500 && time.Made(wait) == 0; i++) { await Task.Delay(10); }
+        Assert.Equal(1, time.Made(wait));
+
+        time.Advance(wait);
+        await PassUntil(c, () => Stage != "restarting");
+        Assert.Contains(LogSnapshot(), l => l.Contains("was not restarted into 0.2.0 within 10 minutes", StringComparison.Ordinal));
+
+        await Press(c, "install_update");
+        await Settle(c, () => updates.Applied.Count == 2);
     }
 
     [Fact]
