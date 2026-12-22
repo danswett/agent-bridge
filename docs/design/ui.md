@@ -1075,13 +1075,14 @@ owner changes them too.
 - **Leading:** the status glyph, aligned to line 1.
 - **Line 1:** the title. Semibold means unread messages, and the 6 px Bridge dot appears at
   the trailing edge.
-- **Line 2:** at most two facts, plus a PWA lane badge when needed, for example "3 delegates · DEV-VM1", "Editing
+- **Line 2:** at most two facts, for example "3 delegates · DEV-VM1", "Editing
   LaunchView.xaml.cs · ULTRA" or "Driven by an agent · ULTRA" (in agent colour).
 - **Trailing:** the age (tabular), when there's no unread dot.
 - **PWA lane state:** an errored row uses an Errored or Lane parked badge in place of
-  its status words; a parked lane alongside a question adds the badge without replacing
-  the existing status. A separate line shows the reported queued count and oldest
-  diagnostic age, so they remain readable at phone width. Missing ages stay absent;
+  its status words; a parked lane alongside another status adds the badge without replacing
+  it, at the start of the line below, before the reported queued count and oldest diagnostic
+  age, so none of them is cut at phone width (#6851). A badge is never cut: line 2 gives up its
+  machine or repository first, then its status. Missing ages stay absent;
   stale rows show connection state instead of lane figures. No new action is offered.
 - **Never on a row:** the model, the repo SHA, turn and compaction counts, or the pid.
   Those live in session details. Nor a question's words: a waiting row says only its status
@@ -1089,6 +1090,12 @@ owner changes them too.
 - **Native lane warning:** `queueDeferral.laneError` adds "Delivery lane parked; clear the input
   box at the machine" to the header, Details and accessible status, independently of the
   queued count or draft-blocking reason. It never replaces the actual session state or glyph.
+- **Native queue figure (#6853):** a `queueDeferral.pendingCount` above zero adds the phone's
+  words, "15 waiting to be typed, oldest 25m" (no age when the host sends none), before the lane
+  or draft fact. Both apps read the host's own count, in the same words. Neither shows a figure
+  while the machine's rows are not its host's word: offline, reconnecting, or back but with its
+  snapshot not yet confirmed (the phone's `stale`, the app's `Machine.Current`). The app's
+  Queue tab badge and note count in the same words ("3 waiting to be typed").
 - **Line 2 is one line,** cut short at its end; the title is too. Every fact is still in the
   session's header or Details, and the row reads in full to a screen reader (§9.2).
 
@@ -1825,8 +1832,10 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   In the Windows app a new reply that arrives whole and does not fit the view, from its first
   block to the end of the conversation, is shown from its start, and the end is let go there:
   following it to its end showed it from somewhere inside (owner, Dec 16, #1756). The reader
-  reads down, and scrolling to the end follows again. A reply that fits, and one growing as it
-  streams, are followed to the end as before.
+  reads down, and scrolling to the end follows again. A reply that fits is followed to the end
+  as before. One growing as it streams is followed until following would push its start above
+  the view; the end is let go there, its start held at the top (Eng, Dec 18, #7937). A reader
+  who scrolls back to the end follows it again, and is not taken back to its start.
   Returning within 8 px of the Windows conversation's measured end re-engages following
   on the next reply or history update, including after a screen-reader retreat.
   This end-entry tolerance is separate from the 1 px movement tolerance; it does not
@@ -1910,6 +1919,8 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     counts it: "2 new · Jump to latest". The pill fades in and out as Arriving and leaving
     (§5.3), and nothing pops (#659). Choosing it scrolls smoothly to the end, as Scroll to a
     question does (§5.3). At the end, the view follows new messages; sending a message always goes to the end.
+    - **Built in the PWA (#1720).** The pill shares a zero-height row with "Question waiting"; swapping them never resizes the conversation.
+      Both indicators stay 8 px above the visible reply area, folded or expanded. The pill moves clear of answer controls throughout footer motion, hiding if no safe space remains. Send jumps immediately; choosing the pill stays smooth. When either focused indicator hides, focus stays in the transcript, never the reply draft or the page.
   - **H3a A question while reading back:** a question or approval that arrives while the person
     reads history is added at the end like any message, and the pill reads "Question · Jump to
     latest" in Needs you's text colour. Nothing scrolls on its own (Scroll to a question never
@@ -3957,6 +3968,9 @@ only, the same fields and rules; the native form is that track's decision.
    - **More options** is a button with its expanded or collapsed state (`aria-expanded`;
      ExpandCollapse on Windows), and rule 1's summary line as its description; opening and closing
      it keeps focus on it. **Resume a session** moves focus to Resume.
+   - **More options** looks clickable on both clients: a bordered row with a chevron at its
+     trailing edge that turns when it opens, and a hover and a focus state (WinUI's Expander on
+     Windows; the PWA draws the same on its disclosure). Never bare text.
    - A disabled machine says its reason in its accessible name; Account entries say their credits;
      the chosen machine is named with one machine too.
    - Errors (fleet name, a fallback note) are tied to their control. A refusal or failure line is
