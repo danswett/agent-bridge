@@ -116,7 +116,8 @@ sealed class FakeHost : IAsyncDisposable
                 {
                     if (server == run) { server = null; }
                     // On the pool, never on the caller's context: Start may block on it from the test's UI thread.
-                    gone = Task.Run(() => run.DisposeAsync().AsTask());
+                    var until = HoldStop?.Task ?? Task.CompletedTask;
+                    gone = Task.Run(async () => { await until; await run.DisposeAsync(); });
                     leaving = leaving is { IsCompleted: false } earlier ? Task.WhenAll(earlier, gone) : gone;
                 }
             }
@@ -128,6 +129,12 @@ sealed class FakeHost : IAsyncDisposable
     // Runs asked to stop, until their pipes have gone; under handoff, with server.
     readonly object handoff = new();
     Task? leaving;
+
+    // While set, a run asked to stop still answers until it completes, as a host slow to go on a starved runner.
+    public TaskCompletionSource? HoldStop { get; set; }
+
+    // Once every run asked to stop has gone.
+    public Task GoneAsync() { lock (handoff) { return leaving ?? Task.CompletedTask; } }
 
     // A request the host takes its time over, held by awaiting. Held by blocking (.Wait, .Result,
     // SpinWait) each one kept a pool thread for up to Patience, and the tests side by side then
@@ -303,9 +310,14 @@ sealed class FakeHost : IAsyncDisposable
 
     // Started at once, unless the test has handlers to attach first: the app constructs its
     // view models before it starts the connection, so none of them misses the first snapshot.
-    public HostConnection Connect(IUiDispatcher? ui = null, bool start = true, Action<string>? log = null)
+    // refresh: the capability refresh, whose post comes on its own every 10 s by default; a test that counts what a held
+    // dispatcher holds sets it out of reach, or a slow run takes that post for one of its own (#7731).
+    public HostConnection Connect(IUiDispatcher? ui = null, bool start = true, Action<string>? log = null, TimeSpan? refresh = null)
     {
-        var c = new HostConnection(ct => LocalClient.ConnectAsync(Endpoint, TimeSpan.FromSeconds(1), ct), ui ?? new LockedDispatcher(), log) { RetryDelay = TimeSpan.FromMilliseconds(100) };
+        var open = (CancellationToken ct) => LocalClient.ConnectAsync(Endpoint, TimeSpan.FromSeconds(1), ct);
+        var c = refresh is { } r
+            ? new HostConnection(open, ui ?? new LockedDispatcher(), log) { RetryDelay = TimeSpan.FromMilliseconds(100), CapabilityRefresh = r }
+            : new HostConnection(open, ui ?? new LockedDispatcher(), log) { RetryDelay = TimeSpan.FromMilliseconds(100) };
         if (start) { c.Start(); }
         return c;
     }
@@ -327,12 +339,16 @@ sealed class FakeTasks : ILogonTasks
     // Instances ended by Stop (IRegisteredTask.Stop), after which that task reads not Running until run again.
     public List<string> Ended { get; } = [];
     readonly HashSet<string> ended = [];
+    // What ending the instance ends with it (the launcher, and the host in its job), as a test says.
+    public Action? OnStop;
     public void Stop(string name)
     {
         Ended.Add(name);
         ended.Add(name);
+        OnStop?.Invoke();
     }
     public bool Exists(string name) => Registered.ContainsKey(name);
+    public string? Xml(string name) => Registered.GetValueOrDefault(name);
     // Tasks a person disabled in Task Scheduler.
     public HashSet<string> Disabled { get; } = [];
     public bool IsEnabled(string name) => Exists(name) && !Disabled.Contains(name);

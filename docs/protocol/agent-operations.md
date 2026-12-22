@@ -66,6 +66,22 @@ See [sessions.list](v1-sessions.md#sessionslist) and
 - Each accepted call invokes the `AuditFleetList` hook with the agent's principal. It records nothing until the audit log (#1401) is assigned to it.
 - Reads the connection-local registry/presence view, including known-only machines, without query-triggered network I/O; see [host-local fleet reads](../design/local-fleet-registry.md) for `fresh: true` and relay-first deployment requirements. A relay without `registryStreamV1` refuses `unsupported`, not a per-query fetch fallback.
 
+### Role roster (`view: "roles"`, dark)
+
+```json
+{ "id": 4, "op": "fleet.list", "data": { "view": "roles", "roles": ["chief", "quality"] } }
+```
+
+The agent-readable role roster ([role-roster.md](../design/role-roster.md)): one relay `seat-read` of every seat and ONE scoped
+registry snapshot, never a read per role. `roles` is 1 to 64 distinct catalog role names; any other member (`include`, `page`, a
+machine or account) or value refuses before any read. Reply: `{ "fleetScope", "roles": [ { "role", "roleId", "state"?, "result",
+"session"? } ] }`, one row per requested role in request order. `result` is `found` (one uniquely verified live holder: `session`
+is `{ "id", "node", "machine", "state", "since", "model"? }`), `noHolder`, `quiescing` (pending; never an ID), `closed` (a closing
+or closed seat), `notOpen` (no seat), `offline` (the holder is not live where coverage is known) or `incomplete` (two live
+matches, an unverified one, or unknown coverage). No row carries a name; only `found` carries IDs. An unreadable seat table,
+no role seats on this host or a connection, account or scope change before the answer completes refuses the whole read.
+Nothing is kept; the answer grants no send or other authority.
+
 ### Paging
 
 One message holds at most 65,519 bytes, so a large fleet's unpaged reply is refused as `response too large`. A client that expects that asks for pages; a call without `page` is answered exactly as above.
@@ -137,6 +153,14 @@ The exclusive `sessionId` accepts a live node, its bare 16 lowercase hex digits,
 
 A session that was not launched into its role (a person-started coordinator) claims that role's seat itself, as a launch into the role does once it registers: `agent-bridge-host agents claim-seat --role <catalog role>`, run inside the session. The session is the one the connection's live `session` agent credential names (at least `read+reply`; a script credential is refused), never one the caller names, and `role` must be in this host's role catalog (`fleet.roles`), whose `kind` is the seat's class. The host claims through its seat client with one activation per session and role, so claiming again while holding the seat re-adopts it, and renews the binding until the session goes. The relay applies the launch-time holder checks: `refused: fleet.seat-claim role <name>: seat held` while another session holds it, `seat not-allowed` until this host publishes the session, `seat unavailable` with no relay offering `roleSeatsV1`. The answer is `{ "role", "roleClass", "roleId", "epoch" }`.
 
+### Subject custody holder (#6865)
+
+```json
+{ "id": 7, "op": "fleet.find", "data": { "roleClass": "builder", "subject": { "kind": "pr", "provider": "github", "repository": "danswett/agent-bridge", "number": 6865 } } }
+```
+
+`roleClass` (a class name, as `role`) with a `subject` object, `{ kind: pr|issue, provider, repository, number }` or `{ kind: lane, namespace, key }`, never combined with `role`, `sessionId`, `displayRole`, `name` or `machineName`; the relay validates the subject's members. Custody first ([roster-custody-index.md](../design/roster-custody-index.md)): the host reads the subject's custody (`custody-read`, needing `subjectCustodyV1` as well as `roleSeatsV1`) and, when it is assigned, that seat's holder now (`seat-read`), then answers exactly as for that holder's `sessionId`. It never routes elsewhere: an assigned seat with no holder (`... the subject's seat has no holder now; held, never routed elsewhere`), unknown custody (`... custody unknown (expired or unconfirmed); held, never routed elsewhere`) and an unreadable store (`... custody <code>`) are refused; so is a proven no-match (`... no custody for that subject; least-loaded fallback is not built yet`), until the least-loaded fallback exists. Both reads go on one relay connection for one account, and the registry is then read only for that account: a relay replaced during either read makes the custody unknown (`... custody unavailable`), a registry answering for another account is refused (`... the registry answered for another account than the custody; held, never routed elsewhere`), and so is a registry read once that connection has been replaced, even for the same account (`... the relay connection the custody was read on was replaced; ask again`). Every refusal starts `refused: fleet.find roleClass <class>`. The answer adds `seat` as for `role`, and `custody`: `{ "revision": <n> }`, the custody revision it was resolved at. On the command line: `sessions find --role-class builder --subject pr:github:danswett/agent-bridge:6865` (or `issue:<provider>:<repository>:<number>`, `lane:<namespace>:<key>`).
+
 ### Display-role discovery (never routing)
 
 ```json
@@ -182,3 +206,15 @@ Only explicit host-owned names publish; no inferred fallback or agent rename.
 After incomplete/unverified checks, same-host live duplicates stay ambiguous; cross-host proof is specified there.
 Name-based routing is superseded by ID-only lookup; this proposal grants no routing or role-claim authority. #1776 and the design's unowned reader/clock prerequisites
 still gate roster verification and replacement selection: no interim key and no unsigned `found` beyond the messaging-only own-account exception above.
+
+## `review.read`
+
+A live session credential reads the relay's durable review records for one pull request's exact head
+([review-records.md](../design/review-records.md) S1b): `{repository, pr, head}`, nothing else. The host sends the relay's
+`review-read` with the caller's own credential session as `readerSession`, never a session the caller names, so the relay's
+read-all rule (the Chief or Quality seat holder) and its own-scope rule judge the real session. It answers `{head, at, records}`,
+or only `{error}`: `unavailable` without a relay offering `reviewRecordsV1`, else the relay's code. Script credentials,
+credentials below `read` scope and callers without `agent.hello` are refused before any relay request; so is a read whose
+audit row cannot be written. Read-only: it never claims, releases or writes.
+`agent-bridge-host review read --repo <owner/name> --pr <n> --head <sha>` prints that answer as one JSON line and exits 1 on an
+error; CI's `review-need --source relay` is its caller.
