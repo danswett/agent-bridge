@@ -176,7 +176,8 @@ name the composition gives. `agent-bridge-host meter [--profile <name>]` prints 
 answer). With `--window <seconds>` (1-86400) it reads it at the start and end of the window and prints rates instead:
 `{ "schema": 1, "from", "to", "windowSeconds", "calls": [{ "verb", "perHour" }], "timers": [{ "owner", "createdPerMinute",
 "firedPerMinute" }], "allocatedBytesPerSecond", "collectionsPerMinute": [gen0, gen1, gen2] }`, each over the window's `elapsed` and
-only names that grew, less the end read's own `hello` and `host.meter` (or `other`, where the name cap put them); a host restart, or its wall clock moving more than 2 s or 5% against `elapsed`, during the window gives no rates (exit 6). Run it beside quality's `efficiency-baseline` over
+only names that grew, less the end read's own `hello` and `host.meter` (or `other`, where the name cap put them); a host restart, or its wall clock moving more than 2 s or 5% against `elapsed`, during the window, or a `to` not after `from`, gives no rates (exit 6). A host from before `elapsed` omits it: the
+one-shot read prints it without, and `--window` exits 6 at once, before waiting, asking for a host update. Run it beside quality's `efficiency-baseline` over
 the same window for a slice's before and after numbers.
 
 `host.workspace.fleetWorkers` reads or changes the stored fleet-worker tick for one

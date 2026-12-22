@@ -50,14 +50,18 @@ public static class HostMeterCommands
         {
             var first = await Read();
             if (window is not { } span) { output.WriteLine(JsonSerializer.Serialize(first, ProtocolJson.Options)); return 0; }
+            // An older host without elapsed measures no window: said at once, not after waiting the window out.
+            const string Older = "meter unavailable: the host is too old to measure a window; update the host";
+            if (first.Elapsed is not { } from) { error.WriteLine(Older); return 6; }
             await wait(TimeSpan.FromSeconds(span));
             var last = await Read();
             // Another host run in between has counts of its own from zero: a rate across the two would be wrong, so none is given.
             if (last.Since != first.Since) { error.WriteLine("meter unavailable: the host restarted during the window"); return 6; }
+            if (last.Elapsed is not { } to) { error.WriteLine(Older); return 6; }
             // The window is the host's monotonic elapsed time; a wall clock set back or forward meanwhile (beyond 2s or 5%) makes the
-            // from/to times wrong, so no rate is given. An older host without elapsed measures no window either.
-            var seconds = last.Elapsed - first.Elapsed;
-            if (seconds <= 0 || Math.Abs((last.At - first.At).TotalSeconds - seconds) > Math.Max(2, seconds * 0.05))
+            // from/to times wrong, so no rate is given, nor for a "to" not after "from" however small the gap.
+            var seconds = to - from;
+            if (seconds <= 0 || last.At <= first.At || Math.Abs((last.At - first.At).TotalSeconds - seconds) > Math.Max(2, seconds * 0.05))
             { error.WriteLine("meter unavailable: the host's clock moved during the window"); return 6; }
             output.WriteLine(JsonSerializer.Serialize(Rates(first, last), ProtocolJson.Options));
             return 0;
@@ -72,9 +76,10 @@ public static class HostMeterCommands
 
     // Over the window the two snapshots measured (the host's monotonic clock), each count's growth only: a name first seen in the window
     // grew from 0. The end read's own calls are not the host's load, so they are taken off, from "other" where the name cap put them.
+    // Both snapshots carry elapsed (RunAsync refuses a window without).
     internal static HostMeterRates Rates(HostMeterSnapshot first, HostMeterSnapshot last)
     {
-        var seconds = last.Elapsed - first.Elapsed;
+        var seconds = last.Elapsed!.Value - first.Elapsed!.Value;
         var calls = first.Calls.ToDictionary(c => c.Verb, c => c.Count, StringComparer.Ordinal);
         foreach (var verb in OwnRead.Select(v => last.Calls.Any(c => c.Verb == v) ? v : HostMeter.Other))
         { calls[verb] = calls.GetValueOrDefault(verb) + 1; }

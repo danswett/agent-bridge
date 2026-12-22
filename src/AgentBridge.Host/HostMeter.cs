@@ -77,7 +77,8 @@ public sealed class HostMeter
             .Select(static t => new HostMeterTimers(t.Key, Interlocked.Read(ref t.Value.Created), Interlocked.Read(ref t.Value.Fired)))]);
 }
 
-public sealed record HostMeterSnapshot(int Schema, DateTimeOffset Since, DateTimeOffset At, double Elapsed, long AllocatedBytes, int[] Collections,
+// Elapsed is null from a schema-1 host older than it, which then measures no window.
+public sealed record HostMeterSnapshot(int Schema, DateTimeOffset Since, DateTimeOffset At, double? Elapsed, long AllocatedBytes, int[] Collections,
     HostMeterCalls[] Calls, HostMeterTimers[] Timers);
 public sealed record HostMeterCalls(string Verb, long Count);
 public sealed record HostMeterTimers(string Owner, long Created, long Fired);

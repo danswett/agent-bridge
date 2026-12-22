@@ -161,4 +161,45 @@ public sealed class HostMeterTests : IDisposable
         foreach (var bad in new[] { new[] { "meter", "--window", "0" }, ["meter", "--window", "86401"], ["meter", "--window"], ["meter", "--window", "5", "--window", "6"], ["meter", "--profile", "a", "--profile", "b"] })
         { Assert.Equal(2, await HostMeterCommands.RunAsync(bad, root, new StringWriter(), new StringWriter(), Read, Wait)); }
     }
+
+    // #7764 review: a schema-1 host from before elapsed omits it. A one-shot read keeps it omitted, and a window is refused at
+    // once, before any wait, asking for a host update.
+    [Fact]
+    public async Task An_older_host_without_elapsed_prints_none_and_gets_no_window()
+    {
+        var old = JsonSerializer.SerializeToNode(new HostMeter(new FakeTimeProvider()).Snapshot(), ProtocolJson.Options)!.AsObject();
+        Assert.True(old.Remove("elapsed"));
+        Task<JsonElement> Old(LocalEndpoint _) => Task.FromResult(JsonSerializer.SerializeToElement(old));
+        var output = new StringWriter();
+        Assert.Equal(0, await HostMeterCommands.RunAsync(["meter"], root, output, new StringWriter(), Old));
+        Assert.DoesNotContain("elapsed", output.ToString());
+        var waited = false;
+        var error = new StringWriter();
+        Assert.Equal(6, await HostMeterCommands.RunAsync(["meter", "--window", "86400"], root, new StringWriter(), error, Old,
+            _ => { waited = true; return Task.CompletedTask; }));
+        Assert.False(waited);
+        Assert.Contains("update", error.ToString());
+    }
+
+    // #7764 review: within the tolerance, a wall clock that went back still gives a reversed interval; it is refused on its own.
+    [Fact]
+    public async Task A_window_whose_wall_time_did_not_advance_gives_no_rates()
+    {
+        var clock = new FakeTimeProvider();
+        var meter = new HostMeter(clock);
+        var start = meter.Snapshot();
+        clock.Advance(TimeSpan.FromSeconds(1));
+        var now = meter.Snapshot();
+        foreach (var at in new[] { start.At.AddSeconds(-0.5), start.At })
+        {
+            var reads = 0;
+            Task<JsonElement> Read(LocalEndpoint _) =>
+                Task.FromResult(JsonSerializer.SerializeToElement(reads++ == 0 ? start : now with { At = at }, ProtocolJson.Options));
+            var output = new StringWriter();
+            var error = new StringWriter();
+            Assert.Equal(6, await HostMeterCommands.RunAsync(["meter", "--window", "1"], root, output, error, Read, _ => Task.CompletedTask));
+            Assert.Equal("", output.ToString());
+            Assert.Contains("clock moved", error.ToString());
+        }
+    }
 }
