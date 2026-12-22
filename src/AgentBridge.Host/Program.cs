@@ -727,6 +727,7 @@ async Task<int> ServeAsync(HostHandover handover)
         var heldNotice = new HeldMailNotice(() => source.Snapshot().Select(s => (s.Id, headless.Channels.TurnOf(s.Id, DateTimeOffset.UtcNow)?.Turn)),
             push.NotifyHeld, Log);
         push.StillHeld = heldNotice.Holds;
+        push.StillUrgent = heldNotice.HoldsUrgent;
         _ = heldNotice.RunAsync(() => DateTimeOffset.UtcNow, ct => Task.Delay(HeldMailNotice.Tick, ct), stop.Token);
     }
     // What a reboot or a crash took (#780, docs/host-launch.md): the sessions live now, written down

@@ -1130,6 +1130,26 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal(0, notifier.Pending);
     }
 
+    // Loop report review: a queued notice that named a turn urgent is downgraded once that turn's urgent mail has drained but other mail stays.
+    [Fact]
+    public async Task A_queued_held_mail_notice_is_downgraded_when_a_turn_no_longer_holds_urgent_mail()
+    {
+        Start();
+        Subscribe(Phone);
+        var urgent = true;
+        notifier.StillHeld = (session, turn) => (session, turn) == ("aaaaaaaa", "t1");
+        notifier.StillUrgent = (session, turn) => urgent;
+        sender.Connected = false;
+        notifier.NotifyHeld([new("aaaaaaaa", "t1", true)]);
+        urgent = false;
+        sender.Connected = true;
+        await notifier.PumpAsync();
+
+        var notice = Assert.Single(Received()).Notification;
+        Assert.Equal(("A turn may be looping", "Mail held over 10 min, may be looping: aaaaaaaa"),
+            (notice.GetProperty("title").GetString(), notice.GetProperty("body").GetString()));
+    }
+
     // Loop report review: a newer held-mail notice takes in the turns of one not yet sent, urgent first, so none is lost.
     [Fact]
     public async Task A_newer_held_mail_notice_merges_the_turns_of_one_not_yet_sent()

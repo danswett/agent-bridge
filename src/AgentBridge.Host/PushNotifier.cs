@@ -260,6 +260,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     public Func<IReadOnlyList<TrustQuestion>>? TrustQuestions { get; set; }
     // Whether a turn a held-mail notice names still holds mail (HeldMailNotice.Holds); null keeps every turn.
     public Func<string, string, bool>? StillHeld { get; set; }
+    // Whether such a turn still holds urgent mail (HeldMailNotice.HoldsUrgent); one that does not is named as possibly looping. Null keeps it urgent.
+    public Func<string, string, bool>? StillUrgent { get; set; }
 
     public PushNotifier(ISessionSource source, MachineInfo machine, PushStore store, PushOptions? options = null, Action<string>? log = null, TimeProvider? time = null,
         RemoteAuthorization? trust = null)
@@ -428,9 +430,10 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     bool RefreshHeld(Outgoing outgoing, PushSubscriber sub)
     {
         if (outgoing.Held is not { } held || StillHeld is not { } still) { return true; }
-        var current = held.Where(d => still(d.Session, d.Turn)).ToArray();
+        var current = held.Where(d => still(d.Session, d.Turn))
+            .Select(d => d.Urgent && StillUrgent is { } urgent && !urgent(d.Session, d.Turn) ? d with { Urgent = false } : d).ToArray();
         if (current.Length == 0) { return false; }
-        if (current.Length < held.Count)
+        if (!current.SequenceEqual(held))
         {
             var (title, body) = HeldMailNotice.Compose(current);
             outgoing.Held = current;

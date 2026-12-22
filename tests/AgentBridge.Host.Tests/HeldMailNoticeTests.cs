@@ -131,4 +131,23 @@ public class HeldMailNoticeTests
         Assert.False(notice.Holds("s1", "t1"));
         Assert.False(notice.Holds("s2", "t2"));
     }
+
+    // Loop report review: a turn whose urgent mail drained while other mail stays no longer holds urgent mail; an unknown report keeps it.
+    [Fact]
+    public void A_turn_whose_urgent_mail_drained_no_longer_holds_urgent_mail_but_an_unknown_one_keeps_it()
+    {
+        open.Add(("s1", Turn("t1", 2, 1)));
+        notice.Pass(T0);
+        Assert.True(notice.HoldsUrgent("s1", "t1"));
+
+        open[0] = ("s1", null);
+        notice.Pass(T0.AddMinutes(1));
+        Assert.True(notice.HoldsUrgent("s1", "t1"));
+
+        open[0] = ("s1", Turn("t1", 1, 0));
+        notice.Pass(T0.AddMinutes(2));
+        Assert.True(notice.Holds("s1", "t1"));
+        Assert.False(notice.HoldsUrgent("s1", "t1"));
+        Assert.False(notice.HoldsUrgent("s2", "t2"));
+    }
 }

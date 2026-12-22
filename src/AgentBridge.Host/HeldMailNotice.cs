@@ -28,6 +28,8 @@ public sealed class HeldMailNotice(Func<IEnumerable<(string Session, KeeperTurn?
 
     // Whether that turn held mail at the last pass, or its report has been unknown since.
     public bool Holds(string session, string turn) { lock (gate) { return seen.ContainsKey((session, turn)); } }
+    // Whether that turn held urgent mail at the last pass; while its report is unknown, true, so a notice keeps what it said.
+    public bool HoldsUrgent(string session, string turn) { lock (gate) { return seen.TryGetValue((session, turn), out var s) && (s.Urgent is not null || s.Held is null); } }
 
     public void Pass(DateTimeOffset now)
     {
