@@ -263,6 +263,23 @@ public sealed class CodexAppServerAdapterTests
         Assert.Equal("turn-silent", Silent());
     }
 
+    // An item started and completed before the turn/start answer, with the early buffer full, is not left running (it would hide silence).
+    [Fact]
+    public async Task An_item_completed_before_the_turn_start_answer_at_capacity_is_not_left_running()
+    {
+        adapter = new(new CodexClient(server), @"C:\work", capacity: 1, wait: clock.Wait) { Clock = () => now };
+        await Ready();
+        var admission = adapter.SendAsync(Env("first"), default);
+        var start = await Started("first");
+        server.Item("turn_1");
+        server.ItemDone("turn_1");
+        server.Reply(start, """{"turn":{"id":"turn_1","status":"inProgress"}}""");
+        await admission.WaitAsync(TimeSpan.FromSeconds(5));
+        await clock.Pending(TurnSettle.SilentCheck);
+        for (var i = 0; i < TurnSettle.SilentAfter / TurnSettle.SilentCheck + 10 && Silent() is null; i++) { await Check(TurnSettle.SilentCheck); }
+        Assert.Equal("turn-silent", Silent());
+    }
+
     // A question opened on a turn already faulted clears the fault at the next check: the turn waits on a person.
     [Fact]
     public async Task A_question_opened_on_a_silent_turn_clears_its_fault()

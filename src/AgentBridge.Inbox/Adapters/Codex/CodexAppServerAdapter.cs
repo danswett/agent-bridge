@@ -71,8 +71,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     readonly List<RuntimeEvent> log = [];
     // While turn/start is in flight its notifications can be read before its answer: they are kept by turn id until the answer names it.
     readonly HashSet<string> earlyContent = [];
-    // Items started (true) or completed (false) before the turn/start answer, in order, by turn id: replayed into its Running.
-    readonly List<(string Turn, string Item, bool Started)> earlyItems = [];
+    // Items started and not yet completed before the turn/start answer, by turn id: replayed into its Running.
+    readonly List<(string Turn, string Item)> earlyItems = [];
     readonly Dictionary<string, string> earlyEnd = [];
     TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     Task<Negotiation>? negotiation;
@@ -313,8 +313,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         {
             var seen = earlyContent.Contains(id);
             turn.Since = turn.Checked = Clock();
-            foreach (var (_, item, started) in earlyItems.Where(e => e.Turn == id))
-            { if (!started) { turn.Running.Remove(item); } else if (turn.Running.Count < capacity) { turn.Running.Add(item); } }
+            foreach (var (_, item) in earlyItems.Where(e => e.Turn == id)) { if (turn.Running.Count < capacity) { turn.Running.Add(item); } }
             earlyItems.Clear();
             (current, writing, op.Now.Turn, op.Now.State) = (turn, null, id, seen ? RuntimeIngested : ProviderAdmitted);
             Emit("turn-start", op, ProviderAdmitted); if (seen) { Emit("ingested", op, RuntimeIngested); }
@@ -445,8 +444,12 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             {
                 if (status is not null) { earlyEnd[turnId] = status; return; }
                 earlyContent.Add(turnId);
-                if (Text(Prop(p, "item"), "id") is { } early && method is "item/started" or "item/completed" && earlyItems.Count < capacity)
-                { earlyItems.Add((turnId, early, method == "item/started")); }
+                // Its completion takes back its start, so a full buffer never leaves a finished item running.
+                if (Text(Prop(p, "item"), "id") is { } early)
+                {
+                    if (method == "item/completed") { earlyItems.Remove((turnId, early)); }
+                    else if (method == "item/started" && earlyItems.Count < capacity) { earlyItems.Add((turnId, early)); }
+                }
                 return;
             }
             if (status is null)
