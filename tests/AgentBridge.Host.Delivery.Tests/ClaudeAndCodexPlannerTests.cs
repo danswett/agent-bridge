@@ -82,7 +82,7 @@ public partial class ClaudeAndCodexPlannerTests
     }
 
     [Fact]
-    public void An_empty_multi_select_is_refused_and_other_words_are_offered_only_for_a_question_asked_by_itself_with_one_choice()
+    public void An_empty_multi_select_is_refused_and_other_words_are_offered_alone_or_in_a_form_whose_questions_all_have_headers()
     {
         var input = Claude.Ask(("Which features?", true, ["Auth", "Billing"]));
         Assert.Contains("at least one", Refusal(input, new Dictionary<string, object> { ["Which features?"] = Array.Empty<string>() }));
@@ -101,11 +101,18 @@ public partial class ClaudeAndCodexPlannerTests
         Assert.Null(Answers.Check(Ask(input).Question, listed));
         Assert.True(ClaudeOther.Asked(Ask(input).Form, listed));
         Assert.Contains("expected a list", Answers.Check(Ask(input).Question, CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which features?"] = new { other = "Search" } })));
-        // A question among several is not offered it, and its words are refused before any key.
-        var two = Ask(Claude.Ask(("Which database?", false, ["PostgreSQL", "SQLite"]), ("Which size?", false, ["Small", "Large"])));
-        Assert.All(two.Question.Fields, f => Assert.Null(f.AllowOther));
-        Assert.Contains("no other answer", Answers.Check(two.Question, CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which database?"] = new { other = "MySQL" }, ["Which size?"] = "Small" })));
-        Assert.False(ClaudeOther.Asked(two.Form, CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which database?"] = new { other = "MySQL" }, ["Which size?"] = "Small" })));
+        // A form of several questions offers it in each (#42 part b), read back by their headers on its review screen.
+        var formed = Claude.Ask(("Which database?", false, ["PostgreSQL", "SQLite"]), ("Which size?", false, ["Small", "Large"]));
+        var mixed = CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which database?"] = new { other = "MySQL" }, ["Which size?"] = "Small" });
+        var two = Ask(formed);
+        Assert.All(two.Question.Fields, f => Assert.True(f.AllowOther));
+        Assert.Null(Answers.Check(two.Question, mixed));
+        Assert.True(ClaudeOther.Asked(two.Form, mixed));
+        Assert.Equal([("Which database?", "MySQL"), ("Which size?", "Small")], ClaudeOther.Expected(two.Form, mixed)!.Fields);
+        // One without a header could not be read back, so none of that form's questions offers it.
+        formed["questions"]![1]!.AsObject().Remove("header");
+        Assert.All(Ask(formed).Question.Fields, f => Assert.Null(f.AllowOther));
+        Assert.Contains("no other answer", Answers.Check(Ask(formed).Question, mixed));
     }
 
     [Fact]

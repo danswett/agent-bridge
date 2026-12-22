@@ -567,7 +567,12 @@ internal static class QuestionMapper
             }
         }
         if (fields.Count is 0 or > 4 || Json.IsLossy(input)) { drivable = false; }
-        if (drivable && fields is [{ Type: FieldType.Choice or FieldType.Multi } alone]) { fields[0] = alone with { AllowOther = true }; }
+        // An answer of your own: in a question asked by itself (#7947), or in each of a form's questions when every one of
+        // them has a header, which its review screen reads the answers back by (#42 part b).
+        if (drivable && (fields.Count == 1 || fields.All(f => f.Title is { Length: > 0 })))
+        {
+            for (var i = 0; i < fields.Count; i++) { fields[i] = fields[i] with { AllowOther = true }; }
+        }
         var message = questions.Count == 0 ? "Claude needs an answer." : string.Join("\n\n", questions);
         return new Question
         {

@@ -1880,7 +1880,20 @@ public sealed class AnswerService : ISessionAnswerer
             if (!form.Matches(question)) { return Refused("the question's form reads differently here than the client was shown; answer at the machine"); }
             ClaudePlan? planned;
             string? problem;
-            if (ClaudeOther.Asked(form, request))
+            IReadOnlyList<string>? formRows = null;
+            if (ClaudeOther.Asked(form, request) && form.Fields.Count > 1)
+            {
+                // A form of several questions with words of the person's own (#42 part b): only its first step can be
+                // planned before anything is typed, and nothing is typed unless that step holds to the screen read now.
+                (planned, problem) = ClaudeOther.Form(form, request);
+                if (planned is not null)
+                {
+                    if (await ReadRowsAsync(pid) is not { } rows) { return Refused("the session's screen could not be read, so an answer of your own cannot be typed; answer at the machine"); }
+                    if (ClaudeOther.Step(form, request, 0, rows).Problem is { } unseen) { return Refused(unseen); }
+                    formRows = rows;
+                }
+            }
+            else if (ClaudeOther.Asked(form, request))
             {
                 // Words of the person's own (#7947) go only into the prompt as it is read on screen now, in this typing turn:
                 // each of their sends is held to those rows, so nothing is typed into a prompt that cannot be recognised.
@@ -1894,7 +1907,7 @@ public sealed class AnswerService : ISessionAnswerer
             (plan, from) = (planned, call.ScannedTo);
 
             if (Claim(attempt, request, by, new("claude", transcript, question.Id, from), question.AskedAt, timeline) is { } claimed) { return Refused(claimed); }
-            typed = await TypeAsync(pid, plan.Keys, timeline);
+            typed = formRows is null ? await TypeAsync(pid, plan.Keys, timeline) : await ClaudeFormAsync(session.Id, pid, form, request, formRows, (transcript, question.Id, from), timeline);
         }
         finally { gate.DoneTyping(); }
 
@@ -1911,6 +1924,66 @@ public sealed class AnswerService : ISessionAnswerer
             Recheckable(request, () => Task.FromResult(LateClaude(transcript, question.Id, from, plan, timeline)));
         }
         return result;
+    }
+
+    // A form's steps, each planned from the screen once the step before it has changed it and it reads the same twice
+    // running. Anything that does not hold after the first step stops the typing there, as part of the answer typed.
+    async Task<InjectionResult> ClaudeFormAsync(string sessionId, int pid, ClaudeForm form, AnswerRequest request, IReadOnlyList<string> rows,
+        (string Transcript, string ToolUseId, long From) call, DeliveryTimeline timeline)
+    {
+        InjectionResult typed = new(InjectionStatus.NothingTyped, "");
+        for (var step = 0; step <= form.Fields.Count; step++)
+        {
+            if (step > 0)
+            {
+                var (shown, _, why) = await FieldShownAsync(pid, rows, _ => 0);
+                if (shown is null) { return Unfinished(why!); }
+                rows = shown;
+            }
+            var (keys, problem) = ClaudeOther.Step(form, request, step, rows);
+            if (keys is null) { return step == 0 ? new(InjectionStatus.NothingTyped, problem!) : Unfinished(problem!); }
+            // The admission checks held for the first step only: a later step, the review's Enter included, is typed only while
+            // the same call is still asked and unanswered, by the same process, with agent-ha-bridge not running (#9125 review, P1).
+            if (step > 0 && Fence() is { } gone) { return Unfinished(gone); }
+            // And so is every send of every step, as the worker types it: the call can end while a step's own keys go.
+            var proceed = keys.Proceed;
+            var final = keys.Final;
+            keys = keys with { Proceed = () => proceed?.Invoke() ?? Fence(), Final = () => final?.Invoke() ?? Fence() };
+            log($"form step {step + 1} of {form.Fields.Count + 1}: {keys.Describe()}");
+            // Only the review's Enter, the form's own submit, is every key gone (#9125 review): an earlier step is not typed yet.
+            typed = AfterPart(await TypeAsync(pid, keys, timeline, final: step == form.Fields.Count), step > 0);
+            if (typed.Status == InjectionStatus.Interrupted) { return Unfinished(typed.Detail); }
+            if (typed.Status != InjectionStatus.Typed) { return typed; }
+        }
+        return typed;
+
+        static InjectionResult Unfinished(string why) => new(InjectionStatus.Interrupted, $"{why}; the rest of the answer was not typed; finish it at the machine");
+
+        // A check that cannot be made stops the typing like one that fails: once keys have gone, a throw must not skip the
+        // settling of what was typed and leave it audited as refused (#9125 review, P2).
+        string? Fence()
+        {
+            try { return StillAsked(sessionId, pid, call); }
+            catch (Exception e)
+            {
+                log($"could not check the question of {Short(sessionId)} while its form was typed: {e.GetType().Name}: {e.Message}");
+                return "the question could not be checked while the form was being typed";
+            }
+        }
+    }
+
+    string? StillAsked(string sessionId, int pid, (string Transcript, string ToolUseId, long From) call)
+    {
+        if (probe.Active() is { } active) { return active; }
+        var state = ClaudeTranscript.Since(call.Transcript, call.ToolUseId, call.From);
+        if (!state.Readable) { return "the session's transcript could not be read"; }
+        if (state.Answer is not null || state.Interrupted) { return "the question was answered or interrupted while the form was being typed"; }
+        if (source.Get(sessionId)?.Question?.Id != call.ToolUseId) { return "the session is no longer asking that question"; }
+        if (!processes.GetAgentProcesses(AgentKind.Claude).Any(p => p.Id == pid) || guard.Refuse(pid) is not null)
+        {
+            return "the session's process changed while the form was being typed";
+        }
+        return null;
     }
 
     // A Claude answer reported unconfirmed, read again, as LateCopilot.

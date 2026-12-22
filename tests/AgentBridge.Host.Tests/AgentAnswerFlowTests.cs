@@ -1291,7 +1291,9 @@ public sealed partial class AgentAnswerFlowTests : IAsyncLifetime
     {
         public Queue<string?>? Answers;
 
-        public string? Active() => Answers is { Count: > 0 } queue ? queue.Dequeue() : null;
+        public Exception? Throws;
+
+        public string? Active() => Throws is { } e ? throw e : Answers is { Count: > 0 } queue ? queue.Dequeue() : null;
     }
 
     // The fixture's sessions as a host that has just started, or whose discovery is held, sees them:
@@ -1355,10 +1357,28 @@ public sealed partial class AgentAnswerFlowTests : IAsyncLifetime
             return Task.FromResult(new ConsoleScreen(Screen, Screen is null ? "this host cannot read the session's screen" : null));
         }
 
+        // As the worker types: the plan's Proceed once, then its Final before each send, counting the sends that went.
+        public bool Fenced;
+        public Action<KeyPlan, int>? OnSend;
+        public int Sent;
+
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
             Before?.Invoke();
             lock (Plans) { Plans.Add((processId, plan)); }
+            if (Fenced && Result.Status == InjectionStatus.Typed)
+            {
+                if (plan.Proceed?.Invoke() is { } stop) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {stop}")); }
+                for (var i = 0; i < plan.Sends.Count; i++)
+                {
+                    if (plan.Final?.Invoke() is { } why)
+                    {
+                        return Task.FromResult(new InjectionResult(i == 0 ? InjectionStatus.NothingTyped : InjectionStatus.Interrupted, $"stopped before typing: {why}"));
+                    }
+                    Sent++;
+                    OnSend?.Invoke(plan, i);
+                }
+            }
             if (Result.Status == InjectionStatus.Typed) { OnInject?.Invoke(plan); }
             return Task.FromResult(Result);
         }
