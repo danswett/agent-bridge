@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -551,6 +551,36 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(launch.Launch);
 
         await Wait.UntilAsync(() => focused is not null && Volatile.Read(ref optionsAsked) > listed, "focus and a fresh listing");
+        Assert.Equal("model", focused);
+        Assert.True(launch.MoreOpen);
+    }
+
+    // #7967: a machine name holding ": '" is taken off by the name shown; without it the value is in doubt and the host's words stay.
+    [Fact]
+    public void A_not_offered_reason_from_a_machine_whose_name_holds_quotes_reads_the_value_by_that_name()
+    {
+        const string reason = "model not offered by Desk: 'Work': 'gpt-x' for Copilot; it offers gpt-y";
+        Assert.Equal((LaunchViewModel.Refusal.NotOffered, "model", "gpt-x"), LaunchViewModel.Classify(reason, null, "Desk: 'Work'"));
+        Assert.Equal((LaunchViewModel.Refusal.Other, (string?)null, (string?)null), LaunchViewModel.Classify(reason, null, "Other PC"));
+        Assert.Equal((LaunchViewModel.Refusal.NotOffered, "profile", "Bob's work"), LaunchViewModel.Classify("profile not offered by Test PC: 'Bob's work'; it offers default", null, null));
+    }
+
+    [Fact]
+    public async Task A_refusal_focuses_its_picker_only_once_the_choices_read_again_are_applied()
+    {
+        string? focused = null;
+        launch.FocusRequested += f => focused = f;
+        var listed = Volatile.Read(ref optionsAsked);
+        var release = new TaskCompletionSource();
+        host.OnAsync(LaunchProtocol.Options, async _ => { Interlocked.Increment(ref optionsAsked); await FakeHost.Until(release.Task); return options; });
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "model not offered by Test PC: 'gpt-x' for Copilot; it offers a");
+        ui.Post(launch.Launch);
+
+        await Wait.UntilAsync(() => launch.State == "refused" && Volatile.Read(ref optionsAsked) > listed, "refused and listing again");
+        await Task.Delay(200);
+        Assert.Null(focused);
+        release.SetResult();
+        await Wait.UntilAsync(() => focused is not null, "focus after the listing");
         Assert.Equal("model", focused);
         Assert.True(launch.MoreOpen);
     }
