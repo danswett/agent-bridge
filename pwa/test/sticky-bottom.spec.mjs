@@ -15,8 +15,8 @@ test.use({
   userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
 });
 
-async function send(page, turn, lines, kind = null) {
-  await page.evaluate(({ id, turn, response, kind }) => {
+async function send(page, turn, lines, kind = null, prompt = `Message ${turn}`) {
+  await page.evaluate(({ id, turn, response, kind, prompt }) => {
     const d = window.agentBridgeDemo;
     const s = d.host.get(id);
     if (kind === 'notification') {
@@ -33,11 +33,11 @@ async function send(page, turn, lines, kind = null) {
       activity: {
         ...s.activity, turnCount: turn, turn: `${id}-turn-${turn}`, responseTurn: `${id}-turn-${turn}`, kind,
         userMessageFrom: kind === 'scheduled' ? 'schedule' : 'person',
-        userMessage: `Message ${turn}`, response, reasoning: null, currentTool: null,
+        userMessage: prompt, response, reasoning: null, currentTool: null,
         own: undefined, source: undefined,
       },
     });
-  }, { id: ID, turn, response: paragraphs(turn, lines), kind });
+  }, { id: ID, turn, response: paragraphs(turn, lines), kind, prompt });
 }
 
 async function shows(page, turn, lines) {
@@ -155,6 +155,24 @@ test('new reply turns keep the reader in place and jump to the first unread answ
   await expect.poll(() => gap(pane)).toBeLessThan(4);
   await expect(jump).toHaveCount(0);
   await expect(pane.locator('[data-first-unread]')).toHaveCount(0);
+});
+
+test('the jump shows the first unread answer even when its prompt is taller than the conversation (#9101 review)', async ({ page }) => {
+  const pane = await start(page);
+  await scrollUp(page, pane);
+  const v = page.locator(`.session-view[data-id="${ID}"]`);
+  const prompt = Array.from({ length: 80 }, (_, i) => `Prompt line ${i + 1}.`).join('\n\n');
+  await send(page, 13, 30, null, prompt);
+  const jump = v.getByRole('button', { name: '1 new · Jump to first unread' });
+  await expect(jump).toBeVisible();
+  const first = pane.locator(`.history-turn[data-turn="${ID}-turn-13"]`);
+  await expect(first).toHaveAttribute('data-first-unread', '');
+  await jump.click();
+  await expect.poll(() => first.evaluate((el) => {
+    const pane = el.closest('.stream-scroll').getBoundingClientRect();
+    const reply = el.querySelector('.history-reply').getBoundingClientRect();
+    return reply.top >= pane.top - 1 && reply.top < pane.bottom;
+  })).toBe(true);
 });
 
 test('a carried notification alone marks its reply unread without changing the owner turn or reading position', async ({ page }) => {
