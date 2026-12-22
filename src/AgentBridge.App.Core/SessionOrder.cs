@@ -139,6 +139,8 @@ public sealed class SessionOrder
     public event Action? OwnEdited;
     // Raised after ApplyBatch draws a synced record: redraw the list.
     public event Action? BatchApplied;
+    // Raised after UseAccount draws another account's order, its role holders dropped: read the seats again.
+    public event Action? AccountUsed;
 
     JsonObject Drawn() => new()
     {
@@ -316,6 +318,7 @@ public sealed class SessionOrder
         holders = new Dictionary<string, string>(StringComparer.Ordinal);
         (shownPinned, shownSessions, pending) = ([], [], new(StringComparer.Ordinal));
         Save();
+        AccountUsed?.Invoke();
         return true;
     }
 
