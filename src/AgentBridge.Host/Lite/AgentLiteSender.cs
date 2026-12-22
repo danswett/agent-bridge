@@ -360,7 +360,10 @@ public sealed class AgentLiteSender(
         bool Open() => record.Peer != link.Self && mode is FleetMode fleet ? fleet.RelayOn : mode.On;
         if (!mode.On || !Open()) { return Unknown("off"); }
         if (!credentialLive(caller)) { return Unknown(NoCredential); }
-        var signed = signer();
+        (IEnvelopeSigner Sign, byte[] Point)? signed;
+        // A key that cannot be loaded is a lookup failure, never an escaping exception (same set HostSigner refuses).
+        try { signed = signer(); }
+        catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException or InvalidOperationException or CryptographicException) { return Unknown(NoSigner); }
         // Making the key can wait on its file lock: messaging turned off or a credential revoked meanwhile probes nothing.
         if (!mode.On || !Open()) { return Unknown("off"); }
         if (!credentialLive(caller)) { return Unknown(NoCredential); }

@@ -193,6 +193,21 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         Assert.Equal(sent, link.Sends);
     }
 
+    // #9042 review: a signer factory that throws while it loads the key is a lookup failure (no signer), never an escaping exception.
+    [Fact]
+    public async Task A_lookup_whose_key_cannot_be_loaded_is_unknown_without_a_signer_and_sends_no_probe()
+    {
+        ReceiveThen("channel-loss", probesLost: true);
+        var result = await RunAsync();
+        var sent = link.Sends;
+        onSign = () => throw new IOException("key file locked");
+
+        var reply = await sender!.ReceiptAsync(credentials.Check(token, ancestry).Accepted!, result.Reply.Request, default);
+
+        Assert.Equal(new LiteReceiptReply("unknown", "lookup:" + AgentLiteSender.NoSigner, result.Reply.Request), reply);
+        Assert.Equal(sent, link.Sends);
+    }
+
     // Messaging switched off cancels the probe; switched on again before the probe unwinds, it is still off, never a timeout.
     [Fact]
     public async Task A_lookup_cancelled_by_messaging_off_stays_off_when_messaging_comes_back()
