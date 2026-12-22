@@ -354,6 +354,18 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal bool Initialized { get { lock (sync) { return recovery is null || scheduler is not null || refusal is not null; } } }
 
     public bool HasPending(string session) { RetryResidues(session); return Built?.HasPending(session) == true; }
+    // Convert to headless: turning the lane off does not deliver what a built lane already accepted, so a built lane is counted and fenced
+    // either way; with the lane off and never built nothing was accepted. Settings that cannot be read, or a lane that cannot be resolved,
+    // cannot be counted, so it refuses.
+    internal (string? Refusal, IDisposable? Hold) HoldForHeadless(string session)
+    {
+        const string unreadable = "the session's waiting console mail could not be read; try again later";
+        bool on;
+        try { on = modeOn() && ReadSettings().LaneDelivery; }
+        catch (Exception e) when (e is not OutOfMemoryException) { return (unreadable, null); }
+        if (!on) { return Built is { } built ? built.HoldForHeadless(session) : (null, null); }
+        return Resolve() is { Status: LaneStatus.Ready, Scheduler: { } lane } ? lane.HoldForHeadless(session) : (unreadable, null);
+    }
     internal string[] PendingTargets() => Built?.PendingTargets() ?? [];
     internal DateTimeOffset? WakeAt(string session) => Built?.WakeAt(session);
     internal bool Lingering(string session) => Built?.Lingering(session) == true;
