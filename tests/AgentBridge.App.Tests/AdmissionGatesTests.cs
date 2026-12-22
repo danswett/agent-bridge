@@ -79,4 +79,75 @@ public sealed class AdmissionGatesTests
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
             Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]"), RequestMessage = request });
     }
+
+    // The trigger's eligibility against the profile's settings, at 03:00 Pacific (11:00 UTC in December).
+    static readonly DateTimeOffset Night = new(2026, 12, 14, 11, 0, 0, TimeSpan.Zero), Noon = new(2026, 12, 14, 20, 0, 0, TimeSpan.Zero);
+
+    [Theory]
+    [InlineData(UpdateRequest.Explicit, """{"installHold":true}""", false, null)]
+    [InlineData(UpdateRequest.Explicit, "{damaged", false, null)]
+    [InlineData(UpdateRequest.Window, null, false, null)]
+    [InlineData(UpdateRequest.Window, """{"installWindowStart":"02:00","installWindowEnd":"05:00"}""", false, null)]
+    [InlineData(UpdateRequest.Window, """{"installWindowStart":"02:00","installWindowEnd":"05:00"}""", true, "outside-install-window")]
+    [InlineData(UpdateRequest.Window, """{"installHold":true}""", false, "updates-held")]
+    [InlineData(UpdateRequest.Window, "{damaged", false, "settings-unreadable")]
+    [InlineData(UpdateRequest.Window, "null", false, "settings-unreadable")]
+    [InlineData(UpdateRequest.Window, "<unreachable>", false, "settings-unreadable")]
+    [InlineData("later", null, false, "trigger-unknown")]
+    public void A_trigger_is_held_by_the_window_only_when_the_window_started_it(string trigger, string? settings, bool noon, string? refused)
+    {
+        var folder = Directory.CreateTempSubdirectory("admission-window-").FullName;
+        try
+        {
+            var file = Path.Combine(folder, "work-settings.json");
+            // One that cannot be reached (here a folder where the file should be) is never taken for absent.
+            if (settings == "<unreachable>") { Directory.CreateDirectory(file); }
+            else if (settings is not null) { File.WriteAllText(file, settings); }
+            Assert.Equal(refused, AdmissionGates.Window(trigger, file, new FakeTimeProvider(noon ? Noon : Night)));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    // The window is judged at a time taken once the settings are read, not before: here, asking the time removes the file,
+    // so a time taken first would read the defaults (any time) and admit at noon.
+    sealed class RemovesWhenAsked(string file) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() { File.Delete(file); return Noon; }
+    }
+
+    [Fact]
+    public void The_window_is_judged_after_the_settings_are_read()
+    {
+        var folder = Directory.CreateTempSubdirectory("admission-window-").FullName;
+        try
+        {
+            var file = Path.Combine(folder, "work-settings.json");
+            File.WriteAllText(file, """{"installWindowStart":"02:00","installWindowEnd":"05:00"}""");
+            Assert.Equal("outside-install-window", AdmissionGates.Window(UpdateRequest.Window, file, new RemovesWhenAsked(file)));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    // A reader of the settings never blocks the app's atomic replacement of them.
+    [Fact]
+    public void Reading_the_settings_lets_the_app_replace_them()
+    {
+        var folder = Directory.CreateTempSubdirectory("admission-window-").FullName;
+        try
+        {
+            var file = Path.Combine(folder, "work-settings.json");
+            new AppPreferences().Save(file);
+            using (AppPreferences.OpenShared(file))
+            {
+                new AppPreferences { InstallHold = true }.Save(file);
+            }
+            Assert.True(AppPreferences.TryLoad(file)!.InstallHold);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
+    public void The_observer_reads_the_profiles_app_settings() =>
+        Assert.Equal(Path.Combine(Path.GetTempPath(), "app", "work-settings.json"), AgentBridge.HostLauncher.ObserverMode.SettingsOf(Path.Combine(Path.GetTempPath(), "work"), "work"));
 }
+
