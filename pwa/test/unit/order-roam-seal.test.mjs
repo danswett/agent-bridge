@@ -255,6 +255,18 @@ test('turning roaming off and on never counts below the device\'s earlier object
 
 const gate = () => { let open, reached; const held = new Promise((r) => { open = r; }), arrived = new Promise((r) => { reached = r; }); return { held, arrived, open, reached }; };
 
+test('another window\'s stop during a first create leaves no key kept here (#8193 review)', async () => {
+  const other = await import('../../js/order-roam.js?ctx2');
+  const records = relayRecords(), a = await device(records), published = gate(), put = records.put;
+  records.put = async (...args) => { if (args[0] === 'manifest') { published.reached(); await published.held; } return put(...args); };
+  const starting = a.start();
+  await published.arrived;
+  await other.stopOrderRoam({ account: ACCOUNT, kept: a.kept, floors: a.floors });
+  published.open();
+  await starting;
+  assert.equal(await a.kept.get(), null, 'the key written after the other window\'s stop is not kept');
+});
+
 test('a seal that a stop overtakes while it encrypts returns nothing (#8193 review)', async () => {
   const key = { epochKey: crypto.getRandomValues(new Uint8Array(32)), epoch: 'ab'.repeat(16) };
   const kept = memory(), floors = memory(), put = floors.put;

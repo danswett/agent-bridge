@@ -163,7 +163,10 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
       return Promise.resolve(op).then((r) => { if (r?.error === 'conflict') { booted(); bootstrap = null; } return r; });
     },
   };
-  const store = fenced(kept, ['get', 'put', 'delete'], account, began, true, open);
+  // A stop in another window shares only the stores: each kept-key write runs under the floor lock, which
+  // that stop forgets the key and marks the store under, and only while the stored stop mark is this start's.
+  const write = (name) => (...args) => exclusive(floors, account, async () => { if (await marked(floors) !== mark) { refuseStopped(); } return kept[name](...args); });
+  const store = fenced({ get: (...args) => kept.get(...args), put: write('put'), delete: write('delete') }, ['get', 'put', 'delete'], account, began, true, open);
   const stopped = { state: 'unavailable', reason: 'stopped', sync: null };
   let got;
   try {
@@ -196,8 +199,8 @@ export function stopOrderRoam({ account, kept, floors }) {
   const run = (async () => {
     await prior;
     await Promise.all(inFlight.get(account) ?? []);
-    await kept.delete();
     await exclusive(floors, account, async () => {
+      await kept.delete();
       const s = await floors.get();
       await floors.put({ ...(s?.next ? { next: s.next } : {}), stop: (s?.stop ?? 0) + 1 });
     }, { lockless: true });
