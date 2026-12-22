@@ -1082,6 +1082,10 @@ public sealed class FleetLaunchCommandsTests
     [InlineData(new[] { "--wait", "0" }, "--wait")]
     [InlineData(new[] { "--bogus", "x" }, "--bogus")]
     [InlineData(new[] { "--target", "nowhere" }, "target")]
+    // #8247 review: a known hyphenated flag is named by its trusted field name, which the sanitizer keeps.
+    [InlineData(new[] { "--launch-profile", "a", "--launch-profile", "b" }, "launchProfile")]
+    [InlineData(new[] { "--display-role", "a", "--display-role", "b" }, "displayRole")]
+    [InlineData(new[] { "--prompt-file", "" }, "promptFile")]
     public async Task Bad_flags_name_their_flag(string[] extra, string field)
     {
         var result = await Run([.. Flags, .. extra], (_, _) => throw new Exception("must not connect"));
