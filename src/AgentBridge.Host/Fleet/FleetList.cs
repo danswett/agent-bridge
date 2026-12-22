@@ -93,6 +93,10 @@ public interface IScopedFleetRoster : IFleetRoster
     Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct);
     Task<FleetRosterSnapshot> ReadDisplayAsync(CancellationToken ct) => ReadScopedAsync(ct);
     Task<FleetRosterSnapshot> ReadForIdAsync(string id, string? machine, CancellationToken ct) => ReadScopedAsync(ct);
+    // #6577: retained last-known history is held and nothing newer is published yet.
+    bool HasRetainedDisplay => false;
+    // #9119 review: this account's rows a restarted host restored from its checkpoint, until they expire, kept after publication.
+    IReadOnlyList<FleetMachine> Restored(string account) => [];
 }
 
 // Reads locally published views of the host's relay connection, which is the host's own account: the relay
@@ -702,9 +706,18 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                     if (custodyCurrent is not null && !custodyCurrent())
                     { throw new InvalidOperationException($"refused: fleet.find roleClass {custody!.Value.RoleClass}: the relay connection the custody was read on was replaced; ask again"); }
                     var pending = "found";
-                    var found = discovery is null ? Find(snapshot, sessionId!, machine, clock.GetUtcNow(), out pending) : Discover(snapshot, discovery);
-                    var result = snapshot.CompleteRead(() => Complete(caller, found));
+                    FindSession? row = null;
+                    var found = discovery is null ? Find(snapshot, sessionId!, machine, clock.GetUtcNow(), out pending, out row) : Discover(snapshot, discovery);
+                    // #8965: a truncated assembly may complete with the next publication, so an opted-in wait re-reads until its deadline.
+                    var rereading = pending == FleetLookupOutcome.RegistryIncomplete && wait - clock.GetElapsedTime(started) > TimeSpan.Zero;
+                    var kept = discovery is null && seat is null ? KnownOnTruncated(scoped, snapshot, sessionId!, machine, pending) : null;
+                    if (kept is not null && !rereading) { (pending, found) = ("stale", kept); }
+                    // #9119 review: a wait that may end on this read gets its stale answer in the same completion, never a second one.
+                    object? keptAnswer = null;
+                    var result = snapshot.CompleteRead(() => { var done = Complete(caller, found); if (kept is not null && rereading) { keptAnswer = Complete(caller, kept); } return done; });
                     if (result is FindRefusal refused) { throw new InvalidOperationException(refused.Reason); }
+                    // #9119 review: the history changes only once the read and its credential completed.
+                    if (discovery is null && seat is null) { Remember(snapshot.FleetScope, sessionId!, machine, pending, row); }
                     outcome = discovery is null ? pending : "candidates";
                     // By role, the seat it was resolved through (R2b): a send carries it so the relay admits the put only for that seat.
                     if (seat is not null && JsonSerializer.SerializeToNode(result, ProtocolJson.Options) is System.Text.Json.Nodes.JsonObject answer)
@@ -712,11 +725,14 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                         answer["seat"] = new System.Text.Json.Nodes.JsonObject { ["roleId"] = seat.RoleId, ["epoch"] = seat.Epoch };
                         // By custody, the revision it was resolved at, so a later step can recheck it has not moved.
                         if (custodyRevision is { } revision) { answer["custody"] = new System.Text.Json.Nodes.JsonObject { ["revision"] = revision }; }
-                        return answer;
+                        result = answer;
                     }
+                    // #8965: a truncated assembly may complete with the next publication, so an opted-in wait re-reads until its deadline.
+                    if (outcome == FleetLookupOutcome.RegistryIncomplete && rereading)
+                    { throw new TruncatedRead(result, keptAnswer); }
                     return result;
                 }
-                catch (Exception e) when (sessionId is not null && TransientLookup(e))
+                catch (Exception e) when (sessionId is not null && (e is TruncatedRead || TransientLookup(e)))
                 {
                     var left = wait - clock.GetElapsedTime(started);
                     if (wait is null ? attempt < 3 : left > TimeSpan.Zero)
@@ -737,6 +753,9 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                         if (caller.Agent is { } agent && !credentials!.IsLive(agent)) { throw new InvalidOperationException("refused: the credential is no longer live"); }
                         continue;
                     }
+                    if (e is TruncatedRead { Stale: { } stale }) { outcome = "stale"; return stale; }
+                    if (e is TruncatedRead truncated) { outcome = FleetLookupOutcome.RegistryIncomplete; return truncated.Answer; }
+                    if (discovery is null && seat is null && await LastKnownAsync(scoped, caller, sessionId, machine, gone.Token) is { } kept) { outcome = "stale"; return kept; }
                     outcome = e.Message switch
                     {
                         PublicationPending => FleetLookupOutcome.RegistryIncomplete,
@@ -759,6 +778,99 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         }    }
 
     const string PublicationPending = "refused: local fleet registry update is still being published";
+
+    sealed class TruncatedRead(object answer, object? stale) : Exception
+    {
+        public object Answer { get; } = answer;
+        // The account's last-known row for the ID, answered instead once the wait is over.
+        public object? Stale { get; } = stale;
+    }
+
+    // #8965: the rows sessions were last found as, per account. A later read whose list from that row's machine is truncated
+    // (online, assembled incomplete) answers it as stale, one row that never routes, rather than a bare incomplete. #9119 review:
+    // rows match as fleet.find matches IDs, so a node ID, bare ID or exact UUID finds the same row; after a restart, rows the
+    // checkpoint restored stand in until the account's own history has one.
+    const int KnownRowsKeep = 256;
+    readonly List<(string Scope, FindSession Row)> knownRows = [];
+    // Copilot review (#9119): IDs a completed notFound proved absent (on its machine filter, if any), so a restored checkpoint row
+    // stands in for them no longer.
+    readonly List<(string Scope, string? Machine, string Id)> knownAbsent = [];
+
+    static bool Matches(FindSession row, string id) => FleetSessionMatch.MatchesId(row.Node, row.SessionId, id);
+
+    static FindSession LastKnownRow(FleetMachine m, FleetSession s) => new(s.Id ?? s.Node, s.Node, m.Id, s.State, s.Since,
+        false, m.Name, s.Model, SessionId: FleetSessionId.ForNode(s.SessionId, s.Node), StartedAt: s.StartedAt);
+
+    // Read-only: the history is changed only by Remember, once a read has completed.
+    object? KnownOnTruncated(IScopedFleetRoster scoped, FleetRosterSnapshot snapshot, string sessionId, string? machine, string outcome)
+    {
+        if (outcome != FleetLookupOutcome.RegistryIncomplete) { return null; }
+        List<FindSession> rows;
+        List<(string Scope, string? Machine, string Id)> absent;
+        lock (knownRows)
+        {
+            rows = knownRows.Where(k => k.Scope == snapshot.FleetScope && Matches(k.Row, sessionId)).Select(k => k.Row).ToList();
+            absent = knownAbsent.Where(a => a.Scope == snapshot.FleetScope).ToList();
+        }
+        if (rows.Count == 0)
+        {
+            rows = scoped.Restored(snapshot.FleetScope).SelectMany(m => FleetSessionIndex.Find(m.Sessions, sessionId).Select(s => LastKnownRow(m, s)))
+                .Where(r => !absent.Any(a => (a.Machine is null || a.Machine == r.Machine) && Matches(r, a.Id))).ToList();
+        }
+        rows = rows.Where(r => (machine is null || r.Machine == machine) && snapshot.Machines.Any(m => m.Id == r.Machine && m.Online && m.Truncated)).ToList();
+        if (rows.Count != 1) { return null; }
+        return new
+        {
+            result = "stale", fleetScope = snapshot.FleetScope,
+            session = rows[0] with { Online = false, Trust = null, SessionRole = null, SessionRoleTrust = null, Activity = null, Wait = null },
+        };
+    }
+
+    void Remember(string scope, string sessionId, string? machine, string outcome, FindSession? row)
+    {
+        lock (knownRows)
+        {
+            if (outcome is "found" or "stale" && row is not null)
+            {
+                knownRows.RemoveAll(k => k.Scope == scope && (Matches(k.Row, sessionId) || k.Row.Machine == row.Machine && k.Row.Node == row.Node));
+                if (knownRows.Count >= KnownRowsKeep) { knownRows.RemoveAt(0); }
+                knownRows.Add((scope, row));
+                // A machine-filtered absence stays proved for its machine when the session is found on another.
+                knownAbsent.RemoveAll(a => a.Scope == scope && (a.Machine is null || a.Machine == row.Machine) && Matches(row, a.Id));
+            }
+            // A machine-filtered notFound proves absence only on that machine.
+            else if (outcome == "notFound")
+            {
+                knownRows.RemoveAll(k => k.Scope == scope && (machine is null || k.Row.Machine == machine) && Matches(k.Row, sessionId));
+                if (knownAbsent.Count >= KnownRowsKeep) { knownAbsent.RemoveAt(0); }
+                knownAbsent.Add((scope, machine, sessionId));
+            }
+        }
+    }
+
+    // #6577: until a restarted host's registry is published again, an ID read that exhausts its retries answers from this account's
+    // retained last-known rows (display-only, marked connectionUnavailable) as result "stale", one offline row that never routes.
+    // Any other answer (no such row, two rows, an account or publication change) keeps the original refusal.
+    async Task<object?> LastKnownAsync(IScopedFleetRoster scoped, Reader caller, string sessionId, string? machine, CancellationToken ct)
+    {
+        if (!scoped.HasRetainedDisplay) { return null; }
+        try
+        {
+            var held = await scoped.ReadDisplayAsync(ct);
+            // Copilot review (#9119): only the account this lookup pinned; another account's retained history, or a failure before
+            // any account was pinned, keeps the refusal.
+            if (RegistryReads.LookupAccount?.Value is not { } pinned || pinned != held.FleetScope) { return null; }
+            var rows = held.Machines.Where(m => m.ConnectionUnavailable && !m.Online && (machine is null || m.Id == machine))
+                .SelectMany(m => FleetSessionIndex.Find(m.Sessions, sessionId).Select(s => LastKnownRow(m, s))).ToList();
+            if (rows.Count != 1 || string.IsNullOrWhiteSpace(held.FleetScope)) { return null; }
+            var answer = held.CompleteRead(() => Complete(caller, new { result = "stale", fleetScope = held.FleetScope, session = rows[0] }));
+            // #9119 review: a refusal is never a stale answer; the original lookup failure stands (a completion that fails throws, caught below).
+            if (answer is FindRefusal) { return null; }
+            Remember(held.FleetScope, sessionId, machine, "stale", rows[0]);
+            return answer;
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException or HttpRequestException or TimeoutException) { return null; }
+    }
 
     // send/find --role (#6866, LANE-NATIVE R2): the relay's role seat store, through this host's seat client; null refuses role lookups.
     internal IRoleSeatClient? Seats { get; init; }
@@ -842,11 +954,12 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 && e.Message.StartsWith("refused: local fleet registry unavailable:", StringComparison.Ordinal));
 
     internal static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine, DateTimeOffset? now = null) =>
-        Find(snapshot, sessionId, machine, now ?? DateTimeOffset.UtcNow, out _);
+        Find(snapshot, sessionId, machine, now ?? DateTimeOffset.UtcNow, out _, out _);
 
-    static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine, DateTimeOffset now, out string outcome)
+    static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine, DateTimeOffset now, out string outcome, out FindSession? row)
     {
         outcome = "unavailable";
+        row = null;
         var fleetScope = snapshot.FleetScope;
         var scope = snapshot.Machines.Where(x => machine is null || x.Id == machine).ToList();
         var hits = scope.Select(x => (Machine: x, Sessions: FleetSessionIndex.Find(x.Sessions, sessionId).ToList())).Where(h => h.Sessions.Count > 0).ToList();
@@ -875,6 +988,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         }
         // One live routing match; messaging trust never authorizes another operation.
         outcome = "found";
+        row = cands[0];
         return new { result = "found", fleetScope, session = cands[0] };
     }
 
