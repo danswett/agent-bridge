@@ -272,19 +272,21 @@ public sealed class CopilotAcpAdapterTests
     }
 
     // A set the runtime never answers is refused as a timeout once its own bound passes; negotiation goes on to the next option, and the
-    // abandoned request's late answer is dropped.
+    // abandoned request's late answer is dropped. The bound runs on a stepped clock, moved only past the unanswered set (never wall time).
     [Fact]
     public async Task A_set_the_runtime_never_answers_is_refused_as_a_timeout_and_the_next_option_is_still_sent()
     {
-        adapter = new(new AcpClient(agent), @"C:\work") { Options = new("opus", "high"), ConfigureWithin = TimeSpan.FromMilliseconds(200) };
+        var time = new Stepped();
+        adapter = new(new AcpClient(agent), @"C:\work", time: time) { Options = new("opus", "high"), ConfigureWithin = TimeSpan.FromHours(1) };
         var negotiate = adapter.NegotiateAsync(default);
         agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
         agent.Reply(await agent.Next(), """{"sessionId":"sess_1",""" + Configs(Option("model", "sonnet", "sonnet", "opus"), Option("reasoning_effort", "medium", "medium", "high"))[1..]);
         var unanswered = await Set("model", "opus");
+        time.Advance(TimeSpan.FromHours(1));
         agent.Reply(await Set("reasoning_effort", "high"), Configs(Option("reasoning_effort", "high", "medium", "high")));
-        await negotiate;
+        await negotiate.WaitAsync(HangGuard);
         Assert.Equal("sess_1", adapter.SessionId);
-        Assert.Equal(["model=opus: acp:config-timeout: no answer within 0.2 s"], adapter.ConfigRefusals);
+        Assert.Equal(["model=opus: acp:config-timeout: no answer within 3600 s"], adapter.ConfigRefusals);
         agent.Reply(unanswered, Configs(Option("model", "opus", "sonnet", "opus")));
         Assert.True(await agent.Silent());
         Assert.Equal("high", adapter.Config!.Value[0].GetProperty("currentValue").GetString());
@@ -524,6 +526,29 @@ public sealed class CopilotAcpAdapterTests
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public override long GetTimestamp() => Interlocked.Read(ref Now);
         public void Add(TimeSpan by) => Interlocked.Add(ref Now, by.Ticks);
+    }
+    // A clock whose timers fire only when the test steps it past them.
+    sealed class Stepped : TimeProvider
+    {
+        readonly List<Armed> timers = [];
+        long now;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() { lock (timers) { return now; } }
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) { var t = new Armed(this, () => callback(state)); t.Change(dueTime, period); return t; }
+        public void Advance(TimeSpan by)
+        {
+            Armed[] due;
+            lock (timers) { now += by.Ticks; due = [.. timers.Where(t => t.Due <= now)]; timers.RemoveAll(due.Contains); }
+            foreach (var t in due) { t.Fire(); }
+        }
+        sealed class Armed(Stepped clock, Action fire) : ITimer
+        {
+            public long Due;
+            public void Fire() => fire();
+            public bool Change(TimeSpan dueTime, TimeSpan period) { lock (clock.timers) { clock.timers.Remove(this); if (dueTime != Timeout.InfiniteTimeSpan) { Due = clock.now + dueTime.Ticks; clock.timers.Add(this); } } return true; }
+            public void Dispose() { lock (clock.timers) { clock.timers.Remove(this); } }
+            public ValueTask DisposeAsync() { Dispose(); return default; }
+        }
     }
     async Task<JsonElement> Steered(string text, string answer = "injected")
     {
