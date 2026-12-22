@@ -309,6 +309,8 @@ final class BridgeStore {
                 roster = []
                 hostRelays = [:]
                 selectedMachine = nil
+                // The other scope's seats: never adopted into this scope's order.
+                roleHolders = [:]
             }
             loadPreferences()
             activateUsageCache()
@@ -328,6 +330,7 @@ final class BridgeStore {
             launchDrafts = [:]
             hosts.removeAll { !$0.isLocal }
             roster = []
+            setRoleHolders([:])
             remoteStatus = BridgeShownError.sentence(for: error)
         }
     }
@@ -795,7 +798,8 @@ final class BridgeStore {
     @discardableResult
     func move(_ offsets: IndexSet, to destination: Int, visible: [SessionEntry]) -> Bool {
         let keys = visible.map(\.orderKey)
-        guard sortOrder == "manual", sorted(visible).map(\.id) == visible.map(\.id),
+        // A row since ended was forgotten: reject before sorted(), which would place it again.
+        guard sortOrder == "manual", keys.allSatisfy({ order.isPlaced($0) }), sorted(visible).map(\.id) == visible.map(\.id),
               let next = SessionOrdering.moving(offsets, to: destination, visible: keys, pinned: Set(keys.filter { order.isPinned($0) })),
               order.permute(keys, to: next) else { return false }
         orderRevision += 1
@@ -899,7 +903,19 @@ final class BridgeStore {
         if had, !held, listHolds.isEmpty { roaming?.release() }
     }
 
+    var listHeld: Bool {
+        !listHolds.isEmpty
+    }
+
+    /// The list went away mid-interaction, so its hover-exit or idle never comes: nothing holds it now.
+    func releaseListHolds() {
+        guard !listHolds.isEmpty else { return }
+        listHolds = []
+        roaming?.release()
+    }
+
     private func stopRoaming() {
+        listHolds = []
         roamTask?.cancel()
         roamTask = nil
         roamTicker?.cancel()
