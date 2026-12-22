@@ -333,3 +333,48 @@ test('a start begun while a stop drains either keeps its key and comes up, or ke
   const started = await starting;
   assert.equal(await a.kept.get() !== null, started.state === 'ready', `state ${started.state} with a key ${await a.kept.get() ? '' : 'not '}kept`);
 });
+test('a stop that lands while a seal reads its last stop mark refuses the body (#8193 review)', async () => {
+  const key = { epochKey: crypto.getRandomValues(new Uint8Array(32)), epoch: 'ab'.repeat(16) };
+  const shared = memory(), g = gate();
+  let gets = 0;
+  // The third read is the seal's last mark check: it reads the pre-stop value, then a stop starts.
+  const floors = { get: async () => { const v = await shared.get(); if (++gets === 3) { g.reached(); await g.held; } return v; }, put: (x) => shared.put(x) };
+  const sealer = await orderSealer({ key, account: ACCOUNT, deviceId: 'cd'.repeat(16), floors, now: () => 5 });
+  gets = 0;
+  const sealing = sealer.seal(record());
+  await g.arrived;
+  const stopping = stopOrderRoam({ account: ACCOUNT, kept: memory(), floors: memory() });
+  g.open();
+  await assert.rejects(sealing, { code: 'stopped' });
+  await stopping;
+});
+
+test('an open that a stop overtakes returns no plaintext (#8193 review)', async () => {
+  const key = { epochKey: crypto.getRandomValues(new Uint8Array(32)), epoch: 'ab'.repeat(16) };
+  const body = await (await orderSealer({ key, account: ACCOUNT, deviceId: 'cd'.repeat(16), floors: memory(), now: () => 5 })).seal(record());
+  const shared = memory();
+  let gets = 0, stopping;
+  // The second read comes after the open authenticated the body; a stop lands then.
+  const floors = { get: async () => { if (++gets === 2) { stopping = stopOrderRoam({ account: ACCOUNT, kept: memory(), floors: memory() }); } return shared.get(); }, put: (x) => shared.put(x) };
+  const sealer = await orderSealer({ key, account: ACCOUNT, deviceId: 'ef'.repeat(16), floors });
+  gets = 0;
+  await assert.rejects(sealer.open(body), { code: 'stopped' });
+  await stopping;
+});
+
+test('a start after overlapping stops waits for every one of them (#8193 review)', async () => {
+  const records = relayRecords(), a = await device(records), deleted = gate();
+  assert.equal((await a.start()).state, 'ready');
+  const forget = a.kept.delete;
+  let first = true;
+  a.kept.delete = async () => { if (first) { first = false; deleted.reached(); await deleted.held; } return forget(); };
+  const older = stopOrderRoam(a);
+  await deleted.arrived;
+  const newer = stopOrderRoam({ account: ACCOUNT, kept: memory(), floors: memory() });
+  const starting = a.start();
+  await Promise.race([starting, new Promise((r) => setTimeout(r, 300))]);
+  deleted.open();
+  await older; await newer;
+  const started = await starting;
+  assert.equal(await a.kept.get() !== null, started.state === 'ready', `state ${started.state} with a key ${await a.kept.get() ? '' : 'not '}kept`);
+});

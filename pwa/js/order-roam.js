@@ -114,7 +114,8 @@ export async function orderSealer({ key, account, deviceId, floors, now = Date.n
       // Its put may never commit, so only a read sets the next predecessor (order-records.md §2).
       const body = await seal(recordKey, { ...context, epochId, ...fields }, new TextEncoder().encode(text));
       // A stop while it encrypted wins: nothing sealed before it is published after it.
-      if (generation(account) !== fence || await marked(floors) !== mark) { refuseStopped(); }
+      const m = await marked(floors);
+      if (generation(account) !== fence || m !== mark) { refuseStopped(); }
       return body;
     },
     async open(body) {
@@ -124,9 +125,12 @@ export async function orderSealer({ key, account, deviceId, floors, now = Date.n
         const o = await open(recordKey, context, body, { counters: counters(s) });
         if (hex(o.epochId) !== key.epoch) { throw new Error('epoch'); }
         const w = hex(o.writer);
+        // A stop while it decrypted wins; floor writes stay ordered with the stop's under this lock.
+        if (generation(account) !== fence) { refuseStopped(); }
         if (BigInt(s.seen[w] ?? '0') < o.counter) { await raise({ seen: { [w]: String(o.counter) } }); }
         return o;
       });
+      if (generation(account) !== fence) { refuseStopped(); }
       lastSealed = body;
       return new TextDecoder('utf-8', { fatal: true }).decode(r.plaintextBytes);
     },
@@ -187,7 +191,10 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
 // key goes after the kept-key writes those began, and floors clear under the floor-update lock.
 export function stopOrderRoam({ account, kept, floors }) {
   stops.set(account, generation(account) + 1);
+  // Stops run in turn, so a start that waits for the latest waits for every earlier one.
+  const prior = stopping.get(account);
   const run = (async () => {
+    await prior;
     await Promise.all(inFlight.get(account) ?? []);
     await kept.delete();
     await exclusive(floors, account, async () => {
