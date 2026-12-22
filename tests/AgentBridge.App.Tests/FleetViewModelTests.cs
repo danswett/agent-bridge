@@ -58,6 +58,15 @@ public sealed class FleetViewModelTests
         Assert.Null(FleetRoster.Read(Page(1), Page(0)));                   // out of order
         Assert.Null(FleetRoster.Read(Page(0), Page(1, snapshot: "s2")));   // two snapshots
         Assert.Null(FleetRoster.Read(Page(0, rows: 3), Page(1, rows: 3))); // rows not all there
+        // Machines come from the last page: the host re-checks them per page and drops health that expired meanwhile.
+        JsonElement Pending(int index) => JsonDocument.Parse($$"""
+            { "machines": [ { "machine": "{{A}}", "state": "online", "complete": true,
+                "health": { "updateState": { "value": "pending", "observedAt": "2026-12-15T20:59:50Z" } } } ],
+              "sessions": [ { "machine": "{{A}}", "node": "n{{index}}", "state": "idle" } ],
+              "page": { "snapshot": "s1", "index": {{index}}, "count": 2, "rows": 2, "next": null } }
+            """).RootElement;
+        Assert.Null(FleetRoster.Read(Pending(0), Page(1))!.Machines[0].UpdateState);
+        Assert.Equal("pending", FleetRoster.Read(Page(0), Pending(1))!.Machines[0].UpdateState);
     }
 
     [Fact]

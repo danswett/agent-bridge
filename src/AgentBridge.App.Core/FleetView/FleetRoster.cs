@@ -9,8 +9,9 @@ public sealed record RosterMachine(string Id, bool Online, string? Name = null, 
     string? HostVersion = null, IReadOnlyDictionary<string, int>? SessionsByState = null, string? UpdateState = null);
 
 // One session row. Stale: a cached copy from a machine that is offline or has not reported lately, never a current session.
+// SessionId: the full id, only when it is canonical and names this row's node (FleetSessionId.ForNode).
 public sealed record RosterSession(string Machine, string Node, string State, string? Name = null, string? Model = null,
-    string? Effort = null, string? ContextTier = null, bool Stale = false);
+    string? Effort = null, string? ContextTier = null, bool Stale = false, string? SessionId = null);
 
 public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnlyList<RosterSession> Sessions)
 {
@@ -19,7 +20,8 @@ public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnl
     // A fleet.list read: one unpaged reply, or every page of one snapshot in order (agent-operations.md "Paging": the same snapshot,
     // count and rows, each index in turn, rows sessions in all). Anything else is a failed read (null), never a shorter fleet: a
     // machine whose sessions sit on a page not read would otherwise show a confirmed zero. An entry without its identifying fields
-    // is left out; a field that is missing or malformed stays unknown.
+    // is left out; a field that is missing or malformed stays unknown. Machines come from the last page: the host re-checks them for
+    // each page, so an earlier page can carry health that has since expired.
     public static FleetRoster? Read(params JsonElement[] pages)
     {
         if (pages.Length == 0 || pages.Any(r => r.ValueKind != JsonValueKind.Object)) { return null; }
@@ -33,7 +35,7 @@ public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnl
                 || Count(page, "count") != pages.Length || Count(page, "rows") != rows || Count(page, "index") != i) { return null; }
         }
         var sessions = pages.SelectMany(r => Items(r, "sessions")).ToList();
-        return sessions.Count == rows ? Parse(pages[0], sessions) : null;
+        return sessions.Count == rows ? Parse(pages[^1], sessions) : null;
     }
 
     static int? Count(JsonElement e, string name) =>
@@ -67,7 +69,8 @@ public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnl
             if (Text(s, "machine") is not { } machine || Text(s, "node") is not { } node) { continue; }
             var stale = s.TryGetProperty("stale", out var st) && st.ValueKind == JsonValueKind.True
                 || s.TryGetProperty("machineOnline", out var on) && on.ValueKind == JsonValueKind.False;
-            sessions.Add(new(machine, node, Text(s, "state") ?? "unknown", Text(s, "name"), Text(s, "model"), Text(s, "effort"), Text(s, "contextTier"), stale));
+            sessions.Add(new(machine, node, Text(s, "state") ?? "unknown", Text(s, "name"), Text(s, "model"), Text(s, "effort"), Text(s, "contextTier"), stale,
+                FleetSessionId.ForNode(Text(s, "sessionId"), node)));
         }
         return new(machines, sessions);
     }

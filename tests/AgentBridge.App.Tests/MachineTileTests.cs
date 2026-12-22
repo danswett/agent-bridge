@@ -137,7 +137,7 @@ public sealed class MachineTileTests
     public void A_card_is_a_region_named_by_the_machine_with_its_sections_named_in_tab_order()
     {
         var card = Card();
-        var tile = card.Descendants().Single(e => e.Name.LocalName == "FleetTile");
+        var tile = card.Descendants().Single(e => e.Name.LocalName == "MachineCardGroup");
         Assert.Equal("{x:Bind Name, Mode=OneWay}", (string?)tile.Attribute("AutomationProperties.Name"));
         Assert.Equal("region", (string?)tile.Attribute("AutomationProperties.LocalizedLandmarkType"));
         var sections = tile.Descendants().Where(e => e.Name.LocalName == "FleetSection").Select(e => (string?)e.Attribute("AutomationProperties.Name"));
