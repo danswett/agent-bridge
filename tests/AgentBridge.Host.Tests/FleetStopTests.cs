@@ -1382,7 +1382,7 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal((outcome, reason, reason is null ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
         Assert.Equal(why is null ? Array.Empty<string>() : [$"fleet end {id[..8]}: refused policy ({why})"], logs);
     }
-    // #9129: a discovery hold (an unrecognised claude process, as on VM6) refuses only a target the host cannot place, as "scope" on the
+    // #9129: a discovery hold (an unrecognised claude process, as on one VM) refuses only a target the host cannot place, as "scope" on the
     // wire with the check in the host log; a session whose process the host knows is ended through it, as a person's end is.
     [Theory]
     [InlineData(true, "discovery-held")]
