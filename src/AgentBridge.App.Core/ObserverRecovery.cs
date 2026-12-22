@@ -100,8 +100,9 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         return !lost && !known.Any(p => live(p.Id, p.Started)) && install.In(record.Next.Slot.RelativePath) is [];
     }
 
-    // This generation's kept processes. Another generation's record is stale (generations only grow); a damaged one is set
-    // aside under this generation's name and counts as lost evidence, as does none beside such a copy (a crash between).
+    // This generation's kept processes. An earlier generation's record is stale (generations only grow); a later one's, like
+    // a damaged one, is set aside under this generation's name and counts as lost evidence, as does none beside such a copy
+    // (a crash between).
     FailedPair Kept(string path, long generation)
     {
         var aside = $"switch-failed-pair.damaged-g{generation}-";
@@ -116,7 +117,9 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
             if (JsonSerializer.Deserialize<FailedPair>(File.ReadAllBytes(path), JournalJson) is { Generation: > 0, Processes: { } processes } read
                 && processes.All(p => p is { Id: > 0, Started: > 0, Kind: "alias" or "launcher" or "host" }))
             {
-                return read.Generation == generation ? read with { EvidenceLost = read.EvidenceLost || lost } : new(generation, [], lost);
+                return read.Generation == generation ? read with { EvidenceLost = read.EvidenceLost || lost }
+                    : read.Generation < generation ? new(generation, [], lost)
+                    : throw new JsonException("a later generation");
             }
         }
         catch (JsonException) { }
