@@ -29,7 +29,7 @@ import { h } from './dom.js';
 import { displayName } from '../protocol.js';
 import { designIcon, drivenBadge, glyph, setGlyph } from './glyph.js';
 import { ago, localTime } from './time.js';
-import { copyText, renderMarkdown } from '../markdown.js';
+import { copyText } from '../markdown.js';
 import { copyFeedback } from './copy-feedback.js';
 import { ATTENTION_RULES, queueSummary, rowAt, sessionStatus, statusLabel, statusWithoutQueue } from '../status.js';
 import { awayWords, compactionText, detailRows } from '../details-rows.js';
@@ -56,7 +56,7 @@ import { UNSUPPORTED_SESSIONS } from '../brand.js';
 import { PromptMemory, disclosureName, promptOrigin } from '../prompt-origin.js';
 import { holdKey } from './hold.js';
 import { CONNECTION_CHANGED } from '../channels.js';
-import { HistoryView, currentReply, liveMessageTimes } from './history-view.js';
+import { HistoryView, currentReplies, drawReplies, liveMessageTimes } from './history-view.js';
 import { holdTimeFocus, setTime, timeRow, timeTicker } from './message-time-view.js';
 import { sentMessage, setSentMessage } from './sent-message.js';
 import { HISTORY, closedQuestionIds } from '../history.js';
@@ -1018,7 +1018,7 @@ export class SessionCard {
     this.#renderStop(s);
     // The main agent's own words only (ui.md §1 principle 3); a delegate's are on its own row.
     const voice = liveVoice(displayed);
-    const response = currentReply(this.historyStore?.get(this.hostId, displayed.id), displayed);
+    const response = currentReplies(this.historyStore?.get(this.hostId, displayed.id), displayed);
     this.#drawResponse(response, false, replyTurn(displayed));
     e.response.hidden = !voice.response;
     e.truncated.hidden = !voice.responseTruncated;
@@ -1458,7 +1458,7 @@ export class SessionCard {
     this.view.hidden = !selected;
     if (selected && this.#s) {
       const s = this.#follow.shown ?? this.#s;
-      this.#drawResponse(currentReply(this.historyStore?.get(this.hostId, s.id), s), true, replyTurn(s));
+      this.#drawResponse(currentReplies(this.historyStore?.get(this.hostId, s.id), s), true, replyTurn(s));
     }
     if (selected) {
       if (this.#fromRow) {
@@ -1798,11 +1798,16 @@ export class SessionCard {
   // drawn at once, so its prompt is never shown beside the last turn's reply.
   #drawResponse(response, now, turn) {
     if (!this.#selected) { return; }
+    // The replies are a new list on every render: an equal one is the drawn one, so it neither draws nor holds back the next change.
+    const key = JSON.stringify(response);
+    if (key === this.#replies.key) { response = this.#replies.value; } else { this.#replies = { key, value: response }; }
     if (now) { this.#response.flush(response, turn); } else { this.#response.set(response, turn); }
   }
+  #replies = { key: null, value: null };
   #response = new Coalesced((response) => {
     if (!this.#selected || !this.#changed('response', response)) { return; }
-    this.els.response.replaceChildren(renderMarkdown(response));
+    drawReplies(this.els.response, response);
+    this.#messageTimes.refresh();
     // A paced draw can land after a question was revealed, and its taller reply push it back out of sight.
     this.#keepRevealed();
   });
@@ -1814,8 +1819,11 @@ export class SessionCard {
     const s = this.#follow.shown ?? this.#s;
     const t = this.turns.latest;
     const focus = [e.userTime, e.promptAge, e.agentAge].map(holdTimeFocus);
+    // A focused time between two live replies: the stored reply sent then takes it if the live ones hide.
+    const active = e.response.ownerDocument.activeElement;
+    const replyAt = e.response.contains(active) ? active.closest('.reply-break .msg-time')?.dataset.at ?? null : null;
     const voice = liveVoice(s);
-    const response = currentReply(this.historyStore?.get(this.hostId, s.id), s);
+    const response = currentReplies(this.historyStore?.get(this.hostId, s.id), s);
     this.#drawResponse(response, false, replyTurn(s));
     const recorded = (kind) => t?.parts.filter((p) => p.kind === kind && p.text).at(-1)?.text;
     e.user.hidden = !!t || !s.activity.userMessage || !!promptOrigin(s);
@@ -1826,8 +1834,14 @@ export class SessionCard {
     e.dropped.hidden = !voice.responseDropped;
     e.agentBlock.hidden = e.response.hidden && e.reasoning.hidden && !voice.responseDropped && !s.activity.currentTool && e.events.hidden;
     e.speaker.hidden = e.agentBlock.hidden;
-    if (t && focus.some(Boolean)) {
-      const stored = [...this.turns.element.children].find((n) => n.dataset.turn === t.id) ?? this.turns.element;
+    const stored = t ? [...this.turns.element.children].find((n) => n.dataset.turn === t.id) ?? this.turns.element : null;
+    if (stored && replyAt && e.response.hidden) {
+      const target = [...stored.querySelectorAll('.history-block .msg-time[data-at]')].find((b) => b.dataset.at === replyAt)
+        ?? [...stored.querySelectorAll('.history-block')].at(-1) ?? stored;
+      if (!target.matches('.msg-time')) { target.tabIndex = -1; }
+      target.focus({ preventScroll: true });
+    }
+    if (stored && focus.some(Boolean)) {
       const prompt = stored.querySelector('.history-prompt, .prompt-origin') ?? stored;
       focus[0]?.(prompt);
       focus[1]?.(prompt);
