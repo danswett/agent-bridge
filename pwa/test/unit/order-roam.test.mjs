@@ -218,3 +218,38 @@ test('a row pinned again after it ended and came back survives a batch', () => {
   store.applyBatch(store.read());
   assert.deepEqual(order.pinnedKeys, [key('b')]);
 });
+
+// #8194 review: a drag beside an ungrouped row leaves a group that is only staged, as well as one drawn.
+test('a row dragged beside an ungrouped one while its group move is staged stays ungrouped after the batch', async () => {
+  const server = relay();
+  const one = device(server), two = device(server);
+  const id = one.order.createGroup('Builds');
+  one.order.setGroup(key('c'), id);
+  await one.sync.push();
+  await two.sync.pull();
+  two.order.place(key('c'), key('a'));
+  two.sync.releaseBatch();
+  assert.equal(two.order.groupFor(key('c')), null);
+  await two.sync.push(); await one.sync.pull(); one.sync.releaseBatch();
+  assert.equal(one.order.groupFor(key('c')), null, 'the leave roams too');
+});
+
+// #8194 review: a membership another device just wrote is kept for its own 30 days, not the old one's.
+test('a group move received from another device is not dropped for the retention of the membership it replaced', async () => {
+  const server = relay();
+  let now = Date.UTC(2026, 11, 16);
+  const one = device(server);
+  const order = new SessionOrder({ storage: new MemoryStorage(), now: () => now });
+  order.arrange(list);
+  const sync = createOrderSync({ transport: server, sealer, order: order.syncStore(), clock: { now: () => 0 } });
+  const builds = one.order.createGroup('Builds'), tests = one.order.createGroup('Tests');
+  one.order.setGroup(key('c'), builds);
+  await one.sync.push(); await sync.pull(); sync.releaseBatch();
+  order.arrange(list);
+  assert.equal(order.groupFor(key('c')), builds);
+  now += 31 * 86400000;
+  one.order.setGroup(key('c'), tests);
+  await one.sync.push(); await sync.pull(); sync.releaseBatch();
+  order.arrange(list);
+  assert.equal(order.groupFor(key('c')), tests);
+});

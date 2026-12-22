@@ -28,11 +28,17 @@ public sealed class FleetLaunchGrant(string profileFolder, ProfileDisk? disk = n
     {
         if (request.Agent is null) { return "bad-argument"; }
         var (settings, problem) = HostSettings.Load(profileFolder);
-        if (problem is not null || settings.SectionProblems.Any()) { return "policy"; }
+        if (problem is not null || settings.LaunchProblemsBlocking.Any()) { return "settings"; }
         // A resume (owner, Dec 15) names no workspace: the launch service holds its own folder to an approved one when it settles it.
         if (request.Resume is not null) { return actual.Agent(request.Agent).ExtraArgs.Count == 0 ? null : "scope"; }
         var approved = settings.Launch.Workspaces.SingleOrDefault(w => w.Label == request.Workspace);
         var selected = actual.Workspaces.SingleOrDefault(w => w.Label == request.Workspace);
+        // An unlisted folder by full path (#9067): the launch service starts it there; an unlisted name is unknown.
+        if (approved is null && selected is null)
+        {
+            return !Folders.IsExistingPath(request.Workspace) ? LaunchService.WorkspaceUnknownCode
+                : actual.Agent(request.Agent).ExtraArgs.Count == 0 ? null : "scope";
+        }
         if (approved is null || selected is null || approved.Isolate != selected.Isolate || !Folders.Same(approved.Path, selected.Path))
         { return "workspace"; }
         return actual.Agent(request.Agent).ExtraArgs.Count == 0 ? null : "scope";

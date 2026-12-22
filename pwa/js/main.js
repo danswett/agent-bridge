@@ -1060,6 +1060,7 @@ function begin(account) {
     quiet: () => page.view.quiet,
     redraw: () => page.view.render(),
     onStatus: (line) => { roamLine.textContent = line; roamLine.hidden = !line; },
+    onEnabled: (on) => { $('order-roam-on').checked = on; },
   });
   const roamWhere = () => {
     const relay = connection.relay;
