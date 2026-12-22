@@ -549,4 +549,23 @@ public sealed class OrderRoamingTests
         a.Roaming.Disconnected();
         Assert.Equal((false, seen + 1), (a.Roaming.Linked, changes));
     }
+
+    // #8227 review: every settled cycle notifies, a second unchanged NotFullySynced too.
+    [Fact]
+    public async Task Each_cycle_tells_Settings_even_when_its_state_is_unchanged()
+    {
+        var a = new Device(time);
+        var changes = 0;
+        a.Roaming.Changed += () => changes++;
+        a.Roaming.SetEnabled(true);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        records.Answer = () => new("transport", 0, null);
+        time.Advance(OrderRoaming.PullEvery);
+        await Until(() => a.Roaming.State == OrderRoamState.NotFullySynced);
+        var seen = changes;
+        time.Advance(OrderRoaming.PullEvery);
+        await Until(() => changes > seen);
+        Assert.Equal(OrderRoamState.NotFullySynced, a.Roaming.State);
+    }
 }
