@@ -353,4 +353,30 @@ public sealed class AccountKeyringTests
         Assert.Equal(ManifestOf(records).Commitment, Codec.Base64Url(AccountKey.KeyCommitment(after.Key!.EpochKey,
             new(Account, AccountKeyring.Generation, after.Key.Epoch))));
     }
+
+    // A second adapter object over the same persisted store, as a separate service instance would be.
+    sealed class Adapter(IKeyValueStore inner) : IKeyValueStore
+    {
+        public object Scope => inner;
+        public Task<byte[]?> GetAsync(string key) => inner.GetAsync(key);
+        public Task PutAsync(string key, byte[] value) => inner.PutAsync(key, value);
+        public Task DeleteAsync(string key) => inner.DeleteAsync(key);
+    }
+
+    [Fact]
+    public async Task Overlapping_creates_through_separate_adapters_of_one_store_stage_one_key()
+    {
+        var records = new Records();
+        var a = Make(records);
+        var store = new Meeting(a.Store);
+        var one = new AccountKeyring(records, new(a.Id, a.Key), Account, new Adapter(store));
+        var two = new AccountKeyring(records, new(a.Id, a.Key), Account, new Adapter(store));
+        var lose = true;
+        records.OnPut = (kind, commit) => { var r = commit(); if (kind == "manifest" && lose) { lose = false; return Lost; } return r; };
+        await Task.WhenAll(one.PullAsync(), two.PullAsync());
+        var after = await one.PullAsync();
+        Assert.Equal(AccountKeyringState.Ready, after.State);
+        Assert.Equal(ManifestOf(records).Commitment, Codec.Base64Url(AccountKey.KeyCommitment(after.Key!.EpochKey,
+            new(Account, AccountKeyring.Generation, after.Key.Epoch))));
+    }
 }
