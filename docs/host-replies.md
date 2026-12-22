@@ -67,7 +67,9 @@ unacknowledged sessions: one checkpoint remains for each until an authoritative 
 The checkpoint is stored as the session's receipt 1 (its hash is the chain, plus a `Covered` count) and later receipts renumber
 from 2, so a build without checkpoints still loads the file and at most logs the folded prefix as inconsistent evidence.
 
-Remaining: Claude/Codex, count/last-turn metadata and served-transcript comparison ([#2144](https://github.com/danswett/agent-bridge/issues/2144) item 4).
+After each whole read of a Copilot transcript, the receipt pass also records how many replies had words and the newest one's record, which history serves as `replyCount` and `lastReply` ([v1-history](protocol/v1-history.md#replies), #9100); it keeps no text.
+
+Remaining: Claude/Codex and served-transcript comparison ([#2144](https://github.com/danswett/agent-bridge/issues/2144) item 4).
 
 ## Which agents
 

@@ -560,6 +560,53 @@ public sealed class LaunchPieceTests : IDisposable
     }
 
     [Fact]
+    public void A_same_length_altered_file_in_a_cached_copy_is_copied_again()
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        var image = runtime.Image.Get();
+        using (SessionConsoleImage.Prepare(image)) { }
+        var dll = Path.Combine(image.Folder, "obsolete.dll");
+        File.WriteAllText(dll, "OBSOLETE.DLL");
+
+        Assert.False(SessionConsoleImage.Intact(image));
+        using (SessionConsoleImage.Prepare(image)) { }
+        Assert.Equal("obsolete.dll", File.ReadAllText(dll));
+        Assert.True(SessionConsoleImage.Intact(image));
+    }
+
+    [Fact]
+    public void A_directory_in_place_of_a_cached_file_is_copied_again()
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        var image = runtime.Image.Get();
+        using (SessionConsoleImage.Prepare(image)) { }
+        var dll = Path.Combine(image.Folder, "obsolete.dll");
+        File.Delete(dll);
+        Directory.CreateDirectory(dll);
+
+        Assert.False(SessionConsoleImage.Intact(image));
+        using (SessionConsoleImage.Prepare(image)) { }
+        Assert.Equal("obsolete.dll", File.ReadAllText(dll));
+        Assert.True(SessionConsoleImage.Intact(image));
+    }
+
+    [WindowsFact]
+    public void A_verified_copy_is_held_against_writes_until_the_package_changes()
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        using (runtime.Image.Prepare()) { }
+        var dll = Path.Combine(runtime.Image.Get().Folder, "obsolete.dll");
+        Assert.Throws<IOException>(() => File.WriteAllText(dll, "OBSOLETE.DLL"));
+        Assert.Throws<IOException>(() => File.Delete(dll));
+        using (runtime.Image.Prepare()) { }
+        Assert.Equal("obsolete.dll", File.ReadAllText(dll));
+
+        runtime.WriteManifest(includeObsolete: false);
+        runtime.Image.Get();
+        File.WriteAllText(dll, "OBSOLETE.DLL");
+    }
+
+    [Fact]
     public void Prepare_after_the_manifest_drops_an_obsolete_asset_and_the_old_cache_is_pruned_copies_the_new_list()
     {
         var runtime = new CachedConsoleRuntime(root);
@@ -567,6 +614,8 @@ public sealed class LaunchPieceTests : IDisposable
         using (runtime.Image.Prepare()) { }
         runtime.WriteManifest(includeObsolete: false);
         File.Delete(Path.Combine(runtime.Source, "obsolete.dll"));
+        // Seeing the package change releases this process's holds on the old copy (#8717), so it can be pruned.
+        runtime.Image.Get();
         Directory.Delete(old.Folder, recursive: true);
 
         using var prepared = runtime.Image.Prepare();
@@ -1085,7 +1134,8 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.True(Folders.IsSystemDirectory(Path.GetPathRoot(root)!));
         Assert.True(Folders.IsSystemDirectory(Path.Combine(Path.GetTempPath(), "x")) || !OperatingSystem.IsWindows());
         if (OperatingSystem.IsWindows()) { Assert.True(Folders.IsSystemDirectory(Path.Combine(Environment.GetEnvironmentVariable("WINDIR")!, "System32"))); }
-        Assert.False(Folders.IsSystemDirectory(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "repos", "app")));
+        // Not the runner's own profile: a service account's lives under WINDIR (a NetworkService runner).
+        Assert.False(Folders.IsSystemDirectory(Path.Combine(Path.GetPathRoot(root)!, "Users", "someone", "repos", "app")));
     }
 
     [Fact]
@@ -1371,6 +1421,7 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal((Id, "Copilot session", @"C:\repos\app"), (found.Id, found.Summary, found.Folder));
     }
 
+
     [Fact]
     public void Agencys_listings_are_read_as_it_prints_them()
     {
@@ -1631,6 +1682,21 @@ public sealed class LaunchPieceTests : IDisposable
         using var doc = JsonDocument.Parse(json);
         return LaunchConfig.Read(doc.RootElement.Clone());
     }
+
+    [Theory]
+    [InlineData("""{}""", 0, 14, false)]
+    [InlineData("""{"resumableKeep":200,"resumableMinAgeDays":30}""", 200, 30, false)]
+    [InlineData("""{"resumableKeep":0}""", 0, 14, false)]
+    [InlineData("""{"resumableKeep":10}""", 0, 14, true)]
+    [InlineData("""{"resumableKeep":-1}""", 0, 14, true)]
+    [InlineData("""{"resumableKeep":60.5}""", 0, 14, true)]
+    [InlineData("""{"resumableMinAgeDays":0}""", 0, 14, true)]
+    public void Resumable_retention_is_off_unless_set_and_a_bad_value_is_left_out(string json, int keep, double days, bool warned)
+    {
+        var (config, problems) = Config(json);
+        Assert.Equal((keep, days, warned, 0, true), (config.ResumableKeep, config.ResumableMinAgeDays, config.RetentionWarnings.Count > 0, problems.Count, config.Enabled));
+    }
+
 
     [Fact]
     public void Worker_MCP_is_read_by_role_and_a_role_that_could_never_be_named_or_a_list_that_is_not_names_is_not_taken()
