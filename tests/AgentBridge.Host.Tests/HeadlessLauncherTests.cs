@@ -622,22 +622,22 @@ public sealed class HeadlessLauncherTests : IDisposable
             ? $"{{\"request\":\"{key:D}\",\"held\":0,\"urgent\":0}}"
             : $"{{\"request\":\"{key:D}\",\"turn\":\"{turn}\",\"since\":\"{now:O}\",\"held\":0,\"urgent\":0}}").RootElement, now));
 
-        Assert.Null(await headless.SuspendForUpdateAsync());
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
         Assert.Contains(lines, l => l.Contains($"headless session {session[..8]} has work in flight its keeper has not reported finished"));
         Report("t1");
         storeNow = now = now.AddHours(9);
         Report("t1");
-        Assert.Null(await headless.SuspendForUpdateAsync()); // a turn its keeper reports open is never cut
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync()); // a turn its keeper reports open is never cut
         Assert.Contains(lines, l => l.Contains($"headless session {session[..8]} is in a turn (open since"));
         lines.Clear();
         now = now.Add(AgentBridge.Inbox.Keeper.KeeperTurnReport.Stale);
-        Assert.Null(await headless.SuspendForUpdateAsync()); // #9046 review: a turn whose report went stale is still named as the holder
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync()); // #9046 review: a turn whose report went stale is still named as the holder
         Assert.Contains(lines, l => l.Contains($"headless session {session[..8]} is in a turn (open since"));
 
         Report(null);
         now = now.Add(HeadlessLauncher.SettledAfter).AddSeconds(-1);
         Report(null);
-        Assert.Null(await headless.SuspendForUpdateAsync()); // a receipt may still trail the turn's end
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync()); // a receipt may still trail the turn's end
         now = now.AddSeconds(1);
         Report(null);
         var suspension = (await headless.SuspendForUpdateAsync())!;
@@ -662,12 +662,12 @@ public sealed class HeadlessLauncherTests : IDisposable
 
         Idle();
         now = now.Add(HeadlessLauncher.SettledAfter).AddMinutes(1);
-        Assert.Null(await headless.SuspendForUpdateAsync()); // said once, then silent
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync()); // said once, then silent
 
         storeNow = now;
         Move(op, AgentBridge.Inbox.Contract.ReceiptState.RuntimeIngested); // the work moves after the keeper first said it was between turns
         Idle();
-        Assert.Null(await headless.SuspendForUpdateAsync());
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
         now = now.Add(HeadlessLauncher.SettledAfter);
         Idle();
         var suspension = (await headless.SuspendForUpdateAsync())!;
@@ -728,6 +728,30 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(["keeper.end"], busy.Channel.Sent);
         Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Suspended));
     }
+    // #9039: an update's stop refused for a headless turn says so (the app keeps the reason), not the plain 'a delivery or typing is still in
+    // progress': the session in a turn at the stop is named, and a session that began one while the holds waited is counted; nothing is ended.
+    [Fact]
+    public async Task An_update_refused_for_a_turn_says_which_session_is_in_it()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (idle, busy) = (await Named(headless), await Named(headless));
+        var turn = Turn(busy.Session);
+        var now = await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
+        Assert.Equal($"{AgentBridge.Local.HostStopRequest.DeliveryBusy} (headless session {busy.Session[..8]} has work in flight its keeper has not reported finished (let go {HeadlessLauncher.SettledAfter.TotalMinutes:0} min after its keeper says it is between turns); none was interrupted)", now.Message);
+        Assert.False(Store()!.Launch(idle.Key)!.Suspended);
+
+        Move(turn, AgentBridge.Inbox.Contract.ReceiptState.Processed);
+        var held = await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        var late = await Named(headless);
+        Turn(late.Session);
+        var began = await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync(held));
+        Assert.Equal($"{AgentBridge.Local.HostStopRequest.DeliveryBusy} (1 headless session began a turn while the update waited; none was interrupted, and every session held was resumed)", began.Message);
+        Assert.Equal((false, false), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Suspended));
+        Assert.Empty(idle.Channel.Sent);
+        Assert.Empty(busy.Channel.Sent);
+    }
+
     // #8864 with the real fence (Q6): a turn still running at a person's press gets the reply it needs delivered while turns are waited for,
     // commits, and the update then fences and suspends every session.
     [Fact]
