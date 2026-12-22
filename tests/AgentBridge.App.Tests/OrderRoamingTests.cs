@@ -16,17 +16,20 @@ public sealed class OrderRoamingTests
     sealed class Records : IAccountRecords
     {
         public readonly Dictionary<string, (long Version, byte[] Body)> Rows = [];
-        public int Calls, OrderPuts;
+        public int Calls, OrderPuts, FailOrderPuts;
         public Func<RecordResult>? Answer;
-        public Task<RecordResult> GetAsync(string kind, string id)
+        public TaskCompletionSource? Hold;
+        public async Task<RecordResult> GetAsync(string kind, string id)
         {
             Calls++;
-            return Task.FromResult(Answer?.Invoke() ?? (Rows.TryGetValue($"{kind}/{id}", out var r) ? new RecordResult(null, r.Version, r.Body) : new("not-found", 0, null)));
+            if (Hold is { } hold) { await hold.Task; }
+            return Answer?.Invoke() ?? (Rows.TryGetValue($"{kind}/{id}", out var r) ? new RecordResult(null, r.Version, r.Body) : new("not-found", 0, null));
         }
         public Task<RecordResult> PutAsync(string kind, string id, long expected, byte[] body)
         {
             Calls++;
             if (Answer is not null) { return Task.FromResult(Answer()); }
+            if (kind == "order" && FailOrderPuts > 0) { FailOrderPuts--; return Task.FromResult(new RecordResult("transport", 0, null)); }
             if (kind == "order") { OrderPuts++; }
             var version = Rows.TryGetValue($"{kind}/{id}", out var r) ? r.Version : 0;
             if (version != expected) { return Task.FromResult(new RecordResult("conflict", version, null)); }
@@ -154,6 +157,139 @@ public sealed class OrderRoamingTests
         var (calls, puts) = (records.Calls, records.OrderPuts);
         time.Advance(TimeSpan.FromMinutes(1));
         Assert.Equal((false, false, calls, puts), (a.HoldsKey, a.Roaming.Running, records.Calls, records.OrderPuts));
+    }
+
+    [Fact]
+    public async Task A_push_whose_put_failed_is_retried_on_the_next_pull()
+    {
+        var a = new Device(time);
+        a.Roaming.SetEnabled(true);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        records.FailOrderPuts = 1;
+        a.Order.SetPinned(K("b"), true);
+        time.Advance(OrderRoaming.PushDelay);
+        await Until(() => a.Roaming.State == OrderRoamState.NotFullySynced);
+        var puts = records.OrderPuts;
+        time.Advance(OrderRoaming.PullEvery);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        Assert.Equal(puts + 1, records.OrderPuts);
+    }
+
+    [Fact]
+    public async Task A_running_holder_serves_a_device_that_joins_later()
+    {
+        Device a = new(time), b = new(time);
+        a.Roaming.SetEnabled(true);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        b.Roaming.SetEnabled(true);
+        b.Connect(records);
+        Assert.Equal(OrderRoamState.Waiting, b.Roaming.State);
+        for (var i = 0; i < 4 && b.Roaming.State != OrderRoamState.Synced; i++)
+        {
+            time.Advance(OrderRoaming.PullEvery);
+            await Task.Delay(50);
+        }
+        Assert.Equal((OrderRoamState.Synced, OrderRoamState.Synced), (a.Roaming.State, b.Roaming.State));
+    }
+
+    [Fact]
+    public async Task Signing_out_after_the_link_dropped_still_forgets_the_key()
+    {
+        var a = new Device(time);
+        a.Roaming.SetEnabled(true);
+        var relay = new object();
+        void Saw(FleetState s) => a.Roaming.Saw(s, s == FleetState.Connected ? relay : null, s == FleetState.Connected ? Account : null, () => (records, a.Identity));
+        Saw(FleetState.Connected);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        Saw(FleetState.Connecting);
+        Assert.True(a.HoldsKey);
+        Saw(FleetState.SignedOut);
+        await Until(() => !a.HoldsKey);
+    }
+
+    [Fact]
+    public async Task What_arrived_before_a_reconnect_is_still_drawn_at_release()
+    {
+        Device a = new(time), b = new(time);
+        await a.Keyring(records); await b.Keyring(records); await a.Keyring(records);
+        a.Roaming.SetEnabled(true); b.Roaming.SetEnabled(true);
+        a.Connect(records); b.Connect(records);
+        await Until(() => (a.Roaming.State, b.Roaming.State) == (OrderRoamState.Synced, OrderRoamState.Synced));
+        var puts = records.OrderPuts;
+        a.Order.SetPinned(K("b"), true);
+        time.Advance(OrderRoaming.PushDelay);
+        await Until(() => records.OrderPuts == puts + 1);
+        b.Quiet = false;
+        var asked = b.Asked;
+        time.Advance(OrderRoaming.PullEvery);
+        await Until(() => b.Asked > asked);
+        b.Roaming.Disconnected();
+        asked = b.Asked;
+        b.Connect(records);
+        await Until(() => b.Asked > asked);
+        Assert.Equal("|a,b,c", b.View());
+        b.Quiet = true;
+        b.Roaming.Release();
+        Assert.Equal("b|a,c", b.View());
+    }
+
+    [Fact]
+    public async Task What_was_staged_before_a_restart_is_drawn_at_the_first_release()
+    {
+        Device a = new(time), b = new(time);
+        await a.Keyring(records); await b.Keyring(records); await a.Keyring(records);
+        a.Roaming.SetEnabled(true); b.Roaming.SetEnabled(true);
+        a.Connect(records); b.Connect(records);
+        await Until(() => (a.Roaming.State, b.Roaming.State) == (OrderRoamState.Synced, OrderRoamState.Synced));
+        var puts = records.OrderPuts;
+        a.Order.SetPinned(K("b"), true);
+        time.Advance(OrderRoaming.PushDelay);
+        await Until(() => records.OrderPuts == puts + 1);
+        b.Quiet = false;
+        time.Advance(OrderRoaming.PullEvery);
+        await Until(() => b.Order.SyncStore().Staged);
+        var redraws = 0;
+        var again = new OrderRoaming(b.Order, time, () => true, () => redraws++, kept: b.Kept);
+        Assert.Equal("|a,b,c", b.View());
+        again.Release();
+        Assert.Equal(("b|a,c", 1), (b.View(), redraws));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_keyring_reply_that_lands_after_turning_off_keeps_no_key(bool signOut)
+    {
+        var a = new Device(time);
+        a.Roaming.SetEnabled(true);
+        var hold = records.Hold = new();
+        a.Connect(records);
+        if (signOut) { a.Roaming.SignedOut(); } else { a.Roaming.SetEnabled(false); }
+        records.Hold = null;
+        hold.SetResult();
+        await Task.Delay(100);
+        Assert.Equal((false, 0), (a.HoldsKey, records.Rows.Count));
+    }
+
+    [Fact]
+    public async Task An_order_reply_that_lands_after_signing_out_pushes_nothing()
+    {
+        var a = new Device(time);
+        a.Roaming.SetEnabled(true);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        var (calls, puts) = (records.Calls, records.OrderPuts);
+        a.Order.SetPinned(K("b"), true);
+        var hold = records.Hold = new();
+        time.Advance(OrderRoaming.PushDelay);
+        await Until(() => records.Calls > calls);
+        a.Roaming.SignedOut();
+        records.Hold = null;
+        hold.SetResult();
+        await Task.Delay(100);
+        Assert.Equal(puts, records.OrderPuts);
     }
 
     [Fact]
