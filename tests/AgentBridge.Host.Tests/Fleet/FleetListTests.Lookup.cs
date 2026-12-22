@@ -627,6 +627,54 @@ public sealed partial class FleetListTests
         Assert.Equal("incomplete", await Find(Node));
     }
 
+    // Copilot review (#9119): a machine-filtered notFound stays proved for its machine when the session is later found on another
+    // machine, so the checkpoint's row on the first machine never comes back as stale.
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task A_filtered_not_found_outlives_the_session_being_found_on_another_machine()
+    {
+        var clock = new FakeTimeProvider(Started);
+        var op = Waiting(new LookupRoster(async () => (await roster.ReadScopedAsync(default)) with { FleetScope = "account-a" })
+        { Restore = _ => [new(Device, false, [new(Node, "s", "idle", Started)])] }, clock);
+        var caller = Hello(AgentProtocol.ScopeRead);
+        async Task<string?> Find(string? machine = null)
+        {
+            var find = op.FindAsync(caller, Body("{\"sessionId\":\"" + Node + "\"" + (machine is null ? "" : ",\"machine\":\"" + machine + "\"") + "}"));
+            for (var s = 0; s < 4 && !find.IsCompleted; s++) { await Step(clock, 5, find); }
+            return JsonSerializer.SerializeToElement(await find.WaitAsync(TimeSpan.FromSeconds(5)), Web).GetProperty("result").GetString();
+        }
+        roster.Machines = [new(Device, true, [], Verified: true, HasRegistryRecord: true),
+            new(OtherDevice, true, [new(Node, "s", "idle", Started)], Verified: true, HasRegistryRecord: true)];
+        Assert.Equal("notFound", await Find(Device));
+        Assert.Equal("found", await Find());
+        roster.Machines = [new(Device, true, [], Verified: true, HasRegistryRecord: true), new(OtherDevice, true, [], Verified: true, HasRegistryRecord: true)];
+        Assert.Equal("notFound", await Find(OtherDevice));
+        roster.Machines = [new(Device, true, [], Truncated: true, Verified: true, HasRegistryRecord: true)];
+        Assert.Equal("incomplete", await Find());
+    }
+
+    // Copilot review (#9119): a wait that ends still truncated answers its stale row from the read it last completed; the snapshot
+    // is never completed a second time for it.
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task A_stale_answer_at_the_deadline_completes_each_read_once()
+    {
+        var (reads, completions) = (0, 0);
+        var clock = new FakeTimeProvider(Started);
+        var op = Waiting(new LookupRoster(async () =>
+        {
+            var read = await roster.ReadScopedAsync(default);
+            Interlocked.Increment(ref reads);
+            // The deadline passes while the truncated read completes, so the wait ends on the read just completed.
+            return read with { Completion = build => { Interlocked.Increment(ref completions); if (read.Machines[0].Truncated) { clock.Advance(TimeSpan.FromSeconds(6)); } return build(); } };
+        }), clock);
+        var caller = Hello(AgentProtocol.ScopeRead);
+        roster.Machines = [new(Device, true, [new(Node, "s", "idle", Started)], Verified: true, HasRegistryRecord: true)];
+        Assert.Equal("found", JsonSerializer.SerializeToElement(await op.FindAsync(caller, Body($$"""{"sessionId":"{{Node}}"}""")), Web).GetProperty("result").GetString());
+        roster.Machines = [new(Device, true, [], Truncated: true, Verified: true, HasRegistryRecord: true)];
+        var held = await op.FindAsync(caller, Body($$"""{"sessionId":"{{Node}}","waitMs":5000}""")).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("stale", JsonSerializer.SerializeToElement(held, Web).GetProperty("result").GetString());
+        Assert.Equal((2, 2), (reads, completions));
+    }
+
     // Copilot review (#9119): the retained-history fallback answers only for the account the lookup pinned; history another account
     // retained meanwhile keeps the original refusal, never that account's row.
     [WindowsFact("Lookup uses Windows credential attribution")]

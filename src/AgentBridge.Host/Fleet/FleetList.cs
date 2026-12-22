@@ -691,7 +691,9 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                     var rereading = pending == FleetLookupOutcome.RegistryIncomplete && wait - clock.GetElapsedTime(started) > TimeSpan.Zero;
                     var kept = discovery is null && seat is null ? KnownOnTruncated(scoped, snapshot, sessionId!, machine, pending) : null;
                     if (kept is not null && !rereading) { (pending, found) = ("stale", kept); }
-                    var result = snapshot.CompleteRead(() => Complete(caller, found));
+                    // #9119 review: a wait that may end on this read gets its stale answer in the same completion, never a second one.
+                    object? keptAnswer = null;
+                    var result = snapshot.CompleteRead(() => { var done = Complete(caller, found); if (kept is not null && rereading) { keptAnswer = Complete(caller, kept); } return done; });
                     if (result is FindRefusal refused) { throw new InvalidOperationException(refused.Reason); }
                     // #9119 review: the history changes only once the read and its credential completed.
                     if (discovery is null && seat is null) { Remember(snapshot.FleetScope, sessionId!, machine, pending, row); }
@@ -706,7 +708,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                     }
                     // #8965: a truncated assembly may complete with the next publication, so an opted-in wait re-reads until its deadline.
                     if (outcome == FleetLookupOutcome.RegistryIncomplete && rereading)
-                    { throw new TruncatedRead(result, kept is null ? null : () => snapshot.CompleteRead(() => Complete(caller, kept))); }
+                    { throw new TruncatedRead(result, keptAnswer); }
                     return result;
                 }
                 catch (Exception e) when (sessionId is not null && (e is TruncatedRead || TransientLookup(e)))
@@ -730,7 +732,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                         if (caller.Agent is { } agent && !credentials!.IsLive(agent)) { throw new InvalidOperationException("refused: the credential is no longer live"); }
                         continue;
                     }
-                    if (e is TruncatedRead { Stale: { } stale }) { outcome = "stale"; return stale(); }
+                    if (e is TruncatedRead { Stale: { } stale }) { outcome = "stale"; return stale; }
                     if (e is TruncatedRead truncated) { outcome = FleetLookupOutcome.RegistryIncomplete; return truncated.Answer; }
                     if (discovery is null && seat is null && await LastKnownAsync(scoped, caller, sessionId, machine, gone.Token) is { } kept) { outcome = "stale"; return kept; }
                     outcome = e.Message switch
@@ -756,11 +758,11 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
 
     const string PublicationPending = "refused: local fleet registry update is still being published";
 
-    sealed class TruncatedRead(object answer, Func<object>? stale) : Exception
+    sealed class TruncatedRead(object answer, object? stale) : Exception
     {
         public object Answer { get; } = answer;
         // The account's last-known row for the ID, answered instead once the wait is over.
-        public Func<object>? Stale { get; } = stale;
+        public object? Stale { get; } = stale;
     }
 
     // #8965: the rows sessions were last found as, per account. A later read whose list from that row's machine is truncated
@@ -812,7 +814,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 knownRows.RemoveAll(k => k.Scope == scope && (Matches(k.Row, sessionId) || k.Row.Machine == row.Machine && k.Row.Node == row.Node));
                 if (knownRows.Count >= KnownRowsKeep) { knownRows.RemoveAt(0); }
                 knownRows.Add((scope, row));
-                knownAbsent.RemoveAll(a => a.Scope == scope && Matches(row, a.Id));
+                // A machine-filtered absence stays proved for its machine when the session is found on another.
+                knownAbsent.RemoveAll(a => a.Scope == scope && (a.Machine is null || a.Machine == row.Machine) && Matches(row, a.Id));
             }
             // A machine-filtered notFound proves absence only on that machine.
             else if (outcome == "notFound")
@@ -839,7 +842,9 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 .SelectMany(m => FleetSessionIndex.Find(m.Sessions, sessionId).Select(s => LastKnownRow(m, s))).ToList();
             if (rows.Count != 1 || string.IsNullOrWhiteSpace(held.FleetScope)) { return null; }
             var answer = held.CompleteRead(() => Complete(caller, new { result = "stale", fleetScope = held.FleetScope, session = rows[0] }));
-            if (answer is not FindRefusal) { Remember(held.FleetScope, sessionId, machine, "stale", rows[0]); }
+            // #9119 review: a refusal is never a stale answer; the original lookup failure stands (a completion that fails throws, caught below).
+            if (answer is FindRefusal) { return null; }
+            Remember(held.FleetScope, sessionId, machine, "stale", rows[0]);
             return answer;
         }
         catch (Exception e) when (e is InvalidOperationException or IOException or HttpRequestException or TimeoutException) { return null; }
