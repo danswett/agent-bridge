@@ -1,7 +1,8 @@
 namespace AgentBridge.Quality;
 
-// What the harness (quality/lab/update-lab.ps1) says it did. A phase's outcome is pass, fail or
-// not-run; its detail is a fixed code or a version, never system text.
+// What the harness (quality/lab/update-lab.ps1) says it did. A phase's outcome is pass, fail,
+// not-run, or invalid for a fault of the lab's own after the first offer; its detail is a
+// fixed code or a version, never system text.
 internal sealed record UpdateLabPhase(string Name, string Outcome, string Detail = "");
 
 // One update the lab offered and then only watched: the feed override was pointed at Target at
@@ -13,6 +14,13 @@ internal sealed record UpdateLabUpdate(string Name, string Target, DateTimeOffse
 // Setup is everything before the candidate is first offered; After is what is checked once the
 // last wait ended (still serving, uninstall, leftovers).
 internal sealed record UpdateLabRun(IReadOnlyList<UpdateLabPhase> Setup, IReadOnlyList<UpdateLabUpdate> Updates, IReadOnlyList<UpdateLabPhase> After);
+
+// #8399: what the lab must have watched to judge a run whole: readings for SettleMs past the last arrival,
+// and the probe seen alive at the end (the after-phase ProbeAlive). The command always holds a run to it.
+internal sealed record UpdateLabCoverage(long SettleMs = UpdateLabCoverage.SettleMsDefault)
+{
+    public const long SettleMsDefault = 30000;
+}
 
 internal sealed record UpdateLabUpdateResult(string Name, string Target, bool Reached, long? TookMs, string AppAfter, string HostAfter,
     long LongestHostAwayMs, long LongestWindowGoneMs, IReadOnlyList<UpdateLabGap> Gaps, string Expect = UpdateLabOffer.Reach);
@@ -26,8 +34,9 @@ internal sealed record UpdateLabResult(string Verdict, IReadOnlyList<string> Rea
 }
 
 // The lab's three verdicts (#8399):
-//   invalid  the harness or the runner failed before the candidate was exercised, or the probe's
-//            readings cannot carry a judgement. The candidate was not judged: "lab not run".
+//   invalid  the harness or the runner failed before the candidate was exercised, the lab's own
+//            machinery failed after it, or the probe's readings cannot carry a judgement, and nothing
+//            was proven against the candidate. The candidate was not judged: "lab not run".
 //   fail     the candidate was offered and the product did not do what the owner's rules ask
 //            (#8397): it never reached the version, came back on another one, was away longer
 //            than the limit, or was not healthy or removable afterwards.
@@ -41,12 +50,16 @@ internal static class UpdateLabVerdict
     public const long LimitMs = 5000;
     // The probe reads every 100 ms. One that went this long without a reading saw too little.
     public const long StallMs = 2000;
+    // How far the wall clock may drift from the probe's own between two readings before neither can be trusted (#8522).
+    public const long ClockSkewMs = 1000;
+    // The after-phase in which the harness says the probe was still reading at the end.
+    public const string ProbeAlive = "probe-alive";
 
     // What an update is held to when no case says otherwise: it arrives, app and host, within the limits.
     static readonly UpdateLabOffer Plain = new("", "", "");
 
     public static UpdateLabResult Judge(UpdateLabRun run, IReadOnlyList<UpdateLabSample> samples, long limitMs = LimitMs, long stallMs = StallMs,
-        UpdateLabCase? @case = null)
+        UpdateLabCase? @case = null, UpdateLabCoverage? coverage = null)
     {
         var spacing = UpdateLabIntervals.LongestSpacingMs(samples);
         UpdateLabOffer? Offer(UpdateLabUpdate update) => @case is null ? Plain : @case.Offers.FirstOrDefault(o => o.Name == update.Name);
@@ -59,7 +72,50 @@ internal static class UpdateLabVerdict
 
         var host = UpdateLabIntervals.Gaps(samples, UpdateLabIntervals.HostAway, UpdateLabIntervals.HostServing);
         var window = UpdateLabIntervals.Gaps(samples, UpdateLabIntervals.WindowGone, s => s.Window);
+        // #8454 P2a: a lab fault (the probe stalled, or the lab's own machinery failed after the first
+        // offer) makes what the probe did not see unjudgeable, but never erases what was proven.
+        var stalled = spacing > stallMs;
+        // #8399: the probe must have watched the whole update, from before the first offer (P2b, and no
+        // stall between) through the settle time after the last arrival, and be seen alive at the end.
+        List<string> unwatched = [];
+        if (coverage is not null)
+        {
+            var last = run.Updates.Where(u => Offer(u)!.Expect != UpdateLabOffer.Stay && u.ReachedUtc is not null)
+                .OrderBy(u => u.ReachedUtc!.Value).LastOrDefault();
+            var settled = last is null ? 0 : (long)(samples[^1].Utc - last.ReachedUtc!.Value).TotalMilliseconds;
+            if (last is not null && settled < coverage.SettleMs)
+                unwatched.Add($"the lab did not watch the whole update: the readings stopped {Math.Max(settled, 0)} ms after {last.Name} arrived (at least {coverage.SettleMs} ms)");
+            if (!run.After.Any(p => p.Name == ProbeAlive)) unwatched.Add("the lab did not watch the whole update: the probe was not seen alive at the end");
+        }
+        // #8522: offers, arrivals and the settle time are placed by the wall clock; if it jumped against the
+        // probe's own clock, no stretch it places was watched, so nothing it places can pass.
+        var skew = Enumerable.Range(1, samples.Count - 1)
+            .Select(k => Math.Abs((long)(samples[k].Utc - samples[k - 1].Utc).TotalMilliseconds - (samples[k].T - samples[k - 1].T))).DefaultIfEmpty(0).Max();
+        if (skew > ClockSkewMs) unwatched.Add($"the wall clock moved {skew} ms apart from the probe's own clock between two readings (at most {ClockSkewMs} ms)");
+        var labFault = stalled || unwatched.Count > 0 || run.After.Any(p => p.Outcome == "invalid");
+        // A stretch was watched when the probe never went longer than the stall limit across it.
+        bool Watched(DateTimeOffset from, DateTimeOffset to)
+        {
+            for (var k = 1; k < samples.Count; k++)
+                if (samples[k].Utc > from && samples[k - 1].Utc < to && samples[k].T - samples[k - 1].T > stallMs) return false;
+            return true;
+        }
+        // The longest stretch of a gap the probe watched without a stall: a stall splits the gap, and
+        // the stretch after it counts from the first reading that showed the gap still open.
+        long WatchedFrom(UpdateLabGap gap)
+        {
+            long from = gap.StartMs, longest = 0;
+            for (var k = 1; k < samples.Count && samples[k].T <= gap.EndMs; k++)
+            {
+                if (samples[k].T <= gap.StartMs) continue;
+                if (samples[k].T - samples[k - 1].T > stallMs) from = samples[k].T;
+                longest = Math.Max(longest, samples[k].T - from);
+            }
+            return longest;
+        }
         List<string> failed = [], kinds = [];
+        // #8454 P2b: one reading is not a baseline.
+        if (samples.Count(s => s.Utc <= run.Updates[0].OfferedUtc) < 2) invalid.Add("the outside probe had fewer than two readings by the first offer");
         List<UpdateLabUpdateResult> updates = [];
         for (var i = 0; i < run.Updates.Count; i++)
         {
@@ -82,16 +138,31 @@ internal static class UpdateLabVerdict
             if (stay) { if (!On(update.From)) Failed("moved", $"ended on {read}, not on {Or(update.From)} where it was before the offer"); }
             else if (!reached) Failed("never-reached", $"never reached {update.Target} within {update.WaitSeconds} s (last read: {read})");
             else if (!On(update.Target)) Failed("settled-elsewhere", $"settled on {read}, not {update.Target}");
-            if (offer.Timed && away > limitMs) Failed("host-away", $"the host was away {away} ms (limit {limitMs} ms)");
-            if (offer.Timed && offer.Window && gone > limitMs) Failed("window-gone", $"the app window was gone {gone} ms (limit {limitMs} ms)");
-            // Still away at the end is never right, timed or not; a window that is not there by the case's own staging is not judged.
+            // #8454 P2b: a pass needs readings up to the moment the update landed, not only before it.
+            else if (samples[^1].Utc < update.ReachedUtc!.Value)
+                invalid.Add($"{update.Name}: the outside probe has no reading from when it reached {update.Target} or later");
+            // Only what the probe watched proves a length: a closed gap watched end to end, its whole length;
+            // any other, as a floor, the stretch it watched without a stall from where the gap began (#8522).
+            // So a proven outage stays a fail whatever the lab does after it (stalls, ends, or the probe dies).
+            (long Ms, bool Floor) Proven(string kind) => mine.Where(g => g.Kind == kind)
+                .Select(g => !g.Open && Watched(g.StartUtc, g.EndUtc) ? (g.LengthMs, false) : (WatchedFrom(g), true))
+                .OrderByDescending(p => p.Item1).ThenBy(p => p.Item2).FirstOrDefault();
+            var (provenAway, awayFloor) = Proven(UpdateLabIntervals.HostAway);
+            var (provenGone, goneFloor) = Proven(UpdateLabIntervals.WindowGone);
+            if (offer.Timed && provenAway > limitMs) Failed("host-away", $"the host was away {(awayFloor ? "at least " : "")}{provenAway} ms (limit {limitMs} ms)");
+            if (offer.Timed && offer.Window && provenGone > limitMs) Failed("window-gone", $"the app window was gone {(goneFloor ? "at least " : "")}{provenGone} ms (limit {limitMs} ms)");
+            // Still away at the end is never right, timed or not, but only a lab that did not fail can say so;
+            // a window that is not there by the case's own staging is not judged.
             string[] open = [.. mine.Where(g => g.Open && (offer.Window || g.Kind != UpdateLabIntervals.WindowGone)).Select(g => g.Kind)];
-            if (open.Length > 0) Failed("still-away", $"{string.Join(" and ", open)} had not ended when the readings stopped");
+            if (!labFault && open.Length > 0) Failed("still-away", $"{string.Join(" and ", open)} had not ended when the readings stopped");
         }
-        // A probe that stalled measured too little to judge by: what it did see is still reported, as numbers and not as a verdict.
-        if (spacing > stallMs) return new(Invalid, [$"the outside probe went {spacing} ms without a reading (at most {stallMs} ms)"], updates, samples.Count, spacing);
-        foreach (var p in run.After.Where(p => p.Outcome != "pass")) { kinds.Add($"after:{p.Name}"); failed.Add($"after: {p.Name} {Said(p)}"); }
-        return new(failed.Count > 0 ? Fail : Pass, failed, updates, samples.Count, spacing) { Kinds = kinds };
+        // A probe that stalled measured too little to judge the rest by: what it did see is still reported, as numbers.
+        if (stalled) invalid.Add($"the outside probe went {spacing} ms without a reading (at most {stallMs} ms)");
+        invalid.AddRange(unwatched);
+        foreach (var p in run.After.Where(p => p.Outcome is not ("pass" or "invalid"))) { kinds.Add($"after:{p.Name}"); failed.Add($"after: {p.Name} {Said(p)}"); }
+        // A lab fault is not the candidate's, so it names no kind: Kinds stays the failed reasons', in their order.
+        invalid.AddRange(run.After.Where(p => p.Outcome == "invalid").Select(p => $"after: {p.Name} {NotChecked(p)}"));
+        return new(failed.Count > 0 ? Fail : invalid.Count > 0 ? Invalid : Pass, [.. failed, .. invalid], updates, samples.Count, spacing) { Kinds = kinds };
     }
 
     // Whether the job fails (#8399): never while recording; under gate only a fail blocks, and
@@ -124,6 +195,13 @@ internal static class UpdateLabVerdict
         _ => mode == "gate" ? "lab not run twice (invalid again on a fresh runner): not judged, so not blocked, and not a pass"
             : "lab not run twice (invalid again on a fresh runner: the candidate was not judged)",
     };
+
+    // A lab fault is said as what it is, so a run the lab could not check is never read as a product result.
+    static string NotChecked(UpdateLabPhase phase)
+    {
+        var what = phase.Name.Contains("relay", StringComparison.Ordinal) ? "lab relay" : "lab fault";
+        return phase.Detail.Length == 0 ? $"not checked: {what}" : $"not checked: {what} ({phase.Detail})";
+    }
 
     static string Said(UpdateLabPhase phase) => phase.Detail.Length == 0 ? phase.Outcome : $"{phase.Outcome} ({phase.Detail})";
     static string Or(string version) => version.Length == 0 ? "unread" : version;
