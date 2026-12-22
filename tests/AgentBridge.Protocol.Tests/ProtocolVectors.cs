@@ -852,6 +852,8 @@ public static class ProtocolVectors
             .Valid("discarded", new AttachmentDiscarded(true))
             .Valid("nothing-to-discard", new AttachmentDiscarded(false));
         f.Record<AttachmentRef>(Client).Valid("one", new AttachmentRef { Id = FileA });
+        // Host-only: what a signed agent message says a file is; never sent on the wire itself.
+        f.Record<AttachmentFacts>(Host).Valid("one", new AttachmentFacts("screenshot.png", 1024, Sha));
         f.Record<BlobRef>(Client).Valid("one", blob);
     }
 
