@@ -268,6 +268,7 @@ public static class LocalApi
                 }
             }
             if (op == AgentBridge.Host.Lite.LiteAgentReceipt.Op) { return await AgentBridge.Host.Lite.LiteAgentReceipt.HandleAsync(credentials, (lite is AgentBridge.Host.Lite.LiteSendLimits limited ? limited.Inner : lite) as AgentBridge.Host.Lite.ILiteReceipts, channel, data, appendAttempt: audit is null ? null : audit.Append); }
+            if (op == Fleet.ReviewVerdict.Op) { return await Fleet.ReviewVerdict.HandleAsync(credentials, sessions.ReviewReaders, channel, data, log); }
             // Chief ruling (A), Dec 15: the person in the local app (never an agent, script or credentialed connection) reads fleet.list and
             // fleet.find too, read-only, so the Fleet page is built from the roster; the same projection, paging and audit.
             bool PersonRead() => channel is LocalChannel && credentials?.IsCredentialed(channel) != true && callers.Classify(channel, fresh: true).Kind == CallerKind.App;

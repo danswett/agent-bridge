@@ -68,6 +68,8 @@ using AgentBridge.Transport;
 //                                               read known audit metadata, without changing the profile
 //   agent-bridge-host inbox read --session-id <id> [--through m<N> | --page <token>|last] [--profile <name>]
 //                                               print this session's unread mailbox page, then commit it
+//   agent-bridge-host review verdict --repository <owner/name> --pr <n> --head <sha> --verdict CLEAN|"NOT CLEAN" [--summary-file <file>]
+//                                               a review reader's own verdict, as its session (docs/design/review-records.md)
 //   agent-bridge-host sends list [--since <time>] [--json] [--profile <name>]
 //   agent-bridge-host doctor [--json]
 //                                               report agent.send audit records and per-outcome counts
@@ -126,6 +128,7 @@ if (command == "inbox" && arguments.ElementAtOrDefault(1) is "show" or "spill" o
 if (command == "grants") { return await GrantCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.Length > 1 && args[1] == "options") { return await FleetOptionsCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.Length > 1 && args[1] == "end") { return await FleetEndCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
+if (command == "review" && args.ElementAtOrDefault(1) == "verdict") { return await AgentBridge.Host.Fleet.ReviewVerdict.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "list") { return await FleetListCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "resume") { return await AgentDoorCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "roles") { return await FleetRoleCatalog.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }

@@ -291,6 +291,7 @@ public sealed class SessionService
     // #5551 S3 row 2: answers a target host's start-slot revalidation for a launch this host forwarded; set where the credential store exists.
     public Lite.LaunchSlotResponder? LaunchSlotResponder { get; set; }
     public Lite.FleetFlags? FleetFlags { get; init; } // fleet.flags.set (#6873), LocalApi admits only the person; agent.fleet.flags from peers
+    public Fleet.ReviewReaders? ReviewReaders { get; set; } // review.verdict (review-records.md S4b-2); null, so unavailable, until S4b-3 wires readers
     public Func<SessionProcess, Task<ShowWindowResult>>? ShowSessionWindow { get; init; }
     // Owner P0 (Dec 14): a person's remote clear of a Copilot input box (SessionInputClear); null where the host cannot type.
     public Func<ClearInputRequest, Task<ClearInputResult>>? ClearInput { get; init; }
