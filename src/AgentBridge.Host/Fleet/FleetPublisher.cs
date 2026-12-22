@@ -15,7 +15,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     FleetActivations? activations = null, DurableSessionErrors? errors = null, Func<string, SessionProcess?, string?>? cliVersion = null,
     Func<string, (DateTimeOffset Since, int Held, int Urgent)?>? turnHold = null,
     Func<string, SessionProcess?, string?>? replaces = null,
-    Func<IReadOnlyDictionary<string, RosterStopIntentValue>?>? stopIntents = null)
+    Func<(IReadOnlyDictionary<string, RosterStopIntentValue> Rows, DateTimeOffset At)?>? stopIntents = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
@@ -132,14 +132,15 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         agentKind = relaySupportsExecutionIdentity ? RosterExecutionIdentity.KindOf(s.Agent) : null,
                         hostVersion = relaySupportsExecutionIdentity ? hostVersion : null,
                         cliVersion = relaySupportsExecutionIdentity && s.Agent == AgentKind.Copilot ? RosterExecutionIdentity.Clean(cliVersion?.Invoke(s.Id, fields.Process)) : null,
-                        stopIntent = intents is null ? null : intents.TryGetValue(s.Id, out var intent) ? intent : RosterStopIntent.None,
+                        stopIntent = intents is not { Rows: var known } ? null : known.TryGetValue(s.Id, out var intent) ? intent : RosterStopIntent.None,
                         startedAt = fields.Process is { Id: > 0, StartedAt: { } started }
                             ? started.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture) : null,
                         owner = Outcome("owner", s.Owner), pr = Outcome("pr", s.Pr), finished = Outcome("finished", s.Finished),
                         attention = evidence?.Attention, openAsks = evidence?.OpenAsks, observedAt = evidence is null ? null : observedAt,
                         screenIdle = proof?.ScreenIdle, mainInputReady = proof?.MainInputReady, screenObservedAt = proof?.Stamp,
                     }, ProtocolJson.Options), omitted);
-                    return relaySupportsFieldObservedAtV2 && stamp is not null ? Stamped(row, stamp) : row;
+                    return relaySupportsFieldObservedAtV2 && stamp is not null
+                        ? Stamped(row, stamp, intents?.At.UtcDateTime.ToString(RosterFieldObservedAt.Format, CultureInfo.InvariantCulture)) : row;
                 }
             var omittedGroups = new HashSet<string>(StringComparer.Ordinal);
             var sessions = ordered.Select(e => Project(e, null, omittedGroups)).ToList();

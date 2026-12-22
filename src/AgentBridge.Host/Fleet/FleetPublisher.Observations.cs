@@ -38,12 +38,13 @@ public sealed partial class FleetPublisher
 
     // Widened observations (rosterFieldObservedAtV2, Decision 1): every catalog member this publish re-read is stamped with the
     // publish time, while `since` stays the time the value last changed. Stamped only on what is sent, never on the compared
-    // content, so it adds no republish. A member the host could not re-read is absent, so its stamp is too.
-    static JsonElement Stamped(JsonElement row, string stamp)
+    // content, so it adds no republish. A member the host could not re-read is absent, so its stamp is too. stopIntent comes from a
+    // cached journal reading, so it carries the time that reading was verified.
+    static JsonElement Stamped(JsonElement row, string stamp, string? stopIntentStamp)
     {
         var fields = JsonObject.Create(row)!;
         var stamps = new JsonObject();
-        foreach (var (member, _) in fields) { if (RosterFieldObservedAt.Stampable(member)) { stamps[member] = stamp; } }
+        foreach (var (member, _) in fields) { if (RosterFieldObservedAt.Stampable(member)) { stamps[member] = member == "stopIntent" && stopIntentStamp is not null ? stopIntentStamp : stamp; } }
         fields["fieldObservedAt"] = stamps;
         return JsonSerializer.SerializeToElement(fields, ProtocolJson.Options);
     }

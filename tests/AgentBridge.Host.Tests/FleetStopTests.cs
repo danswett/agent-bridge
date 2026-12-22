@@ -1271,6 +1271,17 @@ public sealed partial class FleetStopTests : IDisposable
         var receipt = await Open().HandleAsync(caller, JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), grant.Id, id, Force: true), ProtocolJson.Options));
         Assert.Equal(("refused", "bad-argument", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
     }
+    // The stop journal reads a refusal whose target is its own request as unbound, so a request may not be its session's id (#7409).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_request_id_equal_to_its_session_is_refused(bool shortForm)
+    {
+        Own();
+        var session = shortForm ? id.Replace("-", "")[..16] : id;
+        var receipt = await Open().HandleAsync(caller, JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.Parse(id), grant.Id, session), ProtocolJson.Options));
+        Assert.Equal(("refused", "bad-argument", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
     // #7512: --target names this host by its device id or its node id (agent_bridge_ + the id's first 16 hex); any other host is scope.
     [Theory]
     [InlineData(Device, null)]
