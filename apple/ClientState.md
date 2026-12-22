@@ -21,3 +21,11 @@ guarantee for any individual message. The client selects advice from known
 reasons and keeps unknown text out of the advice. Formatted message headers
 may be hidden for readability. Matching an owner message also requires an
 unambiguous request ID and exact UTF-16 body length.
+
+## Queue state
+
+The client retains up to 100 entries per session in memory, with the local
+text taking precedence over a matching preview. A complete, durable snapshot
+can show that an entry left the queue. If the host disappears, the entry
+remains uncertain. An inbox receipt has a separate state. None of these
+transitions triggers delivery or replay.
