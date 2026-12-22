@@ -456,10 +456,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         var found = new List<HeadlessSuspended>();
         foreach (var (key, session) in current.SuspendedLaunches())
         {
-            if (holding.TryGetValue(key, out var hold))
+            // #8976 (7Hak1Z): under holdGate, so a hold that committed but has not published yet is never read as let go.
+            lock (holdGate)
             {
-                if (hold.Keeper is null || (alive is { } a && Process(hold.Keeper) is { } p && a(p))) { continue; }
-                holding.TryRemove(new(key, hold));
+                if (holding.TryGetValue(key, out var hold))
+                {
+                    if (hold.Keeper is null || (alive is { } a && Process(hold.Keeper) is { } p && a(p))) { continue; }
+                    holding.TryRemove(new(key, hold));
+                }
             }
             if (ReadSpawn(key, session) is { } kept) { found.Add(kept); } else { GiveUpResume(key, session, "its spawn settings were not kept"); }
         }
@@ -505,7 +509,26 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (!pending.TryAdd(start.Key, waiting)) { return Failed("its launch is already starting"); }
         var nonce = Guid.NewGuid();
         bool started;
-        try { started = await headless.ResumeAsync(start.Key, nonce, ct); }
+        try
+        {
+            bool resumed;
+            // #8976 (7Hak04): a candidate read before its session was resumed and held again is stale: the hold owns the row, so it is
+            // neither resumed beside the held keeper nor given up.
+            lock (holdGate)
+            {
+                if (holding.TryGetValue(start.Key, out var hold))
+                {
+                    if (hold.Keeper is null || (alive is { } a && Process(hold.Keeper) is { } p && a(p)))
+                    {
+                        pending.TryRemove(new(start.Key, waiting));
+                        return "its session is held again";
+                    }
+                    holding.TryRemove(new(start.Key, hold));
+                }
+                resumed = headless.Resume(start.Key, nonce);
+            }
+            started = resumed && await headless.SpawnResumedAsync(start.Key, nonce, ct);
+        }
         catch
         {
             // The row was not changed (or only its nonce): it stays suspended, for the next host start.
@@ -654,10 +677,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             catch (Exception e) when (e is not OutOfMemoryException) { log($"a headless keeper held for the update could not be given back ({e.GetType().Name})"); }
         }
         BeforeHoldsReleased?.Invoke();
-        foreach (var h in holds)
+        lock (holdGate)
         {
-            if (!holding.TryGetValue(h.Request, out var hold) || hold.By != h) { continue; }
-            if (lost.Contains(h)) { holding.TryUpdate(h.Request, new(h.Keeper), hold); } else { holding.TryRemove(new(h.Request, hold)); }
+            foreach (var h in holds)
+            {
+                if (!holding.TryGetValue(h.Request, out var hold) || hold.By != h) { continue; }
+                if (lost.Contains(h)) { holding.TryUpdate(h.Request, new(h.Keeper), hold); } else { holding.TryRemove(new(h.Request, hold)); }
+            }
         }
         if (lost.Count == 0) { return; }
         log($"{lost.Count} headless session(s) lost their link while held for the update; they are resumed once their keepers exit");
@@ -667,21 +693,40 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     (IReadOnlyList<string> Busy, IReadOnlyList<KeeperHold> Held) HoldIdle(InboxStore current, IEnumerable<KeyValuePair<Guid, string>> keepers)
     {
         var candidates = keepers.ToList();
-        var taken = Marking(candidates.Select(k => k.Key), () => current.SuspendIdle([.. candidates.Select(k => (k.Key, k.Value))]),
-            r => r.Held.Select(h => h.Request));
-        foreach (var h in taken.Held) { holding[h.Request] = new(null, h); }
-        return taken;
+        // #8976 (7Hak1Z): suspended and published under holdGate, so no give-back or recovery reads the gap between them.
+        lock (holdGate)
+        {
+            var taken = Marking(candidates.Select(k => k.Key), () => current.SuspendIdle([.. candidates.Select(k => (k.Key, k.Value))]),
+                r => r.Held.Select(h => h.Request));
+            BeforeHoldsPublished?.Invoke();
+            foreach (var h in taken.Held) { holding[h.Request] = new(null, h); }
+            return taken;
+        }
     }
     // #8974 (2): each launch suspend may commit suspended is left out of Suspended before it can commit; any it did not suspend is let go again.
     T Marking<T>(IEnumerable<Guid> keys, Func<T> suspend, Func<T, IEnumerable<Guid>> took)
     {
-        var marks = keys.Select(k => new KeyValuePair<Guid, Hold>(k, new(null))).Where(m => holding.TryAdd(m.Key, m.Value)).ToList();
-        HashSet<Guid> kept = [];
-        try { var result = suspend(); kept = [.. took(result)]; return result; }
-        finally { foreach (var m in marks.Where(m => !kept.Contains(m.Key))) { holding.TryRemove(m); } }
+        lock (holdGate)
+        {
+            var marks = keys.Select(k => new KeyValuePair<Guid, Hold>(k, new(null))).Where(m => holding.TryAdd(m.Key, m.Value)).ToList();
+            HashSet<Guid> kept = [];
+            try
+            {
+                var result = suspend();
+                kept = [.. took(result)];
+                // #8976: a launch this call suspended is its own, even under an older entry that is about to be let go.
+                foreach (var k in kept.Where(k => marks.All(m => m.Key != k))) { holding[k] = new(null); }
+                return result;
+            }
+            finally { foreach (var m in marks.Where(m => !kept.Contains(m.Key))) { holding.TryRemove(m); } }
+        }
     }
     // Test seam: runs once GiveBack has unsuspended its holds, before it lets go of their entries.
     internal Action? BeforeHoldsReleased { get; set; }
+    // #8976: orders publishing, letting go and reading holds (System.Threading.Lock is reentrant, so HoldIdle calls Marking under it).
+    readonly Lock holdGate = new();
+    // Test seam: runs once HoldIdle has suspended its holds, before it publishes them.
+    internal Action? BeforeHoldsPublished { get; set; }
     // Given the keepers of sessions left suspended by GiveBack: the host resumes those sessions once they have exited.
     public Action<IReadOnlyList<KeeperProcess>>? LinkLost { get; set; }
 
