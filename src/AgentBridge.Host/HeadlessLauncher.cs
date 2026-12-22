@@ -714,10 +714,15 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     }
 
     // A row a pending attempt owns (a resume waiting on its keeper) is not given up from outside it: that attempt marks its own failure.
+    // #8257 review: the give-up holds the request's claim while it marks the row, so a replay arriving meanwhile is refused as already
+    // starting, never left running an attempt whose nonce the give-up then fails.
     public void GiveUpResume(Guid key, string session, string reason)
     {
-        if (pending.ContainsKey(key)) { log($"launch {key.ToString("D")[..8]}: not given up, a launch here still waits on it ({reason})"); return; }
-        GiveUpResume(key, session, reason, null);
+        var reserved = new Pending(new HeadlessStart(new LaunchRequest { Request = key.ToString("D") }, key, "", "", "", null, false, new Dictionary<string, string?>()),
+            new(TaskCreationOptions.RunContinuationsAsynchronously));
+        if (!pending.TryAdd(key, reserved)) { log($"launch {key.ToString("D")[..8]}: not given up, a launch here still waits on it ({reason})"); return; }
+        try { GiveUpResume(key, session, reason, null); }
+        finally { pending.TryRemove(new(key, reserved)); }
     }
 
     // An app update's stop, deliveries already held: the keepers connected now are suspended, all or none (InboxStore.SuspendAll), and asked to
