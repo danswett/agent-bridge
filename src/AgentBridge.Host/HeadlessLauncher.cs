@@ -341,15 +341,19 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         {
             // #8257 review: one guard from the claim to the adopt, so a store or holder failure anywhere before the keeper starts leaves no claim
             // behind, and an adoption that did not commit leaves no prompt or settings.
+            // HwXmu: the claim is let go last, so a retry arriving during the cleanup is refused rather than losing its prompt or settings to it.
             void Unclaim()
             {
-                pending.TryRemove(new(start.Key, waiting));
-                var fresh = Existing()?.Launch(start.Key) is null;
-                if (fresh || tookHold) { ReleaseFirstPrompt?.Invoke(start.Key); }
-                if (fresh)
+                try
                 {
-                    try { File.Delete(SpawnFile(start.Key)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                    var fresh = Existing()?.Launch(start.Key) is null;
+                    if (fresh || tookHold) { ReleaseFirstPrompt?.Invoke(start.Key); }
+                    if (fresh)
+                    {
+                        try { File.Delete(SpawnFile(start.Key)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                    }
                 }
+                finally { pending.TryRemove(new(start.Key, waiting)); }
             }
             Guid? nonce;
             try
@@ -391,8 +395,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (waiting.SpawnFailed) { return new(LaunchOutcome.Failed, "the headless keeper could not be started"); }
         if (reply.Status == AgentBridge.Inbox.Launch.LaunchStatus.Refused)
         {
-            pending.TryRemove(new(start.Key, waiting));
-            if (start.Request.Resume is not null && (tookHold || Existing()?.Launch(start.Key) is null)) { ReleaseFirstPrompt?.Invoke(start.Key); }
+            try
+            {
+                if (start.Request.Resume is not null && (tookHold || Existing()?.Launch(start.Key) is null)) { ReleaseFirstPrompt?.Invoke(start.Key); }
+            }
+            finally { pending.TryRemove(new(start.Key, waiting)); }
             if (start.Request.Resume is not null && reply.Refused is { } said && said == heldLate) { return new(LaunchOutcome.Refused, said); }
             return new(LaunchOutcome.Refused, ResumeRefusal(reply.Refused) ?? $"the headless launch was refused ({reply.Refused})");
         }
