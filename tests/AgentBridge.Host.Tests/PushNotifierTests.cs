@@ -2574,6 +2574,19 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal(0, store.ApnsCount);
     }
 
+    // #2981 review: a browser list or removal authorized under the old binding must not see or touch the new one.
+    [Fact]
+    public void Signing_in_to_another_account_and_back_discards_a_browser_list_or_removal_in_flight()
+    {
+        Start();
+        Subscribe(Phone);
+        notifier.BeforeBrowserRequest = () => { notifier.BeforeBrowserRequest = null; notifier.AccountChanged("2"); notifier.AccountChanged(Account); Subscribe(Phone); };
+        Assert.Contains("account changed", Assert.Throws<InvalidOperationException>(() => notifier.Handle(Peer(Phone), Ops.PushList, default)).Message);
+        notifier.BeforeBrowserRequest = () => { notifier.BeforeBrowserRequest = null; notifier.AccountChanged("2"); notifier.AccountChanged(Account); Subscribe(Phone); };
+        Assert.Contains("account changed", Assert.Throws<InvalidOperationException>(() => notifier.Handle(Peer(Phone), Ops.PushUnsubscribe, default)).Message);
+        Assert.Equal(1, store.Count);
+    }
+
     // #2981 review: a fresh credential for the same account is no account change; a request in flight goes through.
     [Fact]
     public void Signing_in_again_to_the_same_account_keeps_a_native_request_in_flight()
