@@ -148,6 +148,7 @@ size_cap:
     - { pr: 8308, head: 0f9311c1719e9736a04e0ce27fda98dd3471c12a, reason: "QL R12 Dec 22 size grant carried to a conflict-edit main merge (was 793 at dab81e4e; S56 15:25 keeps the grant, no split): 791 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8442, head: 263c7baf09022dbc2353a7f76a1304f17b8a8280, reason: "QL R12 Dec 22 size regrant for the exact head (was 933 at c1512de5): 935 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8306, head: 4e604cf71dcc74c90ee7e9e91b71a1410867303d, reason: "Chief S56 Dec 22 size grant carried by QL R12 (was 628 at 884ca71c via #9412): 628 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8353, head: 9b1d618ef2668e70af0d4e1908bbe38bd231d161, reason: "QL R12 Dec 22 size grant carried (was 451 at 0f4fc73e via #9415): 449 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8242, head: 421cb1d290c7afd5fd2335b3336eba7fb6d34001, reason: "QL R12 Dec 22 size grant for the exact head (P1 fixes; base lane-sessionlist/w5-roam-status; replaces the S56 3023 row at 8721b5bd): 962 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
 
 # Who posts merge-rule, as GraphQL names it (without REST's "[bot]"): the merge-rule GitHub App
