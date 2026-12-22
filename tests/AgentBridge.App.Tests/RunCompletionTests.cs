@@ -165,7 +165,7 @@ public sealed class RunCompletionTests : IDisposable
             }
             class App {
                 bool quitting;
-                Fake timer, autoUpdater, main, manager, showWait, connection, demo, fleet, updateQuit, updateQuitWait;
+                Fake timer, dueResume, autoUpdater, main, manager, showWait, connection, demo, fleet, updateQuit, updateQuitWait;
                 Fake tray = new(), options = new(), window;
                 Action<string> trayTip; Action turnsSettled;
                 public static void Run(bool queued, bool fail) => new App { window = new Fake { Queued = queued, Fail = fail } }.Quit();
