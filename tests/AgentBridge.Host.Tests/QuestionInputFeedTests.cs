@@ -131,7 +131,7 @@ public sealed class QuestionInputFeedTests
         var source = new FleetPublisherTests.Source { Sessions = [] };
         var subscription = source.Subscribe();
         var person = true;
-        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var time = new TimerClock();
         var quiet = TimeSpan.FromSeconds(10);
         var state = new SessionService.Subscriber { Focus = new FocusRequest { Visible = true, Open = "another-session" } };
         var feed = new SessionService.Feed(subscription, patch, state, time, quiet, person: () => person);
@@ -142,7 +142,8 @@ public sealed class QuestionInputFeedTests
         subscription.Channel.Writer.TryWrite(new(Events.SessionUpsert, Waiting(), 1));
         subscription.Channel.Writer.TryWrite(new(Events.SessionUpsert, Waiting() with { Title = "first" }, 2));
         subscription.Channel.Writer.TryWrite(new(Events.SessionUpsert, Waiting() with { Title = "second" }, 3));
-        await HostWait.UntilAsync(() => feed.Held == 1, "the second change held", Patience);
+        // Hold counts the change before it makes its timer: the clock moves only once that timer is there.
+        await HostWait.UntilAsync(() => feed.Held == 1 && Volatile.Read(ref time.Timers) == 1, "the second change held, its timer made", Patience);
         Assert.Equal(3, channel.Count);
         Assert.Contains(Secret, channel.Sent[1], StringComparison.Ordinal);
 
@@ -156,6 +157,18 @@ public sealed class QuestionInputFeedTests
         Assert.Contains("second", channel.Sent[3], StringComparison.Ordinal);
         Assert.DoesNotContain(Secret, channel.Sent[3], StringComparison.Ordinal);
         if (patch) { Assert.DoesNotContain(Secret, ClientView(channel), StringComparison.Ordinal); }
+    }
+
+    sealed class TimerClock() : Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UnixEpoch)
+    {
+        public int Timers;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            Interlocked.Increment(ref Timers);
+            return timer;
+        }
     }
 
     sealed class HistorySource(HistoryTurn turn, Action? reading = null) : ISessionSource
