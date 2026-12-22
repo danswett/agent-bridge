@@ -82,6 +82,31 @@ public sealed partial class MailboxDeliveryTests
         Assert.True(rig.Mail.Readable(item, () => false));
     }
 
+    // #8824 review: a resume is any change of the bound incarnation that does not start earlier (a PID-only change included, as
+    // Inherit judges it). While its payload is unreadable the read is held even though the filing fence still says readable,
+    // and once rebuilt the doorbell is owed to the live incarnation, not the closed one that filed it.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(0)]
+    public void Inherited_mail_is_never_judged_on_the_filing_fence_and_is_owed_to_the_resume(int startedLater)
+    {
+        var (readable, resumed) = (true, new DoorbellTarget(S, 43, target.StartedAt + startedLater)); DoorbellTarget? now = target;
+        inherit = (_, _) => readable ? (() => true, () => false) : null;
+        bound = _ => now;
+        var rig = Open();
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, () => revoked, durable: item).State);
+        doors.Close(target); doors.Advertise(resumed); now = resumed;
+        readable = false;
+        Assert.False(rig.Mail!.Readable(item, () => true));
+        revoked = true;
+        Assert.False(rig.Mail.Authorized(S));
+        Assert.Equal("mailboxed", Assert.Single(rig.Journal.Mailbox(S)).State);
+        readable = true;
+        Assert.True(rig.Mail.Readable(item, () => false));
+        Assert.Equal(resumed, rig.Mail.Owed(S));
+    }
+
     // #8824: a read whose probe sampled no revocation still sees one another read latched meanwhile (RevocationLatch.Probe's rule).
     [Fact]
     public void An_inherited_read_that_sampled_no_revocation_honours_one_a_racing_read_latched()
