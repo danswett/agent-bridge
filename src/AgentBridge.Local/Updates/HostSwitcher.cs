@@ -40,11 +40,15 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
     // Every bound is measured on the clock that only goes forward (GetTimestamp): a wall clock set back mid-switch
     // would otherwise leave an old host unended for an hour, and one set forward would fail a healthy host's proof at
     // once. The wall clock is read for one thing, the time written beside a failed proof.
-    public async Task<SwitchOutcome> RunAsync(string profile, InstallState state, VersionRef to, HostSeen? old, CancellationToken ct = default)
+    // `halts` is the list the look that planned this switch saw (Observed.Halted), passed by every caller: a failed
+    // proof never starts a version it halts again (#8876), judged by Reconcile's rule at the time the proof failed.
+    public async Task<SwitchOutcome> RunAsync(string profile, InstallState state, VersionRef to, HostSeen? old, IReadOnlyList<Halt>? halts, CancellationToken ct = default)
     {
         // A release on trial, or (to is current) a host being put on the version the record already names.
         var trial = to != state.Current;
         var back = (trial ? state.Current : state.Previous) ?? to;
+        // A copy, taken before the first await: the caller's list may change while the proof is awaited (#8889).
+        Halt[]? planned = halts is null ? null : [.. halts];
 
         // The record first, and always: pending names the folder before anything runs from it, and a record that
         // cannot be written stops the switch here, before a host is touched. Without this write a machine whose record
@@ -156,6 +160,17 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
             // Two hosts of one profile cannot run, so the previous one is not started over it. Not counted: the next
             // look finds this host on the pending folder and reads its proof again.
             return Said(SwitchResult.Unfinished, recorded, $"{to.Version}'s host {why} and {NotEnded(failed.Item1)} (pid {started!.Pid}); the next look tries again", null, forced, proof);
+        }
+        if (Reconcile.HaltOn(planned, back, time.GetUtcNow()) is not null)
+        {
+            // Started again it would serve a halted release; with nothing running the next look plans what runs.
+            var haltedAt = time.GetUtcNow();
+            var held = write(recorded, recorded.WithFailedProof(to.Version, haltedAt));
+            return Said(SwitchResult.Unfinished, held ?? recorded, $"could not switch to {to.Version}: its host {why}. {back.Version} is halted, so it was not "
+                + "started again; the next look plans what runs"
+                + (held is not null ? $" (failed proof {held.FailedProofsOf(to.Version, haltedAt)} of {InstallState.FailedProofLimit})"
+                    : "; this failed proof could not be written to the record, so the next look is handed it to count"),
+                null, forced, proof, held is null ? new(to.Version, 1, haltedAt) : null);
         }
         // The version that worked comes back before anything is written: the host being away is what a person sees.
         var returned = await StartAsync(profile, back).ConfigureAwait(false);

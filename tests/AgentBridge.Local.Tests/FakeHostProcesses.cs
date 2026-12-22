@@ -108,6 +108,8 @@ sealed class FakeHostProcesses : IHostProcesses
     // stays exact.
     public HostSwitcher Switcher() => new(this, Write, Time, Log.Add)
         { MovePointer = PointerFollows ? MovePointer : null, Run = Blocks is null && Slow is null ? work => work() : OnPool };
+    // The halt list the observer reads; Seen hands it to the planner, and the tests to RunAsync.
+    public List<Halt> Halts = [];
 
     // active-slot.json, for the tests that give the switcher its writer.
     public bool PointerFollows, PointerCannotMove;
@@ -285,5 +287,5 @@ sealed class FakeHostProcesses : IHostProcesses
     // What an observer would hand the planner right now: the record, every folder verifying, the hosts that run.
     public Observed Seen(string profile, VersionRef? offered, params VersionRef[] folders) => new(StateRead.Ok, Record, null,
         [.. folders.Select(f => new FolderSeen(f, true))], [profile], [.. AliveNow.Select(p => p.Seen)], offered, Time.GetUtcNow(),
-        Pointer is null ? null : new(Pointer, PointerPrevious), PointerFollows);
+        Pointer is null ? null : new(Pointer, PointerPrevious), PointerFollows, Halts);
 }
