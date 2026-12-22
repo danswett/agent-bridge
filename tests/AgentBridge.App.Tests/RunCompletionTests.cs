@@ -153,7 +153,7 @@ public sealed class RunCompletionTests : IDisposable
             class Fake : IDisposable, IAsyncDisposable {
                 public bool Queued, Fail; public string SelfTest => null;
                 public Fake AppWindow => this; public Fake DispatcherQueue => this; public Fake Order => this;
-                public void Stop() { } public void Flush() { } public void SavePlacement() { }
+                public void Stop() { } public void StopClock() { } public void Flush() { } public void SavePlacement() { }
                 public event Action<string> TrayTipChanged { add { } remove { } } public event Action TurnsSettled { add { } remove { } }
                 public void Quit(TimeSpan wait, Action<string> log) { } public void Unregister(object state) { }
                 public void Dispose() { } public ValueTask DisposeAsync() => ValueTask.CompletedTask;
@@ -165,7 +165,7 @@ public sealed class RunCompletionTests : IDisposable
             }
             class App {
                 bool quitting;
-                Fake timer, updateTimer, main, manager, showWait, connection, demo, fleet, updateQuit, updateQuitWait;
+                Fake timer, autoUpdater, main, manager, showWait, connection, demo, fleet, updateQuit, updateQuitWait;
                 Fake tray = new(), options = new(), window;
                 Action<string> trayTip; Action turnsSettled;
                 public static void Run(bool queued, bool fail) => new App { window = new Fake { Queued = queued, Fail = fail } }.Quit();
