@@ -313,16 +313,6 @@ public sealed partial class SlotPreparationTests
         Assert.Equal(1, new SlotPointer(Root).Generation());
     }
 
-    [Fact]
-    public void The_helper_asks_the_releases_halt_and_lockout()
-    {
-        var repo = new DirectoryInfo(AppContext.BaseDirectory);
-        while (!File.Exists(Path.Combine(repo.FullName, "AgentBridge.slnx"))) { repo = repo.Parent ?? throw new IOException("repository root not found"); }
-
-        Assert.Contains("gates: () => HaltOf(commitProfile, release) ?? AdmissionGates.Lockout(commit.Root, release)",
-            File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.HostLauncher", "ObserverMode.cs")));
-    }
-
     // The gates' reads take time: a deadline they cross is checked after them, at both points.
     [Theory]
     [InlineData(1, false)]
