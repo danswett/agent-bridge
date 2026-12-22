@@ -89,10 +89,21 @@ public struct OrderSealer {
     }
 
     public mutating func seal(_ text: String) throws -> Data {
+        try seal(text, counter: reserve())
+    }
+
+    /// Spends this device's next counter in the floors, for the caller to keep durably before
+    /// `seal(_:counter:)` encrypts under it (account-key.md §3.1).
+    mutating func reserve() -> UInt64 {
         let counter = max(floors.next, (floors.seen[me] ?? 0) &+ 1, clock())
+        (floors.next, floors.seen[me]) = (counter &+ 1, counter)
+        return counter
+    }
+
+    /// Seals under a counter `reserve()` spent.
+    mutating func seal(_ text: String, counter: UInt64) throws -> Data {
         let chain = try RecordSeal.chainFields(writer: writer, counter: counter, counters: floors.seen,
                                                lastSealed: lastSealed)
-        (floors.next, floors.seen[me]) = (counter &+ 1, counter)
         let fields = RecordSeal.Fields(epochID: epochID, writer: chain.writer, counter: chain.counter,
                                        predecessor: chain.predecessor)
         let body = try RecordSeal.seal(key: recordKey, context: context, fields: fields, plaintext: Data(text.utf8))

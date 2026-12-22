@@ -36,6 +36,16 @@ private actor Relay: AccountRecords {
     func conflict(_ count: Int) {
         conflicts = count
     }
+
+    func orderBody() -> Data? {
+        rows["order/p1"]?.body
+    }
+}
+
+/// The counters a test's keepFloors was handed, in order.
+@MainActor
+private final class Kept {
+    var counters: [UInt64] = []
 }
 
 private let epoch = String(repeating: "ab", count: 16)
@@ -126,4 +136,66 @@ private func sync(_ order: SessionOrder, _ relay: Relay, key epochKey: UInt8 = 1
     }
     #expect(await backwards.pull() == .notFullySynced("clock"))
     #expect(await fresh.puts == 0)
+}
+
+@MainActor @Test func aStoppedEngineTakesNoFurtherStep() async throws {
+    let relay = Relay()
+    let order = device()
+    order.setPinned(key("a"), true)
+    let engine = try sync(order, relay)
+    // An account switch or End arrives while the cycle is in flight.
+    engine.keepFloors = { [weak engine] _ in engine?.stop() }
+    #expect(await engine.pull() == .notFullySynced("stopped"))
+    #expect(await relay.puts == 0, "stopped before the seal, so nothing is put")
+    #expect(await engine.pull() == .notFullySynced("stopped"))
+    #expect(await relay.gets == 1, "a stopped engine never reads again")
+    #expect(try !engine.releaseBatch())
+}
+
+@MainActor @Test func anEditBeforeReleaseOutranksTheStagedRecord() async throws {
+    let relay = Relay()
+    let (oneOrder, twoOrder) = (device(), device())
+    let (one, two) = try (sync(oneOrder, relay), sync(twoOrder, relay))
+    // One's row a ends unpinned at a high counter.
+    for _ in 0 ..< 5 {
+        oneOrder.setPinned(key("a"), true)
+        oneOrder.setPinned(key("a"), false)
+    }
+    #expect(await one.pull() == .synced)
+    #expect(await two.pull() == .synced)
+    #expect(view(twoOrder)[0].isEmpty)
+
+    // Two pins a while one's record is still staged: the pin must outrank it.
+    twoOrder.setPinned(key("a"), true)
+    #expect(await two.pull() == .synced)
+    #expect(try two.releaseBatch())
+    #expect(view(twoOrder)[0] == ["a"], "the pin made before release is kept")
+    #expect(await one.pull() == .synced)
+    #expect(try one.releaseBatch())
+    #expect(view(oneOrder)[0] == ["a"])
+}
+
+@MainActor @Test func aCounterIsKeptBeforeAnythingIsSealedUnderIt() async throws {
+    let relay = Relay()
+    let order = device()
+    order.setPinned(key("a"), true)
+    let engine = try sync(order, relay)
+    let kept = Kept()
+    engine.keepFloors = { floors in
+        kept.counters.append(floors.next - 1)
+        if kept.counters.count == 1 { throw CancellationError() }
+    }
+    #expect(await engine.pull() == .notFullySynced("sealer-seal"))
+    #expect(await relay.puts == 0)
+    #expect(await engine.pull() == .synced)
+
+    let body = try #require(await relay.orderBody())
+    let context = AccountKeyContext(account: "12345", generation: AccountKeyP1.generation, epoch: epoch)
+    let recordKey = try AccountRecordKey.derive(epochKey: Data(repeating: 1, count: 32), context: context,
+                                                kind: "order", id: OrderRecord.id)
+    let opened = try RecordSeal.open(key: recordKey, context: RecordSeal.Context(account: "12345", kind: "order",
+                                                                                 id: OrderRecord.id), sealed: body)
+    #expect(kept.counters.count == 2 && kept.counters[1] > kept.counters[0])
+    #expect(opened.counter == kept.counters.last)
+    #expect(opened.predecessor == Data(count: 32), "the refused attempt was never sealed, so nothing chains to it")
 }

@@ -36,9 +36,10 @@ public final class OrderSync {
     private var lastTime = -Double.infinity
     private var flight: Task<OrderSyncResult, Never>?
     private var again = false
+    private var stopped = false
     public private(set) var result = OrderSyncResult.waiting(nil)
-    /// Keeps the sealer's floors, as pwa/js/order-roam.js puts them: before a sealed object is put, and when an
-    /// opened one raises a writer's counter. A throw stops the cycle before the put.
+    /// Keeps the sealer's floors, as pwa/js/order-roam.js puts them: before an object is sealed, and when an
+    /// opened one raises a writer's counter. A throw stops the cycle before the seal.
     public var keepFloors: @MainActor (OrderFloors) async throws -> Void = { _ in }
 
     /// clock: monotonic milliseconds, for the write budget of 30 puts a minute.
@@ -58,25 +59,38 @@ public final class OrderSync {
 
     @discardableResult
     public func pull() async -> OrderSyncResult {
+        guard !stopped else { return .notFullySynced("stopped") }
         again = true
         if let flight {
             return await flight.value
         }
-        let task = Task { () -> OrderSyncResult in
-            repeat {
-                again = false
-                result = await cycle()
-            } while again
-            flight = nil
-            return result
+        // Weak, so a stopped or dropped engine is not kept alive by its own cycle between passes.
+        let task = Task { [weak self] () -> OrderSyncResult in
+            var last = OrderSyncResult.notFullySynced("stopped")
+            while let engine = self, engine.again, !engine.stopped {
+                engine.again = false
+                last = await engine.cycle()
+                if !engine.stopped { engine.result = last }
+            }
+            self?.flight = nil
+            return last
         }
         flight = task
         return await task.value
     }
 
+    /// Ends this engine for good, as an account switch, turning sync off or End does: the cycle in flight
+    /// stops at its next step, and nothing more is put, kept, staged or drawn.
+    public func stop() {
+        stopped = true
+        again = false
+        flight?.cancel()
+        flight = nil
+    }
+
     /// Draws a staged roamed record as one batch; false when nothing was staged.
     public func releaseBatch() throws -> Bool {
-        guard staged else { return false }
+        guard staged, !stopped else { return false }
         let text = try order.read()
         _ = try OrderRecord.parse(text)
         try order.applyBatch(text)
@@ -97,9 +111,10 @@ public final class OrderSync {
             // Always re-read, including after an uncertain put. Never replay an unacknowledged effect.
             for _ in 0 ..< 3 {
                 phase = "transport-get"
-                guard let got = try? await records.recordGet(kind: Self.kind, id: OrderRecord.id) else {
-                    return .notFullySynced(phase)
-                }
+                try live()
+                let got = try? await records.recordGet(kind: Self.kind, id: OrderRecord.id)
+                try live()
+                guard let got else { return .notFullySynced(phase) }
                 if got.error == "needs-device-approval" { return .waiting("transport-waiting") }
                 let absent = got.error == "not-found"
                 let gotVersion = absent ? 0 : got.version
@@ -113,6 +128,7 @@ public final class OrderSync {
                     let held = sealer.floors
                     let text = try sealer.open(body)
                     if sealer.floors != held { try await keepFloors(sealer.floors) }
+                    try live()
                     phase = "remote-record"
                     _ = try OrderRecord.parse(text)
                     opened = text
@@ -135,9 +151,12 @@ public final class OrderSync {
 
                 if let refusal = spendBudget(reserve: false) { return .notFullySynced(refusal) }
                 phase = "sealer-seal"
-                let sealed = try sealer.seal(merged)
-                // The counter is spent before the object exists, so no two objects share one.
+                // The counter is kept before anything is encrypted under it (account-key.md §3.1), so no two
+                // objects share one, and a seal whose counter was not kept never exists.
+                let counter = sealer.reserve()
                 try await keepFloors(sealer.floors)
+                try live()
+                let sealed = try sealer.seal(merged, counter: counter)
                 guard Self.bodySizes.contains(sealed.count) else { return .notFullySynced("sealed-body") }
                 // Reserve before the put, so conflicts, failures and lost replies all count.
                 if let refusal = spendBudget(reserve: true) { return .notFullySynced(refusal) }
@@ -145,6 +164,7 @@ public final class OrderSync {
                 phase = "transport-put"
                 let put = try? await records.recordPut(kind: Self.kind, id: OrderRecord.id, expectedVersion: version,
                                                        body: sealed)
+                try live()
                 if put?.error == "conflict" { continue }
                 // session-list-sync.md: approval on any records put is waiting too; orderTransport maps only the get.
                 if put?.error == "needs-device-approval" { return .waiting("transport-waiting") }
@@ -155,8 +175,13 @@ public final class OrderSync {
             }
             return .notFullySynced("retry-limit")
         } catch {
-            return .notFullySynced(phase)
+            return .notFullySynced(stopped || Task.isCancelled ? "stopped" : phase)
         }
+    }
+
+    /// Throws once stopped, so a stopped cycle takes no further step.
+    private func live() throws {
+        if stopped || Task.isCancelled { throw CancellationError() }
     }
 
     /// The clock check and the write budget: at most 30 puts in any 60 s, by a clock that never goes back.
@@ -188,7 +213,10 @@ final class SessionOrderSyncStore: OrderSyncStore {
     }
 
     func write(_ text: String) throws {
-        staged = try staged.map { try OrderSync.mergeText($0, text) } ?? text
+        let next = try staged.map { try OrderSync.mergeText($0, text) } ?? text
+        // This device's next edit must outrank what is staged, or the merge at release would drop it.
+        try order.observeCounters(next)
+        staged = next
     }
 
     func applyBatch(_ text: String) throws {
