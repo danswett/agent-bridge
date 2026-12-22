@@ -127,10 +127,23 @@ public sealed partial class SessionCardViewModel : Observable
     }
     // A sent image's thumbnail from the host (reference: "@<path>"); null when it cannot be asked.
     public Task<SentThumbnail>? AskThumbnail(string reference) =>
-        ctx.Host is { State: LinkState.Connected } host && host.Can(ThumbnailProtocol.Capability)
+        ThumbnailsAskable && ctx.Host is { } host
             ? SentThumbnailFetcher.Shared.FetchAsync(host, reference, ct => host.CallAsync<ThumbnailResult?>(ThumbnailProtocol.Op,
                 new ThumbnailRequest { Session = session.Id, Ref = reference }, TimeSpan.FromSeconds(15), ct))
             : null;
+    bool ThumbnailsAskable => ctx.Host is { State: LinkState.Connected } host && host.Can(ThumbnailProtocol.Capability);
+    // Runs then once the host can be asked for thumbnails (#8392): now if it can, else on the change that lets it. Dispose to stop waiting.
+    public IDisposable WhenThumbnailsAskable(Action then)
+    {
+        if (ThumbnailsAskable) { then(); return new Unwait(null); }
+        if (ctx.Host is not { } host) { return new Unwait(null); }
+        // Disposed during a notification already under way (Copilot on #8690), it still never runs.
+        var stopped = false;
+        void Changed() { if (!stopped && ThumbnailsAskable) { stopped = true; host.Changed -= Changed; then(); } }
+        host.Changed += Changed;
+        return new Unwait(() => { stopped = true; host.Changed -= Changed; });
+    }
+    sealed class Unwait(Action? stop) : IDisposable { public void Dispose() => stop?.Invoke(); }
     public string HostKey => ctx.MachineKey;
     // Its delegates (ui.md §6.3): the strip, the Delegates tab, the inspector and the
     // conversation's one-line events.
