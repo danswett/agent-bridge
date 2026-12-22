@@ -53,7 +53,7 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
         if (refused is not null) { return Refused(refused, "the registration was refused"); }
         // L4: the host reaches this keeper on this connection (KeeperChannels).
         registered?.Invoke(request, channel, this.release(channel));
-        return new { result = "registered", account = host.Account, store = host.Store, copilot = host.Copilot, forms = forms?.Invoke() ?? true };
+        return new { result = "registered", account = host.Account, store = host.Store, copilot = host.Copilot, forms = forms?.Invoke() ?? host.Forms };
     }
 
     // The person's agents.headless.forms as read now. A config the host cannot read turns forms off: a form opens only on a stated or

@@ -250,6 +250,17 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(1, KeeperRegisterOp.Version);
     }
 
+    // #8491 review: with no forms callback, the switch the host details carry goes on the ack.
+    [Fact]
+    public async Task Without_a_forms_callback_the_ack_carries_the_details_forms_switch()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var op = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details with { Forms = false });
+        var ack = JsonSerializer.SerializeToElement(await op.HandleAsync(new Chan(), Body(request, nonce)));
+        Assert.Equal(("registered", false), (ack.GetProperty("result").GetString(), ack.GetProperty("forms").GetBoolean()));
+    }
+
     // #7424 (#7313 P3): a keeper from before the version field (a request and a nonce only) is another version, refused as one.
     [Fact]
     public async Task A_keeper_without_a_version_is_refused_as_another_version()
