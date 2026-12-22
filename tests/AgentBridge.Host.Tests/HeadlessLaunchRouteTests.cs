@@ -264,6 +264,25 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
+    // #8257 review: a person's headless resume whose workspace is unapproved while its account check is awaited is refused at dispatch,
+    // as an agent's is, before anything is prepared.
+    [Fact]
+    public async Task A_persons_headless_resume_is_refused_when_its_workspace_is_unapproved_during_the_account_check()
+    {
+        const string Ended = "4d5e6f7a-8b9c-4dae-8f0a-1b2c3d4e5f6a";
+        Resumable(Ended, app, "ended headless");
+        var taken = new Taken();
+        var removed = false;
+        var workspaces = Config().Workspaces;
+        var launcher = Launcher(Config(), headless: taken, account: new AccountWhile(() => removed = true), currentWorkspaces: () => removed ? [] : workspaces);
+
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Ended, Headless = true, Permissions = LaunchProtocol.AllowAll }, "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Empty(taken.Seen);
+        Assert.Empty(starter.Specs);
+    }
+
     // #8257 review: a person reopening a fleet-started headless session keeps its recorded depth and roles (DepthKept, SessionRoleKept,
     // DisplayRoleKept), as a typed resume does, not depth 0 and the request's empty roles.
     [Fact]

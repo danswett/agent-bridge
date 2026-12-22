@@ -1182,12 +1182,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 }
             }
             // An agent's resume (owner, Dec 15) is still held to an approved workspace the person has not excluded, now and at dispatch.
-            string? Excluded() => fleet || worker || peer.StartsWith("agent:", StringComparison.Ordinal) ? AgentResumeUnsettled(plan) : null;
+            // A person's resume is held to an approved workspace at dispatch too (#8257 review): approval can be withdrawn while the
+            // account and slot checks are awaited.
+            string? Excluded() => fleet || worker || peer.StartsWith("agent:", StringComparison.Ordinal) ? AgentResumeUnsettled(plan)
+                : plan.Resume is not null && Approved(plan.Directory) is null ? "workspace" : null;
             if (Excluded() is { } excluded) { return Refused(excluded); }
             // Workspaces are read live (CurrentWorkspaces), so a checked launch is held to the one it was settled on: the dispatch checks
             // compare config.json with the launcher's list now, and a workspace moved or made isolated meanwhile must not start as planned.
             if (dispatch is { } checks) { dispatch = () => checks() ?? Unsettled(plan) ?? Excluded(); }
-            else if (fleet) { dispatch = () => Unsettled(plan) ?? Excluded(); }
+            else if (fleet || plan.Resume is not null) { dispatch = () => Unsettled(plan) ?? Excluded(); }
             if (request.Headless == true) { return await HeadlessAsync(plan, request, key, peer, ct, prepare, fleet, dispatch, worker); }
 
             Claim? claim = null;
