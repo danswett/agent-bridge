@@ -399,10 +399,56 @@ public sealed class ClaudeReviewFixTests
         await Assert.ThrowsAsync<ClaudeClosedException>(() => client.RespondAsync("r2", "{}", default).WaitAsync(Within));
     }
 
+    [Fact] // #8377 review: the line was granted to a cancel whose caller stopped before it looked: nothing may be written or closed.
+    public async Task A_cancel_stopped_after_the_line_is_granted_but_before_it_looks_is_refused_with_no_effect()
+    {
+        var turn = await InATurn(adapter, claude);
+        claude.Say(CanUseWrite);
+        Assert.Single((await Now()).OpenQuestions);
+        var hold = new TaskCompletionSource();
+        claude.Hold = hold.Task;
+        _ = adapter.SendAsync(Mail("behind"), default); // this write holds the line
+        for (var i = 0; i < 1000 && !claude.Holding; i++) { await Task.Delay(5); }
+        using var stop = new CancellationTokenSource();
+        var context = new LastFirst();
+        Task<AdapterResult> cancel;
+        var prior = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(context);
+        try { cancel = Cancel(turn, stop.Token); } // waits for the line; what follows the grant is queued on the context
+        finally { SynchronizationContext.SetSynchronizationContext(prior); }
+        (claude.Hold, _) = (null, hold.TrySetResult());
+        for (var i = 0; i < 1000 && context.Count == 0; i++) { await Task.Delay(5); } // the line is granted to the cancel
+        stop.Cancel();
+        context.Run();
+        var refused = await cancel.WaitAsync(Within);
+        Assert.Equal((Outcome.Refused, turn, "cancel:not-written", true), (refused.Outcome, refused.NativeId, refused.Reason, refused.ProvenNoEffect));
+        Assert.Single((await Now()).OpenQuestions); // not closed: no interrupt went out
+        Assert.Equal(0, claude.Written.Count(l => l.Contains(Interrupt)));
+    }
+
+    [Fact] // #8377 review: a send waiting for the line behind an interrupt that never finishes was neither held nor written when the stream closed.
+    public async Task A_send_waiting_for_the_line_when_the_stream_closes_is_refused_with_no_effect()
+    {
+        var turn = await InATurn(adapter, claude);
+        var hold = new TaskCompletionSource();
+        try
+        {
+            claude.Hold = hold.Task;
+            var cancel = Cancel(turn); // the interrupt holds the line and never finishes
+            for (var i = 0; i < 1000 && !claude.Holding; i++) { await Task.Delay(5); }
+            var send = adapter.SendAsync(Mail("behind"), default); // out of held at once, waiting for the line
+            claude.Close();
+            var refused = await send.WaitAsync(Within);
+            Assert.Equal((Outcome.Refused, "claude:transport-closed", true), (refused.Outcome, refused.Reason, refused.ProvenNoEffect));
+        }
+        finally { (claude.Hold, _) = (null, hold.TrySetResult()); }
+    }
+
     // Runs what was posted to it, the last first.
     sealed class LastFirst : SynchronizationContext
     {
         readonly Stack<(SendOrPostCallback, object?)> posted = new();
+        public int Count { get { lock (posted) { return posted.Count; } } }
         public override void Post(SendOrPostCallback d, object? state) { lock (posted) { posted.Push((d, state)); } }
         public void Run()
         {
