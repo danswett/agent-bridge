@@ -58,10 +58,16 @@ public sealed partial class HostManagerTests
         if (!OperatingSystem.IsWindows()) { return; }
         var root = Path.Combine(app, "install");
         var m = ActivatedInstall(root);
+        // The stop reaches the host while the pointer still names the slot this app runs from, so the host's guard
+        // (SlotLayout.NamedEntries) still takes a slot app's stop for the app's (#8485).
+        bool? pointerAtStop = null;
+        host.StopsWhenAsked(_ => pointerAtStop = File.Exists(Path.Combine(root, "active-slot.json")));
         host.Start();
         processes.OnStart = () => host.Start();
 
         var (restarted, notRestarted, ownStayed) = await m.DeactivateSlotsAsync(() => null);
+
+        Assert.True(pointerAtStop);
 
         Assert.Equal(1, restarted);
         Assert.Empty(notRestarted);

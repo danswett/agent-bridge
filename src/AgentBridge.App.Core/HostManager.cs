@@ -294,53 +294,71 @@ public sealed partial class HostManager
     // as the recovery's legacy rollback removes it (its generation kept as the high-water mark), so the root aliases that
     // the logon tasks and the Run entry already go through resolve legacy current again, which a legacy install replaces.
     // The bootstrap ledger and the aliases stay for a later activation: a native install is no longer refused for the
-    // ledger alone (SlotLayout.RefusesNativeApply). Last, each profile's running host is restarted through the root alias
-    // onto current. Returns how many were restarted and, for each that was not, why: those move at their next restart. OwnStayed: this
-    // profile's own running host was not restarted, so it still runs from its slot (#8945 e).
+    // ledger alone (SlotLayout.RefusesNativeApply). Each profile's running host is stopped before the pointer goes and
+    // started after, through the root alias onto current. Returns how many were restarted and, for each that was not, why:
+    // those move at their next restart. OwnStayed: this profile's own running host was not restarted, so it still runs from
+    // its slot (#8945 e).
     public async Task<(int Restarted, IReadOnlyList<string> NotRestarted, bool OwnStayed)> DeactivateSlotsAsync(Func<string?>? guard = null, CancellationToken ct = default)
     {
-        SwitchSlots(false, guard, root =>
-        {
-            var pointer = new SlotPointer(root);
-            if (pointer.Generation() is { } generation) { pointer.RestoreLegacy(generation, Math.Max(generation, pointer.HighWater() ?? 0) + 1); }
-        });
-        Log("slots turned off: the stable entry runs legacy current again");
         var restarted = 0;
         var notRestarted = new List<string>();
         var ownStayed = false;
-        foreach (var owner in ProfileManagers())
+        var stopped = new List<HostManager>();
+        await SwitchSlotsAsync(false, guard, async root =>
         {
-            try
+            // Each running host is stopped while the pointer still names the slot this app runs from: removed first, the host's
+            // guard (SlotLayout.NamedEntries) no longer took a slot app for the app, refused its stop, and the host stayed on its
+            // slot (#8485). Started again only once the pointer is gone, so the root alias resolves legacy current.
+            foreach (var owner in ProfileManagers())
             {
-                // AnswersAsync, not IsRunningAsync: a host that refuses this app's connection is running and reported.
-                if (!await owner.AnswersAsync(ct)) { continue; }
-                await owner.RestartAsync(ct);
-                restarted++;
+                try
+                {
+                    // AnswersAsync, not IsRunningAsync: a host that refuses this app's connection is running and reported.
+                    if (!await owner.AnswersAsync(ct)) { continue; }
+                    await owner.StopAsync(ct);
+                    stopped.Add(owner);
+                }
+                catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException))
+                {
+                    notRestarted.Add($"{owner.layout.Profile}: {e.Message}");
+                    ownStayed |= owner == this;
+                    Log($"slots turned off: the {owner.layout.Profile} host was not restarted onto current ({e.Message})");
+                }
             }
-            catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException))
+            var pointer = new SlotPointer(root);
+            if (pointer.Generation() is { } generation) { pointer.RestoreLegacy(generation, Math.Max(generation, pointer.HighWater() ?? 0) + 1); }
+        }, async () =>
+        {
+            // Outside the install lock, and even when the pointer could not be removed: a host stopped here is never left down.
+            foreach (var owner in stopped)
             {
-                notRestarted.Add($"{owner.layout.Profile}: {e.Message}");
-                ownStayed |= owner == this;
-                Log($"slots turned off: the {owner.layout.Profile} host was not restarted onto current ({e.Message})");
+                try { await owner.StartAsync(ct); restarted++; }
+                catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException))
+                {
+                    notRestarted.Add($"{owner.layout.Profile}: {e.Message}");
+                    ownStayed |= owner == this;
+                    Log($"slots turned off: the {owner.layout.Profile} host was not restarted onto current ({e.Message})");
+                }
             }
-        }
+        });
+        Log("slots turned off: the stable entry runs legacy current again");
         return (restarted, notRestarted, ownStayed);
     }
 
     // The person-facing switch turning slot installs on (C6): the same person-only guard, install lock and update-record
     // refusals as turning them off. It restarts nothing: the next update installs into a new slot beside the running hosts
     // and headless sessions, which keep running and move at their next start. Already on, it is set again.
-    public Task ActivateSlotsAsync(Func<string?>? guard = null, CancellationToken ct = default)
+    public async Task ActivateSlotsAsync(Func<string?>? guard = null, CancellationToken ct = default)
     {
         ct.ThrowIfCancellationRequested();
-        SwitchSlots(true, guard, _ => { });
+        await SwitchSlotsAsync(true, guard, _ => Task.CompletedTask);
         Log("slots turned on: the next update installs beside running hosts and sessions");
-        return Task.CompletedTask;
     }
 
     // Resolves the install root (beside current or slots\<version>) and, holding its install lock (as SlotMigration.Activate
     // and the native installs hold it, so no slot is published meanwhile) with no update recorded, sets the activation.
-    void SwitchSlots(bool on, Func<string?>? guard, Action<string> after)
+    // `then` runs once the lock is let go, whether or not `after` completed.
+    async Task SwitchSlotsAsync(bool on, Func<string?>? guard, Func<string, Task> after, Func<Task>? then = null)
     {
         var verb = on ? "on" : "off";
         var root = SlotEntry.RootForPayload(layout.AppFolder) ?? throw new HostRefusedException("this copy of the app is not an installation that uses slots");
@@ -359,7 +377,8 @@ public sealed partial class HostManager
             catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException)
             { throw new HostRefusedException($"the update record cannot be read, so an update may be under way ({e.Message})"); }
             if (SlotActivation.Set(root, on, guard) is { } refused) { throw new HostRefusedException($"slots are turned {verb} only by a person ({refused})"); }
-            after(root);
+            try { await after(root); }
+            finally { held.Dispose(); if (then is not null) { await then(); } }
         }
     }
 
