@@ -210,3 +210,50 @@ test('a delegate line drawn below what is being read but above an open question 
   await page.waitForTimeout(300);
   expect(await page.evaluate(() => window.agentBridgeDemo.host.answerLog.length), 'the click on the moved answer is not taken').toBe(0);
 });
+
+test('an open fold below what is read growing in the same update that draws a gap above it guards the answers it moved', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 1100 });
+  const done = (id, startedAt, endedAt) => ({ id, name: `${id} run`, status: 'idle', outcome: 'done', startedAt, endedAt });
+  const before = [done('early', 200, 199), done('f1', 18, 17), done('f2', 16, 15)];
+  const v = await gapped(page, 30, before);
+  await page.evaluate(({ id }) => {
+    const d = window.agentBridgeDemo;
+    d.upsert({ ...d.host.get(id), status: 'waiting', question: { id: 'q-fold', kind: 'form', message: 'Which?', askedAt: new Date().toISOString(),
+      fields: [{ name: 'answer', type: 'choice', required: true, options: [{ value: 'a', label: 'First' }] }] } });
+  }, { id: ID });
+  const choice = v.locator('.question-slot .choice');
+  await expect(choice).toHaveCount(1);
+  await v.locator('.history > [data-turn="t28"] + .delegate-events .delegate-fold-toggle').click();
+  await expect(v.locator('.history > [data-turn="t28"] + .delegate-events .delegate-fold-lines li.delegate-event')).toHaveCount(2);
+  await v.locator('.stream-scroll').evaluate((sc) => { sc.scrollTop = sc.scrollHeight - sc.clientHeight - 30; });
+  await expect(v.locator('.question-slot .question[data-arriving]')).toHaveCount(0);
+  await page.waitForTimeout(1100);
+  await expect(choice, 'the answer is on screen to be clicked').toBeInViewport();
+  // In one update: a third line in the open fold below what is read, and a first line in t25's gap above it.
+  expect(await page.evaluate(({ id, before }) => new Promise((resolve) => {
+    const d = window.agentBridgeDemo;
+    const ago = (m) => new Date(Date.now() - m * 60000).toISOString();
+    const sc = document.querySelector('.session-view[data-id="gapped"] .stream-scroll');
+    const view = sc.getBoundingClientRect().top;
+    const read = [...sc.querySelector('.history').children].find((n) => n.getClientRects().length && n.getBoundingClientRect().bottom > view);
+    const at = read.getBoundingClientRect().top;
+    const q = sc.querySelector('.question-slot .question');
+    const was = q.querySelector('.choice').getBoundingClientRect().top;
+    const late = [...before, { id: 'f3', name: 'f3 run', status: 'idle', outcome: 'done', startedAt: 13, endedAt: 12 }, { id: 'up', name: 'up run', status: 'idle', outcome: 'done', startedAt: 45, endedAt: 44 }];
+    d.upsert({ ...d.host.get(id), subagents: late.map((a) => ({ kind: 'background', shells: 0, ...a, startedAt: ago(a.startedAt), endedAt: ago(a.endedAt) })) });
+    const tick = () => {
+      if (!sc.querySelector('.history > [data-turn="t25"] + .delegate-events li.delegate-event')) { requestAnimationFrame(tick); return; }
+      const c = q.querySelector('.choice');
+      const r = c.getBoundingClientRect();
+      const below = read.compareDocumentPosition(sc.querySelector('.history > [data-turn="t25"]')) & Node.DOCUMENT_POSITION_PRECEDING;
+      const grown = sc.querySelectorAll('.history > [data-turn="t28"] + .delegate-events .delegate-fold-lines li.delegate-event').length;
+      const kept = Math.abs(read.getBoundingClientRect().top - at) < 2;
+      const moved = r.top - was > 1;
+      c.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1, clientX: r.left + 2, clientY: r.top + 2 }));
+      resolve({ above: !!below, grown, kept, moved, guarded: q.hasAttribute('data-arriving'), answers: d.host.answerLog.length });
+    };
+    tick();
+  }), { id: ID, before })).toEqual({ above: true, grown: 3, kept: true, moved: true, guarded: true, answers: 0 });
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => window.agentBridgeDemo.host.answerLog.length), 'the click on the moved answer is not taken').toBe(0);
+});
