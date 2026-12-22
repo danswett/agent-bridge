@@ -259,9 +259,9 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     // have no session. Null when this host cannot launch.
     public Func<IReadOnlyList<TrustQuestion>>? TrustQuestions { get; set; }
     // Whether a turn a held-mail notice names still holds mail (HeldMailNotice.Holds); null keeps every turn.
-    public Func<string, string, bool>? StillHeld { get; set; }
+    public Func<HeldMailNotice.Due, bool>? StillHeld { get; set; }
     // Whether such a turn still holds urgent mail (HeldMailNotice.HoldsUrgent); one that does not is named as possibly looping. Null keeps it urgent.
-    public Func<string, string, bool>? StillUrgent { get; set; }
+    public Func<HeldMailNotice.Due, bool>? StillUrgent { get; set; }
 
     public PushNotifier(ISessionSource source, MachineInfo machine, PushStore store, PushOptions? options = null, Action<string>? log = null, TimeProvider? time = null,
         RemoteAuthorization? trust = null)
@@ -416,7 +416,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
 
     // Urgent first: a turn named urgent by either stays urgent.
     static HeldMailNotice.Due[] MergeHeld(IEnumerable<HeldMailNotice.Due> older, IEnumerable<HeldMailNotice.Due> newer) =>
-        [.. older.Concat(newer).GroupBy(d => (d.Session, d.Turn)).Select(g => g.First() with { Urgent = g.Any(d => d.Urgent) })];
+        [.. older.Concat(newer).GroupBy(d => (d.Session, d.Turn, d.Epoch)).Select(g => g.First() with { Urgent = g.Any(d => d.Urgent) })];
 
     // A held notice that failed in flight while a newer one was queued for the same device hands its turns to that one,
     // so the retry the newer one replaces loses none.
@@ -444,8 +444,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     bool RefreshHeld(Outgoing outgoing, PushSubscriber sub)
     {
         if (outgoing.Held is not { } held || StillHeld is not { } still) { return true; }
-        var current = held.Where(d => still(d.Session, d.Turn))
-            .Select(d => d.Urgent && StillUrgent is { } urgent && !urgent(d.Session, d.Turn) ? d with { Urgent = false } : d).ToArray();
+        var current = held.Where(still)
+            .Select(d => d.Urgent && StillUrgent is { } urgent && !urgent(d) ? d with { Urgent = false } : d).ToArray();
         if (current.Length == 0) { return false; }
         if (!current.SequenceEqual(held))
         {

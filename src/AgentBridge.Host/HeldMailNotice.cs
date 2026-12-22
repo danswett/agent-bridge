@@ -9,7 +9,8 @@ namespace AgentBridge.Host;
 // Each time is counted from the first pass that saw such mail held in that turn (keeper.turn carries counts, not when each message came),
 // so a notice lands within one Tick of After.
 // The words are host-built: how many sessions and their short ids, never a title or what anyone wrote. A report that is unknown (a keeper
-// that disconnected, or a stale report) is not an end: the turn keeps what the phone was told, and its times restart once it is seen again.
+// that disconnected, or a stale report) is not an end: the turn keeps what the phone was told and its last known urgency, and its times
+// restart once it is seen again. Neither is a turn whose mail drained: it is told once until its keeper ends it or reports another turn.
 // Each notice carries the turns it names, so the push notifier can merge a newer notice into one not yet sent and drop a turn that no
 // longer holds mail (Holds) before it goes.
 public sealed class HeldMailNotice(Func<IEnumerable<(string Session, KeeperTurn? Turn)>> turns, Action<IReadOnlyList<HeldMailNotice.Due>> notify,
@@ -17,19 +18,24 @@ public sealed class HeldMailNotice(Func<IEnumerable<(string Session, KeeperTurn?
 {
     public static readonly TimeSpan After = TimeSpan.FromMinutes(10), Tick = TimeSpan.FromSeconds(60);
 
-    // One turn a notice names, and whether for urgent mail.
-    public sealed record Due(string Session, string Turn, bool Urgent);
+    // One turn a notice names, the keeper runtime it ran in, and whether for urgent mail.
+    public sealed record Due(string Session, string Turn, bool Urgent, Guid? Epoch = null);
 
-    // Per (session, turn): when any mail and when urgent mail were first seen held (null while its report is unknown), and what the phone was told.
-    sealed record Seen(DateTimeOffset? Held, DateTimeOffset? Urgent, bool ToldHeld, bool ToldUrgent);
+    // Per (session, turn, runtime epoch): when any mail and when urgent mail were first seen held (null while its report is unknown or its
+    // mail drained), whether it held mail and urgent mail at its last known report, and what the phone was told. ACP turn ids are
+    // runtime-local, so a resumed runtime that reuses one is a new turn. Steering can drain a turn's mail without ending it, so a drained
+    // turn keeps what the phone was told until its keeper ends it or reports another turn.
+    sealed record Seen(DateTimeOffset? Held, DateTimeOffset? Urgent, bool ToldHeld, bool ToldUrgent, bool Holding, bool LastUrgent);
 
     readonly object gate = new();
-    readonly Dictionary<(string Session, string Turn), Seen> seen = [];
+    readonly Dictionary<(string Session, string Turn, Guid? Epoch), Seen> seen = [];
 
-    // Whether that turn held mail at the last pass, or its report has been unknown since.
-    public bool Holds(string session, string turn) { lock (gate) { return seen.ContainsKey((session, turn)); } }
-    // Whether that turn held urgent mail at the last pass; while its report is unknown, true, so a notice keeps what it said.
-    public bool HoldsUrgent(string session, string turn) { lock (gate) { return seen.TryGetValue((session, turn), out var s) && (s.Urgent is not null || s.Held is null); } }
+    // Whether that turn held mail at its last known report.
+    public bool Holds(string session, string turn, Guid? epoch = null) { lock (gate) { return seen.TryGetValue((session, turn, epoch), out var s) && s.Holding; } }
+    public bool Holds(Due due) => Holds(due.Session, due.Turn, due.Epoch);
+    // Whether that turn held urgent mail at its last known report; an unknown report keeps it, so a notice keeps what it said.
+    public bool HoldsUrgent(string session, string turn, Guid? epoch = null) { lock (gate) { return seen.TryGetValue((session, turn, epoch), out var s) && s.Holding && s.LastUrgent; } }
+    public bool HoldsUrgent(Due due) => HoldsUrgent(due.Session, due.Turn, due.Epoch);
 
     // What a pass reads from the keepers: an open turn as reported, an unknown report as null, and a session whose keeper said its turn
     // ended left out, so that turn is forgotten (a notice still waiting drops it) rather than kept as unknown.
@@ -43,19 +49,26 @@ public sealed class HeldMailNotice(Func<IEnumerable<(string Session, KeeperTurn?
         {
             var reports = turns().ToList();
             var unknown = reports.Where(t => t.Turn is null).Select(t => t.Session).ToHashSet(StringComparer.Ordinal);
-            var open = reports.Where(t => t.Turn is { Held: > 0 }).ToDictionary(t => (t.Session, t.Turn!.Turn), t => t.Turn!);
-            // A turn that ended, or no longer holds mail, is forgotten: mail held again later counts afresh. An unknown one is kept, untimed.
-            foreach (var key in seen.Keys.Where(k => !open.ContainsKey(k)).ToList())
+            var known = reports.Where(t => t.Turn is not null).ToDictionary(t => t.Session, t => t.Turn!, StringComparer.Ordinal);
+            // A turn that ended or was replaced (another turn id or runtime) is forgotten; an unknown one is kept, untimed.
+            foreach (var key in seen.Keys.ToList())
             {
                 if (unknown.Contains(key.Session)) { seen[key] = seen[key] with { Held = null, Urgent = null }; }
-                else { seen.Remove(key); }
+                else if (!known.TryGetValue(key.Session, out var t) || t.Turn != key.Turn || t.Epoch != key.Epoch) { seen.Remove(key); }
             }
-            foreach (var (key, turn) in open)
+            foreach (var (session, turn) in known)
             {
-                var s = seen.TryGetValue(key, out var was) ? was : new Seen(null, null, false, false);
-                s = s with { Held = s.Held ?? now, Urgent = turn.Urgent > 0 ? s.Urgent ?? now : null };
-                if (!s.ToldUrgent && s.Urgent is { } since && now - since >= After) { s = s with { ToldUrgent = true, ToldHeld = true }; due.Add(new(key.Session, key.Turn, true)); }
-                else if (!s.ToldHeld && now - s.Held >= After) { s = s with { ToldHeld = true }; due.Add(new(key.Session, key.Turn, false)); }
+                var key = (session, turn.Turn, turn.Epoch);
+                if (turn.Held <= 0)
+                {
+                    // Drained but still open: holds nothing and is untimed, but stays told.
+                    if (seen.TryGetValue(key, out var drained)) { seen[key] = drained with { Held = null, Urgent = null, Holding = false, LastUrgent = false }; }
+                    continue;
+                }
+                var s = seen.TryGetValue(key, out var was) ? was : new Seen(null, null, false, false, true, false);
+                s = s with { Held = s.Held ?? now, Urgent = turn.Urgent > 0 ? s.Urgent ?? now : null, Holding = true, LastUrgent = turn.Urgent > 0 };
+                if (!s.ToldUrgent && s.Urgent is { } since && now - since >= After) { s = s with { ToldUrgent = true, ToldHeld = true }; due.Add(new(session, turn.Turn, true, turn.Epoch)); }
+                else if (!s.ToldHeld && now - s.Held >= After) { s = s with { ToldHeld = true }; due.Add(new(session, turn.Turn, false, turn.Epoch)); }
                 seen[key] = s;
             }
         }

@@ -1111,7 +1111,7 @@ public sealed class PushNotifierTests : IDisposable
         Start();
         Subscribe(Phone);
         var holding = new HashSet<(string, string)> { ("aaaaaaaa", "t1"), ("bbbbbbbb", "t2") };
-        notifier.StillHeld = (session, turn) => holding.Contains((session, turn));
+        notifier.StillHeld = d => holding.Contains((d.Session, d.Turn));
         sender.Connected = false;
         notifier.NotifyHeld([new("aaaaaaaa", "t1", true), new("bbbbbbbb", "t2", false)]);
         holding.Remove(("aaaaaaaa", "t1"));
@@ -1137,8 +1137,8 @@ public sealed class PushNotifierTests : IDisposable
         Start();
         Subscribe(Phone);
         var urgent = true;
-        notifier.StillHeld = (session, turn) => (session, turn) == ("aaaaaaaa", "t1");
-        notifier.StillUrgent = (session, turn) => urgent;
+        notifier.StillHeld = d => (d.Session, d.Turn) == ("aaaaaaaa", "t1");
+        notifier.StillUrgent = _ => urgent;
         sender.Connected = false;
         notifier.NotifyHeld([new("aaaaaaaa", "t1", true)]);
         urgent = false;
