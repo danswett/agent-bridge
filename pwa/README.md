@@ -44,6 +44,10 @@ On hosts offering `sessions.input.clear`, a Copilot session's Details includes *
 input box**. A parked doorbell clears at once; any other words are counted, never shown,
 and cleared only after the person confirms and only if the box still reads the same.
 
+On hosts offering `sessions.to-headless`, a Copilot session's Details includes **Convert to
+headless**: after the person confirms, the machine ends its console and resumes it with no window.
+Its outcome is also kept in a notice on the sessions page, since the card usually goes with the console.
+
 The app was called Agent Bridge before it became Slipgates (#538). The app shows the new name
 as soon as it updates, and an installed app takes the new name and icon too, except that an
 installed iPhone/iPad app keeps its old icon until you choose to reinstall it, with the name
