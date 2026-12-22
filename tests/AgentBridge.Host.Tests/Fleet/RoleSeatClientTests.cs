@@ -65,6 +65,71 @@ public sealed class RoleSeatClientTests
         Assert.Equal("stale", (await foreign.ClaimAsync(Role, "builder", Session, Activation)).Error);
     }
 
+    // #6865 slice 4b: custody first. An assigned subject resolves to its seat's holder now, a released one is a proven no-match,
+    // and a relay without seats (or custody) answers unavailable, through custody-result replies matched like seat-result.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_subject_in_custody_resolves_to_its_seat_holder_through_the_relay()
+    {
+        var pr = new { kind = "pr", provider = "github", repository = "danswett/agent-bridge", number = 6865 };
+        using (var offline = new RoleSeatClient())
+        { Assert.Equal(("unavailable", "unknown"), ((await offline.ResolveCustodyAsync("builder", JsonSerializer.SerializeToElement(pr))).Error, "unknown")); }
+        await using var relay = await TestRelay.StartWithSeatsAsync();
+        var token = relay.TokenFor(1, "octo");
+        await using var host = await relay.ConnectAsync(token, "desk", "host");
+        await Publish(host);
+        using var client = new RoleSeatClient();
+        client.Attach(host.Relay);
+        var claim = await client.ClaimAsync(Role, "builder", Session, Activation);
+
+        var assigned = await host.Relay.SeatRequestAsync(id => new { t = "custody-assign", id, roleClass = "builder", subject = pr, roleId = claim.RoleId, epoch = claim.Epoch, holderSessionId = Session, activationId = Activation, revision = 0L });
+        Assert.Equal(("custody-result", JsonValueKind.Null), (assigned.GetProperty("t").GetString(), assigned.GetProperty("error").ValueKind));
+        var held = await client.ResolveCustodyAsync("builder", JsonSerializer.SerializeToElement(pr));
+        Assert.Equal(((string?)null, "assigned", claim.RoleId, (string?)Session, 1, 1L), (held.Error, held.Outcome, held.RoleId, held.HolderSessionId, held.Epoch, held.Revision));
+
+        Assert.Equal(JsonValueKind.Null, (await host.Relay.SeatRequestAsync(id => new { t = "custody-release", id, roleClass = "builder", subject = pr, roleId = claim.RoleId, epoch = claim.Epoch, holderSessionId = Session, activationId = Activation, revision = 1L })).GetProperty("error").ValueKind);
+        var released = await client.ResolveCustodyAsync("builder", JsonSerializer.SerializeToElement(pr));
+        Assert.Equal(((string?)null, "noMatch", (string?)null), (released.Error, released.Outcome, released.HolderSessionId));
+        var other = await client.ResolveCustodyAsync("builder", JsonSerializer.SerializeToElement(new { kind = "lane", @namespace = "roster", key = "seats" }));
+        Assert.Equal(((string?)null, "noMatch"), (other.Error, other.Outcome));
+    }
+
+    // gpt #7216 P1: both custody reads are for one connection and one account. A relay replaced (another account, or a reconnect)
+    // during either read makes custody unknown, never account A's custody joined to account B's seat; an unchanged one says its account.
+    [Theory]
+    [InlineData(null, "assigned", "account-a")]
+    [InlineData("custody-read", "assigned", null)]
+    [InlineData("seat-read", "assigned", null)]
+    [InlineData(null, "noMatch", "account-a")]
+    [InlineData("custody-read", "noMatch", null)]
+    public async Task Custody_and_its_seat_are_read_for_one_connection_or_are_unknown(string? replacedDuring, string outcome, string? account)
+    {
+        object a = new(), b = new();
+        var current = (Connection: a, Account: "account-a");
+        var roleId = RoleSeatId.For("builder-1");
+        using var client = new RoleSeatClient(new FakeTimeProvider(), null, (message, _) =>
+        {
+            var t = JsonSerializer.SerializeToElement(message(1)).GetProperty("t").GetString();
+            if (t == replacedDuring) { current = (b, "account-b"); }
+            object reply = t == "custody-read"
+                ? new { t = "custody-result", id = 1, error = (string?)null, outcome, custody = new { roleId, revision = 4L } }
+                : new { t = "seat-result", id = 1, error = (string?)null, seat = new { holderEpoch = 2, binding = new { state = "active", holderSessionId = Session } } };
+            return Task.FromResult<JsonElement?>(JsonSerializer.SerializeToElement(reply));
+        }) { Connection = () => current };
+
+        var held = await client.ResolveCustodyAsync("builder", JsonSerializer.SerializeToElement(new { kind = "lane", @namespace = "roster", key = "seats" }));
+
+        Assert.Equal(account is null ? ("unavailable", "unknown", (string?)null, (string?)null) : (null, outcome, outcome == "assigned" ? Session : null, account),
+            (held.Error, held.Outcome, held.HolderSessionId, held.Account));
+        if (outcome == "assigned" && account is not null)
+        {
+            // Still the connection it was read on, until another (even for the same account) is attached.
+            Assert.True(held.Current!());
+            current = (new object(), "account-a");
+            Assert.False(held.Current!());
+        }
+    }
+
     // Scripted relay replies; a renewal can be held, left unanswered, or answered from a queue or a default.
     sealed class FakeRelay
     {
