@@ -1,10 +1,22 @@
 # Agent-readable role roster (#2378)
 
-Status: proposed design only, under #1396. No operation, storage, caller permission,
-rollout or transition is implemented or enabled by this note. Engineering and both
-independent reader families must clear the design before its code cuts are assigned.
-Label-to-role selection here is superseded by [role-ids.md](role-ids.md)
-([#3334](https://github.com/danswett/agent-bridge/pull/3334)); the registry projection remains.
+Status: **superseded by the seat-based projection below** (Eng ruling, Dec 13 2026). The rest of this note
+is the earlier proposal, kept for its review history: its fleet-name labels (already superseded by
+[role-ids.md](role-ids.md), [#3334](https://github.com/danswett/agent-bridge/pull/3334)), its C1/C2 hostSign
+chain wait and its code cuts R1 to R5 no longer apply.
+
+## Seat-based projection (what is built)
+
+The role seats ([roster-seats-phase1.md](roster-seats-phase1.md)) already bind each catalog role to one
+verified holder under the relay's fence, so the roster reads them rather than labels:
+`fleet.list {view:"roles", roles:[...]}` ([agent-operations.md](../protocol/agent-operations.md#role-roster-view-roles-dark)).
+One relay seat read and ONE scoped registry snapshot answer every requested role; a connection, account or
+scope change before completion refuses the whole read. A row is `found` only for an active binding whose
+holder is uniquely verified live in that snapshot, and only `found` carries the session's typed IDs; a
+quiescing (pending) binding never shows its holder, so it cannot become a message target. Names are never
+returned. Nothing is persisted; the answer is a point-in-time read with no send or other authority. It is
+dark: a host whose relay has no role seats refuses it. What still holds from below: label-not-authority,
+absence-only-with-complete-coverage, no second store, and no positive transition or rollout claim.
 
 ## One registry, one read-only view
 

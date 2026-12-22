@@ -15,12 +15,16 @@ var stableEntry = Environment.GetEnvironmentVariable(AgentBridge.Local.HostLaunc
 Environment.SetEnvironmentVariable(AgentBridge.Local.HostLauncherContract.StableEntryVariable, null);
 // The update coordinator's own run of this image (update-coordinator.md), only for --coordinator-v1.
 if (CoordinatorMode.Requested(args)) { return await CoordinatorMode.RunAsync(args); }
+// A person's slots on|off|status (SlotsMode), answered by this copy, the root's too: never forwarded to a slot or a host.
+if (SlotsMode.Requested(args)) { return await SlotsMode.RunAsync(args, LauncherLog.For(LauncherLog.ProfileFolder([]))); }
 // A root copy beside Update.exe only forwards to the active slot's own copy (SlotEntry, #6636).
 if (await StableEntryMode.RunGuardedAsync(Environment.ProcessPath, args,
-    LauncherLog.For(LauncherLog.ProfileFolder(args)), resumed: stableEntry is "switch") is { } stableEntryCode) { return stableEntryCode; }
+    LauncherLog.For(LauncherLog.ProfileFolder(args)), resumed: stableEntry is "switch", tell: StableEntryMode.Tell) is { } stableEntryCode) { return stableEntryCode; }
 var exe = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "agent-bridge-host.exe" : "agent-bridge-host");
 var profileFolder = LauncherLog.ProfileFolder(args);
 var log = LauncherLog.For(profileFolder);
+// #7990: held until this launcher ends, so the root startup files are never swapped while a host of this installation starts unseen.
+using var startupLock = AgentBridge.App.Core.SlotMigration.HoldForStart(AppContext.BaseDirectory, TimeSpan.FromMinutes(1), log);
 // The app's Stop (HostLauncherContract.StopMarker): no host is started again while it is there.
 // And this launcher's record of itself, for an app opened after it started (#420). Only for
 // serve (LauncherFiles.ForServe).

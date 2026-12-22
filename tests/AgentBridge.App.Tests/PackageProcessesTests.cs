@@ -195,7 +195,8 @@ public sealed class PackageProcessesTests
     [Theory]
     [InlineData("agent-bridge-host", "mcp", false, true)]
     [InlineData("agent-bridge-host", "mcp", true, false)]
-    [InlineData("agent-bridge-host", "keeper --profile work", true, true)]
+    [InlineData("agent-bridge-host", "keeper --profile work", false, true)]
+    [InlineData("agent-bridge-host", "keeper --profile work", true, false)]
     [InlineData("agent-bridge-host", "migrate", true, true)]
     [InlineData("agent-bridge-host", "rollback", true, true)]
     [InlineData("agent-bridge-host", "migration status", true, true)]
@@ -259,6 +260,19 @@ public sealed class PackageProcessesTests
         Assert.Empty(HostManager.HostsFromApp(Root, [new(20, Path.Combine(Root, "agent-bridge-host.exe"), $"\"agent-bridge-host.exe\" {args}", DateTimeOffset.UnixEpoch)]));
     }
 
+    // A keeper goes with its host's update stop (inbox-contract §7.6), and the install waits for it to exit; it is not another profile's host.
+    [Theory]
+    [InlineData("keeper --profile work")]
+    [InlineData("keeper --profile work --directory \"C:\\a b\" --resume 0123")]
+    public void A_keeper_is_not_a_serving_profile_but_is_waited_for(string args)
+    {
+        NativeHostProcesses.Observed keeper = new(20, Path.Combine(Root, "agent-bridge-host.exe"), $"\"agent-bridge-host.exe\" {args}", DateTimeOffset.UnixEpoch);
+        Assert.Null(PackageProcesses.Others(Root, "default", 10, null, [Process(20, "agent-bridge-host", args)]));
+        Assert.Empty(HostManager.HostsFromApp(Root, [keeper]));
+        Assert.Equal([20], NativeHostProcesses.Keepers(Root, [keeper, keeper with { Pid = 21, Image = Path.Combine(Root + "-other", "agent-bridge-host.exe") },
+            keeper with { Pid = 22, CommandLine = "\"agent-bridge-host.exe\" serve --profile keeper" }]).Select(p => p.Pid));
+    }
+
     [Fact]
     public void Only_cli_clients_that_end_on_their_own_are_waited_for()
     {
@@ -295,7 +309,7 @@ public sealed class PackageProcessesTests
 
         Assert.NotNull(why);
         Assert.Equal($"bridge profile 'work' {kind} (pid 4242) runs from this installation", why);
-        Assert.Equal($"The update didn't install because {why}.", AppUpdateViewModel.DidNotInstall(why, true));
+        Assert.Equal($"The update didn't install because {why}. {AppUpdateViewModel.SlotInstallsHint}", AppUpdateViewModel.DidNotInstall(why, true));
     }
 
     [Theory]
@@ -354,4 +368,49 @@ public sealed class PackageProcessesTests
 
         Assert.Null(PackageProcesses.Others(Root, "default", 10, null, [observed]));
     }
+
+    // #9013: an elevated process of the same user opens only for query-limited information, which is enough to say what it is.
+    [Fact]
+    [Trait("Category", "Process")]
+    public void A_process_open_only_for_query_limited_information_is_still_identified()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            Path.Combine(Environment.SystemDirectory, "ping.exe"), "-n 60 127.0.0.1")
+        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
+        try
+        {
+            // #9205: MainModule is null until ping's loader has run; its first line says it has.
+            child.StandardOutput.ReadLine();
+            var image = Path.Combine(Environment.SystemDirectory, "ping.exe");
+            var started = new DateTimeOffset(child.StartTime.ToUniversalTime(), TimeSpan.Zero);
+            QueryLimitedOnly(child.SafeHandle);
+            using var seen = System.Diagnostics.Process.GetProcessById(child.Id);
+
+            var observed = PackageProcesses.Observe(seen, "agent-bridge-host");
+
+            Assert.NotNull(observed);
+            Assert.Equal(image, observed.Image, ignoreCase: true);
+            Assert.Equal(started, observed.StartedAt);
+            Assert.Contains("127.0.0.1", observed.CommandLine, StringComparison.Ordinal);
+        }
+        finally { child.Kill(); }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    // Leaves the process's DACL granting this user only PROCESS_QUERY_LIMITED_INFORMATION and SYNCHRONIZE.
+    static void QueryLimitedOnly(Microsoft.Win32.SafeHandles.SafeProcessHandle process)
+    {
+        var acl = new System.Security.AccessControl.RawAcl(System.Security.AccessControl.RawAcl.AclRevision, 1);
+        acl.InsertAce(0, new System.Security.AccessControl.CommonAce(System.Security.AccessControl.AceFlags.None,
+            System.Security.AccessControl.AceQualifier.AccessAllowed, 0x1000 | 0x100000,
+            System.Security.Principal.WindowsIdentity.GetCurrent().User!, false, null));
+        var dacl = new byte[acl.BinaryLength];
+        acl.GetBinaryForm(dacl, 0);
+        Assert.Equal(0u, SetSecurityInfo(process, 6, 4, IntPtr.Zero, IntPtr.Zero, dacl, IntPtr.Zero));
+    }
+
+    [System.Runtime.InteropServices.DllImport("advapi32.dll")]
+    static extern uint SetSecurityInfo(Microsoft.Win32.SafeHandles.SafeProcessHandle handle, int objectType, int securityInfo,
+        IntPtr owner, IntPtr group, byte[] dacl, IntPtr sacl);
 }

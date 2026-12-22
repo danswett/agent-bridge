@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using AgentBridge.Inbox.Adapters.Copilot;
 using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Host;
 using AgentBridge.Inbox.Keeper;
@@ -15,7 +16,7 @@ public sealed class KeeperDrainTests : IDisposable
     readonly Guid stream = Guid.NewGuid();
     readonly Runtime runtime = new();
     long seq;
-    readonly DateTimeOffset now = new(2026, 12, 13, 20, 0, 0, TimeSpan.Zero);
+    DateTimeOffset now = new(2026, 12, 13, 20, 0, 0, TimeSpan.Zero);
 
     public void Dispose() { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
 
@@ -23,10 +24,10 @@ public sealed class KeeperDrainTests : IDisposable
     KeeperDrain? Drain(InboxStore store, string session = "ls", IInboxAdapter? runtime = null) =>
         KeeperDrain.TryOpen(Path.Combine(root, "locks"), store, "acct", session, runtime ?? this.runtime, () => now);
 
-    Envelope E(string session = "ls", Schedule schedule = Schedule.NextEligibleBoundary)
+    Envelope E(string session = "ls", Schedule schedule = Schedule.NextEligibleBoundary, MessageClass cls = MessageClass.Normal)
     {
         var bytes = Encoding.UTF8.GetBytes("hi " + ++seq);
-        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, E1), stream, 1, seq, Verb.Append, MessageClass.Normal,
+        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, E1), stream, 1, seq, Verb.Append, cls,
             schedule, null, null, null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
             new(OriginKind.Agent, "pc", "s1"));
     }
@@ -44,6 +45,59 @@ public sealed class KeeperDrainTests : IDisposable
         return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, E1), answers, 1, ++answerSeq, Verb.Answer, MessageClass.Normal,
             Schedule.NextEligibleBoundary, "t1", 0, q, "application/json", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
             new(OriginKind.Person, "pc", null));
+    }
+
+    // FABLE step 7: a lead's cancel of turn `turn`, on its own stream.
+    Envelope Cancel(string turn = "t1")
+    {
+        var bytes = Array.Empty<byte>();
+        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new("ls", AddressMode.Exact, E1), answers, 1, ++answerSeq, Verb.CancelTurn, MessageClass.Normal,
+            Schedule.NextTurn, turn, 0, null, "text/plain", 0, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
+            new(OriginKind.Agent, "pc", "lead"));
+    }
+
+    // FABLE step 7: a turn cancel cannot wait behind the prompt the open turn holds, so the controls sweep takes it while the pass waits;
+    // a cancel naming a turn no longer running is stale with no effect and never reaches the runtime.
+    [Fact]
+    public async Task A_cancel_is_dispatched_while_the_pass_waits_and_a_stale_one_never_reaches_the_runtime()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        runtime.Boundary = false;
+        var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var a = Admit(host, E(schedule: Schedule.NextTurn));
+        var pass = drain.DrainAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var ops = new[] { Cancel(), Cancel("t0") }.Select(c => { Assert.Equal(S.CancelRequested, host.Admit(c).Receipt!.State); return c.Fields.OperationId; }).ToArray();
+        await drain.DrainAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(pass.IsCompleted);
+        Assert.Equal([ops[0]], runtime.Cancels);
+        Assert.Equal(new Receipt(S.Cancelled, false, "cancelled"), host.Outcome(ops[0])!.Value.Receipt);
+        Assert.Equal(new Receipt(S.RejectedStale, false, "stale:turn"), host.Outcome(ops[1])!.Value.Receipt);
+        held.SetResult(new(Outcome.Admitted, "native"));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(a)!.Value.Receipt.State);
+        Assert.Equal([ops[0]], runtime.Cancels); // never sent twice
+    }
+
+    // ACP proves no ownership through the effect, so its cancel stays unknown and reconciling; a turn already over is already-completed.
+    [Theory]
+    [InlineData(Outcome.CancelUnknown, S.CancelUnknown, true)]
+    [InlineData(Outcome.AlreadyCompleted, S.AlreadyCompleted, false)]
+    [InlineData(Outcome.Unknown, S.CancelUnknown, true)]
+    public async Task A_cancels_runtime_result_settles_its_receipt(Outcome outcome, S state, bool reconciling)
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        runtime.CancelResult = new(outcome, "t1", "r");
+        var c = Cancel();
+        host.Admit(c);
+        await drain.DrainAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        await drain.DrainAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal((state, reconciling), (host.Outcome(c.Fields.OperationId)!.Value.Receipt.State, host.Outcome(c.Fields.OperationId)!.Value.Receipt.Reconciling));
+        Assert.Single(runtime.Cancels);
     }
 
     // Headless ask_user Q2 (contract §2): the turn holding the next prompt may be waiting on its ask_user form, so a queued answer is dispatched
@@ -71,6 +125,44 @@ public sealed class KeeperDrainTests : IDisposable
         await pass.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(S.ProviderAdmitted, host.Outcome(a)!.Value.Receipt.State);
         Assert.Equal([answer], runtime.Answered); // never sent twice
+    }
+
+    // Urgent mail is dispatched outside the ordered pass too, so an adapter that can steer (ACP) takes it into the running turn while the pass
+    // waits on a held prompt; normal mail behind that prompt still waits its turn.
+    [Fact]
+    public async Task Urgent_mail_is_dispatched_while_the_pass_waits_on_a_held_append_and_normal_mail_still_waits()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        runtime.Boundary = false;
+        var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var a = Admit(host, E(schedule: Schedule.NextTurn));
+        var pass = drain.DrainAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var (normal, urgent) = (Admit(host, E(schedule: Schedule.NextTurn)), Admit(host, E(schedule: Schedule.NextTurn, cls: MessageClass.Urgent)));
+        await drain.DrainAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitUntil(() => host.Outcome(urgent)!.Value.Receipt.State == S.ProviderAdmitted);
+        Assert.Equal((false, 0), (pass.IsCompleted, runtime.Sends(normal)));
+        held.SetResult(new(Outcome.Admitted, "native"));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal([a, urgent, normal], runtime.Order);
+    }
+
+    // The urgent sweep keeps the ordered pass's retry barrier: urgent mail queued for a retry is not overtaken by the next urgent mail.
+    [Fact]
+    public async Task Urgent_mail_waiting_for_a_retry_is_not_overtaken_by_later_urgent_mail()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var (a, b) = (Admit(host, E(cls: MessageClass.Urgent)), Admit(host, E(cls: MessageClass.Urgent)));
+        runtime.RefuseOnce.Add(a);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Order.Count >= 1);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Order.Count >= 3);
+        Assert.Equal([a, a, b], runtime.Order);
     }
 
     [Fact]
@@ -122,6 +214,40 @@ public sealed class KeeperDrainTests : IDisposable
         var o = store.Outcome(waiting)!.Value;
         Assert.Equal(LaunchRow.SuspendedCode, store.Transition(waiting, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
         Assert.Equal((S.Queued, false), (store.Outcome(waiting)!.Value.Receipt.State, store.Outcome(waiting)!.Value.Receipt.Reconciling));
+    }
+
+    // #8864: a person's update waiting out a turn suspends each keeper already between turns (holding its claims, so no new turn starts
+    // there) and names the rest busy; given back, a held keeper is registered again at its own nonce and its queued operation may be claimed.
+    [Fact]
+    public void An_update_holds_keepers_between_turns_while_others_finish_and_gives_them_back_unchanged()
+    {
+        using var store = Store();
+        (Guid Request, Guid Nonce, string Keeper, string Session) Named(string keeper)
+        {
+            var (request, nonce, session) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+            Assert.Null(store.BeginLaunch(request, nonce));
+            Assert.Null(store.Register(request, nonce, keeper));
+            Assert.Null(store.NameSession(request, keeper, session));
+            return (request, nonce, keeper, session);
+        }
+        var (a, b) = (Named("keeper-a"), Named("keeper-b"));
+        var waiting = Admit(store, E(a.Session));
+        var turn = Admit(store, E(b.Session));
+        Assert.Null(store.Transition(turn, store.Outcome(turn)!.Value.Revision, store.Outcome(turn)!.Value.Receipt.Uncertain(InboxHost.Dispatching)));
+
+        var (busy, held) = store.SuspendIdle([(a.Request, a.Keeper), (b.Request, b.Keeper)]);
+        Assert.Equal([b.Session], busy);
+        var hold = Assert.Single(held);
+        Assert.Equal((a.Request, a.Nonce), (hold.Request, hold.Nonce));
+        Assert.Equal((true, true), (store.Launch(a.Request)!.Suspended, store.Launch(b.Request)!.Registered));
+        var o = store.Outcome(waiting)!.Value;
+        Assert.Equal(LaunchRow.SuspendedCode, store.Transition(waiting, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
+
+        Assert.True(store.Unsuspend(hold));
+        Assert.False(store.Unsuspend(hold)); // once only
+        Assert.Equal((a.Nonce, a.Keeper, a.Session), (store.Launch(a.Request)!.Nonce, store.Launch(a.Request)!.Keeper, store.Launch(a.Request)!.Session));
+        o = store.Outcome(waiting)!.Value;
+        Assert.Null(store.Transition(waiting, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
     }
 
     [Fact]
@@ -177,6 +303,33 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal([a, a, b, d], runtime.Order); // held c is skipped, never sent, and d is delivered
     }
 
+    // #8600: a pass waiting on one admission (ACP holds it until the running turn ends) leaves the rest of the session's mail undispatched, so
+    // the runtime's own FIFO holds one prompt while the inbox holds them all. The backlog counts the one in flight and every one behind it;
+    // mail held for good is not behind the turn; urgent mail is counted until it is steered in or sent.
+    [Fact]
+    public async Task The_backlog_counts_all_mail_behind_a_held_admission_not_only_the_runtimes_one()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var a = Admit(host, E());
+        var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pass = drain.DrainAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var (b, c) = (Admit(host, E()), Admit(host, E()));
+        var revision = host.Outcome(c)!.Value.Revision;
+        Assert.Null(host.Transition(c, revision, host.Outcome(c)!.Value.Receipt with { Reason = InboxHost.Held + "no-effect-retries-exhausted: busy" }));
+        Admit(host, E());
+        Admit(host, E(cls: MessageClass.Urgent)); // urgent mail not yet steered in waits too, and is counted as urgent
+        Admit(host, E(session: "other")); // another session's mail is not behind this turn
+        Assert.Equal<(int, int, Guid?)>((4, 1, a), (drain.Backlog.Count, drain.Backlog.Urgent, drain.Backlog.Oldest)); // a, in flight, is the oldest waiting
+        held.SetResult(new(Outcome.Admitted, "native"));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
+        await drain.DrainAsync(); // mail admitted mid-pass goes on the next one
+        Assert.Equal<(int, int, Guid?)>((0, 0, null), (drain.Backlog.Count, drain.Backlog.Urgent, drain.Backlog.Oldest));
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(b)!.Value.Receipt.State);
+    }
+
     // Mail queued before the keeper starts gets the same barrier: startup's first dispatch is the keeper's ordered pass.
     [Fact]
     public async Task Mail_queued_before_start_is_not_overtaken_by_a_retry_or_a_failed_negotiation()
@@ -220,6 +373,28 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal(1, runtime.Sends(a));
     }
 
+    // §4 GC rides the keeper's timer: a result acknowledged and a day past settlement is deleted, whichever session it was for.
+    [Fact]
+    public async Task The_timer_collects_acknowledged_results_a_day_past_settlement()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var (e, live) = (E("other"), E("other"));
+        var id = Admit(host, e);
+        Admit(host, live);
+        Assert.Null(host.Transition(id, 1, new Receipt(S.Queued).Move(S.Withdrawn)));
+        Assert.True(host.AckOutcome(id, e.Fingerprint, 2));
+        now += InboxStore.Retention;
+        using var stop = new CancellationTokenSource();
+        var timer = drain.RunAsync(TimeSpan.FromMilliseconds(10), stop.Token);
+        for (var i = 0; i < 500 && host.Outcome(id) is not null; i++) { await Task.Delay(10); }
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => timer);
+        Assert.Null(host.Outcome(id));
+        Assert.Equal(S.Queued, host.Outcome(live.Fields.OperationId)!.Value.Receipt.State);
+    }
+
     // Eng condition 2: a keeper that dies between its submit and the record redelivers nothing; its successor reconciles instead.
     [Fact]
     public async Task A_keeper_crash_after_submitting_never_resends_through_its_successor()
@@ -239,6 +414,212 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal(1, runtime.Sends(id));
         Assert.True(host.Outcome(id)!.Value.Receipt.Reconciling);
         _ = start.ContinueWith(_ => { }, TaskScheduler.Default);
+    }
+
+    // #8397: ACP holds a prompt behind the open turn without writing it, and its journal row is `submitting` all that time. A keeper killed
+    // then (hard kill, crash, power cut) left the prompt reconciling for ever although no byte of it had left. Its successor now sends it
+    // once, ahead of what was queued after it; one whose write had begun (the transport failed under it, or it was written and the keeper
+    // died before recording that) may have reached the agent and is never sent again, nor is the turn the dead keeper was running.
+    [Theory]
+    [InlineData("held", "b c")]
+    [InlineData("marked", "c")]
+    [InlineData("write-failed", "c")]
+    [InlineData("written", "c")]
+    [InlineData("admitted", "c")]
+    public async Task A_killed_keepers_successor_sends_only_the_prompt_it_held_unwritten_once_and_in_order(string died, string expected)
+    {
+        using var host = Store();
+        var (a, b, c) = (Admit(host, P("a")), Admit(host, P("b")), Admit(host, P("c")));
+        var (agent, adapter, journal, keeper) = await Acp();
+        Assert.Equal(S.ProviderAdmitted, (await keeper.DispatchAsync(a)).Receipt!.State);
+        var running = await agent.Next();
+        if (died == "held")
+        {
+            _ = keeper.DispatchAsync(b); // held behind a's open turn: claimed and journaled, never written
+            await WaitUntil(() => adapter.Running?.Held == 1);
+        }
+        else
+        {
+            agent.Reply(running, """{"stopReason":"end_turn"}""");
+            await WaitUntil(() => adapter.Running is null);
+            Action<string> crash = point => { if (point == "after-call") { throw new IOException("crash"); } };
+            if (died is "marked" or "write-failed") { agent.OnPrompt = () => throw new IOException("the keeper died before the prompt's bytes left"); }
+            // #8770: the write itself fails and the keeper lives on: the receipt is reconciling for that failure, not for a host restart.
+            if (died == "write-failed") { var w = (await keeper.DispatchAsync(b)).Receipt!; Assert.Equal((S.Queued, true, "outcome-unknown:IOException"), (w.State, w.Reconciling, w.Reason)); }
+            else if (died != "admitted") { (journal.Fault, keeper.Fault) = (crash, crash); await Assert.ThrowsAsync<IOException>(() => keeper.DispatchAsync(b)); }
+            else { Assert.Equal(S.ProviderAdmitted, (await keeper.DispatchAsync(b)).Receipt!.State); }
+        }
+        keeper.Dispose(); // the keeper dies: nothing more of it reaches the store
+
+        var next = new CopilotAcpAdapterTests.FakeAgent();
+        using var successor = Drain(Store(), runtime: new CopilotAcpAdapter(new AcpClient(next), @"C:\work"))!;
+        var resumed = successor.StartAsync();
+        await Ready(next);
+        var sent = new List<string>();
+        foreach (var _ in expected.Split(' '))
+        {
+            var prompt = await next.Next();
+            sent.Add(prompt.GetProperty("params").GetProperty("prompt")[0].GetProperty("text").GetString()!);
+            next.Reply(prompt, """{"stopReason":"end_turn"}""");
+        }
+        Assert.Equal(expected, string.Join(' ', sent));
+        await resumed.WaitAsync(CopilotAcpAdapterTests.HangGuard);
+        await successor.DrainAsync();
+        Assert.True(await next.Silent()); // nothing twice, and never the turn the dead keeper was running
+        var (was, after) = (host.Outcome(b)!.Value.Receipt, host.Outcome(c)!.Value.Receipt);
+        // One that may have been written says so, for good; the others went through (admitted, or processed once the turn's end is persisted).
+        if (died is "marked" or "write-failed" or "written") { Assert.Equal(new Receipt(S.Queued, true, "unknown:written-unconfirmed"), was); }
+        else { Assert.True(was is { Reconciling: false, State: S.ProviderAdmitted or S.Processed }, $"{was}"); }
+        Assert.True(after is { Reconciling: false, State: S.ProviderAdmitted or S.Processed }, $"{after}");
+    }
+
+    // The mark is on disk before the write: another connection to the store already reads the row as written while the prompt's line is
+    // still on its way out. A keeper that cannot commit the mark (its store is gone) writes nothing, and the row stays held, unwritten.
+    [Fact]
+    public async Task The_written_mark_is_committed_before_a_prompts_first_byte_and_without_it_nothing_is_written()
+    {
+        using var host = Store();
+        var (a, b) = (Admit(host, P("a")), Admit(host, P("b")));
+        var (agent, adapter, _, keeper) = await Acp();
+        bool? atWrite = null;
+        agent.OnPrompt = () => atWrite = host.Submission(a)!.Written;
+        await keeper.DispatchAsync(a);
+        var running = await agent.Next();
+        Assert.Equal((true, KeeperState.Admitted), (atWrite, host.Submission(a)!.State));
+
+        var held = keeper.DispatchAsync(b);
+        await WaitUntil(() => adapter.Running?.Held == 1);
+        Assert.Equal(new KeeperSubmission(1, KeeperState.Submitting, null, Written: false), host.Submission(b));
+        keeper.Dispose();
+        agent.Reply(running, """{"stopReason":"end_turn"}""");
+        await Assert.ThrowsAnyAsync<ObjectDisposedException>(() => held.WaitAsync(CopilotAcpAdapterTests.HangGuard));
+        Assert.True(await agent.Silent());
+        Assert.Equal(new KeeperSubmission(1, KeeperState.Submitting, null, Written: false), host.Submission(b));
+    }
+
+    // Keepers that keep dying on the same held prompt cannot loop: it is put back once, saying so on its receipt, and then held
+    // visibly, in custody and never sent, while the mail after it still goes. The no-effect tries are not spent on a keeper's death.
+    [Fact]
+    public async Task A_prompt_held_by_one_dying_keeper_after_another_is_put_back_once_then_held_and_strands_nothing()
+    {
+        using var host = Store();
+        var (a, d) = (Admit(host, E()), Admit(host, E()));
+        foreach (var (attempt, reason) in new[] { (1, "resent:held-unwritten 1/1"), (2, "held: resent-exhausted: held-unwritten") })
+        {
+            var o = host.Outcome(a)!.Value;
+            Assert.Null(host.Transition(a, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
+            Assert.Null(host.BeginSubmit(a, attempt, InboxHost.Dispatching, held: true)); // the keeper dies holding it
+            var store = Store();
+            using var successor = new InboxHost(store, "acct", new KeeperJournal(store, runtime), () => now, "ls");
+            await successor.StartAsync();
+            Assert.Equal((new Receipt(S.Queued, false, reason), KeeperState.NotSubmitted), (host.Outcome(a)!.Value.Receipt, host.Submission(a)!.State));
+        }
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        Assert.Equal([d], runtime.Order);
+    }
+
+    // Q2 #8088 P1: steered mail is marked written before its first byte, as a prompt is. A keeper killed with the steer's answer outstanding
+    // leaves the row marked, so its successor reconciles it as possibly written and never sends it again.
+    [Fact]
+    public async Task A_killed_keepers_successor_never_resends_mail_it_steered()
+    {
+        using var host = Store();
+        var (a, b) = (Admit(host, P("a")), Admit(host, P("b", MessageClass.Urgent)));
+        var (agent, _, _, keeper) = await Acp(steering: true);
+        Assert.Equal(S.ProviderAdmitted, (await keeper.DispatchAsync(a)).Receipt!.State);
+        await agent.Next();
+        var steered = keeper.DispatchAsync(b);
+        Assert.Equal("_session/steering", (await agent.Next()).GetProperty("method").GetString());
+        keeper.Dispose(); // the keeper dies with the steer's answer outstanding
+
+        var next = new CopilotAcpAdapterTests.FakeAgent();
+        using var successor = Drain(Store(), runtime: new CopilotAcpAdapter(new AcpClient(next), @"C:\work"))!;
+        var resumed = successor.StartAsync();
+        await Ready(next);
+        await resumed.WaitAsync(CopilotAcpAdapterTests.HangGuard);
+        await successor.DrainAsync();
+        Assert.True(await next.Silent());
+        Assert.Equal(new Receipt(S.Queued, true, "unknown:written-unconfirmed"), host.Outcome(b)!.Value.Receipt);
+        _ = steered.ContinueWith(_ => { }, TaskScheduler.Default);
+    }
+
+    // Q2 #8088 P1: steered mail stays provider-admitted (never claimed ingested or processed), but once its turn ends the durable receipt says
+    // it settled, so an app update is no longer held by it.
+    [Fact]
+    public async Task Steered_mail_stops_holding_an_update_once_its_turn_ends_and_is_never_claimed_processed()
+    {
+        using var host = Store();
+        var (request, nonce, session) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+        Assert.Null(host.BeginLaunch(request, nonce));
+        Assert.Null(host.Register(request, nonce, "keeper-a"));
+        Assert.Null(host.NameSession(request, "keeper-a", session));
+        var (a, b) = (Admit(host, P("a", session: session)), Admit(host, P("b", MessageClass.Urgent, session)));
+        var (agent, adapter, _, keeper) = await Acp(steering: true, session);
+        Assert.Equal(S.ProviderAdmitted, (await keeper.DispatchAsync(a)).Receipt!.State);
+        var running = await agent.Next();
+        var steered = keeper.DispatchAsync(b);
+        agent.Reply(await agent.Next(), """{"outcome":"injected"}""");
+        Assert.Equal(S.ProviderAdmitted, (await steered).Receipt!.State);
+        Assert.Equal(session, host.SuspendAll([(request, "keeper-a")]).Busy);
+        agent.Reply(running, """{"stopReason":"end_turn"}""");
+        await WaitUntil(() => adapter.Running is null);
+        Assert.True(await keeper.ReconcileAsync());
+        Assert.Equal(new Receipt(S.ProviderAdmitted, false, InboxHost.SteerSettled), host.Outcome(b)!.Value.Receipt);
+        Assert.Null(host.SuspendAll([(request, "keeper-a")]).Busy);
+        keeper.Dispose();
+    }
+
+    // #8088 Gq9i3: a steer whose admission receipt was never written (the keeper failed after the call) reads steer-settled when it is first
+    // reconciled after its turn ended, straight from its claim.
+    [Fact]
+    public async Task A_steer_reconciled_from_its_claim_once_its_turn_ended_is_settled()
+    {
+        using var host = Store();
+        var (a, b) = (Admit(host, P("a")), Admit(host, P("b", MessageClass.Urgent)));
+        var (agent, adapter, _, keeper) = await Acp(steering: true);
+        Assert.Equal(S.ProviderAdmitted, (await keeper.DispatchAsync(a)).Receipt!.State);
+        var running = await agent.Next();
+        keeper.Fault = p => { if (p == "after-call") { throw new IOException("store backpressure"); } };
+        var steered = keeper.DispatchAsync(b);
+        agent.Reply(await agent.Next(), """{"outcome":"injected"}""");
+        await Assert.ThrowsAsync<IOException>(() => steered);
+        keeper.Fault = null;
+        agent.Reply(running, """{"stopReason":"end_turn"}""");
+        await WaitUntil(() => adapter.Running is null);
+        Assert.True(await keeper.ReconcileAsync());
+        Assert.Equal(new Receipt(S.ProviderAdmitted, false, InboxHost.SteerSettled), host.Outcome(b)!.Value.Receipt);
+        keeper.Dispose();
+    }
+
+    // A keeper's stack over the real ACP adapter and an in-memory agent, negotiated; its host does not dispatch at start.
+    async Task<(CopilotAcpAdapterTests.FakeAgent Agent, CopilotAcpAdapter Adapter, KeeperJournal Journal, InboxHost Keeper)> Acp(bool steering = false, string session = "ls")
+    {
+        var agent = new CopilotAcpAdapterTests.FakeAgent();
+        var adapter = new CopilotAcpAdapter(new AcpClient(agent), @"C:\work");
+        var store = Store();
+        var journal = new KeeperJournal(store, adapter);
+        var keeper = new InboxHost(store, "acct", journal, () => now, session);
+        var start = keeper.StartAsync();
+        await Ready(agent, steering);
+        await start;
+        return (agent, adapter, journal, keeper);
+    }
+
+    // A prompt as ACP takes it (next turn), addressed to whichever runtime holds the session, as a resumed session's mail is.
+    Envelope P(string text, MessageClass cls = MessageClass.Normal, string session = "ls")
+    {
+        var bytes = Encoding.UTF8.GetBytes(text);
+        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.SuccessorAllowed, null), stream, 1, ++seq, Verb.Append, cls,
+            Schedule.NextTurn, null, null, null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
+            new(OriginKind.Agent, "pc", "s1"));
+    }
+
+    // The agent's side of the adapter's negotiation: initialize, then session/new.
+    static async Task Ready(CopilotAcpAdapterTests.FakeAgent agent, bool steering = false)
+    {
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]""" + (steering ? ""","_meta":{"steering":{"supported":true}}}""" : "}"));
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1"}""");
     }
 
     // A keeper whose start could not negotiate reconciles its retained claims on a later pass, without being recreated and without a resend:
@@ -530,7 +911,13 @@ public sealed class KeeperDrainTests : IDisposable
             : Interlocked.Decrement(ref FailQueries) >= 0 ? Task.FromException<AdapterResult>(new IOException("runtime query failed"))
             : Task.FromResult(Sends(id) == 0 ? new AdapterResult(Outcome.Evidence, ProvenNoEffect: true) : new AdapterResult(Outcome.Unknown));
         public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => throw new NotSupportedException();
-        public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct) => throw new NotSupportedException();
+        public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct)
+        {
+            lock (sends) { Cancels.Add(id); }
+            return Task.FromResult(CancelResult);
+        }
+        public readonly List<Guid> Cancels = [];
+        public AdapterResult CancelResult = new(Outcome.Cancelled, "t1", "cancelled");
         public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct)
         {
             lock (sends) { Answered.Add(e.Fields.OperationId); }

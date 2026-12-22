@@ -71,14 +71,15 @@ public sealed partial class AgentLiteDeliveryTests
         public readonly List<KeyPlan> Plans = [];
         int reads;
         public readonly List<ReplyRequest> Typed = []; public readonly List<string> Log = [];
-        public ReplyRequest? LastReply;
+        public ReplyRequest? LastReply; public string? LastPeer; public string Reason = "reason";
         public int? ComposerBudget; public string[]? ComposerScreen;
         public readonly FakeTimeProvider Clock = new(); public readonly LiteLaunchLog Launches;
         public DateTimeOffset ProcessAt = DateTimeOffset.UnixEpoch;
         public SessionDrivers? Drivers;
         public bool Watch, KeepArm;
         public string? Transcript;
-        public SessionFiles? Files(string id) => Transcript is null ? null : new SessionFiles(Agent, Transcript, null);
+        public Exception? FilesThrows;
+        public SessionFiles? Files(string id) => FilesThrows is { } e ? throw e : Transcript is null ? null : new SessionFiles(Agent, Transcript, null);
         BusyQueueStore? busyStore;
         public BusyQueueStore Store => busyStore ??= new(Clock);
         public Fixture(string? folder = null, AgentBridge.Transport.P256KeyPair? key = null, bool processKnown = true)
@@ -134,7 +135,7 @@ public sealed partial class AgentLiteDeliveryTests
         public ValueTask DisposeAsync() => ValueTask.CompletedTask; public bool Available => true;
         public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken ct = default, DeliveryWatch? watch = null)
         {
-            LastReply = request;
+            LastReply = request; LastPeer = peer;
             // As ReplyService: the fence is run once the typing slot is held, and a stale one types nothing.
             OnReply?.Invoke();
             OnWait?.Invoke(request.Text!);
@@ -143,7 +144,7 @@ public sealed partial class AgentLiteDeliveryTests
             if (request.HandoffText is { } handoff) { request = request with { Text = handoff() }; }
             if (KeysGo) { request.KeysGoing?.Invoke(); AfterKeys?.Invoke(); if (ThrowAfterKeys is not null) { Typed.Add(request); throw ThrowAfterKeys; } }
             if (InjectorStops) { Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, "reason") { Refusal = Refusal, KeyDisposition = ReplyKeyDisposition.NoKeysSent }); }
-            Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, "reason") { Refusal = Refusal, Stage = Stage, KeyDisposition = KeysGo ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent });
+            Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, Reason) { Refusal = Refusal, Stage = Stage, KeyDisposition = KeysGo ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent });
         }
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken ct = default)
         {
@@ -171,10 +172,10 @@ public sealed partial class AgentLiteDeliveryTests
 
     static Task<LiteDelivery> Send(Fixture f, string text = "hi") => f.Build().DeliverAsync(Envelope(text), text, default);
     static LaneComposition Composition(Fixture f, bool flag = true, Func<DeliveryJournal>? open = null, Func<bool>? flagNow = null, bool realScreens = false,
-        Func<SessionProcess, bool>? processEnded = null) => new(
+        Func<SessionProcess, bool>? processEnded = null, string folder = "unused") => new(
         () => new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = flagNow?.Invoke() ?? flag }, () => true,
         new DeliveryGate(), f, realScreens ? LaneScreens.Create(f, f, f.Clock, f.Log.Add, processEnded) : new LaneScreens((_, _) => Task.FromResult<(bool? Idle, bool? Empty)>((f.Status == SessionStatus.Idle, f.Rows == EmptyBox)), f.Clock),
-        "unused", f.Log.Add, f.Clock, open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add)), open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add))) { ReceivingAccount = () => f.Account };
+        folder, f.Log.Add, f.Clock, open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add)), open ?? (() => new DeliveryJournal(new byte[32], _ => { }, f.Log.Add))) { ReceivingAccount = () => f.Account };
 
     [Theory]
     [InlineData("ended")]
@@ -1674,7 +1675,13 @@ public sealed partial class AgentLiteDeliveryTests
         });
         var channel = new LiteChannel(peer, "host", stat, target.Machine, f.Account, true); var receiver = new LiteReceiver(new ReceiptMode(), deliver, f.Clock);
         Assert.Equal(refusal == "rate" ? "pending" : refusal == "queueHeld" ? "queued" : "delivered", (await receiver.ReceiveAsync(channel, Request(Req), default)).Status);
-        if (refusal == "rate") { Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target)); }
+        if (refusal == "rate")
+        {
+            Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
+            // Before the restart the lane took this body against its record (#7458), so the durable answer lends this text's digest.
+            var taken = await receiver.ReceiveAsync(channel, Request(Req, probe: true), default);
+            Assert.Equal(("receipt", "delivered", EnvelopeBody.HashOf(Encoding.UTF8.GetBytes("hi"))), (taken.Status, taken.Code, taken.DataSha256));
+        }
         else if (refusal == "busy") { f.Status = SessionStatus.Working; }
         receiver = new LiteReceiver(new ReceiptMode(), deliver, f.Clock);
         if (refusal == "rate")
@@ -1682,7 +1689,9 @@ public sealed partial class AgentLiteDeliveryTests
         var refused = await receiver.ReceiveAsync(channel, Request(Req), default);
         Assert.Equal(("refused", refusal), (refused.Status, refused.Code));
         var receipt = await receiver.ReceiveAsync(channel, Request(Req, probe: true), default);
-        Assert.Equal(("receipt", "unconfirmed", EnvelopeBody.HashOf(Encoding.UTF8.GetBytes("hi"))), (receipt.Status, receipt.Code, receipt.DataSha256));
+        // With a lane its durable record answers what the request became (delivered, Eng Dec 14), never refused; without one, the replay memory.
+        // The rate-refused re-offer never reached the lane, so the durable answer lends it no digest (P1, #7458): no sender can take it as proof.
+        Assert.Equal(("receipt", refusal == "rate" ? "delivered" : "unconfirmed", refusal == "rate" ? null : EnvelopeBody.HashOf(Encoding.UTF8.GetBytes("hi"))), (receipt.Status, receipt.Code, receipt.DataSha256));
         Assert.Single(f.Typed);
     }
 
@@ -2665,7 +2674,8 @@ public sealed partial class AgentLiteDeliveryTests
     [Fact]
     public async Task A_composer_with_words_in_it_is_refused_and_nothing_is_typed()
     {
-        var f = new Fixture { Rows = [.. EmptyBox.Take(3), "\u2503 half a thought", .. EmptyBox.Skip(4)] }; f.Launch(LaunchProtocol.Ask);
+        // With words in it the footer lists "@ files" in place of the commands (1.0.128, seen live).
+        var f = new Fixture { Rows = [.. EmptyBox.Take(3), "\u2503 half a thought", EmptyBox[4], " \u2190 open sidebar \u00B7 Interactive \u00B7 Allow All \u00B7 @ files \u00B7 # issues"] }; f.Launch(LaunchProtocol.Ask);
         Assert.Equal(new LiteDelivery(false, "composerNotEmpty"), await Send(f));
         Assert.Empty(f.Typed);
     }

@@ -83,6 +83,20 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
         }
     }
 
+    // keeper.attention (#7646 PR 2): a headless session's keeper-raised Error attention shows as needing you, and goes when cleared.
+    [Fact]
+    public async Task A_keeper_raised_attention_shows_until_cleared()
+    {
+        Attention? raised = null;
+        source.KeeperAttention = id => id == Id ? raised : null;
+        raised = new Attention { Code = "keeper:acp-prompt-failed", Kind = AttentionKind.Error, Since = DateTimeOffset.UnixEpoch, Agent = AgentKind.Copilot, Message = "Prompts to this session keep failing." };
+        await source.KeeperAttentionChangedAsync(Id);
+        Assert.Equal(("keeper:acp-prompt-failed", NotificationClass.NeedsYou), (source.Get(Id)!.Attention?.Code, source.Get(Id)!.Class));
+        raised = null;
+        await source.KeeperAttentionChangedAsync(Id);
+        Assert.Null(source.Get(Id)!.Attention);
+    }
+
     [Fact]
     public async Task A_session_its_Copilot_named_keeps_that_name_as_its_title()
     {

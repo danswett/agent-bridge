@@ -19,7 +19,34 @@ public sealed class TransportOwnerTests
         public bool Commit(UpdateGeneration? expected, UpdateGeneration next) { if (Current != expected) { return false; } Current = next; return true; }
     }
 
-    TransportOwner Owner() => new(leases, generations);
+    // Unless a test sets it, the relay has acknowledged whatever epoch the lease is at.
+    sealed class Acks(Leases leases) : IRelayEpochAcks
+    {
+        public long? Set;
+        public long Acknowledged => Set ?? leases.Current?.Epoch ?? 0;
+    }
+
+    readonly Acks acks;
+    public TransportOwnerTests() => acks = new(leases);
+
+    TransportOwner Owner() => new(leases, generations, acks);
+
+    // docs/design/inbox-supervisor-delegation.md §4: the handoff completes only when the relay has acknowledged the new epoch.
+    [Fact]
+    public void A_successor_may_not_connect_until_the_relay_acknowledges_its_epoch_and_a_passed_epoch_never_connects()
+    {
+        var first = Owner().Claim("sup-1")!;
+        acks.Set = 0;
+        Assert.False(Owner().MayConnect("sup-1", first.Epoch)); // no epoch notice reached the relay yet
+        acks.Set = 1;
+        Assert.True(Owner().Offer("sup-1", first.Epoch, "sup-2"));
+        var next = Owner().Accept("sup-2", first.Epoch)!;
+        Assert.Equal((false, false), (Owner().MayConnect("sup-2", next.Epoch), Owner().MayConnect("sup-1", first.Epoch)));
+        acks.Set = next.Epoch;
+        Assert.True(Owner().MayConnect("sup-2", next.Epoch));
+        acks.Set = next.Epoch + 1; // the host revoked it by raising the epoch with no successor
+        Assert.False(Owner().MayConnect("sup-2", next.Epoch));
+    }
 
     [Fact]
     public void A_handoff_never_lets_two_supervisors_connect_and_fences_the_old_one_for_good()
