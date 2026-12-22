@@ -38,6 +38,7 @@ public sealed partial class DoorParityTests
         ["list_fleet_roles"] = new("fleet roles", "FleetRoleCatalog.cs", new()),
         ["end_agent_session"] = new("fleet end", "FleetEndCommands.cs", new()
         { ["session_id"] = "--session-id", ["machine"] = "--target", ["force"] = "--force", ["request"] = "--request" }),
+        ["convert_to_headless"] = new("fleet headless", "HeadlessCommands.cs", new() { ["session_id"] = "" }),
         ["read_inbox"] = new("inbox read", "InboxReadCommand.cs", new() { ["through"] = "--through", ["page"] = "--page", ["session"] = "--session-id" }),
         ["list_fleet_sessions"] = new("fleet list", "FleetListCommands.cs", new()
         { ["include"] = null, ["fresh"] = null, ["page"] = null, ["launchOptions"] = null }),
@@ -50,7 +51,7 @@ public sealed partial class DoorParityTests
         ["wait_for_launch"] = new("launches watch", "AgentDoorCommands.cs", new() { ["request"] = "--request", ["deadline"] = "--deadline" }),
     };
 
-    // CLI verbs an agent may run that have no MCP tool. Person-only verbs (fleet flags, fleet headless, reply, history) are out of scope.
+    // CLI verbs an agent may run that have no MCP tool. Person-only verbs (fleet flags, reply, history) are out of scope.
     static readonly string[] CliOnlyVerbs = ["agents claim-seat", "watch", "meter"];
 
     // Every CLI flag that is about the CLI itself, not the op.
