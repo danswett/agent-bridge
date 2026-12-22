@@ -3291,6 +3291,10 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Empty(host.Sent(HostOps.Stop));
         Assert.Equal("The update didn't install because bridge profile 'work' host (pid 4242) runs from this installation. " + AppUpdateViewModel.SlotInstallsHint, banner.Message);
         Assert.Equal("Try again", banner.ActionLabel);
+        // Copilot on #8730: the shared status no longer shows it ready; it names the blocking profile and the release.
+        var last = prefs.LastUpdate!;
+        Assert.Equal((UpdateOutcome.Refused, UpdateCode.OtherProfile, "0.2.0"), (last.Outcome, last.Code, last.To));
+        Assert.Contains("bridge profile 'work'", last.Reason, StringComparison.Ordinal);
     }
 
     [Theory]
