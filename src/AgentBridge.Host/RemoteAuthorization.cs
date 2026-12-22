@@ -118,7 +118,7 @@ public sealed class RemoteAuthorization : IDisposable
 
     bool RestrictionsOff() => restrictionsOff?.Invoke() == true;
 
-    static readonly HashSet<string> RelayPersonKinds = ["app", "pwa", "phone"];
+    internal static readonly IReadOnlySet<string> RelayPersonKinds = new HashSet<string>(["app", "pwa", "phone"]);
 
     public bool PersonKey(string? publicKey) => !Enabled ||
         (publicKey is not null && Store.FindEncoded(publicKey, StoreAccount())?.Role == TrustedPeerStore.Person);

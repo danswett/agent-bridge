@@ -939,7 +939,11 @@ public sealed class SessionService
         if (ClearInput is not null) { offered.Add(SessionInput.Capability); }
         if (ToHeadless is not null) { offered.Add(SessionHeadless.Capability); }
         // Web Push is for devices through the relay; an app on this machine has its own toasts.
-        if (push is not null && channel is SecureChannel) { offered.Add(Capabilities.Push); offered.Add(ApnsPushRequest.Capability); }
+        if (push is not null && channel is SecureChannel pushPeer)
+        {
+            offered.Add(Capabilities.Push);
+            if (push.OffersApns(pushPeer)) { offered.Add(ApnsPushRequest.Capability); }
+        }
         if (usage is not null) { offered.Add(UsageProtocol.Capability); }
         if (usage?.Shares == true) { offered.Add(UsageProtocol.SharedCapability); }
         if (launcher?.Available == true) { offered.Add(LaunchProtocol.Capability); }

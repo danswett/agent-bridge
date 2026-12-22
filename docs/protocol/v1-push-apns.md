@@ -29,9 +29,14 @@ The app's background encryption material is distinct from identity/provider keys
 Only `ApnsPushRequest.Read` constructs a validated command, including for list
 and unsubscribe. Enrollment requires the channel device to belong to the host's
 current account; with pinning enabled, its full authenticated key must have a
-current person grant. Caller identity fields never substitute for that key.
+current person grant; with pinning off, the channel must still be a person (not a
+host) channel, and APNs is offered in hello only then. Caller identity fields
+never substitute for that key.
 Registrations replace by channel device/target, persist separately from browser
-subscriptions, and are cleared on account change or loss of the person grant.
+subscriptions, and are cleared on account change or loss of the person grant. A
+host that starts signed in as another account rewrites the file, so switching
+back later never revives the old registrations. An enrollment or removal that
+cannot be saved fails with a retryable error and leaves registrations unchanged.
 Enrollment, list snapshots and removal stay bound to their starting account
 generation under the account-switch lock: switching accounts discards an in-flight
 request, even if the host switches back before it completes.

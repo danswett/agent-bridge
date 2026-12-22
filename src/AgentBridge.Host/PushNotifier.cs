@@ -31,11 +31,13 @@ public sealed class RelayPushSender(RelayClient relay) : IPushSender
 public sealed record PushNoticeOutcome(string Device, string Session, string? Question, NoticeKind Kind, string Outcome);
 
 // Who asked to be notified: the channel's peer, the account its relay connection is signed
-// in to, and whether that relay lists the peer among the account's devices.
-public sealed record PushPeer(string Device, string Name, string AccountId, bool InAccount, byte[]? PublicKey = null)
+// in to, whether that relay lists the peer among the account's devices, and whether it lists
+// it under a person's device kind (the same kinds RemoteAuthorization trusts with pins off).
+public sealed record PushPeer(string Device, string Name, string AccountId, bool InAccount, byte[]? PublicKey = null, bool IsPerson = false)
 {
     public static PushPeer Of(SecureChannel ch) =>
-        new(ch.PeerId, ch.PeerName, ch.Relay.AccountId, ch.Relay.Presence.Any(p => p.Id == ch.PeerId), ch.PeerStatic);
+        new(ch.PeerId, ch.PeerName, ch.Relay.AccountId, ch.Relay.Presence.Any(p => p.Id == ch.PeerId), ch.PeerStatic,
+            ch.Relay.Presence.Any(p => p.Id == ch.PeerId && RemoteAuthorization.RelayPersonKinds.Contains(p.Kind)));
 }
 
 public sealed record PushOptions
@@ -495,6 +497,10 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         }
     }
 
+    // Whether hello offers push.apns: with pins on, the per-op person-pin check decides; with pins
+    // off, only a device the relay lists under a person kind may use it, so only one is offered it.
+    public bool OffersApns(SecureChannel channel) => trust?.Enabled == true || PushPeer.Of(channel).IsPerson;
+
     // push.subscribe, push.unsubscribe and push.list; null for any other op. Only a channel
     // through the relay can carry them: the account boundary they rely on is the relay's, and
     // an app on this machine needs no Web Push to hear from its own host.
@@ -525,7 +531,13 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         {
             throw new InvalidOperationException("notifications require a current full-key person pin");
         }
-        if (op is ApnsPushRequest.Subscribe or ApnsPushRequest.Unsubscribe or ApnsPushRequest.List) { BeforeNativeRequest?.Invoke(); }
+        var native = op is ApnsPushRequest.Subscribe or ApnsPushRequest.Unsubscribe or ApnsPushRequest.List;
+        // Native push is for a person's iPhone: with pins off, only a device the relay lists under a person kind.
+        if (native && trust?.Enabled != true && !peer.IsPerson)
+        {
+            throw new InvalidOperationException("native notifications are only for your own phone, browser or app");
+        }
+        if (native) { BeforeNativeRequest?.Invoke(); }
         switch (op)
         {
             case Ops.PushSubscribe:

@@ -88,6 +88,9 @@ public sealed class PushStore
         else if (saved is not null)
         {
             store.log("push subscriptions belong to another account; ignoring them");
+            // A known new account forgets the old one's registrations on disk now: Bind sees
+            // no change and never saves, so a later start as the old account would bring them back.
+            if (account is not null) { lock (store.gate) { store.Save(); } }
         }
         return store;
     }
@@ -179,13 +182,14 @@ public sealed class PushStore
     {
         lock (gate)
         {
+            var before = new Dictionary<(string Device, string Target), ApnsRegistration>(apns);
             apns[(registration.Device, registration.Target)] = registration;
             while (apns.Count > MaxSubscribers)
             {
                 var oldest = apns.Values.Where(s => s != registration).MinBy(s => s.Since)!;
                 apns.Remove((oldest.Device, oldest.Target));
             }
-            Save();
+            SaveApnsOrRestore(before);
         }
     }
 
@@ -193,8 +197,9 @@ public sealed class PushStore
     {
         lock (gate)
         {
+            var before = new Dictionary<(string Device, string Target), ApnsRegistration>(apns);
             if (!apns.Remove((device, target))) { return false; }
-            Save();
+            SaveApnsOrRestore(before);
             return true;
         }
     }
@@ -211,9 +216,19 @@ public sealed class PushStore
         }
     }
 
-    void Save()
+    // A person's own APNs change is reported done only once it is on disk: otherwise the
+    // registrations go back to what they were and the person is told to try again.
+    void SaveApnsOrRestore(Dictionary<(string Device, string Target), ApnsRegistration> before)
     {
-        if (path is null) { return; }
+        if (Save()) { return; }
+        apns.Clear();
+        foreach (var (key, value) in before) { apns[key] = value; }
+        throw new InvalidOperationException("could not save the notification registration; try again");
+    }
+
+    bool Save()
+    {
+        if (path is null) { return true; }
         try
         {
             var text = JsonSerializer.Serialize(new Saved(account, [.. byDevice.Values.OrderBy(s => s.Since)],
@@ -231,10 +246,12 @@ public sealed class PushStore
                 File.SetUnixFileMode(temp, ownerOnly);
             }
             File.Move(temp, path, overwrite: true);
+            return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             log($"could not save push subscriptions: {e.Message}");
+            return false;
         }
     }
 }
