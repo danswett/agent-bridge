@@ -397,6 +397,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 // As sessions find --session-id: an exact session id and device pin, or exit 2 before the host.
                 if (a["sessionId"] is not JsonValue sid || !sid.TryGetValue<string>(out var id) || !Fleet.FleetSessionMatch.IsId(id))
                 { throw new McpToolException("sessionId must be an exact session id."); }
+                if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("sessionId" or "machine" or "displayRole" or "state" or "include" or "fresh")) is { } idExtra)
+                { throw new McpToolException($"A session-id lookup does not take {idExtra}."); }
                 Machine();
                 break;
             case "find_fleet_session" when a.ContainsKey("name"):
