@@ -2609,7 +2609,13 @@ public sealed partial class AgentLiteDeliveryTests
             // keeper had re-armed its 1 minute delay, which would then start from the far side of the jump and never fall due.
             var past = f.Clock.GetUtcNow() + TimeSpan.FromMinutes(11);
             for (var i = 0; i < 120 && !(f.Clock.GetUtcNow() >= past && d.PendingAt >= f.Clock.GetUtcNow() - TimeSpan.FromSeconds(10)); i++)
-            { f.Clock.Advance(TimeSpan.FromSeconds(10)); await Task.Delay(5); }
+            {
+                f.Clock.Advance(TimeSpan.FromSeconds(10));
+                // Let an overdue keeper catch up before time moves on, so a slow scheduler can't fail a healthy keeper; the wall-clock
+                // limit only guards against a hang (the asserts below then fail).
+                var guard = System.Diagnostics.Stopwatch.StartNew();
+                while (d.PendingAt < f.Clock.GetUtcNow() - BusyQueueArmKeeper.Every - TimeSpan.FromSeconds(10) && guard.Elapsed < TimeSpan.FromSeconds(30)) { await Task.Delay(5); }
+            }
             Assert.True(f.Clock.GetUtcNow() >= past);
             Assert.True(d.PendingAt >= f.Clock.GetUtcNow() - TimeSpan.FromSeconds(10));
             d.Observe(Shown(2, SessionStatus.Working, Assert.Single(f.Typed).Text), f.Clock.GetUtcNow(), f.Drivers.Arm);
