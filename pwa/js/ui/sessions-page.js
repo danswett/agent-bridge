@@ -23,7 +23,7 @@ import { LaunchService } from '../launch-service.js';
 import { LaunchOptionsCache } from '../launch-options-cache.js';
 import { VIEW_ONLY, launchWhy, machineChoices, rosterChoice } from '../launch-machines.js';
 import { awayWords } from '../details-rows.js';
-import { LAUNCH, TRUST, readLaunchOptionsChanged } from '../launch.js';
+import { BRIEF, LAUNCH, TRUST, readLaunchOptionsChanged } from '../launch.js';
 import { TRANSFER } from '../transfer.js';
 import { Capabilities } from '../protocol.js';
 import { AttachmentLimits } from '../attachments.js';
@@ -309,6 +309,10 @@ export class SessionsPage {
     $('needs-you').before(this.needsToggle);
     this.needsEmpty = h('p', { class: 'note', hidden: true }, 'Nothing else needs you on connected machines.');
     this.view.said.after(this.needsEmpty);
+    // What an action on a session said, kept where the session's card can't take it away (Convert to headless ends the
+    // session's console, and its card goes with it, often before the machine answers). Replaced by the next.
+    this.notice = h('p', { class: 'note session-notice', hidden: true });
+    this.needsEmpty.after(this.notice);
     // An agent that needs sign-in (#800): a banner for each machine, agent and account, above the lane.
     this.signIns = $('sign-in-banners') ? new SignInBanners($('sign-in-banners'), hosts, {
       live: $('sign-in-said'),
@@ -572,12 +576,21 @@ export class SessionsPage {
         if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
         return route.client.request(INBOX.op, { verb, session }, { timeoutMs: 15000 });
       },
+      // speak: the card that would have said it has gone, so the page says it.
+      report: (text, tone, speak) => this.#notify(text, tone, speak),
       capabilities: link.capabilities, readOnly: link.machine?.readOnly ?? null,
       stale: this.hosts.staleOf(hostId),
       largeAttachments: () => largeLimit(link.capabilities, this.relayMax()),
       // Signs an escaped approval's confirmation for this machine (#803), or null.
       confirm: this.confirm(hostId),
     };
+  }
+
+  #notify(text, tone, speak) {
+    this.notice.className = `note session-notice${tone === 'ok' ? '' : ' warn'}`;
+    this.notice.textContent = text;
+    this.notice.hidden = false;
+    if (speak) { this.view.said.textContent = text; }
   }
 
   // A session, once it has arrived: selected on the sessions page, its row scrolled to and its
@@ -851,6 +864,7 @@ export class SessionsPage {
   clear() {
     this.needsToggle?.remove();
     this.needsEmpty?.remove();
+    this.notice?.remove();
     for (const m of [this.wide, this.phone]) { m.removeEventListener?.('change', this.#onResize); }
     this.phone.destroy?.();
     this.#sortPopup.close(false);
@@ -1166,7 +1180,14 @@ export class SessionsPage {
       transfers: link?.capabilities.includes(TRANSFER.capability) ? this.transfers(id) : null,
       // A held machine's folder-trust questions are shown, not answered.
       trust: !held && link?.capabilities.includes(TRUST.capability) ? this.trust(id) : null,
+      // A machine that composes the launch brief (launch.brief): its standing text for a role and provider.
+      brief: !held && link?.capabilities.includes(BRIEF.capability) ? { preview: (role, provider) => this.#askBrief(id, role, provider) } : null,
     };
+  }
+
+  #askBrief(id, role, provider) {
+    const client = this.hosts.link(id)?.client;
+    return client ? client.briefPreview(role, provider) : Promise.reject(new Error('not connected'));
   }
 
   drawMachines() {

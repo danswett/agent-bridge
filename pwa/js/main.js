@@ -454,6 +454,8 @@ async function startDemo() {
     progress: params.get('progress') !== '0',
     // ?inbox=1: a host that offers each session's inbox to this device (#5891).
     inbox: params.get('inbox') === '1',
+    // ?brief=1: a host that composes a launch brief, shown in the launch form.
+    briefing: params.get('brief') === '1',
     // ?notice=1: a host that announces each change to what it can launch (#7698).
     noticing: params.get('notice') === '1',
   });
