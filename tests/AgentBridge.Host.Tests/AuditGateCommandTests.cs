@@ -206,7 +206,7 @@ public sealed class AuditGateCommandTests : IDisposable
 
     static readonly string[] Codes =
     [
-        "invalidated-window", "coverage-break", "retention-trimmed-into-window", "unresolved-intent", "audit-incomplete",
+        "invalidated-window", "unaudited-write", "coverage-break", "retention-trimmed-into-window", "unresolved-intent", "audit-incomplete",
         "sequence-break", "missing-window-evidence", "missing-message-evidence",
         "below-floor:launch", "below-floor:approval", "below-floor:stop", "below-floor:message",
     ];

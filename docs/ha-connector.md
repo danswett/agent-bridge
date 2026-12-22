@@ -69,22 +69,22 @@ the connector publishes status only, and native answer, reply, end and launch ar
 are history, and of the list below only cards, usage, fleet status, update buttons and notifications remain.
 
 A machine moved off agent-ha-bridge's PowerShell daemon onto `agent-bridge-host` stays on the
-existing Home Assistant dashboard: its cards, answering, replies, attachments, launch, stop,
-usage, fleet status, update buttons and phone notifications, as today (decided 2026-10-29;
-design doc §2, §9, §10 "Path to migration", stage 1b, and §0.1 G5–G9). The connector is the
-host module that does it, by speaking agent-ha-bridge's **existing per-machine contract
-exactly**: the same MQTT discovery configs, state and attribute topics, retained messages,
-command topics and pinned entity ids. The publication writer, still on
-agent-ha-bridge, goes on generating the dashboard from every machine's retained session list,
-and a migrated machine's cards render unchanged.
+existing Home Assistant dashboard for status: its cards, usage, fleet status, update buttons and
+phone notifications (decided 2026-10-29; design doc §2, §9, §10 "Path to migration", stage 1b, and
+§0.1 G5–G9). Since H3 (#7686) the card is status only: answering, replies, attachments,
+launch and stop happen natively, not from Home Assistant. The connector is the host module that
+publishes it, by speaking agent-ha-bridge's **existing per-machine contract exactly**: the same MQTT
+discovery configs, state and attribute topics, retained messages and pinned entity ids. The
+publication writer, still on agent-ha-bridge, goes on generating the dashboard from every machine's
+retained session list, and a migrated machine's cards render unchanged.
 
-It is built in stages. **Stage 1 is read-only status; stage 2 adds answering questions from the
+**Historical plan (before H3).** It was built in stages. **Stage 1 is read-only status; stage 2 adds answering questions from the
 card**, and a read-only shadow that compares the connector with a daemon still running; **stage
 3 adds replies, with images and files, from the card; stage 4 adds End session; stage 5 adds
 Launch, from the card and from an agent's request; stage 5b phone notifications; stage 6 the
 update buttons; stage 7 the daemon's upkeep** (the Detailed activity switch, the liveness
 sensor's repair, a live session's entities put back) and what forgetting a machine means here.
-The plan, with every stage done, is below.
+H3 retired stages 2-5's card actions; the rest of the plan is below.
 
 ### Retaining HA without a legacy daemon (#317)
 
@@ -454,6 +454,8 @@ machine moves is the rehearsal ([parity-checklist.md](parity-checklist.md)).
 
 ### Stage 2: answering from the card
 
+*Historical: retired by HA retirement H3 (#7686). The host no longer acts on this from Home Assistant.*
+
 With an answerer, a session's first publication is agent-ha-bridge's full set in its order
 (`Publish-CopilotMqttSession`): availability, the decision selector (`Idle`), the reply box,
 the reply payload sensor, status, activity, the twelve field slots (`Idle`, `Field <i>`) and
@@ -560,6 +562,8 @@ Where stage 2 knowingly differs from the daemon:
 | Baselines, `answer_consumed_at` and a pending driver are kept in memory | A host restart re-arms every open question with a fresh baseline, so a press before it is not replayed |
 
 ### Stage 3: replies from the card
+
+*Historical: retired by HA retirement H3 (#7686). The host no longer acts on this from Home Assistant.*
 
 With a replier as well as an answerer (`ISessionReplier` on this platform), a card with no
 question on it takes replies, read as the daemon reads them, and `Fixtures/ha-replies.json`
@@ -736,6 +740,8 @@ Where stage 3 knowingly differs from the daemon:
 
 ### Stage 4: End session
 
+*Historical: retired by HA retirement H3 (#7686). The host no longer acts on this from Home Assistant.*
+
 With the host's stop delivery (`ISessionStopper` on this platform), each card carries End session
 (`button.<node>_stop`, last of its controls, as `Publish-CopilotMqttSession` publishes it), and a
 press is taken as `Invoke-PendingStops` takes it; `Fixtures/ha-stops.json` records the daemon's
@@ -799,6 +805,8 @@ Where stage 4 knowingly differs from the daemon:
 | Another notice replacing the question on the card (`Answer sent`, say) withdraws it: the next press asks again | The daemon pins the question back at its next publish, but until then a press would end a session whose card no longer asks |
 
 ### Stage 5: Launch
+
+*Historical: retired by HA retirement H3 (#7686). The host no longer acts on this from Home Assistant.*
 
 With the host's launcher available here (`ISessionLauncher`, the one `session.launch` and the
 app use), the machine's launch card is served as `Publish-DaemonNewSessionControls` publishes
