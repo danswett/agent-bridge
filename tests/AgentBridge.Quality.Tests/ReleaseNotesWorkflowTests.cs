@@ -84,6 +84,17 @@ public sealed class ReleaseNotesWorkflowTests
         Assert.Contains("--ref \"v$APP_VERSION\"", Field(dispatch, "run"));
         Assert.Contains("-f run-id=\"$GITHUB_RUN_ID\" -f commit=\"$COMMIT\" -f digests=\"$digests\"", Field(dispatch, "run"));
         Assert.Contains("digests=$(cd \"$RUNNER_TEMP/release\" && sha256sum -- */*)", Field(dispatch, "run"));
+        // #9012: the dispatched run is found and waited on, so a tag run that fails or never starts reddens this job.
+        Assert.Contains("gh run list -R \"$REPO\" -w attest-train.yml -e workflow_dispatch", Field(dispatch, "run"));
+        // #9041: the run is the one this run dispatched, named by attest-train.yml's run-name; a tag older than that
+        // run-name keeps the default title and falls back to the commit and time.
+        Assert.Contains(".displayTitle == \\\"Attest train $COMMIT for run $GITHUB_RUN_ID\\\"", Field(dispatch, "run"));
+        Assert.Contains(".displayTitle == \\\"Attest train provenance\\\" and .headSha == \\\"$COMMIT\\\"", Field(dispatch, "run"));
+        var attestTrain = new YamlStream();
+        attestTrain.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "attest-train.yml"))));
+        Assert.Equal("Attest train ${{ inputs.commit }} for run ${{ inputs.run-id }}", Field((YamlMappingNode)attestTrain.Documents[0].RootNode, "run-name"));
+        Assert.Contains("gh run watch \"$run\" -R \"$REPO\" --exit-status", Field(dispatch, "run"));
+        Assert.NotNull(Field(dispatch, "timeout-minutes"));
         foreach (var sbom in steps.Where(s => Field(s, "name")?.Contains("SBOM", StringComparison.Ordinal) == true))
             Assert.Equal("${{ !cancelled() }}", Field(sbom, "if"));
         Assert.Equal(2, steps.Count(s => Field(s, "name")?.Contains("SBOM", StringComparison.Ordinal) == true));
@@ -100,7 +111,7 @@ public sealed class ReleaseNotesWorkflowTests
         var job = (YamlMappingNode)Jobs("attest-train.yml").Children[new YamlScalarNode("attest")];
         Assert.False(job.Children.ContainsKey(new YamlScalarNode("environment")));
         var permissions = (YamlMappingNode)job.Children[new YamlScalarNode("permissions")];
-        Assert.Equal(["contents:read", "id-token:write", "attestations:write"], permissions.Children.Select(p => $"{p.Key}:{p.Value}"));
+        Assert.Equal(["contents:read", "actions:read", "id-token:write", "attestations:write"], permissions.Children.Select(p => $"{p.Key}:{p.Value}"));
         var text = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "attest-train.yml"));
         foreach (var write in new[] { "gh release upload", "gh release create", "gh release edit", "gh release delete", "git push", "git tag", "gh api -X", "--method" })
             Assert.DoesNotContain(write, text, StringComparison.Ordinal);
@@ -108,6 +119,15 @@ public sealed class ReleaseNotesWorkflowTests
         var check = Field(steps[0], "run")!;
         Assert.Contains("[[ \"$COMMIT\" == \"$GITHUB_SHA\" ]]", check);
         Assert.Contains("[[ \"$GITHUB_REF\" =~ ^refs/tags/v([0-9]+\\.[0-9]+\\.[0-9]+)$ ]]", check);
+        // #9012 item 2: the named run is CI's release of this commit. A train run's head is main's, not the commit, so its
+        // run-name (ci.yml's `Release train <commit>`) is what names the commit.
+        var named = Field(steps[1], "run")!;
+        Assert.Contains("gh api \"repos/$REPO/actions/runs/$RUN_ID\"", named);
+        Assert.Contains("\"$path\" == .github/workflows/ci.yml && \"$event\" == workflow_dispatch && \"$branch\" == main", named);
+        Assert.Contains("\"$title\" == \"Release train $COMMIT\" || \"$title\" == \"Release critical $COMMIT\"", named);
+        // #9041: another dispatch of the commit has the same name; only the run whose number made the tag's version built it.
+        Assert.Contains("[[ \"0.1.$number\" == \"$VERSION\" ]]", named);
+        Assert.Equal("${{ steps.check.outputs.version }}", Field((YamlMappingNode)steps[1].Children[new YamlScalarNode("env")], "VERSION"));
         var digests = steps.FindIndex(s => Field(s, "run")?.Contains("sha256sum --check --strict", StringComparison.Ordinal) == true);
         var download = steps.FindIndex(s => Field(s, "run")?.Contains("gh release download", StringComparison.Ordinal) == true);
         var digestRun = Field(steps[digests], "run")!;
