@@ -72,6 +72,21 @@ public sealed class CallerGuardTests
     }
 
     [Fact]
+    public void The_installations_root_update_observer_is_the_observer_only_with_its_whole_chain_and_no_agent_above_it()
+    {
+        const string observer = @"C:\Users\me\AppData\Local\AgentBridge\agent-bridge-hostw.exe";
+        var guard = new CallerGuard(() => [new KnownProcess(20, T0, "the copilot session 1a2b3c4d")], App, observerImage: () => observer);
+
+        Assert.Equal(new Caller(CallerKind.Observer, "the installation's update observer (pid 30)"),
+            guard.Classify([P(30, observer, 9), P(4, @"C:\Windows\explorer.exe")]));
+        Assert.Equal(CallerKind.Agent, guard.Classify([P(30, observer, 9), P(25, @"C:\Windows\System32\cmd.exe", 5), P(20, @"C:\nodejs\node.exe")]).Kind);
+        Assert.Equal(CallerKind.Other, guard.Classify(new ProcessAncestry([P(30, observer, 9)], Complete: false)).Kind);
+        Assert.Equal(CallerKind.Other, guard.Classify([P(30, @"C:\Temp\agent-bridge-hostw.exe"), P(4, @"C:\Windows\explorer.exe")]).Kind);
+        // With no installation root to resolve, nothing is the observer.
+        Assert.Equal(CallerKind.Other, new CallerGuard(() => [], App, observerImage: () => null).Classify([P(30, observer, 9)]).Kind);
+    }
+
+    [Fact]
     public void A_complete_chain_with_no_agent_in_it_is_the_app_or_host_command_line_even_when_an_agent_parent_was_lost()
     {
         // The accepted residual of #8488: ProcessChain.Walk ends complete at a parent that has
@@ -304,6 +319,13 @@ public sealed class CallerGuardTests
             Assert.Null(SlotLayout.ActiveEntry(current, CallerGuard.AppExecutable));
             File.Delete(Path.Combine(root, "active-slot.json"));
             Assert.Null(SlotLayout.ActiveEntry(current, CallerGuard.AppExecutable));
+            // The update observer sits at the root, beside Update.exe, whichever payload asks.
+            Assert.Null(SlotLayout.RootImage(current, "agent-bridge-hostw.exe"));
+            var observer = Path.Combine(root, "agent-bridge-hostw.exe");
+            File.WriteAllText(observer, "");
+            Assert.Equal(observer, SlotLayout.RootImage(current, "agent-bridge-hostw.exe"));
+            Assert.Equal(observer, SlotLayout.RootImage(slot, "agent-bridge-hostw.exe"));
+            Assert.Null(SlotLayout.RootImage(root, "agent-bridge-hostw.exe"));
         }
         finally { Directory.Delete(root, recursive: true); }
     }

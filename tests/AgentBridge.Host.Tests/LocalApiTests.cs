@@ -1541,6 +1541,28 @@ public sealed class LocalApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task The_update_observer_may_restart_the_host_to_finish_a_switch_but_is_refused_as_any_other_caller_elsewhere()
+    {
+        callers.Current = new FixedCallerGuard(new Caller(CallerKind.Observer, "the installation's update observer (pid 30)"));
+        var ch = await ConnectAsync();
+
+        foreach (var op in new[] { HostOps.Stop, HostOps.Settings, HostOps.SignIn, HostOps.ProbeHold, HostOps.UpdateDepart })
+        {
+            var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(op, new { }));
+            Assert.Contains($"only the {Product.App} beside this host", refused.Message);
+        }
+        var launch = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(LaunchProtocol.Launch, new { agent = "copilot" }));
+        Assert.StartsWith("refused:", launch.Message);
+        var pins = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync("host.peers.reset", new { }));
+        Assert.StartsWith("refused:", pins.Message);
+        Assert.Equal(0, Volatile.Read(ref probeHolds));
+        await ch.CallAsync(HostOps.Restart);
+
+        await HostWait.UntilAsync(() => Volatile.Read(ref restarts) == 1, "the restart to follow its response", Patience);
+        Assert.Equal(0, Volatile.Read(ref stops));
+    }
+
+    [Fact]
     public async Task Pin_management_requires_a_fresh_app_caller_even_on_an_already_open_pipe()
     {
         using var person = P256KeyPair.Generate();

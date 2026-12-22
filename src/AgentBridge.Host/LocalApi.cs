@@ -363,7 +363,7 @@ public static class LocalApi
         if (op.StartsWith("host.", StringComparison.Ordinal))
         {
             if (!Reads.Contains(op) && callers.Classify(channel, fresh: true) is { Kind: not CallerKind.App } caller
-                && !(caller.Kind == CallerKind.HostCli && op == HostOps.Restart)
+                && !(caller.Kind is CallerKind.HostCli or CallerKind.Observer && op == HostOps.Restart)
                 && !(op == HostOps.UpdateReport && callers.IsUpdateReporter(channel)))
             {
                 throw Refuse(op, caller, op is HostOps.UpdateReport or HostOps.UpdateDepart
@@ -375,7 +375,7 @@ public static class LocalApi
             if (authorization is not null && op.StartsWith("host.peers.", StringComparison.Ordinal)) { return authorization.Manage(op, data); }
             return await control.HandleAsync(channel, op, data);
         }
-        if (op == LaunchProtocol.Launch && callers.Classify(channel, fresh: true) is { Kind: CallerKind.Other } untraced)
+        if (op == LaunchProtocol.Launch && callers.Classify(channel, fresh: true) is { Kind: CallerKind.Other or CallerKind.Observer } untraced)
         {
             const string why = "untraceableCaller: launching sessions requires the app or the host's own command line";
             AuditRefusal("unknown:local", [], op, data, audit, why, refusals);

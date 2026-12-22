@@ -10,7 +10,9 @@ namespace AgentBridge.Host;
 // HostCli: this host's own program beside it, run by a person outside any agent session, as
 // `agent-bridge-host migrate` and `rollback` are. It may restart the host, which they must to
 // hand the hook spool over and back (docs/migration.md), and nothing else the app may.
-public enum CallerKind { App, Agent, Other, HostCli }
+// Observer: the installation's root agent-bridge-hostw.exe (the update observer, #7330), with no agent in its complete
+// ancestry. It may restart the host to finish a slot switch and nothing else: everywhere else it is refused as Other is.
+public enum CallerKind { App, Agent, Other, HostCli, Observer }
 
 // Who a local connection is, for what it may do: the Agent Bridge app, something running
 // inside an agent session, or anything else of the same user. Description says which, for a
@@ -46,7 +48,7 @@ public interface ICallerGuard
 // mistake, through the obvious door: the agent-ha-bridge incident, not an attacker.
 public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string? appImage, IReadOnlyList<string>? agentNames = null, TimeProvider? time = null,
     Func<IProtocolChannel, ProcessAncestry>? ancestryOf = null, string? hostImage = null, Func<PeerProcess?>? desktopShell = null,
-    Func<string?>? activeApp = null, Func<int, uint?>? sessionOf = null, Func<int?>? scheduler = null) : ICallerGuard
+    Func<string?>? activeApp = null, Func<int, uint?>? sessionOf = null, Func<int?>? scheduler = null, Func<string?>? observerImage = null) : ICallerGuard
 {
     // The desktop shell (GetShellWindow's process), for callers that require it (desktopShell).
     public static PeerProcess? DesktopShell()
@@ -126,6 +128,11 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
             { return new Caller(CallerKind.Other, "host command line was not started directly from the desktop"); }
             if (desktopShell is null && NoPerson(chain) is { } why) { return new Caller(CallerKind.Other, $"host command line with no person present ({why})"); }
             return new Caller(CallerKind.HostCli, $"agent-bridge-host's command line (pid {self.Id})");
+        }
+        // The update observer restarts the host to finish a slot switch (#7330); no person is behind it, so no NoPerson check.
+        if (self.Image is { } image && observerImage?.Invoke() is { } observer && Same(image, observer))
+        {
+            return new Caller(CallerKind.Observer, $"the installation's update observer (pid {self.Id})");
         }
         return new Caller(CallerKind.Other, $"{(AgentAncestry.FileName(self.Image) is { Length: > 0 } file ? file : "a process")} (pid {self.Id}), which is not the {Product.App} beside this host");
     }
