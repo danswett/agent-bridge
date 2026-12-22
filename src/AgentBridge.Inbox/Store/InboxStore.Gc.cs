@@ -14,7 +14,7 @@ public sealed partial class InboxStore
     internal const int GcBatch = 8, VacuumPages = 64;
 
     static string Due => $"SELECT r.op FROM receipts r JOIN receipt_history h ON h.op = r.op AND h.revision = r.revision" +
-        $" WHERE r.acked = 1 AND r.state NOT IN ({Live}) AND h.at <= $0 ORDER BY h.at LIMIT $1";
+        $" WHERE r.acked = 1 AND NOT {LiveRow()} AND h.at <= $0 ORDER BY h.at LIMIT $1";
 
     // Collects every due operation in GcBatch transactions, each under the host gate with the maintenance WAL reservation free (a busy
     // checkpoint stops the sweep; the next one resumes it), each followed by one vacuum step that returns free pages from the file's end.
@@ -36,7 +36,7 @@ public sealed partial class InboxStore
     long Cutoff() => (clock() - Retention).UtcTicks;
 
     // #8568: rows settled before the real-size charge (Transition now applies it) still hold MetaPerOp; each sweep reprices them in
-    // MigrationBatch transactions, the batch the maintenance WAL reservation is pinned for.
+    // MigrationBatch transactions, the batch the maintenance WAL reservation is pinned for. Final is LiveRow's, so a settled steer counts.
     int Reprice()
     {
         using (new HostGate(host))
@@ -44,7 +44,7 @@ public sealed partial class InboxStore
         {
             if (disposed || !MaintenanceFree()) { return 0; }
             using var t = Begin();
-            var repriced = Exec($"{RealMeta} WHERE id IN (SELECT o.id FROM operations o JOIN receipts r ON r.op = o.id WHERE r.state NOT IN ({Live})" +
+            var repriced = Exec($"{RealMeta} WHERE id IN (SELECT o.id FROM operations o JOIN receipts r ON r.op = o.id WHERE NOT {LiveRow()}" +
                 " AND o.meta_bytes >= $0 LIMIT $1)", MetaPerOp, MigrationBatch);
             Commit();
             return repriced;

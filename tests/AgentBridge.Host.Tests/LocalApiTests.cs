@@ -59,6 +59,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     int probesAbandoned;
     Func<Task<IDisposable?>> prepareStop = () => Task.FromResult<IDisposable?>(new CancellationTokenSource());
     Func<CancellationToken, Task<IDisposable?>>? prepareUpdateStop;
+    TimeSpan? updateTurnWait;
 
     public LocalApiTests()
     {
@@ -117,7 +118,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             AbandonUsageProbes = () => Interlocked.Increment(ref probesAbandoned),
             PrepareReplacement = () => Interlocked.Increment(ref replacementsPrepared),
             PrepareStop = () => prepareStop(),
-            PrepareUpdateStop = ct => prepareUpdateStop is { } update ? update(ct) : prepareStop(),
+            PrepareUpdateStop = (wait, ct) => { updateTurnWait = wait; return prepareUpdateStop is { } update ? update(ct) : prepareStop(); },
             Restart = () => Interlocked.Increment(ref restarts),
             HoldProbes = () => { Interlocked.Increment(ref probeHolds); return probesFinishing; },
             Crashes = () => crashes,
@@ -1301,6 +1302,18 @@ public sealed class LocalApiTests : IAsyncLifetime
 
         Assert.True((await stopping).GetProperty("stopping").GetBoolean());
         await HostWait.UntilAsync(() => Volatile.Read(ref stops) == 1, "the update's stop once the delivery finished", Patience);
+    }
+
+    [Fact]
+    public async Task A_persons_update_stop_gives_turns_its_wait_capped_and_any_other_stop_gives_none()
+    {
+        var ch = await ConnectAsync();
+        await ch.CallAsync(HostOps.Stop, new HostStopRequest(PlannedReplacement: true, TurnWait: TimeSpan.FromMinutes(3)));
+        Assert.Equal(TimeSpan.FromMinutes(3), updateTurnWait);
+        await ch.CallAsync(HostOps.Stop, new HostStopRequest(PlannedReplacement: true, TurnWait: TimeSpan.FromDays(1)));
+        Assert.Equal(HostStopRequest.PersonTurnWait, updateTurnWait);
+        await ch.CallAsync(HostOps.Stop, new HostStopRequest(PlannedReplacement: true));
+        Assert.Null(updateTurnWait);
     }
 
     [Fact]

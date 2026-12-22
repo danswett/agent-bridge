@@ -124,6 +124,33 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Null(inbox.OrCreate()!.Outcome(e.Fields.OperationId));
     }
 
+    // #8585 review (GdKt2): after a switch to an account whose store cannot be created at the host-wide cap, the sweep still maintains every
+    // other account's store (which is what frees the cap) and raises the stuck attention, instead of throwing before it reaches them.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void The_host_sweep_maintains_other_stores_when_the_signed_in_store_is_refused()
+    {
+        var e = Mail("s0", "other");
+        long db;
+        using (var first = new HostInbox(root, () => account, () => now))
+        {
+            account = "other";
+            var store = first.OrCreate()!;
+            Assert.Null(store.Admit(e).Refused);
+            Assert.Null(store.Transition(e.Fields.OperationId, 1, new Receipt(ReceiptState.Queued).Move(ReceiptState.Processed)));
+            db = store.Usage().Db;
+        }
+        using var inbox = new HostInbox(root, () => account, () => now) { Limits = StoreLimits.Default with { Db = db } };
+        account = "acct";
+        Assert.Throws<StoreBackpressureException>(() => inbox.OrCreate());
+
+        inbox.Sweep();
+        Assert.NotNull(inbox.Attention);
+        now += TimeSpan.FromHours(25);
+        inbox.Sweep();
+        account = "other";
+        Assert.Null(inbox.OrCreate()!.Outcome(e.Fields.OperationId));
+    }
+
     // Room for exactly one session's first append and the protected reserve it holds, as measured on a scratch store.
     StoreLimits OneSession
     {
@@ -196,6 +223,40 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.NotEqual(0, await InboxCommands.ClearEndedAsync(["inbox", "clear-ended"], root, () => false, new StringReader("yes\n"), TextWriter.Null, TextWriter.Null, Call));
         Assert.Equal(4, store.HeldSessions().Sum(s => s.Ops));
     }
+
+    // #8593 Gdnac: a suspended launch's session (an update stopped its keeper; a new keeper resumes it) is neither discovered nor connected,
+    // yet its queued mail is kept for the resume: clear-ended neither lists nor clears it.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void Clear_ended_keeps_a_suspended_launchs_mail()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now, logged.Add);
+        var store = inbox.OrCreate()!;
+        var suspended = Guid.NewGuid().ToString("D");
+        Assert.Null(store.Adopt(Guid.NewGuid(), Guid.NewGuid(), suspended));
+        foreach (var s in new[] { suspended, "gone" }) { Assert.Null(Admit(store, s).Refused); }
+        var preview = System.Text.Json.JsonSerializer.SerializeToElement(inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { }), _ => false));
+        Assert.Equal(1, preview.GetProperty("ops").GetInt32());
+        inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { apply = true, expect = preview.GetProperty("expect").GetString() }), _ => false);
+        Assert.Equal(new (string, int)[] { (suspended, 1) }, store.HeldSessions());
+    }
+
+    // #8593 review (GyOxk): a connected keeper's session is named from the store being cleared, so it is kept, and nothing reopens it.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void Clear_ended_keeps_a_connected_keepers_session_named_in_the_store_being_cleared()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now, logged.Add);
+        var store = inbox.OrCreate()!;
+        var (request, nonce, named) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+        Assert.Null(store.BeginLaunch(request, nonce));
+        Assert.Null(store.Register(request, nonce, "keeper"));
+        Assert.Null(store.NameSession(request, "keeper", named));
+        foreach (var s in new[] { named, "gone" }) { Assert.Null(Admit(store, s).Refused); }
+        var preview = System.Text.Json.JsonSerializer.SerializeToElement(inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { }), _ => false, () => [request]));
+        Assert.Equal(1, preview.GetProperty("ops").GetInt32());
+        inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { apply = true, expect = preview.GetProperty("expect").GetString() }), _ => false, () => [request]);
+        Assert.Equal(new (string, int)[] { (named, 1) }, store.HeldSessions());
+    }
+
     // #7218 verdict follow-up: an agent's headless launch keeps its authenticated agent origin on the first prompt (never a person's), as an
     // agent's later mail does; a person's launch stays a person's.
     [Theory]

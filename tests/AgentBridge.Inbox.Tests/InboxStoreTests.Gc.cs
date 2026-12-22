@@ -87,6 +87,24 @@ public sealed partial class InboxStoreTests
         Assert.Equal(InboxStore.MetaPerOp, s.Usage().Metadata);
     }
 
+    // #8585 review (GwuvN): a settled steer stays provider-admitted but is final, so the host's sweep acknowledges and collects it too; a
+    // steer still dispatching is live and stays.
+    [Fact]
+    public void The_host_sweep_acks_a_settled_steer_and_leaves_a_live_one()
+    {
+        using var s = Open();
+        var (settled, live) = (E(1, session: "s1"), E(2, session: "s2"));
+        Assert.All(new[] { settled, live }, e => Assert.Equal("ok", R(s, e)));
+        foreach (var e in new[] { settled, live }) { Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted))); }
+        Assert.Null(s.Transition(settled.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted, false, AgentBridge.Inbox.Host.InboxHost.SteerSettled)));
+
+        Assert.Equal(1, s.AckAllSettled());
+        Assert.True(s.Outcome(settled.Fields.OperationId)!.Value.Acked);
+        Assert.False(s.Outcome(live.Fields.OperationId)!.Value.Acked);
+        now += InboxStore.Retention;
+        Assert.Equal(1, s.Collect());
+    }
+
     // #8568: a launch's first prompt is only held when the store has room for one new session's append (with the session's protected reserve),
     // so a host at its metadata cap refuses the launch instead of answering Started for a session whose instructions can never arrive.
     [Fact]
@@ -205,6 +223,31 @@ public sealed partial class InboxStoreTests
         Assert.InRange(after, 1, (ops.Count - 1) * InboxStore.MetaPerOp / 4);
         Assert.Equal(0, s.Collect());
         Assert.Equal(after + InboxStore.MetaPerOp, s.Usage().Metadata); // repricing settles once
+    }
+
+    // #8593 review (G8UX5): a settled steer stays provider-admitted but is final, so settling it charges its real size and the sweep
+    // reprices one settled at the worst case, as any other final row.
+    [Fact]
+    public void A_settled_steer_is_charged_its_real_size_when_it_settles_and_by_the_sweep()
+    {
+        using var s = Open();
+        var steer = E(1);
+        Assert.Equal("ok", R(s, steer));
+        Assert.Null(s.Transition(steer.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+        Assert.Equal(InboxStore.MetaPerOp, s.Usage().Metadata);
+        Assert.Null(s.Transition(steer.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted, false, AgentBridge.Inbox.Host.InboxHost.SteerSettled)));
+        var real = s.Usage().Metadata;
+        Assert.InRange(real, 1, InboxStore.MetaPerOp / 4);
+        var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
+        using (var raw = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={file};Pooling=False"))
+        {
+            raw.Open();
+            using var c = raw.CreateCommand();
+            c.CommandText = $"UPDATE operations SET meta_bytes = {InboxStore.MetaPerOp}";
+            c.ExecuteNonQuery();
+        }
+        Assert.Equal(0, s.Collect());
+        Assert.Equal(real, s.Usage().Metadata);
     }
 
     // #8568 item 4: the person's clear-ended deletes an ended session's operations (live ones too, past one GC batch) and its ownership row, and

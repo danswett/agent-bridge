@@ -49,6 +49,12 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
     // null; the same keeper naming the same session again (a retry after a lost ack, or a reattach after a host restart) is acked again.
     public string? CommitSession(Guid requestId, string keeper, string session) => store.NameSession(requestId, keeper, session);
 
+    // The session this keeper named for the request (keeper.attention), else null.
+    public string? SessionOf(Guid requestId, string keeper) => store.Launch(requestId) is { Keeper: { } named, Session: { } session } && named == keeper ? session : null;
+
+    // Whether the session's input is still inbox-owned: not once it ended or moved back to the console (keeper.session's session-released).
+    public bool Owns(string session) => store.OwnerOf(session) == InputOwner.Inbox;
+
     // Headless ask_user Q3 (keeper.question): whether this keeper is the one registered for the request, with this session named and still
     // inbox-owned, so only it says what its session asks.
     public bool Keeps(Guid requestId, string keeper, string session) =>

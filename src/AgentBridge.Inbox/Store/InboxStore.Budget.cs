@@ -79,7 +79,7 @@ public sealed partial class InboxStore
             coalesce(sum(max(0, $0 - p)), 0), coalesce(sum(max(0, $1 - m)), 0),
             (SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()),
             (SELECT freelist_count * page_size FROM pragma_freelist_count(), pragma_page_size()), coalesce(sum(max(0, $2 - d)), 0),
-            (SELECT coalesce(sum(($4 - revision) * $5), 0) FROM receipts WHERE state IN ({Live})),
+            (SELECT coalesce(sum(($4 - revision) * $5), 0) FROM receipts WHERE {LiveRow("")}),
             $6 + (SELECT coalesce(sum((o.payload_bytes + 4091) / 4092 * 4096 + $7 + r.revision * $5), 0) FROM operations o JOIN receipts r ON r.op = o.id)
             FROM (SELECT
             sum(CASE WHEN o.verb = 3 AND r.acked = 0 THEN o.payload_bytes ELSE 0 END) p, sum(CASE WHEN o.verb IN (2, 3) THEN max(o.meta_bytes, $8) ELSE 0 END) m,
@@ -161,8 +161,8 @@ public sealed partial class InboxStore
         var (answer, progress) = (f.Verb == Verb.Answer, f.Verb is Verb.Answer or Verb.CancelTurn);
         // A settled ordinary row is a tombstone: it stays charged to the host (Measure) until GC, but not to its session's quota, or a
         // session no one acks for wedges for good after its lifetime's worth of mail (78 at the worst-case row charge). An acked row leaves it too.
-        var (ordinary, sameVerb, bytes, answerPayload, progressMeta, live, paged, liveProgressMeta) = Rows($"SELECT coalesce(sum(r.acked = 0 AND o.verb NOT IN (2, 3) AND r.state IN ({Live})), 0)," +
-            " coalesce(sum(r.acked = 0 AND o.verb = $1), 0), coalesce(sum(CASE WHEN r.acked = 0 AND (o.verb IN (2, 3) OR r.state IN (" + Live + ")) THEN o.payload_bytes + o.meta_bytes END), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb = 3 THEN o.payload_bytes END), 0)," +
+        var (ordinary, sameVerb, bytes, answerPayload, progressMeta, live, paged, liveProgressMeta) = Rows($"SELECT coalesce(sum(r.acked = 0 AND o.verb NOT IN (2, 3) AND {LiveRow()}), 0)," +
+            " coalesce(sum(r.acked = 0 AND o.verb = $1), 0), coalesce(sum(CASE WHEN r.acked = 0 AND (o.verb IN (2, 3) OR " + LiveRow() + ") THEN o.payload_bytes + o.meta_bytes END), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb = 3 THEN o.payload_bytes END), 0)," +
             " coalesce(sum(CASE WHEN o.verb IN (2, 3) THEN o.meta_bytes END), 0), coalesce(sum(r.acked = 0), 0), coalesce(sum(CASE WHEN o.verb IN (2, 3)" +
             " THEN (o.payload_bytes + 4091) / 4092 * 4096 + $2 END), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb IN (2, 3) THEN o.meta_bytes END), 0) FROM operations o JOIN receipts r" +
             " ON r.op = o.id WHERE o.session = $0", r => (r.GetInt64(0), r.GetInt64(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), r.GetInt64(5),
