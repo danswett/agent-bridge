@@ -39,7 +39,7 @@ public sealed partial class SessionDriver
         lock (gate)
         {
             var attributed = AttributePrompts(read, time.GetUtcNow(), discarded);
-            Observe(full, time.GetUtcNow(), arm, prompt, prompts);
+            Observe(full, time.GetUtcNow(), arm, prompt, prompts, discarded);
             return (attributed, ShownLocked(), promptTurn is { } turn && promptAttributions.TryGetValue(turn, out var from) ? from : PromptSender);
         }
     }

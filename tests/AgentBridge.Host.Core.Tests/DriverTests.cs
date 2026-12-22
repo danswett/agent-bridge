@@ -667,6 +667,20 @@ public class DriverTests
         Assert.Equal("t", Assert.Single(driver.AttributePrompts([new("t", "same", null)], Fixture.T0)).Turn);
     }
 
+    // Discarded prompt evidence may hide the person's prompt in the arm's own words: the legacy arm claims it no more than the queue does.
+    [Fact]
+    public void Discarded_prompt_evidence_keeps_the_legacy_arm_from_claiming_the_prompt()
+    {
+        var drivers = new SessionDrivers();
+        var driver = drivers.For(Id);
+        driver.Observe(At(1, SessionStatus.Idle, "first"), Fixture.T0, drivers.Arm);
+        driver.ArmAgent(Fixture.T0, Principal, "continue", "agent");
+        var observed = driver.ObservePrompts(At(2, SessionStatus.Working, "continue"), new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Fixture.T0), drivers.Arm, null, 2, null,
+            [new("t2", "continue", null)], discarded: true);
+        Assert.False(observed.Sender.IsAgent);
+        Assert.False(driver.PromptSender.IsAgent);
+    }
+
     [Theory]
     [InlineData("\" \"")]
     [InlineData("""[{"type":"text","text":" "}]""")]

@@ -302,7 +302,9 @@ public sealed partial class SessionDriver
     public Saved Save() { lock (gate) { return new Saved(driver, principal, pendingAt, expected, wordsToCome, armedLabel, expectedSend); } }
 
     // onlyAt: put back only while the arm of that generation is still waiting for its prompt; one that was
-    // spent, or replaced by a later arm, is left as it is.
+    // spent, or replaced by a later arm, is left as it is. Its own send's words go either way: every caller
+    // restores a send whose words will not reach the agent (LiteDeliver's failed delivery, an untyped doorbell,
+    // an empty Send press), so they must not claim a later prompt.
     public void Restore(Saved saved, long? onlyAt = null, bool notify = true)
     {
         bool changed;
@@ -326,7 +328,7 @@ public sealed partial class SessionDriver
     // prompt: which prompt the session's userMessage is (SessionTracker.PromptKey); without one, its
     // words stand for it.
     // prompts: the transcript's prompt count (SessionTracker.Prompts), where the source knows it.
-    public bool Observe(Session full, DateTimeOffset now, TimeSpan arm, string? prompt = null, int? prompts = null)
+    public bool Observe(Session full, DateTimeOffset now, TimeSpan arm, string? prompt = null, int? prompts = null, bool discarded = false)
     {
         // A turn is a prompt started: TurnCount counts those whose turn has finished, one fewer
         // while one is in progress, so an agent's turn ending is no new turn. The count alone: its
@@ -384,8 +386,9 @@ public sealed partial class SessionDriver
             }
             // The agent's turn's own text: the first message it brings that is new.
             // More than one prompt since the last look (an agent's and the person's in one read), or
-            // another after the one awaited began: which is the arm's cannot be told, so neither is.
-            if (added > 1 || (waited && added > 0)) { awaitingAgentPrompt = false; }
+            // another after the one awaited began: which is the arm's cannot be told, so neither is. Nor when prompt evidence was
+            // discarded: the person's prompt in the arm's own words may be among the lost.
+            if (added > 1 || (waited && added > 0) || discarded) { awaitingAgentPrompt = false; }
             var said = Prompt(full, prompt);
             if (awaitingAgentPrompt && said is not null && said != lastMessage && Sent(full))
             {
