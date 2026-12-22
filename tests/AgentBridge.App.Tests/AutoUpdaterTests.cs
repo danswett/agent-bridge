@@ -354,6 +354,69 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await update;
     }
 
+    // #8992: the minute tick is the updater's own clock (a TimeProvider timer posted to the UI), not a XAML DispatcherTimer, which
+    // stopped for hours after a layout cycle the app survived. Each minute ticks, a due check runs, and once stopped nothing more does.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task The_minute_tick_is_the_updaters_own_clock_and_stops_when_asked()
+    {
+        await StartOldHostAsync();
+        await QuietTicksAsync(1);
+        var checks = updater.Checks;
+        auto.StartClock();
+        auto.StartClock();
+        time.Advance(AutoUpdater.CheckEvery);
+        await Wait.UntilAsync(() => updater.Checks > checks, "the clock's tick to check");
+
+        auto.StopClock();
+        await Task.Delay(200);
+        checks = updater.Checks;
+        time.Advance(AutoUpdater.CheckEvery + AutoUpdater.TickEvery);
+        await Task.Delay(200);
+        Assert.Equal(checks, updater.Checks);
+    }
+
+    // Copilot on b8af3b3c: disposing the timer does not retract a tick already posted to a busy UI thread, so Quit's
+    // StopClock must also void that tick, or it runs a check while Quit tears the app down.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_minute_tick_posted_before_StopClock_does_nothing_when_it_runs()
+    {
+        var posted = new List<Action>();
+        updaterUi = new Recording(posted);
+        await StartOldHostAsync();
+        await auto.TickAsync();
+        var checks = updater.Checks;
+        auto.StartClock();
+        time.Advance(AutoUpdater.CheckEvery);
+        Assert.NotEmpty(posted);
+
+        auto.StopClock();
+        foreach (var tick in posted.ToArray()) { tick(); }
+        await Task.Delay(200);
+        Assert.Equal(checks, updater.Checks);
+    }
+
+    // The same for the settle timer's tick: one posted before Quit stops the clock installs nothing.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_settled_gaps_tick_posted_before_StopClock_installs_nothing()
+    {
+        InstallBetweenTurns();
+        var posted = new List<Action>();
+        updaterUi = new Recording(posted);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Idle));
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.SettleFor);
+        var tick = Assert.Single(posted);
+
+        auto.StopClock();
+        tick();
+        // The install of the control (no StopClock) lands well inside this.
+        await Task.Delay(3000);
+        Assert.False(updater.Applied);
+    }
+
     // A press of Restart to update claims the install while the tick is still looking: the tick's host restart, which
     // follows its look, does not go ahead over that claim (and goes ahead once the claim is gone).
     [Fact]
@@ -4203,7 +4266,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             : Task.FromResult<IClientChannel>(channel = new() { Finishing = boundary < 2 })), InlineDispatcher.Instance)
         { Subscribes = false, RetryDelay = TimeSpan.FromMilliseconds(100) };
         connection.Start();
-        await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+        await Reached(connection.WhenConnectedAsync(), "the fake trusted link connected");
         connection.Sessions.BeginSnapshot();
         connection.Sessions.Upsert(Make.Session("s1", SessionStatus.Working));
         connection.Sessions.EndSnapshot();
@@ -4212,8 +4275,15 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var status = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
+        // Event-driven: held until the finally releases it. Its deadlock guard is Wait's own watchdog (6 x Patience, 60 s of wall
+        // time), so a stall that the test's pause-counted waits ride out does not trip it, and a real hang fails clearly.
         auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time,
-            preflight: _ => { entered.TrySetResult(); Assert.True(release.Wait(FakeHost.Patience)); return null; });
+            preflight: _ =>
+            {
+                entered.TrySetResult();
+                Assert.True(release.Wait(FakeHost.Patience * Wait.Watchdog), $"the preflight hold was never released: {string.Join(" | ", log)}");
+                return null;
+            });
         if (boundary == 1) { channel.ReadStatus = () => { entered.TrySetResult(); return status.Task; }; }
         var press = boundary >= 2 ? NowAsync(life: TimeSpan.FromMinutes(1)) : PressAsync();
         try
@@ -4240,7 +4310,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             await Wait.UntilAsync(() => connection.StateDetail == refusal, "permanent denial before another tick");
             blocked = ct => { entered.TrySetResult(); return new TaskCompletionSource<IClientChannel>().Task.WaitAsync(ct); };
             connection.Reconnect();
-            await entered.Task.WaitAsync(FakeHost.Patience);
+            await Reached(entered.Task, "the blocked reconnect began");
             connection.Reconnect();
             await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the denial is masked by reconnect");
             await auto.TickAsync();
@@ -4252,7 +4322,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         {
             refusal = null;
             connection.Reconnect();
-            await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+            await Reached(connection.WhenConnectedAsync(), "the fake trusted link connected");
             if (boundary < 2) { await auto.TickAsync(); }
             refusal = "the host refused this account";
             connection.Reconnect();
@@ -4261,6 +4331,14 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         }
         Assert.Null(prefs.UpdateInstallAsked);
         Assert.Equal((UpdateOutcome.Refused, Press), (auto.State.Last!.Outcome, auto.State.Last.Request));
+
+        // Awaits the handoff itself (contributor-workflow.md, Test waits); its deadlock guard is Wait's 60 s watchdog, which
+        // rides out a stalled runner (#8317 saw 11 s) where the old 10 s Patience did not.
+        static async Task Reached(Task task, string what)
+        {
+            try { await task.WaitAsync(FakeHost.Patience * Wait.Watchdog); }
+            catch (TimeoutException) { Assert.Fail($"{what}: not reached within the {(FakeHost.Patience * Wait.Watchdog).TotalSeconds:F0} s watchdog"); }
+        }
     }
 
     Func<string?, Task> RefusableLink()
@@ -5852,6 +5930,42 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(("0.1.0", betweenTurns ? null : Press), (prefs.UpdatedFrom, prefs.UpdateRequest));
     }
 
+    // #9035 (vm0X, 16325 to 16349): the host refused every stop for a delivery, so every try ended silently after the
+    // first hold, and nothing said so. Each hold is logged, and holds refusing every try past their bound are "Needs you".
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_install_held_by_delivery_on_every_try_is_logged_each_time_and_told_as_Needs_you_within_its_bound()
+    {
+        updaterUi = new Recording([]);
+        InstallBetweenTurns();
+        await StartAsync();
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+
+        await TwoIdleTicksAsync();
+        await Wait.UntilAsync(() => auto.State.Waiting?.Contains(AutoUpdater.DeliveryHold) == true, "the install held by delivery");
+        var started = time.GetUtcNow();
+        while (time.GetUtcNow() - started < AutoUpdater.DeliveryHoldAtMost)
+        {
+            var stops = host.Sent(HostOps.Stop).Count;
+            Assert.DoesNotContain("Needs you", auto.State.Waiting ?? "");
+            time.Advance(TimeSpan.FromMinutes(5));
+            await auto.TickAsync();
+            await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count > stops && auto.State.Phase == UpdatePhase.Waiting, "the install held again");
+        }
+
+        Assert.False(updater.Applied);
+        Assert.Single(log, l => l.Contains($"waiting to install 0.2.0: {AutoUpdater.DeliveryHold}"));
+        Assert.Equal(host.Sent(HostOps.Stop).Count - 1, log.Count(l => l.Contains("auto-update: still waiting to install 0.2.0 (held ", StringComparison.Ordinal)));
+        Assert.StartsWith("Needs you: the update to 0.2.0", auto.State.Waiting);
+        Assert.Contains(AutoUpdater.DeliveryHold, auto.State.Waiting);
+
+        // The delivery finishes: the next try installs, and nothing is left to tell.
+        host.StopsWhenAsked();
+        time.Advance(TimeSpan.FromMinutes(5));
+        await auto.TickAsync();
+        await Wait.UntilAsync(() => updater.Applied, "the install after delivery");
+    }
+
     [Theory]
     [InlineData(true, HostStopRequest.DeliveryBusy)]
     [InlineData(false, "the host refused to stop for another reason")]
@@ -6314,23 +6428,32 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     [InlineData("now")]
     [InlineData("press")]
     [InlineData("local")]
+    [InlineData("auto")]
     public async Task Only_a_departed_Update_now_stops_without_a_turn_wait(string kind)
     {
-        prefs = prefs with { AutoUpdate = false };
+        // #2866: an unattended install between turns holds each session as it goes idle too, for a shorter wait.
+        if (kind == "auto") { InstallBetweenTurns(); }
+        else { prefs = prefs with { AutoUpdate = false }; }
         // Restart to update installs what was downloaded; Update now and the press fetch it themselves.
         if (kind == "local") { updater.Ready = "0.2.0"; }
         await StartAsync();
-        Departs(Committed);
+        if (kind != "auto") { Departs(Committed); }
 
         if (kind == "now") { await NowAsync(); }
         else if (kind == "press") { await PressAsync(); }
+        else if (kind == "auto") { await TwoIdleTicksAsync(); }
         else { Assert.Null(await auto.RestartToUpdateAsync(_ => Task.FromResult(true))); }
         await Wait.UntilAsync(() => updater.Applied, "the install", FakeHost.Patience);
 
         var stop = Assert.Single(host.Sent(HostOps.Stop));
         var wait = stop.TryGetProperty("turnWait", out var w) && w.ValueKind == System.Text.Json.JsonValueKind.String ? w.GetString() : null;
         if (kind == "now") { Assert.Null(wait); }
-        else { Assert.Equal(HostStopRequest.PersonTurnWait, TimeSpan.Parse(wait!, System.Globalization.CultureInfo.InvariantCulture)); }
+        else
+        {
+            Assert.NotNull(wait);
+            Assert.Equal(kind == "auto" ? HostStopRequest.AutoTurnWait : HostStopRequest.PersonTurnWait,
+                TimeSpan.Parse(wait, System.Globalization.CultureInfo.InvariantCulture));
+        }
         if (kind == "now") { Assert.Equal([Press], Departed()); }
         else { Assert.Empty(Departed()); }
     }
