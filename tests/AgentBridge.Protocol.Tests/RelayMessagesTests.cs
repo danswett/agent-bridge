@@ -33,6 +33,8 @@ public class RelayMessagesTests
     [InlineData("\"delivered-to-host\"", ",\"late\":\"delivered\"", "-", false)]
     [InlineData("\"failed\"", ",\"reason\":\"refused\",\"late\":\"delivered\"", "-", false)]
     [InlineData("\"failed\"", ",\"reason\":\"expired\",\"late\":\"typed\"", "-", false)]
+    [InlineData("\"failed\"", ",\"reason\":\"expired\",\"late\":null", "-", false)]
+    [InlineData("\"queued\"", ",\"late\":null", "-", false)]
     public void Uncertain_and_late_are_read_only_where_they_belong(string state, string fields, string? late, bool uncertain)
     {
         var json = Result(state)[..^1] + fields + "}";
