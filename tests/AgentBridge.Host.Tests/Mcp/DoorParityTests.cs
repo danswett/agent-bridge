@@ -54,7 +54,7 @@ public sealed partial class DoorParityTests
     static readonly string[] CliOnlyVerbs = ["agents claim-seat", "watch", "meter"];
 
     // Every CLI flag that is about the CLI itself, not the op.
-    static readonly HashSet<string> CliPlumbing = ["--json", "--profile"];
+    static readonly HashSet<string> CliPlumbing = ["--json", "--profile", "--help"];
 
     const int Ceiling = 47;
     static readonly HashSet<string> Gaps =
