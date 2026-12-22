@@ -617,6 +617,7 @@ for (const frame of ['baseline', 'change']) {
       $: (id) => elements[id], connection: conn, sentImages: { clear: async () => {} }, setLinked() {},
       hosts: { forget() {} }, fleet: { clear: () => conn.registry.applyGet([]) }, page: { clear() {} },
       reading: { stop() {} }, feedbackDialog: { open: false },
+      roaming: { signedOut: async () => {} },
       accountStore: { clear() { clearing = true; return pending; } },
       notices: { forget: async () => {} }, dropKeptUsage: async () => {}, setTimeout() {},
       location: { pathname: '/', replace() {} },

@@ -111,6 +111,8 @@ export class Relay {
         if (m.device !== this.deviceId) { this.close(4000, 'wrong device'); throw new Error('the relay assigned a different device id'); }
         this.login = m.login;
         this.capabilities = Array.isArray(m.capabilities) ? m.capabilities.filter((c) => typeof c === 'string') : [];
+        // The account's relay id, which account records are sealed to (account-key.md §2).
+        this.account = typeof m.account === 'string' && /^[0-9]{1,20}$/.test(m.account) ? m.account : null;
         this.blobs = m.blobs && Number.isFinite(m.blobs.max) && m.blobs.max > 0 ? { max: m.blobs.max } : null;
         this.feedbackMaxBytes = m.feedback && Number.isSafeInteger(m.feedback.max) && m.feedback.max > 0 ? m.feedback.max : 0;
         ready();

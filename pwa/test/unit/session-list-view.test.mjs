@@ -237,3 +237,45 @@ test('the sessions search keeps a session whose id the query names even when its
     assert.equal(view.matches('h', session), shown, query);
   }
 });
+
+test('the list says when it is quiet again, so a roamed order waits for the pointer to leave (S6p)', () => {
+  const order = new SessionOrder({ storage: { getItem: () => null, setItem() {} } });
+  const container = new Element();
+  const on = {};
+  container.addEventListener = (event, fn) => { on[event] = fn; };
+  const view = new SessionListView(container, { list: () => [], onChange() {} }, { order, awake: () => true, timers: globalThis });
+  let quieted = 0;
+  view.onQuiet = () => { quieted += 1; };
+  assert.equal(view.quiet, true);
+  on.pointerenter({ pointerType: 'mouse' });
+  assert.equal(view.quiet, false);
+  assert.equal(quieted, 0);
+  on.pointerleave({ pointerType: 'mouse' });
+  assert.equal(view.quiet, true);
+  assert.equal(quieted, 1);
+  on.pointerleave({ pointerType: 'mouse' });
+  assert.equal(quieted, 1, 'only a hold that ends says quiet');
+});
+
+test('closing the row menu says quiet, so an order staged while it was open is drawn without another event', () => {
+  const menus = [];
+  const View = vm.runInNewContext(`${source}\nSessionListView`, {
+    h: () => new Element(), SessionCard: Card, RowMenu: class { open = false; constructor() { menus.push(this); } },
+    SessionOrder, RecentOrder, ReadDwell, matchesSessionId, displayName,
+    whileVisible() {}, document, queueMicrotask, AbortController,
+    flip: (_container, mutate) => mutate(), ease() {}, isPageHidden: () => false,
+    setTimeout: (...args) => globalThis.setTimeout(...args),
+    clearTimeout: (handle) => globalThis.clearTimeout(handle),
+  }, { filename: 'views.js' });
+  const order = new SessionOrder({ storage: { getItem: () => null, setItem() {} } });
+  const view = new View(new Element(), { list: () => [], onChange() {} }, { order, awake: () => true, timers: globalThis });
+  let quieted = 0;
+  view.onQuiet = () => { quieted += 1; };
+  const [menu] = menus;
+  menu.open = true;
+  assert.equal(view.quiet, false);
+  menu.open = false;
+  menu.onClose?.();
+  assert.equal(view.quiet, true);
+  assert.equal(quieted, 1);
+});
