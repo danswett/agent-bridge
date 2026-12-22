@@ -499,6 +499,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     IReadOnlyCollection<string> trustDevices = new HashSet<string>(StringComparer.Ordinal);
 
+    // #9076: whether a device is still a person's at this machine as a launch starts (its pin current while pins are on), so a pin
+    // revoked between the yes and the start keeps Claude's Bypass Permissions warning. Unset, every device is.
+    public Func<string, bool>? BypassPerson { get; set; }
+
     // ---- launch.options ----
 
     public async Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => (await OptionsResolvedAsync(cancellationToken)).Options;
@@ -2173,7 +2177,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // #1008: Claude's Bypass Permissions warning goes unasked only when the person said yes to it from their own approved device for this
             // launch (SessionService checked the command); an agent's, a fleet or a pipe launch keeps it for a person at the machine.
             var bypassBy = plan.AllowAll && plan.Launcher.Tuning == "claude" && plan.BypassBy is { } by && by == principal && agentPrincipal is null && !fleet && !restoring
-                && RemoteFolderTrust && TrustDevices.Contains(by) ? by : null;
+                && RemoteFolderTrust && TrustDevices.Contains(by) && BypassPerson?.Invoke(by) != false ? by : null;
             if (bypassBy is not null) { log($"launch {Short(key)}: Claude's Bypass Permissions warning accepted from device {bypassBy[..Math.Min(8, bypassBy.Length)]}"); }
             var args = Launchers.Arguments(plan.Launcher, sessionId, plan.Resume is not null || newId is not null, plan.Model, plan.Effort, plan.Context, plan.AllowAll,
                 extras, plan.Profile, prompt, plan.OneShot, name: plan.Name ?? "", bypassAccepted: bypassBy is not null);

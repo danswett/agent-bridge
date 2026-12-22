@@ -613,6 +613,35 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         Assert.Equal(skipped, args.Contains(Launchers.SkipBypassWarning));
     }
 
+    // #9076 review: a pin revoked after the yes was taken, before the launch starts, keeps the warning for a person at the machine.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task A_person_pin_revoked_before_the_start_keeps_Claudes_Bypass_Permissions_warning(bool revoked, bool skipped)
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        screens.Rows = [" WARNING: Claude Code running in Bypass Permissions mode", "", " ❯ 1. No, exit", "   2. Yes, I accept"];
+        var store = new TrustedPeerStore(Path.Combine(f.Root, "bypass-start"), host.Key.Public, () => host.Relay.AccountId);
+        store.Reset();
+        store.Put(client.Key.Public, TrustedPeerStore.Person, DateTimeOffset.UtcNow.AddHours(1));
+        using var pins = new RemoteAuthorization(true, store);
+        var device = Wire.DeviceId(client.Key.Public);
+        var launcher = Launcher(Config());
+        launcher.RemoteFolderTrust = true;
+        launcher.TrustDevices = [device];
+        launcher.BypassPerson = d => pins.HasRole(d, TrustedPeerStore.Person);
+        if (revoked) { store.Revoke(client.Key.Public); }
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "claude", Workspace = "App", Prompt = "go", Permissions = LaunchProtocol.AllowAll, BypassBy = device };
+
+        var result = await launcher.LaunchAsync(request, device);
+
+        Assert.True(starter.Specs.Count == 1, result.Reason);
+        var args = starter.Specs[0].Arguments;
+        Assert.Contains("--dangerously-skip-permissions", args);
+        Assert.Equal(skipped, args.Contains(Launchers.SkipBypassWarning));
+    }
+
     [Fact]
     public async Task A_Claude_launch_with_no_yes_from_a_device_keeps_its_Bypass_Permissions_warning()
     {
