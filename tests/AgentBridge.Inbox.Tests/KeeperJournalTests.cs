@@ -181,6 +181,36 @@ public sealed class KeeperJournalTests : IDisposable
             runtime.Sends(a.Fields.OperationId), runtime.Sends(b.Fields.OperationId), host.Store.Submission(d.Fields.OperationId)!.State));
     }
 
+    // #8397, both ways across releases. A store an older keeper last opened has no `hold` column: it gains it at version 6 (older keepers
+    // refuse any other), and the submitting row that keeper left is unknown, never taken for unsent. An older keeper's retry of a row leaves
+    // an earlier attempt's mark behind: it names that attempt, so it says nothing of the new one, which may have been written.
+    [Fact]
+    public async Task A_submitting_row_from_an_older_keeper_is_never_taken_for_unsent_and_the_store_stays_version_6()
+    {
+        var (h, _) = Start();
+        var a = E(1);
+        var id = a.Fields.OperationId;
+        using (h)
+        {
+            await h.StartAsync();
+            h.Admit(a);
+            runtime.Next = () => throw new TimeoutException(); // the older keeper's call: begun, its outcome never recorded
+            Assert.True((await h.DispatchAsync(id)).Receipt!.Reconciling);
+        }
+        Sql("ALTER TABLE keeper_submissions DROP COLUMN hold"); // the store as that keeper's release left it
+        var (host, keeper) = Start();
+        using var __ = host;
+        Assert.Equal(((object)6L, (object)1L), (host.Store.Pragma("user_version"), Sql("SELECT count(*) FROM pragma_table_info('keeper_submissions') WHERE name = 'hold'")));
+        await host.StartAsync();
+        Assert.Equal((new KeeperSubmission(1, KeeperState.Submitting, null), new AdapterResult(Outcome.Unknown, Reason: KeeperJournal.Submitting), 1),
+            (host.Store.Submission(id), await keeper.QueryOutcomeAsync(id, default), runtime.Sends(id)));
+
+        Sql("UPDATE keeper_submissions SET hold = 1, state = 2"); // this release held attempt 1 and withdrew it; then the older keeper's own retry of the row:
+        Sql("UPDATE keeper_submissions SET attempt = 2, state = 0, outcome = NULL, native = NULL, reason = NULL WHERE attempt = 2 - 1 AND state = 2");
+        Assert.Equal((new KeeperSubmission(2, KeeperState.Submitting, null), Outcome.Unknown, 1),
+            (host.Store.Submission(id), (await keeper.QueryOutcomeAsync(id, default)).Outcome, runtime.Sends(id)));
+    }
+
     // F2: a v1 store that fits its caps but would not once repriced stays version 1, unopened, and nothing in it is discarded.
     [Fact]
     public async Task A_migration_that_would_exceed_the_metadata_cap_is_refused_and_the_store_stays_version_1()

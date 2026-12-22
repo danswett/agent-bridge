@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBridge.App.Core.FleetView;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -221,6 +222,57 @@ public sealed partial class DemoHost : IAsyncDisposable
         };
     }
 
+    // fleet.list, unpaged, for the Fleet page's pictures: this machine with its sessions (more than a card shows before Show all),
+    // the Build server's two, a machine online with none, and one offline. Called under gate.
+    object Roster(DateTimeOffset now)
+    {
+        static string State(SessionStatus s) => s switch
+        {
+            SessionStatus.Working => "working", SessionStatus.Waiting => "waiting", SessionStatus.Idle => "idle",
+            SessionStatus.Ending => "ending", _ => "errored",
+        };
+        var here = sessions.Values.Select(s => (object)new { machine = MachineId, node = s.Id, state = State(s.Status), name = s.Title, model = s.Model, effort = s.Effort, contextTier = s.Context });
+        object[] there =
+        [
+            new { machine = RemoteId, node = "demo-remote-claude", state = "working", name = "Nightly build", model = "claude-sonnet-4.5" },
+            new { machine = RemoteId, node = "demo-remote-codex", state = "idle", name = "Flaky test triage", model = "gpt-5" },
+        ];
+        return new
+        {
+            machines = new object[]
+            {
+                new { machine = MachineId, state = "online", machineName = MachineName, complete = true },
+                new { machine = RemoteId, state = "online", machineName = "Build server", complete = true },
+                new { machine = "demo-spare", state = "online", machineName = "Spare desktop", complete = true },
+                new { machine = "d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f", state = "offline", machineName = "Travel laptop", complete = false, lastSeen = now.AddDays(-3) },
+            },
+            sessions = here.Concat(there).ToArray(),
+        };
+    }
+
+    // fleet.list {"canRun":true} for the Fleet page's Can run sections: this machine's and the Build server's agents; the spare reports
+    // none, so its section is hidden.
+    object CanRun(DateTimeOffset now) => new
+    {
+        machines = new object[]
+        {
+            new
+            {
+                machine = MachineId, observedAt = now,
+                agents = new object[]
+                {
+                    new { id = "copilot", models = new[] { "claude-sonnet-4.5", "gpt-5", "gpt-5-mini" }, efforts = new[] { "low", "medium", "high" }, contexts = new[] { "default", "long_context" } },
+                    new { id = "claude", models = new[] { "claude-sonnet-4.5", "claude-opus-4.1" }, efforts = Array.Empty<string>(), contexts = Array.Empty<string>() },
+                },
+            },
+            new
+            {
+                machine = RemoteId, observedAt = now,
+                agents = new object[] { new { id = "codex", models = new[] { "gpt-5" }, efforts = new[] { "medium", "high" }, contexts = Array.Empty<string>() } },
+            },
+        },
+    };
+
     Task<object?> HandleAsync(IProtocolChannel ch, string op, JsonElement data)
     {
         var now = DateTimeOffset.UtcNow;
@@ -229,7 +281,7 @@ public sealed partial class DemoHost : IAsyncDisposable
             case Ops.Hello:
                 {
                     var hello = new HelloResult(1, new MachineInfo(MachineId, MachineName, "windows", version, Dev: true, Sessions: Count), remote
-                        ? [Capabilities.SessionsRead, Capabilities.SessionsAnswer, Capabilities.SessionsApprove, Capabilities.SessionsReply, Capabilities.SessionsAttach, Capabilities.SessionsStop, Capabilities.SessionsProgress, UsageProtocol.Capability, LaunchProtocol.Capability, LaunchProtocol.BriefCapability, AuthState.Capability, DiagnosticsProtocol.Capability]
+                        ? [Capabilities.SessionsRead, Capabilities.SessionsAnswer, Capabilities.SessionsApprove, Capabilities.SessionsReply, Capabilities.SessionsAttach, Capabilities.SessionsStop, Capabilities.SessionsProgress, UsageProtocol.Capability, LaunchProtocol.Capability, LaunchProtocol.BriefCapability, AuthState.Capability, DiagnosticsProtocol.Capability, Capabilities.Load]
                         : [Capabilities.SessionsRead, Capabilities.SessionsAnswer, Capabilities.SessionsApprove, Capabilities.SessionsReply, Capabilities.SessionsAttach, Capabilities.SessionsAttachDirect, Capabilities.SessionsStop, Capabilities.SessionsProgress, UsageProtocol.Capability, LaunchProtocol.Capability, LaunchProtocol.BriefCapability, HostOps.Capability, HostOps.AgentReadinessCapability, HostOps.AgentSetupCapability, HostOps.AgentMcpSetupCapability, HostOps.AgentMcpMultiAgentSetupCapability, HostOps.AgentInstallCapability]);
                     // Held for a test: the reply a recovery reads before it subscribes again.
                     if (HoldHello is { } hold) { HoldHello = null; return After(hold.Task, hello); }
@@ -239,8 +291,13 @@ public sealed partial class DemoHost : IAsyncDisposable
                 return Done(Status());
             case DiagnosticsProtocol.Get when remote:
                 return Done(RemoteDiagnostics(now));
+            case FleetLoadWatch.Subscribe or FleetLoadWatch.Unsubscribe when remote:
+                return Done(Load(ch, op));
             case UsageProtocol.Get or UsageProtocol.Subscribe:
                 return Done(remote ? RemoteUsage(now) : Usage(now));
+            case "fleet.list" when !remote:
+                if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("canRun", out _)) { return Done(CanRun(now)); }
+                lock (gate) { return Done(Roster(now)); }
             case Ops.SessionsSubscribe:
                 {
                     List<Session> snapshot;
