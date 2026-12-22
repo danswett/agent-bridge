@@ -13,6 +13,7 @@ public sealed class MergeStepTests : IDisposable
     static readonly string Root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
     readonly string summary = Path.GetTempFileName(), outputs = Path.GetTempFileName();
     readonly List<string> made = [];
+    int recomputes;
 
     public void Dispose() { File.Delete(summary); File.Delete(outputs); }
 
@@ -28,7 +29,7 @@ public sealed class MergeStepTests : IDisposable
 
     // Calls names what gh was asked after the budget, the list and the snapshot; a kind in failing is refused with error.
     (int Exit, string Calls, string Log, string Summary) Run(Action<JsonNode>? change = null, string mainNow = Judged, string failing = "",
-        string error = "GraphQL: refused", string? snapshotMain = Main, int points = 5000, string list = "7\n", string? poster = Poster, string? mainRaw = null)
+        string error = "GraphQL: refused", string? snapshotMain = Main, int points = 5000, string list = "7\n", string? poster = Poster, string? mainRaw = null, string recomputed = Generation)
     {
         var pr = JsonNode.Parse(File.ReadAllText(Path.Combine(Root, "tests", "AgentBridge.Quality.Tests", "Fixtures", "arm-check-clear.json")))!;
         pr["id"] = "PR_x"; pr["mergeStateStatus"] = "CLEAN"; pr["autoMergeRequest"] = null;
@@ -51,7 +52,8 @@ public sealed class MergeStepTests : IDisposable
         File.WriteAllText(summary, "");
         File.WriteAllText(outputs, "");
         using var log = new StringWriter();
-        var exit = MergeStepCommand.Run(["--repository", "o/r", "--repo", Root, "--summary", summary, "--output", outputs], log, Gh);
+        var exit = MergeStepCommand.Run(["--repository", "o/r", "--repo", Root, "--summary", summary, "--output", outputs], log, Gh,
+            (dir, repository) => { Assert.Equal((Root, "o/r"), (dir, repository)); recomputes++; return recomputed.Length == 0 ? null : recomputed; });
         Assert.DoesNotContain(made, m => m.StartsWith("other", StringComparison.Ordinal) || m.Contains("enablePullRequestAutoMerge", StringComparison.Ordinal));
         return (exit, string.Join(' ', made.Select(m => m.Split(' ')[0]).Where(k => k is not ("budget" or "list" or "snapshot"))), log.ToString().ReplaceLineEndings("\n"), File.ReadAllText(summary));
     }
@@ -202,5 +204,41 @@ public sealed class MergeStepTests : IDisposable
         var run = Run(pr => { if (change == "base") pr["baseRefName"] = "lane/layer-1"; else pr["files"]!["nodes"]![0]!["changeType"] = "RENAMED"; }, failing: failing);
 
         Assert.Equal((exit, calls), (run.Exit, run.Calls));
+    }
+
+    // Late carry (Eng Lead, Dec 18): a checkpoint the status poster posted can still name a generation main has left (a late
+    // G1 success over G2). Just before the merge, main's evidence is hashed again; any other generation is "superseded" and
+    // not merged, and a recompute that can't be read fails the run without a merge. It is asked once, after the final read.
+    [Theory]
+    [InlineData("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", 0, "#7 not merged at " + Head + ": superseded: main's evidence now hashes to generation fedcba9876543210, not the checkpoint's 0123456789abcdef\n")]
+    [InlineData("", 1, "::warning::#7 not merged at " + Head + ": main's generation could not be recomputed\n")]
+    public void A_checkpoint_mains_recomputed_evidence_no_longer_hashes_to_never_merges(string recomputed, int exit, string logged)
+    {
+        var run = Run(recomputed: recomputed);
+
+        Assert.Equal((exit, "main", 1), (run.Exit, run.Calls, recomputes));
+        Assert.Contains(logged, run.Log, StringComparison.Ordinal);
+        Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
+        var merged = Run();
+        Assert.Equal((0, "main merge", 2), (merged.Exit, merged.Calls, recomputes));
+    }
+
+    // Fable's handover, "Recomputation": the recompute reads main with the merge job's own GITHUB_TOKEN (MERGE_STEP_READ_TOKEN),
+    // never GH_TOKEN, the App's; with no read token it reads nothing and nothing merges.
+    [Fact]
+    public void The_recompute_reads_only_with_the_jobs_own_token()
+    {
+        var tokens = new List<string?>();
+        (int, string, string) Exec(IReadOnlyList<string> args, string? token) { tokens.Add(token); return (1, "", "HTTP 404: Not Found"); }
+        string? Variable(string name) => name switch { "MERGE_STEP_READ_TOKEN" => "job-token", "GH_TOKEN" => "app-token", _ => null };
+        using var log = new StringWriter();
+
+        Assert.Null(MergeStepCommand.Recompute(Root, "o/r", log, Variable, Exec));
+        Assert.NotEmpty(tokens);
+        Assert.All(tokens, token => Assert.Equal("job-token", token));
+        tokens.Clear();
+        Assert.Null(MergeStepCommand.Recompute(Root, "o/r", log, name => name == "GH_TOKEN" ? "app-token" : null, Exec));
+        Assert.Empty(tokens);
+        Assert.Contains("MERGE_STEP_READ_TOKEN is not set", log.ToString(), StringComparison.Ordinal);
     }
 }

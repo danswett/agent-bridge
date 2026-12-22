@@ -17,6 +17,8 @@ sealed record AppOptions
     public bool ToastActivated { get; init; }
     // #8272: started by a restart for an update, with the token of the drafts that restart saved.
     public string? Relaunched { get; init; }
+    // Started by slots off from the app it replaces (AppHandover), which still holds this profile's lock as it closes.
+    public bool Handover { get; init; }
     // A pretend host inside the app, for trying it without agents and for CI.
     public bool Demo { get; init; }
     // Draw the demo's cards, write what was drawn to this file and exit (CI's smoke test).
@@ -40,6 +42,7 @@ sealed record AppOptions
                 case "--background": o = o with { Background = true }; break;
                 case "--relaunched" when i + 1 < args.Length: o = o with { Relaunched = args[++i] }; break;
                 case "-ToastActivated" or "--toast-activated": o = o with { ToastActivated = true }; break;
+                case AppHandover.Argument: o = o with { Handover = true }; break;
                 case "--demo": o = o with { Demo = true }; break;
                 case "--self-test" when i + 1 < args.Length: o = o with { SelfTest = Path.GetFullPath(args[++i]), Demo = true }; break;
                 case "--self-test-history-scroll" when i + 1 < args.Length: o = o with { SelfTest = Path.GetFullPath(args[++i]), Demo = true, HistoryScrollBudget = true }; break;
