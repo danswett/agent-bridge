@@ -315,8 +315,9 @@ public partial class AgentLiteSenderTests
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var used = DriveInfo.GetDrives().Select(d => char.ToUpperInvariant(d.Name[0])).ToHashSet();
-        var free = Enumerable.Range('D', 23).Select(c => (char)c).First(c => !used.Contains(c));
-        Assert.Contains("cannot tell", LiteAttachments.Refusal($@"{free}:\notes.txt"));
+        // With every letter in use there is no real missing root to try; the seam below still proves the rule.
+        var free = Enumerable.Range('D', 23).Select(c => (char)c).FirstOrDefault(c => !used.Contains(c));
+        if (free != default) { Assert.Contains("cannot tell", LiteAttachments.Refusal($@"{free}:\notes.txt")); }
         Assert.Contains("cannot tell", LiteAttachments.Refusal(@"C:\notes.txt", _ => null));
     }
 
