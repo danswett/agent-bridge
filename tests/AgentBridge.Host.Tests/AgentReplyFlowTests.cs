@@ -1781,15 +1781,17 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Empty(console.Plans);
     }
 
+    // An attachment id no upload ever had: Claim itself fails, and a Claude target has no other file check to refuse it first.
     [Fact]
     public async Task A_claim_failure_is_an_attachment_failure()
     {
-        console.Rows = CodexIdle();
+        console.Rows = ClaudeIdle();
 
-        var result = await ReplyAsync(CodexId, "read this", Upload("# plan\n"u8.ToArray(), "plan.md"));
+        var result = await ReplyAsync(ClaudeId, "read this", Guid.NewGuid().ToString());
 
         Assert.Equal(AnswerOutcome.Refused, result.Outcome);
         Assert.True(result.AttachmentFailed);
+        Assert.Empty(console.Plans);
     }
 
     [Fact]

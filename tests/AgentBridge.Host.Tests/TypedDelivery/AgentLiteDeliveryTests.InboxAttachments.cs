@@ -207,6 +207,20 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.Equal(LiteKind.Pending, text.Outcome);
     }
 
+    // #8710 review: a lane already inside Offer reads directs in its Current fence. A direct claim it refuses must never show there, or
+    // the lane journals authorityChanged, the direct then sees the binding and yields too, and that request is never delivered.
+    [Fact]
+    public void A_direct_claim_the_lane_refuses_is_never_seen_by_the_lane()
+    {
+        var deliver = new Fixture().Build();
+        var request = Guid.NewGuid();
+        Assert.True(deliver.ClaimLane(request));
+
+        Assert.False(deliver.ClaimDirect(request, new object()));
+
+        Assert.False(deliver.DirectHeld(request));
+    }
+
     // The other order, which the reservation leaves only a moment for: once the lane binds the request, the direct send's last fence is false.
     [Fact]
     public async Task A_direct_sends_last_fence_fails_once_the_lane_binds_its_request()
