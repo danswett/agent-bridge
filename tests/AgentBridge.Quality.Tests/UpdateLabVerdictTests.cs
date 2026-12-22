@@ -161,6 +161,25 @@ public sealed class UpdateLabVerdictTests
     }
 
     [Theory]
+    [InlineData("invalid", "record", 1, false, "lab not run (invalid: the candidate was not judged)")]
+    [InlineData("invalid", "gate", 1, false, "lab not run (invalid: the candidate was not judged)")]
+    [InlineData("invalid", "record", 2, true, "lab not run twice (invalid again on a fresh runner: the candidate was not judged)")]
+    [InlineData("invalid", "gate", 2, true, "lab not run twice (invalid again on a fresh runner): not judged, so not blocked, and not a pass")]
+    [InlineData("pass", "gate", 1, true, "pass")]
+    [InlineData("pass", "gate", 2, true, "pass")]
+    [InlineData("fail", "gate", 1, true, "fail: this candidate is blocked")]
+    [InlineData("fail", "gate", 2, true, "fail: this candidate is blocked")]
+    [InlineData("fail", "record", 2, true, "fail (recorded only: the lab is not gating)")]
+    public void Only_an_invalid_first_attempt_is_not_final_and_invalid_twice_is_said_in_its_own_words(string verdict, string mode, int attempt, bool final, string headline)
+    {
+        Assert.Equal(2, UpdateLabVerdict.Attempts);
+        Assert.Equal(final, UpdateLabVerdict.Final(verdict, attempt));
+        Assert.Equal(headline, UpdateLabVerdict.Headline(verdict, mode, attempt));
+        // Which attempt it was never changes whether the job fails: only a fail under gate does.
+        Assert.Equal(verdict == "fail" && mode == "gate" ? 1 : 0, UpdateLabVerdict.ExitCode(verdict, mode));
+    }
+
+    [Theory]
     [InlineData("off")]
     [InlineData("")]
     [InlineData("Gate")]

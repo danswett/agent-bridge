@@ -11,29 +11,37 @@ namespace AgentBridge.Quality;
 internal static class UpdateLabVerdictCommand
 {
     internal const string Usage = """
-          update-lab-verdict --run FILE --samples FILE --mode record|gate --out FILE [--limit-ms 5000] [--summary FILE]
+          update-lab-verdict --run FILE --samples FILE --mode record|gate --out FILE [--limit-ms 5000] [--summary FILE] [--attempt 1|2]
               The update lab's verdict: pass, fail or invalid, from the harness's run record and the
               outside probe's readings, written to --out and appended to --summary. Exits 1 only for a fail
-              under gate; an invalid run is reported as "lab not run" and never fails the job.
+              under gate; an invalid run is reported as "lab not run" and never fails the job. --attempt 2 is
+              the retry of an invalid run on a fresh runner: invalid again is "lab not run twice", a warning.
         """;
 
     [QualityCommand("update-lab-verdict", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output)
     {
-        var options = UpdateLabProbe.Options("update-lab-verdict", args, ["run", "samples", "mode", "out"], ["limit-ms", "summary"]);
+        var options = UpdateLabProbe.Options("update-lab-verdict", args, ["run", "samples", "mode", "out"], ["limit-ms", "summary", "attempt"]);
         var mode = options["mode"];
         _ = UpdateLabVerdict.ExitCode(UpdateLabVerdict.Pass, mode);
         var limit = UpdateLabProbe.Number(options, "limit-ms", (int)UpdateLabVerdict.LimitMs);
+        var attempt = options.GetValueOrDefault("attempt", "1") is "1" or "2" ? options.GetValueOrDefault("attempt", "1")[0] - '0'
+            : throw new ArgumentException("--attempt must be 1 or 2.");
         var result = Judge(options["run"], options["samples"], limit, out var record);
-        var headline = UpdateLabVerdict.Headline(result.Verdict, mode);
+        var headline = UpdateLabVerdict.Headline(result.Verdict, mode, attempt);
+        var final = UpdateLabVerdict.Final(result.Verdict, attempt);
         File.WriteAllText(options["out"], JsonSerializer.Serialize(new
         {
-            schemaVersion = 1, verdict = result.Verdict, headline, mode, limitMs = limit, reasons = result.Reasons,
+            schemaVersion = 1, verdict = result.Verdict, headline, mode, attempt, final, limitMs = limit, reasons = result.Reasons,
             samples = result.Samples, longestSpacingMs = result.LongestSpacingMs, updates = result.Updates, run = record,
         }, new JsonSerializerOptions(UpdateLabProbe.Json) { WriteIndented = true }));
-        var summary = Summary(result, headline, limit, record);
+        var summary = Summary(result, headline, limit, record) + (final ? attempt > 1 ? "This is the retry on a fresh runner: its verdict is the final one.\n" : ""
+            : "Not final: the lab is run once more on a fresh runner, and that run's verdict is the final one.\n");
         output.Write(summary);
         if (options.TryGetValue("summary", out var path)) File.AppendAllText(path, summary);
+        // Seen on the run's own page, where a green job would otherwise say nothing: the candidate was not judged.
+        if (final && result.Verdict == UpdateLabVerdict.Invalid)
+            output.WriteLine("::warning title=Update lab not run twice::The update lab was invalid on two fresh runners, so this candidate was not judged. It is not blocked and it has not passed.");
         return UpdateLabVerdict.ExitCode(result.Verdict, mode);
     }
 
