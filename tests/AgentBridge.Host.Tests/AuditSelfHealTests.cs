@@ -32,6 +32,22 @@ public sealed class AuditSelfHealTests : IDisposable
         File.WriteAllBytes(Head, checkpoint);
     }
 
+    // #9336 b: a reader's snapshot proves the suffix past a lagging head from the bytes it captured, not from a day a writer
+    // rewrote on disk since.
+    [Fact]
+    public void A_lagging_head_heals_from_the_snapshot_after_its_day_is_rewritten_on_disk()
+    {
+        Assert.True(Append());
+        LoseHeadWrites(() => Assert.True(Append()));
+        var day = Newest();
+        using var snapshot = AuditSnapshot.Capture(Folder, shared: null);
+        var first = File.ReadLines(day).First() + "\n";
+        // The snapshot's open handle outlives a rename (Windows refuses to replace it in place).
+        File.Move(day, Path.Combine(profile, "retired.jsonl"));
+        File.WriteAllText(day, first);
+        Assert.Equal("none", AgentAuditLog.Within(snapshot, Fault));
+    }
+
     [Theory]
     [InlineData(false), InlineData(true)]
     public void A_clean_head_behind_complete_chained_lines_heals_and_the_next_append_stores_none(bool nextDay)

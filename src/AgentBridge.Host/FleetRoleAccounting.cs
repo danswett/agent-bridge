@@ -109,7 +109,7 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
             var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
             if (!OperatingSystem.IsWindows()) { options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite; }
             using var held = new FileStream(PathFor("lock"), options);
-            if (!audit.Bootstrap() || !audit.Verify().Intact || !audit.Verify(launch: true).Intact) { throw new IOException("audit unavailable"); }
+            if (!audit.Bootstrap() || !audit.ActionVerified()) { throw new IOException("audit unavailable"); }
             var now = clock.GetUtcNow();
             var state = Load(now);
             if (now < state.ObservedAt) { return new("clock"); }
@@ -124,7 +124,7 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
             if (!audit.Append(new("local", row.Request.ToString("D"), row.Principal, row.Chain,
                 "fleet.role.accounting", Hash(bytes), result.Problem == "none" ? row.State : result.Problem)
                 { RoleAuthorization = new(LaunchProtocol.Launch, row.CallerRole, "unknown", row.Role,
-                    row.Target?.Session, null, null) }) || !audit.Verify().Intact || !audit.Verify(launch: true).Intact)
+                    row.Target?.Session, null, null) }) || !audit.ActionVerified())
             { throw new IOException("accounting audit unavailable"); }
             Step?.Invoke(2);
             File.Move(PathFor("pending"), PathFor("bin"), overwrite: true);
