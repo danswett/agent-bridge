@@ -804,6 +804,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         if (sub) { return; }
         Asked[] orphaned;
+        RuntimeTurn? stale = null;
         lock (gate)
         {
             if (sessionId is null || Text(p, "sessionId") != sessionId || lost || writing is not null || current is not null) { return; }
@@ -818,10 +819,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 case "assistant.idle" when runtime is { } r:
                     var aborted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("aborted", out var a) && a.ValueKind == JsonValueKind.True;
                     orphaned = EndRuntimeUnderGate(r, aborted || r.Cancelled);
+                    stale = r.Cancelled ? r : null;
                     break;
                 default: return;
             }
         }
+        // Q2 P1: a cancel still waiting for the transport is session-scoped and would abort whatever turn follows; drop it.
+        stale?.Write.Cancel();
         Settle(orphaned);
     }
     Asked[] EndRuntimeUnderGate(RuntimeTurn r, bool aborted)
