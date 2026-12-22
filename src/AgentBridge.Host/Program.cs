@@ -284,7 +284,8 @@ switch (command)
         {
             await using var source = new SessionSource(options);
             await source.RefreshAsync();
-            Console.WriteLine(JsonSerializer.Serialize(new SessionList(source.Snapshot(), source.Revision, null, source.Held), pretty));
+            // A debug dump: question.input (sensitive) is never in it, whoever runs it.
+            Console.WriteLine(JsonSerializer.Serialize(SensitiveFields.ForOthers(new SessionList(source.Snapshot(), source.Revision, null, source.Held)), pretty));
             return 0;
         }
     case "get" when arguments.Count > 1:
@@ -292,7 +293,7 @@ switch (command)
             await using var source = new SessionSource(options);
             await source.RefreshAsync();
             var session = source.Get(arguments[1]);
-            Console.WriteLine(session is null ? "{\"missing\":true}" : JsonSerializer.Serialize(session, pretty));
+            Console.WriteLine(session is null ? "{\"missing\":true}" : JsonSerializer.Serialize(SensitiveFields.ForOthers(session), pretty));
             if (session is null) { Console.Error.WriteLine("agent-bridge-host get: session not found."); }
             return session is null ? 1 : 0;
         }
@@ -334,8 +335,10 @@ switch (command)
             var json = Flag("--json");
             try
             {
-                await foreach (var ev in subscription.Events.ReadAllAsync(stop.Token))
+                await foreach (var raw in subscription.Events.ReadAllAsync(stop.Token))
                 {
+                    // A debug stream, as `sessions` and `get`: question.input (sensitive) is never in it, whoever runs it.
+                    var ev = raw.Data is Session session ? raw with { Data = SensitiveFields.ForOthers(session) } : raw;
                     Console.WriteLine(json ? JsonSerializer.Serialize(new { ev = ev.Name, data = ev.Data }, ProtocolJson.Options) : SessionCommands.Describe(ev));
                 }
             }
@@ -1380,7 +1383,7 @@ async Task<int> ServeAsync(HostHandover handover)
             var (current, problem) = HostSettings.Load(identity.Folder);
             var offered = await launcher.NewLaunchOptionsAsync(ct);
             var (agent, workspace) = FleetAutoLaunch.Admits(query, offered, launcher.Available, current.Agents);
-            var eligible = problem is null && !current.SectionProblems.Any() && !current.ReadOnly
+            var eligible = problem is null && !current.LaunchProblemsBlocking.Any() && !current.ReadOnly
                 && current.Launch.Enabled && current.Agents.Enabled && current.Agents.LaunchEnabled
                 && grantCredentials.FleetGrant.Disk.Refusal() is null && agent;
             var device = Wire.DeviceId(identity.Key.Public);
@@ -1476,18 +1479,23 @@ async Task<int> ServeAsync(HostHandover handover)
     }
     // Only now: a host stopped while starting, whose pipe the app could not reach, must start no
     // usage probe it would cut short on its way out, past the app's probe hold (#238 review).
-    usageMonitor?.Start();
-    await using var reaper = AgentBridge.Host.Reaping.SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token,
-        credentials: agentCredentials, profile: profile);
-    reaper.ReadStopIntents = () => AgentBridge.Host.Reaping.SessionReaperStopIntents.Read(agentAudit, Log);
-    reaper.Start();
-    await using var rosterSnapshotJob = new AgentBridge.Host.Fleet.RosterSnapshotJob(identity.Folder, fleetRoster, () =>
+    // One VM (#8602): timed, and started only while the host is not stopping.
+    var tail = new HostStartupTail(stop.Token, Log);
+    tail.Run("usage", () => usageMonitor?.Start());
+    await using var reaper = tail.Make("reaper", () => AgentBridge.Host.Reaping.SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token,
+        credentials: agentCredentials, profile: profile));
+    if (reaper is not null)
+    {
+        reaper.ReadStopIntents = () => AgentBridge.Host.Reaping.SessionReaperStopIntents.Read(agentAudit, Log);
+        tail.Run("reaper start", reaper.Start);
+    }
+    await using var rosterSnapshotJob = tail.Make("roster job", () => new AgentBridge.Host.Fleet.RosterSnapshotJob(identity.Folder, fleetRoster, () =>
     {
         var (settings, problem) = HostSettings.Load(identity.Folder);
         if (problem is not null) { throw new InvalidDataException("host config unavailable"); }
         return settings.FleetRosterSnapshot;
-    }, Log, stopping: stop.Token);
-    rosterSnapshotJob.Start();
+    }, Log, stopping: stop.Token));
+    if (rosterSnapshotJob is not null) { tail.Run("roster snapshot", rosterSnapshotJob.Start); }
     var hostVersion = HostVersion();
     diagnosticsJournal.Record(JournalEvents.HostStarted(hostVersion));
     var backoff = new ReconnectBackoff();
@@ -1500,7 +1508,7 @@ async Task<int> ServeAsync(HostHandover handover)
     Exception? stoppedBy = null;
     startGate.Serving();
     // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
-    if (local is not null) { launcher.ResumeSuspended(stop.Token); }
+    if (local is not null) { tail.Run("resume suspended", () => launcher.ResumeSuspended(stop.Token)); }
     void ResumeAfter(IReadOnlyList<AgentBridge.Inbox.Launch.KeeperProcess> ended) => _ = Task.Run(async () =>
     {
         try { await headless.KeepersEndedAsync(ended, stop.Token); }
@@ -1517,7 +1525,8 @@ async Task<int> ServeAsync(HostHandover handover)
         resume.Dispose();
         return null;
     };
-    lanePump?.Start();
+    tail.Run("lane pump", () => lanePump?.Start());
+    tail.Done();
     // The try covers the loop below; its body is left at its old indent so this stays a small diff.
     try
     {
@@ -1754,8 +1763,8 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         MachineName = machineName,
         CoordinatorRoles = () => HostSettings.CurrentAgents(serveFolder!).Policy.ResumeRoles,
         // Unreadable settings exclude: an agent's resume is held to the person's workspace exclusions (owner, Dec 15).
-        AgentExcludedWorkspace = label => HostSettings.Load(serveFolder!) is var (s, p) && (p is not null || s.SectionProblems.Any() || s.Agents.ExcludedWorkspaces.Contains(label)),
-        AgentLaunchOn = () => HostSettings.CurrentAgents(serveFolder!) is { Problem: null, Policy: { Enabled: true, LaunchEnabled: true } },
+        AgentExcludedWorkspace = label => HostSettings.Load(serveFolder!) is var (s, p) && (p is not null || s.LaunchProblemsBlocking.Any() || s.Agents.ExcludedWorkspaces.Contains(label)),
+        AgentLaunchOn = () => HostSettings.CurrentLaunchAgents(serveFolder!) is { Problem: null, Policy: { Enabled: true, LaunchEnabled: true } },
         AgentsOn = () => HostSettings.CurrentAgents(serveFolder!) is { Problem: null, Policy.Enabled: true },
         InputOwnership = owners,
         CopilotHome = options.CopilotHome,

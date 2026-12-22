@@ -544,7 +544,10 @@ only `page: {"cursor": "<next>"}`: supplying `size` again is refused. The existi
 and content projection, so insertions/removals between pages neither skip nor
 repeat rows; a new first request sees the new roster. Byte limits can yield fewer
 than the requested rows. Existing account, freshness and revocation fences remain.
-Aggregate caching and lossless publisher sharding are separate cuts.
+Lossless publisher sharding is a separate cut. Aggregate caching (#5704): a
+machine's `sessionsByState` is cached per published machine snapshot and kept
+until the roster republishes it or the clock crosses the next observation edge
+(observed, expiry or freshness window), so a call between changes rescans nothing.
 
 The current name-index cut keeps host-local reverse keys with committed name writes,
 and probes only matching session IDs for liveness. Saved labels remain available
