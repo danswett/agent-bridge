@@ -17,17 +17,24 @@ internal sealed class SystemNotices(LaneComposition lane, ISessionSource source,
 
     internal SystemNotice Notify(string session, string key, string text)
     {
-        if (session is null || !SessionId.IsMatch(session) || string.IsNullOrEmpty(key) || text is null)
+        if (session is null || !SessionId.IsMatch(session) || string.IsNullOrEmpty(key) || text is null || Normalized(text) is not { } body)
         { return SystemNotice.Unavailable("invalidNotice"); }
         if (source.ProcessOf(session) is not { } process)
         { return source.Held is not null ? SystemNotice.Unavailable(LiteCodes.SessionResolutionIncomplete) : new(SystemNoticeOutcome.Ended); }
         // A process whose start cannot be read may still be running: never Ended on that.
         if (process is not { Id: > 0, StartedAt: not null }) { return SystemNotice.Unavailable("incarnationUnknown"); }
         if (account() is not { Length: > 0 } signedIn) { return SystemNotice.Unavailable("signedOut"); }
-        var item = new DeliveryQueueItem(Guid.Empty, session, session, Host, DeliveryEnvelope.NormalizeBody(text), signedIn, process, time.GetUtcNow());
+        var item = new DeliveryQueueItem(Guid.Empty, session, session, Host, body, signedIn, process, time.GetUtcNow());
         try { return lane.Notify(item, key); }
         // A write that failed partway may have filed it; a retry of the same notice answers Known if so.
         catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException or InvalidDataException or CryptographicException)
         { return SystemNotice.Unavailable("uncertain"); }
+    }
+
+    // Text with an unpaired surrogate cannot be normalized (String.Normalize throws ArgumentException): an invalid notice, not a throw.
+    static string? Normalized(string text)
+    {
+        try { return DeliveryEnvelope.NormalizeBody(text); }
+        catch (ArgumentException) { return null; }
     }
 }

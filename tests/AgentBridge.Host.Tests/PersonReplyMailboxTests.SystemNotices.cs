@@ -57,4 +57,14 @@ public sealed partial class PersonReplyMailboxTests
         Assert.Equal(SystemNotice.Unavailable("invalidNotice"), Notices().Notify("not a session", "k", "notice"));
         Assert.Empty(Mail());
     }
+
+    // #7375 review (HWpS8): text that cannot be normalized (an unpaired surrogate) is the documented invalidNotice, not a throw.
+    [Fact]
+    public void A_notice_whose_text_cannot_be_normalized_is_invalid_and_files_nothing()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Assert.Equal(SystemNotice.Unavailable("invalidNotice"), Notices().Notify(S, "k", "half \uD800 a pair"));
+        Assert.Empty(Mail());
+        Assert.Equal(SystemNoticeOutcome.Filed, Notices().Notify(S, "k", "notice").Outcome);
+    }
 }
