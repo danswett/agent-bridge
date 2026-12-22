@@ -8,6 +8,20 @@ namespace AgentBridge.App.Core;
 // as an unasked install holds (AutoUpdater.PolicyHold). A person's confirmed exception for one machine is a later slice.
 public static class AdmissionGates
 {
+    // Two failed activations of one release durably block further activation of it (section 5 step 7, U5): never
+    // last-healthy recovery, which is no activation. A journal whose history was lost counts as one failure for every
+    // release, so one more failure locks a release out rather than forgetting, without holding every update for good. A
+    // journal that is there but cannot be read yet may record two failures, so it refuses until it can be read.
+    public static string? Lockout(string root, string release)
+    {
+        try
+        {
+            var (failed, lost) = ObserverRecovery.FailuresOf(root, release);
+            return failed + (lost ? 1 : 0) >= 2 ? "release-failed-twice" : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return "failure-journal-unreadable"; }
+    }
+
     // The trigger's eligibility: an explicit trigger is never held by the install window or the person's hold (as the app
     // never holds a press); one the window started is admitted only while that window is open and nothing is held, so a
     // window that closed or a hold set while it waited refuses it. Settings that cannot be read, or an unknown trigger,

@@ -149,5 +149,57 @@ public sealed class AdmissionGatesTests
     [Fact]
     public void The_observer_reads_the_profiles_app_settings() =>
         Assert.Equal(Path.Combine(Path.GetTempPath(), "app", "work-settings.json"), AgentBridge.HostLauncher.ObserverMode.SettingsOf(Path.Combine(Path.GetTempPath(), "work"), "work"));
+
+    // Two failed activations of one release lock it out; a lost history counts as one; another release's failures do not.
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("0.2.0", null)]
+    [InlineData("0.2.0,0.2.0", "release-failed-twice")]
+    [InlineData("0.3.0,0.3.0", null)]
+    [InlineData("lost:0.2.0", "release-failed-twice")]
+    [InlineData("lost:", null)]
+    [InlineData("{damaged", null)]
+    public void A_release_that_failed_twice_is_locked_out(string? journal, string? refused)
+    {
+        var root = Directory.CreateTempSubdirectory("admission-lockout-").FullName;
+        try
+        {
+            var path = Path.Combine(root, ObserverRecovery.FailuresFile);
+            if (journal == "{damaged") { File.WriteAllText(path, journal); }
+            else if (journal is not null)
+            {
+                var lost = journal.StartsWith("lost:", StringComparison.Ordinal);
+                var releases = (lost ? journal[5..] : journal).Split(',', StringSplitOptions.RemoveEmptyEntries);
+                File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(new ObserverRecovery.Journal(lost,
+                    [.. releases.Select((r, i) => new ObserverRecovery.Failure(r, i + 1, DateTimeOffset.UnixEpoch.AddDays(1)))])));
+            }
+            Assert.Equal(refused, AdmissionGates.Lockout(root, "0.2.0"));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    // A journal that is there but cannot be read yet is not a lost history: it may record two failures, so admission is
+    // refused until it can be read, never let through on the one failure a lost history counts.
+    [Fact]
+    public void A_failure_journal_that_cannot_be_read_refuses_admission()
+    {
+        // Holding a file open without sharing blocks its read only on Windows.
+        if (!OperatingSystem.IsWindows()) { return; }
+
+        var root = Directory.CreateTempSubdirectory("admission-lockout-").FullName;
+        try
+        {
+            var path = Path.Combine(root, ObserverRecovery.FailuresFile);
+            File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(new ObserverRecovery.Journal(false,
+                [new ObserverRecovery.Failure("0.2.0", 1, DateTimeOffset.UnixEpoch.AddDays(1)),
+                    new ObserverRecovery.Failure("0.2.0", 2, DateTimeOffset.UnixEpoch.AddDays(1))])));
+            using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                Assert.Equal("failure-journal-unreadable", AdmissionGates.Lockout(root, "0.2.0"));
+            }
+            Assert.Equal("release-failed-twice", AdmissionGates.Lockout(root, "0.2.0"));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
 }
 

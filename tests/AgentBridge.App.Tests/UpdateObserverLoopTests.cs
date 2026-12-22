@@ -609,6 +609,21 @@ public sealed class UpdateObserverLoopTests : IDisposable
         Assert.Equal("idle", await Step());
     }
 
+    // U5: a release that failed to activate twice is refused at admission, its request consumed and no intent registered.
+    [Fact]
+    public async Task A_release_that_failed_twice_is_refused_at_admission()
+    {
+        new UpdateObserver(root).Ready(Me(), Me());
+        Directory.CreateDirectory(Path.Combine(root, Next.Slot.RelativePath));
+        File.WriteAllText(Path.Combine(root, ObserverRecovery.FailuresFile), JsonSerializer.Serialize(new ObserverRecovery.Journal(false,
+            [new(Next.Slot.Version, 1, time.GetUtcNow()), new(Next.Slot.Version, 2, time.GetUtcNow())])));
+        new UpdateRequest(root).Write(Asked());
+
+        Assert.Equal("request-refused: release-failed-twice", await Step());
+        Assert.Null(new WriterIntent(root, time).Read());
+        Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
+    }
+
     // A handoff held open a moment at the commit is kept with its record (the takeover) and tried again under the lock
     // until it goes, so the commit never leaves a handoff behind.
     [Fact]
