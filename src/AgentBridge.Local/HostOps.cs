@@ -118,6 +118,9 @@ public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool Plann
     // The refusal past it: DeliveryBusy (the app retries on that prefix), with how many sessions were still in a turn.
     public static string TurnsBusy(int busy, TimeSpan wait) =>
         $"{DeliveryBusy} ({busy} headless session{(busy == 1 ? "" : "s")} still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted, and every session held was resumed)";
+    // The refusal at the stop itself (#9039): DeliveryBusy too, naming the turn that refused it.
+    public static string TurnBusyNow(string why, bool resumed = false) =>
+        $"{DeliveryBusy} ({why}; none was interrupted{(resumed ? ", and every session held was resumed" : "")})";
 }
 
 // host.update.depart's request: the press (an Update now's request) the app is carrying. KeepRunning (D3c, a slot install,

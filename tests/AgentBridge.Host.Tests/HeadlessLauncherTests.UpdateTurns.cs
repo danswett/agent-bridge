@@ -45,8 +45,9 @@ public sealed partial class HeadlessLauncherTests
         var working = await Connected(headless, "t7");
         var idle = await Connected(headless, null);
 
-        Assert.Null(await headless.SuspendForUpdateAsync());
+        var busy = await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
 
+        Assert.Equal(1, busy.Busy);
         Assert.Empty(working.Channel.Sent);
         Assert.Empty(idle.Channel.Sent);
         Assert.Equal((true, true), (Store()!.Launch(working.Key)!.Registered, Store()!.Launch(idle.Key)!.Registered));
