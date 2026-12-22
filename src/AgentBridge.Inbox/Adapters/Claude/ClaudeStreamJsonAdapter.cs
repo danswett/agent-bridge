@@ -105,6 +105,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     Op? open; // the message whose "started" opened the turn now running. The wire has no turn id, so that message's uuid is the turn's.
     string? down; // why nothing more is written: the stream closed, or a write failed and may have left part of a line on it
     bool negotiated, writing, quiesced, unnamed, wentDown; // unnamed: a turn of ours started without declaring msg_lifecycle_v1
+    Op? sending; // the pump's send, out of held and not yet known written: its own outcome is the pump's, not the adapter going down
     long cursor;
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public string SessionId => sessionId;
@@ -232,7 +233,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
 
         async Task<AdapterResult> Written()
         {
-            AdapterResult result; Op[] dropped = [];
+            AdapterResult result; (Op[], Op[]) fell = ([], []);
             var tool = asked.Question.ToolUseId;
             // The request may be withdrawn, or its turn end, while this answer waits behind another write. Asked at the moment of
             // writing: an answer to a request already settled is not written.
@@ -247,12 +248,12 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             {
                 Emit(result.Outcome switch { Outcome.Answered => "question-answered", Outcome.Stale => "question-closed", _ => "question-unknown" }, null, result.State, questionId, op, asked.Turn);
                 // Part of a line may be on the stream: nothing more is written, as after a failed send.
-                if (result.Outcome == Outcome.Unknown) { dropped = Broken(); }
+                if (result.Outcome == Outcome.Unknown) { fell = Broken(); }
                 if (result.Outcome != Outcome.Answered) { resolving.Remove(asked.Question.RequestId); }
                 else if (claim.Seen) { Resolved(claim); }
                 else { claim.Written = true; }
             }
-            foreach (var never in dropped) { Withdraw(never, "claude:write-failed"); }
+            Land(fell, "write-failed");
             attempt.TrySetResult(result);
             return result;
         }
@@ -274,8 +275,16 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             if (a.Written) { Resolved(a); } else { a.Seen = true; }
         }
     }
-    // A write failed and may have left part of a line: nothing more is written. Caller holds the gate; returns what was never written.
-    Op[] Broken() { down ??= "claude:write-failed"; CloseQuestions(null); return [.. held]; }
+    // A write failed and may have left part of a line: nothing more is written, and the adapter goes down as for a closed stream
+    // (#8377 review: only the questions closed, so mail already written waited for evidence that would never come). Caller holds the gate.
+    // The read side is not broken, so the turn's end may still come and is not decided here.
+    (Op[] Dropped, Op[] Unsettled) Broken() => Fall("write-failed", ends: false);
+    void WriteFailed()
+    {
+        (Op[], Op[]) fell;
+        lock (gate) { fell = Broken(); }
+        Land(fell, "write-failed");
+    }
     // The response for a payload that answers exactly this request, with the decision it gives the runtime; or null. Written by a JSON
     // writer: nothing of the payload reaches the line unescaped, and what the runtime sent goes back as it was written.
     // A permission: the one member "decision", "Allow" (the input back unchanged) or "Deny" (a fixed message); nothing else. The
@@ -363,7 +372,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
 
         async Task<AdapterResult> Interrupted()
         {
-            var turn = opener.Uuid; AdapterResult result; Op[] dropped = [];
+            var turn = opener.Uuid; AdapterResult result; (Op[], Op[]) fell = ([], []);
             // began: the interrupt's write holds the line and is going out, so the cancel is spent. given: it was given up before
             // that, and is never written afterwards (both set under the gate, so exactly one of them happens).
             var (began, given) = (false, false);
@@ -384,12 +393,25 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
                     }
                 }
             }
+            // An interrupt still going out when the turn's end decided is not awaited by the cancel: if its write then fails as a write,
+            // not by the caller stopping, the adapter goes down here as after any failed write (#8377 review: the fault was swallowed).
+            Task interrupt = Task.CompletedTask;
+            async Task Watch()
+            {
+                try { await interrupt; }
+                catch (Exception e) when (e is not OutOfMemoryException)
+                {
+                    bool wrote; lock (gate) { wrote = began; }
+                    var callers = e is OperationCanceledException oce && ct.IsCancellationRequested && oce.CancellationToken == ct;
+                    if (wrote && !callers && e is not ClaudeException) { WriteFailed(); }
+                }
+            }
             try
             {
                 // The turn's end decides; an interrupt that fails first is cancel-unknown. One that is not written because its turn was
                 // no longer the open one fails only after that turn's end was recorded, so the end has already decided.
-                var interrupt = Accepted();
-                _ = interrupt.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                interrupt = Accepted();
+                _ = Watch();
                 if (await Task.WhenAny(interrupt, end) == interrupt && !end.IsCompleted) { await interrupt; }
                 result = CancelResult(turn, await end.WaitAsync(ct));
             }
@@ -417,11 +439,11 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
                         // questions were closed while it stayed up). A cancellation is the caller's only when it is this cancel's own
                         // token (review, Dec 21: one the writer threw passed for the caller's and left the adapter up).
                         var callers = e is OperationCanceledException oce && ct.IsCancellationRequested && oce.CancellationToken == ct;
-                        if (!callers && e is not ClaudeException) { dropped = Broken(); }
+                        if (!callers && e is not ClaudeException) { fell = Broken(); }
                     }
                 }
             }
-            foreach (var never in dropped) { Withdraw(never, "claude:write-failed"); }
+            Land(fell, "write-failed");
             attempt.TrySetResult(result);
             return result;
         }
@@ -444,7 +466,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
                 // The steer's fence, at the moment of writing: its turn must still be the open one, or it is forgotten with no effect.
                 stale = op.Into is not null && open?.Uuid != op.Into;
                 (text, op.Payload, writing) = (stale ? "" : Encoding.UTF8.GetString(op.Payload!.Value.Span), null, !stale);
-                if (stale) { ops.Remove(op.Key.Id); }
+                if (stale) { ops.Remove(op.Key.Id); } else { sending = op; }
             }
             if (stale) { op.Admission.TrySetResult(Stale.Result); continue; }
             // A send waits for the turn's end ("later"); a steer is read inside the open turn ("next"). Never "now", which interrupts.
@@ -452,26 +474,35 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             // Refused before any of it was written: the transport was already down, so nothing more is written and this one had no effect.
             catch (ClaudeClosedException)
             {
-                Op[] dropped; string why;
-                lock (gate) { (writing, dropped) = (false, Broken()); why = down!; ops.Remove(op.Key.Id); }
+                (Op[], Op[]) fell; string why;
+                // This one is no longer held and had no effect: removed first, so going down does not count it as written.
+                lock (gate) { ops.Remove(op.Key.Id); (writing, sending, fell) = (false, null, Broken()); why = down!; }
                 op.Admission.TrySetResult(new(Outcome.Refused, Reason: why, ProvenNoEffect: true));
-                foreach (var never in dropped) { Withdraw(never, why); }
+                Land(fell, why["claude:".Length..]);
                 return;
             }
             // The line may have arrived whole, in part or not at all: unknown, never written again, and nothing is written after it.
             catch (Exception e) when (e is not OutOfMemoryException)
             {
-                Op[] dropped;
+                (Op[], Op[]) fell;
                 lock (gate)
                 {
-                    (writing, dropped) = (false, Broken());
-                    if (op.Now.State == Queued) { op.Now.Reconciling = true; Emit("unknown", op, null); }
+                    // This one's "unknown" is the adapter's: said once, for it.
+                    if (op.Now.State == Queued) { op.Now.Reconciling = true; Emit("unknown", op, null); wentDown = true; }
+                    (writing, sending, fell) = (false, null, Broken());
                 }
-                op.Admission.TrySetResult(new(Outcome.Unknown, Reason: "outcome-unknown:" + e.GetType().Name));
-                foreach (var never in dropped) { Withdraw(never, "claude:write-failed"); }
+                op.Admission.TrySetResult(new(Outcome.Unknown, Reason: "outcome-unknown:" + e.GetType().Name)); // before Land: its own reason wins
+                Land(fell, "write-failed");
                 return;
             }
-            lock (gate) { writing = false; }
+            // Written whole, but the adapter went down while it was going out: no evidence for it will be waited on.
+            string? late;
+            lock (gate)
+            {
+                (writing, sending, late) = (false, null, down is not null && !op.Now.Settled ? down : null);
+                if (late is not null) { op.Now.Reconciling = true; }
+            }
+            if (late is not null) { op.Admission.TrySetResult(new(Outcome.Unknown, Reason: "outcome-unknown:" + late["claude:".Length..])); return; }
         }
     }
     // Evidence counts only when it names this session and the uuid of a message of ours whose write has begun and that is not settled.
@@ -651,15 +682,17 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     Task Resume() { lock (gate) { quiesced = false; } return PumpAsync(); }
     // §6: ended needs keeper-observed process exit; a closed stream alone is unknown.
     // Nothing can answer a question of a process that is gone, so they close here as for a closed stream (once: a closed one is gone).
-    public void ProcessExited() { lock (gate) { Emit("ended", null, null); CloseQuestions(null); } }
+    // The process is gone for good (#8377 review: down was never set, so a request read after it opened a question and the turn was
+    // still reported): down as for a closed stream, with "ended" in place of "unknown".
+    public void ProcessExited()
+    {
+        (Op[], Op[]) fell;
+        lock (gate) { Emit("ended", null, null); wentDown = true; fell = Fall("process-exited"); }
+        Land(fell, "process-exited");
+    }
     void OnClosed() => Down("transport-closed");
     // A write whose caller had stopped waiting (a cancel's interrupt) failed: down as after any failed write, and nothing held is written.
-    void OnWriteFailed()
-    {
-        Op[] dropped;
-        lock (gate) { dropped = Broken(); }
-        foreach (var never in dropped) { Withdraw(never, "claude:write-failed"); }
-    }
+    void OnWriteFailed() => WriteFailed();
     // A runtime that starts a turn of this session without declaring msg_lifecycle_v1 will never name our messages, so nothing could be
     // admitted or settled: the adapter goes down as for a closed stream, once. The check is here, not at the handshake, because this
     // line is the only place the runtime declares it, and it is first written after the first message.
@@ -671,19 +704,26 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     // No more evidence will come: everything written and not settled is reconciling, and what was never written is refused without effect.
     void Down(string why)
     {
-        Op[] dropped, unsettled;
-        lock (gate)
-        {
-            (down, dropped) = (down ?? "claude:" + why, [.. held]);
-            unsettled = [.. ops.Values.Where(o => !o.Now.Settled && !held.Contains(o))];
-            foreach (var op in unsettled) { op.Now.Reconciling = true; }
-            // Once: the stream closing after the adapter already went down this way (no msg_lifecycle_v1) says nothing new.
-            if (!wentDown) { wentDown = true; Emit("unknown", open, null); }
-            turnEnd.TrySetResult(null); // no turn end will come: a cancel waiting on it settles cancel-unknown
-            CloseQuestions(null);
-        }
-        foreach (var op in unsettled) { op.Admission.TrySetResult(new(Outcome.Unknown, Reason: "outcome-unknown:" + why)); }
-        foreach (var op in dropped) { Withdraw(op, "claude:" + why); }
+        (Op[], Op[]) fell;
+        lock (gate) { fell = Fall(why); }
+        Land(fell, why);
+    }
+    // Caller holds the gate. Returns what was never written and what was written and not settled, for Land once the gate is left.
+    (Op[] Dropped, Op[] Unsettled) Fall(string why, bool ends = true)
+    {
+        down ??= "claude:" + why;
+        Op[] dropped = [.. held], unsettled = [.. ops.Values.Where(o => !o.Now.Settled && !held.Contains(o) && o != sending)];
+        foreach (var op in unsettled) { op.Now.Reconciling = true; }
+        // Once: the stream closing after the adapter already went down this way (no msg_lifecycle_v1) says nothing new.
+        if (!wentDown) { wentDown = true; Emit("unknown", open, null); }
+        if (ends) { turnEnd.TrySetResult(null); } // no turn end will come: a cancel waiting on it settles cancel-unknown
+        CloseQuestions(null);
+        return (dropped, unsettled);
+    }
+    void Land((Op[] Dropped, Op[] Unsettled) fell, string why)
+    {
+        foreach (var op in fell.Unsettled) { op.Admission.TrySetResult(new(Outcome.Unknown, Reason: "outcome-unknown:" + why)); }
+        foreach (var op in fell.Dropped) { Withdraw(op, "claude:" + why); }
     }
     void Withdraw(Op op, string reason)
     {
