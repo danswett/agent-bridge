@@ -974,6 +974,31 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(LaunchOutcome.Started, (await resuming.WaitAsync(TimeSpan.FromSeconds(10))).Outcome);
     }
 
+    // #8257 review: a host that stops after the resumed keeper registered but before it confirmed its load never answers the replay
+    // started: it is unconfirmed while that keeper may still run, and resume-failed (the row marked) once the keeper is gone.
+    [Fact]
+    public async Task A_replayed_resume_whose_load_a_restart_left_unconfirmed_is_failed_once_its_keeper_is_gone()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Ended();
+        var key = Guid.NewGuid();
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await Open(TimeSpan.FromMilliseconds(50), exited: _ => true).LaunchAsync(Reopen(key, session), CancellationToken.None)).Outcome);
+        Assert.Null(Store()!.Register(key, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), Keeper.Identity));
+        store!.Dispose();
+        store = null; // the host stops; its keeper registered but never named the session
+
+        Assert.Equal((true, false), (Store()!.Launch(key)!.Loading, Store()!.Launch(key)!.Registered));
+        var before = spawned.Count;
+        var waiting = await Open(exited: _ => false).LaunchAsync(Reopen(key, session), CancellationToken.None);
+        Assert.Equal((LaunchOutcome.Unconfirmed, null), (waiting.Outcome, waiting.Session));
+        Assert.True(Store()!.Launch(key)!.Loading);
+        var failed = await Open(exited: _ => true).LaunchAsync(Reopen(key, session), CancellationToken.None);
+        Assert.Equal(LaunchOutcome.Failed, failed.Outcome);
+        Assert.StartsWith(LaunchRow.ResumeFailedCode + ":", failed.Reason);
+        Assert.Equal((true, false, key), (Store()!.Launch(key)!.ResumeFailed, Store()!.Launch(key)!.Loading, Store()!.LaunchOf(session)));
+        Assert.Equal(before, spawned.Count);
+    }
+
     // Crash safety (m827 condition 3): a host that stops after the adopt committed but before the new keeper registered finds the new row
     // suspended with its spawn settings, kept before the commit, and resumes it as an update's; the session is never left unowned.
     [Fact]

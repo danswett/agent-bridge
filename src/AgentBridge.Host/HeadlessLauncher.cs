@@ -162,11 +162,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         // A failed pass resumes where it stopped (HeadlessLaunch keeps its candidates): tried three times, a grace apart. A pass that ran
         // before the grace (the wall clock set back meanwhile) handles none and leaves them waiting: it is waited out again, not counted.
+        var loadingSwept = false;
         for (var failures = 0; failures < 3;)
         {
             try
             {
                 await (SweepDelay?.Invoke() ?? Task.Delay(SweepAfter));
+                if (!loadingSwept) { loadingSwept = true; RecoverLoading(); }
                 if (await launch.SweepAsync() is > 0 and var given) { log($"headless: {given} launch(es) a host restart left starting were given up (relaunch them)"); }
                 if (!launch.Waiting) { return; }
             }
@@ -180,6 +182,16 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     }
 
     public HeadlessLaunch? Launch() => Compose()?.Launch;
+
+    // #8257 review: after a restart, each resume whose keeper registered but never confirmed its load, and whose keeper is gone, is marked
+    // resume-failed, so it is neither reported running nor left resuming. One whose keeper may still run is left to confirm (or end).
+    void RecoverLoading()
+    {
+        if (Existing() is not { } current) { return; }
+        var failed = current.LoadingLaunches().Count(x => FailedLoading(x.Request, x.Row));
+        if (failed > 0) { log($"headless: {failed} resume(s) a host restart left loading had ended unconfirmed and are marked {LaunchRow.ResumeFailedCode}"); }
+    }
+
     public KeeperRegistration? Registration() => Compose()?.Registration;
 
     // What a registered keeper is told (none of it secret), known after a host restart so a keeper that outlived it registers again.
@@ -269,6 +281,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         // resume's row holds its session from birth (born suspended), so it counts only once a keeper registered at its nonce.
         if (store()?.Launch(start.Key) is { Session: { } named } replayed && (start.Request.Resume is null || replayed.Registered))
         { return new(LaunchOutcome.Started) { Session = named }; }
+        // #8257 review: a resume whose keeper registered but never confirmed its load (a host restart lost that wait) never reports success:
+        // its keeper gone, the row is failed now; else it is still loading.
+        if (start.Request.Resume is not null && store()?.Launch(start.Key) is { Loading: true } loading && !pending.ContainsKey(start.Key))
+        {
+            return FailedLoading(start.Key, loading) ? new(LaunchOutcome.Failed, ResumeRefusal(LaunchRow.ResumeFailedCode)!)
+                : new(LaunchOutcome.Unconfirmed, "the resumed headless keeper has not confirmed its session loaded yet; check again later");
+        }
         // Headless resume (ruling A): only an ended headless session, whose launch holds no live keeper; checked before anything is held.
         AdoptSource source = default;
         if (start.Request.Resume is { } reopened && store()?.Launch(start.Key) is null)
@@ -363,6 +382,18 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         return true;
     }
 
+    // A loading row (a resumed keeper registered, its load unconfirmed) whose keeper has exited, with no wait of this host on it: marked
+    // resume-failed at the row's nonce. False while its keeper may still run (or cannot be told), or once another state won.
+    bool FailedLoading(Guid request, LaunchRow row)
+    {
+        if (pending.ContainsKey(request) || row.Keeper is not { } identity || Process(identity) is not { } keeper || exited?.Invoke(keeper) != true) { return false; }
+        try { if (Existing()?.FailResume(request, row.Nonce) != true) { return false; } }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {request.ToString("D")[..8]}: its row could not be marked resume-failed: {e.GetType().Name}"); return false; }
+        var session = row.Session ?? "";
+        log($"launch {request.ToString("D")[..8]}: session {session[..Math.Min(8, session.Length)]} was not confirmed loaded before its keeper ended, so it is marked {LaunchRow.ResumeFailedCode}");
+        return true;
+    }
+
     // Where an ended headless session's resume comes from: the one launch that names it, read as the store holds it, and only while no keeper
     // of it can be running; else why not, as a refusal code (ResumeRefusal). Eng's conditions 1, 5 and 7 (m827).
     (string? Refusal, AdoptSource Source) ResumeSource(string session)
@@ -371,8 +402,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (current.LaunchOf(session) is not { } request || current.Launch(request) is not { Keeper: { } column, Session: { } named } row || named != session)
         { return ("not-headless", default); }
         if (current.OwnerOf(session) != InputOwner.Inbox) { return ("session-released", default); }
-        if (row.ResumeFailed) { return (LaunchRow.ResumeFailedCode, default); }
-        if (row.Suspended || pending.ContainsKey(request)) { return ("resuming", default); }
+        if (row.ResumeFailed || row.Loading && FailedLoading(request, row)) { return (LaunchRow.ResumeFailedCode, default); }
+        if (row.Suspended || row.Loading || pending.ContainsKey(request)) { return ("resuming", default); }
         if (Stored(request) is not { } keeper || exited?.Invoke(keeper) is not { } gone) { return ("keeper-unknown", default); }
         if (!gone) { return ("live", default); }
         return (null, new(request, $"{column} {named}")); // the keeper column as stored: identity, then session

@@ -102,6 +102,44 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.False(store.Resume(request, Guid.NewGuid()));
     }
 
+    // #8257 review: a resumed keeper's registration is persisted as loading until its keeper.session confirms the load, so after a host
+    // restart the row is neither reported running nor named; recovery lists it, and a failed load is still marked from the resume's nonce.
+    [Fact]
+    public async Task A_resumed_keepers_load_stays_unconfirmed_across_a_restart_until_its_session_is_named()
+    {
+        Restart();
+        await host.LaunchAsync(request);
+        var nonce = Assert.Single(spawner.Spawned).Nonce;
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(await Keeper(nonce).RegisterAsync());
+        Assert.Null(store!.NameSession(request, "keeper-1", session));
+        Assert.True(store.Suspend(request, "keeper-1"));
+        var resumed = Guid.NewGuid();
+        Assert.True(store.Resume(request, resumed));
+        Assert.Equal("invalid-keeper", store.Register(request, resumed, "+keeper-2"));
+        Assert.Null(store.Register(request, resumed, "keeper-2"));
+        Restart();
+        var row = store!.Launch(request)!;
+        Assert.Equal((true, false, "keeper-2", session), (row.Loading, row.Registered, row.Keeper, row.Session));
+        Assert.Equal(request, Assert.Single(store.LoadingLaunches()).Request);
+        Assert.Empty(store.NamedKeepers());
+        Assert.Equal(request, store.LaunchOf(session));
+        Assert.Equal(LaunchStatus.Registered, host.Status(request).Status);
+        Assert.Null(store.Register(request, resumed, "keeper-2"));
+        Assert.Equal("wrong-keeper", store.NameSession(request, "keeper-3", session));
+        Assert.Null(store.NameSession(request, "keeper-2", session));
+        Assert.Equal((false, true), (store.Launch(request)!.Loading, store.Launch(request)!.Registered));
+        Assert.Empty(store.LoadingLaunches());
+        Assert.Equal([("keeper-2", session)], store.NamedKeepers());
+        Assert.True(store.Suspend(request, "keeper-2"));
+        var again = Guid.NewGuid();
+        Assert.True(store.Resume(request, again));
+        Assert.Null(store.Register(request, again, "keeper-4"));
+        Assert.True(store.FailResume(request, again));
+        Assert.Equal((true, session), (store.Launch(request)!.ResumeFailed, store.Launch(request)!.Session));
+        Assert.Empty(store.LoadingLaunches());
+    }
+
     // Quality on #7642: a resume failure is marked only from a nonce a resume gave out, so a launch never suspended keeps its keeper; the
     // keeper a resume registered can be failed from that nonce. A suspended launch answers registered, a failed one resume-failed.
     [Fact]
