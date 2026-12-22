@@ -1477,18 +1477,23 @@ async Task<int> ServeAsync(HostHandover handover)
     }
     // Only now: a host stopped while starting, whose pipe the app could not reach, must start no
     // usage probe it would cut short on its way out, past the app's probe hold (#238 review).
-    usageMonitor?.Start();
-    await using var reaper = AgentBridge.Host.Reaping.SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token,
-        credentials: agentCredentials, profile: profile);
-    reaper.ReadStopIntents = () => AgentBridge.Host.Reaping.SessionReaperStopIntents.Read(agentAudit, Log);
-    reaper.Start();
-    await using var rosterSnapshotJob = new AgentBridge.Host.Fleet.RosterSnapshotJob(identity.Folder, fleetRoster, () =>
+    // One VM (#8602): timed, and started only while the host is not stopping.
+    var tail = new HostStartupTail(stop.Token, Log);
+    tail.Run("usage", () => usageMonitor?.Start());
+    await using var reaper = tail.Make("reaper", () => AgentBridge.Host.Reaping.SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token,
+        credentials: agentCredentials, profile: profile));
+    if (reaper is not null)
+    {
+        reaper.ReadStopIntents = () => AgentBridge.Host.Reaping.SessionReaperStopIntents.Read(agentAudit, Log);
+        tail.Run("reaper start", reaper.Start);
+    }
+    await using var rosterSnapshotJob = tail.Make("roster job", () => new AgentBridge.Host.Fleet.RosterSnapshotJob(identity.Folder, fleetRoster, () =>
     {
         var (settings, problem) = HostSettings.Load(identity.Folder);
         if (problem is not null) { throw new InvalidDataException("host config unavailable"); }
         return settings.FleetRosterSnapshot;
-    }, Log, stopping: stop.Token);
-    rosterSnapshotJob.Start();
+    }, Log, stopping: stop.Token));
+    if (rosterSnapshotJob is not null) { tail.Run("roster snapshot", rosterSnapshotJob.Start); }
     var hostVersion = HostVersion();
     diagnosticsJournal.Record(JournalEvents.HostStarted(hostVersion));
     var backoff = new ReconnectBackoff();
@@ -1501,7 +1506,7 @@ async Task<int> ServeAsync(HostHandover handover)
     Exception? stoppedBy = null;
     startGate.Serving();
     // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
-    if (local is not null) { launcher.ResumeSuspended(stop.Token); }
+    if (local is not null) { tail.Run("resume suspended", () => launcher.ResumeSuspended(stop.Token)); }
     void ResumeAfter(IReadOnlyList<AgentBridge.Inbox.Launch.KeeperProcess> ended) => _ = Task.Run(async () =>
     {
         try { await headless.KeepersEndedAsync(ended, stop.Token); }
@@ -1518,11 +1523,11 @@ async Task<int> ServeAsync(HostHandover handover)
         resume.Dispose();
         return null;
     };
-    lanePump?.Start();
+    tail.Run("lane pump", () => lanePump?.Start());
     // #8439 part 2: a keeper on an older release than this host's is refreshed at idle, one at a time (HeadlessLauncher.RefreshAsync).
     if (local is not null)
     {
-        _ = Task.Run(async () =>
+        tail.Run("keeper refresh", () => _ = Task.Run(async () =>
         {
             while (!stop.IsCancellationRequested)
             {
@@ -1534,8 +1539,9 @@ async Task<int> ServeAsync(HostHandover handover)
                 catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
                 catch (Exception e) when (e is not OutOfMemoryException) { Log($"[keeper-release] a keeper refresh stopped: {e.GetType().Name}"); }
             }
-        });
+        }));
     }
+    tail.Done();
     // The try covers the loop below; its body is left at its old indent so this stays a small diff.
     try
     {
