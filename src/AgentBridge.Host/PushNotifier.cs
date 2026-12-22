@@ -364,7 +364,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     // Program's start: the push file is kept to the signed-in account; the setting decides only whether a notifier runs.
     internal static PushNotifier? Open(bool enabled, string path, string? accountId, Func<PushStore, PushNotifier> create, Action<string>? log = null)
     {
-        return enabled ? create(PushStore.Load(path, accountId, log)) : null;
+        var store = PushStore.Load(path, accountId, log);
+        return enabled ? create(store) : null;
     }
 
     void Bind(string accountId)
@@ -901,8 +902,10 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             Outgoing next;
             PushSubscriber sub;
             IPushSender via;
+            long generation;
             lock (gate)
             {
+                generation = accountGeneration;
                 var now = time.GetUtcNow();
                 outbox.RemoveAll(o => o.Created + TimeSpan.FromSeconds(o.Ttl) < now && Dropped(o, "expired", now));
                 var ready = outbox.FirstOrDefault(o => o.NotBefore <= now);
@@ -944,7 +947,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                     while (recent.Count > 0 && now - recent.Peek() >= TimeSpan.FromMinutes(1)) { recent.Dequeue(); }
                     if (recent.Count >= options.MaxPerMinute)
                     {
-                        outbox.Insert(0, next);
+                        if (generation == accountGeneration) { outbox.Insert(0, next); } else { next.Settled?.TrySetResult(); }
                         return NextWake(now);
                     }
                     recent.Enqueue(now);
@@ -956,7 +959,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             {
                 // The relay never said how the push went, but the connection is still up: it may
                 // have gone, so it is tried again later rather than at once.
-                lock (gate) { Sent(next, sub, new PushResult(0, "unreachable")); }
+                lock (gate) { Sent(next, sub, new PushResult(0, "unreachable"), generation); }
                 continue;
             }
             catch (Exception e) when (e is IOException or WebSocketException or ObjectDisposedException or InvalidOperationException or OperationCanceledException)
@@ -966,8 +969,10 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 lock (gate)
                 {
                     if (sender == via) { broken = via; }
-                    if (MayNotify(sub) && store.Get(sub.Device)?.Grant == sub.Grant
+                    // Not across a sign-in: Bind cleared the outbox of the account it was dequeued under.
+                    if (generation == accountGeneration && MayNotify(sub) && store.Get(sub.Device)?.Grant == sub.Grant
                         && !outbox.Any(o => o.Device == next.Device && o.Session == next.Session)) { outbox.Insert(0, next); }
+                    else if (generation != accountGeneration) { next.Settled?.TrySetResult(); }
                     log($"{Timeline(next)} sent={Ms((next.SentAt ?? time.GetUtcNow()) - QueuedAt(next))} outcome=relay-down");
                     log($"push to {sub.Name} not sent ({e.GetType().Name}); will send after reconnecting");
                     // Still wakes for notices coming due; sending waits for Attach.
@@ -981,14 +986,15 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 next.Settled?.TrySetResult();
                 continue;
             }
-            lock (gate) { Sent(next, sub, result); }
+            lock (gate) { Sent(next, sub, result, generation); }
         }
     }
 
-    void Sent(Outgoing o, PushSubscriber sub, PushResult r)
+    void Sent(Outgoing o, PushSubscriber sub, PushResult r, long generation)
     {
         var transient = r.Status is 429 or >= 500 || (r.Status == 0 && r.Error is "rate-limited" or "unreachable");
-        var allowed = MayNotify(sub) && store.Get(sub.Device)?.Grant == sub.Grant;
+        // Sent before a sign-in: nothing from the old account is retried or recorded under the new one.
+        var allowed = generation == accountGeneration && MayNotify(sub) && store.Get(sub.Device)?.Grant == sub.Grant;
         var outcome = r.Status is >= 200 and < 300 ? "delivered" : r.Status is 404 or 410 ? "gone" : !allowed ? "not-allowed"
             : transient && o.Attempts + 1 < options.MaxAttempts ? "retrying" : "refused";
         // The push service's status only: its error text stays on the lines below, as before.
@@ -996,8 +1002,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         log($"{Timeline(o)} sent={Ms((o.SentAt ?? answered) - QueuedAt(o))} response={Ms(answered - QueuedAt(o))} status={r.Status} attempt={o.Attempts + 1} outcome={outcome}");
         if (o.Kind == NoticeKind.Question) { NoticeOutcome?.Invoke(new PushNoticeOutcome(o.Device, o.Session, o.Question, o.Kind, outcome)); }
         // Settled unless it is tried again below.
-        if (!transient || o.Attempts + 1 >= options.MaxAttempts || !MayNotify(sub) || store.Get(sub.Device)?.Grant != sub.Grant) { o.Settled?.TrySetResult(); }
-        if (!MayNotify(sub) || store.Get(sub.Device)?.Grant != sub.Grant) { return; }
+        if (!transient || o.Attempts + 1 >= options.MaxAttempts || !allowed) { o.Settled?.TrySetResult(); }
+        if (!allowed) { return; }
         var key = (o.Device, o.Session);
         if (r.Status is >= 200 and < 300)
         {
