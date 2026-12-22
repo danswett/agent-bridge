@@ -308,6 +308,21 @@ test.describe('on a phone', () => {
     await expect(field(page, 'fleetName')).toHaveValue('Copilot agent-bridge 2');
   });
 
+  test('a fleet name edited to differ only by spaces while its launch runs is kept, its problem shown, once it starts', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    const name = field(page, 'fleetName');
+    await name.fill('Team');
+    await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
+    await launchButton(page).tap();
+    await expect.poll(async () => (await log(page)).length).toBe(1);
+    await name.fill(' Team ');
+    await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
+    await expect(status(page)).toHaveText(/^Session started/);
+    await expect(name).toHaveValue(' Team ');
+    await expect(panel(page).locator('.launch-name-error')).toHaveText('A fleet name has no space at either end.');
+  });
+
   test('resuming a session reopens it in its own folder: no workspace is sent, and it leaves the list', async ({ page }) => {
     await openDemo(page);
     await openPanel(page);

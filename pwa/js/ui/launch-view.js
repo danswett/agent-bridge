@@ -1168,7 +1168,7 @@ export class LaunchPanel {
   #clearName(sent) {
     if (sent == null) { return; }
     this.#launchedNames.add(sent);
-    if (this.els.fleetName.value.trim() !== sent) { return; }
+    if (this.els.fleetName.value !== sent) { return; }
     this.els.fleetName.value = '';
     this.#nameEdited = false;
     this.#suggestName();
@@ -1180,7 +1180,7 @@ export class LaunchPanel {
     const sent = entry?.state === 'done' && entry.outcome === 'started' ? entry.answer?.fleetName : null;
     if (sent == null || entry.hostId === this.#target?.hostId || this.#launchedNames.has(sent)) { return; }
     this.#launchedNames.add(sent);
-    if (this.els.fleetName.value.trim() === sent) { this.#nameEdited = false; }
+    if (this.els.fleetName.value === sent) { this.#nameEdited = false; }
     this.#suggestName();
   }
 
