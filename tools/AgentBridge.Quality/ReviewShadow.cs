@@ -137,8 +137,8 @@ static partial class ReviewNeed
         state.AddRange(added);
         // A head (repo|pr|head8) counts once every family required now is recorded for it, and agrees when each of those does; a
         // head recorded for fewer families (an earlier, narrower run) waits. Heads are ordered by their latest comparison.
-        var recorded = state.Where(p => p[0].StartsWith(repo + "|", StringComparison.Ordinal) && families.Contains(p[0].Split('|')[3]))
-            .GroupBy(p => string.Join('|', p[0].Split('|')[..3])).ToList();
+        var recorded = state.Where(p => p[0].StartsWith(repo + "|", StringComparison.Ordinal)).GroupBy(p => string.Join('|', p[0].Split('|')[..3]))
+            .Select(g => g.Where(p => families.Contains(p[0].Split('|')[3])).ToList()).ToList();
         var partial = recorded.Count(g => g.Select(p => p[0].Split('|')[3]).Distinct().Count() < families.Count);
         var mine = recorded.Where(g => g.Select(p => p[0].Split('|')[3]).Distinct().Count() == families.Count)
             .Select(g => (Last: g.Select(p => p[1]).Max(StringComparer.Ordinal)!, Agree: g.All(p => p[2] == "agree"))).OrderBy(h => h.Last, StringComparer.Ordinal).ToList();

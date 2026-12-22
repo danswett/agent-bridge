@@ -348,6 +348,9 @@ public sealed class ReviewNeedTests : IDisposable
         // A streak counts a head only once it is read for every family required now.
         Assert.Contains("all: 0 heads (0 disagree); agreeing heads in a row: 0; not yet read for every family: 1 heads",
             ShadowRelayFor(relay, "gpt,sonnet,gemini"), StringComparison.Ordinal);
+        // ...including a head recorded for none of them yet.
+        Assert.Contains("all: 0 heads (0 disagree); agreeing heads in a row: 0; not yet read for every family: 1 heads",
+            ShadowRelayFor(relay, "gemini"), StringComparison.Ordinal);
         Assert.Contains("only read with --relay", Assert.Throws<ArgumentException>(() => Program.Run(["review-shadow", "--repo", "danswett/agent-bridge", "--verdicts", root, "--host", "x"], TextWriter.Null)).Message, StringComparison.Ordinal);
     }
 
