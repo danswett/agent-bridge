@@ -692,5 +692,10 @@ public sealed partial class FleetListTests
         Assert.Equal("stale", (await Find()).GetProperty("result").GetString());
         retainedFor = "account-b";
         Assert.DoesNotContain("stale", (await Assert.ThrowsAnyAsync<Exception>(Find)).Message);
+
+        // Copilot review (#9119): a read that fails before any account is pinned proves no account, so no retained history answers.
+        var unpinned = Lookup(new LookupRoster(() => throw new InvalidOperationException("refused: " + FleetLookupOutcome.CoverageUnknown))
+        { Display = () => new("account-a", [new(Device, false, [new(Node, "s", "idle", Started)]) { ConnectionUnavailable = true }]) });
+        Assert.DoesNotContain("stale", (await Assert.ThrowsAnyAsync<Exception>(() => unpinned.FindAsync(caller, Body($$"""{"sessionId":"{{Node}}"}""")))).Message);
     }
 }

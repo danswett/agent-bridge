@@ -836,8 +836,9 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         try
         {
             var held = await scoped.ReadDisplayAsync(ct);
-            // Copilot review (#9119): only the account this lookup pinned; another account's retained history keeps the refusal.
-            if (RegistryReads.LookupAccount is { Value: { } pinned } && pinned != held.FleetScope) { return null; }
+            // Copilot review (#9119): only the account this lookup pinned; another account's retained history, or a failure before
+            // any account was pinned, keeps the refusal.
+            if (RegistryReads.LookupAccount?.Value is not { } pinned || pinned != held.FleetScope) { return null; }
             var rows = held.Machines.Where(m => m.ConnectionUnavailable && !m.Online && (machine is null || m.Id == machine))
                 .SelectMany(m => FleetSessionIndex.Find(m.Sessions, sessionId).Select(s => LastKnownRow(m, s))).ToList();
             if (rows.Count != 1 || string.IsNullOrWhiteSpace(held.FleetScope)) { return null; }

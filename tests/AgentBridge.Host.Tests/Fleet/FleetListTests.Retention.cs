@@ -245,10 +245,13 @@ public sealed partial class FleetListTests
         var original = new RelayFleetRoster(time: clock, currentAccount: () => account, checkpointPath: path);
         original.AttachRegistry(new LocalFleetRegistryTests.Connection());
         await original.FlushCheckpointAsync();
-        var reader = new RelayFleetRoster(time: clock, currentAccount: () => account, checkpointPath: path);
+        var gate = new object();
+        var reader = new RelayFleetRoster(time: clock, accountGate: gate, currentAccount: () => account, checkpointPath: path);
         var connection = new LocalFleetRegistryTests.Connection { RegistrySnapshot = null };
         reader.AttachRegistry(connection);
-        var op = new FleetList(store, reader, clock, new AgentAuditLog(root)) { LookupRetryDelay = (_, _) => Task.CompletedTask, LogLookup = _ => { } };
+        // As the host wires it (Program.cs): lookups route through the Lite roster, which pins the signed-in account before reading.
+        var lite = new LiteFleetRoster(reader.CaptureMessagingConnection, new RetentionMode(), () => account, gate, displayRoster: reader);
+        var op = new FleetList(store, reader, clock, new AgentAuditLog(root), messagingRoster: lite) { LookupRetryDelay = (_, _) => Task.CompletedTask, LogLookup = _ => { } };
         var caller = Hello(AgentProtocol.ScopeRead);
         async Task<JsonElement> Find(string id) => JsonSerializer.SerializeToElement(await op.FindAsync(caller, Body($$"""{"sessionId":"{{id}}"}""")), Web);
         var held = await Find("aaaaaaaaaaaaaaaa");
@@ -270,9 +273,9 @@ public sealed partial class FleetListTests
         account = "account";
         connection.RegistrySnapshot = new LocalFleetRegistryTests.Connection().RegistrySnapshot;
         connection.Registry();
-        // Fresh data answers from the live row: this bare reader grants no own-account trust, so it reads unverified, not found.
+        // Fresh data answers from the live row, own-account trusted as the host's Lite roster reads it.
         var live = await Find("aaaaaaaaaaaaaaaa");
-        Assert.Equal("unverified", live.GetProperty("result").GetString());
-        Assert.True(Assert.Single(live.GetProperty("machines").EnumerateArray()).GetProperty("online").GetBoolean());
+        Assert.Equal("found", live.GetProperty("result").GetString());
+        Assert.True(live.GetProperty("session").GetProperty("online").GetBoolean());
     }
 }
