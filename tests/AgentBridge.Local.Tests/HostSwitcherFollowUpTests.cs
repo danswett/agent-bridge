@@ -120,7 +120,7 @@ public sealed class HostSwitcherFollowUpTests
         (machine.PointerFollows, machine.PointerCannotMove, machine.Pointer) = (true, true, N);
         Switch(machine.Run(P, N));   // to 0.1.5; the pointer stays on 0.1.4
         machine.PointerCannotMove = false;
-        machine.Pump(machine.Switcher().RunAsync(P, machine.Record, Y, Assert.Single(machine.AliveNow).Seen));
+        machine.Pump(machine.Switcher().RunAsync(P, machine.Record, Y, Assert.Single(machine.AliveNow).Seen, machine.Halts));
         Assert.Equal((Y, X), (machine.Record.Current, machine.Record.Previous));
         Assert.Equal((Y, X), (machine.Pointer, machine.PointerPrevious));
         Assert.Equal(new Step.Nothing("up to date (0.1.6)"), Reconcile.Next(machine.Seen(P, Y, N, X, Y)));

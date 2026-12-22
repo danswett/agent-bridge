@@ -15,7 +15,7 @@ public sealed class HostSwitcherClockTests : IDisposable
 
     public void Dispose() => machine.Over();
 
-    SwitchOutcome Switch(HostSeen? old) => machine.Pump(machine.Switcher().RunAsync(P, machine.Record, X, old));
+    SwitchOutcome Switch(HostSeen? old) => machine.Pump(machine.Switcher().RunAsync(P, machine.Record, X, old, machine.Halts));
 
     [Theory]
     [InlineData(1)]
@@ -114,7 +114,7 @@ public sealed class HostSwitcherClockTests : IDisposable
         machine.ProofOf["0.1.5"] = _ => Task.FromResult<Proof?>(null);
         (machine.CancelAfter, machine.Slow) = (after, slow);
 
-        try { machine.Pump(machine.Switcher().RunAsync(P, machine.Record, X, old, machine.Cancelled.Token)); }
+        try { machine.Pump(machine.Switcher().RunAsync(P, machine.Record, X, old, machine.Halts, machine.Cancelled.Token)); }
         catch (OperationCanceledException) { }
 
         Assert.True(machine.Cancelled.IsCancellationRequested, string.Join(", ", machine.Journal));
@@ -130,7 +130,7 @@ public sealed class HostSwitcherClockTests : IDisposable
         var old = machine.Run(P, N);
         machine.Cancelled.Cancel();
 
-        Assert.ThrowsAny<OperationCanceledException>(() => machine.Pump(machine.Switcher().RunAsync(P, machine.Record, X, old, machine.Cancelled.Token)));
+        Assert.ThrowsAny<OperationCanceledException>(() => machine.Pump(machine.Switcher().RunAsync(P, machine.Record, X, old, machine.Halts, machine.Cancelled.Token)));
 
         Assert.DoesNotContain(machine.Effects, e => e.StartsWith("ask ") || e.StartsWith("end ") || e.StartsWith("start "));
         Assert.Equal([N.Version], machine.AliveNow.Select(p => p.Version.Version));
@@ -147,11 +147,11 @@ public sealed class HostSwitcherClockTests : IDisposable
         if (late == "0.1.4") { machine.ProofOf["0.1.5"] = _ => Task.FromResult<Proof?>(null); }
         machine.Blocks = blocks;
         var switcher = machine.Switcher();
-        machine.Pump(switcher.RunAsync(P, machine.Record, X, old));
+        machine.Pump(switcher.RunAsync(P, machine.Record, X, old, machine.Halts));
         Assert.Empty(machine.AliveNow);
         machine.Blocks = "never";   // later calls return; the abandoned start is still blocked
 
-        var next = machine.Pump(switcher.RunAsync(P, machine.Record, X, null));
+        var next = machine.Pump(switcher.RunAsync(P, machine.Record, X, null, machine.Halts));
 
         Assert.Equal(SwitchResult.Unfinished, next.Result);
         Assert.Contains("a start of default's host from an earlier look has not returned", next.Said);
@@ -164,7 +164,7 @@ public sealed class HostSwitcherClockTests : IDisposable
         while (!machine.AliveNow.Any() && waited.Elapsed < TimeSpan.FromSeconds(10)) { Thread.Sleep(10); }
         var running = Assert.Single(machine.AliveNow);
         Assert.Equal(late, running.Version.Version);
-        Assert.DoesNotContain("earlier look", machine.Pump(switcher.RunAsync(P, machine.Record, X, running.Seen)).Said);
+        Assert.DoesNotContain("earlier look", machine.Pump(switcher.RunAsync(P, machine.Record, X, running.Seen, machine.Halts)).Said);
     }
 
     [Fact]
@@ -190,7 +190,7 @@ public sealed class HostSwitcherClockTests : IDisposable
         machine.OnRead = ct => { ct.Register(machine.Wait); reading.Set(); cancelled.Wait(TimeSpan.FromSeconds(30)); };
         machine.ProofOf["0.1.5"] = _ => new TaskCompletionSource<Proof?>().Task;
         var switcher = machine.Switcher();
-        var run = Task.Run(() => machine.Pump(switcher.RunAsync(P, machine.Record, X, old, machine.Cancelled.Token)));
+        var run = Task.Run(() => machine.Pump(switcher.RunAsync(P, machine.Record, X, old, machine.Halts, machine.Cancelled.Token)));
         Assert.True(reading.Wait(TimeSpan.FromSeconds(10)));
 
         try { machine.Cancelled.Cancel(); }
