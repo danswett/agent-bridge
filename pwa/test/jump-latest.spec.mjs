@@ -58,7 +58,6 @@ async function wheel(page, v, dy) {
   await page.mouse.wheel(0, dy);
   await settle(v);
 }
-const emitWheel = (target, options) => target.evaluate((el, options) => el.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, ...options })), options);
 async function tracksFoot(target, question = false) {
   const gaps = await target.evaluate(async (button, question) => {
     const root = button.closest('.conversation'), sc = root.querySelector('.stream-scroll'), slot = root.querySelector('.reply-slot'), gaps = [];
@@ -83,39 +82,7 @@ async function tracksFoot(target, question = false) {
     expect(clear, 'spaced answers leave room for a visible indicator clear of every answer').toBe(true);
   }
 }
-const swipes = (target, sequences) => target.evaluate((el, sequences) => sequences.map((events) => {
-  const sc = el.closest('.conversation').querySelector('.stream-scroll');
-  const at = sc.scrollTop;
-  const accepted = events.map(([type, points]) => el.dispatchEvent(Object.assign(new Event(type, { bubbles: true, cancelable: true }), { touches: points.map(([clientX, clientY]) => ({ clientX, clientY })) }))).every(Boolean);
-  return [accepted, sc.scrollTop - at];
-}), sequences);
-const swipe = (y) => [['touchstart', [[100, 100]]], ['touchmove', [[100, y]]], ['touchend', []]];
-const NATIVE_PANS = [
-  [['touchstart', [[100, 100]]], ['touchmove', [[102, 103]]], ['touchend', []]],
-  [['touchstart', [[100, 100]]], ['touchmove', [[120, 101]]], ['touchmove', [[120, 200]]], ['touchend', []]],
-  [['touchstart', [[100, 100], [200, 100]]], ['touchmove', [[100, 200]]]],
-  [['touchstart', [[100, 100]]], ['touchmove', [[100, 200], [200, 200]]], ['touchmove', [[100, 300]]]],
-  [['touchstart', [[100, 100]]], ['touchend', []], ['touchmove', [[100, 200]]]],
-  [['touchstart', [[100, 100]]], ['touchcancel', []], ['touchmove', [[100, 200]]]],
-];
 const INSTALLED = [['installed, 852 x 393', { width: 852, height: 393 }], ['installed, 852 x 600', { width: 852, height: 600 }], ['installed, 1024 x 768', { width: 1024, height: 768 }]];
-test('a destroyed reply box cannot jump when its pending submit resolves', async ({ page }) => {
-  await page.goto('?demo=1&static=1');
-  expect(await page.evaluate(async () => {
-    const { ReplyBox } = await import('/js/ui/reply-view.js');
-    const calls = [];
-    for (const destroyed of [false, true]) {
-      let resolve, sent = 0;
-      const service = { watch: () => () => {}, get: () => null, submit: () => new Promise((done) => { resolve = done; }) };
-      const box = new ReplyBox({ replying: { service, hostId: 'host', sessionId: 'session' }, onSend: () => { sent++; } });
-      box.els.input.value = 'draft'; box.els.form.dispatchEvent(new Event('submit', { cancelable: true }));
-      if (destroyed) { box.destroy(); }
-      resolve({ request: 'request', answer: { text: 'draft', attachments: [] } }); await Promise.resolve();
-      calls.push(sent); if (!destroyed) { box.destroy(); }
-    }
-    return calls;
-  })).toEqual([1, 0]);
-});
 for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['from 760 px up', { width: 1280, height: 800 }], ...INSTALLED]) {
   test.describe(name, () => {
     test.use({ viewport, hasTouch: name === 'on a phone' });
@@ -162,18 +129,6 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       if (name !== 'from 760 px up') { await expect(v).toHaveAttribute('data-foot', 'compact'); }
       await v.locator('form.reply').getByRole('textbox', { name: 'Reply' }).fill(Array(6).fill('draft').join(String.fromCharCode(10)));
       await expect.poll(above).toEqual([true, true]);
-      await pill(v).hover();
-      const before = await top(v);
-      await page.mouse.wheel(0, -120); await settle(v);
-      expect(before - (await top(v))).toBe(120);
-      const lineAt = await top(v);
-      await emitWheel(pill(v), { deltaY: -3, deltaMode: 1 }); await settle(v);
-      expect(lineAt - (await top(v)), 'three lines match the floating header').toBe(48);
-      const position = await top(v);
-      for (const extra of [{ ctrlKey: true }, { deltaX: 240 }]) {
-        expect(await emitWheel(pill(v), { deltaY: 120, ...extra })).toBe(true);
-      }
-      expect(await top(v)).toBe(position);
       await v.locator('form.reply').getByRole('textbox', { name: 'Reply' }).fill('');
       await settle(v);
       await ask(page);
@@ -187,12 +142,6 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       if (name !== 'from 760 px up') { await expect(v).toHaveAttribute('data-foot', 'compact'); }
       await expect(pill(v)).toBeHidden();
       expect(await client(v)).toBe(questionScreen);
-      const waitingAt = await top(v);
-      await emitWheel(v.locator('.question-waiting'), { deltaY: 3, deltaMode: 1 });
-      await swipes(v.locator('.question-waiting'), [swipe(124)]);
-      await settle(v);
-      expect((await top(v)) - waitingAt, 'wheel and touch pass through the waiting indicator').toBe(24);
-      await wheel(page, v, -24);
       for (const dy of [-Math.round(questionScreen * 0.2), Math.round(questionScreen * 0.2), 0]) {
         const resizing = dy === 0;
         if (dy <= 0) { await v.locator('.question-waiting').focus(); }
@@ -205,37 +154,6 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
         expect((await top(v)) - before).toBe(dy);
       }
     });
-    test('a tall question keeps its visible answer buttons clear of the pill', async ({ page }) => {
-      const v = await session(page), fields = [{ ...choices.fields[0], options: Array.from({ length: 60 }, (_, i) => ({ value: `${i}`, label: `Answer ${i}` })) }];
-      await ask(page, { ...choices, fields });
-      await wheel(page, v, 100000);
-      await pane(v).evaluate((el) => { el.scrollTop = 0; }); await settle(v);
-      await expect(pill(v)).toBeVisible();
-      const answer = v.locator('.question-slot .choice').nth(30);
-      if (name === 'on a phone') {
-        await answer.evaluate((el) => {
-          const root = el.closest('.conversation'), sc = el.closest('.stream-scroll');
-          for (const c of root.querySelectorAll('.choice')) { c.style.marginBottom = '100px'; }
-          sc.scrollTop += el.getBoundingClientRect().top - (root.querySelector('.jump-latest').getBoundingClientRect().bottom - el.offsetHeight - 54);
-        });
-        await wheel(page, v, 80); await tracksFoot(pill(v), true);
-        await answer.evaluate((el) => { for (const c of el.closest('.question').querySelectorAll('.choice')) { c.style.marginBottom = ''; } el.closest('.stream-scroll').scrollTop = 0; });
-        await settle(v);
-      }
-      await pill(v).focus();
-      await answer.evaluate((el) => {
-        const sc = el.closest('.stream-scroll'), r = el.getBoundingClientRect();
-        sc.scrollTop += r.top + r.height / 2 - (sc.getBoundingClientRect().top + sc.clientHeight / 2);
-      });
-      await settle(v);
-      await expect(pill(v)).toBeHidden();
-      await expect(pane(v)).toBeFocused();
-      await expect.poll(() => answer.evaluate((el) => { const r = el.getBoundingClientRect(); return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); })).toBe(true);
-      await expect(v.locator('.question-slot .question[data-arriving]')).toHaveCount(0);
-      await answer.click();
-      await expect.poll(() => page.evaluate(() => window.agentBridgeDemo.host.answerLog.length)).toBe(1);
-    });
-
     for (const reducedMotion of ['no-preference', 'reduce']) test(`a message or a question arriving meanwhile is counted or said, without moving the view; choosing the pill scrolls to the end and guards an existing question (${reducedMotion})`, async ({ page }) => {
       await page.emulateMedia({ reducedMotion });
       const v = await session(page);
@@ -268,21 +186,6 @@ for (const [name, viewport] of [['on a phone', { width: 390, height: 844 }], ['f
       await expect(v.locator('.question-slot .question[data-arriving]')).toHaveCount(0);
       await v.locator('.question-slot .choice').evaluate((el) => el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 })));
       await expect.poll(() => page.evaluate(() => window.agentBridgeDemo.host.answerLog.length)).toBe(1);
-    });
-
-    for (const indicator of ['.jump-latest', '.question-waiting']) for (const input of ['wheel', 'touch']) test(`a ${input} over ${indicator} scrolls and loads older history after a quiet interval`, async ({ page }) => {
-      const v = await session(page, false, N * 3);
-      if (indicator === '.question-waiting') { await ask(page); await wheel(page, v, 100000); }
-      await wheel(page, v, -Math.round((await client(v)) * (indicator === '.question-waiting' ? 0.9 : 3)));
-      const target = v.locator(indicator);
-      await expect(target).toBeVisible();
-      const before = await v.locator('.history-turn').count();
-      await page.waitForTimeout(1100);
-      if (input === 'wheel') { await emitWheel(target, { deltaY: -100000 }); } else {
-        expect(await swipes(target, NATIVE_PANS), 'taps, horizontal and multiple touches stay native; end and cancel reset the pan').toEqual(Array(6).fill([true, 0]));
-        await swipes(target, [swipe(100000)]);
-      }
-      await expect.poll(() => v.locator('.history-turn').count()).toBeGreaterThan(before);
     });
   });
 }

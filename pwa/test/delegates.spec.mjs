@@ -25,6 +25,15 @@ const fact = (page, name) => pane(page).locator(`.fact[data-fact="${name}"] dd`)
 const later = () => new Date(Date.now() + 1000).toISOString();
 const showList = (page) => card(page).getByRole('tab', { name: 'Delegates' }).click();
 const openRow = (page, id) => delegate(page, id).locator('.delegate-summary').click();
+// delegates-view.js: an open running delegate is fetched every POLL_MS, and a change to its entry at
+// most every CHANGE_MS; a failed fetch is tried again after POLL_MS. The cards' clocks tick every 15 s.
+const POLL_MS = 10000;
+const CHANGE_MS = 2000;
+const TICK_MS = 15000;
+// Timing cases run on the page's own clock (#5754, #3311): page.clock.install() before the page
+// opens, so it runs as usual, and runFor() then moves it past a timer at once rather than a test
+// sleeping for it, or waiting for one with only a few seconds' margin on a loaded runner.
+const pass = (page, ms) => page.clock.runFor(ms);
 
 // A zone far from Pacific, so a time shown in Pacific can't pass for the viewer's own.
 test.use({ viewport: { width: 900, height: 800 }, timezoneId: 'Asia/Tokyo', locale: 'en-US' });
@@ -135,6 +144,7 @@ const change = (page, agent, fields) => page.evaluate(({ id, a, fields, at }) =>
 }, { id: SESSION, a: agent, fields, at: later() });
 
 test('a delegate that changes while its words are on their way is fetched again once they are back', async ({ page }) => {
+  await page.clock.install();
   await openDemo(page);
   await showList(page);
   await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
@@ -143,19 +153,23 @@ test('a delegate that changes while its words are on their way is fetched again 
   await say(page, 'demo-agent-suite', 'Found it: commit 4 of 10.');
   await change(page, 'demo-agent-suite', { line: 'Found it.' });
   // The change's fetch comes due while the first is still held.
-  await page.waitForTimeout(2500);
+  await pass(page, CHANGE_MS + 500);
   await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
   await expect.poll(() => fetches(page, 'demo-agent-suite')).toBe(2);
   await expect(pane(page).locator('.delegate-latest .md')).toHaveText('Found it: commit 4 of 10.');
 });
 
 test('an open delegate that is running is fetched again, as a host sends nothing when only its words change', async ({ page }) => {
+  await page.clock.install();
   await openDemo(page);
   await showList(page);
   await openRow(page, 'demo-agent-suite');
   await expect(pane(page).locator('.delegate-latest .md')).toContainText('The suite fails on HEAD');
+  const before = await fetches(page, 'demo-agent-suite');
   await say(page, 'demo-agent-suite', 'Commit 7 of 10 is the first to fail.');
-  await expect(pane(page).locator('.delegate-latest .md')).toHaveText('Commit 7 of 10 is the first to fail.', { timeout: 15000 });
+  await pass(page, POLL_MS);
+  await expect.poll(() => fetches(page, 'demo-agent-suite')).toBe(before + 1);
+  await expect(pane(page).locator('.delegate-latest .md')).toHaveText('Commit 7 of 10 is the first to fail.');
 });
 
 test('a hidden delegate stops polling and returns with its last words and current age before refreshing', async ({ page }) => {
@@ -210,7 +224,7 @@ test('a delegate\'s task and line the budget left out of the list are kept, not 
 });
 
 test('nothing is fetched for a delegate nobody can see: its session left, or gone from the list', async ({ page }) => {
-  test.slow();
+  await page.clock.install();
   await openDemo(page);
   await showList(page);
   // A delegate opened, then gone from the list while its words are on their way.
@@ -232,15 +246,18 @@ test('nothing is fetched for a delegate nobody can see: its session left, or gon
   await expect(card(page)).toBeHidden();
   await say(page, 'demo-agent-suite', 'Commit 7 of 10 is the first to fail.');
   const before = await fetches(page, 'demo-agent-suite');
-  await page.waitForTimeout(11000);
+  // Past a poll and then some: a fetch due while it is out of sight is skipped.
+  await pass(page, POLL_MS + 1000);
   expect(await fetches(page, 'demo-agent-suite')).toBe(before);
   expect(await fetches(page, 'demo-agent-witness')).toBe(1);
-  // Chosen again, it catches up.
+  // Chosen again, it catches up: shown() fetches the one skipped at once.
   await open(page, SESSION);
-  await expect(pane(page).locator('.delegate-latest .md')).toHaveText('Commit 7 of 10 is the first to fail.', { timeout: 15000 });
+  await expect.poll(() => fetches(page, 'demo-agent-suite')).toBe(before + 1);
+  await expect(pane(page).locator('.delegate-latest .md')).toHaveText('Commit 7 of 10 is the first to fail.');
 });
 
 test('a fetch that brings the same words leaves what is shown alone', async ({ page }) => {
+  await page.clock.install();
   await openDemo(page);
   await showList(page);
   await openRow(page, 'demo-agent-suite');
@@ -249,7 +266,8 @@ test('a fetch that brings the same words leaves what is shown alone', async ({ p
   await latest.locator(':scope > *').first().evaluate((el) => { el.dataset.seen = '1'; });
   await change(page, 'demo-agent-suite', { currentTool: { id: 't9', name: 'powershell', summary: 'git bisect good', status: 'running', startedAt: later() }, line: 'Still bisecting.' });
   await expect.poll(() => fetches(page, 'demo-agent-suite')).toBe(2);
-  await page.waitForTimeout(1000);
+  // Past the demo's answer delay, so the second fetch's words are back and drawn.
+  await pass(page, await page.evaluate(() => window.agentBridgeDemo.host.answerDelayMs) + 100);
   await expect(latest.locator(':scope > [data-seen="1"]')).toHaveCount(1);
 });
 
@@ -265,6 +283,7 @@ test('a nested delegate names who started it: aloud under its parent, and in wor
 });
 
 test('a delegate whose words could not be fetched is tried again, finished or not', async ({ page }) => {
+  await page.clock.install();
   await openDemo(page);
   await page.evaluate(() => { window.agentBridgeDemo.host.failDelegateGets = 1; });
   await showList(page);
@@ -272,7 +291,8 @@ test('a delegate whose words could not be fetched is tried again, finished or no
   await openRow(page, 'demo-agent-review');
   const status = pane(page).locator('[role="status"]');
   await expect(status).toHaveText(/^Couldn't load the delegate: .*reconnecting/);
-  await expect(status).toBeHidden({ timeout: 15000 });
+  await pass(page, POLL_MS);
+  await expect(status).toBeHidden();
   await expect(pane(page).locator('.delegate-latest .md')).toHaveText('No regressions: the flag now follows the latest reply.');
 });
 
@@ -819,6 +839,7 @@ test.describe('at three panes', () => {
   });
 
   test('a delegate\'s running tool keeps its row as its clock moves on, so nothing in the list is drawn again', async ({ page }) => {
+    await page.clock.install();
     await openDemo(page);
     await card(page).locator('.strip-item[data-id="demo-agent-witness"]').click();
     // Its calls fetched, the running one first.
@@ -827,8 +848,8 @@ test.describe('at three panes', () => {
     await expect(running).toHaveAttribute('data-status', 'running');
     const was = await running.locator('.tool-time').textContent();
     await running.evaluate((el) => { el.dataset.kept = 'yes'; });
-    // The cards' clocks tick every 15 s.
-    await expect.poll(() => running.locator('.tool-time').textContent(), { timeout: 20000 }).not.toBe(was);
+    await pass(page, TICK_MS + 1000);
+    await expect.poll(() => running.locator('.tool-time').textContent()).not.toBe(was);
     await expect(pane(page).locator('.delegate-tools .tool').first()).toHaveAttribute('data-kept', 'yes');
   });
 
@@ -1037,6 +1058,7 @@ test.describe('at three panes', () => {
   });
 
   test('while a delegate holds the inspector the session\'s Tools are not fetched, and they are once it lets go', async ({ page }) => {
+    await page.clock.install();
     await openDemo(page);
     const c = card(page);
     await expect(c.locator('.tools-panel li.tool').first()).toBeVisible();
@@ -1046,9 +1068,9 @@ test.describe('at three panes', () => {
     await expect(pane(page)).toBeVisible();
     const before = await toolFetches();
     await change(page, 'demo-agent-witness', { line: 'One.' });
-    await page.waitForTimeout(2500);
+    await pass(page, CHANGE_MS + 500);
     await change(page, 'demo-agent-witness', { line: 'Two.' });
-    await page.waitForTimeout(2500);
+    await pass(page, CHANGE_MS + 500);
     expect(await toolFetches()).toBe(before);
     await suite.click();
     await expect.poll(toolFetches).toBeGreaterThan(before);
