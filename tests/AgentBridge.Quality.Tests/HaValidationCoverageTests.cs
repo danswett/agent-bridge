@@ -105,7 +105,7 @@ public class HaValidationCoverageTests
             Needs(jobs, "quality-gate"));
         Assert.Equal(new[] { "plan", "app-pack", "app", "app-installer" }, Needs(jobs, "app-gate"));
         Assert.Equal(new[] { "quality-gate", "app-gate" }, Needs(jobs, "publish-gate"));
-        Assert.Equal("${{ github.event.pull_request.draft && 'quality-gate (fast ring)' || 'quality-gate' }}",
+        Assert.Equal(CiMainPathTests.FastRingGateName,
             ((YamlMappingNode)jobs["quality-gate"])["name"].ToString());
     }
 

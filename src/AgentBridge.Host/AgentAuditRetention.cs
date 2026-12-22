@@ -118,9 +118,9 @@ public sealed partial class AgentAuditLog
     static void Reserve(Dictionary<(string, Guid), long> into, string action, GateAuditMetadata? gate, string outcome, long bytes)
     {
         if (gate is { Phase: "intent" }) { into[(action, gate.Operation)] = bytes * 2 + 4096; }
-        // An unconfirmed terminal spends only its own allowance; the operation remains unresolved.
+        // A terminal that GateAuditProjection still reads as unresolved spends only its own allowance.
         else if (gate is { Phase: "terminal" } && into.TryGetValue((action, gate.Operation), out var left))
-        { if (outcome == "unconfirmed") { into[(action, gate.Operation)] = Math.Max(0, left - bytes - 1); } else { into.Remove((action, gate.Operation)); } }
+        { if (outcome is "attempted" or "reserved" or "unconfirmed") { into[(action, gate.Operation)] = Math.Max(0, left - bytes - 1); } else { into.Remove((action, gate.Operation)); } }
     }
 
     void RememberReservation(string folder, string file, Line line)
@@ -148,7 +148,8 @@ public sealed partial class AgentAuditLog
 
     void Compact(string folder, DateTimeOffset now, long required, bool grant)
     {
-        if (DeviceKey is null || ReadHead(folder, false) is not { Fault: "none" } head ||
+        // The profile answer: compaction waits for both streams, as when one head carried both (#7041 A2).
+        if (DeviceKey is null || ReadHead(folder, false) is not { Fault: "none" } head || Continuity(profile, true, log) != "none" ||
             VerifyProfile(profile, false, log, key: DeviceKey) is not (true, false)) { return; }
         var emptyAdoption = head.Adopted && head.AdoptedGatedRows == 0 && head.AdoptedPrefix is { } adopted &&
             TryCountAdoptedRows(folder, false, adopted, out var count) && count == 0;

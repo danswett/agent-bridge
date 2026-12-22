@@ -9,7 +9,8 @@
 #
 # -MainHead is main's head as the publish job read it: the commit must be on main's line. A commit
 # main has since moved past, app changes or not, still publishes; main's later run publishes its own
-# higher version over it (#4104). A dry run needs no -MainHead. -MainRepo is no longer read; it is
+# higher version over it (#4104). The train may release a commit behind a red head (its newest green
+# one, Fable plan 6.1), and the notes then say how many commits behind main's head it was built. A dry run needs no -MainHead. -MainRepo is no longer read; it is
 # accepted so CI's call stays valid until ci.yml stops passing it.
 #
 # Releases are spaced (owner decision, native release-spacing): a run publishes only once the newest
@@ -231,6 +232,7 @@ if ($publishing -and $released.Count -and -not $DryRun) {
         throw "$Commit doesn't follow $latestTag's commit $latestCommit (compare: '$ancestry'); not publishing $tag"
     }
 }
+$behind = 0
 if ($publishing -and -not $DryRun -and $MainHead -cne $Commit) {
     # A run publishes its commit even when main has since moved on with app changes: with runs of
     # 40-60 minutes and frequent merges, standing aside for main's later run left every run stale
@@ -241,6 +243,9 @@ if ($publishing -and -not $DryRun -and $MainHead -cne $Commit) {
     # the publish job read it under this lock; anything that can't be read or isn't stops.
     $tail = [string](Invoke-Gh api "repos/$Repository/compare/$Commit...$MainHead" --jq '.status')
     if ($tail -cne 'ahead') { throw "main's head $MainHead doesn't follow $Commit (compare: '$tail'); not publishing $tag" }
+    $behind = [string](Invoke-Gh api "repos/$Repository/compare/$Commit...$MainHead" --jq '.ahead_by')
+    if ($behind -cnotmatch '^[0-9]+$') { throw "couldn't read how far main's head $MainHead is past $Commit ('$behind'); not publishing $tag" }
+    $behind = [int]$behind
 }
 # --- Spacing, last, so it only ever holds a run that would otherwise publish. Read under the publish
 # lock: the newest release, of any version or kind, that installed copies can see. A deferred run
@@ -427,7 +432,7 @@ if ($publishing) {
         $hasDelta = [bool]($builds | Where-Object { Test-Path $_.DeltaPath })
         $installers = @($builds | ForEach-Object { "$($_.Expected.Installer) on $(if ($_.Machine -eq 'x64') { 'an x64 PC' } else { 'a Windows on Arm PC' })" })
         $notes = @(
-            "Pre-release of the $AppProductName Windows app and host, built from main at $Commit$run."
+            "Pre-release of the $AppProductName Windows app and host, built from main at $Commit$(if ($behind) { ", $behind commits behind main's head $MainHead" })$run."
             $(if ($spacingNote) { ''; $spacingNote })
             ''
             $changeNotes

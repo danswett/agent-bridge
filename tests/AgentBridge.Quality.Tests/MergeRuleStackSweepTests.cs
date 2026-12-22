@@ -225,6 +225,6 @@ public partial class MergeRuleTests
         // layer more often than that fails here.
         Assert.InRange(github.Queries.Count, 450, 570);
         Assert.InRange(github.RestPaths.Count, 280, 350);
-        Assert.Equal(2 + 3 * 19, github.RestPaths.Count(p => p.Contains("/stacks", StringComparison.Ordinal))); // the listing's page and the empty one after it; each top's stack read again after each of its three judgements; none for a pull request into main
+        Assert.Equal(2 + 2 * 19, github.RestPaths.Count(p => p.Contains("/stacks", StringComparison.Ordinal))); // the listing's page and the empty one after it; each top's stack read twice, not again in the re-read before a post (#8378); none for a pull request into main
     }
 }

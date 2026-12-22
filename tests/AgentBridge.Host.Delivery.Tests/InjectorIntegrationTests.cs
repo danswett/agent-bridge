@@ -56,6 +56,10 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
         catch (UnauthorizedAccessException) { }
     }
 
+    // A terminated echo still in console startup can take well over 5 s to exit on a loaded
+    // runner (#8321, #8322). The wait only bounds a hang; a stopped echo returns at once.
+    const uint StopWaitMs = 60_000;
+
     sealed record Echo(int Pid, nint Window, string Log);
 
     // Starts the echo program in a console of its own (CREATE_NEW_CONSOLE), hidden, and waits
@@ -91,7 +95,7 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
             output.WriteLine(failures[^1]);
             // No test keys have been sent yet. Stop only this owned echo before starting afresh.
             TerminateProcess(process.Process, 1);
-            Assert.Equal(0u, WaitForSingleObject(process.Process, 5000));
+            Assert.Equal(0u, WaitForSingleObject(process.Process, StopWaitMs));
         }
         throw new Xunit.Sdk.XunitException($"echo did not become ready after two starts; {string.Join("; ", failures)}");
     }
@@ -132,7 +136,7 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
             if (exits)
             {
                 Assert.True(TerminateProcess(handle, 42));
-                Assert.Equal(0u, WaitForSingleObject(handle, 5000));
+                Assert.Equal(0u, WaitForSingleObject(handle, StopWaitMs));
             }
             return EchoReady(Path.Combine(root, "missing-ready.log"), handle, seconds: 0);
         }));
