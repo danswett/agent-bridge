@@ -1679,11 +1679,15 @@ It also refuses while mail already accepted for the console still waits ("the se
 console; try again once they are delivered"), or when that cannot be read, since the exit would drop it as `target-ended`;
 from that check until the adopt settles, new lane mail to the session is refused `busy` with no record, so its retry is admitted after.
 
-Result is `{ "outcome", "reason"? }` (`ToHeadlessResult`): `converted` once the keeper
+Result is `{ "outcome", "reason"?, "exited"? }` (`ToHeadlessResult`): `converted` once the keeper
 loaded the session, or `refused` with a reason. A reason from before `/exit` (such as
 `in-turn`, `asking` or `headless-unavailable`) means the session is untouched; one saying
-its console exited means it has ended and is resumed at the machine. Unknown outcomes read
-as `refused`.
+its console exited means it has ended and is resumed at the machine. A refusal also says
+`exited`: `false` when nothing was typed into the console, `true` when it had already exited (a
+resume that failed after it, whatever its reason's words), so a client keeps the "look at it on
+the machine" warning without parsing the reason. It is left out when `/exit` was typed but the
+console did not exit in time (`console-did-not-exit`: it was written to and may still exit), and
+by an older host; a client reads it as unknown. Unknown outcomes read as `refused`.
 
 ### `push.subscribe`
 

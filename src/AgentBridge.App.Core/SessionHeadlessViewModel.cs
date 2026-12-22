@@ -7,8 +7,9 @@ namespace AgentBridge.App.Core;
 // ends the session's console between turns and resumes it in a keeper with no window; what arrives meanwhile waits in its inbox.
 // Ending the console removes the session's card, often before the machine replies: what the reply says, and any recovery it
 // asks for, then goes to `gone` (the app's session notice, CardContext.Notice), named by the session's title, not to this card. A reply
-// that came first and asks for recovery because the console exited, or may have (the answer was lost), is moved there when the card
-// goes (Removed, not a capability's loss), so the card's removal does not take it away. A refusal that left the console alone never is.
+// that came first and did not convert it is moved there when the card goes (Removed, not a capability's loss), so the card's removal does
+// not take it away, unless the machine said its console was left alone (Exited false). Whether the console exited is the result's own
+// flag, never read from its words, so a resume that fails after the exit (its keeper not started) is kept too. Said there once at most.
 public sealed class SessionHeadlessViewModel(Func<Task<JsonElement>> convert, Func<bool> current, Func<string?> machine,
     Func<string>? title = null, Action<string, Tone>? gone = null) : Observable, IDisposable
 {
@@ -33,10 +34,13 @@ public sealed class SessionHeadlessViewModel(Func<Task<JsonElement>> convert, Fu
         ["other-holder"] = "another Copilot on that machine has it open too; close that one first",
         ["holders-unknown"] = "that machine could not tell whether another Copilot has it open; try again, or convert it at the machine",
     };
-    bool pending, disposed, removed;
+    // Whether the session's console was left alone by a press that did not convert it: Unknown when the machine did not say (an older
+    // host, an answer lost or an error), which is kept as Exited is.
+    enum ConsoleFate { Untouched, Exited, Unknown }
+    bool pending, disposed, removed, published;
     // Converted: like the PWA's #converted, the card never offers a second conversion.
     bool converted;
-    // A result that asks for recovery after its console exited, said only on this card so far.
+    // A result that may need recovery at the machine, said only on this card so far.
     (string Text, Tone Tone)? unsaid;
     string statusText = "";
     Tone statusTone;
@@ -66,7 +70,7 @@ public sealed class SessionHeadlessViewModel(Func<Task<JsonElement>> convert, Fu
         if (!CanPress) { StatusTone = Tone.Bad; return StatusText = "Not converted: the session is no longer current or connected."; }
         pending = true;
         unsaid = null;
-        var exited = false;
+        var console = ConsoleFate.Untouched;
         StatusTone = Tone.Progress;
         StatusText = $"Converting on {MachineName}...";
         Refresh();
@@ -77,20 +81,27 @@ public sealed class SessionHeadlessViewModel(Func<Task<JsonElement>> convert, Fu
             var reason = result.ValueKind == JsonValueKind.Object && result.TryGetProperty("reason", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
             converted = outcome == "converted";
             StatusTone = converted ? Tone.Ok : Tone.Warn;
-            exited = outcome != "converted" && reason?.StartsWith("its console exited", StringComparison.Ordinal) == true;
+            var exited = result.ValueKind == JsonValueKind.Object && result.TryGetProperty("exited", out var x) && x.ValueKind is JsonValueKind.True or JsonValueKind.False ? x.GetBoolean() : (bool?)null;
+            console = outcome == "converted" || exited == false ? ConsoleFate.Untouched : exited == true ? ConsoleFate.Exited : ConsoleFate.Unknown;
             StatusText = outcome == "converted" ? $"Converted to headless on {MachineName}."
                 : $"Not converted: {(reason is null ? "the machine refused" : Words.GetValueOrDefault(reason, reason))}.";
         }
         catch (Exception e) when (e is TimeoutException or IOException or OperationCanceledException or ObjectDisposedException)
-        { StatusTone = Tone.Warn; StatusText = $"Not confirmed: {e.Message}; look at the session on {MachineName}."; exited = true; }
+        { StatusTone = Tone.Warn; StatusText = $"Not confirmed: {e.Message}; look at the session on {MachineName}."; console = ConsoleFate.Unknown; }
         catch (Exception e) when (e is HostErrorException or InvalidOperationException or JsonException)
-        { StatusTone = Tone.Bad; StatusText = $"Not converted: {e.Message}"; }
+        { StatusTone = Tone.Bad; StatusText = $"Not converted: {e.Message}"; console = ConsoleFate.Unknown; }
         finally { pending = false; Refresh(); }
-        if (removed) { Spill((StatusText, StatusTone)); } else if (!disposed && exited) { unsaid = (StatusText, StatusTone); }
+        if (removed) { Spill((StatusText, StatusTone)); } else if (!disposed && console != ConsoleFate.Untouched) { unsaid = (StatusText, StatusTone); }
         return StatusText;
     }
 
-    void Spill((string Text, Tone Tone) said) => gone?.Invoke($"{title?.Invoke() ?? "The session"}: {said.Text}", said.Tone);
+    void Spill((string Text, Tone Tone) said)
+    {
+        if (published) { return; }
+        published = true;
+        unsaid = null;
+        gone?.Invoke($"{title?.Invoke() ?? "The session"}: {said.Text}", said.Tone);
+    }
 
     // The card was removed: whatever its press says from now on, and a recovery it said only here, go to the notice.
     public void Removed()

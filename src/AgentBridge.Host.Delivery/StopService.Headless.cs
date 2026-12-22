@@ -6,8 +6,9 @@ namespace AgentBridge.Host.Delivery;
 
 // What converting a typed session to headless came to at its console. Exited: the console is gone; Refusal is then null when the session was
 // adopted, or why adopting it failed. Not exited: Refusal says why, nothing was adopted, and the session is still typed. Console is the
-// process that exited and what a self-relaunch put around it, which no later holder check counts as another holder.
-public sealed record HeadlessExit(bool Exited, string? Refusal, IReadOnlySet<SessionProcess>? Console = null);
+// process that exited and what a self-relaunch put around it, which no later holder check counts as another holder. Typed: /exit reached
+// the console (or its typing was interrupted) but it did not exit in time, so it was written to and may still exit.
+public sealed record HeadlessExit(bool Exited, string? Refusal, IReadOnlySet<SessionProcess>? Console = null, bool Typed = false);
 
 public sealed partial class StopService
 {
@@ -74,7 +75,7 @@ public sealed partial class StopService
             if (!await held.WaitForExitAsync(wait))
             {
                 log($"{Short(sessionId)} (pid {pid}) did not exit within {wait.TotalSeconds:0} s, so it stays a typed session");
-                return No("console-did-not-exit");
+                return new(false, "console-did-not-exit", Typed: true);
             }
             // A runtime that resumed it while its console was exiting keeps it: never adopted beside one.
             var notAdopted = source.OtherHolder(sessionId, console);

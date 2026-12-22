@@ -1514,34 +1514,40 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // Convert to headless (inbox-contract §7.6): a typed Copilot session this host sees is ended at its console and resumed by a keeper that
     // loads it, in the folder and with the model it ran with, with Allow all (what this host launched it with; a session started by hand
     // asks, and one that asks is refused: #8539), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
-    // (StopService.ExitToHeadlessAsync); nothing is typed unless the account check passes first. Null once the keeper loaded the session;
-    // otherwise why not. Refused before /exit, the session is untouched; its console gone but not adopted, it is simply ended, resumable at
+    // (StopService.ExitToHeadlessAsync); nothing is typed unless the account check passes first. Converted once the keeper loaded the
+    // session; otherwise refused, saying why. Refused before /exit, the session is untouched; its console gone but not adopted, it is simply ended, resumable at
     // the machine; adopted, a resume that fails is given up as an update's is (the session's error raised). hold, when given, refuses while
     // mail accepted for the console still waits (it would be dropped as target-ended once the console exits) and otherwise holds new
     // console mail off from just before /exit until the adopt has settled.
-    public async Task<string?> ToHeadlessAsync(string sessionId, bool allowAll, Func<Guid, Func<string?>, Task<HeadlessExit>> exit, CancellationToken ct,
+    // Every refusal says whether the console had already exited (ToHeadlessResult.Exited): a resume that fails after it (its keeper not
+    // started, not loaded in time) is as much "look at it on the machine" as one that names the exit, so the app keeps its warning.
+    public async Task<ToHeadlessResult> ToHeadlessAsync(string sessionId, bool allowAll, Func<Guid, Func<string?>, Task<HeadlessExit>> exit, CancellationToken ct,
         Func<string, (string? Refusal, IDisposable? Hold)>? hold = null)
     {
-        if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return "headless-unavailable"; }
+        static ToHeadlessResult Untouched(string why) => new(ToHeadlessOutcome.Refused, why, Exited: false);
+        static ToHeadlessResult Ended(string why) => new(ToHeadlessOutcome.Refused, why, Exited: true);
+        // /exit was typed but the console did not exit in time: it was written to and may still exit, so whether it exited is unknown.
+        static ToHeadlessResult Unknown(string why) => new(ToHeadlessOutcome.Refused, why);
+        if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return Untouched("headless-unavailable"); }
         // Checked before /exit, as a launch is: launching turned off, or no reply path, leaves the console as it is.
-        if (!Config.Enabled) { return KillSwitchCode; }
-        if (ReplyPathNotReady() is not null) { return "reply-path-not-ready"; }
-        if (!allowAll) { return AskNotConverted; }
-        if (source.Get(sessionId) is not { Agent: AgentKind.Copilot } session) { return "session-ended"; }
-        if (session.Cwd is not { } cwd || !Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) { return "folder-unknown"; }
+        if (!Config.Enabled) { return Untouched(KillSwitchCode); }
+        if (ReplyPathNotReady() is not null) { return Untouched("reply-path-not-ready"); }
+        if (!allowAll) { return Untouched(AskNotConverted); }
+        if (source.Get(sessionId) is not { Agent: AgentKind.Copilot } session) { return Untouched("session-ended"); }
+        if (session.Cwd is not { } cwd || !Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) { return Untouched("folder-unknown"); }
         var key = Guid.NewGuid();
-        if ((await CheckAccount(key, ct)).Refusal is { } refused) { return refused; }
+        if ((await CheckAccount(key, ct)).Refusal is { } refused) { return Untouched(refused); }
         var settings = new HeadlessSuspended(key, sessionId, cwd, session.Model is { Length: > 0 } model ? model : null, allowAll, provenance.DepthKept(sessionId));
         var (waiting, held) = hold?.Invoke(sessionId) ?? (null, null);
-        if (waiting is not null) { return waiting; }
+        if (waiting is not null) { return Untouched(waiting); }
         HeadlessExit exited;
         using (held) { exited = await exit(key, () => headless.Adopt(settings)); }
-        if (!exited.Exited) { return exited.Refusal ?? "console-did-not-exit"; }
-        if (exited.Refusal is { } notAdopted) { return $"its console exited but it was not adopted ({notAdopted}); resume it at the machine"; }
+        if (!exited.Exited) { return exited.Typed ? Unknown(exited.Refusal ?? "console-did-not-exit") : Untouched(exited.Refusal ?? "exit-not-typed"); }
+        if (exited.Refusal is { } notAdopted) { return Ended($"its console exited but it was not adopted ({notAdopted}); resume it at the machine"); }
         var console = new HashSet<SessionProcess>(exited.Console ?? new HashSet<SessionProcess>());
         var resumed = await ResumeOneAsync(headless, settings, "converted from its console", ct, () => source.OtherHolder(sessionId, console));
-        return resumed is { } r && r.StartsWith(HeldPrefix, StringComparison.Ordinal)
-            ? $"its console exited but another process may hold it ({r[HeldPrefix.Length..]}); resume it at the machine" : resumed;
+        return resumed is null ? new(ToHeadlessOutcome.Converted) : Ended(resumed.StartsWith(HeldPrefix, StringComparison.Ordinal)
+            ? $"its console exited but another process may hold it ({resumed[HeldPrefix.Length..]}); resume it at the machine" : resumed);
     }
 
     bool KeeperAlive(IHeadlessLauncher headless, Guid key)

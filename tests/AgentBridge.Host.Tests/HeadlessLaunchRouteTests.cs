@@ -240,17 +240,17 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     // it keeps (unknown, so 1). Nothing reaches its console unless headless and launching are on the account passes and no mail waits for it; the exit adopts it; a console that stays is not resumed.
     // A session that asks for permissions is refused before /exit (#8539): a headless session cannot answer its permission prompts yet.
     [Theory]
-    [InlineData("resumed", null)]
-    [InlineData("ask", "a headless session cannot answer permission prompts yet; this session asks for permissions, so it was left as it is")]
-    [InlineData("account", "no premium interactions left")]
-    [InlineData("off", "headless-unavailable")]
-    [InlineData("disabled", "kill-switch")]
-    [InlineData("stays", "console-did-not-exit")]
-    [InlineData("not-adopted", "its console exited but it was not adopted (backpressure: launches); resume it at the machine")]
-    [InlineData("resume-fails", "its keeper ended without loading the session")]
-    [InlineData("held-at-load", "its console exited but another process may hold it (other-holder); resume it at the machine")]
-    [InlineData("mail-waits", "the session still has 2 message(s) waiting for its console; try again once they are delivered")]
-    public async Task A_typed_session_converts_to_headless_through_its_console_exit_and_a_resume(string how, string? expected)
+    [InlineData("resumed", null, null)]
+    [InlineData("ask", "a headless session cannot answer permission prompts yet; this session asks for permissions, so it was left as it is", false)]
+    [InlineData("account", "no premium interactions left", false)]
+    [InlineData("off", "headless-unavailable", false)]
+    [InlineData("disabled", "kill-switch", false)]
+    [InlineData("stays", "console-did-not-exit", null)]
+    [InlineData("not-adopted", "its console exited but it was not adopted (backpressure: launches); resume it at the machine", true)]
+    [InlineData("resume-fails", "its keeper ended without loading the session", true)]
+    [InlineData("held-at-load", "its console exited but another process may hold it (other-holder); resume it at the machine", true)]
+    [InlineData("mail-waits", "the session still has 2 message(s) waiting for its console; try again once they are delivered", false)]
+    public async Task A_typed_session_converts_to_headless_through_its_console_exit_and_a_resume(string how, string? expected, bool? exited)
     {
         const string Typed = "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e";
         var started = DateTimeOffset.UtcNow;
@@ -270,14 +270,14 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         {
             exits.Add(key);
             Assert.False(hold.Disposed); // new console mail is held off across the exit and the adopt
-            if (how == "stays") { return Task.FromResult(new HeadlessExit(false, "console-did-not-exit")); }
+            if (how == "stays") { return Task.FromResult(new HeadlessExit(false, "console-did-not-exit", Typed: true)); }
             f.Processes.Exit(AgentKind.Copilot, 7200);
             // A runtime that resumed it after the exit check is fenced off from the keeper's load.
             if (how == "held-at-load") { f.Processes.Run(AgentKind.Copilot, 7300, $"copilot --session-id {Typed}", DateTimeOffset.UtcNow); }
             return Task.FromResult(new HeadlessExit(true, adopt()));
         }, CancellationToken.None, session => how == "mail-waits" ? (expected, null) : (null, hold));
 
-        Assert.Equal(expected, result);
+        Assert.Equal(expected is null ? new(ToHeadlessOutcome.Converted) : new ToHeadlessResult(ToHeadlessOutcome.Refused, expected, exited), result);
         Assert.Equal(how is "account" or "off" or "disabled" or "ask" or "mail-waits" ? 0 : 1, exits.Count);
         Assert.Equal(how is "account" or "off" or "disabled" or "stays" or "ask" or "mail-waits" ? 0 : 1, converting.Adopted.Count);
         Assert.Equal(exits.Count == 1, hold.Disposed);
