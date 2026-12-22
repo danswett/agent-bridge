@@ -97,6 +97,20 @@ public sealed class QuestionView : StackPanel
             Children.Add(new TextBlock { Text = note, Style = Muted(), TextWrapping = TextWrapping.Wrap });
         }
         Children.Add(new MarkdownView { Approval = vm.Approval, Markdown = vm.Message });
+        // The call Approve once lets run, drawn as written (P9a): Approve names exactly this text.
+        if (vm.Input is { } input)
+        {
+            var label = new TextBlock { Text = "It runs:", Style = Muted(), TextWrapping = TextWrapping.Wrap };
+            AutomationId(label, "QuestionInputLabel");
+            Children.Add(label);
+            foreach (var note in vm.InputNotes)
+            {
+                Children.Add(new TextBlock { Text = note, Style = Muted(), TextWrapping = TextWrapping.Wrap });
+            }
+            var block = new MarkdownView { Approval = true, Markdown = input };
+            AutomationId(block, "QuestionInput");
+            Children.Add(block);
+        }
 
         if (!vm.Answerable)
         {
