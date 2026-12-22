@@ -1726,10 +1726,12 @@ public sealed class CopilotAcpAdapterTests
             Assert.Equal<AgentBridge.Protocol.UserMessageFrom?>([null, AgentBridge.Protocol.UserMessageFrom.Agent], KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Prompt!.From));
             var resumed = new KeeperTranscript(folder);
             resumed.BeginReplay();
-            foreach (var text in new[] { "mine", "theirs" }) { resumed.ApplyReplay(Update("user_message_chunk", text)); resumed.ApplyReplay(Update("agent_message_chunk", "ok")); }
+            foreach (var text in new[] { "mine", "theirs", "unsaved" }) { resumed.ApplyReplay(Update("user_message_chunk", text)); resumed.ApplyReplay(Update("agent_message_chunk", "ok")); }
             resumed.CommitReplay("sess_1");
             resumed.Flush();
-            Assert.Equal<AgentBridge.Protocol.UserMessageFrom?>([null, AgentBridge.Protocol.UserMessageFrom.Agent], KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Prompt!.From));
+            // One the keeper never saved (a crash before its turn was written) has no known sender: never the person's (#8316 review).
+            Assert.Equal<AgentBridge.Protocol.UserMessageFrom?>([null, AgentBridge.Protocol.UserMessageFrom.Agent, AgentBridge.Protocol.UserMessageFrom.Other],
+                KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Prompt!.From));
         }
         finally { Directory.Delete(folder, true); }
     }
