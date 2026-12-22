@@ -133,6 +133,24 @@ public class CiRunnerPoolTests
         Assert.EndsWith($"hosted fallback reason: {reason}", result.Summary);
     }
 
+    // AB_CI_PR_POOL_WAIT=true holds a pull request's Windows shards for ab-ci-pr with no release in flight, under the same guards
+    // (3 ab-ci-pr runners online, the cap admitting every idle one); unset or any other value leaves the spill to hosted.
+    [Theory]
+    [InlineData("pull_request", "true", 3, "[7,5,6,8,9,3,4,1,2]", "none (AB_CI_PR_POOL_WAIT: every Windows shard waits for ab-ci-pr)")]
+    [InlineData("pull_request", "", 3, "[7]", "insufficient eligible runners")]
+    [InlineData("pull_request", "1", 3, "[7]", "insufficient eligible runners")]
+    [InlineData("pull_request", "true", 2, "[7]", "insufficient eligible runners")]
+    [InlineData("push", "true", 3, "[]", "no eligible runners")]
+    public void The_pr_pool_wait_variable_holds_a_pull_requests_windows_shards_for_ab_ci_pr(string eventName, string wait, int online, string expected, string reason)
+    {
+        var runners = new[] { Runner("ab-ci-pr", name: "ab-ci-vm03-1") }
+            .Concat(Enumerable.Range(2, online - 1).Select(i => Runner("ab-ci-pr", busy: true, name: $"ab-ci-vm04-{i}"))).ToArray();
+        var pages = JsonSerializer.Serialize(new[] { new { total_count = runners.Length, runners } });
+        var result = RunPool(eventName, pages, scenario: new Dictionary<string, string> { ["PR_POOL_WAIT"] = wait, ["RELEASES"] = DispatchRuns("") });
+        Assert.Equal(expected, result.Shards);
+        Assert.EndsWith($"hosted fallback reason: {reason}", result.Summary);
+    }
+
     // Plan's release-in-flight step (product's PR max-parallel, product-complete's pool on a main push) applies the same test as the hold, with the run token: a failed or
     // unparsable read writes nothing, so product's parallelism is unchanged.
     [Theory]
