@@ -683,25 +683,34 @@ test('a machine not shown has its load read once with the look, kept with when i
   fleet.forget('a');
   assert.equal(fleet.probedLoad('a'), null);
 });
-
-// Q12 P2: a host that answers load.get with a refusal has said it has no figures, so the last
-// reading goes; a look that gets no answer at all says nothing, so the reading stays.
-test('a load.get the host refuses drops the last reading of that machine; one that gets no answer keeps it', async () => {
+// #9105 review: a machine that refuses load.get loses its bars; one that cannot be reached keeps them.
+test('a machine not shown that refuses load.get has its probed load dropped, but one whose load.get gets no answer keeps it', async () => {
   let now = 1000;
-  const record = { state: 'fresh', ageMs: 2000, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 } };
-  let answer = () => record;
-  const { fleet } = fleetWith({
-    a: { machine: {}, capabilities: ['sessions.read', 'load'], answer: (op) => (op === 'load.get' ? answer() : null) },
-  }, { now: () => now });
-  const look = async () => { now += PROBE_EVERY_MS + 1; fleet.probe(); await fleet.idle(); };
-  await look();
+  let answer = () => ({ state: 'fresh', ageMs: 0, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 } });
+  const { fleet } = fleetWith({ a: { machine: {}, capabilities: ['sessions.read', 'load'], answer: (op) => (op === 'load.get' ? answer() : null) } }, { now: () => now });
+  fleet.probe();
+  await fleet.idle();
   assert.notEqual(fleet.probedLoad('a'), null);
 
   answer = () => { throw new HostError('load.get', 'timed out'); };
-  await look();
-  assert.notEqual(fleet.probedLoad('a'), null, 'no answer keeps the reading');
+  now += 60000;
+  fleet.probe();
+  await fleet.idle();
+  assert.notEqual(fleet.probedLoad('a'), null);
 
-  answer = () => { throw new HostError('load.get', 'unknown op', { fromHost: true }); };
-  await look();
-  assert.equal(fleet.probedLoad('a'), null, 'a refusal drops it');
+  answer = () => { throw new HostError('load.get', 'not available', { fromHost: true }); };
+  now += 60000;
+  fleet.probe();
+  await fleet.idle();
+  assert.equal(fleet.probedLoad('a'), null);
+});
+test('a machine shown whose hello no longer offers load has its probed load dropped', async () => {
+  const { hosts, fleet } = fleetWith({ a: { machine: {}, capabilities: ['sessions.read', 'load'], answer: (op) => (op === 'load.get' ? { state: 'fresh', ageMs: 0, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 } } : null) } });
+  fleet.probe();
+  await fleet.idle();
+  assert.notEqual(fleet.probedLoad('a'), null);
+
+  hosts.view({ id: 'a', client: { synced: true, on() {} }, machine: {}, capabilities: ['sessions.read'] });
+  assert.equal(fleet.probedLoad('a'), null);
+  fleet.clear();
 });
