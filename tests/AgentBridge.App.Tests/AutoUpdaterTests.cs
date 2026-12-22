@@ -5335,10 +5335,16 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await auto.TickAsync();
         Assert.Equal(checks, updater.Checks);
         Assert.Single(host.Sent(HostOps.Stop));
+        // Copilot on #8730: the failure stays shown between presses; a new press is newer than it.
+        var zone = TimeZoneInfo.Utc;
+        Assert.Equal(UpdateStatusKind.CouldNotSwitch, UpdateStatus.From(auto.State, time.GetUtcNow(), zone)!.Kind);
 
         updater.ApplyFails = null;
+        UpdateStatusLine? during = null;
+        updater.OnApply = () => during = UpdateStatus.From(auto.State, time.GetUtcNow(), zone);
         Assert.Null(await auto.RestartToUpdateAsync());
         Assert.True(updater.Applied);
+        Assert.NotEqual(UpdateStatusKind.CouldNotSwitch, during!.Kind);
     }
 
     // A host slow to go: its pipe still answers after it was asked to stop, until the test lets it

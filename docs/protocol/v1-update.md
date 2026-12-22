@@ -165,7 +165,7 @@ review, Low). A client sends it only to a machine whose state says `canUpdateNow
 | `phase` | `idle` `checking` `downloading` `waiting` `installing` | `waiting`: a release is downloaded and will install, because a device asked, at once (#6496); an accepted Update now (`requestNow`) does not wait for session activity within its consent window (#6513), though older hosts can return that hold. Any usage-check hold (`waitingCode` `usage-check`) ends `refused` with code `usage-check` after 11 minutes; past its 15 minutes the press is kept but no longer covers what was confirmed (#6507, [The confirmation](#the-confirmation)). One downloaded and waiting for the person at the machine is `idle`, with `available` set |
 | `progress` | int? | 0–100 while downloading |
 | `waiting` | string? | While waiting: for what (a session busy, another profile running). Also, in any phase, once a release has waited more than six hours (held by the machine, or downloaded and not restarted into): "Needs you: the update to X has waited since T because Y" (#800, a reminder; nothing installs because of it) |
-| `request` | string? | The press being carried out now, if one is |
+| `request` | string? | The press being carried out now, if one is; a Restart to update has its own until its result, never in `last` |
 | `automatic` | bool | Whether the app installs updates without being asked. From #516 on, `true` only on a machine set to "Install between turns" (#689), whose phase is then `waiting` while a release waits for idle-snapshot settling, a readable snapshot or the update window (#4468). Running turns and pending questions never hold it (#6500, #6530) |
 | `last` | `UpdateResult`? | How the last update asked for, or installed by itself, ended |
 | `canUpdateNow` | bool | **#1159, the host's.** Whether Update now can be pressed here: the app running, installed and new enough to carry it out (it says so in `host.update.report`'s `carriesUpdateNow`), `permissions.remoteManage` on, the machine not read-only, no agent sign-in under way, no other Update now downloading or leaving (no restart slot is needed since Dec 14: updates are taken as often as they are offered). Absent reads as false. Whatever the app puts here is dropped |
@@ -254,7 +254,7 @@ copy no updater can update, and otherwise always names the release running:
 - `Could not switch to 0.1.6: <reason>. Still on 0.1.5, which works. <next>`. Next is "Try again after HH:MM"
   (`updateNowAt`), "It tries again at the next update check" (automatic), or "Update again to retry". A newer release found since does not hide it,
   and neither does a downloading, installing or waiting `phase`. Only a later press hides it: a `request` other than the
-  failed `last.request`.
+  failed `last.request` (a Restart to update at the machine shows its own until it ends).
 - `The update could not switch: <reason>. Still on 0.1.5, which works. <next>` when a failed `last` names no
   target or names the release still running (an install that did not take); it is never "Up to date".
 - `The update has not finished: the app is on 0.1.6 but the host is on 0.1.5. <next>` for `code: version-skew`.

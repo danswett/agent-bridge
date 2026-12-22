@@ -19,8 +19,8 @@ public static class UpdateStatus
         if (s.Current is not { } running) { return null; }
         var next = s.Available ?? "the update";
         var still = $" Still on {running}.";
-        // A phase never hides a failed or refused switch (Copilot on #8730); only a later press, another Request, is
-        // newer than it. An automatic retry has no Request, so the failure, which says it tries again, stays shown.
+        // A phase never hides a failed or refused switch (Copilot on #8730); only a later press, another Request (a
+        // Restart to update carries its own until it ends), is newer than it. An automatic retry has no Request, so the failure, which says it tries again, stays shown.
         var failed = s.Last is { Outcome: UpdateOutcome.Failed or UpdateOutcome.Refused } f && !(s.Request is { } r && r != f.Request);
         if (!failed && s.Phase == UpdatePhase.Downloading)
         {
