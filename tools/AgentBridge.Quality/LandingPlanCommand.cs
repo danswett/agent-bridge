@@ -82,8 +82,14 @@ static class LandingPlanCommand
                 return 1;
             }
             // A full batch needs no more snapshots: each costs GraphQL points, and the rest are the next batch's to read.
-            if (Pick(candidates, max).Members.Count >= max) break;
-            if (MergeStepCommand.Judge(gh, repository, dir, pr, output) is not { } j) { failed = 1; continue; }
+            // They are still named as left out, unread.
+            if (Pick(candidates, max).Members.Count >= max) { candidates.Add(new(pr, "", "", "", "", "the batch is full")); continue; }
+            if (MergeStepCommand.Judge(gh, repository, dir, pr, output) is not { } j)
+            {
+                output.WriteLine($"landing: #{pr} left out: it could not be read");
+                failed = 1;
+                continue;
+            }
             var head = Regex.Match(j.Said, @"^arm: yes head=([0-9a-f]{40})$", RegexOptions.Multiline).Groups[1].Value;
             candidates.Add(new(pr, head, j.State, j.Main, j.Generation, j.Rc == 0 && head.Length > 0 ? null : "arm-check did not say yes"));
         }

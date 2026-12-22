@@ -104,7 +104,12 @@ static class LandingCandidateCommand
                 if (now.Length == 0) failed = "main could not be read again";
                 else if (now != main) return Done(0, $"landing: no candidate: main moved from {main} to {now}");
                 else if (Gh("api", "-X", "POST", api + "git/refs", "-f", "ref=refs/heads/" + branch, "-f", "sha=" + tip).Exit != 0) failed = $"the branch {branch} could not be created";
-                else published = branch;
+                // GitHub has no "create this ref only while that ref is unchanged", so main is read once more after the
+                // branch exists. A main that moved in between takes the branch away again: a reader may see it briefly.
+                else if ((now = MainNow()) == main) published = branch;
+                else if (Gh("api", "-X", "DELETE", api + "git/refs/heads/" + branch).Exit != 0) failed = $"main moved or could not be read after {branch} was created, and that branch could not be deleted: delete it by hand";
+                else if (now.Length == 0) failed = $"main could not be read after {branch} was created; the branch was deleted";
+                else return Done(0, $"landing: no candidate: main moved from {main} to {now}");
             }
             if (failed.Length > 0) return Done(1, $"::error::landing-candidate: {failed}; no candidate");
             if (taken.Count == 0) return Done(0, "landing: no candidate: no member could be taken");

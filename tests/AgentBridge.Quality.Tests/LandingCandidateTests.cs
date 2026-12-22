@@ -14,7 +14,7 @@ public sealed class LandingCandidateTests : IDisposable
 
     public void Dispose() { File.Delete(summary); File.Delete(outputs); }
 
-    (int Exit, string Log) Run(Dictionary<string, string> merges, string members, string failing = "", string? movedTo = null, bool publish = false)
+    (int Exit, string Log) Run(Dictionary<string, string> merges, string members, string failing = "", string? movedTo = null, bool publish = false, int movedAt = 2)
     {
         refs.Clear(); commits.Clear(); calls.Clear();
         refs["heads/main"] = Main;
@@ -41,7 +41,7 @@ public sealed class LandingCandidateTests : IDisposable
             if (kind == "other" || failing.Split(' ').Contains(kind)) return (1, "", "gh: refused (HTTP 500)");
             switch (kind)
             {
-                case "main": return (0, (++mainReads > 1 && movedTo is not null ? movedTo : refs["heads/main"]) + "\n", "");
+                case "main": return (0, (++mainReads >= movedAt && movedTo is not null ? movedTo : refs["heads/main"]) + "\n", "");
                 case "tree": return (0, commits[path["git/commits/".Length..]].Tree + "\n", "");
                 case "scratch" or "publish": refs[Field(a, "ref")["refs/".Length..]] = Field(a, "sha"); return (0, "", "");
                 case "merge":
@@ -104,6 +104,29 @@ public sealed class LandingCandidateTests : IDisposable
 
         Assert.Equal((0, $"landing: no candidate: main moved from {Main} to {Hex('e')}\n", ""), (run.Exit, run.Log, File.ReadAllText(outputs)));
         Assert.DoesNotContain("publish", calls);
+    }
+
+    // No call creates a ref only while another ref is unchanged, so main is read again once the branch exists.
+    [Fact]
+    public void A_main_that_moved_as_the_branch_was_created_takes_the_branch_away_again()
+    {
+        var run = Run(new() { [H7] = T7 }, $"7@{H7}", movedTo: Hex('e'), publish: true, movedAt: 3);
+
+        Assert.Equal((0, $"landing: no candidate: main moved from {Main} to {Hex('e')}\n", ""), (run.Exit, run.Log, File.ReadAllText(outputs)));
+        Assert.Equal("main tree scratch merge commit move main publish main delete delete", string.Join(' ', calls));
+        Assert.Equal(["heads/main"], refs.Keys);
+    }
+
+    [Fact]
+    public void A_published_branch_that_cannot_be_taken_away_fails_the_run_and_is_named()
+    {
+        var (log, reads) = (new StringWriter(), 0);
+        var exit = LandingCandidateCommand.Run(["--repository", "o/r", "--main", Main, "--members", $"7@{H7}", "--name", "abc-1", "--publish", "on"], log,
+            a => a.Contains("DELETE") ? (1, "", "refused") : a.Contains("repos/o/r/merges") ? (0, $"{Hex('1')} {T7}", "")
+                : a.Contains("repos/o/r/git/ref/heads/main") ? (0, ++reads > 2 ? Hex('e') : Main, "") : (0, a.Contains(".tree.sha") ? MainTree : Hex('2'), ""));
+
+        Assert.Equal(1, exit);
+        Assert.Contains("after landing/abc-1 was created, and that branch could not be deleted: delete it by hand; no candidate", log.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]

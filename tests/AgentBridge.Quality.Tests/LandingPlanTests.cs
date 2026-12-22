@@ -58,7 +58,7 @@ public sealed class LandingPlanTests : IDisposable
     {
         var run = Run("7\n8\n9\n", extra: ["--max", "2"]);
 
-        Assert.EndsWith($"members=#7@{Head},#8@{Head}\n", run.Log, StringComparison.Ordinal);
+        Assert.EndsWith($"landing: #9 left out: the batch is full\nlanding: batch main={Main} generation={Generation[..16]} members=#7@{Head},#8@{Head}\n", run.Log, StringComparison.Ordinal);
         Assert.Equal(2, made.Count(m => m == "snapshot"));
     }
 
@@ -107,6 +107,7 @@ public sealed class LandingPlanTests : IDisposable
         var run = Run("7\n8\n", failing: "#7");
 
         Assert.Equal(1, run.Exit);
+        Assert.Contains("landing: #7 left out: it could not be read\n", run.Log, StringComparison.Ordinal);
         Assert.EndsWith($"members=#8@{Head}\n", run.Log, StringComparison.Ordinal);
     }
 
