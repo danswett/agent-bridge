@@ -189,7 +189,8 @@ public sealed class AttachmentThumbnailsTests : IDisposable
     {
         using var release = new ManualResetEventSlim();
         var held = 0;
-        codec.Next = () => { Interlocked.Increment(ref held); release.Wait(TimeSpan.FromSeconds(10)); return null; };
+        // Like #8323: a held decode lasts until released; a 10 s wall-clock wait let a starved runner free a slot before the busy ask.
+        codec.Next = () => { Interlocked.Increment(ref held); release.Wait(TimeSpan.FromMinutes(2)); return null; };
         var quick = new AttachmentThumbnails(root, codec, timeout: TimeSpan.FromMilliseconds(50));
         Task<ThumbnailResult> Ask(string reference) => quick.GetAsync(new ThumbnailRequest { Session = "s", Ref = reference }, Prompts(reference));
         var slow = Stage();
