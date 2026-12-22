@@ -655,6 +655,50 @@ public sealed partial class AgentLiteDeliveryTests
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
 
+    // A stop that arrives while the background start is still warming the payloads leaves the lane unopened and sends nothing,
+    // and leaves nothing behind to delay the backlog once that stop is called off.
+    [Fact]
+    public async Task A_background_start_stopped_during_its_warm_never_opens_the_lane()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-warm-stop-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using (var first = DurableComposition(f, folder))
+            { await f.Build(composition: first).DeliverAsync(Envelope("hi"), "hi", default); }
+            f.Status = SessionStatus.Idle;
+            DeliveryDispatchPump? pump = null;
+            var stopInWarm = false;
+            var opened = false;
+            using var reopened = DurableComposition(f, folder, open: () =>
+            {
+                opened = true;
+                return new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), f.Log.Add, f.Clock);
+            }, enabled: () =>
+            {
+                // The warm asks whether the lane is on just before it reads the payloads: the stop lands there.
+                if (stopInWarm) { stopInWarm = false; pump!.BeginStop(); }
+                return true;
+            });
+            await using (pump = new DeliveryDispatchPump(reopened, f, f.Log.Add, startHeld: true))
+            {
+                stopInWarm = true;
+                pump.Start(background: true);
+                await pump.WhenIdleAsync();
+                Assert.False(stopInWarm);
+                Assert.False(opened);
+                Assert.Empty(f.Typed);
+                // The stop is called off: the backlog goes now, not after a recovery probe the stopped warm left behind.
+                pump.AbortStop();
+                await pump.WhenIdleAsync();
+                Assert.True(opened);
+                Assert.Single(f.Typed);
+            }
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
     [Theory]
     [InlineData("before")]
     [InlineData("during")]

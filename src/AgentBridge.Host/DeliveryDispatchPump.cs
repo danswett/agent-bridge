@@ -70,7 +70,14 @@ internal sealed class DeliveryDispatchPump : IAsyncDisposable
 
     void Warm()
     {
-        try { lane.Prefetch(() => { lock (run.Sync) { return stopping; } }); WakePending(); }
+        try
+        {
+            lane.Prefetch(() => { lock (run.Sync) { return stopping; } });
+            // A stop during the warm ends it here: the lane stays unopened, and no recovery probe is left to hold back the backlog
+            // for its 30 s should the stop be called off (AbortStop wakes the pending work itself).
+            lock (run.Sync) { if (stopping) { return; } }
+            WakePending();
+        }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             Stop(true, lane.Uncertain || lane.JournalUncertain ? lane.UncertainReason : "pump-exception");
