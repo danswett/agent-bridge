@@ -399,7 +399,12 @@ jobs:
     # As evaluate: a Dependabot-triggered run gets no environment secret, so it can't mint; that mustn't turn the run red.
     continue-on-error: ${{ github.actor == 'dependabot[bot]' }}
     permissions:
-      contents: read # check out main's quality/; every other read and the merge use the App's token
+      contents: read # check out main's quality/; the merge uses the App's token
+      # Late carry (Fable's handover, "Recomputation"): just before merging, main's generation is recomputed from its CI
+      # evidence with this job's own token, never the App's, and nothing merges unless it is the checkpoint's.
+      actions: read
+      checks: read
+      statuses: read
     concurrency:
       group: merge-step
       cancel-in-progress: false
@@ -455,6 +460,13 @@ jobs:
         id: merge
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
+          MERGE_STEP_READ_TOKEN: ${{ github.token }}
+          # As evaluate's, so the recompute hashes main's evidence under the same switches.
+          CODEX_WAIVER: ${{ vars.CODEX_WAIVER }}
+          AB_CI_RELEASE_TRAIN: ${{ vars.AB_CI_RELEASE_TRAIN }}
+          MERGE_RULE_STACK_TOPS: ${{ vars.MERGE_RULE_STACK_TOPS }}
+          FRESHNESS_RULE: ${{ vars.FRESHNESS_RULE }}
+          FRESHNESS_MAX_AGE_HOURS: ${{ vars.FRESHNESS_MAX_AGE_HOURS }}
         run: >-
           "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" merge-step --repository "$GITHUB_REPOSITORY" --repo .
           --summary "$GITHUB_STEP_SUMMARY" --output "$GITHUB_OUTPUT"

@@ -536,13 +536,52 @@ public sealed partial class SystemProcessInspector : IProcessInspector
         return string.IsNullOrWhiteSpace(text) ? null : text.Trim();
     }
 
+    // What the update needs of a process: its image, start and command line; null once it has gone. On Windows all three are
+    // read through one query-limited handle, which pins this generation and which an elevated process of the same user grants
+    // (#9013: full access and VM_READ are refused there, which left it unidentified and the update waiting on it). A part
+    // that cannot be read stays null.
+    public readonly record struct Identity(string? Image, DateTimeOffset? StartedAt, string? CommandLine);
+
+    public static Identity? Identify(Process process)
+    {
+        if (OperatingSystem.IsWindows()) { return WindowsIdentity(process.Id); }
+        DateTimeOffset? started = null;
+        string? image;
+        try
+        {
+            started = new DateTimeOffset(process.StartTime.ToUniversalTime(), TimeSpan.Zero);
+            image = process.MainModule?.FileName;
+        }
+        catch (InvalidOperationException) { return null; }
+        catch (Exception e) when (e is Win32Exception or NotSupportedException) { image = null; }
+        return new(image, started, ReadCommandLine(process.Id));
+    }
+
+    [SupportedOSPlatform("windows")]
+    static Identity? WindowsIdentity(int pid)
+    {
+        using var handle = OpenProcess(ProcessQueryLimitedInformation, false, pid);
+        if (handle.IsInvalid) { return Marshal.GetLastWin32Error() == ErrorInvalidParameter ? null : new Identity(null, null, null); }
+        if (GetExitCodeProcess(handle, out var code) && code != StillActive) { return null; }
+        var image = new char[32768];
+        var length = image.Length;
+        DateTimeOffset? started = GetProcessTimes(handle, out var created, out _, out _, out _)
+            ? new DateTimeOffset(DateTime.FromFileTimeUtc(created), TimeSpan.Zero) : null;
+        return new(QueryFullProcessImageName(handle, 0, image, ref length) ? new string(image, 0, length) : null, started, WindowsCommandLine(handle));
+    }
+
     // NtQueryInformationProcess(ProcessCommandLineInformation) with a query-limited
     // handle: no WMI (about 77 ms a process) and no access beyond reading.
     [SupportedOSPlatform("windows")]
     static string? WindowsCommandLine(int pid)
     {
         using var handle = OpenProcess(ProcessQueryLimitedInformation, false, pid);
-        if (handle.IsInvalid) { return null; }
+        return handle.IsInvalid ? null : WindowsCommandLine(handle);
+    }
+
+    [SupportedOSPlatform("windows")]
+    static string? WindowsCommandLine(SafeProcessHandle handle)
+    {
         NtQueryInformationProcess(handle, ProcessCommandLineInformation, IntPtr.Zero, 0, out var needed);
         if (needed <= 0 || needed > 1 << 20) { return null; }
         var buffer = Marshal.AllocHGlobal(needed);
@@ -560,6 +599,20 @@ public sealed partial class SystemProcessInspector : IProcessInspector
 
     const int ProcessQueryLimitedInformation = 0x1000;
     const int ProcessCommandLineInformation = 60;
+    const int ErrorInvalidParameter = 87;
+    const uint StillActive = 259;
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "QueryFullProcessImageNameW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool QueryFullProcessImageName(SafeProcessHandle process, int flags, char[] name, ref int size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetProcessTimes(SafeProcessHandle process, out long created, out long exited, out long kernel, out long user);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetExitCodeProcess(SafeProcessHandle process, out uint code);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern SafeProcessHandle OpenProcess(int access, bool inherit, int pid);
@@ -973,5 +1026,17 @@ public static partial class CommandLine
             found = value;
         }
         return found?.ToLowerInvariant();
+    }
+
+    // A headless keeper's runtime (AcpRuntime): `copilot --acp`, whose command line names no session (#8665).
+    // As in IsEmbedded, `--acp` counts only as an option before any prompt (-p, -i, or after `--`).
+    public static bool IsCopilotAcp(string? commandLine)
+    {
+        foreach (var a in Split(commandLine).Skip(1))
+        {
+            if (a == "--" || CopilotPromptOptions.Any(o => a == o || a.StartsWith(o + "=", StringComparison.Ordinal))) { return false; }
+            if (a == "--acp") { return true; }
+        }
+        return false;
     }
 }
