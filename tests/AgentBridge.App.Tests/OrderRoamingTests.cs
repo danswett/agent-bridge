@@ -125,9 +125,13 @@ public sealed class OrderRoamingTests
         });
         await Task.Run(hold.SetResult);
         await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        // A barrier on the UI thread: every callback the relay's answers posted has run before the count is taken,
+        // so only the timer's cycle can raise it.
+        await ui.Run(() => { });
         var synced = threads.Count;
         await Task.Run(() => time.Advance(OrderRoaming.PullEvery));
         await Until(() => threads.Count > synced);
+        await ui.Run(() => { });
         Assert.All(threads, id => Assert.Equal(ui.Id, id));
     }
 
