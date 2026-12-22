@@ -498,6 +498,31 @@ public sealed class HookRunnerTests : IDisposable
         Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
     }
 
+    // #8183: between finding a note expired and moving it, the host took it and another hook left a fresh note in its
+    // slot. The fresh note is kept, not pruned in its place, and nothing is counted as expired.
+    [Fact]
+    public void A_fresh_note_that_took_an_expired_one_s_slot_is_not_pruned_in_its_place()
+    {
+        var folder = SpoolContract.FailureDirectory(Runtime);
+        for (var i = 0; i < SpoolContract.MaxFailures; i++) { Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, i)); }
+        File.SetLastWriteTimeUtc(SpoolContract.FailureSlot(folder, 1), (_now - SpoolContract.MaxFailureAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        SpoolContract.BeforePrune = path =>
+        {
+            File.Delete(path);
+            File.WriteAllText(path, """{"v":1,"type":"System.TimeoutException"}""");
+            File.SetLastWriteTimeUtc(path, _now.UtcDateTime);
+        };
+        try
+        {
+            Assert.False(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 9, out var expired));
+            Assert.Equal(0, expired);
+        }
+        finally { SpoolContract.BeforePrune = null; }
+
+        var notes = Directory.GetFiles(folder);
+        Assert.Equal(SpoolContract.MaxFailures, notes.Length);
+        Assert.Contains(notes, n => File.ReadAllText(n).Contains("System.TimeoutException", StringComparison.Ordinal));
+    }
     // #8183: a linked failure folder is one the host never reads, so the hook neither prunes nor writes through it.
     [Fact]
     [Trait("Category", "Process")]

@@ -318,7 +318,7 @@ public static class SpoolContract
             for (var slot = 0; slot < MaxFailures; slot++)
             {
                 // Per slot: one expired note held open or locked must not stop a free slot taking this failure.
-                try { if (new FileInfo(FailureSlot(directory, slot)) is { Exists: true } old && FailureExpired(old.LastWriteTimeUtc, now)) { old.Delete(); expired++; } }
+                try { if (Prune(directory, slot, now, pid)) { expired++; } }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }
             if (Enumerable.Range(0, MaxFailures).All(slot => File.Exists(FailureSlot(directory, slot)))) { return false; }
@@ -353,6 +353,38 @@ public static class SpoolContract
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
         return false;
     }
+
+    // An expired note is moved out of its slot under a name only this call uses, and judged again there: between the look
+    // and the move the host may have taken it and another hook put a fresh note in the slot, which a delete by the slot's
+    // name would have lost. A fresh one taken by mistake goes back to a free slot. A prune name left behind is a .json.tmp,
+    // which the host removes once it is an hour old.
+    static bool Prune(string directory, int slot, DateTimeOffset now, int pid)
+    {
+        var path = FailureSlot(directory, slot);
+        if (new FileInfo(path) is not { Exists: true } old || !FailureExpired(old.LastWriteTimeUtc, now)) { return false; }
+        BeforePrune?.Invoke(path);
+        Span<byte> suffix = stackalloc byte[4];
+        RandomNumberGenerator.Fill(suffix);
+        var pruning = Path.Combine(directory, FileName(now, pid, suffix) + ".tmp");
+        File.Move(path, pruning, overwrite: false);
+        if (FailureExpired(File.GetLastWriteTimeUtc(pruning), now))
+        {
+            try { File.Delete(pruning); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            return true;
+        }
+        for (var free = 0; free < MaxFailures; free++)
+        {
+            try { File.Move(pruning, FailureSlot(directory, free), overwrite: false); return false; }
+            catch (IOException) when (File.Exists(pruning)) { }
+        }
+        // Every slot taken since: this note fits nowhere, as if it had come last.
+        File.Delete(pruning);
+        return false;
+    }
+
+    // A test's way into the moment between finding a note expired and moving it.
+    internal static Action<string>? BeforePrune;
 
     // A note as RecordFailure writes it, or null: anything else (another field, a repeated one, a wrong kind) is refused.
     // The host still checks both values against the journal's closed sets before keeping them.

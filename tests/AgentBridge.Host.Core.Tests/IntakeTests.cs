@@ -2104,6 +2104,30 @@ public sealed class IntakeTests : IDisposable
         Assert.Empty(Directory.GetFiles(folder));
     }
 
+    // #8183: a claim another pass has open is left to it: the two never both read it, so it is journaled once.
+    [Fact]
+    public void A_claim_another_pass_holds_open_is_not_journaled_again()
+    {
+        var journal = new AgentBridge.Host.Core.Diagnostics.DiagnosticsJournal(_f.Time);
+        var intake = new HookIntake(new HookIntakeOptions { RuntimeRoot = _f.Runtime, ClaudeHome = _f.ClaudeHome, UseFileSystemWatcher = false, Journal = journal }, _f.Processes, _f.Time);
+        _intakes.Add(intake);
+        int Journaled() => journal.Read(JournalContract.MaxEntries, JournalContract.MaxTotalBytes).Entries.Count(e => e.Kind == JournalKind.HookFailed);
+        var folder = SpoolContract.FailureDirectory(_f.Runtime);
+        Assert.True(SpoolContract.RecordFailure(_f.Runtime, "0.1.42", "System.Exception", Fixture.T0, 1));
+        var claim = SpoolContract.FailureClaim(folder, 0);
+        File.Move(SpoolContract.FailureSlot(folder, 0), claim);
+
+        using (new FileStream(claim, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            intake.Pass();
+            Assert.Equal(0, Journaled());
+            Assert.True(File.Exists(claim));
+        }
+        intake.Pass();
+
+        Assert.Equal(1, Journaled());
+        Assert.Empty(Directory.GetFiles(folder));
+    }
     // #7449: a hook killed mid-write leaves a .json.tmp nothing reads; a prune removes it once an hour old, and nothing else.
     [Fact]
     public void A_partial_left_by_a_killed_hook_is_removed_once_an_hour_old()

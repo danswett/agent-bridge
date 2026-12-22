@@ -429,7 +429,9 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
     // touched, never through a linked folder. Left alone with no journal to keep them in.
     // A note is first renamed to its claim, and the claim removed before it is journaled: a pass stopped after the
     // rename hands the claim over next time, and one whose removal failed leaves it unjournaled, so none is journaled
-    // twice (one stopped between removal and journaling is lost instead).
+    // twice (one stopped between removal and journaling is lost instead). A claim is read through a handle no other may
+    // share, here or in another process, and removed while that handle is still held: a second pass finds it held or
+    // gone, never readable after the first has read it.
     void ConsumeHookFailures()
     {
         if (_options.Journal is not { } journal) { return; }
@@ -458,15 +460,16 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
         var expired = false;
         if ((File.GetAttributes(claim) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) == 0)
         {
-            using (var stream = new FileStream(claim, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-            {
-                var bytes = new byte[SpoolContract.MaxFailureBytes + 1];
-                var read = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
-                failure = SpoolContract.ParseFailure(bytes.AsSpan(0, read));
-            }
-            expired = SpoolContract.FailureExpired(File.GetLastWriteTimeUtc(claim), _time.GetUtcNow());
+            // Windows needs the delete shared to remove the claim while it is held; elsewhere only FileShare.None takes
+            // the exclusive lock, and removing a name never waits on a handle.
+            using var stream = new FileStream(claim, FileMode.Open, FileAccess.Read, OperatingSystem.IsWindows() ? FileShare.Delete : FileShare.None);
+            var bytes = new byte[SpoolContract.MaxFailureBytes + 1];
+            var read = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+            failure = SpoolContract.ParseFailure(bytes.AsSpan(0, read));
+            expired = SpoolContract.FailureExpired(File.GetLastWriteTimeUtc(stream.SafeFileHandle), _time.GetUtcNow());
+            File.Delete(claim);
         }
-        File.Delete(claim);
+        else { File.Delete(claim); }
         if (expired) { _log("dropped an expired hook failure note"); }
         else if (failure is { } f)
         {
