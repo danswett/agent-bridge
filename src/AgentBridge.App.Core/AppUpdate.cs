@@ -195,9 +195,20 @@ public sealed class AppUpdateViewModel : Observable
     {
         var reason = Reason(why);
         var said = $"The update didn't install because {reason}{(again ? "" : $"; {Product.Name} offers it again once it is downloaded")}."
-            + (reason == why || reason.Contains(why, StringComparison.Ordinal) ? "" : $" Details: {why}");
+            + (Details(why, reason) is { } more ? $" Details: {more}" : "");
         // Another process in the package stops only the legacy install, which replaces current; a slot install does not.
         return why.Contains(InPackage, StringComparison.Ordinal) ? $"{said.TrimEnd('.')}. {SlotInstallsHint}" : said;
+    }
+
+    // What the summary has not said yet: nothing when it quotes the whole refusal, and only the lines
+    // after the first when it quotes just that first line (UpdateStatus.Reason's fallback).
+    static string? Details(string why, string reason)
+    {
+        if (reason == why || reason.Contains(why, StringComparison.Ordinal)) { return null; }
+        var first = why.Split('\n')[0].Trim().TrimEnd('.');
+        if (first.Length == 0 || !reason.Contains(first, StringComparison.Ordinal)) { return why; }
+        var rest = why.IndexOf('\n') is var n and >= 0 ? why[(n + 1)..].Trim() : "";
+        return rest.Length == 0 ? null : rest;
     }
 
     const string InPackage = "runs from this installation";

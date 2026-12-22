@@ -228,7 +228,14 @@ public sealed class UpdateService
     // #8408: the one status line every device shows, worded here; logged whenever its text changes.
     UpdateState Stamp(UpdateState s)
     {
-        var status = UpdateStatus.From(s with { Status = null }, time.GetUtcNow(), TimeZoneInfo.Local);
+        // The wording is optional: a failure to word it is logged and never fails a read, push or report.
+        UpdateStatusLine? status;
+        try { status = UpdateStatus.From(s with { Status = null }, time.GetUtcNow(), TimeZoneInfo.Local); }
+        catch (Exception e)
+        {
+            log($"[update-status] could not be worded ({e.GetType().Name})");
+            return s with { Status = null };
+        }
         var text = status?.Text;
         if (text is not null && Interlocked.Exchange(ref statusSaid, text) != text) { log($"[update-status] {text}"); }
         return s with { Status = status };

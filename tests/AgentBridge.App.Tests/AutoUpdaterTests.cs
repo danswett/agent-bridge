@@ -3254,6 +3254,16 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal($"The update didn't install because the updater said: {Why}.", AppUpdateViewModel.DidNotInstall(Why, again: true));
     }
 
+    // Copilot on #8767: a multi-line unknown refusal quotes its first line once; Details adds only the rest.
+    [Fact]
+    public void A_multi_line_unknown_refusal_does_not_repeat_its_first_line()
+    {
+        Assert.Equal("The update didn't install because the updater said: Access denied. Details: at Foo()",
+            AppUpdateViewModel.DidNotInstall("Access denied.\nat Foo()", again: true));
+        Assert.Equal("The update didn't install because the updater said: Access denied.",
+            AppUpdateViewModel.DidNotInstall("Access denied.", again: true));
+    }
+
     // Copilot on #709 (r4487867309), folded into #719: a check answered from the machine's shared
     // copy of GitHub's list, overlapping one that fetched it afresh, was given the fresh fetch's
     // time, so the devices were told an old answer was new. Checks through the shared updater now
