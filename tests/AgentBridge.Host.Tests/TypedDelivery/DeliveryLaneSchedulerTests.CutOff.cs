@@ -36,6 +36,29 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Contains(f.Notices, n => n.Id == first.ToString("D") && n.Reason.Contains($"offered again as {fresh:D}"));
     }
 
+    // #8899 review (r5021642970): the fresh id is durable even when the original's annotation cannot be journaled, so its sender
+    // still hears which id it went out under, never "no retry"; the journal's uncertainty still latches the lane.
+    [Fact]
+    public async Task A_taken_back_send_whose_annotation_cannot_be_journaled_still_tells_its_sender_the_fresh_id()
+    {
+        using var f = new Fake(dispatch: true, batch: true)
+        {
+            DispatchResult = new(AnswerOutcome.Unconfirmed, "what was typed was taken back out")
+            { ResumeHandoff = () => Task.FromResult<string?>(ReplyResult.ResumeCleared) },
+        };
+        var agent = new DeliverySender("agent"); Guid[] ids = [Guid.NewGuid(), Guid.NewGuid()]; var second = ids[1];
+        foreach (var id in ids) { f.Scheduler.Offer(id, "target", agent, "words", () => true); }
+        Assert.Equal(LaneResult.Unconfirmed, await f.Next());
+        f.FailWriteAt = f.Disk.Count + 2;
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.True(f.Journal.Uncertain);
+        Assert.True(f.Scheduler.Uncertain);
+        Assert.DoesNotContain((second.ToString("D"), DeliveryNoticeCause.Unconfirmed), f.Causes);
+        Assert.Contains((second.ToString("D"), DeliveryNoticeCause.Reoffered), f.Causes);
+        var told = Assert.Single(f.Notices, n => n.Id == second.ToString("D") && n.Reason.Contains("offered again as "));
+        Assert.NotEqual(second, Guid.Parse(told.Reason[(told.Reason.LastIndexOf(' ') + 1)..].TrimEnd('.')));
+    }
+
     // #8537 review (CCR r4987201973): while the host may still take a cut-off send back out and offer it again, its sender is
     // told recovery is pending, not "not retried"; once the park lets go without offering it again, it is told unconfirmed.
     [Theory]
