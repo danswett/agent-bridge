@@ -293,6 +293,8 @@ public sealed class SessionService
     internal Func<SecureChannel, ClientIdentity?>? ClientOf { get; init; }
     public Lite.LiteReceiver? LiteReceiver { get; init; }
     public Lite.LiteKill? LiteKill { get; init; }
+    // Agent attachments S2: another host of this account staging its agent's files here before the message that names them.
+    public Lite.LiteAttachments.Receiver? LiteAttach { get; init; }
     // #5551 S3 row 2: answers a target host's start-slot revalidation for a launch this host forwarded; set where the credential store exists.
     public Lite.LaunchSlotResponder? LaunchSlotResponder { get; set; }
     public Lite.FleetFlags? FleetFlags { get; init; } // fleet.flags.set (#6873), LocalApi admits only the person; agent.fleet.flags from peers
@@ -441,6 +443,8 @@ public sealed class SessionService
                 return await FleetRemoteEnd.ReceiveAsync(Lite.LiteChannel.Of(secure), data);
             case FleetAutoLaunch.Op when FleetAutoLaunch is not null && channel is SecureChannel secure:
                 return await FleetAutoLaunch.ProbeAsync(Lite.LiteChannel.Of(secure), data);
+            case Lite.LiteAttachments.Op when LiteAttach is not null && channel is SecureChannel secure:
+                return LiteAttach.Serve(Lite.LiteChannel.Of(secure), data);
             case Lite.LiteKill.Op when LiteKill is not null && channel is SecureChannel secure:
                 return LiteKill.HandleKill(Lite.LiteChannel.Of(secure), data);
             case Lite.LaunchSlotResponder.Op when LaunchSlotResponder is not null && channel is SecureChannel secure:
@@ -510,7 +514,9 @@ public sealed class SessionService
         if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("session.history needs a session id"); }
         var request = data.Deserialize<HistoryRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.history needs a session id");
         if (HistoryProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
-        return await source.HistoryAsync(request.Id, request.Before, request.Limit ?? HistoryLimits.DefaultTurns);
+        var page = await source.HistoryAsync(request.Id, request.Before, request.Limit ?? HistoryLimits.DefaultTurns);
+        // Only a reader that asked sees the new fields (#9100): a stricter one never meets them.
+        return request.Replies == true && request.Before is null && source.ServesReplies ? source.WithReplies(request.Id, page) : page;
     }
 
     async Task<ThumbnailResult> ThumbnailAsync(JsonElement data)
@@ -904,6 +910,7 @@ public sealed class SessionService
         if (DevicesOffered(channel)) { offered.Add(AgentSignIn.DevicesCapability); }
         // Who may read history is narrowed by the channel's caller (LocalApi, RemoteAuthorization).
         if (source.ServesHistory) { offered.Add(HistoryProtocol.Capability); }
+        if (source.ServesHistory && source.ServesReplies) { offered.Add(HistoryProtocol.RepliesCapability); }
         if (source.ServesHistory && Thumbnails is not null) { offered.Add(ThumbnailProtocol.Capability); }
         if (answers?.Available == true) { offered.Add(Capabilities.SessionsAnswer); }
         if (answers?.ApprovesPermissions == true) { offered.Add(Capabilities.SessionsApprove); }

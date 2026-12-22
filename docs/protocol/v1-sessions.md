@@ -895,6 +895,7 @@ permission prompts goes beyond it, at the user's request:
 | Claude Code | Permission prompt (from agent-ha-bridge's hook) | `approval` | No: `answerAtMachine` | |
 | Codex | Approval recorded by its `PermissionRequest` hook (agent-ha-bridge's, or this host's intake) | `approval`: `Allow **<tool>**?` and the whole command in a fence longer than any run of backticks inside it. One whose marker holds only the hook's 300-character preview, or whose command is past 16,384 characters, is `truncated` (#209). Its `id` is `<DecisionId>#<digest>`: the marker's generation and 16 lowercase hex digits of a digest of what is shown (tool, whole command, whether it was cut, the hook's preview line, the message, and whether it is `truncated` or answered at the machine), so a generation Codex lists again with another command is another question (#958) | Yes, unless `truncated`; the host rebuilds the question from the marker as it reads immediately before typing and types nothing unless its id is still the one answered | Never: Codex records nothing that says how an approval was answered, so a typed one is `unconfirmed` |
 | Codex | Approval seen only in the rollout, or one agent-ha-bridge already typed into | `approval` | No: `answerAtMachine` | |
+| Codex | `request_user_input` (its blocking question, offered in Plan mode): one `choice` field per question, named by the question's `id` | `form` | No: `answerAtMachine` for now (#7947). Listed so the session shows as waiting on a person. Its non-blocking `request_user_input_async` is not a prompt and lists nothing: the person answers with an ordinary reply | |
 
 #### Copilot permission prompts
 
@@ -1672,7 +1673,8 @@ converted, 4 refused, 1 result unavailable, 2 invalid arguments). The host refus
 folder is known, the account check passes, and the session is idle and ready with nothing
 asking. It then types `/exit`, waits up to 30 s for the console to exit, adopts the session
 as a launch and resumes it headless in the same folder with the same model. Allow all
-carries over only if this host launched the session with it; a session started by hand asks.
+carries over only if this host launched the session with it. A session that asks (one started by
+hand included) is `refused` before `/exit`: a headless session cannot answer permission prompts yet (#8539).
 
 Result is `{ "outcome", "reason"?, "exited"? }` (`ToHeadlessResult`): `converted` once the keeper
 loaded the session, or `refused` with a reason. A reason from before `/exit` (such as
@@ -2713,7 +2715,7 @@ both are sent.
 
 | Field | Type | Notes |
 |---|---|---|
-| `agents` | number | Background agents still working: Copilot `task` agents started in background mode, including one woken again by a later message, at any depth. One between runs (a `subagents` entry `idle`) is not counted |
+| `agents` | number | Background agents still working: Copilot `task` agents started in background mode, including one woken again by a later message, at any depth. One between runs (a `subagents` entry `idle`) is not counted, except that a run which ended while its starter has not yet taken its end notice (Copilot `agent_idle`) still counts for up to 2 minutes (`Limits.BackgroundNoticeOwed`), so the session does not read `idle` between its agent finishing and the starter taking the result |
 | `shells` | number | Background shell commands still running: started async, or started sync and left running in the background. A shell counts from its latest start or "still running" mark, from the session's current process only, and stops counting once that mark is 4 hours old. Copilot refreshes a mark each time it says the command is "still running"; **Claude Code writes no such mark, so a Claude command is never refreshed and stops counting 4 hours after its start, running or not** (`Limits.BackgroundShellStale`): one whose end the transcript never shows would otherwise keep a finished session out of `idle` for ever, and a stuck reader still clears the same day (#1108, #1396). The host drops it only when both clocks agree: the wall clock against the mark, and the host's own monotonic clock against when it first saw that mark, so a clock step (a resumed VM, a time sync) can never end a running shell and a host that starts late counts it until it has watched the limit pass itself; nothing is written to the transcript. **Risk, accepted:** a command that runs silently for more than 4 hours, with no new start or "still running" mark, stops counting and its session reads `idle`. The host adds no process check (a transcript holds no shell process id), and an agent's End still needs the launcher's or Quality's attestation; what a person's End then stops is the person's decision. **What stays unaged:** the shown, relayed and busy-checked `background` is aged, but an AGENT's End (`StopService`, the `person-required` rule) still reads the host-only, never-sent `Session.BackgroundUnaged` and refuses a session holding a shell that merely aged out, so a command that still runs is never ended by an agent as idle |
 
 **`status` is unchanged by it.** A session whose own turn has ended is `idle`, truthfully;
