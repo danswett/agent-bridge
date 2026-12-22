@@ -7,6 +7,7 @@ private actor MemoryRecords: AccountRecords {
     private var rows: [String: (version: Int64, body: Data)]
     private let refusal: String?
     private var keywrapRefusal: String?
+    private var manifestPutRefusal: String?
     init(_ rows: [String: (version: Int64, body: Data)] = [:], refusal: String? = nil) { (self.rows, self.refusal) = (rows, refusal) }
 
     func recordGet(kind: String, id: String) -> AccountRecordResult {
@@ -16,6 +17,7 @@ private actor MemoryRecords: AccountRecords {
 
     func recordPut(kind: String, id: String, expectedVersion: Int64, body: Data) -> AccountRecordResult {
         let current = rows[kind + "/" + id]?.version ?? 0
+        if kind == "manifest", let manifestPutRefusal { return AccountRecordResult(error: manifestPutRefusal, version: current, body: nil) }
         guard refusal == nil, current == expectedVersion else { return AccountRecordResult(error: refusal ?? "conflict", version: current, body: nil) }
         rows[kind + "/" + id] = (current + 1, body); return AccountRecordResult(error: nil, version: current + 1, body: nil)
     }
@@ -23,6 +25,14 @@ private actor MemoryRecords: AccountRecords {
     func body(_ key: String) -> Data? { rows[key]?.body }
     func drop(_ key: String) { rows[key] = nil }
     func refuseKeywraps(_ error: String?) { keywrapRefusal = error }
+    func refuseManifestPuts(_ error: String?) { manifestPutRefusal = error }
+}
+
+/// A store whose writes fail, as a full or locked Keychain.
+private struct FailingStore: AccountKeyStore {
+    func get(_: String) -> Data? { nil }
+    func put(_: Data, name _: String) throws { throw AccountKeyFailure(code: "store") }
+    func delete(_: String) {}
 }
 
 /// tests/fixtures/account-keyring-p1.json: rows pwa/js/account-keyring.js wrote for the public test scalars 3 and 2.
@@ -117,4 +127,27 @@ private func keyring(_ records: MemoryRecords, _ device: NoiseKeyPair, _ store: 
     #expect(try await keyring(records, P1.device(3), store).pull() == P1.ready)
     #expect(await records.body("keywrap/\(P1.holder)") != nil)
     #expect(try await keyring(records, P1.device(3)).pull() == P1.ready)
+}
+
+@Test func aHolderWhoseOwnWrapIsNotThisKeysRewritesItSoAClearedStoreRecovers() async throws {
+    let records = P1.records(served: true), store = MemoryAccountKeyStore()
+    await store.put(P1.hex(P1.epoch) + P1.epochKey, name: AccountKeyP1.storeName(P1.account))
+    #expect(await records.recordPut(kind: "keywrap", id: P1.holder, expectedVersion: 1, body: P1.askerWrap).error == nil)
+    #expect(try await keyring(records, P1.device(3), store).pull() == P1.ready)
+    #expect(await records.body("keywrap/\(P1.holder)") != P1.askerWrap)
+    #expect(try await keyring(records, P1.device(3)).pull() == P1.ready)
+}
+
+@Test func aCreatorWhoseStoreWriteFailsCanStillRecoverFromItsOwnWrap() async throws {
+    let records = MemoryRecords(), device = NoiseKeyPair()
+    await #expect(throws: AccountKeyFailure.self) { try await AccountKeyring(records: records, device: device, account: P1.account, store: FailingStore()).pull() }
+    guard case .ready = try await keyring(records, device).pull() else { Issue.record("the creator could not recover its key"); return }
+}
+
+@Test func aRefusedAskIsUnavailableNotWaiting() async throws {
+    let records = P1.records(served: false)
+    await records.refuseManifestPuts("needs-device-approval")
+    #expect(try await keyring(records, NoiseKeyPair()).pull() == .unavailable("needs-device-approval"))
+    await records.refuseManifestPuts(nil)
+    #expect(try await keyring(records, NoiseKeyPair()).pull() == .waiting)
 }
