@@ -209,6 +209,9 @@ public sealed class OrderRoaming
     public event Action? Changed;
     // The latest start, so a test can wait for one that was ended meanwhile to finish.
     internal Task Started { get; private set; } = Task.CompletedTask;
+    // For tests: the current run, and the kept store a start of that run sees.
+    internal int Run => run;
+    internal IKeyValueStore KeptFor(int mine) => new Guarded(this, mine, null!);
 
     // The account this roaming follows: the connected one, kept while reconnecting, none once signed out.
     public string? Account => last;
@@ -390,14 +393,11 @@ public sealed class OrderRoaming
         }
 
         // An ended start reads no kept key and gets none back; a null would read as "no key" and start a create.
-        public async Task<byte[]?> GetAsync(string key)
-        {
-            if (!Live) { throw new InvalidOperationException("ended"); }
-            var kept = await owner.kept.GetAsync(key);
-            return Live ? kept : throw new InvalidOperationException("ended");
-        }
-        public Task PutAsync(string key, byte[] value) => Live ? owner.kept.PutAsync(key, value) : Task.CompletedTask;
-        public Task DeleteAsync(string key) => Live ? owner.kept.DeleteAsync(key) : Task.CompletedTask;
+        // Every kept-key step holds the owner's gate and checks the run inside it, so a write already under way finishes
+        // before Stop()'s delete, and one after End() fails like the get (#8427).
+        public Task<byte[]?> GetAsync(string key) => owner.Kept(mine, () => owner.kept.GetAsync(key));
+        public Task PutAsync(string key, byte[] value) => owner.Kept(mine, async () => { await owner.kept.PutAsync(key, value); return (byte[]?)null; });
+        public Task DeleteAsync(string key) => owner.Kept(mine, async () => { await owner.kept.DeleteAsync(key); return (byte[]?)null; });
 
         public string Read() => store.Read();
         public bool Staged => store.Staged;
@@ -458,7 +458,19 @@ public sealed class OrderRoaming
     async Task Stop()
     {
         floors = null;
-        if (last is { } account) { await kept.DeleteAsync(AccountKeyring.StoreKey(account)); }
+        if (last is not { } account) { return; }
+        await keptGate.WaitAsync();
+        try { await kept.DeleteAsync(AccountKeyring.StoreKey(account)); }
+        finally { keptGate.Release(); }
+    }
+
+    readonly SemaphoreSlim keptGate = new(1, 1);
+
+    async Task<byte[]?> Kept(int mine, Func<Task<byte[]?>> step)
+    {
+        await keptGate.WaitAsync();
+        try { return run == mine ? await step() : throw new InvalidOperationException("ended"); }
+        finally { keptGate.Release(); }
     }
 
     void Timers()

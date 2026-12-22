@@ -204,6 +204,61 @@ public sealed class OrderRoamingTests
         Assert.Equal((1, 0, false), (records.Calls, records.Rows.Count, a.HoldsKey));
     }
 
+    // A kept store whose next put waits until released, so a test can end roaming while the key is being written.
+    sealed class HeldStore : IKeyValueStore
+    {
+        public readonly MemoryKeyValueStore Inner = new();
+        public TaskCompletionSource? Hold;
+        public TaskCompletionSource Reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task<byte[]?> GetAsync(string key) => Inner.GetAsync(key);
+        public async Task PutAsync(string key, byte[] value)
+        {
+            if (Hold is { } hold) { Hold = null; Reached.TrySetResult(); await hold.Task; }
+            await Inner.PutAsync(key, value);
+        }
+        public Task DeleteAsync(string key) => Inner.DeleteAsync(key);
+    }
+
+    // #8427 review: the kept-key write itself is in flight when roaming ends, so the check before it has already passed.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_kept_key_write_in_flight_when_roaming_ends_leaves_no_key(bool signOut)
+    {
+        var kept = new HeldStore();
+        var order = new SessionOrder(null);
+        order.UseAccount(Account);
+        order.Arrange(List);
+        var roaming = new OrderRoaming(order, time, () => true, () => { }, kept: kept);
+        var identity = new Device(time).Identity;
+        roaming.SetOptedIn([Account]);
+        var hold = kept.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        roaming.Connected(records, identity, Account);
+        var started = roaming.Started;
+        await kept.Reached.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (signOut) { roaming.SignedOut(); } else { roaming.SetOptedIn([]); }
+        hold.SetResult();
+        await started;
+        await Until(() => kept.Inner.GetAsync(AccountKeyring.StoreKey(Account)).Result is null);
+        await Task.Delay(50);
+        Assert.Null(await kept.Inner.GetAsync(AccountKeyring.StoreKey(Account)));
+    }
+
+    // #8427 review: an ended run's kept-key put and delete fail like its get, rather than quietly doing nothing.
+    [Fact]
+    public async Task An_ended_runs_kept_key_put_and_delete_fail_like_its_get()
+    {
+        var a = new Device(time);
+        a.Roaming.SetOptedIn([Account]);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        var store = a.Roaming.KeptFor(a.Roaming.Run);
+        a.Roaming.SetOptedIn([]);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.PutAsync("k", [1]));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.DeleteAsync("k"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.GetAsync("k"));
+    }
+
     // #759 W7: a switch to another opted-in account whose device key is not available yet still leaves the first one's order.
     [Fact]
     public async Task A_switch_to_an_opted_in_account_without_its_identity_still_hides_the_previous_accounts_order()
