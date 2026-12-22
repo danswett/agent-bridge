@@ -53,6 +53,7 @@ const stops = new Map();
 const generation = (account) => stops.get(account) ?? 0;
 const refuseStopped = () => { throw Object.assign(new Error('stopped'), { code: 'stopped' }); };
 const inFlight = new Map();
+const stopping = new Map();
 function tracked(account, op) {
   const all = inFlight.get(account) ?? new Set();
   const settled = Promise.resolve(op).catch(() => {});
@@ -135,6 +136,9 @@ export async function orderSealer({ key, account, deviceId, floors, now = Date.n
 // One person's roaming order: { state, reason, sync }. state is 'ready' with sync the
 // order-sync.js engine, 'waiting' for a device no holder has wrapped to yet, or 'unavailable'.
 export async function startOrderRoam({ records, identity, account, kept, floors, order, clock }) {
+  // A start called while a stop is still forgetting the key waits for it, so the stop never
+  // deletes, or the start keep, what the other one meant.
+  for (let p; (p = stopping.get(account));) { await p; }
   // A stop that overtook this start wins: its relay and kept-key steps are refused from then on,
   // so it neither comes up nor keeps anything, and it never deletes what a later start kept.
   // A first create's manifest write may commit once sent, so that create keeps its key and writes its
@@ -168,8 +172,14 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
   if (got.state !== 'ready') { return { state: got.state, reason: got.reason ?? null, sync: null }; }
   const sealer = await orderSealer({ key: got.key, account, deviceId: identity.deviceId, floors, fence: began, mark });
   if (await overtaken()) { return stopped; }
+  // The record is published under the floor lock after one more look at the stored stop mark, so
+  // a stop in any window either lands first and refuses it or waits until the put has finished.
+  const publish = {
+    get: relay.get,
+    put: (...args) => exclusive(floors, account, async () => { if (await overtaken()) { refuseStopped(); } return relay.put(...args); }),
+  };
   // serve(): another keyring pass, which wraps the key to devices that asked since.
-  return { state: 'ready', reason: null, sync: createOrderSync({ transport: orderTransport(relay), sealer, order, clock }), serve: () => keyring.pull() };
+  return { state: 'ready', reason: null, sync: createOrderSync({ transport: orderTransport(publish), sealer, order, clock }), serve: () => keyring.pull() };
 }
 
 // Turning roaming off forgets this device's key and floors but its counter reservation, so off and
@@ -177,12 +187,18 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
 // which fences sealers other windows started.
 // It fences any start, engine or sealer of the account begun before it, through any handle. The
 // key goes after the kept-key writes those began, and floors clear under the floor-update lock.
-export async function stopOrderRoam({ account, kept, floors }) {
+export function stopOrderRoam({ account, kept, floors }) {
   stops.set(account, generation(account) + 1);
-  await Promise.all(inFlight.get(account) ?? []);
-  await kept.delete();
-  await exclusive(floors, account, async () => {
-    const s = await floors.get();
-    await floors.put({ ...(s?.next ? { next: s.next } : {}), stop: (s?.stop ?? 0) + 1 });
-  }, { lockless: true });
+  const run = (async () => {
+    await Promise.all(inFlight.get(account) ?? []);
+    await kept.delete();
+    await exclusive(floors, account, async () => {
+      const s = await floors.get();
+      await floors.put({ ...(s?.next ? { next: s.next } : {}), stop: (s?.stop ?? 0) + 1 });
+    }, { lockless: true });
+  })();
+  const settled = run.catch(() => {});
+  stopping.set(account, settled);
+  settled.then(() => { if (stopping.get(account) === settled) { stopping.delete(account); } });
+  return run;
 }
