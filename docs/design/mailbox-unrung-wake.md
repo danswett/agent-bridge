@@ -43,7 +43,11 @@ A sender must be able to tell accepted-but-never-rung mail from mail that was ru
    no mail unrung (status only). A range is kept while any message in it is still in the mailbox,
    however long that is (`MailboxStore.Trim` keeps unread mail, and the TTL expires only agent
    `fyi` notices); a message is dropped from its range once it is read or removed, so the sidecar
-   never outgrows the mailbox.
+   never outgrows the mailbox. The one exception is a TTL drop of a message in an open range:
+   the range gives way to an **expiry tombstone** in the same sidecar (the message's `m` number,
+   its message id and the drop time, nothing more). A tombstone is kept for 24 hours after the
+   drop and at most 256 per session, oldest dropped first, so it is bounded by time and count. It
+   is what lets the sender's status say `expired; ... not rung` after the message itself is gone.
 3. **What closes it.** Only notification closes it: a later ring that was sighted (`ring-settled`,
    the agent took the pointer). Each sighted ring removes the messages it covers from every open
    range, so a partial overlap closes only what it covers: if m1-m2 was recorded, m1 is read, and
@@ -52,12 +56,18 @@ A sender must be able to tell accepted-but-never-rung mail from mail that was ru
    the range open. A committed read needs no closure: read mail is no longer queued or
    TTL-dropped, which is all the status describes.
 4. **Status.** While open, the sender's status reads `Mailbox: queued; not rung, console too
-   narrow.` (`expired; ...` after the TTL), except while a ring is still in flight; a parked ring
-   says `doorbell parked` as now. `inbox show` adds `unrung=width`, and the expiry log adds
-   `unrung=<count>`. No body, sender or path is added. TTL expiry keeps reason `ttl`.
+   narrow.`, except while a ring is still in flight; a parked ring says `doorbell parked` as now.
+   After a TTL drop, the sender's status for that message reads `Mailbox: expired; not rung,
+   console too narrow.` while its tombstone is kept, and plain `expired` after that, as today.
+   `inbox show` adds `unrung=width`, and the expiry log adds `unrung=<count>`. No body, sender or
+   path is added.
 
-The relay receipt map and replies filed as mail are unchanged here; adding `accepted-not-rung`
-to them is a follow-up, with its own reader-compatibility check.
+**Not in slice 1, by decision.** The journal gains no `unrung` record (item 2). TTL expiry keeps
+reason `ttl`: a new `ttl-unrung` reason is a journal drop reason, which an older host would read
+as damage for the same reason. The relay receipt map and replies filed as mail are unchanged; adding
+`accepted-not-rung` and `expired-unrung` to them is a follow-up, with its own reader-compatibility
+check. The sender learns "not rung" from its status (item 4) and the expiry log, which are local
+and need no older reader to understand them.
 
 Size: the sidecar and its MAC, the closure rule, three readers of it, and tests. Estimate 200 to
 260 WHOLE.
@@ -67,7 +77,9 @@ pass, across a restart, with no journal line; a console that narrows after a sig
 only the newer messages; an altered sidecar names nothing; a later ring closes it only once
 sighted, and a parked or recovered-pending ring leaves it open; a sighted ring overlapping part of
 a range after a partial read leaves nothing open; a range outlives eight days while its mail is
-unread; a reader without the sidecar (a downgrade) sees no damage and another session's typed
+unread; a TTL drop in an open range leaves a tombstone, the sender's status then says `expired; not
+rung`, and the tombstone is gone after 24 hours or past 256; a reader without the sidecar (a
+downgrade) sees no damage and another session's typed
 enqueue still delivers; the sender's status says `not rung` while open.
 
 ## Slice 2: a compact pointer (wake-up)
