@@ -48,24 +48,30 @@ public static class Reconcile
         var current = state.Current;
         var previous = state.Previous is { } p && Verifies(seen, p) ? p : null;
 
-        // A current version that cannot be run is left at once when there is one to go back to. Without one it is
-        // repaired where it stands, and is still what runs.
+        // The release to be on: the newest offered, else whatever the record already has on trial. Never an older one.
+        var wanted = new[] { seen.Offered, state.Pending }.OfType<VersionRef>()
+            .Where(v => VersionRef.Order(v.Version, current.Version) > 0)
+            .MaxBy(v => v, Comparer<VersionRef>.Create((a, b) => VersionRef.Order(a.Version, b.Version)));
+        var prepared = wanted is not null && Verifies(seen, wanted);
+
+        // A current version that cannot be run is left at once when there is one to go back to. Without one, a newer
+        // release that is already prepared and not held is tried first (the old package may not be there to repair
+        // from); failing that, current is repaired where it stands, and is still what runs.
         if (!Verifies(seen, current))
         {
-            return previous is not null ? new Step.ReturnToPrevious($"the folder of {current.Version} is missing or fails verification")
-                : new Step.Prepare(current);
+            if (previous is not null) { return new Step.ReturnToPrevious($"the folder of {current.Version} is missing or fails verification"); }
+            if (wanted is not null && prepared && HeldUntil(seen, state, wanted) is null && seen.Profiles.Count > 0)
+            {
+                return new Step.Switch(seen.Profiles[0], wanted, Host(seen, seen.Profiles[0]));
+            }
+            return new Step.Prepare(current);
         }
         if (previous is not null && HeldUntil(seen, state, current) is not null)
         {
             return new Step.ReturnToPrevious($"{current.Version} failed its proof {InstallState.FailedProofLimit} times on this machine");
         }
 
-        // The release to be on: the newest offered, else whatever the record already has on trial. Never an older one.
-        var wanted = new[] { seen.Offered, state.Pending }.OfType<VersionRef>()
-            .Where(v => VersionRef.Order(v.Version, current.Version) > 0)
-            .MaxBy(v => v, Comparer<VersionRef>.Create((a, b) => VersionRef.Order(a.Version, b.Version)));
         DateTimeOffset? held = null;
-        var prepared = wanted is not null && Verifies(seen, wanted);
         if (wanted is not null && prepared)
         {
             held = HeldUntil(seen, state, wanted);
@@ -103,9 +109,14 @@ public static class Reconcile
     }
 
     // The record ReturnToPrevious asks for. What was current stays named (as pending): it is still a folder a host may
-    // be running from, and still the release to go forward to once it is repaired or its hold ends.
+    // be running from, and still the release to go forward to once it is repaired or its hold ends. A pending release
+    // newer than it is kept instead: that is the update target, and a host on the old current is still moved off it.
     public static InstallState Returned(InstallState state) =>
-        state.Previous is null ? state : state with { Current = state.Previous, Previous = null, Pending = state.Current };
+        state.Previous is null ? state : state with
+        {
+            Current = state.Previous, Previous = null,
+            Pending = state.Pending is { } pending && VersionRef.Order(pending.Version, state.Current.Version) > 0 ? pending : state.Current,
+        };
 
     // The hold of three failed proofs, as it stands on this look. It ends 24 h after the last failure by the
     // clock alone, and before that when a newer release is prepared: that release is then the one wanted, and going
@@ -114,7 +125,9 @@ public static class Reconcile
 
     static bool Verifies(Observed seen, VersionRef version) => seen.Folders.Any(f => f.Verifies && SameFolder(f.Version.Folder, version.Folder));
 
-    static HostSeen? Host(Observed seen, string profile) => seen.Hosts.FirstOrDefault(h => h.Profile == profile);
+    // Profile names compare as LocalEndpoint and ProfileApps compare them: without case on Windows.
+    static HostSeen? Host(Observed seen, string profile) => seen.Hosts.FirstOrDefault(h => string.Equals(h.Profile, profile,
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal));
 
     public static bool SameFolder(string? a, string? b) => a is not null && b is not null
         && string.Equals(a.Replace('\\', '/').TrimEnd('/'), b.Replace('\\', '/').TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
