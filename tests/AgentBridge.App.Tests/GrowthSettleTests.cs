@@ -64,6 +64,17 @@ public sealed class GrowthSettleTests
         Assert.Equal(3, waited);
     }
 
+    // Review on #9314: a delay that resumes past the cap read a state sampled after the timeout and could still report settled.
+    [Fact]
+    public async Task A_delay_that_resumes_past_the_cap_does_not_report_settled()
+    {
+        var clock = TimeSpan.Zero;
+        var settled = await GrowthSettle.Wait(() => 500, 500, () => false, () => 169847,
+            _ => { clock += TimeSpan.FromSeconds(31); return Task.CompletedTask; }, () => clock,
+            TimeSpan.FromMilliseconds(150), TimeSpan.FromSeconds(30));
+        Assert.False(settled);
+    }
+
     // Review on #9314: neither a scroll nor an anchor is under way while a reply's correction to the end, or the pass after a
     // layout, waits in the dispatcher queue: the read could land before it.
     [Theory, InlineData("reply"), InlineData("layout")]

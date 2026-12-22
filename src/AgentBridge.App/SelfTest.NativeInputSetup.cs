@@ -127,6 +127,8 @@ static class GrowthSettle
         {
             var before = offset();
             await delay(step);
+            // A delay that resumes past the cap would read a state sampled after the timeout.
+            if (elapsed() >= deadline) { break; }
             if (Ready(drawn(), turns, moving(), before, offset())) { return true; }
         }
         return false;
