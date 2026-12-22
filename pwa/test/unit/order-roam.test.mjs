@@ -132,6 +132,24 @@ test('a list with no room left between two keys is re-keyed in its drawn order',
   assert.deepEqual(ids(copy.arrange(list).sessions), ids(order.arrange(list).sessions));
 });
 
+// #8194 review: an empty or omitted host still makes an order key, and its moves roam.
+test('a move of a session with an empty or omitted host roams', () => {
+  const bare = [
+    { hostId: '', session: { id: 'a', title: 'a', updatedAt: '2026-11-01T12:00:03.000Z' } },
+    { hostId: null, session: { id: 'b', title: 'b', updatedAt: '2026-11-01T12:00:02.000Z' } },
+    entry('c', 1),
+  ];
+  const order = new SessionOrder({ storage: new MemoryStorage(), now: () => Date.UTC(2026, 11, 16) });
+  order.arrange(bare);
+  order.place(orderKey('', 'a'), key('c'), true);
+  const rec = parseOrder(order.syncStore().read());
+  assert.equal(Object.keys(rec.r).length, 3, 'every row has a register, the host-less ones too');
+  const copy = new SessionOrder({ storage: new MemoryStorage() });
+  copy.arrange(bare);
+  copy.syncStore().applyBatch(order.syncStore().read());
+  assert.deepEqual(ids(copy.arrange(bare).sessions), ['b', 'c', 'a']);
+});
+
 // #8194 review: a store that could not keep a pin publishes nothing it may not have kept.
 test('read refuses once the store could not save', () => {
   const storage = new MemoryStorage();

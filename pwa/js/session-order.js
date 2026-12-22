@@ -37,6 +37,8 @@ const GROUP_RETENTION = 30 * 86400000;
 
 export const orderKey = (hostId, id) => `${hostId ?? ''}\n${id}`;
 const keyOf = (e) => orderKey(e.hostId, e.session.id);
+// Whether a list or register entry is a session's order key. An empty or omitted host still makes one.
+const isOrderKey = (k) => typeof k === 'string' && k.includes('\n');
 
 const newer = byActivity;
 
@@ -177,7 +179,7 @@ export class SessionOrder {
   // list whose keys disagree with that order, or have no room left, is re-keyed whole.
   #project(key) {
     const s = this.#state;
-    const list = (s.pinned.includes(key) ? s.pinned : s.order).filter((k) => !k.startsWith('\n'));
+    const list = (s.pinned.includes(key) ? s.pinned : s.order).filter(isOrderKey);
     if (!list.includes(key)) { return; }
     // The person placed it again, so it is theirs to draw, not a row this device saw end.
     s.endedRows = s.endedRows.filter((k) => k !== key);
@@ -507,7 +509,7 @@ export class SessionOrder {
       read: () => {
         kept();
         const all = this.#all();
-        const pick = (map) => Object.fromEntries(Object.entries(map).filter(([k]) => !k.startsWith('\n')));
+        const pick = (map) => Object.fromEntries(Object.entries(map).filter(([k]) => isOrderKey(k)));
         const fit = fitOrder({ rows: pick(all.rows), membership: pick(all.membership), groups: all.groups }, { nowDay: nowDay() });
         if (fit.text === null) { throw new OrderRecordError(fit.reason); }
         // A record that left registered rows out is not this device's whole order: not synced.
