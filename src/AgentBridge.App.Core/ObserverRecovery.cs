@@ -46,7 +46,14 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     bool StopFailedPair(UpdateTransaction.Record record)
     {
         var path = Path.Combine(root, FailedPairFile);
-        var kept = Kept(path, record.Generation);
+        FailedPair kept;
+        // Held open by another process (a scanner, a backup): the stop stays pending, nothing is ended.
+        try { kept = Kept(path, record.Generation); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log($"switch recovery: {FailedPairFile} could not be read: {e.Message}");
+            return false;
+        }
         var (known, lost) = (kept.Processes, kept.EvidenceLost);
         var running = install.In(record.Next.Slot.RelativePath);
         // A launcher whose parent cannot be told (its image, or a root alias's start, unknown) may sit under an alias still
@@ -56,7 +63,16 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         var found = (running ?? []).Select(p => new Process(p.Id, p.StartedAt!.Value.UtcTicks, IsLauncher(p) ? "launcher" : "host"))
             .Concat(above.Select(a => a.Alias).OfType<PeerProcess>().Select(a => new Process(a.Id, a.StartedAt!.Value.UtcTicks, "alias")))
             .Distinct().Where(p => !known.Contains(p)).ToList();
-        if (found.Count > 0 || !File.Exists(path)) { known = [.. known, .. found]; Write(path, new FailedPair(record.Generation, known, lost)); }
+        if (found.Count > 0 || !File.Exists(path))
+        {
+            known = [.. known, .. found];
+            try { Write(path, new FailedPair(record.Generation, known, lost)); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                Log($"switch recovery: {FailedPairFile} could not be written: {e.Message}");
+                return false;
+            }
+        }
         var live = (alive ?? WriterIntent.Alive);
         // Every stop is an effect of its own: none is begun past the transaction's deadline, and the real one waits no longer
         // than what is left of it, so recovery reaches its terminal state on time.
@@ -148,15 +164,29 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         var marker = Path.Combine(profileFolder, HostLauncherContract.StopMarker);
         // This switch's own marker is cleared even when the previous pair already runs (a legacy pair that outlived the
         // switch's deadline): left standing it would stop that launcher's restarts and refuse the next switch.
-        if (File.Exists(marker))
+        string? text;
+        // Only a missing marker is absent; one held open by another process leaves the step pending.
+        try { text = File.Exists(marker) ? File.ReadAllText(marker) : null; }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { text = null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            if (File.ReadAllText(marker) != LegacySwitch.MarkerText(record.Generation))
+            Log($"switch recovery: the stop marker could not be read: {e.Message}");
+            return false;
+        }
+        if (text is not null)
+        {
+            if (text != LegacySwitch.MarkerText(record.Generation))
             {
                 if (!running) { Log("switch recovery: the host was stopped by a person; the previous pair is not started"); }
                 return running;
             }
             if (Time.GetUtcNow() >= UpdateTransaction.Deadline(record)) { return false; }
-            File.Delete(marker);
+            try { File.Delete(marker); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                Log($"switch recovery: the stop marker could not be cleared: {e.Message}");
+                return false;
+            }
         }
         if (running) { return true; }
         if (Time.GetUtcNow() >= UpdateTransaction.Deadline(record)) { return false; }

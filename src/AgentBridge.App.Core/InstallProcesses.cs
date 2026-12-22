@@ -47,7 +47,8 @@ public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts
         var folder = Path.GetFullPath(Path.Combine(root, relativeFolder));
         UpdateTransaction.Pair? found = null;
         var doubt = false;
-        foreach (var pid in All())
+        // Hosts only: a launcher that cannot be read is no doubt about a host's pair.
+        foreach (var pid in hosts())
         {
             var ancestry = chain(pid);
             // A host whose image cannot be told might be this folder's: doubt, not a miss.

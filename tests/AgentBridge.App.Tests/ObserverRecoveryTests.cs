@@ -341,6 +341,7 @@ public sealed class ObserverRecoveryTests : IDisposable
 
     // The real end: only the exact process (pid and start) is ended; another start under the pid is left alone.
     [Fact]
+    [Trait("Category", "Process")]
     public void The_real_end_ends_only_the_exact_process()
     {
         var info = OperatingSystem.IsWindows() ? new ProcessStartInfo("ping", "-n 60 127.0.0.1") : new ProcessStartInfo("sleep", "60");
