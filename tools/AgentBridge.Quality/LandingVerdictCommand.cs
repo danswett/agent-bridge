@@ -76,15 +76,22 @@ static class LandingVerdictCommand
         if (m[1] != $"{main},{tip}") return Say("pending", "GitHub's test merge is not of this main and tip yet");
         if (m[0] != tree) return Say("void", $"GitHub's test merge has tree {m[0]}, not the candidate's {tree}");
 
-        // The tip is a commit the train wrote, so the only runs on it are this pull request's. Latest attempt of each.
-        if (Read($"commits/{tip}/check-runs?check_name=quality-gate&filter=latest&per_page=100",
+        return Gate(Read, tip) is { } gate ? Say(gate.Verdict, gate.Reason) : Unread("quality-gate's check runs");
+    }
+
+    // What quality-gate said on a candidate's tip: green, red or pending, or null when it can't be read. The tip is a commit
+    // the train wrote, so the only runs on it are its pull request's. Latest attempt of each. landing-train reads a closed
+    // candidate's result through it too.
+    internal static (string Verdict, string Reason)? Gate(Func<string, string, string?> read, string tip)
+    {
+        if (read($"commits/{tip}/check-runs?check_name=quality-gate&filter=latest&per_page=100",
                 "[.check_runs[] | select(.app.slug == \"github-actions\") | .status + \"=\" + (.conclusion // \"none\")] | join(\" \")") is not { } runs)
-            return Unread("quality-gate's check runs");
+            return null;
         var gates = runs.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (gates.Any(g => !Regex.IsMatch(g, @"\A[a-z_]+=[a-z_]+\z"))) return Unread("quality-gate's check runs");
-        if (gates.Length == 0) return Say("pending", "quality-gate has not started on the tip");
-        if (gates.Any(g => !g.StartsWith("completed=", StringComparison.Ordinal))) return Say("pending", "quality-gate has not finished on the tip");
-        return gates.All(g => g == "completed=success") ? Say("green", "quality-gate succeeded on the tip")
-            : Say("red", $"quality-gate ended {string.Join(", ", gates.Select(g => g.Split('=')[1]).Where(c => c != "success").Distinct(StringComparer.Ordinal))}");
+        if (gates.Any(g => !Regex.IsMatch(g, @"\A[a-z_]+=[a-z_]+\z"))) return null;
+        if (gates.Length == 0) return ("pending", "quality-gate has not started on the tip");
+        if (gates.Any(g => !g.StartsWith("completed=", StringComparison.Ordinal))) return ("pending", "quality-gate has not finished on the tip");
+        return gates.All(g => g == "completed=success") ? ("green", "quality-gate succeeded on the tip")
+            : ("red", $"quality-gate ended {string.Join(", ", gates.Select(g => g.Split('=')[1]).Where(c => c != "success").Distinct(StringComparer.Ordinal))}");
     }
 }
