@@ -68,6 +68,46 @@ test('an unconfirmed reply with a stage is still asked about again after a reloa
   reloaded.clear();
 });
 
+// #8908: a Send after an unconfirmed reply is a new reply: its own words, as a new request, sent once. The unconfirmed one is never
+// sent again with its own request, and a Send while a reply is still on its way still sends nothing more.
+const newSend = async (f, service) => {
+  const entry = await service.submit({ ...slot, text: 'the new words' });
+  await flush();
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual([f.calls[1].request, f.calls[1].text], ['request-2', 'the new words']);
+  assert.deepEqual([entry.request, entry.answer.text], ['request-2', 'the new words']);
+  assert.deepEqual(seen(service.get('h1', 's1')), ['done', 'delivered', undefined, 'the new words']);
+};
+
+test('a Send after an unconfirmed reply sends the new words once, as a new request', async () => {
+  const f = fixture(), service = f.make();
+  f.script.push({ outcome: 'unconfirmed', reason: REASON });
+  await service.submit({ ...slot, text: 'did it land?' });
+  await flush();
+  await newSend(f, service);
+  service.clear();
+});
+
+test('a Send after an unconfirmed reply with a stage sends the new words once, as a new request', async () => {
+  const f = fixture(), service = f.make();
+  f.script.push({ outcome: 'unconfirmed', reason: REASON, stage: 'typed' });
+  await service.submit({ ...slot, text: 'typed?' });
+  await flush();
+  await newSend(f, service);
+  service.clear();
+});
+
+// Another tab, open before the reply went, knows it only from what was saved.
+test('a Send from another tab after an unconfirmed reply sends the new words once, as a new request', async () => {
+  const f = fixture(), other = f.make(), service = f.make();
+  f.script.push({ outcome: 'unconfirmed', reason: REASON });
+  await service.submit({ ...slot, text: 'did it land?' });
+  await flush();
+  await newSend(f, other);
+  service.clear();
+  other.clear();
+});
+
 // One with a file keeps its outcome too: a missing attachment matters only to a reply that could still be sent.
 test('an unconfirmed reply with an attachment survives reload after reload as it was, with its identity held', async () => {
   const f = fixture();
