@@ -56,7 +56,7 @@ size_cap:
     - { pr: 6425, head: 1dd5cc32c006d97bd29b70cea514fcacd123012f, reason: "Owner 06:5x PT Dec 10 size ceiling <=560 WHOLE (grantless native fleet launch), exact head only, void on growth" }
     - { pr: 6612, head: 604e30463065f4a339ffff1ac7bfbc02eca0425b, reason: "Owner 06:5x PT Dec 10 size ceiling <=1100 WHOLE (typed pre-key recovery consolidation), exact head only, void on growth" }
     - { pr: 6461, head: 5e9399e07154e88b2b8445303124a7e4bc2d22de, reason: "Owner 00:1x PT Dec 11 size ceiling <=1191 WHOLE (bound and recover transaction scratch), raised from 1130, 1191 WHOLE, exact head only, void on growth" }
-    - { pr: 7348, head: e6c020a74c0b5b8d0641f352b2a50ec0ce080529, reason: "QL R11b Dec 21 size grant (sensitive; merge growth), 568 WHOLE, exact head only, void on growth" }
+    - { pr: 7348, head: 84d390eb073c066e2a3ffe60b91287d17720a012, reason: "QL R11b Dec 21 size grant (sensitive; merge growth), 562 WHOLE, exact head only, void on growth" }
     - { pr: 7183, head: ced4b96748ab7e299a20609969e9318e37766df9, reason: "QL R11b Dec 21 size grant (merge growth), 605 WHOLE, exact head only, void on growth" }
     - { pr: 6190, head: 3ceff50c541d5f4a2a9db5ab2b4d2b83f5dded3a, reason: "QL R11b Dec 21 size grant (merge growth + thread fixes), 649 WHOLE, exact head only, void on growth" }
     - { pr: 8006, head: 4433a098b9811ba1ecf22a8c6c0724fa92bdd9e4, reason: "QL R11b Dec 21 size grant (sensitive; merge growth), 1394 WHOLE, exact head only, void on growth" }
