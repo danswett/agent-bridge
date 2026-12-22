@@ -84,9 +84,9 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         launchOf(session) is { } request && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report : null;
 
     // inbox.waiting: the caller's own mail held behind its open turn, and how long the turn has run (whole minutes). Zeros between turns or
-    // once the report is stale, so a nudge never claims mail it cannot vouch for.
+    // once the report is stale, so a nudge never claims mail it cannot vouch for. The age saturates at int.MaxValue rather than overflowing.
     public object Waiting(string session, DateTimeOffset now) => TurnOf(session, now) is { } open
-        ? new { held = open.Turn.Held, urgent = open.Turn.Urgent, minutes = (int)Math.Max(0, (now - open.Turn.Since).TotalMinutes) }
+        ? new { held = open.Turn.Held, urgent = open.Turn.Urgent, minutes = (int)Math.Clamp((now - open.Turn.Since).TotalMinutes, 0, int.MaxValue) }
         : new { held = 0, urgent = 0, minutes = 0 };
 
     // StopOptions.InboxEnd: true once the keeper was asked to end its runtime.

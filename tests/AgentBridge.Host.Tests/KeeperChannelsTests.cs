@@ -162,6 +162,9 @@ public sealed class KeeperChannelsTests
         Assert.Equal("""{"held":3,"urgent":2,"minutes":12}""", Shape(channels.Waiting(Session, now)));
         Assert.Equal("""{"held":0,"urgent":0,"minutes":0}""", Shape(channels.Waiting(Session, now + KeeperTurnReport.Stale)));
         Assert.Equal("""{"held":0,"urgent":0,"minutes":0}""", Shape(channels.Waiting("0e7a2b1c-3d4f-4a5b-8c6d-7e8f9a0b1c2d", now)));
+        var far = DateTimeOffset.MaxValue;
+        channels.Report(keeper, Turn(request, "acp-turn-2", since: DateTimeOffset.MinValue.ToString("O")), far);
+        Assert.Equal($$"""{"held":0,"urgent":0,"minutes":{{int.MaxValue}}}""", Shape(channels.Waiting(Session, far)));
     }
 
     // #8439: each connected keeper's release, read by the host at registration. Keepers on an older release than this host's are named, one
