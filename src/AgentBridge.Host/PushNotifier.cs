@@ -310,7 +310,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             foreach (var registration in store.AllApns)
             {
                 if (CurrentPersonGrant(registration.Device, registration.Grant)) { continue; }
-                store.RemoveApns(registration);
+                // Restored when it cannot be saved; the next trust change or start tries the removal again.
+                try { store.RemoveApns(registration); } catch (InvalidOperationException) { }
             }
         }
     }
@@ -497,9 +498,10 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         }
     }
 
-    // Whether hello offers push.apns: with pins on, the per-op person-pin check decides; with pins
+    // Whether hello offers push.apns: with pins on, only a channel leased to a person; with pins
     // off, only a device the relay lists under a person kind may use it, so only one is offered it.
-    public bool OffersApns(SecureChannel channel) => trust?.Enabled == true || PushPeer.Of(channel).IsPerson;
+    public bool OffersApns(SecureChannel channel) => trust?.Enabled == true
+        ? trust.ChannelLease(channel)?.Role == TrustedPeerStore.Person : PushPeer.Of(channel).IsPerson;
 
     // push.subscribe, push.unsubscribe and push.list; null for any other op. Only a channel
     // through the relay can carry them: the account boundary they rely on is the relay's, and

@@ -619,6 +619,8 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
         await using var push = new PushNotifier(source, new MachineInfo(host.Id, "Fixture", "windows", "0.1.0"), subscriptions, trust: authorization);
         host.Hub.Handler = authorization.Handler(new SessionService(source, new MachineInfo(host.Id, "Fixture", "windows", "0.1.0"), push: push));
         using var encryption = P256KeyPair.Generate();
+        SecureChannel? admitted = null;
+        host.Hub.Accepted += ch => admitted = ch;
         foreach (var role in new[] { TrustedPeerStore.Person, TrustedPeerStore.Service, TrustedPeerStore.Host })
         {
             var peer = await PeerAsync("app");
@@ -626,6 +628,8 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
             var channel = await peer.Hub.OpenAsync(host.Id, Patience);
             var hello = Result(await channel.RequestAsync(Ops.Hello, new { }, Patience)).Deserialize<HelloResult>(ProtocolJson.Options)!;
             Assert.Equal(role == TrustedPeerStore.Person, hello.Capabilities.Contains(ApnsPushRequest.Capability));
+            // Not only hello's shaping: the notifier itself offers push.apns only to a channel leased to a person (#2981 review).
+            Assert.Equal(role == TrustedPeerStore.Person, push.OffersApns(admitted!));
             if (role != TrustedPeerStore.Person)
             {
                 foreach (var op in new[] { ApnsPushRequest.Subscribe, ApnsPushRequest.Unsubscribe, ApnsPushRequest.List }) { await DeniedAsync(channel, op); }

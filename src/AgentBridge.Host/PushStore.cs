@@ -210,8 +210,9 @@ public sealed class PushStore
         {
             var key = (registration.Device, registration.Target);
             if (apns.GetValueOrDefault(key) != registration) { return false; }
+            var before = new Dictionary<(string Device, string Target), ApnsRegistration>(apns);
             apns.Remove(key);
-            Save();
+            SaveApnsOrRestore(before);
             return true;
         }
     }

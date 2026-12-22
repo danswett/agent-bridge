@@ -2390,6 +2390,9 @@ public sealed class PushNotifierTests : IDisposable
             Assert.Contains("try again", Assert.Throws<InvalidOperationException>(() =>
                 notifier.Handle(Peer(Phone), ApnsPushRequest.Unsubscribe, JsonSerializer.SerializeToElement(new { target = "prod" }))).Message);
             Assert.Equal([("prod", "01020304")], store.AllApns.Select(r => (r.Target, r.Token)));
+            // A revocation's removal is restored and refused for retry too (#2981 review).
+            Assert.Contains("try again", Assert.Throws<InvalidOperationException>(() => store.RemoveApns(store.AllApns.Single())).Message);
+            Assert.Single(store.AllApns);
         }
         finally { blocker.Delete(); }
         Assert.Equal(1, PushStore.Load(StorePath, Account).ApnsCount);
