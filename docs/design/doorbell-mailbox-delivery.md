@@ -122,7 +122,9 @@ Parking follows the pending ring itself: any pending
 ring whose Enter this process never confirmed (refused, a composer call that threw, or one recovered
 after a restart) is parked the same way, and so is a submitted ring still unsighted 10 s after its
 last key (the composer's word is not proof). Parking is computed whenever pending state is read, and
-the lane pump looks once more when that 10 s window closes, since no event marks it. Typed work waiting behind it shows that reason, and a
+the lane pump looks once more when that 10 s window closes, since no event marks it. Inside that window a change of
+the session also reads the ring's transcript, keyless and without a console read, so a prompt the agent took at once
+settles before the window can park it (Chief S54: a ring recorded in 2 s had parked the lane until a later look). Typed work waiting behind it shows that reason, and a
 queued mail receipt says the doorbell is parked. A retired parked ring's state never attaches to its
 replacement. A journal write that fails while the ring is
 checked (for example a revoked message's drop) latches the shared gate's journal uncertainty.
