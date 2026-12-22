@@ -2884,10 +2884,10 @@ public sealed class AgentPipeLaunchTests : IDisposable
             RegistrationEvidence(pipe, source);
             JsonElement Unapproved() => JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.NewGuid(), Guid.Empty,
                 "SG Builder unapproved", "repos", "claude", Permissions: "ask"), ProtocolJson.Options);
-            Assert.Equal("workspace", (await GrantedLaunch(pipe, Unapproved())).Reason);
+            Assert.Equal(LaunchService.WorkspaceUnknownCode, (await GrantedLaunch(pipe, Unapproved())).Reason);
             using var blocked = new BlockedAuditFile(Rows());
             broken = true;
-            Assert.Equal("workspace", (await GrantedLaunch(pipe, Unapproved())).Reason);
+            Assert.Equal(LaunchService.WorkspaceUnknownCode, (await GrantedLaunch(pipe, Unapproved())).Reason);
         }
         else if (route == "remote")
         {
