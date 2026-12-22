@@ -104,8 +104,10 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
 
     private protected LaunchConfig Config(Func<LaunchConfig, LaunchConfig>? change = null)
     {
+        // Pinned to ask so argument lists stay plain; the allowAll default is checked where it is the subject.
         var config = LaunchConfig.Default with
         {
+            Permissions = LaunchProtocol.Ask,
             Workspaces = [new("App", app, false), new("API", api, false)],
             WorktreeRoot = Path.Combine(f.Root, "wt"),
         };
@@ -120,7 +122,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
-        return new(discovery ?? source, gate ?? probe, screens, starterOverride ?? starter, locator, new AgencyCatalog(agencyRunner ?? agency, log: logged.Enqueue), new LaunchServiceOptions
+        return new(discovery ?? source, gate ?? probe, screens, starterOverride ?? starter, locator, new AgencyCatalog(agencyRunner ?? agency), new LaunchServiceOptions
         {
             MachineName = machineName,
             CoordinatorRoles = coordinatorRoles is null ? null : () => coordinatorRoles,
@@ -678,7 +680,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     [Fact]
     public async Task A_started_session_is_told_to_the_restore_record_with_what_it_was_launched_with()
     {
-        var launcher = Launcher(Config());
+        var launcher = Launcher(Config(c => c with { Permissions = LaunchConfig.Default.Permissions }));
         var told = new List<(string Id, LaunchedWith Launched)>();
         launcher.SessionStarted += (id, launched) => { lock (told) { told.Add((id, launched)); } };
         host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: launcher).HandleAsync;
@@ -688,7 +690,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
 
         Assert.Equal("started", o.Outcome_);
         var (id, launched) = Assert.Single(told);
-        Assert.Equal((o.Session, "copilot", "API", "ask"), (id, launched.Agent, launched.Workspace, launched.Permissions));
+        Assert.Equal((o.Session, "copilot", "API", "allowAll"), (id, launched.Agent, launched.Workspace, launched.Permissions));
     }
 
     // Session watch S1b (#4262): the owner is the AUTHENTICATED principal of the launch call, told once per session, never a request field.
@@ -1547,6 +1549,46 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Single(starter.Specs);
     }
 
+    // #9067 (owner u74 C1): an agent's ungranted launch starts in an existing folder named by full path, outside every listed workspace;
+    // a name that is neither listed nor an existing folder is refused "workspace-unknown"; one inside an agent-excluded workspace stays "scope".
+    [Fact]
+    public async Task An_agents_ungranted_launch_starts_in_an_unlisted_folder_by_path_and_refuses_an_unknown_name()
+    {
+        var excluded = false;
+        var launcher = Launcher(Config(), agentExcludedWorkspace: _ => excluded);
+        LaunchRequest New(string workspace) => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = workspace, Permissions = "ask", Prompt = "go" };
+        var started = await launcher.LaunchWorkerAuditedAsync(New(elsewhere), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal(LaunchOutcome.Started, started.Outcome);
+        Assert.Equal(elsewhere, starter.Specs[0].WorkingDirectory);
+        foreach (var unknown in new[] { "nowhere", Path.Combine(elsewhere, "missing") })
+        {
+            var refused = await launcher.LaunchWorkerAuditedAsync(New(unknown), "agent:worker", _ => _ => { }, () => null);
+            Assert.Equal((LaunchOutcome.Refused, LaunchService.WorkspaceUnknownCode), (refused.Outcome, refused.Code));
+        }
+        excluded = true;
+        var inside = Directory.CreateDirectory(Path.Combine(app, "sub")).FullName;
+        Assert.Equal((LaunchOutcome.Refused, "scope"), Outcome(await launcher.LaunchWorkerAuditedAsync(New(inside), "agent:worker", _ => _ => { }, () => null)));
+        Assert.Single(starter.Specs);
+        static (LaunchOutcome, string?) Outcome(LaunchResult r) => (r.Outcome, r.Reason);
+    }
+
+    // #9075 review: a folder by path is held to every workspace holding it (a nested one listed after its parent too), now and at dispatch.
+    [Fact]
+    public async Task An_agents_launch_by_path_is_refused_scope_for_any_excluded_workspace_holding_it_now_and_at_dispatch()
+    {
+        var nested = Directory.CreateDirectory(Path.Combine(app, "nested")).FullName;
+        var inside = Directory.CreateDirectory(Path.Combine(nested, "sub")).FullName;
+        var excluded = new HashSet<string> { "Nested" };
+        var launcher = Launcher(Config(c => c with { Workspaces = [.. c.Workspaces, new("Nested", nested, false)] }), agentExcludedWorkspace: excluded.Contains);
+        LaunchRequest New() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = inside, Permissions = "ask", Prompt = "go" };
+        Assert.Equal((LaunchOutcome.Refused, "scope"), Outcome(await launcher.LaunchWorkerAuditedAsync(New(), "agent:worker", _ => _ => { }, () => null)));
+        excluded.Clear();
+        Assert.Equal((LaunchOutcome.Refused, "scope"), Outcome(await launcher.LaunchWorkerAuditedAsync(New(), "agent:worker", _ => _ => { },
+            () => { excluded.Add("App"); return null; })));
+        Assert.Empty(starter.Specs);
+        static (LaunchOutcome, string?) Outcome(LaunchResult r) => (r.Outcome, r.Reason);
+    }
+
     // Self-review (Dec 15): an agent's resume still honours the person's agent workspace exclusions, for the workspace its folder is in.
     [Fact]
     public async Task An_agents_resume_into_a_workspace_excluded_for_agents_is_refused_scope()
@@ -2244,8 +2286,9 @@ public abstract partial class LaunchFlowFixture
             }
             var args = spec.Arguments.ToList();
             var id = args[args.IndexOf("--session-id") + 1];
-            f.CopilotSession(id, pid, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
-            f.Processes.Run(AgentKind.Copilot, pid, $"copilot --session-id {id}", DateTimeOffset.UtcNow);
+            var started = DateTimeOffset.UtcNow;
+            f.CopilotSession(id, pid, lockWrite: started.AddSeconds(1));
+            f.Processes.Run(AgentKind.Copilot, pid, $"copilot --session-id {id}", started);
         }
     }
 }

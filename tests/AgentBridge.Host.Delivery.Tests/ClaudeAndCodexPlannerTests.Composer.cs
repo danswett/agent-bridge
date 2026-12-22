@@ -1,3 +1,4 @@
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.AgentReplies;
 using AgentBridge.Protocol;
 using Xunit;
@@ -32,6 +33,34 @@ public partial class ClaudeAndCodexPlannerTests
         Assert.Equal((false, "half a thought", true), (box!.Empty, box.Content, box.Labeled));
     }
 
+    // #8003 cursor (Fable's measurements, Claude Code 2.1.340): on the box's first cell the box is empty whatever it shows;
+    // anywhere else in it something is typed, even a lone space; outside the box, or in a box of two rows, it decides nothing.
+    [Theory]
+    [InlineData("> Try \"fix lint errors\"", 2, 3, true, "")]
+    [InlineData("> Try \"fix lint errors\"", 27, 3, false, "Try \"fix lint errors\"")]
+    [InlineData(">  ", 3, 3, false, "")]
+    [InlineData(">  ", 2, 3, true, "")]
+    [InlineData("> words", 2, 0, false, "words")]
+    [InlineData(">", 5, 5, true, "")]
+    // #8328 review (P1): at Home, only Claude's own hint reads empty; a person's draft with the caret moved Home stays theirs.
+    [InlineData("> private draft", 2, 3, false, "private draft")]
+    [InlineData("> Try \"fix\" later", 2, 3, false, "Try \"fix\" later")]
+    [InlineData("> Press up to edit queued messages", 2, 3, true, "")]
+    public void The_cursor_tells_Claudes_suggestion_from_typed_words(string input, int column, int row, bool empty, string content)
+    {
+        var box = ClaudeComposer.Find(Box(Plain, input), cursor: new ScreenCell(column, row))!;
+        Assert.Equal((empty, content), (box.Empty, box.Content));
+        var checks = box.ForHandoff(AgentKind.Claude, Box(Plain, input), requireIdle: true).Checks!;
+        Assert.Equal(empty && input.Length > 1, checks.Any(c => c.Kind == ScreenCheck.CursorAt));
+    }
+
+    [Fact]
+    public void A_cursor_home_in_a_box_of_two_rows_is_not_read_as_empty()
+    {
+        string[] rows = ["● Done.", "", Plain, "> first line", "  second line", Plain, Status];
+        Assert.False(ClaudeComposer.Find(rows, cursor: new ScreenCell(2, 3))!.Empty);
+    }
+
     [Theory]
     [InlineData("file_name", "file_ name", false)]
     [InlineData("a b", "a\nb", false)]
@@ -58,6 +87,26 @@ public partial class ClaudeAndCodexPlannerTests
         var rule = new string('\u2500', 11);
         var box = ClaudeComposer.Find([rule, prompt + lines[0] + "   ", .. lines.Skip(1).Select(line => "  " + line), rule])!;
         Assert.Equal(exact, box.HoldsExactly(AgentKind.Claude, words));
+    }
+
+    // #8808: Codex's screen gives no width to prove a wrap by, so only ASCII padding is trimmed; a takeback refuses a second
+    // row, and a handoff's readback steps over only ASCII spaces and newlines at one.
+    [Theory]
+    [InlineData("abc", "abc", true, true)]
+    [InlineData("abc  ", "abc", true, true)]
+    [InlineData("abc", "abc\u00A0", false, false)]
+    [InlineData("abc", "abc\t", false, false)]
+    [InlineData("abc def", "abc\ndef", true, false)]
+    [InlineData("abc\ndef", "abc\ndef", true, false)]
+    [InlineData("abc\u00A0def", "abc\ndef", false, false)]
+    [InlineData("abc\tdef", "abc\ndef", false, false)]
+    [InlineData("abc def", "abc\n\u00A0def", false, false)]
+    public void Codex_readback_trims_only_padding_spaces_and_a_takeback_refuses_unproven_rows(string words, string input, bool holds, bool begins)
+    {
+        var lines = input.Split('\n');
+        string[] rows = ["• Done.", "", "› " + lines[0] + "   ", .. lines.Skip(1).Select(line => "  " + line), "", "  gpt · ~\\p", "  tab to queue"];
+        var box = CodexComposer.Find(rows, reserved: words)!;
+        Assert.Equal((holds, begins), (box.HoldsExactly(AgentKind.Codex, words), box.BeginsExactly(AgentKind.Codex, words, words.Length)));
     }
 
     [Theory]

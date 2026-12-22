@@ -41,10 +41,10 @@ Agents: **Cp** Copilot CLI, **Cl** Claude Code, **Cx** Codex, **All**.
 | `Implemented, untested live` | 56 |
 | `Partial` | 2 |
 | `Missing` | 10 |
-| `Intentionally different` | 20 |
+| `Intentionally different` | 21 |
 | `N/A` | 12 |
 | `In flight (…)` | 6: Claude/Codex live 6 |
-| **Total** | **154** feature rows in §1–§18 |
+| **Total** | **155** feature rows in §1–§18 |
 
 Of the 15 §6.3 invariants: 8 `Verified`, 6 `Implemented, untested live`, 1 `Partial`. Every `Missing` and `Partial` row links an issue labelled
 [`parity`](https://github.com/danswett/agent-bridge/issues?q=label%3Aparity).
@@ -89,6 +89,7 @@ Of the 15 §6.3 invariants: 8 `Verified`, 6 `Implemented, untested live`, 1 `Par
 | A resent request returns the first outcome and types nothing; so does the same answer under a new request UUID (a reloaded phone, #1093), while a different answer stays refused | All | `tests/test-p3b-contracts.ps1` (exact-once) | `Implemented, untested live` | `AnswerFlowTests.A_repeated_request_returns_the_first_outcome_and_never_types_again`, `AgentAnswerFlowTests.The_same_answer_sent_again_under_a_new_request_gets_the_first_outcome_and_types_nothing`, `A_different_answer_to_a_prompt_already_typed_into_is_still_refused_and_types_nothing`, `pwa/test/e2e/e2e.spec.mjs: "…an answer in flight when the socket drops is resent and typed once"` (through a real relay in CI) | #39 |
 | **Cancel request** row: decline the question in one tap | All | `CancelOption`, `Read-DaemonFormAnswer`; `tests/test-choices-form.ps1` | `Missing` | No decline control | #56 |
 | Claude `AskUserQuestion`: one to four questions, single or multi | Cl | `Complete-DaemonClaudeAnswer`; `claude/tests/test-claude-ask-parser.ps1` | `In flight (Claude/Codex live)` | `ClaudeAndCodexPlannerTests` (9), `AgentAnswerFlowTests.A_Claude_answer_the_transcript_then_records_by_its_tool_use_id_is_delivered` | |
+| Question shapes Claude Code's own `AskUserQuestion` schema refuses: more than four questions, two with the same text, fewer than two options, a multi-select past its ninth option | Cl | `Complete-DaemonClaudeAnswer` | `Intentionally different` | Refused before any key, `answerAtMachine` (`ClaudeAndCodexPlannerTests.A_prompt_with_more_questions_than_Claude_takes_or_the_same_question_twice_is_not_driven`) | #1001: Claude Code 2.1.333's schema takes 1-4 questions of 2-4 options, texts and labels unique, so no prompt of these shapes is drawn (`docs/host-answers.md` › What can be answered) |
 | Claude's review screen gets exactly one more Enter | Cl | `Complete-DaemonClaudeAnswer` | `In flight (Claude/Codex live)` | `AgentAnswerFlowTests.A_Claude_prompt_left_on_its_review_screen_gets_exactly_one_more_Enter` | |
 | Claude free text ("Type something else") and an empty multi-select | Cl | `Complete-DaemonClaudeAnswer` (marked "not re-verified") | `Partial` | Free text for one question of one option: `ClaudeOtherTests`, `AgentAnswerFlowTests` (#7947). Still refused for several questions, a multi-select, and an empty multi-select: `ClaudeAndCodexPlannerTests.An_empty_multi_select_is_refused_and_other_words_are_offered_only_for_a_question_asked_by_itself_with_one_choice` | #42 |
 | Question forms on the phone with no 255-character, position-encoding or 10-option limits | All | `tests/test-choices-form.ps1`, `test-decision-args.ps1` [HA limits] | `Intentionally different` | `pwa/test/answer.spec.mjs` (16 KiB request, 4 KiB text) | Design §1 parity contract: HA-forced limits go |
@@ -142,7 +143,7 @@ Of the 15 §6.3 invariants: 8 `Verified`, 6 `Implemented, untested live`, 1 `Par
 | Agent: Agency, Copilot, Claude, Codex; `auto` | All | `Resolve-BridgeLauncher` | `Intentionally different` | `auto` is the first installed, not the most recently used (`docs/host-launch.md`) | |
 | Agency profiles: offered, validated, a missing one refused | Cp | `Resolve-BridgeAgencyProfile` | `Implemented, untested live` | `LaunchFlowTests.Agency_starts_with_the_chosen_profile_and_a_profile_it_does_not_list_is_refused`, `LaunchPieceTests.Agencys_listings_are_read_as_it_prints_them` | #39 |
 | Model, effort and context per agent, checked against what the machine offers | All | `Resolve-BridgeLaunchTuning` | `Implemented, untested live` | `LaunchFlowTests.Settings_this_machine_does_not_offer_are_refused_before_anything_starts`, `The_machines_defaults_fill_what_a_launch_leaves_out_and_an_empty_value_asks_for_the_agents_own` | Models are not discovered by starting each agent (`docs/host-launch.md`). #39 |
-| Permissions: ask, or Allow all (each agent's flag), chosen per launch | All | `newSession.allowAllTools` | `Implemented, untested live` | `LaunchPieceTests.Nothing_is_approved_and_permission_prompts_stay_on_until_a_person_says_otherwise` | #39 |
+| Permissions: ask, or Allow all (each agent's flag), chosen per launch | All | `newSession.allowAllTools` | `Implemented, untested live` | `LaunchPieceTests.Nothing_is_approved_and_a_launch_that_does_not_say_allows_all_unless_ask_is_set` | #39 |
 | Extra arguments and agent paths | All | `newSession.extraArgs`, `*Path` | `Implemented, untested live` | `docs/host-config.md` (`launch.agents.<id>.extraArgs`, `.path`) | #39 |
 | Resume: recent sessions in approved workspaces, reopened in their own folder under their own id | All | `Get-BridgeResumableSessions`; `tests/test-resume-discovery.ps1` | `Verified` | `LaunchFlowTests.A_resume_reopens_the_session_in_its_own_folder_with_its_own_id`. Live: Progress › Launch (resumed under its own id) | |
 | Live sessions are never offered for resume | All | `Get-BridgeResumableSessions` | `Implemented, untested live` | `LaunchFlowTests.The_options_list_installed_agents_approved_workspaces_and_only_resumable_sessions_in_them`, `A_session_being_resumed_is_not_resumed_again_by_another_press_until_its_agent_has_gone`, `While_Copilot_discovery_is_held_none_of_its_sessions_is_offered_for_resume_and_resuming_one_is_busy` | #43's live check (#39) |
