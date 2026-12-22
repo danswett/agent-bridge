@@ -31,33 +31,65 @@ public sealed partial class DeliveryJournal
                     long.TryParse(f[3], NumberStyles.None, CultureInfo.InvariantCulture, out var at))
                 { UnrungFor(f[0]).Add((a, b, DateTimeOffset.FromUnixTimeMilliseconds(at))); }
             }
+            // A sidecar loaded after a long downtime is pruned and rewritten too, not only on the next refusal.
+            if (PruneUnrung()) { SaveUnrung(); }
         }
     }
 
-    // Once per range: after a restart the sidecar already holds the open one, so the same refusal adds nothing.
+    // Once per range, wherever it sits among other refusals: it stays open until sighted rings since cover all of it.
     internal void Unrung(string session, long first, long last)
     {
         lock (gate)
         {
-            if (unrung.GetValueOrDefault(session) is [.., var u] && (u.First, u.Last) == (first, last) && !Rung(session, u.At, DateTimeOffset.MaxValue, null)) { return; }
-            var now = Now();
-            UnrungFor(session).Add((first, last, now));
-            // Past the 7-day blob retention no expired mail is shown, so older ranges are forgotten.
-            foreach (var l in unrung.Values) { l.RemoveAll(x => x.At < now - TimeSpan.FromDays(8)); }
-            var body = string.Concat(unrung.SelectMany(p => p.Value.Select(x =>
-                string.Create(CultureInfo.InvariantCulture, $"{p.Key} {x.First} {x.Last} {x.At.ToUnixTimeMilliseconds()}\n"))));
-            saveUnrung?.Invoke(body + "mac " + UnrungMac(body) + "\n");
+            if (unrung.GetValueOrDefault(session)?.Any(u => (u.First, u.Last) == (first, last) && !Covered(session, u.At, first, last)) == true) { return; }
+            UnrungFor(session).Add((first, last, Now()));
+            PruneUnrung();
+            SaveUnrung();
         }
+    }
+
+    // Past the 7-day blob retention no expired mail is shown, so older ranges are forgotten, but never one still naming
+    // unread mail no sighted ring announced: owner, system and agent mail does not expire.
+    bool PruneUnrung()
+    {
+        var cut = Now() - TimeSpan.FromDays(8);
+        var removed = 0;
+        foreach (var (session, list) in unrung)
+        {
+            removed += list.RemoveAll(x => x.At < cut && !mailbox.Values.Any(e => e.Accepted.Session == session && e.State == "mailboxed" &&
+                x.First <= e.M && e.M <= x.Last && !Rung(session, DateTimeOffset.MinValue, DateTimeOffset.MaxValue, e.M)));
+        }
+        return removed > 0;
+    }
+
+    void SaveUnrung()
+    {
+        var body = string.Concat(unrung.SelectMany(p => p.Value.Select(x =>
+            string.Create(CultureInfo.InvariantCulture, $"{p.Key} {x.First} {x.Last} {x.At.ToUnixTimeMilliseconds()}\n"))));
+        saveUnrung?.Invoke(body + "mac " + UnrungMac(body) + "\n");
     }
 
     List<(long, long, DateTimeOffset)> UnrungFor(string session) => unrung.TryGetValue(session, out var l) ? l : unrung[session] = [];
 
     string UnrungMac(string body) => Convert.ToHexStringLower(hmac.ComputeHash(StrictUtf8.GetBytes("mailbox-unrung\n" + body)));
 
-    // Open at until: a width refusal covered m by then, and no ring covering it after was confirmed (sighted) by then.
+    // Unrung at until: a width refusal covered m by then, and no ring covering m was confirmed (sighted) by then, before
+    // or after it: mail a settled ring already announced stays announced when a later, wider pointer is refused.
     bool Unrung(string session, long m, DateTimeOffset until) => unrung.GetValueOrDefault(session)?.Any(u => u.First <= m && m <= u.Last &&
-        u.At <= until && !Rung(session, u.At, until, m)) == true;
+        u.At <= until) == true && !Rung(session, DateTimeOffset.MinValue, until, m);
 
+    // Every message in first..last is covered by a ring sighted since.
+    bool Covered(string session, DateTimeOffset since, long first, long last)
+    {
+        var next = first;
+        foreach (var r in (rings.GetValueOrDefault(session) ?? []).Where(r => r.State == "ring-settled" && r.At >= since).OrderBy(r => r.First))
+        {
+            if (r.First > next) { break; }
+            next = Math.Max(next, r.Last + 1);
+            if (next > last) { return true; }
+        }
+        return false;
+    }
     // Q12 P2 (#8814): a ring record is intent, flushed before any key; a crash or uncertain keys leave it pending though nothing
     // may have shown. Only its sighting (ring-settled: the agent took the pointer) is notification.
     bool Rung(string session, DateTimeOffset since, DateTimeOffset until, long? m) => rings.GetValueOrDefault(session)?.Any(r => r.State == "ring-settled" &&

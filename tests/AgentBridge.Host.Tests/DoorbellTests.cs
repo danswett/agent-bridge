@@ -142,6 +142,40 @@ public sealed class DoorbellTests : IDisposable
         Assert.False(reopened.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
     }
 
+    // #8822 review: mail a sighted ring announced stays announced when a later, wider pointer is refused for width.
+    [Fact]
+    public void A_width_refusal_after_a_sighted_ring_leaves_the_announced_mail_rung()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        var first = Item(); store.Accept(first, "agent", "normal");
+        Assert.Equal("rung", RingAndSettle(ringer));
+        var second = Item(); store.Accept(second, "agent", "normal");
+        composer.WidthFits = false; time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal("doorbell-width", ringer.Ring(target, ++position));
+        Assert.False(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+        Assert.True(journal.MailboxOutcome(second.Request, S, second.Sender)!.Unrung);
+    }
+
+    // #8822 review: a sidecar loaded after a long downtime is pruned and rewritten, but a range naming unread mail no
+    // sighted ring announced is kept however old.
+    [Theory, InlineData(false), InlineData(true)]
+    public void A_stale_unrung_range_is_pruned_on_load_unless_it_still_names_unannounced_mail(bool announced)
+    {
+        var sidecar = Path.Combine(folder, "mailbox", "unrung.txt");
+        int Ranges() => File.ReadAllLines(sidecar).Count(l => !l.StartsWith("mac ", StringComparison.Ordinal));
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        var mail = Item(); store.Accept(mail, "agent", "normal");
+        composer.WidthFits = false;
+        Assert.Equal("doorbell-width", ringer.Ring(target, ++position));
+        composer.WidthFits = true;
+        if (announced) { Assert.Equal("rung", RingAndSettle(ringer)); }
+        Assert.Equal(1, Ranges());
+        time.Advance(TimeSpan.FromDays(9));
+        using var reopened = Journal(lines); Open(reopened);
+        Assert.Equal(announced ? 0 : 1, Ranges());
+        Assert.Equal(!announced, reopened.MailboxOutcome(mail.Request, S, mail.Sender)!.Unrung);
+    }
+
     // Q12 (#8822): a ring recorded before its keys that then fails (keys uncertain, or a crash before any key) never notified
     // anyone, so the mail it covers stays unrung, in this process and after a restart that recovers the ring pending.
     [Fact]
