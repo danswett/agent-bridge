@@ -156,6 +156,28 @@ public sealed class WorkspaceAddOpTests : IAsyncLifetime
         Assert.DoesNotContain(logged, line => line.Contains(root, StringComparison.Ordinal));
     }
 
+    // #5156 review: a consent whose save fails removes a folder it created, and keeps one that was already there.
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Fixed_launch_folder_consent_whose_save_fails_removes_only_a_folder_it_created(bool existed)
+    {
+        var root = existed ? Dir("launch") : Path.Combine(dirs, "launch");
+        if (existed) { File.WriteAllText(Path.Combine(root, "keep.txt"), "mine"); }
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new { version = 1, launch = new { worktrees = new { root } } }));
+        await using var ch = await Connect();
+        var preview = await ch.CallAsync(HostOps.LaunchFolder, new { });
+        var before = File.ReadAllBytes(ConfigPath);
+        File.SetAttributes(ConfigPath, FileAttributes.ReadOnly);
+        try
+        {
+            await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.LaunchFolder,
+                new { path = root, baseline = Text(preview, "baseline"), confirmed = true, request = Guid.NewGuid().ToString("D") }));
+        }
+        finally { File.SetAttributes(ConfigPath, FileAttributes.Normal); }
+        Assert.Equal(before, File.ReadAllBytes(ConfigPath));
+        Assert.Equal(existed, File.Exists(Path.Combine(root, "keep.txt")));
+        Assert.Equal(existed, Directory.Exists(root));
+    }
+
     [Fact]
     public async Task The_app_approves_a_folder_and_is_told_it_applies_without_a_restart()
     {

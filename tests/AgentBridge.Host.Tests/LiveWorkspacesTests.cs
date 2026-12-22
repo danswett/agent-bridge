@@ -83,6 +83,21 @@ public sealed class LiveWorkspacesTests : IDisposable
         Assert.NotEqual("Slipgates", launcher.FleetConfig.DefaultWorkspace);
     }
 
+    // #5156 review: right after setup the live list can still be the one read before the save; the launch must still find the folder.
+    [Fact]
+    public void A_launch_folder_not_yet_in_a_stale_live_list_is_still_offered_and_the_default()
+    {
+        Approve("started");
+        var launcher = Launcher(new LiveWorkspaces(folder, [new("started", Dir("started"), false)]));
+        launcher.ApplyLaunchFolder(new("Slipgates", Dir("Slipgates"), false));
+        Assert.Equal(["started", "Slipgates"], Labels(launcher));
+        Assert.Equal("Slipgates", launcher.FleetConfig.DefaultWorkspace);
+        Approve("started", "Slipgates");
+        Assert.Equal("Slipgates", launcher.FleetConfig.DefaultWorkspace);
+        Approve("started");
+        Assert.Equal(["started"], Labels(launcher));
+    }
+
     [Fact]
     public void A_broken_or_deleted_file_keeps_the_last_list_read()
     {

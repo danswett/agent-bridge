@@ -367,7 +367,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         : WithSetupFolder(options.Config, live: false);
     // The live list is authoritative: a setup folder removed from it since setup is never approved again here (#5156). It matches
     // on label and exact path. Once the live list has held it and is then seen without it, the setup is retired: a later approval,
-    // or another folder reusing the label, never makes it the default again. A read before it is seen (a stale list) retires nothing.
+    // or another folder reusing the label, never makes it the default again. A read before it is seen (a stale list) retires nothing and
+    // still offers the folder, as the default unless another folder holds its label.
     LaunchConfig WithSetupFolder(LaunchConfig config, bool live)
     {
         if (Volatile.Read(ref setupFolder) is not { } setup) { return config; }
@@ -378,9 +379,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (live && !setup.Seen) { Interlocked.CompareExchange(ref setupFolder, setup with { Seen = true }, setup); }
             return config with { DefaultWorkspace = folder.Label };
         }
-        if (live)
+        if (live && setup.Seen)
         {
-            if (setup.Seen) { Interlocked.CompareExchange(ref setupFolder, null, setup); }
+            Interlocked.CompareExchange(ref setupFolder, null, setup);
             return config;
         }
         return config.Workspaces.Any(w => w.Label == folder.Label) ? config
