@@ -324,6 +324,50 @@ test('a stop keeps the key when a lost first-create reply cannot be reconciled (
   assert.equal((await a.start()).state, 'ready');
 });
 
+test('a stop keeps the key when a first create\'s manifest commits but its own wrap does not (#8193 review)', async () => {
+  const records = relayRecords(), a = await device(records), published = gate(), put = records.put;
+  let down = false;
+  records.put = async (...args) => {
+    if (args[0] !== 'manifest') { return down ? { error: 'transport' } : put(...args); }
+    published.reached(); await published.held;
+    down = true;
+    return put(...args);
+  };
+  const starting = a.start();
+  await published.arrived;
+  const stopping = stopOrderRoam(a);
+  published.open();
+  const [, stopped] = await Promise.allSettled([starting, stopping]);
+  assert.equal(stopped.status, 'rejected', 'the stop reports that it kept the key');
+  assert.notEqual(await a.kept.get(), null, 'the only copy of the committed key stays');
+  records.put = put;
+  assert.equal((await a.start()).state, 'ready', 'the committed key is recovered, not left waiting');
+});
+
+test('a later stop also keeps a key whose first create could not be reconciled (#8193 review)', async () => {
+  const records = relayRecords(), a = await device(records), published = gate(), put = records.put, get = records.get;
+  let down = false;
+  records.put = async (...args) => {
+    if (args[0] !== 'manifest') { return down ? { error: 'transport' } : put(...args); }
+    published.reached(); await published.held;
+    await put(...args);
+    down = true;
+    throw new Error('reply lost');
+  };
+  records.get = async (...args) => (down ? { error: 'transport', version: 0, body: null } : get(...args));
+  const starting = a.start();
+  await published.arrived;
+  const first = stopOrderRoam(a);
+  published.open();
+  await Promise.allSettled([starting, first]);
+  await assert.rejects(stopOrderRoam(a), { code: 'kept' }, 'a retried stop still keeps the key');
+  assert.notEqual(await a.kept.get(), null, 'the only copy of a possibly committed key stays');
+  records.put = put; records.get = get;
+  assert.equal((await a.start()).state, 'ready');
+  await stopOrderRoam(a);
+  assert.equal(await a.kept.get(), null, 'once a start recovers it, a stop forgets the key again');
+});
+
 test('a same-window stop that completes while start reads its last stop mark leaves no ready engine (#8193 review)', async () => {
   const counting = await device(relayRecords());
   let reads = 0;
