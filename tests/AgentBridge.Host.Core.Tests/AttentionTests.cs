@@ -641,6 +641,79 @@ public class AttentionTests
         Assert.Null((await Read(w, TimeSpan.Zero, Copilot.Event("model.model_call_started", new { kind = "model_call_started" }, Now + 601))).Attention);
     }
 
+    // Q2 GPT on #8643: a keeper's deaf check goes by the last event the agent wrote, not the last change a client is shown. A model call
+    // shows nothing new, yet the agent was heard; one that comes in a pass with no build still counts.
+    [Fact]
+    public async Task A_keepers_deaf_check_hears_events_that_change_nothing_shown()
+    {
+        var w = await Watched();
+        using var __ = w.F;
+        await using var _ = w.Source;
+        await Read(w, TimeSpan.Zero, Copilot.User("Carry on", Now), Copilot.TurnStart(Now));
+        Assert.Equal((Fixture.T0.AddSeconds(Now), false, false, true), w.Source.Heard(Id));
+
+        await Read(w, TimeSpan.FromMinutes(5), Copilot.Event("model.model_call_started", new { kind = "model_call_started" }, Now + 300));
+
+        Assert.Equal(Fixture.T0.AddSeconds(Now), w.Source.GetForStop(Id)!.UpdatedAt);
+        Assert.Equal((Fixture.T0.AddSeconds(Now + 300), false, false, true), w.Source.Heard(Id));
+        // Only hidden events for over DeafAfter (7 min): still heard within it.
+        await Read(w, TimeSpan.FromMinutes(4), Copilot.Event("model.model_call_started", new { kind = "model_call_started" }, Now + 540));
+        Assert.Equal(Fixture.T0.AddSeconds(Now), w.Source.GetForStop(Id)!.UpdatedAt);
+        Assert.Equal((Fixture.T0.AddSeconds(Now + 540), false, false, true), w.Source.Heard(Id));
+        Assert.Null(w.Source.Heard("66666666-6666-4666-8666-666666666666"));
+    }
+
+    // #8646: a tool call still running writes nothing until it ends, so the deaf check is told it is running, and told once it ends.
+    [Fact]
+    public async Task A_keepers_deaf_check_is_told_a_tool_call_is_still_running()
+    {
+        var w = await Watched();
+        using var __ = w.F;
+        await using var _ = w.Source;
+        await Read(w, TimeSpan.Zero, Copilot.User("Run the build", Now), Copilot.TurnStart(Now), Copilot.ToolStart("c1", "powershell", new { command = "dotnet build" }, Now));
+        Assert.Equal((Fixture.T0.AddSeconds(Now), false, true, true), w.Source.Heard(Id));
+        await Read(w, TimeSpan.FromMinutes(10), Copilot.ToolDone("c1", Now + 600));
+        Assert.Equal((Fixture.T0.AddSeconds(Now + 600), false, false, true), w.Source.Heard(Id));
+    }
+
+    // HaVHU/HbGOX on #8643: a record over the line limit is dropped unread, yet the agent wrote it, so it is heard.
+    [Fact]
+    public async Task A_keepers_deaf_check_hears_a_record_too_long_to_read()
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source(stalledAfter: TimeSpan.FromMinutes(10), maxLine: 4096);
+        await source.RefreshAsync();
+        var w = (f, events, source);
+        await Read(w, TimeSpan.Zero, Copilot.User("Carry on", Now), Copilot.TurnStart(Now));
+
+        await Read(w, TimeSpan.FromMinutes(8), Copilot.Assistant(new string('x', 8192), Now + 480));
+
+        Assert.Equal((Fixture.T0.AddSeconds(Now + 480), false, false, true), source.Heard(Id));
+    }
+
+    // HaVHz on #8643: a cold read parses only the transcript's tail, so a question asked before it is unseen; until a turn
+    // starts inside what was parsed, whether the agent is asking is unknown and the read counts for nothing.
+    [Fact]
+    public async Task A_keepers_deaf_check_does_not_trust_a_question_it_may_not_have_read()
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        var lines = new List<string> { Copilot.User("Ask me", Now), Copilot.TurnStart(Now), Copilot.ToolStart("q1", "ask_user", new { message = "?" }, Now) };
+        lines.AddRange(Enumerable.Range(0, 40).Select(i => Copilot.Assistant("Still bisecting " + new string('x', 200), Now, agentId: "agent-1")));
+        Fixture.Append(events, [.. lines]);
+        await using var source = f.Source(tailBytes: 4096, stalledAfter: TimeSpan.FromMinutes(10));
+        await source.RefreshAsync();
+
+        Assert.False(source.Heard(Id)!.Value.Read);
+
+        Fixture.Append(events, Copilot.User("Carry on", Now), Copilot.TurnStart(Now));
+        await source.RefreshAsync();
+        Assert.True(source.Heard(Id)!.Value.Read);
+    }
+
     // #634 review, H1: a hung session's transcript stops changing, which is what lets a pass skip
     // building it. The watchdog's deadline passing builds it once; before and after, nothing does.
     [Fact]

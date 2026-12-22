@@ -50,6 +50,14 @@ internal sealed class SessionTracker
     // What the last build asked Stalled, while the session could be called Not responding: null
     // when it could not (not working, or already showing another attention).
     (SessionStatus Effective, DateTimeOffset? LastEvent, bool Background, IReadOnlyList<Subagent>? Subagents, int? More)? _stall;
+    DateTimeOffset? _lastEvent;
+    DateTimeOffset? _wroteAt;
+
+    // The last event the agent wrote (or its hook reported), visible or not, also when the pass built nothing (#8643).
+    public DateTimeOffset? LastEventAt => Later(Later(_state.LastEventAt, _lastEvent), _wroteAt);
+
+    // Whether the parsed window holds every question the agent may still be asking (HaVHz on #8643).
+    public bool QuestionsKnown => _parser.QuestionsKnown;
 
     public SessionTracker(DiscoveredSession discovered, SessionSourceOptions options, TimeProvider time, string? hostId = null,
         MainTextReadIssuer? mainTextIssuer = null, AssistantMessageJournal? assistantJournal = null)
@@ -186,8 +194,11 @@ internal sealed class SessionTracker
             // the parser has moved though the read says it failed. A transcript that stays
             // unreadable is rebuilt each pass, which is rare and costs no revision (the JSON is
             // the same).
+            var dropped = _parser.DroppedLines;
             var outcome = _tail.Read(_receiptSink is null ? _parser : _receiptSink);
             _receiptSink?.Finish(outcome);
+            // A record appended too long to read carries no time anyone reads, yet the agent wrote it now (HaVHU on #8643).
+            if (outcome == TailOutcome.Appended && _parser.DroppedLines != dropped) { _wroteAt = _time.GetUtcNow(); }
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);
             TranscriptComplete = _tail.Complete;
             changed |= outcome is TailOutcome.Appended or TailOutcome.Restarted or TailOutcome.Unreadable;
@@ -482,6 +493,7 @@ internal sealed class SessionTracker
         var own = ownResponse is null && ownReasoning is null ? null
             : new OwnActivity { Response = ownResponse, ResponseTruncated = ownCut ? true : null, Reasoning = ownReasoning, At = _state.OwnAt };
         var lastEvent = Later(_state.LastEventAt, hintAt);
+        _lastEvent = lastEvent;
         var background = agents + shells > 0;
         _stall = _state.Attention is null && effective == SessionStatus.Working ? (effective, lastEvent, background, subagents, more) : null;
 

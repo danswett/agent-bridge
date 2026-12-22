@@ -417,7 +417,8 @@ public sealed class SessionFinishedEvidence
 }
 
 // Host-only (Session.Keeper, never sent), so a struct and not a protocol record.
-public readonly record struct SessionKeeper(string? Release, bool WaitingForIdle);
+// Deaf (#8439 part 5): the keeper reports a turn open while its agent has written nothing, and asked nothing, for HeadlessLauncher.DeafAfter.
+public readonly record struct SessionKeeper(string? Release, bool WaitingForIdle, bool Deaf = false);
 
 public sealed record Session
 {

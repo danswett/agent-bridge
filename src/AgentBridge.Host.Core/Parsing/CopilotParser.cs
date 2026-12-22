@@ -73,6 +73,10 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
 
     protected override Conversation.TurnMarks Turns => Conversation.TurnMarks.Copilot;
 
+    // Copilot opens a question only with a tool start (ask_user); a record whose type is unseen may be one.
+    protected override bool MayAsk(ReadOnlySpan<byte> head) =>
+        head.IndexOf("\"tool.execution_start\""u8) >= 0 || head.IndexOf("\"type\""u8) < 0;
+
     protected override bool MayStartTurn(ReadOnlySpan<byte> line) =>
         base.MayStartTurn(line) || line.IndexOf("\"assistant.turn_start\""u8) >= 0;
 

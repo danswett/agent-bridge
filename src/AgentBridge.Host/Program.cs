@@ -1537,7 +1537,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 {
                     await Task.Delay(TimeSpan.FromMinutes(1), stop.Token);
                     await headless.RefreshAsync(hostVersion, launcher.ResumeRefreshedAsync, stop.Token);
-                    foreach (var id in headless.KeepersChanged(hostVersion))
+                    // #8439 part 5: the agent's last event, visible or not (Q2 on #8643), never the re-shown UpdatedAt.
+                    foreach (var id in headless.KeepersChanged(hostVersion, source.Heard))
                     {
                         _ = source.DisplayTitleChangedAsync(id).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
                     }

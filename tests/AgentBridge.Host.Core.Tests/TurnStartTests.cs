@@ -40,4 +40,22 @@ public sealed class TurnStartTests
         ((ILineSink)parser).Dropped(Encoding.UTF8.GetBytes(User("Cut off", 30)[..120]));
         Assert.Null(state.TurnStartedAt);
     }
+
+    // 7HgTW4 on #8643: a skimmed turn start still bounds the questions before it. 7Hg3ib/7HhaMI: a dropped record may be a question.
+    [Fact]
+    public void Questions_are_known_from_a_skimmed_turn_start_and_unknown_after_a_dropped_record()
+    {
+        var parser = new CopilotParser(new SessionState(), TimeProvider.System);
+        ((ILineSink)parser).Skipped();
+        Assert.False(parser.QuestionsKnown);
+        parser.Skim(Encoding.UTF8.GetBytes(Copilot.User("Carry on", 1)));
+        Assert.True(parser.QuestionsKnown);
+        parser.Parse(Encoding.UTF8.GetBytes(Copilot.Assistant("Working", 2)));
+        Assert.True(parser.QuestionsKnown);
+
+        ((ILineSink)parser).Dropped(Encoding.UTF8.GetBytes(Copilot.ToolStart("q1", "ask_user", new { message = "?" }, 3)[..60]));
+        Assert.False(parser.QuestionsKnown);
+        parser.Parse(Encoding.UTF8.GetBytes(Copilot.User("Next", 4)));
+        Assert.True(parser.QuestionsKnown);
+    }
 }

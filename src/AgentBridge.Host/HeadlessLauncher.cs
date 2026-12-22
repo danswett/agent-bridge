@@ -763,17 +763,38 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     public SessionKeeper? KeeperOf(string session) => shownKeepers.TryGetValue(session, out var keeper) ? keeper : null;
 
+    // #8439 part 5: a keeper reporting a turn open while its agent has written nothing and asked nothing for this long is shown deaf.
+    public static readonly TimeSpan DeafAfter = TimeSpan.FromMinutes(7);
+
     // Reads every connected keeper's release against current and returns the sessions whose keeper is new, changed or gone, to be shown again.
-    public IReadOnlyList<string> KeepersChanged(string current)
+    // observed gives a session's last transcript event, whether a question is open and whether a tool call is running. Deaf is only observed and reported, never acted on
+    // (Eng R7b: nothing ends an open turn until #8600), and at most one keeper is newly shown deaf a tick.
+    public IReadOnlyList<string> KeepersChanged(string current, Func<string, (DateTimeOffset? LastEvent, bool Asking, bool Tool, bool Read)?>? observed = null)
     {
         var now = new Dictionary<string, SessionKeeper>(StringComparer.Ordinal);
         if (Existing() is { } store)
         {
             var older = Channels.Releases(current).Older.ToHashSet();
+            var at = clock();
+            var newlyDeaf = false;
             foreach (var request in Channels.Connected())
             {
                 // Copilot on #8626: a keeper suspended and asked to end is still shown until it disconnects.
-                if (store.Launch(request) is { Session: { } session } row && (row.Registered || row.Suspended)) { now[session] = new(Channels.ReleaseOf(request), older.Contains(request)); }
+                if (store.Launch(request) is not { Session: { } session } row || !(row.Registered || row.Suspended)) { continue; }
+                // Silence counts only from when the turn opened (and from then if nothing was heard yet, never from a shown change);
+                // a failed or missing transcript observation keeps what was shown (7HfpMf).
+                var opened = Channels.TurnOf(session, at) is { } turn && at - turn.Turn.Since >= DeafAfter ? turn.Turn.Since : (DateTimeOffset?)null;
+                var seen = opened is null ? null : observed?.Invoke(session);
+                var wasDeaf = shownKeepers.TryGetValue(session, out var was) && was.Deaf;
+                var silent = opened is not null && (seen is null or { Read: false } ? wasDeaf : seen is { Asking: false, Tool: false } heard && at - (heard.LastEvent ?? opened.Value) >= DeafAfter);
+                var deaf = silent && (wasDeaf || !newlyDeaf);
+                if (deaf && !wasDeaf)
+                {
+                    newlyDeaf = true;
+                    log($"[keeper-deaf] launch {request:D} has reported a turn open with nothing heard from its agent and no question open for" +
+                        $" {DeafAfter.TotalMinutes:0}+ min; nothing is ended");
+                }
+                now[session] = new(Channels.ReleaseOf(request), older.Contains(request), deaf);
             }
         }
         var changed = new List<string>();
