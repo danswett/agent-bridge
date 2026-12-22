@@ -49,6 +49,20 @@ public sealed partial class CopilotPermissionFlowTests
         Assert.Empty(injector.Plans);
     }
 
+    // The slot's check runs before the screen read; an Input that changes while the screen is read (same question id) stops Approve
+    // before any key too.
+    [Fact]
+    public async Task An_Input_that_changes_while_the_screen_is_read_stops_Approve_before_any_key()
+    {
+        var over = new WithInput(source, Call);
+        var shown = Request("approve") with { InputShown = QuestionInputs.Shown(Call) };
+        injector.OnScreen = () => over.Input = "rm -rf /";
+        Completes("approved");
+        var result = await InputAnswerer(over).AnswerAsync(shown);
+        Assert.Equal((AnswerOutcome.Refused, QuestionInputs.Changed), (result.Outcome, result.Reason));
+        Assert.Empty(injector.Plans);
+    }
+
     [Fact]
     public void Only_Approve_on_an_approval_that_carries_Input_is_gated()
     {
