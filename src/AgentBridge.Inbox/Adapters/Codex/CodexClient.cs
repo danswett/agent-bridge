@@ -10,8 +10,8 @@ public sealed class CodexException(int code, string message) : Exception(message
 
 // `codex app-server` over stdio: one JSON-RPC 2.0 message per line with the "jsonrpc" member omitted on the wire
 // (codex-rs/app-server/README.md). The keeper owns the runtime's stdio and supplies the line seam. A request the server makes of
-// the client (a method with an id: item/tool/requestUserInput, the approvals) goes to Requested with its id as written; nothing
-// here answers one yet (X3).
+// the client (a method with an id: item/tool/requestUserInput, the approvals) goes to Requested with its id as written, and is
+// answered with RespondAsync.
 public sealed class CodexClient(IAcpLines lines)
 {
     readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> pending = new();
@@ -58,6 +58,8 @@ public sealed class CodexClient(IAcpLines lines)
         finally { pending.TryRemove(id, out _); }
     }
     public Task NotifyAsync(string method, CancellationToken ct) => WriteAsync($"{{\"method\":\"{method}\"}}", ct);
+    // Answers a request the server made, by its id exactly as the server wrote it. `result` is one JSON object, unindented.
+    public Task RespondAsync(JsonElement id, string result, CancellationToken ct) => WriteAsync("{\"id\":" + id.GetRawText() + ",\"result\":" + result + "}", ct);
     async Task WriteAsync(string line, CancellationToken ct)
     {
         // Method names are fixed ASCII literals and the source-generated params JSON is unindented, so the line has no embedded newline.
@@ -66,11 +68,18 @@ public sealed class CodexClient(IAcpLines lines)
         finally { writes.Release(); }
     }
 }
-public sealed record CodexInitialize(CodexClientInfo ClientInfo);
+// Capabilities is sent only to ask for the experimental API, which Plan mode is part of (collaborationMode on turn/start).
+public sealed record CodexInitialize(CodexClientInfo ClientInfo, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CodexCapabilities? Capabilities = null);
+public sealed record CodexCapabilities(bool ExperimentalApi);
 public sealed record CodexClientInfo(string Name, string Title, string Version);
-public sealed record CodexThreadStart(string Cwd);
+public sealed record CodexThreadStart(string Cwd, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Model = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ApprovalPolicy = null);
 public sealed record CodexText(string Type, string Text);
-public sealed record CodexTurnStart(string ThreadId, IReadOnlyList<CodexText> Input);
+public sealed record CodexTurnStart(string ThreadId, IReadOnlyList<CodexText> Input, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CodexCollaborationMode? CollaborationMode = null);
+// EXPERIMENTAL in the app-server protocol (TurnStartParams.collaborationMode, read from the generated schema and run live Dec 16).
+// The settings' own names are snake_case on the wire; a null effort or instructions means the mode's built-in ones.
+public sealed record CodexCollaborationMode(string Mode, CodexModeSettings Settings);
+public sealed record CodexModeSettings(string Model, [property: JsonPropertyName("reasoning_effort")] string? ReasoningEffort = null, [property: JsonPropertyName("developer_instructions")] string? DeveloperInstructions = null);
 public sealed record CodexInterrupt(string ThreadId, string TurnId);
 [JsonSerializable(typeof(CodexInitialize)), JsonSerializable(typeof(CodexThreadStart)), JsonSerializable(typeof(CodexTurnStart)), JsonSerializable(typeof(CodexInterrupt))]
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]

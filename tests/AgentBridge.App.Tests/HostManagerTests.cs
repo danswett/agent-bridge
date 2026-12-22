@@ -783,6 +783,26 @@ public sealed partial class HostManagerTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
+    public async Task A_persons_update_asks_the_host_to_let_turns_finish_and_an_automatic_one_does_not()
+    {
+        var asked = new List<string?>();
+        host.On(HostOps.Stop, data =>
+        {
+            asked.Add(data.TryGetProperty("turnWait", out var wait) && wait.ValueKind == System.Text.Json.JsonValueKind.String ? wait.GetString() : null);
+            throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
+        });
+        host.Start();
+
+        await Assert.ThrowsAsync<HostRefusedException>(() =>
+            manager.StopAndApplyAsync(() => { }, () => Assert.Fail("a refused stop must not apply"), abandonUsageProbes: true, turnWait: HostStopRequest.PersonTurnWait));
+        await Assert.ThrowsAsync<HostRefusedException>(() =>
+            manager.StopAndApplyAsync(() => { }, () => Assert.Fail("a refused stop must not apply"), abandonUsageProbes: true));
+
+        Assert.Equal(["00:10:00", null], asked);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
     public async Task Failed_update_recovery_leaves_an_answering_host_alone_when_it_refused_the_stop()
     {
         host.On(HostOps.Stop, data =>

@@ -258,6 +258,8 @@ Wraps use section 4's format at kind `keywrap`, id = recipient id, with
 `generation` = 32 zeros, recipient add hash = `SHA-256(F("agent-bridge account p1 add v1", dh))`,
 and manifest hash = `SHA-256(F("agent-bridge account p1 manifest v1", account, epoch, commitment))`,
 which covers only the immutable fields, so a holders/pending edit needs no rewrap.
+In both, `dh` is the raw 65-byte point, `account` its UTF-8 digits, and `epoch` and
+`commitment` their raw 16 and 32 bytes. Reference: `pwa/js/account-keyring.js`.
 Order records use section 3's record key with kind `order`, id `p1`, sealed per
 order-records.md §2; the writer is the device id, and counters persist with the key.
 
