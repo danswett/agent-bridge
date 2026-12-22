@@ -355,6 +355,7 @@ public sealed class AttachmentStoreTests : IDisposable
     [InlineData("名前.txt", "text", "attachment.txt")]
     [InlineData("message.md", "gif-words", "message.md")]
     [InlineData("notes.txt", "gif-binary", "notes.gif")]
+    [InlineData("message.md", "gif-c1", "message.gif")]
     public void A_staged_name_keeps_a_safe_stem_and_takes_the_extension_the_bytes_call_for(string given, string kind, string expected)
     {
         byte[] bytes = kind switch
@@ -364,6 +365,7 @@ public sealed class AttachmentStoreTests : IDisposable
             "gif" => "GIF89a...."u8.ToArray(),
             "gif-words" => "GIF89a is a format; this long message starts with its name.\r\n"u8.ToArray(),
             "gif-binary" => [.. "GIF89a"u8, 1, 0, 1, 0, 0x80],
+            "gif-c1" => [.. "GIF89a"u8, 0xC2, 0x85, .. "valid UTF-8, but U+0085 is a control"u8],
             "heic" => [0, 0, 0, 24, .. "ftypheic"u8],
             "webp" => [.. "RIFF"u8, 0, 0, 0, 0, .. "WEBPVP8 "u8],
             _ => "plain text"u8.ToArray(),

@@ -1432,6 +1432,27 @@ public sealed class SendCommandsTests
         Assert.DoesNotContain(text, output + error.ToString());
     }
 
+    // #7679 review: eleven attachments stay invalidArgument (not textTooLong), and text whose UTF-8 is over the direct-attachment limit
+    // is refused before message.md is written, though its character count is under it.
+    [Fact]
+    public async Task Long_text_with_eleven_attachments_is_invalid_and_text_over_the_byte_limit_is_refused_before_staging()
+    {
+        static Task<JsonElement> Never(string op, object? data) => throw new Xunit.Sdk.XunitException("must not reach the host");
+        var eleven = Enumerable.Range(0, 11).Select(i => Path.Combine(Path.GetTempPath(), $"f{i}.txt")).ToList();
+        var (reply, _) = await SendCommands.ExecuteAsync(new(null, null, "0123456789abcdef", new string('x', 4097), Attachments: eleven),
+            "unused", "default", null, Never, TextWriter.Null);
+        Assert.Equal("invalidArgument", reply.Code);
+        var parent = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            (reply, _) = await SendCommands.ExecuteAsync(new(null, null, "0123456789abcdef", new string('\u20ac', (int)(AttachmentLimits.DirectBytes / 3) + 1)),
+                "unused", "default", null, Never, TextWriter.Null, spillParent: parent);
+            Assert.Equal(("refused", "textTooLong"), (reply.Outcome, reply.Code));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(parent));
+        }
+        finally { Directory.Delete(parent, true); }
+    }
+
     // Q8 P1: under a shared parent whose DACL lets Everyone read, message.md's folder is made private (protected, owner-only) before
     // the text is written, so no other account can read it during the send; both are gone after.
     [Fact]
