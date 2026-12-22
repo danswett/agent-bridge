@@ -22,7 +22,8 @@ public sealed partial class FleetList
 
     internal sealed record Page(IReadOnlyList<FleetListSession> Sessions, IReadOnlyList<FleetListMachine> Machines, [property: JsonPropertyName("page")] PageInfo Info);
 
-    sealed record HeldPages(string Id, string Credential, long Taken, DateTimeOffset ObservedAt, FleetRosterSnapshot Snapshot, IReadOnlyList<Page> Pages)
+    sealed record HeldPages(string Id, string Credential, long Taken, DateTimeOffset ObservedAt, FleetRosterSnapshot Snapshot, IReadOnlyList<Page> Pages,
+        IReadOnlyList<MachineHealth?> Signed)
     {
         public PageExpiry? Expiry { get; set; }
     }
@@ -95,11 +96,13 @@ public sealed partial class FleetList
             var observedAt = clock.GetUtcNow();
             var pages = Pack(id, snapshot.Machines, withNames, observedAt, size);
             laps.Lap("project");
+            // The signed health each machine held when the snapshot was taken; later pages recompute lastKnown only from it.
+            var signed = snapshot.Machines.OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => m.Health).ToList();
             HeldPages? taken = null;
             var first = snapshot.CompleteRead(() =>
             {
-                taken = new(id, caller.Key, clock.GetTimestamp(), observedAt, snapshot, pages);
-                return Complete(caller, Recheck(taken.Pages[0], snapshot, observedAt));
+                taken = new(id, caller.Key, clock.GetTimestamp(), observedAt, snapshot, pages, signed);
+                return Complete(caller, Recheck(taken.Pages[0], snapshot, signed, observedAt));
             });
             laps.Lap("complete");
             HoldPages(channel, taken!, clock);
@@ -120,7 +123,7 @@ public sealed partial class FleetList
             {
                 if (clock.GetElapsedTime(kept.Taken) >= PageLifetime)
                 { throw new InvalidOperationException("refused: fleet.list page cursor is unknown or expired; ask for the first page again"); }
-                return Complete(caller, Recheck(kept.Pages[index], kept.Snapshot, kept.ObservedAt));
+                return Complete(caller, Recheck(kept.Pages[index], kept.Snapshot, kept.Signed, kept.ObservedAt));
             });
             laps.Lap("complete");
             return next;
@@ -130,14 +133,24 @@ public sealed partial class FleetList
 
     static string Cursor(string id, int index) => $"{id}.{index}";
 
-    Page Recheck(Page page, FleetRosterSnapshot snapshot, DateTimeOffset observedAt) =>
-        page with { Machines = page.Machines.Zip(ProjectMachines(snapshot.Machines, (time ?? TimeProvider.System).GetUtcNow(), observedAt),
-            (kept, current) => kept with
+    // Like health, lastKnown comes from what the snapshot held (the page was sized from it); the current read only gates it,
+    // so a different record seen between pages can neither change lastKnown nor grow the page past its budget.
+    Page Recheck(Page page, FleetRosterSnapshot snapshot, IReadOnlyList<MachineHealth?> signed, DateTimeOffset observedAt)
+    {
+        var now = (time ?? TimeProvider.System).GetUtcNow();
+        var ordered = snapshot.Machines.OrderBy(m => m.Id, StringComparer.Ordinal).ToList();
+        var current = ProjectMachines(ordered, now, observedAt);
+        return page with { Machines = page.Machines.Select((kept, i) =>
+        {
+            var health = current[i].Health is null ? null : kept.Health?.Fresh(now);
+            return kept with
             {
-                Health = current.Health is null ? null : kept.Health?.Fresh((time ?? TimeProvider.System).GetUtcNow()),
-                SessionsByState = current.SessionsByState,
-                LastKnown = current.LastKnown,
-            }).ToList() };
+                Health = health,
+                SessionsByState = current[i].SessionsByState,
+                LastKnown = ordered[i].Health is null ? null : FleetLastKnown.From(signed[i], health, now),
+            };
+        }).ToList() };
+    }
 
     // Keep machines whole when both bounds permit; otherwise split their rows in the unpaged order.
     internal static IReadOnlyList<Page> Pack(string id, IReadOnlyList<FleetMachine> roster, bool withNames, DateTimeOffset now, int pageSize = MaxPageRows)

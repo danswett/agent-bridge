@@ -410,6 +410,23 @@ public sealed partial class FleetListTests
         Assert.Equal(("current", new FleetLastKnown(new("0.1.0", now.AddSeconds(-120)), null)), (mixed.Health!.UpdateState!.Value, mixed.LastKnown));
     }
 
+    // #9050 review: a later page recomputes lastKnown from the health the snapshot held, using the current read only as a gate,
+    // so a different record seen between pages cannot change it.
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
+    public async Task Held_pages_keep_the_snapshot_last_known_when_a_different_record_verifies_later()
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started.AddSeconds(59));
+        var health = new MachineHealth(new("0.1.0", time.GetUtcNow().AddSeconds(-55)), null);
+        roster.Machines = BigFleet().Select(m => m with
+        { HasRegistryRecord = true, Order = ("0123456789abcdef", 1, time.GetUtcNow()), HealthReader = () => health }).ToList();
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var cursor = (await List(op, chan, First)).GetProperty("page").GetProperty("next").GetString()!;
+        health = new MachineHealth(new("0.2.0-a-much-longer-version-than-the-page-was-sized-for", time.GetUtcNow().AddSeconds(-58)), null);
+        time.Advance(TimeSpan.FromSeconds(10));
+        Assert.All((await List(op, chan, Next(cursor))).GetProperty("machines").EnumerateArray(), m =>
+            Assert.Equal("0.1.0", m.GetProperty("lastKnown").GetProperty("hostVersion").GetProperty("value").GetString()));
+    }
+
     [Fact]
     public async Task An_empty_fleet_is_one_page_with_no_cursor()
     {
