@@ -1457,8 +1457,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Keeper-turn-never-ends, host side (KeeperTurnWatch): one launch suspended for a turn that never ended is resumed as after an update.
     // Null once the keeper loaded the session; otherwise why not, and the launch was given up, or (retry) kept suspended: HeadlessStart.RetryPrefix.
-    public Task<string?> ResumeStuckAsync(HeadlessSuspended s, bool retry, CancellationToken ct) =>
-        options.Headless is { } headless ? ResumeOneAsync(headless, s, "after its turn never ended", ct, retry: retry) : Task.FromResult<string?>("headless-unavailable");
+    // readOnly (ServeReadOnly) is read on every try, after the account check, just before the keeper is spawned: read-only, it stays suspended.
+    public Task<string?> ResumeStuckAsync(HeadlessSuspended s, bool retry, CancellationToken ct, Func<string?>? readOnly = null) =>
+        options.Headless is { } headless ? ResumeOneAsync(headless, s, "after its turn never ended", ct, retry: retry, readOnly: readOnly) : Task.FromResult<string?>("headless-unavailable");
 
     // The HA reply address a launched agent is given, when that path is on.
     Uri? ReplyUrl() => options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null;
@@ -1476,7 +1477,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // initialize still come after it.
     const string HeldPrefix = "held: ";
     async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null,
-        bool retry = false)
+        bool retry = false, Func<string?>? readOnly = null)
     {
 
         var account = await CheckAccount(s.Key, ct);
@@ -1486,6 +1487,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (retry) { log($"launch {Short(s.Key)}: not resumed yet, {refused}"); return HeadlessStart.RetryPrefix + refused; }
             headless.GiveUpResume(s.Key, s.Session, refused);
             return refused;
+        }
+        if (readOnly?.Invoke() is { } serving)
+        {
+            log($"launch {Short(s.Key)}: not resumed yet, the host serves read-only ({serving})");
+            return HeadlessStart.RetryPrefix + $"the host serves read-only ({serving})";
         }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
             locator.ChildPath(), ReplyUrl());

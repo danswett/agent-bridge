@@ -220,6 +220,29 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(converting.Resumed);
     }
 
+    // #8458 review: the host turning read-only (an app update starting, say) while a stuck turn's resume waits on its account check keeps the
+    // launch suspended, a retry for the watch's next try: no keeper is spawned, nothing given up. Serving still, it resumes.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_stuck_turns_resume_spawns_no_keeper_once_the_host_turned_read_only(bool readOnly)
+    {
+        var converting = new Converting();
+        var account = new TurnsReadOnly();
+        var launcher = Launcher(Config(), headless: converting, account: account);
+        var why = await launcher.ResumeStuckAsync(new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", false, 1), true, CancellationToken.None,
+            readOnly: () => account.Checked && readOnly ? "an app update" : null);
+        Assert.Equal(readOnly ? HeadlessStart.RetryPrefix + "the host serves read-only (an app update)" : null, why);
+        Assert.Equal(readOnly ? 0 : 1, converting.Resumed.Count);
+        Assert.Empty(converting.GivenUp);
+    }
+
+    sealed class TurnsReadOnly : ILaunchAccount
+    {
+        public bool Checked { get; private set; }
+        public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken) { Checked = true; return Task.FromResult(LaunchAccount.Allowed("token")); }
+    }
+
     // Convert to headless: a typed session is resumed by a keeper in its own folder, with its model, Allow all only as asked, at the depth
     // it keeps (unknown, so 1). Nothing reaches its console unless headless and launching are on the account passes and no mail waits for it; the exit adopts it; a console that stays is not resumed.
     // A session that asks for permissions is refused before /exit (#8539): a headless session cannot answer its permission prompts yet.
