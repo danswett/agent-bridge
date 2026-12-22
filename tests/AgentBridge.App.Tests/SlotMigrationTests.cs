@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using AgentBridge.App.Core;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 public sealed partial class SlotPreparationTests
@@ -146,12 +147,38 @@ public sealed partial class SlotPreparationTests
     {
         var package = MigrationPackage("new");
 
-        var target = Migration().Stage(package.File, Version, package.Digest, TimeSpan.Zero);
+        using var staged = Migration().Stage(package.File, Version, package.Digest, TimeSpan.Zero);
+        var target = staged.Target;
 
         Assert.True(File.Exists(Path.Combine(Root, target.Slot.RelativePath, "agent-bridge-hostw.exe")));
         Assert.False(File.Exists(PointerFile));
         using var free = new WriterIntent(Root).Lock(TimeSpan.Zero);
         Assert.NotNull(free);
+    }
+
+    // Refused while slots are off, before any extraction, as Activate is (#7820).
+    [Fact]
+    public void Staging_is_refused_while_slots_are_off()
+    {
+        var package = MigrationPackage("new");
+        var migration = Migration();
+        Assert.Null(SlotActivation.Set(Root, false, () => null));
+
+        Assert.Throws<InvalidOperationException>(() => migration.Stage(package.File, Version, package.Digest, TimeSpan.Zero));
+        Assert.False(Directory.Exists(Path.Combine(Root, "slots")));
+    }
+
+    // The staged slot comes back pinned: its folder cannot be deleted (as SlotPrune would) until the pin is let go.
+    [WindowsFact("a leased file cannot be deleted on Windows")]
+    public void The_staged_slot_is_pinned_until_it_is_let_go()
+    {
+        var package = MigrationPackage("new");
+        var staged = Migration().Stage(package.File, Version, package.Digest, TimeSpan.Zero);
+        var folder = Path.Combine(Root, staged.Target.Slot.RelativePath);
+
+        Assert.ThrowsAny<IOException>(() => File.Delete(Path.Combine(folder, "agent-bridge-hostw.exe")));
+        staged.Dispose();
+        Directory.Delete(folder, recursive: true);
     }
 
     // The writer's lock held by another thread for the test's length (the mutex is thread-owned).

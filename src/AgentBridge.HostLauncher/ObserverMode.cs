@@ -51,16 +51,20 @@ internal static class ObserverMode
             ? (where.Root, where.Profile, package, version, new(PackageDigest.Sha256, hex)) : null;
 
     // The trigger: the slot staged, then the switch asked for; 0 once the pointer moved (the observer completes the switch
-    // from there), 1 when either refused or failed, each said in the profile's log.
-    internal static async Task<int> SwitchAsync(Func<SlotPointer.Target> stage, Func<SlotPointer.Target, Task<string?>> request, Action<string> log)
+    // from there), 1 when either refused or failed, each said in the profile's log. The staged slot stays pinned until the
+    // request has ended.
+    internal static async Task<int> SwitchAsync(Func<string?> guard, Func<SlotMigration.Staged> stage, Func<SlotPointer.Target, Task<string?>> request, Action<string> log)
     {
-        SlotPointer.Target next;
-        try { next = stage(); }
+        if (guard() is { } refusal) { log($"update switch: refused: {refusal}"); return 1; }
+        SlotMigration.Staged staged;
+        try { staged = stage(); }
         catch (Exception e) when (Operational(e))
         {
             log($"update switch: no slot prepared: {e.GetType().Name}: {e.Message}");
             return 1;
         }
+        using var pinned = staged;
+        var next = staged.Target;
         string? refused;
         try { refused = await request(next).ConfigureAwait(false); }
         catch (Exception e) when (Operational(e)) { refused = $"{e.GetType().Name}: {e.Message}"; }
@@ -88,7 +92,7 @@ internal static class ObserverMode
         if (args is [Switch, ..])
         {
             if (ParseSwitch(args, AppContext.BaseDirectory) is not { } trigger) { Console.Error.WriteLine("update-mode-arguments-refused"); return 2; }
-            return await SwitchAsync(
+            return await SwitchAsync(LifecycleGuard.Refusal,
                 () => new SlotMigration(trigger.Root, CoordinatorHandoff.RuntimeTarget).Stage(trigger.Package, trigger.Version, trigger.Digest, TimeSpan.FromSeconds(5)),
                 next => new SwitchRequester(trigger.Root, trigger.Profile, SwitchRequester.Launch).RequestAsync(next),
                 LauncherLog.For(Path.Combine(ProfileFolders.DefaultRoot, trigger.Profile)));

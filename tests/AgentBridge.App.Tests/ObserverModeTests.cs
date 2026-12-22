@@ -227,7 +227,7 @@ public sealed class ObserverModeTests : IDisposable
         var log = new List<string>();
         var asked = false;
 
-        Assert.Equal(1, await ObserverMode.SwitchAsync(() => throw new PackageMismatchException("changed"), _ => { asked = true; return Task.FromResult<string?>(null); }, log.Add));
+        Assert.Equal(1, await ObserverMode.SwitchAsync(Person, () => throw new PackageMismatchException("changed"), _ => { asked = true; return Task.FromResult<string?>(null); }, log.Add));
         Assert.False(asked);
         Assert.Contains("no slot prepared: PackageMismatchException: changed", Assert.Single(log));
     }
@@ -237,7 +237,7 @@ public sealed class ObserverModeTests : IDisposable
     {
         var log = new List<string>();
 
-        Assert.Equal(1, await ObserverMode.SwitchAsync(() => throw new KeyNotFoundException("runtimeTarget"), _ => Task.FromResult<string?>(null), log.Add));
+        Assert.Equal(1, await ObserverMode.SwitchAsync(Person, () => throw new KeyNotFoundException("runtimeTarget"), _ => Task.FromResult<string?>(null), log.Add));
         Assert.Contains("no slot prepared: KeyNotFoundException: runtimeTarget", Assert.Single(log));
     }
 
@@ -249,9 +249,44 @@ public sealed class ObserverModeTests : IDisposable
         var log = new List<string>();
         SlotPointer.Target? asked = null;
 
-        Assert.Equal(code, await ObserverMode.SwitchAsync(() => Next, next => { asked = next; return Task.FromResult(refused); }, log.Add));
+        Assert.Equal(code, await ObserverMode.SwitchAsync(Person, Staged, next => { asked = next; return Task.FromResult(refused); }, log.Add));
         Assert.Equal(Next, asked);
         Assert.Equal([said], log);
+    }
+
+    static string? Person() => null;
+    static SlotMigration.Staged Staged() => new(Next, new Pin());
+
+    sealed class Pin : IDisposable
+    {
+        public bool Released;
+        public void Dispose() => Released = true;
+    }
+
+    // The person-only lifecycle restriction (LifecycleGuard): refused before anything is staged or asked for.
+    [Fact]
+    public async Task A_trigger_run_by_an_agent_stages_and_asks_for_nothing()
+    {
+        var log = new List<string>();
+        var (staged, asked) = (false, false);
+
+        Assert.Equal(1, await ObserverMode.SwitchAsync(() => "inside an agent session", () => { staged = true; return Staged(); },
+            _ => { asked = true; return Task.FromResult<string?>(null); }, log.Add));
+        Assert.False(staged);
+        Assert.False(asked);
+        Assert.Equal(["update switch: refused: inside an agent session"], log);
+    }
+
+    // The staged slot stays pinned while the switch is asked for, and is let go once the request has ended.
+    [Fact]
+    public async Task The_staged_slot_stays_pinned_until_the_request_ends()
+    {
+        var pin = new Pin();
+        bool? pinnedDuring = null;
+
+        Assert.Equal(0, await ObserverMode.SwitchAsync(Person, () => new(Next, pin),
+            _ => { pinnedDuring = !pin.Released; return Task.FromResult<string?>(null); }, _ => { }));
+        Assert.Equal((true, true), (pinnedDuring, pin.Released));
     }
 
     // A request that fails rather than refuses is said and is a failure, never an unlogged crash.
@@ -260,7 +295,7 @@ public sealed class ObserverModeTests : IDisposable
     {
         var log = new List<string>();
 
-        Assert.Equal(1, await ObserverMode.SwitchAsync(() => Next, _ => throw new System.ComponentModel.Win32Exception(5, "denied"), log.Add));
+        Assert.Equal(1, await ObserverMode.SwitchAsync(Person, Staged, _ => throw new System.ComponentModel.Win32Exception(5, "denied"), log.Add));
         Assert.Equal(["update switch: 0.2.0 not published: Win32Exception: denied"], log);
     }
 }
