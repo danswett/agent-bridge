@@ -186,6 +186,24 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.False(lane.HasPending(Target));
     }
 
+    // #8710: a direct send that claims the request while the lane reads the composer yields, so the two never both deliver it.
+    [Fact]
+    public async Task A_direct_send_yields_to_a_lane_send_reading_the_composer()
+    {
+        var f = new Fixture(); f.LaunchGranted();
+        using var lane = Composition(f);
+        var deliver = f.Build(composition: lane);
+        LiteDelivery? direct = null;
+        f.OnReadScreen = () => { f.OnReadScreen = null; direct = deliver.DeliverAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default).GetAwaiter().GetResult(); };
+
+        var text = await deliver.DeliverAsync(Envelope("hello"), "hello", default);
+
+        Assert.NotNull(direct);
+        Assert.False(direct!.Typed, $"{direct.Outcome}/{direct.Code} text={text.Outcome}/{text.Code}");
+        Assert.Equal(LiteCodes.Busy, direct.Code);
+        Assert.Equal(LiteKind.Pending, text.Outcome);
+    }
+
     // The other order, which the reservation leaves only a moment for: once the lane binds the request, the direct send's last fence is false.
     [Fact]
     public async Task A_direct_sends_last_fence_fails_once_the_lane_binds_its_request()

@@ -36,6 +36,11 @@ public sealed class LiteDeliver(
     readonly TargetTypingRate typingRate = new(clock ?? TimeProvider.System);
     // #8437: request ids a direct (files) send holds, each with its own token: the lane admits and types none of them meanwhile.
     readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, object> directs = new();
+    // #8710: request ids a lane send holds from its directs check until its Offer returns (bound by then, BoundTarget protects them).
+    // Each side marks itself before it checks the other, so a direct and a lane send of one request never both go on to type or Offer.
+    readonly Dictionary<Guid, int> laning = [];
+    void Laning(Guid request, int by) { lock (laning) { var n = laning.GetValueOrDefault(request) + by; if (n > 0) { laning[request] = n; } else { laning.Remove(request); } } }
+    bool LaneReading(Guid request) { lock (laning) { return laning.ContainsKey(request); } }
     internal DeliveryLaneScheduler? Lane { get; init; }
     internal AgentBridge.Host.Fleet.Grants.GrantAudience? Receiver { get; init; }
     // Unset or off, delivery keeps the legacy path.
@@ -192,6 +197,7 @@ public sealed class LiteDeliver(
         bool LaneHolds() => (Lane ?? Composition?.Built)?.BoundTarget(request, sender) is not null;
         if (direct && (token is null || !directs.TryAdd(request, token))) { return Refused(LiteCodes.Busy); }
         if (direct && LaneHolds()) { return Refused(LiteAttachments.Unsupported); }
+        if (direct && LaneReading(request)) { return Refused(LiteCodes.Busy); }
         if (lane is { } history)
         {
             // A known UUID's authenticated target is history, not renewed node routing.
@@ -230,7 +236,11 @@ public sealed class LiteDeliver(
             if (FramedBytes(body.Principal, body.Request, laneBody) > Limits.ReplyText)
             { return Refused(LiteCodes.NotReplyTarget); }
             if (stillAllowed is null) { return Refused(LiteCodes.NotReplyTarget); }
-            // #8437: refused before Offer, which would bind the request even as its Current() fails.
+            // #8437: refused before Offer, which would bind the request even as its Current() fails. #8710: marked first, so a direct
+            // send that claims the request during the composer read below sees this one and yields before typing.
+            Laning(request, 1);
+            try
+            {
             if (directs.ContainsKey(request)) { return Refused(LiteCodes.Busy); }
             if (session.Question is not null || session.Status is not (SessionStatus.Idle or SessionStatus.Working))
             { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
@@ -249,6 +259,8 @@ public sealed class LiteDeliver(
             // injector's One behind typing and screen reads, gate allowed to queued up to 21 s (Dec 14), past the sender's ack timeout.
             var fit = lane.Files(durable, sender, priority) ? null : await ComposerFitAsync(pid, ct);
             return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, fit));
+            }
+            finally { Laning(request, -1); }
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
         var strict = EmptyOnly(id);
