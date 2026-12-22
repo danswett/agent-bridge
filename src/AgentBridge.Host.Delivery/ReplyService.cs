@@ -76,6 +76,10 @@ public sealed class ReplyOptions
     // How long Codex is given to show a pasted image path as "[Image #n]" before the next keys.
     public TimeSpan ImageWait { get; init; } = TimeSpan.FromSeconds(10);
 
+    // #8504 item 3: how far apart a lane handoff's two looks at an empty input box are, so words a person has begun
+    // typing there stop it before anything is reserved or typed. Zero looks once.
+    public TimeSpan QuietLook { get; init; } = TimeSpan.FromMilliseconds(750);
+
     public TimeSpan RememberFor { get; init; } = TimeSpan.FromMinutes(15);
 
     public IReplyHistory? History { get; init; }
@@ -371,12 +375,12 @@ public sealed partial class ReplyService : ISessionReplier
             if (request.HandoffText is not null && (request.StillCurrent is null || request.ClearConfirmation is not null))
             { return Refused("delivery handoff requires a fenced text-only reply and current queue capability"); }
             var refs = request.Attachments ?? [];
-            if (refs.Count > 0 && attachments is null) { return Refused("this host does not take attachments; send the text alone, or attach at the machine"); }
+            if (refs.Count > 0 && attachments is null) { return FileRefused("this host does not take attachments; send the text alone, or attach at the machine"); }
             var session = source.GetForDelivery(request.Id);
             if (session is null) { return Stale("the session has ended"); }
             // Only Claude's handoff types attachments: their @path mentions are part of the fenced text (#7670 review).
             if (request.HandoffText is not null && refs.Count > 0 && session.Agent != AgentKind.Claude)
-            { return Refused("delivery handoff requires a fenced text-only reply and current queue capability"); }
+            { return FileRefused("delivery handoff requires a fenced text-only reply and current queue capability"); }
             if (request.QueueSubmit && !QueueSubmitPolicy.CanEnqueue(session.Agent, DeliveryTerminalKind.Unknown))
             { return Refused("native queue submission is unverified for this adapter and terminal"); }
             if (request.ClearConfirmation is not null && (request.Intent != ReplyIntent.Steer || session.Agent != AgentKind.Copilot))
@@ -405,7 +409,7 @@ public sealed partial class ReplyService : ISessionReplier
                 if (refs.Count > 0)
                 {
                     (claim, var problem) = attachments!.Claim(peer, refs);
-                    if (problem is not null) { return Refused(problem); }
+                    if (problem is not null) { return FileRefused(problem); }
                 }
                 // The injector proved nothing typed: taken before any fallible log, keeping a cleared composer's evidence.
                 void NothingTyped()
@@ -567,7 +571,7 @@ public sealed partial class ReplyService : ISessionReplier
             staged = claim.Staged;
             if (CopilotReply.WithAttachments(text, staged) is not { } line)
             {
-                return Done(Refused("an attachment's path has a space in it, which Copilot cannot take as an attachment; attach at the machine"));
+                return Done(FileRefused("an attachment's path has a space in it, which Copilot cannot take as an attachment; attach at the machine"));
             }
             text = line;
         }
@@ -1054,13 +1058,13 @@ public sealed partial class ReplyService : ISessionReplier
         {
             if (agent == AgentKind.Codex && !AttachmentStore.AllPastableImages(claim))
             {
-                return Done(Refused("Codex takes only images (PNG, JPEG, GIF or WebP) as attachments; send other files at the machine"));
+                return Done(FileRefused("Codex takes only images (PNG, JPEG, GIF or WebP) as attachments; send other files at the machine"));
             }
             if (Stage(claim, name) is { } failed) { return Done(failed); }
             staged = claim.Staged;
         }
         var plan = agent == AgentKind.Claude ? AgentReply.Claude(text, staged) : AgentReply.Codex(text, staged);
-        if (plan is null) { return Done(Refused($"an attachment's path has a space in it, which {name} cannot take as an attachment; attach at the machine")); }
+        if (plan is null) { return Done(FileRefused($"an attachment's path has a space in it, which {name} cannot take as an attachment; attach at the machine")); }
 
         timeline.Checked();
         await gate.WaitToTypeAsync();
@@ -1141,6 +1145,17 @@ public sealed partial class ReplyService : ISessionReplier
                 var pinned = box.ForHandoff(agent, rows, requireIdle);
                 if (pinned.Checks!.Any(c => !c.Passes(rows, screen.Cursor)))
                 { return Done(Refused($"{name}'s screen still shows a turn or a dialog, so nothing was reserved or typed") with { Refusal = ReplyRefusal.Busy }); }
+                string? busy;
+                try { busy = await QuietAsync(agent, pid, box, pinned); }
+                catch (Exception e) { return Done(Failed(AnswerOutcome.Refused, $"could not read the screen of {name} {Short(session.Id)} a second time before a handoff", e)); }
+                if (busy is not null)
+                {
+                    log($"not typing a lane handoff into {name} {Short(session.Id)}: its input box changed between two looks (check={busy})");
+                    return Done(Refused($"{name}'s input box changed while the host looked, so someone may be using it; nothing was reserved or typed") with { Refusal = ReplyRefusal.Busy });
+                }
+                // The look's wait can outlast the lane's screen evidence; refresh it so the fence judges the screen now.
+                await RefreshFenceAsync(refreshCurrent);
+                if (Fence() is { } moved) { return Done(Stale(moved)); }
                 // #6158: read geometry trims the batch and gates the summary; unlike Copilot's, a false never refuses the head.
                 limitHandoff?.Invoke(box.Fit(agent, rows));
                 text = InjectableText.Collapse(handoff());
@@ -1434,7 +1449,7 @@ public sealed partial class ReplyService : ISessionReplier
         if (Path.GetFullPath(attachments!.StagingRoot).Any(char.IsWhiteSpace))
         {
             log($"cannot stage attachments: the folder {attachments.StagingRoot} has whitespace in its path, which an @ mention cannot carry");
-            return Refused($"the host's attachment folder has a space in its path, which {agent} cannot take as an attachment; attach at the machine");
+            return FileRefused($"the host's attachment folder has a space in its path, which {agent} cannot take as an attachment; attach at the machine");
         }
         try
         {
@@ -1442,10 +1457,10 @@ public sealed partial class ReplyService : ISessionReplier
             log($"staged {paths.Count} attachment(s) ({claim.Bytes / 1024.0:F0} KiB) privately in {attachments.StagingRoot}");
             return null;
         }
-        catch (InvalidDataException e) { return Refused(e.Message); }
+        catch (InvalidDataException e) { return FileRefused(e.Message); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            return Failed(AnswerOutcome.Refused, "could not stage attachments", e);
+            return Failed(AnswerOutcome.Refused, "could not stage attachments", e) with { AttachmentFailed = true };
         }
     }
 
@@ -1544,6 +1559,8 @@ public sealed partial class ReplyService : ISessionReplier
     }
 
     static ReplyResult Refused(string reason) => new(AnswerOutcome.Refused, reason);
+    // #8437: a file could not be claimed, staged or mentioned; an agent's send says attachmentFailed from this flag, never from the words.
+    static ReplyResult FileRefused(string reason) => Refused(reason) with { AttachmentFailed = true };
     static ReplyResult Stale(string reason) => new(AnswerOutcome.Stale, reason);
     static ReplyResult Busy() => new(AnswerOutcome.Busy, "another answer or reply to this session is being delivered");
     static ReplyResult Unconfirmed(string reason) => new(AnswerOutcome.Unconfirmed, reason);
