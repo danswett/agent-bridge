@@ -149,7 +149,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     }
     async Task<Negotiation> NegotiateOnceAsync()
     {
-        client.Lifecycle += OnLifecycle; client.Result += OnResult; client.TurnInit += OnTurnInit; client.Closed += OnClosed;
+        client.Lifecycle += OnLifecycle; client.Result += OnResult; client.TurnInit += OnTurnInit; client.Closed += OnClosed; client.WriteFailed += OnWriteFailed;
         client.Requested += OnRequested; client.Withdrawn += OnWithdrawn; client.ToolResult += OnToolResult;
         _ = client.RunAsync();
         await client.InitializeAsync(default);
@@ -434,6 +434,15 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             if (stale) { op.Admission.TrySetResult(Stale.Result); continue; }
             // A send waits for the turn's end ("later"); a steer is read inside the open turn ("next"). Never "now", which interrupts.
             try { await client.SendUserAsync(op.Uuid, sessionId, text, op.Into is null ? "later" : "next", default); }
+            // Refused before any of it was written: the transport was already down, so nothing more is written and this one had no effect.
+            catch (ClaudeClosedException)
+            {
+                Op[] dropped; string why;
+                lock (gate) { (writing, dropped) = (false, Broken()); why = down!; ops.Remove(op.Key.Id); }
+                op.Admission.TrySetResult(new(Outcome.Refused, Reason: why, ProvenNoEffect: true));
+                foreach (var never in dropped) { Withdraw(never, why); }
+                return;
+            }
             // The line may have arrived whole, in part or not at all: unknown, never written again, and nothing is written after it.
             catch (Exception e) when (e is not OutOfMemoryException)
             {
@@ -627,6 +636,13 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     // Nothing can answer a question of a process that is gone, so they close here as for a closed stream (once: a closed one is gone).
     public void ProcessExited() { lock (gate) { Emit("ended", null, null); CloseQuestions(null); } }
     void OnClosed() => Down("transport-closed");
+    // A write whose caller had stopped waiting (a cancel's interrupt) failed: down as after any failed write, and nothing held is written.
+    void OnWriteFailed()
+    {
+        Op[] dropped;
+        lock (gate) { dropped = Broken(); }
+        foreach (var never in dropped) { Withdraw(never, "claude:write-failed"); }
+    }
     // A runtime that starts a turn of this session without declaring msg_lifecycle_v1 will never name our messages, so nothing could be
     // admitted or settled: the adapter goes down as for a closed stream, once. The check is here, not at the handshake, because this
     // line is the only place the runtime declares it, and it is first written after the first message.

@@ -184,6 +184,50 @@ public sealed class ClaudeReviewFixTests
         Assert.Equal(1, claude.Written.Count(l => l.Contains(Interrupt)));
     }
 
+    [Fact] // #8377 review: a held interrupt write that fails after its caller stopped waiting takes the transport down, as any failed write does.
+    public async Task A_held_interrupt_write_that_fails_after_its_cancel_ended_takes_the_adapter_down_at_once()
+    {
+        var client = new ClaudeClient(claude);
+        adapter = new(client, Session);
+        var turn = await InATurn(adapter, claude);
+        var failed = new TaskCompletionSource();
+        client.WriteFailed += () => failed.TrySetResult(); // after the adapter's own handler
+        var hold = new TaskCompletionSource();
+        claude.Hold = hold.Task;
+        using var stop = new CancellationTokenSource();
+        var cancel = Cancel(turn, stop.Token);
+        await claude.Reached.Task.WaitAsync(Within);
+        stop.Cancel();
+        Assert.Equal(Outcome.CancelUnknown, (await cancel.WaitAsync(Within)).Outcome);
+        claude.Hold = null;
+        hold.TrySetException(new IOException("the pipe broke part-way"));
+        await failed.Task.WaitAsync(Within);
+        claude.Say(Ask(Colour, request: "asked-after-the-failure"));
+        Assert.Empty((await Now()).OpenQuestions); // down before anything else is sent: nothing could answer it
+        var later = await adapter.SendAsync(Mail("after"), default).WaitAsync(Within);
+        Assert.Equal((Outcome.Refused, "claude:write-failed", true), (later.Outcome, later.Reason, later.ProvenNoEffect));
+        Assert.DoesNotContain(claude.Written, l => l.Contains("after"));
+    }
+
+    [Fact] // #8377 review: a send that waited behind that held write was never written, so it is refused with no effect, not unknown.
+    public async Task A_send_waiting_behind_a_held_write_that_fails_is_refused_with_no_effect()
+    {
+        var turn = await InATurn(adapter, claude);
+        var hold = new TaskCompletionSource();
+        claude.Hold = hold.Task;
+        using var stop = new CancellationTokenSource();
+        var cancel = Cancel(turn, stop.Token);
+        await claude.Reached.Task.WaitAsync(Within);
+        stop.Cancel();
+        await cancel.WaitAsync(Within);
+        var send = adapter.SendAsync(Mail("after"), default);
+        claude.Hold = null;
+        hold.TrySetException(new IOException("the pipe broke part-way"));
+        var later = await send.WaitAsync(Within);
+        Assert.Equal((Outcome.Refused, "claude:write-failed", true), (later.Outcome, later.Reason, later.ProvenNoEffect));
+        Assert.DoesNotContain(claude.Written, l => l.Contains("after"));
+    }
+
     [Fact] // Review, Dec 21: a writer's own OperationCanceledException is a failed write, not the caller's cancel.
     public async Task A_writer_that_throws_a_cancellation_not_the_callers_takes_the_adapter_down()
     {

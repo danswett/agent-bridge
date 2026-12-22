@@ -189,7 +189,7 @@ public sealed class ClaudeClientTests
         fake.Close();
         await Assert.ThrowsAsync<IOException>(() => init.WaitAsync(Within));
         Assert.Equal("closed", await Seen());
-        await Assert.ThrowsAsync<IOException>(() => client.SendUserAsync(A, Session, "late", "later", default).WaitAsync(Within));
+        await Assert.ThrowsAsync<ClaudeClosedException>(() => client.SendUserAsync(A, Session, "late", "later", default).WaitAsync(Within));
         Assert.True(await fake.Silent() && !seen.Reader.TryPeek(out _));
     }
 }

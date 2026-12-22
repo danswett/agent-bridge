@@ -8,6 +8,8 @@ namespace AgentBridge.Inbox.Adapters.Claude;
 
 // A control request answered with a subtype other than "success".
 public sealed class ClaudeException(string subtype) : Exception("claude:control-" + subtype) { public string Subtype => subtype; }
+// A write refused because the transport is down: nothing of it was written.
+public sealed class ClaudeClosedException() : IOException("claude transport closed");
 
 // `claude -p --input-format stream-json --output-format stream-json --verbose --replay-user-messages --session-id <ours>
 // --permission-prompt-tool stdio` over stdio: one JSON object per line each way. The wire is not documented; every shape here is from the
@@ -30,6 +32,9 @@ public sealed class ClaudeClient(IAcpLines lines)
     public event Action<string>? Withdrawn;
     public event Action<ClaudeToolResult>? ToolResult;
     public event Action? Closed;
+    // A write whose caller had stopped waiting failed (#8377 review): nobody saw it fail, so it is raised here, once. The client is down.
+    public event Action? WriteFailed;
+    int writeFailed;
     public Task RunAsync() => Task.Run(async () =>
     {
         try
@@ -124,14 +129,14 @@ public sealed class ClaudeClient(IAcpLines lines)
         try
         {
             if (still?.Invoke() == false) { return false; }
-            write = closed ? throw new IOException("claude transport closed") : lines.WriteLineAsync(line, CancellationToken.None).AsTask();
+            write = closed ? throw new ClaudeClosedException() : lines.WriteLineAsync(line, CancellationToken.None).AsTask();
             await write.WaitAsync(ct);
             return true;
         }
         finally
         {
             if (write is null || write.IsCompleted) { writes.Release(); }
-            else { _ = write.ContinueWith(t => { if (!t.IsCompletedSuccessfully) { _ = t.Exception; closed = true; } writes.Release(); }, TaskScheduler.Default); }
+            else { _ = write.ContinueWith(t => { if (!t.IsCompletedSuccessfully) { _ = t.Exception; closed = true; if (Interlocked.Exchange(ref writeFailed, 1) == 0) { WriteFailed?.Invoke(); } } writes.Release(); }, TaskScheduler.Default); }
         }
     }
     static JsonElement Prop(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) ? v : default;
