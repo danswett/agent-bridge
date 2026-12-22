@@ -1,7 +1,8 @@
 name: CI
-# A release by hand is named for its mode, so the plan guard can count today's dev and critical releases; any other run keeps
-# GitHub's own name (a whitespace-only run-name).
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('Release {0} {1}', inputs.critical-release && 'critical' || inputs.release, inputs.release == 'train' && inputs.commit || github.sha) || ' ' }}
+# A release by hand is named for its mode, so the plan guard can count today's dev and critical releases; a Ring (release none,
+# not critical) is 'Ring <sha>', so the release train can count it as the daily whole ring; any other run keeps GitHub's own
+# name (a whitespace-only run-name).
+run-name: ${{ github.event_name == 'workflow_dispatch' && (!inputs.critical-release && inputs.release == 'none' && format('Ring {0}', github.sha) || format('Release {0} {1}', inputs.critical-release && 'critical' || inputs.release, inputs.release == 'train' && inputs.commit || github.sha)) || ' ' }}
 
 on:
   push:
@@ -13,7 +14,8 @@ on:
     # a ready one is the fast ring too until both review receipts are on its head (ci-after-review.yml re-runs it then).
     types: [opened, synchronize, reopened, ready_for_review]
   # By hand, only as a release of main's head: Quality's critical fix (critical-release with a reason; docs/app-windows.md,
-  # "Spacing"), or the release dispatch (release: dev or train; docs/design/validation-rings-and-release-train.md §3.10). The plan
+  # "Spacing"), the release dispatch (release: dev or train; docs/design/validation-rings-and-release-train.md §3.10), or a Ring
+  # (release: none, main only: the daily whole ring when the 04:17 cron is late; it never publishes). The plan
   # job refuses anything else. The apt fallback proof is full.yml's. A run by hand writes no cache and runs every job (the whole ring).
   workflow_dispatch:
     inputs:
@@ -210,7 +212,11 @@ jobs:
             [ -n "$(printf '%s' "$REASON" | tr -d '[:space:][:cntrl:]')" ] || fail "critical-release needs critical-reason: why this fix may not wait"
             exit 0
           fi
-          [ -n "$mode" ] || fail "a run by hand is only for critical-release=true or release=dev|train (the apt fallback proof is full.yml's)"
+          if [ -z "$mode" ]; then
+            [ "$REF" = refs/heads/main ] || fail "a Ring (release=none) only on main, not $REF; critical-release=true or release=dev|train is a release (the apt fallback proof is full.yml's)"
+            echo "::notice title=run by hand::Ring of $HEAD_SHA: the daily whole ring by hand; it publishes nothing"
+            exit 0
+          fi
           [ "$REF" = refs/heads/main ] || fail "release=$mode only on main, not $REF"
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || fail "unexpected commit '$SHA'"
           unread() { fail "couldn't read $1, so release=$mode can't be checked; nothing publishes"; }
@@ -229,8 +235,16 @@ jobs:
             r1=$(gh api "repos/$REPO/actions/workflows/full.yml/runs?branch=train/$SHA&event=workflow_dispatch&per_page=100" --jq "[.workflow_runs[] | select(.display_title == \"Full $SHA\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\")][0].conclusion // \"none\"") || unread R1
           fi
           [ "$r1" = success ] || fail "R1 (full.yml, Full $SHA) is $r1, not green; release=$mode publishes only a validated commit"
-          daily=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=schedule&status=completed&per_page=1" --jq '.workflow_runs[0] // {} | "\(.id // "none") \(.conclusion // "none")"') || unread "the daily ring"
-          read -r daily_id daily <<< "$daily"
+          # The daily whole ring is the newest completed schedule run or Ring dispatch on main, red or green (DailyRing, which a test
+          # pins these reads to; the train reads it the same way). Dec 22: the cron fired late and its last run was red on a stale commit.
+          # A cancelled or skipped run is no result and doesn't count (#9451 Hv9jZ).
+          q='[.workflow_runs[] | select((.event == "schedule" or (.display_title | startswith("Ring "))) and .conclusion != "cancelled" and .conclusion != "skipped") | "\(.id) \(.conclusion) \(.created_at)"][0] // ""'
+          sched=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=schedule&status=completed&per_page=10" --jq "$q") || unread "the daily ring"
+          ring=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=workflow_dispatch&status=completed&per_page=100" --jq "$q") || unread "the Ring dispatches"
+          daily=$(printf '%s\n%s\n' "$sched" "$ring" | grep -Ev '^$|^[^ ]+ (cancelled|skipped) ' | sort -k3,3r | head -n1 || true)
+          [ -n "$daily" ] || fail "no completed daily whole ring (schedule or Ring) on main; release=$mode waits for one"
+          read -r daily_id daily daily_at <<< "$daily"
+          [ "$daily_at" \> "$(date -u -d '36 hours ago' +%Y-%m-%dT%H:%M:%SZ)" ] || fail "the newest daily whole ring is from $daily_at, over 36 hours old; dispatch a Ring (release=none) of main"
           # The permanent win-arm64 waiver (#2454; Arm64Waiver.Waivable, which a test pins this list to): a daily ring red only on
           # those legs isn't red. Dec 15: one app-installer (win-arm64) failure held every train release for 20 hours.
           if [ "$daily" = failure ]; then
@@ -272,7 +286,7 @@ jobs:
       # and so may a re-run of the run that published this version. A failed read refuses nothing: a critical release never
       # waits on the API, and publish's own checks hold either way.
       - name: A release that waited its turn isn't one already out
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && (inputs.critical-release || inputs.release != 'none')
         shell: bash
         env:
           SHA: ${{ inputs.release == 'train' && inputs.commit || github.sha }}
@@ -1277,8 +1291,23 @@ jobs:
       # ring 0's in-process filter on the fast ring, and empty otherwise: every test runs.
       # On a push to main only, a shard whose failed tests are all known flakes (at most five, each
       # named in an open flaky issue the plan listed) retries just those once (quality/README.md §5).
+      # The reflection guards first, in whichever shard its plan runs them (quality/README.md, product shards): a break shows in
+      # minutes, not at the end of a long shard. A no-op elsewhere; never retried; TRX and coverage under TestResults/first-classes.
+      # Its test-filter output is TEST_FILTER with those classes excluded, for the main step below.
+      - name: Guard classes first, where this shard runs them
+        id: first-classes
+        if: env.DOTNET_TARGET != '' && matrix.os != 'windows-11-arm'
+        shell: pwsh
+        run: |
+          $plan = if ($env:PRODUCT_OS -eq 'ubuntu-latest') { '--of', '4', '--plan', 'quality/test-shards.json' } else { '--of', '9', '--plan', 'quality/test-shards-windows.json' }
+          dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-test-shards --target "$env:DOTNET_TARGET" --shard "$env:PRODUCT_SHARD" @plan --filter "$env:TEST_FILTER" --first-classes QuarantineTests,InjectorArchitectureTests
+          exit $LASTEXITCODE
+        timeout-minutes: 10
+        env:
+          DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
+      # A guard that failed still lets the rest of the shard run.
       - name: dotnet test, with coverage and per-test times
-        if: env.DOTNET_TARGET != '' && matrix.os == 'ubuntu-latest'
+        if: (success() || (!cancelled() && steps.first-classes.outcome == 'failure')) && env.DOTNET_TARGET != '' && matrix.os == 'ubuntu-latest'
         shell: pwsh
         run: |
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-test-shards --target "$env:DOTNET_TARGET" --shard "$env:PRODUCT_SHARD" --of 4 --filter "$env:TEST_FILTER"
@@ -1286,9 +1315,10 @@ jobs:
         timeout-minutes: 20
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
+          TEST_FILTER: ${{ steps.first-classes.outputs.test-filter || env.TEST_FILTER }}
           AB_KNOWN_FLAKES: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.known-flakes || '' }}
       - name: Windows product tests retry only failed cases once
-        if: env.DOTNET_TARGET != '' && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm')
+        if: (success() || (!cancelled() && steps.first-classes.outcome == 'failure')) && env.DOTNET_TARGET != '' && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm')
         shell: pwsh
         run: |
           if ($env:PRODUCT_OS -ne 'windows-11-arm') {
@@ -1306,6 +1336,7 @@ jobs:
         timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || 20 }}
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
+          TEST_FILTER: ${{ steps.first-classes.outputs.test-filter || env.TEST_FILTER }}
       - name: Inspect reusable head tests
         id: reuse-proof
         if: github.event_name == 'pull_request' && env.FAST_RING != 'true' && env.WHOLE_SOLUTION == 'true' && env.TEST_FILTER == ''
@@ -1555,7 +1586,7 @@ jobs:
           name: relay-image-sarif
           path: ${{ runner.temp }}/sarif
       - if: steps.sarif.outcome == 'success'
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           sarif_file: ${{ runner.temp }}/sarif/relay-image.sarif
           category: relay-image
@@ -1785,7 +1816,8 @@ jobs:
     needs: [plan, app-pack]
     # Paused unless AB_CI_APP_SHARDS_SHADOW is 'true' (#6369): shard 3 fails its high-contrast message picture every run (it needs
     # state an earlier stage makes), so no comparison has completed, and these four hosted Windows jobs only delayed the gates.
-    if: "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true' && vars.AB_CI_APP_SHARDS_SHADOW == 'true'"
+    # A shadow never runs on a release dispatch (Chief, Dec 16: release 49731133829 waited 75 min on hosted shadow shards).
+    if: "!cancelled() && needs.app-pack.result == 'success' && needs.plan.outputs.app == 'true' && vars.AB_CI_APP_SHARDS_SHADOW == 'true' && github.event_name != 'workflow_dispatch'"
     # Shadow proof only: the unchanged whole app job still decides every release.
     continue-on-error: true
     # x64 only: Arm64 met the three-main-comparison parity criterion (quality/README.md) and its three
@@ -2003,7 +2035,8 @@ jobs:
             runner: windows-latest
             out: out/app
             artifact: agent-bridge-windows
-            timeout: 19
+            # 19 plus the old Update.exe's apply below (#8413 B7).
+            timeout: 23
           - runtime: win-arm64
             runner: windows-11-arm
             out: out/app-arm64
@@ -2124,6 +2157,72 @@ jobs:
           path: ${{ runner.temp }}/public-installed-selftest/
           retention-days: 7
           overwrite: true
+      # #8413 B7: the bridge release installs through the old Velopack apply that in-place machines run today. The newest
+      # release older than this run's, from this repository's own feed and checked against the feed's sha256, is unpacked
+      # on this throwaway hosted runner (never self-hosted, never a fleet machine) into a folder of its own, beside the
+      # install above. Its own Update.exe then applies this run's full package as the app hands one over
+      # (PackageHandoff.Arguments). A missing release, asset or digest fails the job; it is never skipped. x64 only.
+      - name: The previous release's Update.exe, checked against the feed's digest
+        if: matrix.runtime == 'win-x64'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          . ./build/app-channels.ps1
+          $channel = (Get-AppChannel '${{ matrix.runtime }}').Channel
+          # Every page of the feed: it is ordered by creation, not version, so a fixed window can hold no older release.
+          $tags = @(gh api --paginate "repos/$env:REPO/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name')
+          if ($LASTEXITCODE) { Write-Error 'the release feed cannot be read'; exit 1 }
+          $tag = $tags | Where-Object { $_ -cmatch '^v\d+\.\d+\.\d+$' -and [semver]$_.Substring(1) -lt [semver]$env:APP_VERSION } |
+            Sort-Object { [semver]$_.Substring(1) } -Descending | Select-Object -First 1
+          if (-not $tag) { Write-Error "no release older than $env:APP_VERSION in $env:REPO's feed"; exit 1 }
+          $previous = gh api "repos/$env:REPO/releases/tags/$tag" | ConvertFrom-Json
+          if ($LASTEXITCODE) { Write-Error "$tag cannot be read"; exit 1 }
+          $name = Get-AppAssetName $channel 'Portable' ''
+          $asset = $previous.assets | Where-Object name -ceq $name
+          if ($asset.digest -cnotmatch '^sha256:([0-9a-f]{64})$') { Write-Error "$($previous.tag_name) has no $name with a sha256 digest"; exit 1 }
+          $digest = $Matches[1]
+          gh release download $previous.tag_name -R $env:REPO -p $name -D "$env:RUNNER_TEMP/previous"
+          $zip = "$env:RUNNER_TEMP/previous/$name"
+          if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $zip) -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $digest) { Write-Error "$name is missing or not the feed's bytes"; exit 1 }
+          $root = "$env:RUNNER_TEMP/previous-root"
+          Expand-Archive -LiteralPath $zip -DestinationPath $root
+          $version = $previous.tag_name.Substring(1)
+          if (-not (Test-Path -LiteralPath "$root/Update.exe") -or (Get-Content "$root/current/sq.version" -Raw) -cnotmatch "<version>$([regex]::Escape($version))</version>") { Write-Error "$name is not $version's Update.exe and current"; exit 1 }
+          "PREVIOUS=$version" | Add-Content $env:GITHUB_ENV
+          Write-Output "unpacked $version's Update.exe from $($previous.tag_name), matching the feed's sha256 $digest"
+      - name: The previous release's Update.exe applies this run's package, as the app hands it over
+        if: matrix.runtime == 'win-x64'
+        shell: pwsh
+        run: |
+          . ./build/app-channels.ps1
+          $root = [IO.Path]::GetFullPath("$env:RUNNER_TEMP/previous-root")
+          $package = Join-Path '${{ matrix.out }}/releases' (Get-AppAssetName (Get-AppChannel '${{ matrix.runtime }}').Channel 'Full' $env:APP_VERSION)
+          # The app hands Update.exe a copy outside the packages folder (#984).
+          $handoff = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/handoff"
+          Copy-Item -LiteralPath $package $handoff.FullName
+          $copy = Join-Path $handoff.FullName (Split-Path $package -Leaf)
+          New-Item -ItemType Directory -Force "$root/packages" | Out-Null
+          $p = $null
+          # Every failure (timeout, a bad exit, a missing or wrong manifest, the PE check, any exception) ends here:
+          # a still-running Update.exe is stopped and waited for, then the logs it left are dumped.
+          function Fail([string] $why) {
+            if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $null = $p.WaitForExit(30000) }
+            Get-ChildItem $root, "$env:LOCALAPPDATA/velopack" -Filter *.log -Recurse -ErrorAction SilentlyContinue | ForEach-Object { Write-Output "== $($_.FullName)"; Get-Content $_.FullName -Tail 80 }
+            Write-Output "::error::$why"; exit 1
+          }
+          try {
+            $p = Start-Process "$root/Update.exe" -ArgumentList '--silent', 'apply', '--package', "`"$copy`"", '--norestart', '--rootDir', "`"$root`"", '--packageDir', "`"$root\packages`"" -PassThru
+            if (-not $p.WaitForExit(300000)) { Fail "$env:PREVIOUS's Update.exe did not finish applying $env:APP_VERSION in 5 minutes" }
+            if ($p.ExitCode) { Fail "$env:PREVIOUS's Update.exe did not apply $env:APP_VERSION (exit $($p.ExitCode))" }
+            if (-not (Test-Path -LiteralPath "$root/current/sq.version")) { Fail "$env:PREVIOUS's Update.exe left no current/sq.version" }
+            $manifest = Get-Content "$root/current/sq.version" -Raw
+            Write-Output $manifest
+            if ($manifest -cnotmatch "<version>$([regex]::Escape($env:APP_VERSION))</version>") { Fail "$env:PREVIOUS's Update.exe did not apply $env:APP_VERSION (current is not it)" }
+            if ((Get-PeMachine ([IO.File]::ReadAllBytes("$root/current/AgentBridge.exe"))) -ne 'x64') { Fail 'the applied AgentBridge.exe is not x64' }
+          } catch { Fail "applying $env:APP_VERSION with $env:PREVIOUS's Update.exe failed: $_" }
+          Write-Output "$env:PREVIOUS's Update.exe applied $env:APP_VERSION in place"
 
   publish-gate:
     # A main run publishes when it built and checked the app (app-gate's app output): a run
@@ -2564,9 +2663,10 @@ jobs:
     # Not in plan's own runner: a failing check there would skip every job that needs the plan.
     # A main push runs all three on ab-ci-linux with AB_CI_LINUX_PRODUCT or AB_CI_MAIN_LINUX true. The second is main's own switch:
     # turning the first off for pull requests (#7594) had also sent these back to the hosted queue, behind pull-request jobs (Dec 17).
+    # With AB_CI_LINUX_LIGHT_LABEL true they ask for ab-ci-linux-light instead, a label SRE also gives Linux runners that take no product shard.
     needs: plan
     if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.light-node == 'true'
-    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' && (vars.AB_CI_LINUX_PRODUCT == 'true' || vars.AB_CI_MAIN_LINUX == 'true') || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && fromJSON(github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
+    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' && (vars.AB_CI_LINUX_PRODUCT == 'true' || vars.AB_CI_MAIN_LINUX == 'true') || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && fromJSON(github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || vars.AB_CI_LINUX_LIGHT_LABEL == 'true' && '["self-hosted","linux","x64","ab-ci-linux-light"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     env:
       SUITES: ${{ needs.plan.outputs.suites }}
@@ -2617,7 +2717,7 @@ jobs:
   light-dotnet:
     needs: plan
     if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.light-dotnet == 'true'
-    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' && (vars.AB_CI_LINUX_PRODUCT == 'true' || vars.AB_CI_MAIN_LINUX == 'true') || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && fromJSON(github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
+    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' && (vars.AB_CI_LINUX_PRODUCT == 'true' || vars.AB_CI_MAIN_LINUX == 'true') || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && fromJSON(github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || vars.AB_CI_LINUX_LIGHT_LABEL == 'true' && '["self-hosted","linux","x64","ab-ci-linux-light"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     env:
       SUITES: ${{ needs.plan.outputs.suites }}
@@ -2736,7 +2836,7 @@ jobs:
   light-pwa:
     needs: plan
     if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.light-pwa == 'true'
-    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' && (vars.AB_CI_LINUX_PRODUCT == 'true' || vars.AB_CI_MAIN_LINUX == 'true') || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && fromJSON(github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
+    runs-on: ${{ ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' && (vars.AB_CI_LINUX_PRODUCT == 'true' || vars.AB_CI_MAIN_LINUX == 'true') || github.event_name == 'workflow_dispatch' && inputs.use_ab_ci) && github.ref == 'refs/heads/main' && fromJSON(github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || vars.AB_CI_LINUX_LIGHT_LABEL == 'true' && '["self-hosted","linux","x64","ab-ci-linux-light"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     env:
       SUITES: ${{ needs.plan.outputs.suites }}

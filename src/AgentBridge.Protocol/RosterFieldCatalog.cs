@@ -78,7 +78,7 @@ public static class RosterFieldCatalog
         new("fieldObservedAt", ObservedAt, 'E', Host, ObservedAtValid),
         .. RosterScreenProof.Members.Select(m => new RosterField(m, ScreenProof, 'S', Host, ScreenProofValid)),
         .. RosterExecutionIdentity.Members.Select(m => new RosterField(m, ExecutionIdentity, 'E', Host, ExecutionIdentityValid)),
-        new("metadata", Metadata, 'V', Host, Guard(row => !row.TryGetProperty("metadata", out var m) || RosterRoleMetadata.Read(m) is var _)),
+        new("metadata", Metadata, 'V', Host, Guard(row => !row.TryGetProperty("metadata", out var m) || RosterRoleMetadata.Read(m, row.TryGetProperty("name", out _)) is var _)),
         // GetString throws on a lone surrogate, which must refuse the record, not drop the socket.
         new("claim", Claim, 'V', Host, Guard(row => !row.TryGetProperty("claim", out var c) || c.ValueKind == JsonValueKind.String && LaunchClaims.Valid(c.GetString()))),
         // Printable ASCII only: a name is display text from an untrusted source.
