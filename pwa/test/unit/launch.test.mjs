@@ -4,11 +4,12 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import * as launch from '../../js/launch.js';
 import * as follow from '../../js/launch-follow.js';
+import * as memory from '../../js/launch-memory.js';
 import { ago } from '../../js/ui/time.js';
 import { LINGER_READ_MS } from '../../js/ui/receipt.js';
 import { LaunchService } from '../../js/launch-service.js';
 import { HostClient, HostError } from '../../js/host-client.js';
-import { checkLaunch, flattenPrompt, readLaunchOptions, readLaunchResult, readTrustResult, MAX_PROMPT } from '../../js/launch.js';
+import { approveRoute, checkLaunch, flattenPrompt, readLaunchOptions, readLaunchResult, readTrustResult, MAX_PROMPT } from '../../js/launch.js';
 import { describeLaunch, describeTrust, launchPending, RESUMABLE_INCOMPLETE_NOTE, resumableIncompleteNote } from '../../js/ui/launch-view.js';
 
 const flush = () => new Promise((r) => setImmediate(r));
@@ -341,7 +342,7 @@ function timerPanel(t, hidden = false) {
     return id;
   };
   const Panel = vm.runInNewContext(`${panelSource}\nLaunchPanel`, {
-    ...launch, ...follow, ago, LINGER_READ_MS, h, document: doc, AbortController, TextEncoder,
+    ...launch, ...follow, ...memory, ago, LINGER_READ_MS, h, document: doc, AbortController, TextEncoder,
     Date: class extends Date { static now() { return now; } },
     setInterval: (fn, ms) => schedule(fn, ms, true),
     setTimeout: (fn, ms) => schedule(fn, ms, false),
@@ -483,6 +484,12 @@ test('a visible jump succeeds on first try with no timer', (t) => {
   assert.equal(s.jumps, 1);
   assert.equal(s.pending.size, 0);
   assert.equal(s.listeners.size, 0);
+});
+
+test("a folder is approved at its machine: in the app's Settings on Windows, else at its terminal", () => {
+  assert.equal(approveRoute('Desk', 'windows'), "approve a folder at Desk, in the Slipgates app's Settings");
+  assert.equal(approveRoute('Desk', 'linux'), 'at Desk, run: agent-bridge-host workspace add <folder>');
+  assert.equal(approveRoute('Desk', null), 'at Desk, run: agent-bridge-host workspace add <folder>');
 });
 
 // Every control the form builds is placed in it: a field left out of More options (Plan mode, #8145) never renders, whatever the host offers.
