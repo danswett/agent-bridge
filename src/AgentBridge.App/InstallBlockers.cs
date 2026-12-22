@@ -20,6 +20,8 @@ static class InstallBlockers
     const int Batch = 200;
     const int MostNamed = 5;
     static readonly SemaphoreSlim scan = new(1, 1);
+    // Tests: raised when a scan starts waiting for the one in progress.
+    internal static Action? Waiting;
     internal readonly record struct Holder(int Pid, long Started, string Name, string Service, string? Image);
 
     // The processes outside the installation holding files in it, with their confirmed file, or
@@ -48,6 +50,7 @@ static class InstallBlockers
         // A scan waits for one in progress until its own deadline, never past it (#2866).
         if (!scan.Wait(0))
         {
+            Waiting?.Invoke();
             try { scan.Wait(cancellation); }
             catch (OperationCanceledException)
             {

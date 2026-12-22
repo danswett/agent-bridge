@@ -94,13 +94,15 @@ public sealed class InstallBlockerDiagnosticsTests : IDisposable
             {
                 Assert.Equal(InstallationFiles.Unknown, await Task.Run(() => InstallBlockers.Exclusive(() => "overlapped", short_.Token)));
             }
+            using var waiting = new ManualResetEventSlim();
+            InstallBlockers.Waiting = waiting.Set;
             using var own = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             var next = Task.Run(() => InstallBlockers.Exclusive(() => "waited its turn", own.Token));
-            await Task.Delay(100);
+            Assert.True(waiting.Wait(TimeSpan.FromSeconds(10)), "the next scan never reached the scan lock");
             finish.Set();
             Assert.Equal("waited its turn", await next);
         }
-        finally { finish.Set(); await first; }
+        finally { InstallBlockers.Waiting = null; finish.Set(); await first; }
     }
     public void Dispose()
     {
