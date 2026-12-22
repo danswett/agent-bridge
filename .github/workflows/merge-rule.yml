@@ -335,15 +335,6 @@ jobs:
           # Fast path: an event about one pull request or head judges only that (the evaluator
           # reads every open pull request on the head, so a shared head is still judged whole);
           # everything else sweeps. A kill-switched run always sweeps, as before.
-          # A merge queue's group commit (#8282 slice 2) has no pull request of its own: merge-group judges the whole
-          # group (every member judged again now, plus the group's quality-gate) and posts merge-rule on it. Only on the
-          # fast path: a kill-switched run sweeps every pull request as before, and a group then waits, unjudged.
-          if [ "$FAST" = true ] && [ "$EVENT" = workflow_run ] && [ -n "$RUN_SHA" ] && [ "$RUN_REPOSITORY" = "$GITHUB_REPOSITORY" ] \
-            && [[ "$RUN_BRANCH" == gh-readonly-queue/main/* ]]; then
-            echo "Judging merge group: $RUN_BRANCH @ $RUN_SHA"
-            exec "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" merge-group --sha "$RUN_SHA" --ref "$RUN_BRANCH" \
-              --slug "$GITHUB_REPOSITORY" --post --target-url "$TARGET_URL"
-          fi
           scope=(--all)
           coalescing=()
           if [ "$FAST" = true ]; then
