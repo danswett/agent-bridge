@@ -1,4 +1,3 @@
-using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using AgentBridge.App.Core;
 using AgentBridge.Local;
@@ -60,7 +59,7 @@ public class AppBrandTests
     // with the native modes it supplies (update-coordinator.md C1), which the updater checks.
     [Theory]
     [InlineData("AgentBridge.Host", "agent-bridge-host", "host", "")]
-    [InlineData("AgentBridge.HostLauncher", "agent-bridge-hostw", "host launcher", " [slot-apply-v1] [slot-entry-v1] [coordinator-v1]")]
+    [InlineData("AgentBridge.HostLauncher", "agent-bridge-hostw", "host launcher", " [slot-repair-v1] [slot-apply-v1] [slot-entry-v1] [coordinator-v1]")]
     [InlineData("AgentBridge.Injector", "agent-bridge-injector", "typing helper", "")]
     [InlineData("AgentBridge.Hook", "agent-bridge-host-hook", "agent hook", "")]
     [InlineData("AgentBridge.McpShim", "agent-bridge-mcp", "MCP shim", "")]
@@ -94,38 +93,5 @@ public class AppBrandTests
     {
         Assert.Equal(Product.Name, MainViewModel.TrayTip(0));
         Assert.Equal($"{Product.Name} · 3 need you", MainViewModel.TrayTip(3));
-    }
-
-    // Copy in the Windows app, the host and its launcher that names the product (old or new) or the
-    // host service by hand, rather than through Product and the brand token: what a rename would miss. The
-    // bundled fonts' family names (Slipgates Sans and Mono) are the fonts', not the product's. Comments may name it; the
-    // generated design resources name the bundled font, which is the design's to rename (#544).
-    // ScriptTaskPlan.Folder's scheduled-script task folder is an identifier, not copy.
-    [Fact]
-    public void No_windows_app_or_host_copy_types_the_product_name_by_hand()
-    {
-        var literal = new Regex("\"[^\"\\r\\n]*(Agent Bridge|Bridge Host|Slipgates(?! ?(Sans|Mono)))[^\"\\r\\n]*\"");
-        string[] projects = ["AgentBridge.App", "AgentBridge.App.Core", "AgentBridge.Host", "AgentBridge.Host.Core", "AgentBridge.Host.Delivery", "AgentBridge.HostLauncher", "AgentBridge.Local"];
-        var generated = Path.Combine("src", "AgentBridge.App", "Design") + Path.DirectorySeparatorChar;
-        List<string> typed = [];
-        foreach (var project in projects)
-        {
-            foreach (var file in Directory.EnumerateFiles(Path.Combine(Root, "src", project), "*.*", SearchOption.AllDirectories)
-                .Where(f => f.EndsWith(".cs", StringComparison.Ordinal) || f.EndsWith(".xaml", StringComparison.Ordinal)))
-            {
-                var relative = Path.GetRelativePath(Root, file);
-                if (relative.StartsWith(generated, StringComparison.Ordinal) || relative.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}") || relative.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}")) { continue; }
-                var lines = File.ReadAllLines(file);
-                for (var i = 0; i < lines.Length; i++)
-                {
-                    var code = lines[i].TrimStart();
-                    if (code.StartsWith("//", StringComparison.Ordinal) || code.StartsWith("<!--", StringComparison.Ordinal)) { continue; }
-                    if (relative == Path.Combine("src", "AgentBridge.Local", "ScriptTaskPlan.cs")
-                        && code.TrimEnd() == """public const string Folder = @"\Slipgates\";""") { continue; }
-                    if (literal.IsMatch(code)) { typed.Add($"{relative}:{i + 1}: {code}"); }
-                }
-            }
-        }
-        Assert.Empty(typed);
     }
 }

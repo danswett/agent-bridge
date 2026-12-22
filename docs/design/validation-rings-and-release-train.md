@@ -32,7 +32,8 @@ validation rings... with app releases separated out. We release updates too fast
 
 Each ring is a separate stage with one job: R0 fast feedback, each later ring a confidence level gating one promotion,
 never a merge. R0 is README §2's ring 1; R1 and R2 split its ring 2; R3 and R4 are its rings 3 and 4. Draft PRs keep
-the ring-0 fast ring (`quality/README.md:227-243`).
+the ring-0 fast ring (`quality/README.md:227-243`). With `AB_CI_TEST_AFTER_REVIEW` on, a ready PR keeps the fast ring
+too, until both review receipts are on its head; `ci-after-review.yml` then re-runs CI in full.
 
 | Ring | Job | Runs | Target | Its green makes a commit |
 |---|---|---|---|---|
@@ -362,14 +363,50 @@ timing for now, not its design. With the variable unset, nothing changes.
   `dev` or `critical`) runs the whole ring, both architectures and the installers included, and publishes through the
   same publish-gate, sign and publish jobs. It publishes only the commit it validated, re-reads main's head at publish
   and publishes nothing if main moved to an unvalidated tip, refuses a commit already released, and refuses one whose
-  x64 R0 or R1 (`full.yml`) isn't green or after a red daily whole ring. `dev` and `critical` count against 4 a day;
+  x64 R0 or R1 (`full.yml`) isn't green or after a red daily whole ring (a daily ring red only on the waived win-arm64
+  legs, #2454, isn't red: Dec 15 one app-installer (win-arm64) failure held the train 20 hours). `dev` and `critical` count against 4 a day;
   `train`, dispatched by `publish-pending` once the newest release is 4 hours old, doesn't. `publish-pending
-  --release-train true` (the variable's value) dispatches it at main's head only when that head would pass the guard,
-  no release run is going and no train for that head got past the guard (a
-  refused one, as when main moved after the check, may go again after an hour); it wakes on its schedule and when CI or Full finishes on main.
+  --release-train true` (the variable's value) dispatches it for the **newest fully green main commit**, not the head
+  (Fable plan 6.1, owner P0 Dec 18, on Eng R3's Dec 17 conditions): it walks main's first-parent line from the head and
+  takes the first commit whose x64 R0 and R1 are green, stopping at the latest release, at a commit more than 8 hours
+  older than the head, or at a revert (a commit before a revert is never released). The candidate must follow the latest
+  release (compare `ahead`), no release run is going and no train for it got past the guard (a refused one may go again
+  after an hour); it wakes on its schedule and when CI or Full finishes on main. Main's pushed `full.yml` runs stand down
+  for a newer head, so a busy main gives no commit both rings (no train ran Dec 19-21, #9170): with no candidate, it
+  creates `train/<sha>` at the newest commit with R0 green and no R1 verdict and dispatches `full.yml` there (no job waits
+  on it; that run finishing wakes `publish-pending`), counts that run as the commit's R1 (so does the plan guard), and
+  deletes the ref once its FULL failed, its train ran or the walk passed it; a commit with a train ref or R1 run is never
+  started twice. A train behind the head names the
+  commit in the train-only `commit` input (a full commit id). The workflow and its guards still run from main's head
+  and read the halts there; the code, scripts and actions are checked out at the commit. The plan guard requires the
+  head to be ahead of the commit and the commit ahead of the latest release; at publish, under the lock, the commit must
+  be on main's first-parent line with no `Revert` subject after it and descend from the latest release, and the head's
+  own R0 and R1 aren't required. The release notes say `built from main at SHA, N commits behind main's head HEAD`.
   The train sets `use_ab_ci`, so its plan, Windows product shards, product-complete and light jobs run on the dedicated
   release pool (`ab-ci-release`, docs/design/ci-runners.md) instead of queueing behind PR and main CI; packing, signing and
   publishing stay on fresh hosted runners.
+- **One release at a time** (Dec 17; on Dec 16 run 49925559263's re-run ran beside run 49935890097, a newer commit's
+  release, and published nothing, 109 minutes in all; on Dec 17 run 50029815534 was a second dispatch of one commit).
+  Every release dispatch of main
+  (the runs named `Release dev`, `Release train` or `Release critical`: what `publish-pending` and the release hold
+  already call a release going) is in one concurrency group, `CI-release`, and nothing in it is cancelled while it
+  runs. A dispatch made while a release runs **waits its turn**, holding no runner, and starts when that run ends;
+  GitHub keeps one waiting run, so a third dispatch replaces the one waiting (it is of a later head, which holds the
+  earlier commits). A re-run of a release run waits in the same group and replaces the one waiting too, so an old
+  release isn't re-run while another waits (`queue: max` would keep them all, but can't share a group expression with a
+  pull request's `cancel-in-progress`). Waiting, not refusing: a refused critical fix would need a person to come back and dispatch
+  again, and `plan` could say so only after queueing for the pool the running release holds (12 minutes on Dec 17).
+  Nothing cancels a running release for a newer one: it may be in `publish`, between the draft and its exposure, and
+  only a person can see that. **To let a waiting critical fix go first, cancel the running release** (its commit is in
+  the waiting one). When its turn comes, `plan` stops a run that would publish nothing new before the checkout: its
+  commit was released after it was dispatched (the duplicate), or a later version is out (a re-run of every job of an
+  overtaken run; a re-run of its failed jobs alone doesn't run `plan` again, and `publish` refuses it as before); a
+  failed read stops nothing. A pull request, a main push and the daily run keep the groups they had. The
+  wait has no timer of its own. **The cost:** a hung release now holds every release by hand as well (before, only the
+  train waited for it) until a person cancels it, which frees the group at once, or its jobs time out. Four jobs have
+  no `timeout-minutes`, so GitHub's 6 hours apply to each: `ha-integration`, `app-pack`, `app` and `publish-gate`.
+  Giving them timeouts is a separate slice, since pull requests and main pushes run them too. A release replaced
+  while it waited shows as **cancelled with no jobs run**; nothing else says so: dispatch it again.
 - **The release ring's x64 evidence** (part E; Quality, Dec 15: option (i) strict, critical releases keep the whole
   ring). A main push's plan records `plan-ring` (`whole-ring=true|false`) beside `plan-base`. A `dev` or `train` dispatch's
   plan runs `release-evidence`: an x64 family (product's ubuntu and windows shards, light-node, light-dotnet, light-pwa,
@@ -377,6 +414,11 @@ timing for now, not its design. With the variable unset, nothing changes.
   ran the whole ring, and every job of the family is there once and succeeded; anything else, or a failed read, gives
   none, and the release runs that family. The summary lists each family's verdict with the R0 run. Slice E1 only
   reports; E2 skips the evidenced families (job conditions, `product-os`, quality-gate and the catalog check).
+- **A waived leg doesn't paint a shipped release red** (Dec 16: the train's run 49833308434 published v0.1.14443 and is
+  red on `product (windows-11-arm)` alone). On a dispatch only, that leg is `continue-on-error`: its job stays red and
+  writes a `waived leg failed` warning and a summary line, and the run's conclusion follows everything else. The gates
+  are unchanged; `product-complete`'s shard gate takes the leg's uploaded result either way GitHub reports the job.
+  The daily ring's leg, and `app (win-arm64)` and `app-installer (win-arm64)` everywhere, still fail their run.
 - **Flip order.** The variable stays unset until the release dispatch has shipped and Quality or the Chief has read
   one dispatched release end to end, and until ACP #7218's dev pre-release has shipped through today's per-push path.
 

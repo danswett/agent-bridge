@@ -2314,8 +2314,10 @@ unchanged. Only the principal and its source change.
 * **Relay delivery arms the prompt (AP6, #3732, #3740).** `LiteDeliver` arms the session's driver
   with the exact framed words it types and a `userMessageLabel` of `"<session> on <machine>"` (or
   `"script <id>"`), built only from the verified envelope principal (the machine as its envelope
-  names it, until a roster name is wired in), cleaned of brackets, `·` and hidden characters and cut
-  to 64 bytes. The arm is made only once the typing slot is held and the keys are about to go
+  names it: its relay device id), cleaned of brackets, `·` and hidden characters and cut
+  to 64 bytes. The Windows app draws that machine by the name it shows for it, matching the id or a
+  start of it at least 8 characters long that only one listed machine's id has (the cut often leaves
+  only the start); an id it does not list is drawn as it is. The arm is made only once the typing slot is held and the keys are about to go
   (`ReplyRequest.KeysGoing`), so a delivery that is refused, busy, stale or answered without typing
   (a signed resend of a request already delivered) never arms, and owner text typed while the slot
   is awaited is not marked. The prompt is marked `userMessageFrom=agent` (live `activity` and

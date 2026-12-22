@@ -10,9 +10,10 @@ namespace AgentBridge.App.Core;
 // once: a failed verdict, an old pair that did not leave by its cutoff, or a new pair that ended or was replaced before
 // passing or before its pass was committed (both of it are re-proven alive under the lock that clears the transaction).
 // Without evidence, recovery starts at the cutoff. A result for another switch or host is ignored. Everything acts only
-// on this switch's own transaction: a newer one (another generation) wins, untouched. No caller yet. Not yet here (U5 and
-// the registry-writer handoff): recovery clears its transaction once its steps are done, before any rollback health
-// gate, and a commit clears only the transaction record, leaving the writer intent and baseline handoff to that cleanup.
+// on this switch's own transaction: a newer one (another generation) wins, untouched. A commit or a finished recovery
+// closes the switch: the baseline handoff, the transaction record and, once its helper exited, the writer intent (#7824).
+// No caller yet. Not yet here (U5): recovery clears its transaction once its steps are done, before any rollback health
+// gate.
 public sealed class SwitchCompletion(string root, string profileFolder, TimeProvider time, Action<string> log)
 {
     public TimeSpan Poll { get; init; } = TimeSpan.FromMilliseconds(250);
@@ -45,8 +46,14 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
         // Held past the cutoff: no exit any more, but recovery keeps its reserve (and takes the lock until the deadline).
         if (fence == "lock-held") { return await RecoverAsync(record, rollbackReserve, Expired, hosts, recovery, ct); }
         if (fence != "ours") { return fence; }
-        var exited = await new SwitchExit(profileFolder, time, log) { Poll = Poll }
-            .RunAsync(record, launcherPassesSwitch, exitBy < cutoff ? exitBy : cutoff, hosts.AskRestart, hosts.Alive, hosts.StartRootAlias, ct);
+        var exitCutoff = exitBy < cutoff ? exitBy : cutoff;
+        // Started (or woken) past its health cutoff: nothing was observed, so nothing is evidence (#7824).
+        if (time.GetUtcNow() >= cutoff) { return await RecoverAsync(record, rollbackReserve, Expired, hosts, recovery, ct); }
+        // An old pair already gone left for this switch before (an observer relaunched after the exit): nothing is asked
+        // again, and the root alias is never started a second time.
+        var gone = !hosts.Alive(record.OldPair.HostPid, record.OldPair.HostStarted) && !hosts.Alive(record.OldPair.LauncherPid, record.OldPair.LauncherStarted);
+        var exited = gone || await new SwitchExit(profileFolder, time, log) { Poll = Poll }
+            .RunAsync(record, launcherPassesSwitch, exitCutoff, hosts.AskRestart, hosts.Alive, hosts.StartRootAlias, ct);
         var (failed, passed) = exited ? await HealthAsync(record, cutoff, hosts, ct) : ("the old pair did not leave by its cutoff", null);
         while (failed is null)
         {
@@ -56,7 +63,7 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
             var committed = Locked(hosts, held => time.GetUtcNow() >= cutoff ? "past-cutoff"
                 : !Serving(hosts, passed!) ? "candidate-gone"
                 : time.GetUtcNow() >= cutoff ? "past-cutoff"
-                : new UpdateTransaction(root, time).Clear(held, record) ?? "committed");
+                : Closed(new UpdateReconciler(root, time).Close(held, record, hosts.Alive), "committed"));
             if (committed == "lock-held" && time.GetUtcNow() < cutoff) { await Task.Delay(Poll, time, ct); continue; }
             if (committed == "candidate-gone") { failed = "the new pair ended or was replaced before its pass was committed"; break; }
             // Recovery began meanwhile (another observer, past the cutoff): it is finished below, never undone.
@@ -68,6 +75,18 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
     }
 
     const string Expired = "no passing health result by the cutoff";
+
+    // A relaunched observer carries on a recovery already begun for this record (section 5 step 7): the same steps, from
+    // the journal, under the lock. recovered, failed-recovery, or why it stopped.
+    public Task<string> ResumeRecoveryAsync(UpdateTransaction.Record record, TimeSpan rollbackReserve, Hosts hosts,
+        UpdateReconciler.RecoveryActions recovery, CancellationToken ct = default)
+    {
+        if (record.Phase != UpdateTransaction.Phase.Recovering) { throw new InvalidOperationException("resume-needs-recovering"); }
+        return RecoverAsync(record, rollbackReserve, "recovery resumed", hosts, recovery, ct);
+    }
+
+    // A switch closed (its handoff, record and, once its helper exited, writer intent cleared) is the success named.
+    static string Closed(string outcome, string success) => outcome is "cleared" or "cleared-intent-held" ? success : outcome;
 
     static bool Serving(Hosts hosts, UpdateTransaction.Pair pair) => hosts.NewPair() == pair
         && hosts.Alive(pair.HostPid, pair.HostStarted) && hosts.Alive(pair.LauncherPid, pair.LauncherStarted);
@@ -116,6 +135,8 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
     {
         var reconciler = new UpdateReconciler(root, time);
         var evidence = failed == Expired ? null : new UpdateReconciler.CandidateFailure(record.Transaction, record.Generation);
+        // Recovery's own deadline once begun: later than the update deadline when it began late (#7824).
+        var deadline = record.UpdateDeadline;
         while (true)
         {
             var step = Locked(hosts, held =>
@@ -125,14 +146,16 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
                 if (Ours(transactions, record) is { } other) { return other; }
                 var begun = reconciler.BeginRecovery(held, rollbackReserve, evidence);
                 if (begun is not ("recovering" or "already-recovering")) { return begun; }
+                if (Ours(transactions, record) is null && transactions.Read() is { } recovering)
+                { deadline = UpdateTransaction.Deadline(recovering); }
                 var state = reconciler.ContinueRecovery(held, recovery);
                 if (state != "recovered") { return state; }
                 // Still this switch's: the lock has been held since it was checked.
-                return transactions.Read() is { } done ? transactions.Clear(held, done) ?? "recovered" : "recovered";
+                return transactions.Read() is { } done ? Closed(reconciler.Close(held, done, hosts.Alive), "recovered") : "recovered";
             });
-            // A step not yet proven is retried; ContinueRecovery itself ends in failed recovery past the update deadline.
+            // A step not yet proven is retried; ContinueRecovery itself ends in failed recovery past its deadline.
             if (step is not ("step-pending" or "rollback-publication-failed" or "lock-held")) { return step; }
-            if (time.GetUtcNow() >= record.UpdateDeadline && step == "lock-held") { return step; }
+            if (time.GetUtcNow() >= deadline && step == "lock-held") { return step; }
             await Task.Delay(Poll, time, ct);
         }
     }

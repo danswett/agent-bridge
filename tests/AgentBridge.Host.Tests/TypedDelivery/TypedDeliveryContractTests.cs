@@ -177,6 +177,36 @@ public sealed class TypedDeliveryContractTests
         Assert.False(end.MeetsContract, $"now meets the full contract; move it from Red to Meets: {end}");
     }
 
+    // Fable's strand causes 2 and 3 (#8003 cursor): with the worker's cursor, a suggestion in an adopted Claude box is read
+    // empty (the caret is on the box's first cell) and delivered; a lone space the trim hid is read as typed and kept, so the
+    // agent message is never typed after it. Without a cursor both keep main's reading, strand included.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_Claude_cursor_tells_a_suggestion_from_typed_words(bool cursor)
+    {
+        var hint = await DeliverAsync(AgentKind.Claude, ComposerFault.AdoptedDimSuggestion, setup: c => c.ReportsCursor = cursor);
+        hint.AssertFloor();
+        Assert.Equal(cursor, hint.MeetsContract);
+
+        var space = await DeliverAsync(AgentKind.Claude, ComposerFault.None, setup: c => { c.ReportsCursor = cursor; c.Draft(" "); });
+        space.AssertFloor();
+        Assert.Equal(cursor, space.NothingTyped);
+        // Main's strand: typed after the space, the message is left in the box unrecorded.
+        Assert.Equal(cursor, space.Box == " ");
+        Assert.Equal(cursor, !space.Box.Contains("[ab:", StringComparison.Ordinal));
+    }
+
+    // #8328 review (P1): a person's one-row draft with the caret moved Home puts the cursor where an empty box's sits. Words that
+    // are not Claude's own hint are still the person's: nothing is typed into them, and the draft is left as it was.
+    [Fact]
+    public async Task A_Claude_draft_with_the_caret_at_Home_is_never_typed_into()
+    {
+        var draft = await DeliverAsync(AgentKind.Claude, ComposerFault.None,
+            setup: c => { c.ReportsCursor = true; c.CaretHome = true; c.Draft("private draft"); });
+        draft.AssertFloor();
+        Assert.True(draft.NothingTyped);
+        Assert.Equal("private draft", draft.Box);
+    }
+
     // #5895: damaged mailbox history refuses a typed agent message by name before anything is typed, queued or latched,
     // and owner words still deliver. Main refused both as a journal failure that latched the lane uncertain.
     [Theory]
@@ -207,6 +237,17 @@ public sealed class TypedDeliveryContractTests
     {
         var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.None, setup: c => c.Lag = 3);
         Assert.True(end.MeetsContract && !end.Results.Contains(','), end.ToString());
+    }
+
+    // Every lane handoff opens with its [ab:from=...|id=...] header, one word longer than a row. CLI 1.0.127's plain box cuts it one
+    // cell short of the rule's columns; main read that as not the reply's words, sent no Enter and parked the lane composer-unverified.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_header_longer_than_a_row_is_submitted_as_the_box_cuts_it(bool frame)
+    {
+        var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.None, frame: frame);
+        Assert.True(end.MeetsContract && end.Recorded && !end.Results.Contains(','), end.ToString());
     }
 
     [Fact]
@@ -257,7 +298,7 @@ public sealed class TypedDeliveryContractTests
     [Fact]
     public async Task A_recovery_look_at_a_half_drawn_box_keeps_ownership()
     {
-        var reads = 2; var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.ScreenChangePartway, settled: c => { c.Redraw(reads); reads = 0; }, passes: 3);
+        var reads = 2; var end = await DeliverAsync(AgentKind.Copilot, ComposerFault.ScreenChangePartway, settled: c => { c.Redraw(reads); reads = 0; }, passes: 4, between: AgentBridge.Host.Delivery.ReplyService.SettleTime);
         Assert.True(end.MeetsContract && end.Recorded, end.ToString());
     }
 
@@ -561,7 +602,7 @@ public sealed class TypedDeliveryContractTests
     }
 
     static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault, DeliveryJournalRecord[]? history = null, DeliverySender? from = null,
-        string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2)
+        string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2, bool frame = true, TimeSpan? between = null)
     {
         using var fixture = new Fixture();
         var (id, transcript) = Session(fixture, agent);
@@ -571,6 +612,7 @@ public sealed class TypedDeliveryContractTests
         // A session the host started has the environment LaunchService gives it; one it did not start has the person's own.
         var environment = fault == ComposerFault.AdoptedDimSuggestion ? null
             : AgentEnvironment.For(fixture.CopilotHome, fixture.ClaudeHome, fixture.CodexHome, claudeConfigDirExplicit: null);
+        if (!frame) { environment = new Dictionary<string, string?>(environment ?? new Dictionary<string, string?>()) { ["COPILOT_PROMPT_FRAME"] = "0" }; }
         var console = new ComposerConsole(agent, transcript, fault, environment);
         setup?.Invoke(console);
         var gate = new DeliveryGate();
@@ -609,7 +651,10 @@ public sealed class TypedDeliveryContractTests
             Assert.Equal(DeliveryOfferState.Pending, offered.State);
             await Pass();
             for (var pass = 1; pass < passes; pass++)
-            { console.Settle(); settled?.Invoke(console); if (scheduler.HasPending(id) || scheduler.CanResume(id)) { await Pass(); } }
+            {
+            if (between is { } wait) { await Task.Delay(wait, clock); }
+            console.Settle(); settled?.Invoke(console); if (scheduler.HasPending(id) || scheduler.CanResume(id)) { await Pass(); }
+        }
         }
         await source.RefreshAsync();
         var shown = source.Get(id);
