@@ -41,18 +41,30 @@ public sealed class FleetFlagsView : UserControl
             FrameworkElementAutomationPeer.CreatePeerForElement(notice)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
         };
         refresh.Click += (_, _) => Draw(reset: true);
-        // Hosts' rows follow their hellos and connections while shown; the switches keep an unset choice.
-        var redraw = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
-        redraw.Tick += UiCallbacks.TimerTicks((_, _) => Draw(reset: false));
-        Loaded += (_, _) => redraw.Start();
-        Unloaded += (_, _) => redraw.Stop();
+        // Hosts' rows follow their hellos and connections while shown (#7700: on the model's change, never a timer); the switches keep
+        // an unset choice. Shown again, it draws what is current at once.
+        Loaded += (_, _) => { Follow(true); Draw(reset: false); };
+        Unloaded += (_, _) => Follow(false);
     }
 
     public void Attach(SettingsViewModel? model)
     {
+        Follow(false);
         viewModel = model;
+        Follow(IsLoaded);
         Draw(reset: true);
     }
+
+    bool following;
+
+    void Follow(bool on)
+    {
+        if (on == following || viewModel?.FleetFlags is not { } model) { return; }
+        following = on;
+        if (on) { model.Changed += Redraw; } else { model.Changed -= Redraw; }
+    }
+
+    void Redraw() => Draw(reset: false);
 
     public void Opened() => Draw(reset: true);
 
