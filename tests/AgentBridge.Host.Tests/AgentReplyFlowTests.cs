@@ -103,6 +103,9 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     static List<string> ClaudeIdle(string typed = "") =>
         ["> plan it", "", "● Planned.", "", Rule, typed.Length == 0 ? ">" : "> " + typed, Rule, "  ⏵⏵ auto mode on (shift+tab to cycle)"];
 
+    // An idle box just cleared, drawn with its prompt's space so the console's cursor shows on its first cell.
+    static List<string> ClaudeCleared() => [.. ClaudeIdle().Select(r => r == ">" ? "> " : r)];
+
     static List<string> ClaudePermission() =>
         ["> Create perm.txt", "", "● Write(perm.txt)", "", Rule, " Create file", " perm.txt", " Do you want to create perm.txt?", " > 1. Yes", "   2. Yes, and switch to accept edits (shift+tab)", "   3. No", "", " Esc to cancel · Tab to amend"];
 
@@ -1267,6 +1270,10 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     [InlineData("own-space")]
     [InlineData("added-space")]
     [InlineData("no-cursor")]
+    // Copilot review: a person's space after the words, stepped back over with Left, leaves the cursor just past them; or one
+    // typed after the box was read, before the keys. Neither is ever deleted.
+    [InlineData("space-left")]
+    [InlineData("space-before-keys")]
     public async Task A_stopped_lane_handoff_takes_out_only_a_box_whose_cursor_ends_at_its_words(string mode)
     {
         await IdleClaudeLaneAsync();
@@ -1276,10 +1283,18 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         console.NoCursor = mode == "no-cursor";
         console.OnInject = plan =>
         {
-            if (Typed(plan) == "\u0005\u0015") { console.Rows = ClaudeIdle(); return; }
-            console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : shown)] + (mode == "added-space" ? " " : ""));
+            // Ctrl+U erases from the line's start to the cursor, Ctrl+E moves it to the input's end: the person's space stays.
+            switch (Typed(plan))
+            {
+                case "\u0005\u0015": console.Rows = ClaudeCleared(); console.Cursor = null; return;
+                case "\u0015": (console.Rows, console.Cursor) = mode == "space-left" ? (ClaudeIdle(" "), (ScreenCell?)new ScreenCell(2, 5)) : (ClaudeCleared(), null); return;
+                case "\u0005": console.Cursor = null; return;
+            }
+            console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : shown)] + (mode is "added-space" or "space-left" ? " " : ""));
+            if (injects == 2 && mode == "space-left") { console.Cursor = new ScreenCell(2 + shown, 5); }
+            if (injects == 2 && mode == "space-before-keys") { console.BeforeInject = () => console.Rows = ClaudeIdle(frame[..shown] + " "); }
         };
-        console.Result = plan => injects < 2 || Typed(plan) == "\u0005\u0015" ? null
+        console.Result = plan => injects < 2 || Typed(plan) is "\u0005\u0015" or "\u0015" or "\u0005" ? null
             : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = shown - 100, SubmitWritten = false, EnterWritten = false };
         var service = Replier();
         var result = await HandOffAsync(service, ClaudeId, frame);
@@ -1290,9 +1305,10 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
             return;
         }
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
         Assert.Equal("foreign-draft", await result.ResumeHandoff!());
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        // Ctrl+U goes only as far as the proved cursor (space-left's takes out the host's words before it); the person's space stays.
+        Assert.DoesNotContain(console.Plans, p => mode != "space-left" && Typed(p.Plan).Contains('\u0015'));
+        Assert.True(mode == "no-cursor" || console.Rows[5].Length > 2 && console.Rows[5].EndsWith(' '), console.Rows[5]);
         console.Result = null;
         var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
         Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
@@ -1856,8 +1872,9 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             Attached?.Invoke();
             if (plan.Final?.Invoke() is { } why) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {why}")); }
             var rows = Rows;
+            var cursor = At(rows);
             if (plan.Sends[0].Expect is { } expect && expect.Any(e => e.Row >= rows.Count || Worker.Read(rows[e.Row]) != Worker.Read(e.Text)) ||
-                plan.Sends[0].Checks?.Any(check => !check.Passes(rows, Cursor)) == true)
+                plan.Sends[0].Checks?.Any(check => !check.Passes(rows, cursor)) == true)
             {
                 return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, WorkerInjector.ScreenChanged));
             }
@@ -1874,8 +1891,11 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             if (FailReads) { throw new IOException("the console went away"); }
             var rows = Rows;
             AfterRead?.Invoke(rows);
-            return Task.FromResult(new ConsoleScreen([.. rows.Select(Worker.Read)], null) { Cursor = Cursor ?? (NoCursor ? null : ClaudeCaret(rows)) });
+            return Task.FromResult(new ConsoleScreen([.. rows.Select(Worker.Read)], null) { Cursor = At(rows) });
         }
+
+        // The one cursor both a read and the worker's checks at the keys see, as the worker reads it with the rows.
+        ScreenCell? At(List<string> rows) => Cursor ?? (NoCursor ? null : ClaudeCaret(rows));
 
         // The console cursor the worker reports with the rows; none by default, as a host before #8003.
         public ScreenCell? Cursor;
@@ -1892,7 +1912,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         {
             var bottom = rows.FindLastIndex(IsRule);
             var top = bottom < 1 ? -1 : rows.FindLastIndex(bottom - 1, IsRule);
-            if (top < 0 || bottom - top < 2 || !rows[top + 1].StartsWith('>') || rows[top + 1].Length < 3) { return null; }
+            if (top < 0 || bottom - top < 2 || !rows[top + 1].StartsWith('>') || rows[top + 1].Length < 2) { return null; }
             // Claude's own hint and placeholder are not typed words: those screens keep the caret unknown, as they were drawn.
             return rows[top + 1][2..] is "Press up to edit queued messages" or ['T', 'r', 'y', ' ', '"', ..] ? null : new ScreenCell(rows[bottom - 1].Length, bottom - 1);
             static bool IsRule(string row) => row.Length >= 10 && row.All(c => c == '─');
