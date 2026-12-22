@@ -401,6 +401,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [InlineData("session excluded during the update")]
     [InlineData("headless switch off")]
     [InlineData("workspace unapproved during the account check")]
+    [InlineData("agent-ha-bridge started during the update")]
+    [InlineData("agent launch turned off during the update")]
     public async Task An_unfinished_adoption_is_held_to_the_launch_switches_and_session_exclusions(string how)
     {
         const string Suspended = "8b9c0d1e-2f3a-4b4c-8d5e-6f7a8b9c0d1e";
@@ -410,18 +412,50 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         new LaunchProvenance(path, _ => { }).Preparing(key, "", "fleet", headless: true, resumes: Suspended, agentOrigin: true);
         var suspending = new Suspending(new HeadlessSuspended(key, Suspended, app, null, true, 0));
         var excluded = false;
-        suspending.DuringUpdate = () => excluded = how.StartsWith("session");
+        var agentLaunch = true;
+        suspending.DuringUpdate = () =>
+        {
+            excluded = how.StartsWith("session");
+            agentLaunch = !how.StartsWith("agent launch");
+            if (how.StartsWith("agent-ha-bridge")) { probe.Reason = "agent-ha-bridge is running for this user"; }
+        };
         var unapproved = false;
         var workspaces = Config().Workspaces;
         var launcher = Launcher(Config(), headless: suspending, headlessOn: () => !how.StartsWith("headless"), agentExcludedSession: s => excluded && s == Suspended,
-            account: new AccountWhile(() => unapproved = how.StartsWith("workspace")), currentWorkspaces: () => unapproved ? [] : workspaces);
+            account: new AccountWhile(() => unapproved = how.StartsWith("workspace")), currentWorkspaces: () => unapproved ? [] : workspaces,
+            agentLaunchCheck: () => agentLaunch);
 
-        launcher.ResumeSuspended(CancellationToken.None);
-        for (var i = 0; i < 200 && suspending.GivenUp.IsEmpty && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+        try
+        {
+            launcher.ResumeSuspended(CancellationToken.None);
+            for (var i = 0; i < 200 && suspending.GivenUp.IsEmpty && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+        }
+        finally { probe.Reason = null; }
 
         Assert.Empty(suspending.Resumed);
-        Assert.Equal(how.StartsWith("session") ? "scope" : how.StartsWith("workspace") ? "workspace" : "headless-unavailable", Assert.Single(suspending.GivenUp));
+        Assert.Equal(how.StartsWith("session") ? "scope" : how.StartsWith("workspace") ? "workspace" : how.StartsWith("agent-ha-bridge") ? "agent-ha-bridge"
+            : how.StartsWith("agent launch") ? LaunchService.KillSwitchCode : "headless-unavailable", Assert.Single(suspending.GivenUp));
         Assert.False(await Dropped(path, key));
+    }
+
+    // #8257 review: an update's bound keeper is not a new launch: it resumes while agent-ha-bridge runs or agent launch is off.
+    [Fact]
+    public async Task A_bound_keeper_resumes_after_an_update_while_agent_ha_bridge_runs_and_agent_launch_is_off()
+    {
+        const string Suspended = "0d1e2f3a-4b5c-4d6e-8f7a-8b9c0d1e2f3a";
+        Resumable(Suspended, app, "suspended headless");
+        var suspending = new Suspending(new HeadlessSuspended(Guid.NewGuid(), Suspended, app, null, true, 0));
+        var launcher = Launcher(Config(), headless: suspending, agentLaunchCheck: () => false);
+        probe.Reason = "agent-ha-bridge is running for this user";
+        try
+        {
+            launcher.ResumeSuspended(CancellationToken.None);
+            for (var i = 0; i < 200 && suspending.GivenUp.IsEmpty && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+        }
+        finally { probe.Reason = null; }
+
+        Assert.Equal(Suspended, Assert.Single(suspending.Resumed));
+        Assert.Empty(suspending.GivenUp);
     }
 
     // #8257 review: an unfinished adoption whose resume is given up after the startup check (another process took the session) leaves no
