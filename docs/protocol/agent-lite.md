@@ -358,7 +358,9 @@ A `.md`, `.txt` or `.log` file of UTF-8 text keeps its name even when its first 
   changed meanwhile nothing is signed and the copies are discarded.
 - **Custody.** The inbox claims, stages and names the files in the mail exactly as it does an owner reply's uploads (the keeper sends
   each as an image or `resource_link`). The sender discards its copies when the outcome is not delivered, queued or unconfirmed;
-  unclaimed copies expire with the store's hold (15 minutes).
+  unclaimed copies expire with the store's hold (15 minutes). Agents' files take at most 16 of the store's 32 slots together and
+  10 per sending agent, so they never take the slots a person's uploads need; past either, the send is refused with the reason
+  and nothing is sent (`unsupported:attachments` on this machine, as for a full store, `attachmentFailed` from another machine).
 
 <a id="receipt-lookup-for-an-unconfirmed-send-design-slices-1-to-3"></a>
 

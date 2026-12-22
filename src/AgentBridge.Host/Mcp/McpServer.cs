@@ -334,8 +334,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 if (a.ContainsKey("expects_reply") && !(a["expects_reply"] is JsonValue flag && flag.TryGetValue<bool>(out _)))
                 { throw new McpToolException("expects_reply must be a boolean."); }
                 if (a.ContainsKey("attachments") && !(a["attachments"] is JsonArray list && list.Count is > 0 and <= AttachmentLimits.PerReply
-                    && list.All(f => f is JsonValue fv && fv.TryGetValue<string>(out var path) && Path.IsPathFullyQualified(path))))
-                { throw new McpToolException($"attachments must be 1 to {AttachmentLimits.PerReply} full paths to files."); }
+                    && list.All(f => f is JsonValue fv && fv.TryGetValue<string>(out var path) && Lite.LiteAttachments.LocalPath(path))))
+                { throw new McpToolException($"attachments must be 1 to {AttachmentLimits.PerReply} full paths to files on this machine's own disks."); }
                 // No length limit (owner rule): text over the host's cap goes whole as an attached message.md (SendCommands.LongMessage),
                 // so only the most one attachment takes bounds it.
                 Str("text", (int)AttachmentLimits.DirectBytes);
