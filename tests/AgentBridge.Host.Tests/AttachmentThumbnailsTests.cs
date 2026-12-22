@@ -1,6 +1,7 @@
 using System.Text;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -49,8 +50,8 @@ public sealed class AttachmentThumbnailsTests : IDisposable
     }
 
     // A typed reply from a spaced folder stages under its short name (#1015), and a thumbnail of it
-    // still comes back; where the volume gives no short name there is nothing to ask for.
-    [Fact]
+    // still comes back; short names are Windows-only, and where the volume gives none there is nothing to ask for.
+    [WindowsFact("8.3 short names exist only on Windows volumes")]
     public async Task An_image_staged_under_a_spaced_folders_short_name_comes_back()
     {
         var spaced = Path.Combine(root, "Dan Swett", "attachments");
