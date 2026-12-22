@@ -572,21 +572,17 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         catch (AcpException e) when (e.Message != AcpClient.MalformedResponse) { if (Claim(turn)) { await Failed(turn, body, e.Code); } return; }
         // No definitive turn end: the op reconciles and `current` stays set, so one-prompt-per-turn keeps dispatch blocked until exit or close.
         catch (IOException) { if (Claim(turn)) { Lose(turn); turn.End.TrySetResult(null); } return; }
-        // A malformed answer (#8353): it came, so the agent is done with the prompt, but it proves nothing. The op reconciles, and the answer
-        // is taken as the turn's idle (unless one already is): the same grace, then the turn settles, unless another model turn starts first;
-        // the next idle then settles it, whatever the turn showed.
+        // A malformed answer (#8353) proves nothing: the op reconciles, and `current` stays set. No idle is made up for it (Q19 on #8461):
+        // the turn settles only at the runtime's own idle, which then counts whatever the turn showed; until then its questions stay open
+        // and held work stays held.
         catch (Exception e) when (e is AcpException or KeyNotFoundException or InvalidOperationException)
         {
-            int idle;
             lock (gate)
             {
                 if (turn.Claimed) { return; }
                 Lose(turn);
                 turn.Answered = true;
-                if (turn.Ending) { return; }
-                (turn.Ending, idle) = (true, ++turn.Idles);
             }
-            _ = Task.Run(() => SettleAsync(turn, idle, aborted: false));
             return;
         }
         if (!Claim(turn)) { return; }

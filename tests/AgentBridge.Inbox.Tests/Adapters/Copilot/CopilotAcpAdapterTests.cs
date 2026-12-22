@@ -1426,21 +1426,29 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((null, null), (adapter.Fault, Silent()));
     }
 
-    // A malformed answer with no idle after it is taken as the turn's idle: the same grace, then the turn settles (Fable P2 on #8461).
+    // A malformed answer with no idle after it proves nothing: the op reconciles, but no idle is made up for it (Q19 P1 on #8461). Its open
+    // question stays open and held work stays held, whatever the wait, until the runtime's own idle settles the turn.
     [Fact]
-    public async Task A_malformed_answer_with_no_idle_after_it_settles_the_turn_after_the_grace()
+    public async Task A_malformed_answer_with_no_idle_after_it_ends_nothing_until_a_real_idle()
     {
         var prompt = await Silenced();
+        AskPermission("7");
+        var q = await Asked();
         var held = adapter.SendAsync(Env("second"), default);
         agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}}}""");
-        Assert.Equal("unknown", (await Events(4))[^1]);
-        var settle = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter);
+        Assert.Equal("unknown", (await Events(5))[^1]);
         Assert.True(await agent.Silent() && !held.IsCompleted);
-        settle.SetResult();
+        Assert.False(clock.Armed(CopilotAcpAdapter.IdleSettleAfter));
+        Assert.NotNull(adapter.Question(q));
+        Runtime("assistant.idle");
+        (await clock.Pending(CopilotAcpAdapter.IdleSettleAfter)).SetResult();
+        var closed = await agent.Next();
+        Assert.Equal((7, "cancelled"), (closed.GetProperty("id").GetInt32(), closed.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
         await Prompted("second");
         Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
-        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "unknown", "turn-end:idle-unanswered", "turn-start"], await Events(6));
-    }    [Fact]
+    }
+
+    [Fact]
     public async Task A_question_asked_in_a_runtime_turn_is_answerable_in_it_and_closed_when_it_settles()
     {
         await Ready();
@@ -1472,6 +1480,7 @@ public sealed class CopilotAcpAdapterTests
             lock (waits) { waits.Add((delay, done)); }
             return done.Task;
         }
+        public bool Armed(TimeSpan delay) { lock (waits) { return waits.Any(w => w.Delay == delay && !w.Done.Task.IsCompleted); } }
         public async Task<TaskCompletionSource> Pending(TimeSpan delay, int nth = 0)
         {
             for (var until = DateTime.UtcNow + HangGuard; DateTime.UtcNow < until; await Task.Delay(5))
