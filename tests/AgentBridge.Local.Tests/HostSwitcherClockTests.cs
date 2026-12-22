@@ -122,6 +122,20 @@ public sealed class HostSwitcherClockTests : IDisposable
         Assert.Equal([runs], machine.AliveNow.Select(p => p.Version.Version));
     }
 
+    // #8821 review: before the old host is asked, a cancel is heard: nothing is asked, ended or started, and the old
+    // host keeps serving. Only from the ask on does the switch run its course.
+    [Fact]
+    public void A_cancel_before_the_old_host_is_asked_touches_no_host()
+    {
+        var old = machine.Run(P, N);
+        machine.Cancelled.Cancel();
+
+        Assert.ThrowsAny<OperationCanceledException>(() => machine.Pump(machine.Switcher().RunAsync(P, machine.Record, X, old, machine.Cancelled.Token)));
+
+        Assert.DoesNotContain(machine.Effects, e => e.StartsWith("ask ") || e.StartsWith("end ") || e.StartsWith("start "));
+        Assert.Equal([N.Version], machine.AliveNow.Select(p => p.Version.Version));
+    }
+
     // #8821's review: a start given up on may still create a host. Until it returns, a later look on the same switcher
     // starts nothing beside it, after the switch's own start and after the rollback's alike.
     [Theory]

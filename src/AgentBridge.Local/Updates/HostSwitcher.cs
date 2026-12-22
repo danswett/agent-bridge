@@ -57,6 +57,8 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         HostSeen? started;
         bool? oldAlive = old is null ? false : await AliveAsync(old).ConfigureAwait(false);
         if (oldAlive is null) { return Unsure(recorded, profile, old!, "nothing was done to it", false, null); }
+        // Until the old host is asked, a cancel is heard and no host is touched; from the ask on it is not (Unstopped).
+        ct.ThrowIfCancellationRequested();
         if (oldAlive == true && Reconcile.SameFolder(old!.Folder, to.Folder))
         {
             // An earlier run got this far and stopped: the host is already the one on trial, and only its proof is owed.
