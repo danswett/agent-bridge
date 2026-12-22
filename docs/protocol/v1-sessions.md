@@ -1671,8 +1671,9 @@ converted, 4 refused, 1 result unavailable, 2 invalid arguments). On the pipe an
 session with its credential may also convert (Phase 1, grantless): the same command with
 `AGENT_BRIDGE_TOKEN` set, or the MCP `convert_to_headless` tool. It may convert any of the
 person's sessions on this machine except its own (`own-session`); inside an agent session the
-command without the credential is refused. Every conversion writes `attempted`, then
-`converted` or `refused` (reason code only) to the agent audit log as op `session.to-headless`.
+command without the credential is refused. Every conversion request writes `attempted`, then
+`converted` or `refused` (reason code only) to the agent audit log as op `session.to-headless`,
+including the host's own early refusals (`headless-unavailable`, `no-session`, `own-session`).
 It is never refused for that bookkeeping (owner, Dec 14, 2026): a row that cannot be written is
 logged as `agent to-headless unaudited` for an agent, or counted as for a person's End, and the
 conversion goes ahead. The host refuses unless headless launches are on, launching is on
