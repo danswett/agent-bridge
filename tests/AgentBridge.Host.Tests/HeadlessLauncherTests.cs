@@ -1285,6 +1285,30 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.True(gate.TryClaim(otherSession, person));
     }
 
+    // Q2 (#8622): a person's end that came first asked the keeper to end under the claim and let it go; the keeper, still connected while it
+    // exits, is not refreshed, so the session it ended is never resumed. A reconnect is refreshed again.
+    [Fact]
+    public async Task A_refresh_leaves_a_keeper_a_persons_end_already_asked_to_end()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var gate = new DeliveryGate();
+        var headless = Open(gate: gate);
+        var (key, session, _) = await Named(headless);
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel, "1.0.0");
+        var person = Guid.NewGuid();
+        Assert.True(gate.TryClaim(session, person));
+        Assert.True(await headless.Channels.EndAsync(session, CancellationToken.None));
+        gate.Release(session, person);
+
+        Assert.Null(await headless.RefreshAsync("1.0.1", (_, _) => throw new InvalidOperationException("resumed"), CancellationToken.None));
+        Assert.Equal(["keeper.end"], channel.Sent);
+        Assert.True(Store()!.Launch(key)!.Registered);
+
+        headless.Channels.Registered(key, new KeeperChannelsTests.Chan(), "1.0.0");
+        Assert.Equal(key, await headless.RefreshAsync("1.0.1", (_, _) => Task.CompletedTask, CancellationToken.None));
+    }
+
     // Ha3Fr: an update's hold never suspends a refresh's replacement keeper, registered but not yet named; its naming then goes through.
     [Fact]
     public async Task An_update_hold_leaves_a_refreshs_replacement_to_name_its_session()
