@@ -1,4 +1,4 @@
-﻿using System.Runtime.CompilerServices;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -1738,14 +1738,14 @@ public sealed class CopilotAcpAdapterTests
             var before = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
             var resumed = new KeeperTranscript(folder);
             resumed.BeginReplay();
-            foreach (var (kind, text) in new[] { ("user_message_chunk", "p1"), ("agent_message_chunk", "new"), ("user_message_chunk", "p2"), ("agent_message_chunk", "new") })
+            foreach (var (kind, text) in new[] { ("user_message_chunk", "p1"), ("agent_message_chunk", "old+new"), ("user_message_chunk", "p2"), ("agent_message_chunk", "old+new") })
             {
                 resumed.ApplyReplay(Update(kind, text));
             }
             resumed.CommitReplay("sess_1");
             resumed.Flush();
             var after = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
-            Assert.Equal<string>(["p0:old", "p1:new", "p2:new"], after.Select(t => t.Prompt!.Text + ":" + t.Parts[0].Text));
+            Assert.Equal<string>(["p0:old", "p1:old+new", "p2:old+new"], after.Select(t => t.Prompt!.Text + ":" + t.Parts[0].Text));
             Assert.Equal(before.Select(t => (t.Id, t.Kind, t.At)), after.Select(t => (t.Id, t.Kind, t.At)));
         }
         finally { Directory.Delete(folder, true); }
@@ -1895,5 +1895,118 @@ public sealed class CopilotAcpAdapterTests
             Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    // #8316 review: a turn asking the same thing but answering differently is never merged into a saved one, and a replay matching more
+    // than one place in the saved turns overwrites none of them.
+    [Fact]
+    public void A_replay_never_overwrites_a_saved_turn_it_is_not_shown_to_be()
+    {
+        var folder = Folder();
+        try
+        {
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            var kept = new KeeperTranscript(folder);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            kept.Apply(Update("agent_message_chunk", "one"));
+            kept.End("sess_1");
+            kept.Flush();
+            var resumed = new KeeperTranscript(folder);
+            resumed.BeginReplay();
+            resumed.ApplyReplay(Update("user_message_chunk", "p"));
+            resumed.ApplyReplay(Update("agent_message_chunk", "two"));
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            var turns = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.Equal<string>(["p:one", "p:two"], turns.Select(t => t.Prompt!.Text + ":" + t.Parts[0].Text));
+            Assert.Equal<AgentBridge.Protocol.UserMessageFrom?>([null, AgentBridge.Protocol.UserMessageFrom.Other], turns.Select(t => t.Prompt!.From));
+
+            var ambiguous = new KeeperTranscript(folder);
+            ambiguous.BeginReplay();
+            foreach (var (kind, text) in new[] { ("user_message_chunk", "p"), ("agent_message_chunk", "two"), ("user_message_chunk", "x"), ("agent_message_chunk", "y") })
+            {
+                ambiguous.ApplyReplay(Update(kind, text));
+            }
+            ambiguous.CommitReplay("sess_1");
+            ambiguous.Flush();
+            var after = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.Equal(turns.Select(t => t.Id), after.Take(2).Select(t => t.Id));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // #8316 review: the running turn's snapshot keeps the newest Kept turns too, so a page never serves one outside them.
+    [Fact]
+    public void A_running_turn_never_serves_more_than_the_kept_turns()
+    {
+        var folder = Folder();
+        try
+        {
+            var now = DateTimeOffset.UnixEpoch;
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            var kept = new KeeperTranscript(folder, () => now);
+            for (var i = 0; i < AgentBridge.Protocol.HistoryLimits.Kept; i++) { kept.Begin(AgentBridge.Protocol.TurnKind.User, $"p{i}"); kept.End("sess_1"); }
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "live");
+            now = now.AddSeconds(5);
+            kept.Apply(Update("agent_message_chunk", "r"), "sess_1");
+            kept.Flush();
+            var served = new List<AgentBridge.Protocol.HistoryTurn>();
+            string? before = null;
+            AgentBridge.Protocol.HistoryResult page;
+            do { page = KeeperTranscript.Read(folder, "sess_1", before, 50); served.InsertRange(0, page.Turns!); before = page.Before; } while (before is not null);
+            Assert.Equal(AgentBridge.Protocol.HistoryLimits.Kept, served.Count);
+            Assert.Equal("live", served[^1].Prompt!.Text);
+            Assert.True(page.Start!.Limited);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // #8316 review: a prompt the byte budget shortens keeps its turn id across a replay.
+    [Fact]
+    public void A_shortened_prompt_keeps_its_turn_id_across_a_replay()
+    {
+        var folder = Folder();
+        try
+        {
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            var prompt = new string('\u0001', 8192);
+            var kept = new KeeperTranscript(folder);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, prompt);
+            kept.Apply(Update("agent_message_chunk", "r"));
+            kept.End("sess_1");
+            kept.Flush();
+            var before = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            var resumed = new KeeperTranscript(folder);
+            resumed.BeginReplay();
+            resumed.ApplyReplay(Update("user_message_chunk", prompt));
+            resumed.ApplyReplay(Update("agent_message_chunk", "r"));
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            Assert.Equal(before.Select(t => t.Id), KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Id));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // #8316 review: steering admitted into a running turn is kept, with its sender, right after that turn; with none running, at once.
+    [Fact]
+    public void Steering_is_kept_after_the_turn_it_went_into()
+    {
+        var folder = Folder();
+        try
+        {
+            var kept = new KeeperTranscript(folder);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            kept.Steered("sess_1", "steer", AgentBridge.Protocol.UserMessageFrom.Agent);
+            kept.End("sess_1");
+            kept.Flush();
+            var turns = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.Equal<string>(["p", "steer"], turns.Select(t => t.Prompt!.Text));
+            Assert.Equal(AgentBridge.Protocol.TurnKind.Notification, turns[1].Kind);
+            Assert.Equal(AgentBridge.Protocol.UserMessageFrom.Agent, turns[1].Prompt!.From);
+            kept.Steered("sess_1", "idle", AgentBridge.Protocol.UserMessageFrom.Agent);
+            kept.Flush();
+            Assert.Equal<string>(["p", "steer", "idle"], KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Prompt!.Text));
+        }
+        finally { Directory.Delete(folder, true); }
     }
 }

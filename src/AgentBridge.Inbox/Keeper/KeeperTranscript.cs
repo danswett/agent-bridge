@@ -24,6 +24,7 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         public string? Prompt = prompt; public readonly bool Known = prompt is not null;
         public readonly List<HistoryPart> Parts = [];
         public bool PromptCut; public int Dropped, Added;
+        public readonly List<Building> Steers = []; // steering admitted into this turn, kept after it at its end
     }
     readonly Func<DateTimeOffset> clock = clock ?? (() => DateTimeOffset.UtcNow);
     readonly Lock writes = new();
@@ -55,7 +56,26 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         if (session is null || clock() - shown < TimeSpan.FromSeconds(1)) { return; }
         Own(session);
         shown = clock();
-        pending = new(session, [.. kept, Finish(running, first + kept.Count) with { Running = true }], limited, first);
+        // The snapshot keeps the newest Kept turns too, running one included, so a page never serves one outside them (#8316 review).
+        List<HistoryTurn> turns = [.. kept, Finish(running, first + kept.Count) with { Running = true }];
+        var skip = Math.Max(0, turns.Count - HistoryLimits.Kept);
+        pending = new(session, turns[skip..], limited || skip > 0, first + skip);
+    }
+    // Steering admitted into the running turn (#8316 review): a notification turn with its sender, kept right after the turn it went into
+    // (so the running turn's id never moves), or now when no turn runs. Admission is all it records: it is never runtime evidence.
+    public void Steered(string session, string? text, UserMessageFrom? from)
+    {
+        var (words, cut) = Head(text, HistoryLimits.Prompt);
+        var steer = new Building(TurnKind.Notification, clock(), words, from) { PromptCut = cut };
+        if (running is not null)
+        {
+            running.Steers.Add(steer);
+            if (running.Steers.Count > HistoryLimits.TextsPerTurn) { running.Steers.RemoveAt(0); }
+            return;
+        }
+        Own(session);
+        Keep(kept, Finish(steer, first + kept.Count));
+        pending = new(session, [.. kept], limited, first);
     }
     // Completes the running turn; Flush then writes it, outside the caller's lock.
     public void End(string session)
@@ -63,6 +83,7 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         if (running is null) { return; }
         Own(session);
         Keep(kept, Finish(running, first + kept.Count));
+        foreach (var steer in running.Steers) { Keep(kept, Finish(steer, first + kept.Count)); }
         running = null;
         pending = new(session, [.. kept], limited, first);
     }
@@ -88,30 +109,37 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         Add(replaying, update, replay: true);
     }
     // The load succeeded: its replay replaces the turns it covers. Saved turns older than its first (a compacted session replays less) stay,
-    // a matching turn keeps its kind and start, and every turn its id.
+    // a matching turn keeps its kind, start, sender and id, and every other turn takes its id from its position.
     public void CommitReplay(string session)
     {
         if (replayed is null) { return; }
         if (replaying is not null) { Keep(replayed, Finish(replaying, replayed.Count)); }
         Own(session);
         var lowest = Math.Max(0, kept.Count - replayed.Count);
-        var at = Enumerable.Range(lowest, kept.Count - lowest).Cast<int?>().FirstOrDefault(i => kept.Skip(i!.Value).Zip(replayed).All(z => z.First.Prompt?.Text == z.Second.Prompt?.Text)) ?? kept.Count;
-        // With no overlap established the replay follows every saved turn: it never replaces one it was not shown to cover.
+        // A turn matches only by its prompt and its response together, and the overlap only where exactly one offset matches: a newer turn
+        // with the same prompt, or an ambiguous replay, never overwrites a saved turn (#8316 review). With none the replay follows every saved turn.
+        var offsets = Enumerable.Range(lowest, kept.Count - lowest).Where(i => kept.Skip(i).Zip(replayed).All(z => Same(z.First, z.Second))).Take(2).ToList();
+        var at = offsets.Count == 1 ? offsets[0] : kept.Count;
         var merged = kept[..at];
         foreach (var turn in replayed)
         {
-            var same = merged.Count < kept.Count && kept[merged.Count].Prompt?.Text == turn.Prompt?.Text ? kept[merged.Count] : null;
+            var same = merged.Count < kept.Count && Same(kept[merged.Count], turn) ? kept[merged.Count] : null;
             // A replay carries no sender: a matching saved turn keeps its prompt's provenance (none for the person's own); one never saved
             // (a crash before its turn was written) is unknown, so it is never shown as the person's words.
             var prompt = turn.Prompt is not { } words ? null
                 : same?.Prompt is { } saved ? words with { From = saved.From, Label = saved.Label } : words with { From = UserMessageFrom.Other };
-            merged.Add(turn with { Id = IdOf(first + merged.Count, turn.Prompt?.Text), Kind = same?.Kind ?? turn.Kind, At = same?.At ?? turn.At, Prompt = prompt });
+            // A matching turn keeps its id: Finish hashed its prompt before the byte budget could shorten it (#8316 review).
+            merged.Add(turn with { Id = same?.Id ?? IdOf(first + merged.Count, turn.Prompt?.Text), Kind = same?.Kind ?? turn.Kind, At = same?.At ?? turn.At, Prompt = prompt });
         }
         var over = Math.Max(0, merged.Count - HistoryLimits.Kept);
         merged.RemoveRange(0, over);
         (kept, first, limited, replayed, replaying, running, replayLimited) = (merged, first + over, limited || replayLimited || over > 0, null, null, null, false);
         pending = new(session, [.. kept], limited, first);
     }
+    // One turn, saved and replayed: the same prompt, and a replayed response holding the saved one (a turn saved mid-way keeps its start, a
+    // cut part its end), so a different turn asking the same thing is never taken for it.
+    static bool Same(HistoryTurn saved, HistoryTurn replay) => saved.Prompt?.Text == replay.Prompt?.Text && Said(replay).Contains(Said(saved), StringComparison.Ordinal);
+    static string Said(HistoryTurn turn) => string.Concat(turn.Parts.Where(p => p.Kind == HistoryPartKind.Response).Select(p => p.Text));
     public void AbortReplay() => (replayed, replaying, replayLimited) = (null, null, false);
 
     // Writes the latest completed state, whole, through a temporary file. A failed write leaves the last good file; the next turn rewrites all.

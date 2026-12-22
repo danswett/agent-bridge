@@ -427,10 +427,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 var over = (current?.Id ?? runtime?.Id) != turn.Id;
                 (op.Prompt, op.Now, op.Cancel, op.Steered) = (null, (ProviderAdmitted, false, over, turn.Id), default, true);
                 if (!over) { turn.Steered.Add(op); }
+                Transcript?.Steered(session, body.Text, op.From);
                 Emit("steered", null, ProviderAdmitted, op: op.Key.Id, turnId: turn.Id);
             }
         }
         if (closed) { Unknown("transport-closed"); return; }
+        Transcript?.Flush();
         if (outcome != "injected")
         {
             if (refused is not null) { op.Admission.TrySetResult(new(Outcome.Refused, Reason: refused, ProvenNoEffect: true)); }
