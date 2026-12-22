@@ -521,7 +521,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // listResumable: false for a launch that resumes nothing. The list is all it would be used for,
     // and building it (every store's transcripts, each folder's check) held new sessions for most
     // of a minute on a busy machine.
-    async Task<Resolved> ResolveAsync(CancellationToken ct, bool logged = false, CancellationToken budget = default, bool listResumable = true)
+    // ownership: false for a launch's resume, which checks only the session it names (Owned), so no other session's is read (#8484 review).
+    async Task<Resolved> ResolveAsync(CancellationToken ct, bool logged = false, CancellationToken budget = default, bool listResumable = true, bool ownership = true)
     {
         var clock = TimeProvider.System;
         var phase = clock.GetTimestamp();
@@ -572,7 +573,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             .ToList();
 
         Lap();
-        var (entries, omitted) = listResumable ? await ResumableAsync(executables, live, ct, budget) : ([], null);
+        var (entries, omitted) = listResumable ? await ResumableAsync(executables, live, ct, budget, ownership) : ([], null);
         if (omitted is not null)
         {
             // Off the caller's path: a slow log writer must not hold the reply the budget exists to bound.
@@ -697,7 +698,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // store, each once and under its own agent, with the live ones left out (two CLIs on one
     // transcript would corrupt it) and only those in approved folders kept, before the list is
     // cut to resumeCount. Newest first.
-    async Task<(List<Offered> Offered, Omission? Omitted)> ResumableAsync(IReadOnlyDictionary<string, string> executables, IReadOnlyList<Session> live, CancellationToken ct, CancellationToken budget)
+    async Task<(List<Offered> Offered, Omission? Omitted)> ResumableAsync(IReadOnlyDictionary<string, string> executables, IReadOnlyList<Session> live, CancellationToken ct, CancellationToken budget, bool ownership = true)
     {
         if (Config.ResumeCount <= 0) { return ([], null); }
         var candidates = await CandidatesAsync(executables, ct);
@@ -705,7 +706,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var ordered = candidates.Where(e => once.Add(e.Id))
             .OrderByDescending(e => e.Updated ?? DateTimeOffset.MinValue)
             .ToList();
-        var (eligible, omitted) = await ApprovedWithinBudgetAsync(ordered, ct, budget);
+        // Live or launching when the pass starts: never offered, so not counted towards an early stop (#8484 review).
+        var busy = new HashSet<string>(live.Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
+        lock (pendingGate) { busy.UnionWith(launchedOn.Where(x => starter.Running(x.Value)).Select(x => x.Key)); }
+        var (eligible, omitted) = await ApprovedWithinBudgetAsync(ordered, busy, ct, budget);
         // The live list read after the hold, not the one taken before the awaits above: a session
         // that discovery found meanwhile is listed before its hold is said to clear, so a clear
         // hold here means it is in this snapshot.
@@ -737,7 +741,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             if (excluded.Contains(e.Id)) { continue; }
             // Unbudgeted (a transfer, a resume), ownership is read only for a session that would be offered (#8584 review).
-            var owned = budget.CanBeCanceled ? read : options.InputOwnership?.Read(e.Id, ct) ?? default;
+            var owned = budget.CanBeCanceled ? read : ownership ? options.InputOwnership?.Read(e.Id, ct) ?? default : default;
             if (owned.Unreadable is { } why) { unchecked_++; cause ??= why; }
             else if (!owned.Owned) { offered.Add(new Offered(e, title, workspace!.Label)); }
         }
@@ -754,7 +758,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // on a worker: at the budget the caller stops waiting and takes what was checked, and the
     // worker, which checks its token before each folder and each step, starts nothing more.
     // A session not checked (approved and its ownership read) is never offered. The caller's own cancellation still throws.
-    async Task<(List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead Read)> Eligible, Omission? Omitted)> ApprovedWithinBudgetAsync(List<ResumeEntry> ordered, CancellationToken ct, CancellationToken budget)
+    async Task<(List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead Read)> Eligible, Omission? Omitted)> ApprovedWithinBudgetAsync(List<ResumeEntry> ordered, IReadOnlySet<string> busy, CancellationToken ct, CancellationToken budget)
     {
         var checkedSoFar = new List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead Read)>();
         var gate = new object();
@@ -787,8 +791,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 }
                 if (w is null) { continue; }
                 // The newest KindsAmong approved decide the labels; past them the walk goes on only until enough could be offered (#8484 review).
-                if (read is { Owned: false, Unreadable: null }) { offerable++; }
-                if (++approved >= KindsAmong && offerable >= Config.ResumeCount) { return; }
+                // Unbudgeted, ownership is read later, so nothing here says what could be offered and the walk goes on.
+                if (read is { Owned: false, Unreadable: null } && !busy.Contains(e.Id)) { offerable++; }
+                if (++approved >= KindsAmong && budget.CanBeCanceled && offerable >= Config.ResumeCount) { return; }
             }
         }
         var pass = Task.Run(Pass, CancellationToken.None);
@@ -1185,7 +1190,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (!fleet && !peer.StartsWith("agent:", StringComparison.Ordinal) && BusyReason() is { } busy) { return new LaunchResult(LaunchOutcome.Busy, busy) { Trust = BusyQuestion() }; }
 
             // Settle reads the resume list for a resume only; a transfer brings its own session.
-            var resolved = await ResolveAsync(ct, listResumable: request.Resume is not null);
+            var resolved = await ResolveAsync(ct, listResumable: request.Resume is not null, ownership: false);
             // A session its keeper still holds is said so first, held discovery or not: it is running, only headless.
             if (request.Resume is { } ownedId && Owned(ownedId) is { } heldRefusal) { return heldRefusal; }
             // A resume not on the list while discovery is held may be of a session that is
