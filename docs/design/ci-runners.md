@@ -31,7 +31,8 @@ product also checks idle capacity before admission. Never put both pool labels o
 Before enabling self-hosted routing, the owner/SRE must label the
 reserved runners `ab-ci-main` and the rest `ab-ci-pr`. Inventory admission additionally requires repository secret
 `AB_CI_RUNNER_POOL_APP_KEY` with the private key of an App whose installation grants administration
-read and nothing else, and variable `AB_CI_RUNNER_POOL_APP_ID` with its id. Until that secret is set,
+read and nothing else, and variable `AB_CI_RUNNER_POOL_APP_ID` with its id. Set both together: the key
+alone makes the job sign for App 6005029 with the wrong key, so shards stay hosted. Until that secret is set,
 the job falls back to `AB_CI_AUTOMATION_APP_PRIVATE_KEY` (automation App 6005029, whose installation
 must then grant administration read). The merge step needs that merge-capable key only in its `merge-step`
 environment, so the pool's own key is what lets the owner delete it as a repository secret. This change does
@@ -365,9 +366,12 @@ claimed here.
    runners count as currently eligible; registration alone proves no capacity.
    Leave unrelated runners and their labels unchanged.
 
-3. **Provision the repository secret through SRE's approved route.** SRE adds
-   `AB_CI_AUTOMATION_APP_PRIVATE_KEY` for automation App 6005029 and verifies
-   that its installation covers this repository with administration read.
+3. **Provision the pool App through SRE's approved route.** SRE adds repository
+   secret `AB_CI_RUNNER_POOL_APP_KEY` and repository variable
+   `AB_CI_RUNNER_POOL_APP_ID` together, for an App whose installation covers
+   this repository with administration read and nothing else. Until both are
+   set, the job uses `AB_CI_AUTOMATION_APP_PRIVATE_KEY` for automation App
+   6005029, whose installation must then grant administration read.
    Do not retrieve, print, copy into a worktree or send its key/token in a
    report. Preserve the isolated hosted `runner-pool` job described above:
    its token must never enter a checkout or a job that executes PR code.
