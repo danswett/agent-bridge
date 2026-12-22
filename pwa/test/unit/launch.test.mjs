@@ -517,6 +517,64 @@ test('every launch field is in the form, Plan mode in More options', (t) => {
   assert.ok(more.children.flat().includes(view.els.fields.plan));
 });
 
+// A refusal's picker takes focus only once the refresh drawing the choices is the last one, and not after the person put it right (#7968).
+test("a refused value's picker waits for a newer refresh and is not focused once the refusal is put away", async (t) => {
+  const loads = [];
+  const focused = [];
+  const listeners = new Map();
+  const h = (tag, props, ...children) => {
+    const el = {
+      ...props, children, dataset: {}, value: props?.value ?? '', textContent: '',
+      classList: { add() {}, toggle() {} },
+      setAttribute() {}, removeAttribute() {}, replaceChildren() {},
+      addEventListener(type, fn) { listeners.set(el, [...(listeners.get(el) ?? []), [type, fn]]); },
+      querySelectorAll() { return []; }, contains() { return false; },
+      focus() { focused.push(el); }, scrollIntoView() {},
+    };
+    return el;
+  };
+  const doc = { hidden: false, visibilityState: 'visible', addEventListener() {}, removeEventListener() {} };
+  const Panel = vm.runInNewContext(`${panelSource}\nLaunchPanel`, {
+    ...launch, ...follow, ...memory, ago, LINGER_READ_MS, h, document: doc, AbortController, TextEncoder, Date, setInterval, setTimeout, clearInterval, clearTimeout,
+  });
+  let entry = null;
+  let settled = null;
+  const view = new Panel({ ...h('section'), querySelector: () => h('div') }, {
+    service: { get: () => entry, watch: (_, fn) => { settled = fn; return () => {}; } },
+  });
+  const load = () => new Promise((resolve, reject) => loads.push({ resolve, reject }));
+  const options = readLaunchOptions({ agents: [{ id: 'copilot', label: 'Copilot', kind: 'copilot', models: ['a', 'b'] }], workspaces: [{ label: 'B', path: 'C:\\b' }] });
+  view.setTarget({ hostId: 'h1', load });
+  view.setOpen(true);
+  t.after(() => view.clear());
+  loads.forEach((l) => l.resolve(options));
+  await flush();
+  const refuse = (request) => {
+    entry = { hostId: 'h1', request, state: 'done', outcome: 'refused', reason: "model not offered by Desk: 'gpt-x' for Copilot; it offers a, b" };
+    settled(entry);
+  };
+
+  refuse('r1');
+  const before = loads.length;
+  view.noticed('h1');
+  assert.equal(loads.length, before + 1, 'noticed() asked again');
+  loads[before - 1].resolve(options);
+  await flush(); await flush();
+  assert.deepEqual(focused, [], 'not focused before the newer refresh is drawn');
+  loads[before].resolve(options);
+  await flush(); await flush();
+  assert.equal(focused.length, 1, 'focused once the last refresh is drawn');
+
+  focused.length = 0;
+  refuse('r2');
+  const pending = loads.length - 1;
+  const change = listeners.get(view.els.form).find(([type]) => type === 'change')[1];
+  change({ target: view.els.model });
+  loads[pending].resolve(options);
+  await flush(); await flush();
+  assert.deepEqual(focused, [], 'not focused after the person changed the refused setting');
+});
+
 // ---- A launch on its way across a reload (#7843 G20b) ----
 
 function kept() {

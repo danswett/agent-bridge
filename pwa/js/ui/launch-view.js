@@ -1215,9 +1215,13 @@ export class LaunchPanel {
     // A value no longer offered: its picker takes focus, More options opened for it, once the
     // refreshed choices are drawn (they may hide that picker, and focus is then on Launch).
     const refusal = entry.outcome === 'refused' ? classifyRefusal(entry.reason, entry.detail?.code) : null;
+    // Focused once the choices drawn are the last asked for: a newer refresh (noticed, Reload) may
+    // have replaced this one and may hide that picker. Not once the person has put the value right.
     if (refusal?.kind === 'notOffered') {
-      (refreshed ?? Promise.resolve()).then(() => {
-        if (this.#open && hostId === this.#target?.hostId && this.service.get(hostId)?.request === entry.request) { this.#focusPicker(refusal.control); }
+      const drawn = async () => { for (let p = refreshed; p; p = this.#loading) { await p; } };
+      drawn().then(() => {
+        if (this.#open && hostId === this.#target?.hostId && this.service.get(hostId)?.request === entry.request
+          && this.#dismissed.get(hostId) !== entry.request) { this.#focusPicker(refusal.control); }
       });
     }
   }
