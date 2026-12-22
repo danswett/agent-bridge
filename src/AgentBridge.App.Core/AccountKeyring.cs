@@ -191,7 +191,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
     // A holder's own wrap, checked once per epoch and repaired until it is in place, so a failed first
     // wrap does not leave the only holder unable to recover after its kept key goes.
     string? selfWrapped;
-    async Task<bool> EnsureSelfWrapAsync(P1Manifest m, string hash, byte[] epochKey)
+    internal async Task<bool> EnsureSelfWrapAsync(P1Manifest m, string hash, byte[] epochKey)
     {
         var wrap = await records.GetAsync(KeywrapKind, Me);
         if (wrap.Error is not null && wrap.Error != "not-found") return false;
@@ -199,8 +199,11 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         {
             try
             {
-                AccountKey.UnwrapEpochKey(identity.Key, Context(m, Me, AddHash(Point), hash), wrap.Body, Codec.FromBase64Url(m.Commitment, 32, "commitment"));
-                return true;
+                // Decrypting proves only that the wrap is this device's; it must also hold this key.
+                var held = AccountKey.UnwrapEpochKey(identity.Key, Context(m, Me, AddHash(Point), hash), wrap.Body, Codec.FromBase64Url(m.Commitment, 32, "commitment"));
+                var same = CryptographicOperations.FixedTimeEquals(held, epochKey);
+                CryptographicOperations.ZeroMemory(held);
+                if (same) return true;
             }
             catch (Exception e) when (e is AccountKeyException or CryptographicException) { /* not this key's wrap: replace it */ }
         }

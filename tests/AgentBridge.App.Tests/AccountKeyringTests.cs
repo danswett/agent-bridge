@@ -189,6 +189,20 @@ public sealed class AccountKeyringTests
         Assert.Equal(key.EpochKey, (await a.Ring.PullAsync()).Key!.EpochKey);
     }
 
+    // #9055 review: a self-wrap that decrypts but holds another key is replaced, not counted as repaired.
+    [Fact]
+    public async Task A_self_wrap_that_holds_a_different_key_is_replaced()
+    {
+        var records = new Records();
+        var a = Make(records);
+        await a.Ring.PullAsync();
+        var m = ManifestOf(records);
+        var before = records.Rows[$"keywrap/{a.Id}"].Version;
+        var other = RandomNumberGenerator.GetBytes(32);
+        Assert.True(await a.Ring.EnsureSelfWrapAsync(m, AccountKeyring.ManifestHash(m), other));
+        Assert.Equal(before + 1, records.Rows[$"keywrap/{a.Id}"].Version);
+    }
+
     // #9055 review: a keyring that confirmed its own wrap for one epoch still repairs it for the next.
     [Fact]
     public async Task A_keyring_whose_own_wrap_was_confirmed_for_an_old_epoch_repairs_it_for_a_new_one()
