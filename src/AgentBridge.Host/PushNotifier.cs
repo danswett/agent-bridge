@@ -337,6 +337,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     // Outgoing notices not yet sent; tests read it.
     internal int Pending { get { lock (gate) { return outbox.Count; } } }
     internal Action? BeforeNativeRequest { get; set; }
+    internal Action? BeforeBrowserRequest { get; set; }
 
     public void Start()
     {
@@ -596,7 +597,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         {
             throw new InvalidOperationException("native notifications are only for your own phone, browser or app");
         }
-        if (native) { BeforeNativeRequest?.Invoke(); }
+        if (native) { BeforeNativeRequest?.Invoke(); } else { BeforeBrowserRequest?.Invoke(); }
         switch (op)
         {
             case Ops.PushSubscribe:
