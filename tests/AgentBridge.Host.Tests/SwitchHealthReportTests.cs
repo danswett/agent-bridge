@@ -56,10 +56,10 @@ public sealed class SwitchHealthReportTests : IDisposable
     static Session S(string id) => new() { Id = id, Agent = AgentKind.Copilot, Status = SessionStatus.Idle, StatusSince = Now, UpdatedAt = Now, Activity = new Activity() };
 
     // As the old host does: its profile's next host is the successor, then the baseline.
-    void Baseline() => Assert.Null(SwitchHealthReport.MarkSuccessor(Profile, Txn, 7) ?? SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
+    void Baseline(ISessionSource? source = null) => Assert.Null(SwitchBaseline.ForSwitch(Profile, root, Txn, 7, Machine, source ?? sessions));
 
-    Task<SwitchHealthFiles.Result?> Report(string? payload = null) =>
-        SwitchHealthReport.RunAsync(payload ?? Slot, Profile, 300, 400, Machine, sessions, probe ?? (_ => Task.FromResult(pipe)), () => relay, () => unsettled, time, _ => { },
+    Task<SwitchHealthFiles.Result?> Report(string? payload = null, ISessionSource? source = null) =>
+        SwitchHealthReport.RunAsync(payload ?? Slot, Profile, 300, 400, Machine, source ?? sessions, probe ?? (_ => Task.FromResult(pipe)), () => relay, () => unsettled, time, _ => { },
             TimeSpan.FromSeconds(20), CancellationToken.None);
 
     SwitchHealthFiles.Result? Written => SwitchHealthFiles.Read<SwitchHealthFiles.Result>(root, SwitchHealthFiles.ResultFile);
@@ -87,6 +87,25 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Equivalent(Written, result, strict: true);
     }
 
+    // A healthy Copilot session writes no transcript until its first turn: there is nothing of it to restore, so it is
+    // listed and not unresolved (one whose transcript exists and cannot be read still is).
+    [Fact]
+    public async Task A_session_that_has_not_written_a_transcript_yet_is_restored()
+    {
+        using var f = new Fixture();
+        var started = DateTimeOffset.Parse("2026-12-09T11:00:00Z");
+        f.CopilotSession("s1", lockPid: 4242, lockWrite: started);
+        f.Processes.Run(AgentKind.Copilot, 4242, startedAt: started);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        Assert.True(Assert.Single(source.CaptureStopSafety()!.Sessions).TranscriptMissing);
+        Baseline(source);
+
+        await Drive(Report(source: source));
+
+        Assert.Equal((true, true), (Written!.Restored, Written.Unresolved.Count == 0));
+        Assert.Equal("s1", Assert.Single(Written.Sessions).SessionId);
+    }
     [Fact]
     public async Task It_waits_for_the_relay_and_reports_by_its_budget_what_holds()
     {

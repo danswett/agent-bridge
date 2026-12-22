@@ -129,6 +129,7 @@ public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt);
 public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete)
 {
     public bool TranscriptDropped { get; init; }
+    public bool TranscriptMissing { get; init; }
 }
 public sealed record SessionStopSafetySnapshot(long Generation, DiscoveryHeld? Held, IReadOnlyList<SessionStopSafety> Sessions);
 

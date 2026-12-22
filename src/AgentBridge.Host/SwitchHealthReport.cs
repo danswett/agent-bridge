@@ -79,7 +79,8 @@ static class SwitchHealthReport
                     if (string.IsNullOrEmpty(session.Id)) { unresolved.Add("a session without an id"); continue; }
                     if (process is not { Id: > 0 } bound || bound.StartedAt is not { UtcTicks: > 0 } at) { unresolved.Add($"session {session.Id}: its process is unknown"); continue; }
                     // Re-adopted only once its transcript was read; listed under its ids either way, so the gate can tell.
-                    if (!transcriptRead) { unresolved.Add($"session {session.Id}: its transcript was not read"); }
+                    // One not written yet (no first turn) has nothing to restore: listed, not unresolved.
+                    if (!transcriptRead && !entry.TranscriptMissing) { unresolved.Add($"session {session.Id}: its transcript was not read"); }
                     else if (entry.TranscriptDropped) { unresolved.Add($"session {session.Id}: a transcript record was dropped"); }
                     listed.Add(new(session.Id, SessionInstance.Id(machine, session.Id, bound.Id, at.UtcTicks)));
                 }

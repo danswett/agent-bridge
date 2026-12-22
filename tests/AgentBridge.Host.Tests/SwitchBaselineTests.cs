@@ -194,12 +194,29 @@ public sealed class SwitchBaselineTests : IDisposable
         while (!File.Exists(Path.Combine(repo.FullName, "AgentBridge.slnx"))) { repo = repo.Parent ?? throw new IOException("repository root not found"); }
 
         Assert.Contains("""
-                    SwitchBaseline = (transaction, generation) => SwitchHealthReport.MarkSuccessor(identity.Folder, transaction, generation)
-                        ?? SwitchBaseline.Write(SwitchBaseline.InstallRoot(AppContext.BaseDirectory), transaction, generation,
-                            Wire.DeviceId(identity.Key.Public), source),
+                    SwitchBaseline = (transaction, generation) => SwitchBaseline.ForSwitch(identity.Folder, SwitchBaseline.InstallRoot(AppContext.BaseDirectory),
+                        transaction, generation, Wire.DeviceId(identity.Key.Public), source),
             """.Replace("\r\n", "\n"), File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.Host", "Program.cs")).Replace("\r\n", "\n"));
     }
 
+    // A refused request (a stale generation, or one sent to another profile's host) leaves the switch's marks as they were:
+    // the baseline comes first, and only a written one marks the profile's next host its successor.
+    [Fact]
+    public void A_refused_switch_request_leaves_the_baseline_and_successor_marks_unchanged()
+    {
+        var profile = Directory.CreateDirectory(Path.Combine(root, "profile")).FullName;
+        var other = Directory.CreateDirectory(Path.Combine(root, "other")).FullName;
+        sessions.Live["s1"] = new(4242, Now);
+        Assert.Null(SwitchBaseline.ForSwitch(profile, root, Txn, 7, Machine, sessions));
+        var baseline = File.ReadAllBytes(Path.Combine(root, SwitchHealthFiles.BaselineFile));
+
+        Assert.Contains("pending switch", SwitchBaseline.ForSwitch(profile, root, Txn, 6, Machine, sessions));
+        Assert.Contains("pending switch", SwitchBaseline.ForSwitch(other, root, Txn, 8, Machine, sessions));
+
+        Assert.Equal($"{Txn} 7", File.ReadAllText(Path.Combine(profile, "switch-successor")));
+        Assert.Equal(baseline, File.ReadAllBytes(Path.Combine(root, SwitchHealthFiles.BaselineFile)));
+        Assert.False(File.Exists(Path.Combine(other, "switch-successor")));
+    }
     sealed class AppCaller : ICallerGuard
     {
         public Caller Classify(IProtocolChannel channel, bool fresh = false) => new(CallerKind.App, "fixture");

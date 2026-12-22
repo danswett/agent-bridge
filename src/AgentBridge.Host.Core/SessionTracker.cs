@@ -78,6 +78,8 @@ internal sealed class SessionTracker
     public bool TranscriptComplete { get; private set; }
     // A record of the transcript's parsed part was dropped (TranscriptTail.Dropped), not merely left unread by its bounded cold read.
     public bool TranscriptDropped { get; private set; }
+    // The transcript file does not exist yet (a Copilot session writes none before its first turn).
+    public bool TranscriptMissing { get; private set; }
 
     // Tests: the transcript being followed.
     internal TranscriptTail? Tail => _tail;
@@ -157,6 +159,7 @@ internal sealed class SessionTracker
         TranscriptRead = false;
         TranscriptComplete = false;
         TranscriptDropped = false;
+        TranscriptMissing = false;
         // What Build reads: the parsed transcript, its nested agents, discovery's view and the
         // workspace, and for a working session the clock and its delegates' transcripts. Every pass
         // rebuilt and re-serialised every session, changed or not: about 35 MB/min of the host's
@@ -194,6 +197,7 @@ internal sealed class SessionTracker
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);
             TranscriptComplete = _tail.Complete;
             TranscriptDropped = _tail.Dropped;
+            TranscriptMissing = outcome is TailOutcome.Missing;
             changed |= outcome is TailOutcome.Appended or TailOutcome.Restarted or TailOutcome.Unreadable;
             // A nested Claude delegate's start and parent are written only beside the session's
             // transcript; one can exist only once a delegate of the session's does.

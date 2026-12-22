@@ -1274,9 +1274,8 @@ async Task<int> ServeAsync(HostHandover handover)
         Restart = () => RestartHost(),
         RestartAsked = () => RestartHost(DiagnosticsRestartCause.App),
         // This profile's next host is the switch's successor, the one host that reports its health (SwitchHealthReport).
-        SwitchBaseline = (transaction, generation) => SwitchHealthReport.MarkSuccessor(identity.Folder, transaction, generation)
-            ?? SwitchBaseline.Write(SwitchBaseline.InstallRoot(AppContext.BaseDirectory), transaction, generation,
-                Wire.DeviceId(identity.Key.Public), source),
+        SwitchBaseline = (transaction, generation) => SwitchBaseline.ForSwitch(identity.Folder, SwitchBaseline.InstallRoot(AppContext.BaseDirectory),
+            transaction, generation, Wire.DeviceId(identity.Key.Public), source),
         HoldProbes = () => usageMonitor?.HoldProbes(TimeSpan.FromMinutes(15)) == true
             ? "Codex's app-server, started to read its allowance, is still answering or finishing" : null,
     }, Log);
