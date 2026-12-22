@@ -4,12 +4,10 @@ using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Host;
 using Xunit;
 
-// Owner, Dec 18: an update restarts the host over a headless session's running turn. On Dec 18 a machine whose sessions were all headless
-// and working could not update all day: the host's stop was refused whenever any keeper's session was in a turn, and one always was.
+// Owner, Dec 18: a machine whose headless sessions were always in a turn could not update all day: the host's stop was always refused.
 public sealed partial class HeadlessLauncherTests
 {
-    // A named session whose keeper is connected; with a turn: an operation claimed for dispatch (what SuspendAll called busy), and the
-    // keeper's report of it.
+    // A named session whose keeper is connected; with a turn: an operation claimed for dispatch, and the keeper's report of it.
     async Task<(Guid Key, Guid Nonce, string Session, Guid? Op, KeeperChannelsTests.Chan Channel)> Connected(HeadlessLauncher headless, string? turn)
     {
         var (key, nonce, launching) = await Begin(headless);
@@ -35,8 +33,7 @@ public sealed partial class HeadlessLauncherTests
     void StillTheKeepersClaim(Guid op) =>
         Assert.Equal((ReceiptState.Queued, true, InboxHost.Dispatching), (Store()!.Outcome(op)!.Value.Receipt.State, Store()!.Outcome(op)!.Value.Receipt.Reconciling, Store()!.Outcome(op)!.Value.Receipt.Reason));
 
-    // #9043, by trigger. Unattended (Chief, Dec 15; #9049): while a session is in a turn the stop is refused, all or none, and the updater
-    // tries again; nothing is suspended or asked to end, and the turn's receipt is left as it is.
+    // #9043, unattended (Chief, Dec 15; #9049): a turn refuses the stop, all or none; nothing is suspended or ended, the receipt untouched.
     [Fact]
     public async Task An_unattended_update_refuses_while_a_session_is_in_a_turn_and_touches_no_keeper()
     {
@@ -58,8 +55,7 @@ public sealed partial class HeadlessLauncherTests
         Assert.Contains(lines, l => l.StartsWith("not stopping for the update yet: headless session", StringComparison.Ordinal));
     }
 
-    // Q2, #9043: an unattended install's bounded wait (AutoTurnWait) still refuses past its bound, as before: TurnsBusyException, every hold
-    // given back, and no keeper asked to end. Only a person's press goes on over a turn.
+    // Q2, #9043: an unattended bounded wait (AutoTurnWait) still refuses past its bound: TurnsBusyException, holds given back, none ended.
     [Fact]
     public async Task An_unattended_bounded_wait_refuses_past_its_bound_and_gives_every_hold_back()
     {
@@ -80,10 +76,8 @@ public sealed partial class HeadlessLauncherTests
         StillTheKeepersClaim(working.Op!.Value);
     }
 
-    // A person's press (owner, Dec 18) never refuses for a turn: past its bound it goes on. A keeper still in a turn outside the installation
-    // is left running and registers again with the new host. One that runs from the installation (the runtime copy was not available when
-    // it started), which the install would end, or whose program cannot be read, is suspended and asked to end over its turn, so the new host
-    // resumes its session; the turn's receipt is left as it is. The idle one is held and suspended either way.
+    // A person's press (owner, Dec 18) never refuses for a turn: past its bound a keeper in a turn outside the installation is left running;
+    // one inside it or unreadable is suspended and asked to end over its turn for the new host to resume. The idle one is suspended either way.
     [Theory]
     [InlineData(false, true)]
     [InlineData(true, true)]
@@ -111,18 +105,21 @@ public sealed partial class HeadlessLauncherTests
     }
 
     // Eng, #9043: the keeper a person's press stops over its turn (it runs from the installation) is resumed by the new host after the restart.
+    // Q2: so is one whose link is gone (the install ends it too); it is suspended but not asked to end.
     [Fact]
     public async Task A_keeper_a_persons_update_stopped_over_its_turn_is_resumed_by_the_next_host()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var old = Open();
         old.InPackage = _ => true;
-        var working = await Connected(old, "t7");
+        var (working, gone) = (await Connected(old, "t7"), await Connected(old, null));
+        gone.Channel.Closing.SetResult();
         Assert.True((await old.SuspendForUpdateAsync(await old.HoldTurnsAsync(TimeSpan.Zero, overTurns: true)))!.Complete);
         Assert.Equal(["keeper.end"], working.Channel.Sent);
-
+        Assert.Empty(gone.Channel.Sent);
         var next = Open();
-        var kept = Assert.Single(next.Suspended());
+        Assert.Equal(new[] { working.Key, gone.Key }.Order(), next.Suspended().Select(s => s.Key).Order());
+        var kept = next.Suspended().Single(s => s.Key == working.Key);
         Assert.Equal((working.Key, working.Session), (kept.Key, kept.Session));
         var resuming = next.ResumeAsync(Start(working.Key), working.Session, CancellationToken.None);
         var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
@@ -132,11 +129,10 @@ public sealed partial class HeadlessLauncherTests
         next.Committed(working.Key, working.Session);
         Assert.Null(await resuming);
         Assert.True(Store()!.Launch(working.Key)!.Registered);
-        Assert.Empty(next.Suspended());
+        Assert.Equal(gone.Key, Assert.Single(next.Suspended()).Key);
     }
-    // Review of #8396: only the host's own payload folder was looked at. What an update removes or replaces is every payload of the
-    // installation: <root>\current and all of <root>\slots, found from the host's own folder. The rest of <root> is not: the runtime
-    // copy keepers are meant to run from may be beside them under the same root. With no such layout, the host's own folder alone.
+    // Review of #8396: what an update replaces is every payload of the installation (<root>\current and all of <root>\slots), not the rest
+    // of <root>, where the runtime copy may sit. With no such layout, the host's own folder alone.
     [Theory]
     [InlineData(@"C:\apps\bridge\slots\0.1.2-a\agent-bridge-host.exe", @"C:\apps\bridge\slots\0.1.2-a", true)]   // the host's own slot
     [InlineData(@"C:\apps\bridge\slots\0.1.1-b\agent-bridge-host.exe", @"C:\apps\bridge\slots\0.1.2-a\", true)]  // an older slot

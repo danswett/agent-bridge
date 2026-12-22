@@ -532,16 +532,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     public void GiveUpResume(Guid key, string session, string reason) => GiveUpResume(key, session, reason, null);
 
-    // An app update's stop, deliveries already held: the keepers it stops are suspended and asked to end, so the update can replace the files
-    // they run from; the new host resumes their sessions. The end is sent before the stop is accepted (the host's stop closes the pipes); a
-    // keeper it does not reach stays suspended (its link broken, it reconnects, is refused stale-nonce and exits) and the stop is refused
-    // (Complete false): all of them are then resumed as after an abandoned stop. Null if busy. Which keepers, by what asked for the stop (#9043):
-    // Unattended (held null): every keeper connected now, all or none (InboxStore.SuspendAll); while a session is in a turn the stop is refused
-    // and the updater tries again (Chief, Dec 15; #9049's hold and give-back): no turn is ever cut. A keeper not connected is not suspended.
-    // A person's press (held, #8864): the keepers held as their turns ended, and any idle since. Owner, Dec 18: a press never refuses for a
-    // turn, so past its bounded wait (HoldTurnsAsync) a session still in a turn, or one that began a turn meanwhile, is left running: a keeper
-    // outside the installation outlives the host and registers again with the new one (KeeperLink); one that runs from the installation
-    // itself (or cannot be read), which the update would end, is suspended over its turn, so the new host resumes its session.
+    // An app update's stop, deliveries already held: the keepers it stops are suspended and asked to end, so the update can replace their
+    // files; the new host resumes their sessions. A keeper the end does not reach stays suspended and the stop is refused (Complete false),
+    // all then resumed as after an abandoned stop. Null if busy. Unattended (held null, #9043): every connected keeper, all or none
+    // (SuspendAll); a turn refuses the stop and the updater tries again (Chief, Dec 15). A person's press (held, #8864; owner, Dec 18) never
+    // refuses for a turn: past its bound a keeper still in a turn outside the installation is left running (it registers again with the new
+    // host); one inside it (or unreadable), and one not connected (Q2), is suspended over its turn for the new host to resume.
     public async Task<KeeperSuspension?> SuspendForUpdateAsync(TurnHold? held = null, CancellationToken ct = default)
     {
         List<KeeperHold> holds = [];
@@ -549,7 +545,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         {
             if (Existing() is not { } current) { return new([], true); }
             var keepers = Connected(current);
-            List<Guid> suspended;
+            List<Guid> suspended, unlinked = [];
             if (held is null)
             {
                 if (keepers.Count == 0) { return new([], true); }
@@ -571,6 +567,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     return null;
                 }
                 foreach (var h in holds) { keepers[h.Request] = h.Keeper; }
+                // Q2: a press goes on past keepers not exited, so a registered one not connected is suspended too (not asked to end).
+                foreach (var n in held.OverTurns ? current.NamedKeepers() : []) { if (keepers.TryAdd(n.Request, n.Keeper)) { unlinked.Add(n.Request); } }
                 suspended = [.. holds.Select(h => h.Request)];
                 var inTurn = keepers.Where(k => !suspended.Contains(k.Key)).ToList();
                 var inside = inTurn.Where(k => InPackage is not { } package || Process(k.Value) is not { } p || package(p)).ToList();
@@ -585,7 +583,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 if (suspended.Count == 0) { return new([], true); }
             }
             using var bound = new CancellationTokenSource(EndSend);
-            var sent = await Task.WhenAll(suspended.Select(request => Channels.EndAsync(request, bound.Token)
+            var sent = await Task.WhenAll(suspended.Except(unlinked).Select(request => Channels.EndAsync(request, bound.Token)
                 .ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default)));
             var missed = sent.Count(s => !s);
             var ended = suspended.Select(request => Process(keepers[request])).OfType<KeeperProcess>().ToList();
@@ -752,10 +750,8 @@ public sealed record KeeperSuspension(IReadOnlyList<KeeperProcess> Ended, bool C
 // Where a keeper's program is: in a folder an update replaces, elsewhere (the runtime copy), or not readable.
 public static class KeeperImage
 {
-    // Review of #8396: only the host's own payload folder was looked at, so a keeper running from another payload of the same
-    // installation (an older slot, or current beside a slot) was left to be ended by the update. What an update removes or replaces is
-    // the payloads: <root>\current and everything under <root>\slots, where <root> is the folder above the host's own payload. Not the
-    // whole root: the runtime copy keepers are meant to run from may itself be beside them under it. No such layout: the host's folder.
+    // Review of #8396: what an update replaces is every payload, <root>\current and all of <root>\slots (<root> above the host's own
+    // payload), not the whole root, where the runtime copy may sit. No such layout: the host's folder.
     public static IReadOnlyList<string> Payloads(string own)
     {
         own = Path.TrimEndingDirectorySeparator(Path.GetFullPath(own));
