@@ -251,7 +251,7 @@ public sealed class CopilotAcpAdapterTests
         await Handled();
         agent.Reply(set, Configs(Option("reasoning_effort", "high", "medium", "high")));
         await negotiate.WaitAsync(HangGuard);
-        Assert.Equal<string>(["turn-start", "turn-end:idle"], await Events(2)); // the event log holds the last two (capacity 2)
+        Assert.Null(adapter.Running); // the held turn ended, so later prompts are not left waiting behind it
     }
 
     // #8308 review: a request read while configuring past what may be held is answered "cancelled" there and then, never left unanswered.
