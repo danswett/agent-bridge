@@ -235,6 +235,28 @@ public sealed class OrderRoamingTests
         Assert.Equal("b|a,c", b.View());
     }
 
+    [Fact]
+    public async Task What_was_staged_before_a_restart_is_drawn_at_the_first_release()
+    {
+        Device a = new(time), b = new(time);
+        await a.Keyring(records); await b.Keyring(records); await a.Keyring(records);
+        a.Roaming.SetEnabled(true); b.Roaming.SetEnabled(true);
+        a.Connect(records); b.Connect(records);
+        await Until(() => (a.Roaming.State, b.Roaming.State) == (OrderRoamState.Synced, OrderRoamState.Synced));
+        var puts = records.OrderPuts;
+        a.Order.SetPinned(K("b"), true);
+        time.Advance(OrderRoaming.PushDelay);
+        await Until(() => records.OrderPuts == puts + 1);
+        b.Quiet = false;
+        time.Advance(OrderRoaming.PullEvery);
+        await Until(() => b.Order.SyncStore().Staged);
+        var redraws = 0;
+        var again = new OrderRoaming(b.Order, time, () => true, () => redraws++, kept: b.Kept);
+        Assert.Equal("|a,b,c", b.View());
+        again.Release();
+        Assert.Equal(("b|a,c", 1), (b.View(), redraws));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

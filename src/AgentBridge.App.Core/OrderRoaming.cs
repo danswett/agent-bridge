@@ -143,7 +143,7 @@ public sealed class OrderRoaming
     OrderFloors? floors;
     OrderSync? sync;
     int run;
-    bool starting, serving, held;
+    bool starting, serving;
     ITimer? pushTimer, pullTimer;
 
     public OrderRoaming(SessionOrder order, TimeProvider time, Func<bool> quiet, Action redraw, Action<Action>? post = null, IKeyValueStore? kept = null)
@@ -193,21 +193,21 @@ public sealed class OrderRoaming
         else if (Enabled && where is { Account: not null, Identity: not null } && !starting) { _ = Begin(); }
     }
 
-    // The list is quiet (MainViewModel's holds ended): what arrived is drawn now. held outlives a
-    // reconnect, whose new OrderSync reads the staged change as local and stages nothing.
+    // The list is quiet (MainViewModel's holds ended): what arrived is drawn now. A record staged
+    // before a reconnect or restart is drawn too: the store keeps it, whichever OrderSync wrote it.
     public void Release()
     {
-        if (!held || !quiet()) { return; }
+        if (!quiet()) { return; }
         try
         {
             if (sync?.ReleaseBatch() != true)
             {
                 var store = order.SyncStore();
+                if (!store.Staged) { return; }
                 var text = store.Read();
                 OrderRecord.ParseOrder(text);
                 store.ApplyBatch(text);
             }
-            held = false;
             redraw();
         }
         catch (Exception e) when (e is not OutOfMemoryException) { Report(OrderRoamState.NotFullySynced); }
@@ -216,7 +216,8 @@ public sealed class OrderRoaming
     // Follows the app's relay link: connected to an account, reconnecting, or signed out.
     public void Follow(RelayFleetLink link, P256KeyPair key)
     {
-        void Update() => Saw(link.State, link.Relay, link.AccountId, () => (new RelayAccountRecords(() => link.Relay), IdentityOf(link.DeviceId, key)));
+        // Each connection's records stay bound to it, so a cycle still in flight after a switch never reaches the next account.
+        void Update() => Saw(link.State, link.Relay, link.AccountId, () => { var relay = link.Relay; return (new RelayAccountRecords(() => relay), IdentityOf(link.DeviceId, key)); });
         link.Changed += () => post(Update);
         post(Update);
     }
@@ -323,11 +324,11 @@ public sealed class OrderRoaming
         public Task DeleteAsync(string key) => owner.kept.DeleteAsync(key);
 
         public string Read() => store.Read();
+        public bool Staged => store.Staged;
         public void Write(string text)
         {
             if (!Live) { throw new InvalidOperationException("ended"); }
             store.Write(text);
-            owner.held = true;
         }
         public void ApplyBatch(string text) => store.ApplyBatch(text);
     }
