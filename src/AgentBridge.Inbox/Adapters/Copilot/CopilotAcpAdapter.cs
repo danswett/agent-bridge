@@ -270,8 +270,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         {
             if (lost || sessionId is null) { return lost ? "acp:transport-closed" : "acp:not-negotiated"; }
             if (held.Count(o => o.Keeper) >= capacity) { return "backpressure:adapter-capacity"; }
-            var at = held.FindIndex(o => !o.Keeper && o.Now.Turn is null);
-            held.Insert(at < 0 ? held.Count : at, new(Guid.NewGuid(), "keeper-arm", new InboxPromptBody("", [])) { Keeper = true, Late = text });
+            // After the last keeper prompt, so ahead of all held mail, including a prompt waiting to go again after an error answer (#8305).
+            held.Insert(held.FindLastIndex(o => o.Keeper) + 1, new(Guid.NewGuid(), "keeper-arm", new InboxPromptBody("", [])) { Keeper = true, Late = text });
         }
         _ = PumpAsync();
         return null;

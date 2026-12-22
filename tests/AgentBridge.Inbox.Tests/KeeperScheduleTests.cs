@@ -285,11 +285,43 @@ public sealed class KeeperScheduleTests : IDisposable
         Assert.Empty(rig.Log);
         using var after = Open();
         var rows = after.Schedules("sess");
-        Assert.Equal<string>(["1 report 3600000", "2 tidy ", "3 later 3600000"], rows.Select(r => $"{r.RuntimeId} {r.Prompt} {r.IntervalMs}"));
-        Assert.All(rows, r => Assert.Equal((next, now.AddMinutes(-30)), (r.Epoch, r.CreatedAt)));
+        // Each is now due from where it was re-made: a one-off with the time it had left (#8305).
+        Assert.Equal<string>(["1 report 3600000", "2 tidy ", "3 later 1800000"], rows.Select(r => $"{r.RuntimeId} {r.Prompt} {r.IntervalMs}"));
+        Assert.All(rows, r => Assert.Equal((next, now.AddMinutes(-30), (DateTimeOffset?)now), (r.Epoch, r.CreatedAt, r.LastFiredAt)));
         // The same incarnation loading again (a reconnect) makes nothing twice.
         await rig.Rearm(next, now);
         Assert.Equal(3, rig.Armed.Count);
+    }
+
+    // #8305 (Rearmed): a re-armed schedule is due from where it was re-made, so a crash and reload past its old deadline fires no catch-up.
+    [Fact]
+    public async Task A_reload_after_a_rearm_is_due_from_the_rearm_not_the_old_deadline()
+    {
+        using (var s = Open()) { Assert.Null(s.RecordSchedule("sess", epoch, 1, "report", 3_600_000, true, now.AddMinutes(-30))); }
+        var next = Guid.NewGuid();
+        using (var rig = new Rig(Open))
+        {
+            await rig.Rearm(next, now);
+            rig.Schedules.Post(new("sess", next, 1, false, "report", 3_600_000, true, now));
+            await rig.Settle();
+        }
+        using var again = new Rig(Open);
+        await again.Rearm(Guid.NewGuid(), now.AddMinutes(40)); // past the old deadline (now + 30m), before the new one (now + 1h)
+        Assert.Equal<string>(["/every 1h report"], again.Armed);
+    }
+
+    // #8305 (Plan): an interval near long.MaxValue saturates when rounded, so its created notice still finds the row it re-made.
+    [Fact]
+    public async Task A_rearm_of_the_longest_interval_correlates_with_its_created_notice()
+    {
+        using (var s = Open()) { Assert.Null(s.RecordSchedule("sess", epoch, 1, "far", long.MaxValue, true, now)); }
+        var next = Guid.NewGuid();
+        using var rig = new Rig(Open);
+        await rig.Rearm(next, now);
+        rig.Schedules.Post(new("sess", next, 4, false, "far", long.MaxValue, true, now));
+        await rig.Settle();
+        using var after = Open();
+        Assert.Equal((next, 4L, (long?)long.MaxValue), after.Schedules("sess") is [var only] ? (only.Epoch, only.RuntimeId, only.IntervalMs) : default);
     }
 
     [Fact]
