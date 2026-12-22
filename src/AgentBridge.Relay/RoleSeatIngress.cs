@@ -116,7 +116,7 @@ public sealed class RoleSeatIngress
         var result = await read;
         if (result.Error is not null) { return Reply(id, result); }
         var seat = result.Seats!.FirstOrDefault(s => s.RoleId == roleId);
-        return seat is null ? Reply(id, "bad-request") : Reply(id, new TableRoleSeatStore.Result(null, seat));
+        return seat is null ? Reply(id, "bad-request") : Reply(id, new TableRoleSeatStore.Result(null, seat, Loads: result.Loads));
     }
 
     // #6865 slice 3: custody-read is any admitted device's; assign, renew and release are a host's, for a session it publishes that
@@ -184,12 +184,15 @@ public sealed class RoleSeatIngress
     };
 
     // Seat state only (roster-seats-phase1.md "Visibility"); the host device is never carried.
-    static object View(Seat seat) => new
+    // `load` (S.load, roster-seat-index.md) only where it is known: assignedSubjects from the same view; queuedMessages is not
+    // counted yet, so it is absent (unknown), never zero.
+    static object View(Seat seat, IReadOnlyDictionary<string, int?>? loads = null) => new
     {
         roleId = seat.RoleId, roleClass = seat.RoleClass, state = seat.State.ToString().ToLowerInvariant(), holderEpoch = seat.HolderEpoch,
         binding = seat.Holder is { } h
             ? (object)new { state = "active", holderSessionId = h.HolderSessionId, activationId = h.ActivationId, expiresAt = h.ExpiresAt }
             : new { state = "noHolder" },
+        load = loads?.GetValueOrDefault(seat.RoleId) is { } assigned ? new { assignedSubjects = assigned } : null,
     };
 
     static JsonElement Reply(long id, string error) => JsonSerializer.SerializeToElement(new { t = "seat-result", id, error }, Json);
@@ -197,12 +200,12 @@ public sealed class RoleSeatIngress
     static JsonElement Reply(long id, TableRoleSeatStore.Result result) => JsonSerializer.SerializeToElement(new
     {
         t = "seat-result", id, error = result.Error,
-        seat = result.Seat is { } s ? View(s) : null,
-        seats = result.Seats?.Select(View).ToArray(),
+        seat = result.Seat is { } s ? View(s, result.Loads) : null,
+        seats = result.Seats?.Select(s => View(s, result.Loads)).ToArray(),
     }, Json);
 
     // Only listed members, each once. A member name that is not valid UTF-16 (an unpaired surrogate escape) is a bad request.
-    static bool Strict(JsonElement message, string[]? allowed)
+    internal static bool Strict(JsonElement message, string[]? allowed)
     {
         try
         {
@@ -212,7 +215,7 @@ public sealed class RoleSeatIngress
         catch (InvalidOperationException) { return false; }
     }
 
-    static string? Text(JsonElement m, string name)
+    internal static string? Text(JsonElement m, string name)
     {
         if (!m.TryGetProperty(name, out var v) || v.ValueKind != JsonValueKind.String) { return null; }
         try { return v.GetString(); }
@@ -220,5 +223,5 @@ public sealed class RoleSeatIngress
     }
 
     static int? Int(JsonElement m, string name) => m.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) ? n : null;
-    static long? Long(JsonElement m, string name) => m.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : null;
+    internal static long? Long(JsonElement m, string name) => m.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : null;
 }
