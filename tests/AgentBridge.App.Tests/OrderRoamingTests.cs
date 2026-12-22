@@ -228,6 +228,33 @@ public sealed class OrderRoamingTests
         Assert.Equal("account", Assert.Throws<OrderRecordException>(() => store.Write(text)).Code);
     }
 
+    // Collapse is the device's, so a group set aside with its account keeps it; only deleting the group drops it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_collapsed_group_stays_collapsed_across_an_account_switch(bool reload)
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-collapse-" + Guid.NewGuid().ToString("N"));
+        var file = Path.Combine(folder, "order.json");
+        try
+        {
+            var o = new SessionOrder(file);
+            o.UseAccount(Account);
+            var (work, gone) = (o.Groups.Create("Work"), o.Groups.Create("Gone"));
+            o.SetGroupCollapsed(work, true);
+            o.SetGroupCollapsed(gone, true);
+            o.UseAccount("67890");
+            if (reload) { o = new SessionOrder(file); }
+            o.UseAccount(Account);
+            Assert.True(o.IsGroupCollapsed(work));
+            o.Groups.Delete(gone);
+            o.UseAccount("67890");
+            var kept = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!["collapsedGroups"]!.AsArray().Select(n => (string)n!);
+            Assert.Equal([work], kept);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
     // An order kept before roaming knew accounts may be anyone's who used this profile: it stays on this device.
     [Fact]
     public async Task An_order_kept_before_roaming_knew_accounts_is_never_uploaded_and_is_drawn_again_when_off()
@@ -297,6 +324,7 @@ public sealed class OrderRoamingTests
         Assert.True(a.HoldsKey);
         Saw(FleetState.SignedOut);
         await Until(() => !a.HoldsKey);
+        Assert.Equal(((string?)null, false, OrderRoamState.Off, (string?)null, false), (a.Roaming.Account, a.Roaming.Enabled, a.Roaming.State, a.Order.Account, a.Roaming.Running));
     }
 
     [Fact]
@@ -345,6 +373,34 @@ public sealed class OrderRoamingTests
         Assert.Equal("|a,b,c", b.View());
         again.Release();
         Assert.Equal(("b|a,c", 1), (b.View(), redraws));
+    }
+
+    // What arrived while the list was held stays staged with its account through a switch away and back, and is drawn at release.
+    [Fact]
+    public async Task What_was_staged_before_switching_away_and_back_is_drawn_at_release()
+    {
+        Device a = new(time), b = new(time);
+        await a.Keyring(records); await b.Keyring(records); await a.Keyring(records);
+        a.Roaming.SetOptedIn([Account]); b.Roaming.SetOptedIn([Account]);
+        a.Connect(records); b.Connect(records);
+        await Until(() => (a.Roaming.State, b.Roaming.State) == (OrderRoamState.Synced, OrderRoamState.Synced));
+        var puts = records.OrderPuts;
+        a.Order.SetPinned(K("b"), true);
+        time.Advance(OrderRoaming.PushDelay);
+        await Until(() => records.OrderPuts == puts + 1);
+        b.Quiet = false;
+        time.Advance(OrderRoaming.PullEvery);
+        await Until(() => b.Order.SyncStore().Staged);
+        b.Roaming.Connected(records, b.Identity, "67890");
+        Assert.Null(b.Order.Account);
+        var calls = records.Calls;
+        b.Connect(records);
+        await Until(() => records.Calls > calls && b.Roaming.State == OrderRoamState.Synced);
+        Assert.Equal("|a,b,c", b.View());
+        b.Quiet = true;
+        var redraws = b.Redraws;
+        b.Roaming.Release();
+        Assert.Equal(("b|a,c", redraws + 1), (b.View(), b.Redraws));
     }
 
     [Theory]

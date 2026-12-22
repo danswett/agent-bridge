@@ -621,7 +621,9 @@ public sealed class SessionOrder
     {
         seenDirty = false;
         Groups.Saved();
-        state.CollapsedGroups.RemoveAll(id => Groups.Items.All(g => g.Id != id));  // a deleted group takes its collapse with it
+        // A deleted group takes its collapse with it; one set aside with its account (UseAccount) keeps it.
+        state.CollapsedGroups.RemoveAll(id => Groups.Items.All(g => g.Id != id)
+            && !(state.Accounts ?? []).Values.Any(s => s.GroupRecords?.Groups is { } gs && gs.TryGetValue(id, out var r) && r is { Tombstone: false }));
         if (ownEdit) { ownEdit = false; OwnEdited?.Invoke(); }
         // A failed read left fallback state, not the person's saved order. Never overwrite it.
         if (Failure == SessionOrderFailure.LoadFailed || path is null) { return; }
