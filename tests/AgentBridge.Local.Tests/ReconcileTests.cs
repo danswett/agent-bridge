@@ -54,6 +54,10 @@ public sealed class ReconcileTests
             See(State(X, N), broken: [X]), new Step.ReturnToPrevious("the folder of 0.1.5 is missing or fails verification") },
         { "rows 13, 24: with no previous version to return to, the current folder is repaired where it stands",
             See(State(X), broken: [X]), new Step.Prepare(X) },
+        { "rows 13, 24: with no previous version, a newer pending release already prepared is tried before the repair",
+            See(State(X, null, Y), broken: [X]), new Step.Switch(P, Y, HostOnX) },
+        { "rows 13, 24: a held newer release does not stand in for the repair",
+            See(Failed(State(X, null, Y), Y, 3), broken: [X]), new Step.Prepare(X) },
         { "row 25: a previous version that does not verify either is not returned to",
             See(State(X, N), broken: [X, N]), new Step.Prepare(X) },
         { "rows 34, 36: a current version that failed its proof three times is left for the previous one",
@@ -141,7 +145,18 @@ public sealed class ReconcileTests
     [Fact]
     public void Returning_to_previous_keeps_what_was_current_named_and_changes_nothing_without_a_previous()
     {
-        Assert.Equal(State(N, null, X), Reconcile.Returned(State(X, N, Y)));
+        Assert.Equal(State(N, null, X), Reconcile.Returned(State(X, N, Old)));
+        Assert.Equal(State(N, null, X), Reconcile.Returned(State(X, N)));
+        // A newer pending release is the update target and is kept, so an offline machine still goes forward to it.
+        Assert.Equal(State(N, null, Y), Reconcile.Returned(State(X, N, Y)));
+        Assert.Equal(new Step.Switch(P, Y, HostOnN), Reconcile.Next(See(Failed(Reconcile.Returned(State(X, N, Y)), X, 3), hosts: [HostOnN])));
         Assert.Equal(State(X), Reconcile.Returned(State(X)));
+    }
+
+    [Fact]
+    public void A_host_is_found_by_its_profile_name_as_the_platform_compares_it()
+    {
+        var host = On(N, "Default");
+        Assert.Equal(new Step.Switch(P, X, OperatingSystem.IsWindows() ? host : null), Reconcile.Next(See(State(X, N), hosts: [host])));
     }
 }

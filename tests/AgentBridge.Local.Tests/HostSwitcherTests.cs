@@ -150,6 +150,33 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void A_failed_proof_whose_previous_version_cannot_be_started_again_is_unfinished_not_returned()
+    {
+        var old = machine.Run(P, N);
+        machine.ExitsAtStart.Add("0.1.5");
+        machine.CannotStart.Add("0.1.4");
+        var outcome = Switch(old);
+        Assert.Equal(SwitchResult.Unfinished, outcome.Result);
+        Assert.Equal("could not switch to 0.1.5: its host exited before it proved itself. 0.1.4 could not be started again either; "
+            + "the next look starts it (failed proof 1 of 3)", outcome.Said);
+        Assert.Empty(machine.AliveNow);
+        Assert.Equal(1, machine.Record.FailedProofsOf("0.1.5", machine.Time.GetUtcNow()));
+    }
+
+    [Fact]
+    public void A_failed_proof_that_cannot_be_counted_is_unfinished_and_leaves_the_record_as_it_was()
+    {
+        var old = machine.Run(P, N);
+        machine.ProofOf["0.1.5"] = _ => { machine.RecordCannotBeWritten = true; return Task.FromResult<Proof?>(null); };
+        var outcome = Switch(old);
+        Assert.Equal(SwitchResult.Unfinished, outcome.Result);
+        Assert.EndsWith("the failed proof could not be counted, so the next look tries again", outcome.Said);
+        Assert.Equal(N, Assert.Single(machine.AliveNow).Version);
+        Assert.Equal(0, outcome.State.FailedProofsOf("0.1.5", machine.Time.GetUtcNow()));
+        Assert.Equal(machine.Record, outcome.State);
+    }
+
+    [Fact]
     public void A_record_that_cannot_be_written_stops_the_switch_before_any_host_is_touched()
     {
         var old = machine.Run(P, N);
