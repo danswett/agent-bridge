@@ -96,6 +96,7 @@ internal sealed partial class DeliveryLaneScheduler
                     fences.Remove((session, header.Id));
                 }
                 parked.Remove(session);
+                boxHeld.Remove(session); // the park got through, so the box let it go: a draft from now on starts its own stretch (#7294 review)
             }
             Reoffer(session, redeliver);
             return LaneResult.HandedOff;

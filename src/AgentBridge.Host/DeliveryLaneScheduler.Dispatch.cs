@@ -317,7 +317,7 @@ internal sealed partial class DeliveryLaneScheduler
         lanes.Urgent.RemoveAll(i => i.Header.Id == id);
         lanes.Queueable.RemoveAll(i => i.Header.Id == id);
         oversize.Remove(id);
-        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); boxHeld.Remove(session); }
+        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); if (!Parks(session)) { boxHeld.Remove(session); } }
     }
 
     // Damage or a held UUID refuses admission: the item leaves the lane unwritten, nothing latches, and Query (even after a repair) says mailbox-damaged.
@@ -437,7 +437,7 @@ internal sealed partial class DeliveryLaneScheduler
                         lanes.Urgent.RemoveAll(pending => settled.Contains(pending.Header.Id));
                         lanes.Queueable.RemoveAll(pending => settled.Contains(pending.Header.Id));
                         // A drained lane ends any parked episode, as RemoveItem does (#6335 review).
-                        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); boxHeld.Remove(session); }
+                        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); if (!Parks(session)) { boxHeld.Remove(session); } }
                     }
                     NoteReadiness(session, (null, null), ready: true);
                     return LaneResult.Waiting;

@@ -23,7 +23,8 @@ internal sealed partial class DeliveryLaneScheduler
     // Called under sync; diagnostics consume the shared verdict, never infer composer contents.
     void NoteReadiness(string session, (bool? Idle, bool? Empty) box, bool ready)
     {
-        if (ready) { boxHeld.Remove(session); }
+        // A synthetic ready (no reading) ends a stuck stretch only when no parked send waits behind the box (#7294 review).
+        if (ready && (box != (null, null) || !Parks(session))) { boxHeld.Remove(session); }
         if (!deferrals.TryGetValue(session, out var state))
         { if (ready) { return; } deferrals[session] = state = new(); }
         // A real ready reading saw the box empty, so a draft error goes, parked or not; a synthetic one (no reading) keeps it (#6806).
@@ -54,6 +55,7 @@ internal sealed partial class DeliveryLaneScheduler
     // look has seen holding text at a prompt since StuckAfter ago, however far apart the looks, are logged once and flagged to the Chief
     // (retried until the per-session FlagEvery throttle takes it). A busy turn or an empty box ends the stretch. Under sync.
     readonly Dictionary<string, (DateTimeOffset Since, bool Logged, bool Flagged)> boxHeld = new(StringComparer.Ordinal);
+    bool Parks(string session) => parked.TryGetValue(session, out var park) && park.Sent.Length > 0;
     void WatchBox(string session, (bool? Idle, bool? Empty) box, string why)
     {
         var count = (sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Count + lanes.Queueable.Count : 0)
