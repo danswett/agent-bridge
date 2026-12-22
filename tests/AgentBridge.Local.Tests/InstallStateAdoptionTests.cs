@@ -149,16 +149,17 @@ public sealed class InstallStateAdoptionTests : IDisposable
     [Fact]
     public void A_listing_cut_short_still_finds_the_running_folder_and_says_it_was_cut()
     {
-        // #8514 review: names past the listing's bound are never read, so the running folder is looked at by name.
+        // #8514 review: names past the listing's bound are never read, so the running folder is looked at by name. With no
+        // name listed at all (the order a listing comes in is the file system's), only that look can find it.
         for (var i = 1; i <= 12; i++) { Folder(Ref($"0.0.{i}", 'a'), verified: false); }
         var running = Ref("8.0.0", 'b');
         Folder(running);
-        var adopted = InstallStateFile.Adopt(root, running.Folder, out var why, listed: 4);
+        var adopted = InstallStateFile.Adopt(root, running.Folder, out var why, listed: 0);
         Assert.Equal(running, adopted?.Current);
-        Assert.Equal("more than 4 names in slots; the rest were not looked at", why);
+        Assert.Equal("more than 0 names in slots; the rest were not looked at", why);
         // With no host seen, nothing verified was read: no answer, and the reason is given.
-        Assert.Null(InstallStateFile.Adopt(root, null, out why, listed: 4));
-        Assert.Equal("more than 4 names in slots; the rest were not looked at", why);
+        Assert.Null(InstallStateFile.Adopt(root, null, out why, listed: 0));
+        Assert.Equal("more than 0 names in slots; the rest were not looked at", why);
     }
 
     [Fact]
