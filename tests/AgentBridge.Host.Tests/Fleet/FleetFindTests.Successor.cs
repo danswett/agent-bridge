@@ -75,6 +75,34 @@ public sealed partial class FleetFindTests
         Assert.Equal(("found", S(8)), (Text(eight, "result"), Text(eight.GetProperty("session"), "sessionId")));
     }
 
+    // #8610 review: with X and Y gone, Z's chain [Y, X] must not hide W, which an older host published with replaces Y only:
+    // Y forked, so X is ambiguous as it is hop by hop. A row descending from Z through Y is Z's line, not a fork.
+    [Fact]
+    public async Task Follow_successor_sees_a_fork_at_an_id_a_compressed_chain_skips()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var fork = await Follow(Op(On(Row(Z, "idle", Y, Y, X), Row(W, "idle", Y))), X);
+        Assert.Equal("ambiguous", Text(fork, "result"));
+        Assert.Equal([Z, W], fork.GetProperty("candidates").EnumerateArray().Select(c => Text(c, "sessionId")!).Order(StringComparer.Ordinal));
+        var line = await Follow(Op(On(Row(Z, "ended", Y, Y, X), Row(W, "idle", Z, Z, Y))), X);
+        Assert.Equal(("found", W), (Text(line, "result"), Text(line.GetProperty("session"), "sessionId")));
+    }
+
+    // #8610 review: the cycle check visits each row and edge once; peeling one leaf per pass made a long chain quadratic.
+    [Fact]
+    public void The_lineage_cycle_check_is_linear_in_a_long_chain()
+    {
+        static string S(int n) => $"{n:x8}-0000-4000-8000-000000000000";
+        var rows = Enumerable.Range(1, 30_000).Select(n => (S(n), (IReadOnlyList<string>)(n == 1 ? [X] : [S(n - 1), X]))).ToList();
+        var ids = rows.Select(r => r.Item1).ToHashSet(StringComparer.Ordinal);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        Assert.False(FleetList.LineagesCycle(rows, ids));
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(3), $"took {clock.Elapsed}");
+        rows.Add((X, (IReadOnlyList<string>)[S(30_000)]));
+        ids.Add(X);
+        Assert.True(FleetList.LineagesCycle(rows, ids));
+    }
+
     // #8610 review: a published chain that fails validation must not leave its replaces standing as a one-hop lineage.
     [Fact]
     public void A_row_whose_chain_is_invalid_succeeds_nothing()

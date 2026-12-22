@@ -793,7 +793,20 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 return new { result = "ambiguous", fleetScope = snapshot.FleetScope, candidates = next.Select(r => Candidate(r.Machine, r.Session)).ToList() };
             }
             var id = next[0].Id!;
-            hops += next[0].Session.Lineage.ToList().IndexOf(from) + 1;
+            var lineage = next[0].Session.Lineage;
+            var distance = lineage.ToList().IndexOf(from);
+            var skipped = lineage.Take(distance).ToHashSet(StringComparer.Ordinal);
+            // A compressed chain must not hide a fork at an id it skips: a row on another line that succeeds one of them
+            // (an older host's single replaces, or a failed lineage read) competes with this row, as it would hop by hop.
+            var rivals = covering.SelectMany(x => x.Sessions.Where(s => !FleetSessionMatch.IsStale(s) && s.Lineage.Any(skipped.Contains))
+                .Select(s => (Machine: x, Session: s, Id: FleetSessionId.ForNode(s.SessionId, s.Node))))
+                .Where(r => r.Id is not null && r.Id != id && !lineage.Contains(r.Id) && !r.Session.Lineage.Contains(id)).ToList();
+            if (rivals.Count > 0)
+            {
+                outcome = "ambiguous";
+                return new { result = "ambiguous", fleetScope = snapshot.FleetScope, candidates = next.Concat(rivals).Select(r => Candidate(r.Machine, r.Session)).ToList() };
+            }
+            hops += distance + 1;
             if (hops > MaxSuccessorHops || !visited.Add(id)) { return answer; }
             var hit = FindExact(snapshot, id, machine, now, out var reached);
             if (reached == "notFound") { from = id; continue; }
@@ -807,7 +820,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     }
 
     // True when the candidates' lineages, restricted to the candidates themselves, contain a cycle (including a row naming itself).
-    static bool LineagesCycle(IEnumerable<(string Id, IReadOnlyList<string> Lineage)> rows, HashSet<string> ids)
+    // Kahn's traversal from the queue of rows naming no other candidate: each row and lineage edge is visited once.
+    internal static bool LineagesCycle(IEnumerable<(string Id, IReadOnlyList<string> Lineage)> rows, HashSet<string> ids)
     {
         var edges = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         foreach (var (id, lineage) in rows)
@@ -815,13 +829,28 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             if (!edges.TryGetValue(id, out var set)) { edges[id] = set = new(StringComparer.Ordinal); }
             set.UnionWith(lineage.Where(ids.Contains));
         }
-        while (edges.Count > 0)
+        var waiting = new Dictionary<string, int>(StringComparer.Ordinal);
+        var named = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        foreach (var (id, older) in edges)
         {
-            var leaves = edges.Where(e => !e.Value.Any(edges.ContainsKey)).Select(e => e.Key).ToList();
-            if (leaves.Count == 0) { return true; }
-            foreach (var leaf in leaves) { edges.Remove(leaf); }
+            var count = 0;
+            foreach (var o in older.Where(edges.ContainsKey))
+            {
+                count++;
+                if (!named.TryGetValue(o, out var by)) { named[o] = by = []; }
+                by.Add(id);
+            }
+            waiting[id] = count;
         }
-        return false;
+        var ready = new Queue<string>(waiting.Where(w => w.Value == 0).Select(w => w.Key));
+        var done = 0;
+        while (ready.TryDequeue(out var leaf))
+        {
+            done++;
+            if (!named.TryGetValue(leaf, out var by)) { continue; }
+            foreach (var newer in by) { if (--waiting[newer] == 0) { ready.Enqueue(newer); } }
+        }
+        return done < edges.Count;
     }
 
     // Slice D: the lineage one trusted live row shows for this exact id, which a launch replacing it records after it; empty when unsure.
