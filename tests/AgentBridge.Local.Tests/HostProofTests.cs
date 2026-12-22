@@ -112,6 +112,13 @@ public sealed class HostProofTests : IDisposable
     {
         Assert.True(InstallStateFile.WriteProof(root, Said(unresolved: [.. Enumerable.Range(0, 500).Select(i => $"session {i}")])));
         Assert.Equal(HostProof.MostUnresolved, InstallStateFile.ReadProof(root, Seen())!.Unresolved.Count);
+        // Entries past the caps are dropped before writing, so diagnostics a reader would discard never suppress the proof.
+        Assert.True(InstallStateFile.WriteProof(root, Said(
+            unresolved: [.. Enumerable.Range(0, 500).Select(i => $"session {i}: " + new string('d', 150))],
+            cut: [.. Enumerable.Range(0, 500).Select(i => new CutSend(i, [new string('s', 100)], DateTimeOffset.UnixEpoch))])));
+        var capped = InstallStateFile.ReadProof(root, Seen())!;
+        Assert.Equal((HostProof.MostUnresolved, HostProof.MostUnresolved), (capped.Unresolved.Count, capped.CutSends.Count));
+        Assert.StartsWith("session 0:", capped.Unresolved[0]);
         // Larger than a report may be: not written, and the last one stands.
         Assert.False(InstallStateFile.WriteProof(root, Said(unresolved: [new string('x', InstallStateFile.Limit)]) with { Pid = 1 }));
         Assert.Equal(4120, InstallStateFile.ReadProof(root, Seen())!.Pid);

@@ -56,7 +56,12 @@ public static partial class InstallStateFile
         try
         {
             if (Linked(path)) { return false; }
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(proof, ProtocolJson.Options);
+            // Capped as a read caps them, so entries a reader would discard cannot push a serving host past Limit.
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(proof with
+            {
+                Unresolved = [.. proof.Unresolved.Take(HostProof.MostUnresolved)],
+                CutSends = [.. proof.CutSends.Take(HostProof.MostUnresolved)],
+            }, ProtocolJson.Options);
             if (bytes.Length > Limit) { return false; }
             using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { file.Write(bytes); }
             File.Move(staging, path, overwrite: true);
