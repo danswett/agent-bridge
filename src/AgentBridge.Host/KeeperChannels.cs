@@ -43,7 +43,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     {
         // A null turn and since may be written or left out (the writer may omit nulls); nothing else is taken. Other fields, which a newer keeper
         // may add, are ignored, not refused (#8600), so this host still takes a newer keeper's turn. oldest {op, since} is the oldest op waiting
-        // behind the turn (#8600), absent or null when none.
+        // behind the turn (#8600), absent when none: the writer leaves it out, so a null oldest or an empty-GUID op is refused (#9334).
         JsonElement t = default, s = default, e = default, o = default;
         Guid epoch = default, oldest = default;
         DateTimeOffset queued = default;
@@ -58,9 +58,10 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
             || s.ValueKind == JsonValueKind.String && !DateTimeOffset.TryParseExact(s.GetString(), "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
             || data.TryGetProperty("epoch", out e) && e.ValueKind is not JsonValueKind.Null
                 && (e.ValueKind != JsonValueKind.String || !Guid.TryParseExact(e.GetString(), "D", out epoch) || epoch == Guid.Empty)
-            || data.TryGetProperty("oldest", out o) && o.ValueKind is not JsonValueKind.Null
+            || data.TryGetProperty("oldest", out o)
                 && (o.ValueKind != JsonValueKind.Object
                     || !o.TryGetProperty("op", out var op) || op.ValueKind != JsonValueKind.String || !Guid.TryParseExact(op.GetString(), "D", out oldest)
+                    || oldest == Guid.Empty
                     || !o.TryGetProperty("since", out var q) || q.ValueKind != JsonValueKind.String
                     || !DateTimeOffset.TryParseExact(q.GetString(), "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out queued)))
         {

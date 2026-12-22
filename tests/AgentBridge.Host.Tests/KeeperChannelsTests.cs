@@ -156,6 +156,9 @@ public sealed class KeeperChannelsTests
         Assert.Equal("bad-argument", Reason(channels.Report(keeper, With(new { op = "op-1", since = "2026-12-16T17:00:00.0000000+00:00" }), now)));
         Assert.Equal("bad-argument", Reason(channels.Report(keeper, With(new { op = op.ToString("D"), since = "an hour ago" }), now)));
         Assert.Equal("bad-argument", Reason(channels.Report(keeper, With(7), now)));
+        // #9334: the empty GUID names no op, as for epoch, and the writer leaves oldest out when there is none, so a null oldest is malformed.
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, With(new { op = Guid.Empty.ToString("D"), since = "2026-12-16T17:00:00.0000000+00:00" }), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, With(null!), now)));
         Assert.Null(channels.TurnOf(Session, now));
         Assert.Equal("reported", Result(channels.Report(keeper, With(new { op = op.ToString("D"), since = "2026-12-16T17:00:00.0000000+00:00" }), now)));
         Assert.Equal((op, DateTimeOffset.Parse("2026-12-16T17:00:00Z")), channels.TurnOf(Session, now)?.Turn.Oldest);
