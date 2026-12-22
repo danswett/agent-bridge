@@ -181,6 +181,20 @@ public sealed class ClaudeClientTests
         await client.SendUserAsync(A, Session, "still open", "later", default).WaitAsync(Within);
         Assert.Contains("still open", await fake.Next());
     }
+    [Fact] // #8377 review: a write its caller waited on that fails may have left part of a line, so a write queued behind it writes nothing.
+    public async Task A_failed_write_closes_the_client_and_a_write_queued_behind_it_writes_nothing()
+    {
+        var hold = new TaskCompletionSource();
+        fake.Hold = hold.Task;
+        var first = client.RequestAsync(new("interrupt"), ClaudeJson.Default.ClaudeInterrupt, default);
+        await fake.Reached.Task.WaitAsync(Within);
+        var queued = client.SendUserAsync(A, Session, "behind", "later", default);
+        fake.Hold = null;
+        hold.TrySetException(new IOException("the pipe broke part-way"));
+        await Assert.ThrowsAsync<IOException>(() => first.WaitAsync(Within));
+        await Assert.ThrowsAsync<ClaudeClosedException>(() => queued.WaitAsync(Within));
+        Assert.True(await fake.Silent());
+    }
     [Fact]
     public async Task A_closed_stream_ends_the_read_and_fails_what_is_pending_and_every_later_write()
     {

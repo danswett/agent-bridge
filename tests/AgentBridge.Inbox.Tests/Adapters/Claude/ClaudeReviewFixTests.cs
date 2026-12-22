@@ -209,6 +209,28 @@ public sealed class ClaudeReviewFixTests
         Assert.DoesNotContain(claude.Written, l => l.Contains("after"));
     }
 
+    [Theory] // #8377 review: a send whose write began and blocks when the stream closes is unknown at once, not left waiting for evidence;
+    // and its write failing after that says "unknown" no second time.
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_send_whose_write_began_and_blocks_is_unknown_when_the_stream_closes_and_unknown_is_said_once(bool writeFails)
+    {
+        await InATurn(adapter, claude);
+        var hold = new TaskCompletionSource();
+        claude.Hold = hold.Task;
+        var mail = Mail("blocked");
+        var send = adapter.SendAsync(mail, default);
+        await claude.Reached.Task.WaitAsync(Within);
+        claude.Close();
+        var result = await send.WaitAsync(Within);
+        Assert.Equal(Outcome.Unknown, result.Outcome);
+        Assert.NotEqual(Outcome.Evidence, (await adapter.QueryOutcomeAsync(mail.Fields.OperationId, default).WaitAsync(Within)).Outcome);
+        claude.Hold = null;
+        if (writeFails) { hold.TrySetException(new IOException("the pipe broke part-way")); } else { hold.TrySetResult(); }
+        await Task.Delay(100);
+        Assert.Single(await Events(), e => e.Kind == "unknown");
+    }
+
     [Fact] // #8377 review: a send that waited behind that held write was never written, so it is refused with no effect, not unknown.
     public async Task A_send_waiting_behind_a_held_write_that_fails_is_refused_with_no_effect()
     {
