@@ -245,6 +245,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         public DateTimeOffset? Queued;
         public DateTimeOffset? SentAt;
         public IReadOnlyList<WatchNotice>? Watch;
+        // A held-mail notice's turns: merged into a newer notice that replaces it, and checked again as it goes.
+        public IReadOnlyList<HeldMailNotice.Due>? Held;
     }
 
     // Whether a device has the app on screen now, subscribed to this host (SessionService.Watching).
@@ -256,6 +258,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     // The folder-trust questions launched agents wait on now (LaunchService.TrustQuestions): host-local, they belong to pending launches and
     // have no session. Null when this host cannot launch.
     public Func<IReadOnlyList<TrustQuestion>>? TrustQuestions { get; set; }
+    // Whether a turn a held-mail notice names still holds mail (HeldMailNotice.Holds); null keeps every turn.
+    public Func<string, string, bool>? StillHeld { get; set; }
 
     public PushNotifier(ISessionSource source, MachineInfo machine, PushStore store, PushOptions? options = null, Action<string>? log = null, TimeProvider? time = null,
         RemoteAuthorization? trust = null)
@@ -362,13 +366,18 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
 
     public void NotifyWatch(string title, string body, IReadOnlyList<WatchNotice>? notices = null) => NotifyNeedsYou(WatchKey, title, body, notices);
 
-    // FABLE-TURNS-REVIEW step 2 (HeldMailNotice): urgent mail held behind a headless turn past ten minutes, in the watch digest's class and
-    // kind but its own slot, so neither replaces the other.
+    // FABLE-TURNS-REVIEW step 2 (HeldMailNotice): mail held behind a headless turn past ten minutes, in the watch digest's class and
+    // kind but its own slot, so neither replaces the other. A newer notice takes in the turns of one still waiting for that device, so a
+    // turn is never lost by the replacement.
     public const string HeldKey = "~held";
 
-    public void NotifyHeld(string title, string body) => NotifyNeedsYou(HeldKey, title, body, null);
+    public void NotifyHeld(IReadOnlyList<HeldMailNotice.Due> due)
+    {
+        var (title, body) = HeldMailNotice.Compose(due);
+        NotifyNeedsYou(HeldKey, title, body, null, due);
+    }
 
-    void NotifyNeedsYou(string key, string title, string body, IReadOnlyList<WatchNotice>? notices)
+    void NotifyNeedsYou(string key, string title, string body, IReadOnlyList<WatchNotice>? notices, IReadOnlyList<HeldMailNotice.Due>? held = null)
     {
         lock (gate)
         {
@@ -376,14 +385,22 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             foreach (var sub in store.All)
             {
                 if (!MayNotify(sub) || !sub.Wants(NoticeKind.Question, key)) { continue; }
+                var (t, b, h) = (title, body, held?.ToArray());
+                if (h is not null && outbox.FirstOrDefault(o => o.Device == sub.Device && o.Session == key)?.Held is { } waiting)
+                {
+                    // Urgent first: a turn named urgent by either stays urgent.
+                    h = [.. waiting.Concat(h).GroupBy(d => (d.Session, d.Turn)).Select(g => g.First() with { Urgent = g.Any(d => d.Urgent) })];
+                    (t, b) = HeldMailNotice.Compose(h);
+                }
                 outbox.RemoveAll(o => o.Device == sub.Device && o.Session == key);
                 outbox.Add(new Outgoing
                 {
                     Device = sub.Device,
                     Session = key,
                     Kind = NoticeKind.Question,
-                    Plain = WatchMessage(sub, key, title, body, now),
+                    Plain = WatchMessage(sub, key, t, b, now),
                     Watch = notices?.ToArray(),
+                    Held = h,
                     Ttl = (int)options.QuestionTtl.TotalSeconds,
                     Urgency = "high",
                     Topic = PushNotice.Topic(machine.Id, key),
@@ -407,6 +424,20 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             Data = new PushNoticeData { Kind = NoticeKind.Question, Machine = machine.Id, Session = "", Class = NotificationClass.NeedsYou, At = at },
         },
     }));
+
+    bool RefreshHeld(Outgoing outgoing, PushSubscriber sub)
+    {
+        if (outgoing.Held is not { } held || StillHeld is not { } still) { return true; }
+        var current = held.Where(d => still(d.Session, d.Turn)).ToArray();
+        if (current.Length == 0) { return false; }
+        if (current.Length < held.Count)
+        {
+            var (title, body) = HeldMailNotice.Compose(current);
+            outgoing.Held = current;
+            outgoing.Plain = WatchMessage(sub, HeldKey, title, body, outgoing.Created);
+        }
+        return true;
+    }
 
     bool RefreshWatch(Outgoing outgoing, PushSubscriber sub)
     {
@@ -792,6 +823,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 if (!MayNotify(found) || ready.Grant != found.Grant) { Dropped(ready, "not-allowed", now); ready.Settled?.TrySetResult(); continue; }
                 // A disconnected relay, rate limit or retry can outlive a prompt, even on a quiet watch pass.
                 if (!RefreshWatch(ready, found)) { Dropped(ready, "watch-moved-on", now); continue; }
+                // Likewise a held-mail notice can outlive the turns it names.
+                if (!RefreshHeld(ready, found)) { Dropped(ready, "held-moved-on", now); continue; }
                 (next, sub, via) = (ready, found, s);
             }
             PushResult result;

@@ -7,11 +7,11 @@ namespace AgentBridge.Host.Tests;
 public class HeldMailNoticeTests
 {
     static readonly DateTimeOffset T0 = new(2026, 12, 16, 18, 0, 0, TimeSpan.Zero);
-    readonly List<(string Session, KeeperTurn Turn)> open = [];
+    readonly List<(string Session, KeeperTurn? Turn)> open = [];
     readonly List<(string Title, string Body)> told = [];
     readonly HeldMailNotice notice;
 
-    public HeldMailNoticeTests() => notice = new(() => open, (title, body) => told.Add((title, body)), _ => { });
+    public HeldMailNoticeTests() => notice = new(() => open, due => told.Add(HeldMailNotice.Compose(due)), _ => { });
 
     static KeeperTurn Turn(string id, int held, int urgent) => new(id, T0.AddMinutes(-30), held, urgent);
 
@@ -90,5 +90,45 @@ public class HeldMailNoticeTests
         notice.Pass(T0);
         notice.Pass(T0.AddMinutes(10));
         Assert.Equal(("Urgent mail is held behind 2 turns", "Held over 10 min: aaaa, bbbb"), Assert.Single(told));
+    }
+    // A keeper that disconnects for a pass reports nothing: the turn is not forgotten, so it is not told again when it reconnects.
+    [Fact]
+    public void An_unknown_report_keeps_what_the_phone_was_told_and_restarts_the_times()
+    {
+        open.Add(("s1", Turn("t1", 1, 0)));
+        notice.Pass(T0);
+        notice.Pass(T0.AddMinutes(10));
+        Assert.Single(told);
+
+        open[0] = ("s1", null);
+        notice.Pass(T0.AddMinutes(11));
+        Assert.True(notice.Holds("s1", "t1"));
+        open[0] = ("s1", Turn("t1", 1, 0));
+        notice.Pass(T0.AddMinutes(12));
+        notice.Pass(T0.AddMinutes(40));
+        Assert.Single(told);
+
+        // Urgent mail seen after the gap is timed from when it was seen, not from before the gap.
+        open[0] = ("s1", null);
+        notice.Pass(T0.AddMinutes(41));
+        open[0] = ("s1", Turn("t1", 2, 1));
+        notice.Pass(T0.AddMinutes(42));
+        notice.Pass(T0.AddMinutes(51));
+        Assert.Single(told);
+        notice.Pass(T0.AddMinutes(52));
+        Assert.Equal(("Urgent mail is held behind a turn", "Held over 10 min: s1"), told[1]);
+    }
+
+    [Fact]
+    public void A_session_gone_from_the_reports_or_a_turn_with_no_mail_is_forgotten()
+    {
+        open.Add(("s1", Turn("t1", 1, 0)));
+        open.Add(("s2", Turn("t2", 1, 0)));
+        notice.Pass(T0);
+        open.RemoveAt(0);
+        open[0] = ("s2", Turn("t2", 0, 0));
+        notice.Pass(T0.AddMinutes(1));
+        Assert.False(notice.Holds("s1", "t1"));
+        Assert.False(notice.Holds("s2", "t2"));
     }
 }
