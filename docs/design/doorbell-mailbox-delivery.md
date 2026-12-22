@@ -659,7 +659,11 @@ principal, so it has no chain or provenance to carry, and the op carries no text
   was offered, refused or failed. The lane looks at least every `Reprobe` or `Refile` while it holds.
   When several holds are due, the one whose last offered flag is oldest goes first (one never offered
   first of all), so a receiver's hourly cap rotates through them: with 21 continuously stuck sessions,
-  the one left `limited` this hour is first the next, and none waits more than two hours.
+  the one left `limited` this hour is first the next, and none waits more than two hours, provided each
+  try reaches the receiver and is not refused `busy` (another flag's reads in flight, below). A `busy` or
+  unreachable try is not offered and, having counted against the per-session cap, waits for the next
+  `FlagEvery` like any other, so under contention or slow seat reads the wait is two hours plus one
+  `FlagEvery` per such try: the rotation bounds how often a hold is passed over, not the receiver's availability.
 - **The op.** `agent.mailbox.flag`, host role only (RemoteAuthorization), one hop, never forwarded.
   Its data is fixed: `{ "v": 1, "session", "reason", "held", "since", "chief", "roleId", "epoch" }`.
   `session` is the stuck session's full id, `reason` is one of `reader-unproven`, `probe-unfit`,
@@ -701,7 +705,7 @@ principal, so it has no chain or provenance to carry, and the op carries no text
   sender: seat resolution, a local holder by seat, the retry, the peer send and its log lines. Its
   tests cover no `chiefRole`, no holder, a local holder found only through its claimed seat, and a
   refused flag tried again after `FlagEvery` while the hold stands, but not before, 21 stuck sessions
-  each flagged within two hours under the receiver's cap, and relay off sending nothing to another host
+  each flagged within two hours under the receiver's cap with no try refused `busy`, and relay off sending nothing to another host
   while a local holder is still offered. Each slice stays
   under the size cap. Both need #7243 and the production role seats.
 
