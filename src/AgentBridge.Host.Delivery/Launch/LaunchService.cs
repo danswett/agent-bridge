@@ -128,6 +128,8 @@ public sealed class LaunchServiceOptions
     public IHeadlessLauncher? Headless { get; init; }
     // The person's agents.headless.copilot, read fresh: launch.options offers the Headless tick only while it is on and Headless is Composed.
     public Func<bool>? HeadlessOn { get; init; }
+    // L1b: the person's agents.headless.forms, read fresh: launch.options says headlessForms false beside an offered Headless tick while it is off.
+    public Func<bool>? HeadlessFormsOn { get; init; }
     // L5 (inbox-contract §6): whether a session's input is its inbox. Such a session is never resumed into a console: that process would be
     // typed into (folder trust, sizing) and would run beside its keeper. Null: no session is inbox-owned.
     public IInputOwnership? InputOwnership { get; init; }
@@ -591,6 +593,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
         var defaultAgent = Config.DefaultAgent != "auto" && executables.ContainsKey(Config.DefaultAgent) ? Config.DefaultAgent : agents.FirstOrDefault()?.Id;
         var defaultWorkspace = workspaces.FirstOrDefault(w => w.Label == Config.DefaultWorkspace)?.Label ?? workspaces.FirstOrDefault()?.Label;
+        var headlessOffered = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true && options.Headless.Admits() is null;
         var result = new LaunchOptions
         {
             Agents = agents,
@@ -600,7 +603,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Busy = BusyReason(status: true),
             AgentLaunch = options.AgentLaunchOn?.Invoke() == true ? true : null,
             // Only while a launch would be admitted now: a full headless store hides the app's and phone's Headless box (#7634).
-            Headless = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true && options.Headless.Admits() is null ? true : null,
+            Headless = headlessOffered ? true : null,
+            HeadlessForms = headlessOffered && options.HeadlessFormsOn?.Invoke() == false ? false : null,
             Trust = TrustQuestions() is { Count: > 0 } trust ? trust : null,
             ResumableIncomplete = omitted is { Count: >= 1 } ? new ResumableIncomplete(omitted.Count, omitted.Reason) : null,
         };

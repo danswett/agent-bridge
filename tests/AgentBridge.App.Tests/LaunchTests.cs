@@ -156,6 +156,32 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Null(launch.Settings().Headless);
     }
 
+    // L1b: while the person's agents.headless.forms is off, the host says headlessForms false; the form says so beside a ticked Headless tick,
+    // since such a session's forms are cancelled. Unticked, or a console launch, the hint hides; forms on (absent) shows none.
+    [Fact]
+    public async Task A_ticked_headless_tick_says_forms_are_off_while_the_host_says_so()
+    {
+        options = options with { Headless = true, Workspaces = [new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll); });
+        Assert.True(launch.ShowHeadless);
+        Assert.False(launch.ShowFormsOff);
+
+        options = options with { HeadlessForms = false };
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll); });
+        Assert.True(launch.ShowFormsOff);
+        var changed = new List<string?>();
+        launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        ui.Post(() => launch.Headless = false);
+        Assert.False(launch.ShowFormsOff);
+        Assert.Contains(nameof(launch.ShowFormsOff), changed);
+        ui.Post(() => launch.Headless = true);
+        Assert.True(launch.ShowFormsOff);
+        ui.Post(() => launch.Agent = Pick(launch.Agents, "codex"));
+        Assert.False(launch.ShowFormsOff);
+    }
+
     // #8558: a headless session cannot answer permission prompts yet, so the host refuses a headless Ask launch (#8539). With Ask picked the
     // tick hides, says it needs Allow all, and nothing headless is sent; Allow all shows it again, ticked.
     [Fact]

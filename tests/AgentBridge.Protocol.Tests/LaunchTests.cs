@@ -160,6 +160,32 @@ public class LaunchTests
         Assert.Equal(new ResumableIncomplete(2, "deadline"), read.ResumableIncomplete);
     }
 
+    // L1b contract (Eng R5): headlessForms is additive and optional. Absent it is not written and reads as null (on); present it round-trips;
+    // a client built before it, reading the same answer, ignores it and keeps the rest.
+    [Fact]
+    public void Headless_forms_is_additive_absent_present_and_ignored_by_an_old_client()
+    {
+        var defaults = new LaunchDefaults { Permissions = "ask" };
+        var absent = JsonSerializer.Serialize(new LaunchOptions { Defaults = defaults, Headless = true }, ProtocolJson.Options);
+        Assert.DoesNotContain("headlessForms", absent);
+        Assert.Null(JsonSerializer.Deserialize<LaunchOptions>(absent, ProtocolJson.Options)!.HeadlessForms);
+
+        var present = JsonSerializer.Serialize(new LaunchOptions { Defaults = defaults, Headless = true, HeadlessForms = false }, ProtocolJson.Options);
+        Assert.Contains("\"headlessForms\":false", present);
+        Assert.False(JsonSerializer.Deserialize<LaunchOptions>(present, ProtocolJson.Options)!.HeadlessForms);
+        Assert.False(Received.Read<LaunchOptions>(JsonSerializer.Deserialize<JsonElement>(present), out _).HeadlessForms);
+
+        var old = JsonSerializer.Deserialize<OldLaunchOptions>(present, ProtocolJson.Options)!;
+        Assert.Equal((true, "ask"), (old.Headless, old.Defaults?.Permissions));
+    }
+
+    // The launch.options shape as a client built before L1b knew it.
+    sealed record OldLaunchOptions
+    {
+        public LaunchDefaults? Defaults { get; init; }
+        public bool? Headless { get; init; }
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(-3)]

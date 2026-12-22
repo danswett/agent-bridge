@@ -255,6 +255,8 @@ export class LaunchPanel {
     e.headless = h('input', { type: 'checkbox', name: 'headless', onchange: () => { this.#headlessFor[e.agent.value] = e.headless.checked; this.#drawHeadless(); } });
     // Plan mode (owner, Dec 16): an explicit choice for each launch, never a default.
     e.plan = h('input', { type: 'checkbox', name: 'plan' });
+    // L1b: beside a ticked Copilot Headless tick while the machine says the person's agents.headless.forms is off.
+    e.formsOff = h('p', { class: 'note launch-forms-off', hidden: true }, "Agent forms are off on this machine: a headless session's forms are cancelled.");
     e.prompt = h('textarea', { name: 'prompt', rows: 4, placeholder: 'What should the session do first? (optional)', oninput: () => this.#drawCount() });
     e.count = h('span', { class: 'launch-count note', 'aria-live': 'polite' });
     // The name agents find a new session by (fleet tools, messaging): a headless session has no other. Blank sends none.
@@ -292,7 +294,7 @@ export class LaunchPanel {
       h('summary', { 'aria-describedby': 'launch-more-description' }, h('span', { class: 'launch-more-title' }, 'More options'), e.moreSummary),
       e.moreDescription,
       h('div', { class: 'launch-more-body' },
-        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'headlessNeeds', 'plan'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete] : [e.fields[name]])));
+        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'headlessNeeds', 'plan'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete] : name === 'headless' ? [e.fields.headless, e.formsOff] : [e.fields[name]])));
     e.more.open = this.#readMoreOpen();
     e.form = h('form', { class: 'launch-form', novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.#press(); } },
       e.fields.agent, e.fields.workspace, e.resumeLink, e.fields.prompt, e.fields.fleetName, e.more,
@@ -610,6 +612,7 @@ export class LaunchPanel {
     // refuses them), so the form shows what the session gets; unticking shows them again with what was picked.
     const ticked = !e.fields.headless.hidden && e.headless.checked;
     for (const axis of ['effort', 'context']) { e.fields[axis].hidden = !e.fields[axis].dataset.offered || ticked; }
+    e.formsOff.hidden = !(ticked && agent?.id === 'copilot' && o?.headlessForms === false);
     // Plan mode only for a ticked headless Codex launch the host offers it for. Unticked whenever it hides, so it never goes with a launch
     // it was not picked in sight for.
     e.fields.plan.hidden = !(ticked && agent?.id === 'codex' && agent.plan);

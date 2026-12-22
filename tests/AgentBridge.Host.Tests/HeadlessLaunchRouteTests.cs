@@ -66,6 +66,18 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Null((await Launcher(Config(), headless: new Taken { Refuses = "the headless launch store has no room (backpressure: launches)" }, headlessOn: () => true).OptionsAsync()).Headless);
     }
 
+    // L1b: with the Headless tick offered, the options say false only while the person turned agents.headless.forms off; absent means on.
+    [Fact]
+    public async Task Launch_options_say_headless_forms_are_off_only_beside_an_offered_headless_tick()
+    {
+        var off = await Launcher(Config(), headless: new Taken(), headlessOn: () => true, headlessFormsOn: () => false).OptionsAsync();
+        Assert.Equal((true, false), (off.Headless, off.HeadlessForms));
+        Assert.Null((await Launcher(Config(), headless: new Taken(), headlessOn: () => true, headlessFormsOn: () => true).OptionsAsync()).HeadlessForms);
+        Assert.Null((await Launcher(Config(), headless: new Taken(), headlessOn: () => true).OptionsAsync()).HeadlessForms);
+        Assert.Null((await Launcher(Config(), headless: new Taken(), headlessOn: () => false, headlessFormsOn: () => false).OptionsAsync()).HeadlessForms);
+        Assert.Contains("\"headlessForms\":false", System.Text.Json.JsonSerializer.Serialize(off, ProtocolJson.Options));
+    }
+
     [Fact]
     public async Task A_headless_request_the_account_check_refuses_reaches_nothing()
     {

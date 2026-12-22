@@ -432,6 +432,34 @@ test.describe('on a phone', () => {
     await expect(tick).toBeChecked();
   });
 
+  // L1b: while the machine says the person's agents.headless.forms is off, a ticked Copilot Headless tick says its forms are cancelled.
+  test('a ticked Headless tick says agent forms are off while the machine says so', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true, headlessForms: false }; });
+    await openPanel(page);
+    const tick = field(page, 'headless');
+    const hint = panel(page).locator('.launch-forms-off');
+    await field(page, 'workspace').selectOption('notes');
+    await expect(tick).toBeChecked();
+    await expect(hint).toBeVisible();
+    await expect(hint).toHaveText("Agent forms are off on this machine: a headless session's forms are cancelled.");
+    await tick.uncheck();
+    await expect(hint).toBeHidden();
+    await tick.check();
+    await expect(hint).toBeVisible();
+    await field(page, 'workspace').selectOption('agent-bridge');
+    await expect(hint).toBeHidden();
+  });
+
+  test('a ticked Headless tick says nothing of forms while the machine leaves them on', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true }; });
+    await openPanel(page);
+    await field(page, 'workspace').selectOption('notes');
+    await expect(field(page, 'headless')).toBeChecked();
+    await expect(panel(page).locator('.launch-forms-off')).toBeHidden();
+  });
+
   // #8558: a machine that says a headless launch needs Allow all (a headless session cannot answer permission prompts): with Ask picked the
   // tick hides, a note says why, and the launch goes as a console session; Allow all shows it again, ticked.
   test('Headless hides with Ask where the machine says it needs Allow all', async ({ page }) => {

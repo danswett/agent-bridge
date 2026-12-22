@@ -205,6 +205,11 @@
                                 Visibility="{x:Bind local:Ui.Show(ViewModel.ShowHeadless), Mode=OneWay}"
                                 IsChecked="{x:Bind ViewModel.Headless, Mode=TwoWay}" />
                             <TextBlock
+                                Text="Agent forms are off on this machine: a headless session's forms are cancelled."
+                                TextWrapping="Wrap" Style="{StaticResource AbSecondaryText}"
+                                AutomationProperties.AutomationId="LaunchHeadlessFormsOff"
+                                Visibility="{x:Bind local:Ui.Show(ViewModel.ShowFormsOff), Mode=OneWay}" />
+                            <TextBlock
                                 Text="Headless needs Allow all: a headless session cannot answer permission prompts, so with Ask it starts in a console."
                                 Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap" AutomationProperties.AutomationId="LaunchHeadlessNeedsAllowAll"
                                 Visibility="{x:Bind local:Ui.Show(ViewModel.ShowHeadlessNeedsAllowAll), Mode=OneWay}" />
