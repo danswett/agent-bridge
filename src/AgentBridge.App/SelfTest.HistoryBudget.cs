@@ -351,9 +351,11 @@ static partial class SelfTest
                     await demo.PutAsync(fixture with { Activity = fixture.Activity with { Response = response } });
                     var arrived = await Until(() => card.Response == response, TimeSpan.FromSeconds(3));
                     observer.Observe(GrowthStage.AfterArrival);
-                    await Task.Delay(350);
-                    // Follow lands one layout pass behind each growth step (#1981); sample once it settles.
-                    await Still(scroll);
+                    // Follow lands one layout pass behind each growth step (#1981), and the reopened history draws in
+                    // batches: sample once every turn is drawn and our correction has landed, not after a fixed time.
+                    var settled = growthView is not null && await GrowthSettle.Wait(() => ById<ItemsRepeater>(away, "History")?.ItemsSourceView?.Count, turns,
+                        () => growthView.ConversationMoving, () => scroll.VerticalOffset, Task.Delay, TimeSpan.FromMilliseconds(150), TimeSpan.FromSeconds(30));
+                    result["historyHeaderGrowthSettled"] = settled;
                     var offset = scroll.VerticalOffset;
                     var extent = scroll.ScrollableHeight;
                     observer.Observe(GrowthStage.Sample, offset, extent);

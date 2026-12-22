@@ -406,6 +406,8 @@ public sealed partial class SessionView
     bool anchorHeld;
 
     // Every gate FollowPinnedEnd and KeepPlace consult, for a hosted failure to name the one that held.
+    // A scroll under way or our own correction to the end not yet landed.
+    internal bool ConversationMoving => scrolling || anchoring is not null;
     internal string PinState() => $"pinEnd={pinEnd} anchoring={anchoring} scrolling={scrolling} wheelAtEnd={wheelAtEnd} panning={panning} held={follow.Held} keyTarget={keyTarget} bars={scrollbarPointers.Count} loaded={ConversationList.IsLoaded} navigating={navigationPending is not null} restoring={restoreReading is not null} releases={pinReleases} seen={seen} released=[{string.Join(" | ", pinReleased)}] requests=[{string.Join(" | ", pinRequests)}]";
 
     static void RecordPin(Queue<string> records, string record)
