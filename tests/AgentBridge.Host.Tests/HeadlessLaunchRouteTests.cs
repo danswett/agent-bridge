@@ -348,6 +348,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [Theory]
     [InlineData("refused")]
     [InlineData("keeper-ended")]
+    [InlineData("lost to recovery")]
     public async Task A_retry_of_a_suspended_adoption_keeps_its_launch_record(string how)
     {
         const string Ended = "0d1e2f3a-4b5c-4d6e-8f7a-8b9c0d1e2f3a";
@@ -355,8 +356,10 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var key = Guid.NewGuid();
         var path = Path.Combine(f.Root, "profile", "launch-provenance.json");
         new LaunchProvenance(path, _ => { }).Preparing(key, "", null, displayRole: "reviewer", headless: true, resumes: Ended);
+        // Lost to recovery: recovery claimed the row first and its keeper is loading, so the row is no longer suspended but still owned.
         var playing = how == "refused" ? new Playing(f) { Answer = LaunchOutcome.Refused, AdoptingIt = true }
-            : new Playing(f) { Answer = LaunchOutcome.Unconfirmed, KeeperEnds = true, AdoptingIt = true };
+            : how == "keeper-ended" ? new Playing(f) { Answer = LaunchOutcome.Unconfirmed, KeeperEnds = true, AdoptingIt = true }
+            : new Playing(f) { Answer = LaunchOutcome.Refused, OwnedIt = true };
         var launcher = Launcher(Config(), headless: playing);
 
         var result = await launcher.LaunchAsync(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Resume = Ended, Headless = true, Permissions = LaunchProtocol.AllowAll }, "phone");
@@ -381,11 +384,16 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         {
             DuringUpdate?.Invoke();
             if (start.Holder?.Invoke() is { } held) { return Task.FromResult<string?>(held); }
+            if (LostClaim) { Lost++; return Task.FromResult<string?>("another attempt is resuming that session"); }
             Resumed.Add(session);
             return Task.FromResult<string?>(null);
         }
         public void GiveUpResume(Guid key, string session, string reason) => GivenUp.Enqueue(reason);
-        public bool Adopting(Guid key) => key == suspended.Key && GivenUp.IsEmpty && Resumed.Count == 0;
+        public bool Adopting(Guid key) => key == suspended.Key && GivenUp.IsEmpty && Resumed.Count == 0 && !LostClaim;
+        // Another attempt (a person's replay) claimed the row first and its keeper is loading: this resume is refused, nothing given up.
+        public bool LostClaim;
+        public volatile int Lost;
+        public bool ResumeOwned(Guid key) => key == suspended.Key && GivenUp.IsEmpty;
     }
 
     // The record is dropped just after its resume is given up; wait for it rather than racing the drop.
@@ -456,6 +464,31 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
 
         Assert.Equal(Suspended, Assert.Single(suspending.Resumed));
         Assert.Empty(suspending.GivenUp);
+    }
+
+    // #8257 review: startup recovery that loses the row's claim to a person's replay (its keeper now loading the session) leaves the winner's
+    // launch record for it to bind, rather than dropping it: only a row that recorded a terminal failure drops its record.
+    [Fact]
+    public async Task Recovery_that_loses_the_claim_to_a_loading_replay_keeps_its_launch_record()
+    {
+        const string Suspended = "1e2f3a4b-5c6d-4e7f-8a9b-0c1d2e3f4a5b";
+        Resumable(Suspended, app, "suspended headless");
+        var key = Guid.NewGuid();
+        var path = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        new LaunchProvenance(path, _ => { }).Preparing(key, "", null, displayRole: "reviewer", headless: true, resumes: Suspended);
+        var suspending = new Suspending(new HeadlessSuspended(key, Suspended, app, null, true, 0)) { LostClaim = true };
+        var launcher = Launcher(Config(), headless: suspending);
+
+        launcher.ResumeSuspended(CancellationToken.None);
+        for (var i = 0; i < 200 && suspending.Lost == 0; i++) { await Task.Delay(25); }
+        for (var i = 0; i < 40 && new LaunchProvenance(path, _ => { }).Unfinished(key); i++) { await Task.Delay(25); }
+
+        Assert.Equal(1, suspending.Lost);
+        Assert.Empty(suspending.GivenUp);
+        var reread = new LaunchProvenance(path, _ => { });
+        Assert.True(reread.Unfinished(key));
+        reread.Bound(key, Suspended, new SessionProcess(7101, DateTimeOffset.UtcNow));
+        Assert.Equal("reviewer", reread.DisplayRoleKept(Suspended));
     }
 
     // #8257 review: an unfinished adoption whose resume is given up after the startup check (another process took the session) leaves no
@@ -682,6 +715,9 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         // The request's row is a suspended adoption (an earlier attempt's resume the keeper has not finished).
         public bool AdoptingIt;
         public bool Adopting(Guid key) => AdoptingIt;
+        // The request's row is claimed by another attempt whose keeper is loading it (not suspended, not given up).
+        public bool OwnedIt;
+        public bool ResumeOwned(Guid key) => AdoptingIt || OwnedIt;
 
         public bool Owns(Guid key, SessionProcess process) => OwnsIt && process.Id == 7100;
     }
