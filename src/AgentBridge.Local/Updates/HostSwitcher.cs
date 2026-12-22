@@ -65,7 +65,9 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
             if (old is not null && hosts.Alive(old.Pid, old.Started))
             {
                 var asked = time.GetTimestamp();
-                var asking = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                // Not linked to ct (#8821 review): the hand-over runs its course whatever the caller does, and a cancellation
+                // callback the host registered runs on the pool through Release, never on the thread that cancels ct.
+                var asking = new CancellationTokenSource();
                 _ = AskAsync(old, asking.Token);
                 while (hosts.Alive(old.Pid, old.Started) && HandOver - time.GetElapsedTime(asked) is { } left && left > TimeSpan.Zero)
                 { await Task.Delay(left < Poll ? left : Poll, time, CancellationToken.None).ConfigureAwait(false); }
@@ -91,7 +93,14 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
 
         Proof? proof = null;
         var since = time.GetTimestamp();
-        var reading = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        // Not linked to ct (#8821 review): the caller's cancellation reaches the read through the pool, so a blocking
+        // cancellation callback ReadProof registered holds a pool thread, not the thread that cancels ct.
+        var reading = new CancellationTokenSource();
+        var bridged = ct.UnsafeRegister(_ => Run(() =>
+        {
+            try { reading.Cancel(); }
+            catch (Exception e) when (e is AggregateException or ObjectDisposedException) { }
+        }), null);
         // One read at a time: a read that never comes back is waited on, never asked again beside itself.
         Task<Proof?>? read = null;
         try
@@ -113,7 +122,7 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
                 await Task.Delay(left < Poll ? left : Poll, time, ct).ConfigureAwait(false);
             }
         }
-        finally { Release(reading); }
+        finally { bridged.Dispose(); Release(reading); }
 
         if (proof is { Serving: true })
         {
