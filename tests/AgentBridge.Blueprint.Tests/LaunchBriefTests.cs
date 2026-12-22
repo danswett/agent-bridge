@@ -64,6 +64,17 @@ public class LaunchBriefTests
         }
     }
 
+    [Fact]
+    public void The_role_and_provider_allowlists_cannot_be_changed_by_a_caller()
+    {
+        foreach (var labels in new[] { LaunchBrief.Roles, LaunchBrief.Providers })
+        {
+            Assert.IsNotType<string[]>(labels);
+            var list = Assert.IsAssignableFrom<IList<string>>(labels);
+            Assert.Throws<NotSupportedException>(() => list[0] = labels[0]);
+        }
+    }
+
     [Theory]
     [InlineData("admin", "github", "role")]
     [InlineData("Builder", "github", "role")]
