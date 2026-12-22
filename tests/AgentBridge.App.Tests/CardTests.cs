@@ -280,6 +280,27 @@ public sealed class CardTests : IAsyncLifetime
         await Assert.ThrowsAsync<JsonException>(() => connection.SetSessionTitleAsync("s1", "New"));
     }
 
+    // #6853: as the phone (session-card.js), the figure is the host's word only while its rows are:
+    // not while the machine is back but not yet confirmed, when Away says nothing.
+    [Fact]
+    public void Queue_figure_shows_only_while_the_machines_rows_are_current()
+    {
+        var ctx = Context();
+        var current = true;
+        ctx.Current = () => current;
+        var queued = new QueueDeferral("busy", DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, 1500, false) { PendingCount = 15 };
+        var card = new SessionCardViewModel(Make.Session() with { QueueDeferral = queued }, ctx);
+        try
+        {
+            Assert.Contains("15 waiting to be typed, oldest 25m", card.Line.Facts);
+            current = false;
+            Assert.DoesNotContain(card.Line.Facts, f => f.Contains("waiting to be typed"));
+            current = true;
+            Assert.Contains("15 waiting to be typed, oldest 25m", card.Line.Facts);
+        }
+        finally { card.Detach(); }
+    }
+
     [Fact]
     public async Task Queue_reads_opt_in_without_replacing_the_sessions_subscription_record()
     {
@@ -289,7 +310,7 @@ public sealed class CardTests : IAsyncLifetime
         {
             await card.Queue.RefreshAsync();
             Assert.Equal("4", card.Queue.Badge);
-            Assert.Contains("4 queued messages", card.RowLabel);
+            Assert.Contains("4 waiting to be typed", card.RowLabel);
             Assert.Null(card.Session.Queue);
             var sent = Assert.Single(host.Sent(Ops.SessionGet));
             Assert.Equal(card.Id, sent.GetProperty("id").GetString());
@@ -2697,6 +2718,33 @@ public sealed class CardTests : IAsyncLifetime
             card.Question!.Choose(card.Question.Fields[0].Options[1]);
             await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "sent");
             Assert.Equal("d2", host.Sent(Ops.SessionAnswer)[0].GetProperty("whole").GetString());
+        }
+        finally { card.Detach(); }
+    }
+
+    // The whole and its digest belong to the connection that gave them: after a reconnect the host
+    // may be another process, so the whole is asked for again, and a failure is not kept either.
+    [Fact]
+    public async Task A_whole_question_or_its_failure_is_asked_for_again_after_a_reconnect()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        host.On(QuestionProtocol.Op, _ => new QuestionResult { Outcome = QuestionProtocol.Cut });
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question?.ReadOnlyNote.Contains("only part") == true, "the failure");
+            var before = c.ConnectionNumber;
+            host.On(QuestionProtocol.Op, _ => new QuestionResult { Question = Make.Choice() with { Message = "Which database? All of it." }, Digest = "new" });
+            await host.StopAsync();
+            await Wait.UntilAsync(() => c.State != LinkState.Connected, "the connection to drop");
+            host.Start();
+            await Wait.UntilAsync(() => c.State == LinkState.Connected && c.ConnectionNumber > before, "reconnected");
+            card.Update(Make.Session(question: Make.Choice() with { Truncated = true }));
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question from the new connection");
+            Assert.Equal("Which database? All of it.", card.Question!.Question.Message);
+            Assert.Equal(2, host.Sent(QuestionProtocol.Op).Count);
         }
         finally { card.Detach(); }
     }

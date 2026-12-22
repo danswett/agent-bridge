@@ -1,4 +1,4 @@
-﻿using System.Collections.ObjectModel;
+using System.Collections.ObjectModel;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 
@@ -192,11 +192,13 @@ public sealed partial class SessionCardViewModel : Observable
     {
         get
         {
-            if (!ReferenceEquals(rulesFor, session)) { rules = StatusRules.For(session); rulesFor = session; }
+            var current = ctx.Current();
+            if (!ReferenceEquals(rulesFor, session) || rulesCurrent != current) { rules = StatusRules.For(session, current); rulesFor = session; rulesCurrent = current; }
             return rules!;
         }
     }
     Session? rulesFor;
+    bool rulesCurrent;
     StatusLine? rules;
 
     StatusLine? MovingLine => move is { IsMoving: true } m ? new StatusLine(StatusRules.Moving, StatusGlyph.Working, "working", [m.RowText], StatusTone.Plain, false) : null;
@@ -597,8 +599,9 @@ public sealed partial class SessionCardViewModel : Observable
         catch (Exception e) when (e is not OutOfMemoryException) { return; }
         (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>
         {
-            // What an earlier connection says, late, is not what the latest one was asked: it would stay.
-            if (!ReferenceEquals(wholeListed, listed) || wholeAskedOn != askedOn || result is null) { return; }
+            // What an earlier connection says, late, is not what the latest one was asked, and a reply on a
+            // connection since replaced is not the latest host's: either would stay.
+            if (!ReferenceEquals(wholeListed, listed) || wholeAskedOn != askedOn || result is null || host.ConnectionNumber != askedOn) { return; }
             // Only the same question, whole, and no more than the app draws (ReceivedLimits, #493).
             if (result.Question is { } whole && result.Digest is { Length: > 0 } digest && whole.Id == listed.Id && whole.Truncated != true
                 && ReferenceEquals(ReceivedLimits.Fit(session with { Question = whole }).Question, whole))
