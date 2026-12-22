@@ -17,7 +17,7 @@ import {
 import { checkAnswer } from '../../js/answers.js';
 import { checkReply } from '../../js/replies.js';
 import { checkHistoryRequest, readDelegateEvent, readHistoryResult, readPart, readPrompt, readStart, readTurn } from '../../js/history.js';
-import { checkLaunch, readLaunchOptions, readLaunchResult, readTrustQuestion, readTrustResult } from '../../js/launch.js';
+import { checkLaunch, readLaunchOptions, readLaunchOptionsChanged, readLaunchResult, readTrustQuestion, readTrustResult } from '../../js/launch.js';
 import { acceptOf, nowArgs, readBusy, readUpdateCommandResult, readUpdateState } from '../../js/update.js';
 import { readSignInDevices } from '../../js/signin-devices.js';
 import { readUsage } from '../../js/usage.js';
@@ -260,7 +260,8 @@ const READS = {
     },
   },
   // The notice for a partial list is #95 S3's; until then the PWA does not read it.
-  LaunchOptions: { read: readLaunchOptions, unread: ['resumableIncomplete', 'version'] },
+  LaunchOptions: { read: readLaunchOptions, unread: ['resumableIncomplete'] },
+  LaunchOptionsChanged: { read: readLaunchOptionsChanged },
   LaunchAgent: { read: (j) => readLaunchOptions({ agents: [j] }).agents[0] ?? null },
   LaunchTuning: { read: (j) => readLaunchOptions({ agents: [{ id: 'copilot', label: 'Copilot', kind: 'copilot', defaults: j }] }).agents[0].defaults },
   LaunchWorkspace: { read: (j) => readLaunchOptions({ workspaces: [j] }).workspaces[0] ?? null },
@@ -479,10 +480,10 @@ const NOT_REPLAYED = {
   PushListResult: 'the PWA does not call push.list',
   PushDevice: 'the PWA does not call push.list',
   AttachmentRef: 'written as ReplyRequest\'s attachments, replayed there',
+  AttachmentFacts: 'host-only: what a signed agent message says a file is; never on the wire',
   BlobRef: 'written by the blob-store path of uploadAttachment, which needs a relay',
   ResumableIncomplete: 'read only within LaunchOptions, and not yet by the PWA (#95 S3)',
   LaunchDefaults: 'read only within LaunchOptions, where it must name an agent and a workspace offered',
-  LaunchOptionsChanged: 'the PWA does not read the launch.options change notice yet (#7707)',
   FleetLaunchOffer: 'host registry metadata for native fleet options; the PWA does not read it',
   FleetLaunchAgent: 'part of native fleet launch offers, not PWA launch.options',
   FleetLaunchWorkspace: 'part of native fleet launch offers, not PWA launch.options',
@@ -535,6 +536,8 @@ const NOT_REPLAYED = {
   ShowWindowResult: 'the PWA does not read session.window.show results yet (#5058)',
   ClearInputRequest: 'sent as a plain { id, confirm? } object by sessions-page clearInput; no typed writer yet (owner P0, Dec 14)',
   ClearInputResult: 'read by ClearInput by outcome only, an unknown one shown as not cleared (clear-input.test.mjs)',
+  ToHeadlessRequest: 'sent as a plain { id } object by sessions-page toHeadless; no typed writer yet',
+  ToHeadlessResult: 'read by ToHeadless by outcome only, an unknown one shown as not converted (to-headless.test.mjs)',
 
   JournalEntry: 'read by readEntry into what Review shows, not as sent; test/unit/diagnostics.test.mjs replays it',
   JournalStage: 'part of JournalEntry, read by readEntry',
@@ -566,6 +569,8 @@ const NOT_REPLAYED = {
   BriefPreviewRequest: 'the PWA Launch form\'s brief comes with T5c (#8476)',
   BriefPreviewResult: 'the PWA Launch form\'s brief comes with T5c (#8476)',
   LaunchBriefDigest: 'the PWA Launch form\'s brief comes with T5c (#8476)',
+  PausedList: 'the session.paused reply; the PWA has no relieve view yet',
+  PausedSession: 'part of PausedList; the PWA has no relieve view yet',
 };
 
 // ---- the replay ----

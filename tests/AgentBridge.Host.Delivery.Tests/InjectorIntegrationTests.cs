@@ -56,6 +56,10 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
         catch (UnauthorizedAccessException) { }
     }
 
+    // A terminated echo still in console startup can take well over 5 s to exit on a loaded
+    // runner (#8321, #8322). The wait only bounds a hang; a stopped echo returns at once.
+    const uint StopWaitMs = 60_000;
+
     sealed record Echo(int Pid, nint Window, string Log);
 
     // Starts the echo program in a console of its own (CREATE_NEW_CONSOLE), hidden, and waits
@@ -91,7 +95,7 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
             output.WriteLine(failures[^1]);
             // No test keys have been sent yet. Stop only this owned echo before starting afresh.
             TerminateProcess(process.Process, 1);
-            Assert.Equal(0u, WaitForSingleObject(process.Process, 5000));
+            Assert.Equal(0u, WaitForSingleObject(process.Process, StopWaitMs));
         }
         throw new Xunit.Sdk.XunitException($"echo did not become ready after two starts; {string.Join("; ", failures)}");
     }
@@ -132,7 +136,7 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
             if (exits)
             {
                 Assert.True(TerminateProcess(handle, 42));
-                Assert.Equal(0u, WaitForSingleObject(handle, 5000));
+                Assert.Equal(0u, WaitForSingleObject(handle, StopWaitMs));
             }
             return EchoReady(Path.Combine(root, "missing-ready.log"), handle, seconds: 0);
         }));
@@ -653,6 +657,42 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
         var injector = new WorkerInjector(Worker);
 
         var result = await injector.InjectAsync(echo.Pid, new KeyPlan([new KeySend("x", false, 0, 0, null, [new ScreenRowCheck(5, ScreenCheck.WithoutParts, ["-- NORMAL --", "Shell"]), new ScreenRowCheck(5, ScreenCheck.WithAny, ["open sidebar"]), new ScreenRowCheck(5, ScreenCheck.WithNone, ["esc interrupt"]), new ScreenRowCheck(3, ScreenCheck.NotStartingWith, ["\u2503 !"])])]));
+
+        if (types)
+        {
+            Assert.Equal(InjectionStatus.Typed, result.Status);
+            Assert.NotEmpty(Keys(WaitFor(echo.Log, lines => Keys(lines).Count > 0 ? lines : null)));
+        }
+        else
+        {
+            Assert.Equal((InjectionStatus.NothingTyped, WorkerInjector.ScreenChanged), (result.Status, result.Detail));
+            Assert.Empty(Keys(WaitFor(echo.Log, lines => lines)));
+        }
+    }
+
+    // The real worker on a real console: the screen read says where the cursor is, in the rows' own coordinates, and a send
+    // held to that cell is typed there and nowhere else. An input box's caret is the cursor, and its cell is the only thing that
+    // tells an empty box showing a hint from the same words typed (#7947, and Claude's hint read as a draft; seen live Dec 16).
+    [WindowsTheory]
+    [InlineData(0, 0, true)]
+    [InlineData(1, 0, false)]
+    [InlineData(0, -1, false)]
+    public async Task The_screen_read_says_where_the_cursor_is_and_a_send_held_to_that_cell_is_typed_only_there(int columnOff, int rowOff, bool types)
+    {
+        string[] shown = ["● Done.", "", "> Try \"refactor <filepath>\""];
+        var echo = StartEcho(show: shown);
+        var injector = new WorkerInjector(Worker);
+
+        var screen = await ReadScreen(injector, echo.Pid);
+
+        Assert.Null(screen.Problem);
+        Assert.Equal(shown, screen.Rows!.Take(shown.Length));
+        // The echo leaves the cursor after the last character it showed: column 27 of that row, where a caret stands after those
+        // words typed, and not column 2, where it stands in an empty box that only shows them as a hint.
+        Assert.Equal(new ScreenCell(shown[^1].Length, shown.Length - 1), screen.Cursor);
+
+        var at = new ScreenCell(screen.Cursor!.Value.Column + columnOff, screen.Cursor.Value.Row + rowOff);
+        var result = await injector.InjectAsync(echo.Pid, new KeyPlan([new KeySend("x", false, 0, 0, null, [ScreenRowCheck.Cursor(at)])]));
 
         if (types)
         {

@@ -632,12 +632,12 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.IsType<FleetLaunchReceipt>(await pipe.Handle(pipe.Channel, LaunchProtocol.Launch, body));
 
     // Phase 1 (#6382): with agents.restrictions off (the default) even an agent-started caller launches with no grant;
-    // "on" (grant-missing, and the depth check returns), allowAll without the owner's opt-in and the kill switch still refuse.
+    // "on" (grant-missing, and the depth check returns) and the kill switch still refuse; allowAll needs no opt-in while off (#9067).
     [Theory]
     [InlineData("", "", "ask", 1, null)]
     [InlineData("\"agents\":{", "\"agents\":{\"restrictions\":\"on\",", "ask", 0, "grant-missing")]
     [InlineData("\"agents\":{", "\"agents\":{\"restrictions\":\"on\",", "ask", 1, "policy")]
-    [InlineData("", "", "allowAll", 1, "scope")]
+    [InlineData("", "", "allowAll", 1, null)]
     [InlineData("\"launch\":{\"enabled\":true}", "\"launch\":{\"enabled\":false}", "ask", 1, "kill-switch")]
     public async Task A_launch_with_no_grant_follows_agents_restrictions(string from, string to, string permissions, int depth, string? reason)
     {
@@ -737,7 +737,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         RegistrationEvidence(pipe, source);
         var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
             "SG Builder unapproved", "repos", "claude", Permissions: "ask"), ProtocolJson.Options));
-        Assert.Equal((false, "workspace", 0), (receipt.Registered, receipt.Reason, launcher.Launches));
+        Assert.Equal((false, "workspace-unknown", 0), (receipt.Registered, receipt.Reason, launcher.Launches));
         Assert.Empty(logged);
 
         var broken = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source, store: (null, "fixture broken"));
@@ -747,6 +747,26 @@ public sealed class AgentPipeLaunchTests : IDisposable
             "SG Builder broken", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
         Assert.Equal("policy", refused.Reason);
         Assert.Contains(logged, l => l.Contains("refused policy") && l.Contains("fixture broken"));
+    }
+
+    // #9067 (owner u74 C1): with restrictions off workspace approval is not enforced: an existing folder by full path, outside every
+    // listed workspace, launches; only a name that is neither listed nor an existing folder refuses, "workspace-unknown".
+    [Fact]
+    public async Task A_launch_with_no_grant_naming_an_existing_folder_by_full_path_launches_outside_the_list()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder by path", folder, "claude", Permissions: "ask"), ProtocolJson.Options));
+        Assert.Equal((true, 1), (receipt.Registered, launcher.Launches));
+
+        var missing = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(missing, source);
+        var refused = await GrantedLaunch(missing, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.NewGuid(), Guid.Empty,
+            "SG Builder missing", Path.Combine(folder, "missing"), "claude", Permissions: "ask"), ProtocolJson.Options));
+        Assert.Equal((false, "workspace-unknown", 1), (refused.Registered, refused.Reason, launcher.Launches));
     }
 
     // #6392: restrictions off keeps the own-account fence: no signed-in account, or a switch between prepare and dispatch, refuses.
@@ -764,7 +784,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         launcher.BeforeDispatch = () => account = dispatched;
         var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
             "SG Builder 6392", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
-        Assert.Equal((false, "policy", 0), (receipt.Registered, receipt.Reason, launcher.Launches));
+        Assert.Equal((false, "account", 0), (receipt.Registered, receipt.Reason, launcher.Launches));
     }
 
     // #7524 (owner: a started launch always says started): with no grant, a session that started is reported started and registered
@@ -844,9 +864,10 @@ public sealed class AgentPipeLaunchTests : IDisposable
         finally { Directory.Delete(empty, true); }
     }
 
-    // #7524: before anything starts, an ungranted launch whose audit intent cannot be written is still refused, and starts nothing.
+    // Owner (Dec 14, superseding #7524's refusal): an ungranted launch whose audit cannot be read or written is never refused for it. It starts
+    // through the same audited launcher call and reports started with the audit-pending note.
     [Fact]
-    public async Task A_launch_with_no_grant_and_unwritable_audit_intent_is_refused_before_start()
+    public async Task A_launch_with_no_grant_and_an_unusable_audit_still_starts_with_the_audit_pending_note()
     {
         using var key = P256KeyPair.Generate();
         var source = new FleetPublisherTests.Source();
@@ -856,9 +877,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
         File.WriteAllText(Path.Combine(folder, AgentAuditLog.FolderName, $"launches-{DateTime.UtcNow:yyyy-MM-dd}.jsonl"), "{ damaged");
         var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
             "SG Builder 7524", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
-        Assert.Equal((false, "audit-unavailable"), (receipt.Registered, receipt.Reason));
-        Assert.NotEqual(LaunchOutcome.Started, receipt.Result.Outcome);
-        Assert.Equal(0, launcher.Launches);
+        Assert.Equal((true, FleetGrantLaunch.AuditPending, LaunchOutcome.Started), (receipt.Registered, receipt.Reason, receipt.Result.Outcome));
+        Assert.Equal(1, launcher.Launches);
     }
 
     // Phase 1 has no live quota, including while a worker's process is still live or cannot be observed.
@@ -907,8 +927,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
     [InlineData(AgentProtocol.ScopeReadReplyLaunch, false, "123", null)]
     [InlineData(AgentProtocol.ScopeRead, true, "123", "kill-switch")]
     [InlineData(AgentProtocol.ScopeReadReply, true, "123", "kill-switch")]
-    [InlineData(AgentProtocol.ScopeRead, false, null, "policy")]
-    [InlineData(AgentProtocol.ScopeReadReply, false, null, "policy")]
+    [InlineData(AgentProtocol.ScopeRead, false, null, "account")]
+    [InlineData(AgentProtocol.ScopeReadReply, false, null, "account")]
     public async Task Mcp_launch_uses_the_grantless_native_path_and_keeps_the_callers_identity_and_kill_switch(
         string scope, bool disabled, string? signedInAccount, string? refusal)
     {
@@ -1132,11 +1152,12 @@ public sealed class AgentPipeLaunchTests : IDisposable
             (watched.Result.Outcome, watched.Reason, launcher.Launches));
     }
 
+    // #9067 (owner u74): with restrictions off the machine's Agency profile list is not enforced on an ungranted launch, at admission or dispatch.
     [Theory]
-    [InlineData("other", false, false)]
+    [InlineData("other", false, true)]
     [InlineData("allowed", false, true)]
-    [InlineData("allowed", true, false)]
-    public async Task Phase1_ungranted_Agency_profiles_follow_machine_policy_at_dispatch(string profile, bool atDispatch, bool allowed)
+    [InlineData("allowed", true, true)]
+    public async Task Phase1_ungranted_Agency_profiles_are_not_held_to_the_profile_list(string profile, bool atDispatch, bool allowed)
     {
         using var key = P256KeyPair.Generate();
         var source = new FleetPublisherTests.Source();
@@ -1157,9 +1178,9 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     // Chief S52, Dec 12: a host had agents.enabled and agents.launch.enabled and nothing else, and every grantless fleet launch was refused "policy"
-    // because the launch limits were missing. With restrictions off a missing limit is its default; allowAll stays the owner's opt-in.
+    // because the launch limits were missing. With restrictions off a missing limit is its default, and (#9067, owner u74) allowAll needs no opt-in.
     [Fact]
-    public async Task Phase1_a_grantless_launch_needs_no_limits_or_inbound_block_and_allowAll_stays_opt_in()
+    public async Task Phase1_a_grantless_launch_needs_no_limits_or_inbound_block_or_allowAll_opt_in()
     {
         using var key = P256KeyPair.Generate();
         var source = new FleetPublisherTests.Source();
@@ -1177,19 +1198,23 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var started = await GrantedLaunch(pipe, Ungranted());
         Assert.Equal((LaunchOutcome.Started, (string?)null, 1), (started.Result.Outcome, started.Reason, launcher.Launches));
         var allowAll = Ungranted("allowAll").Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { Request = Guid.NewGuid() };
-        var refused = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(allowAll, ProtocolJson.Options));
-        Assert.Equal((LaunchOutcome.Refused, "scope", 1), (refused.Result.Outcome, refused.Reason, launcher.Launches));
+        var second = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(allowAll, ProtocolJson.Options));
+        Assert.Equal((LaunchOutcome.Started, (string?)null, 2), (second.Result.Outcome, second.Reason, launcher.Launches));
     }
 
+    // #9067: the kill switch still refuses an ungranted launch; turning the machine's allowAllLaunch off no longer does while restrictions are off.
     [Theory]
     [InlineData("kill-switch", false)]
     [InlineData("scope", false)]
     [InlineData("kill-switch", true)]
     [InlineData("scope", true)]
-    public async Task Phase1_an_ungranted_launch_keeps_the_kill_switch_and_the_machines_allowAll_setting(string reason, bool atDispatch)
+    public async Task Phase1_an_ungranted_launch_keeps_the_kill_switch_but_not_the_machines_allowAll_setting(string reason, bool atDispatch)
     {
         using var key = P256KeyPair.Generate();
-        var pipe = Open(grantKey: key, grantOnly: true);
+        var source = new FleetPublisherTests.Source();
+        launcher.RegisteredSession = Guid.NewGuid().ToString("D");
+        var pipe = Open(grantKey: key, grantOnly: true, source: source);
+        RegistrationEvidence(pipe, source);
         var path = Path.Combine(folder, HostSettings.FileName);
         var (from, to) = reason == "kill-switch"
             ? ("\"launch\":{\"enabled\":true}", "\"launch\":{\"enabled\":false}")
@@ -1199,8 +1224,24 @@ public sealed class AgentPipeLaunchTests : IDisposable
         if (reason == "scope") { File.WriteAllText(path, File.ReadAllText(path).Replace("\"permissions\":\"ask\"", "\"permissions\":\"ask\",\"allowAllLaunch\":true")); }
         if (atDispatch) { launcher.BeforePrepare = Flip; } else { Flip(); }
         var receipt = await GrantedLaunch(pipe, Ungranted(reason == "scope" ? "allowAll" : "ask"));
-        Assert.Equal((LaunchOutcome.Refused, reason, 0, true), (receipt.Result.Outcome, receipt.Reason, launcher.Launches, flipped));
-        if (!atDispatch) { Assert.NotEmpty(AuditRows()); }
+        var refused = reason == "kill-switch";
+        Assert.Equal((refused ? LaunchOutcome.Refused : LaunchOutcome.Started, refused ? reason : null, refused ? 0 : 1, true),
+            (receipt.Result.Outcome, receipt.Reason, launcher.Launches, flipped));
+        if (refused && !atDispatch) { Assert.NotEmpty(AuditRows()); }
+    }
+
+    // #9067: a settings problem that turns agent launch off still refuses, and says "settings", not "policy".
+    [Fact]
+    public async Task A_settings_problem_that_turns_agent_launch_off_refuses_an_ungranted_launch_as_settings()
+    {
+        using var key = P256KeyPair.Generate();
+        var pipe = Open(grantKey: key, grantOnly: true);
+        var path = Path.Combine(folder, HostSettings.FileName);
+        var text = File.ReadAllText(path);
+        Assert.Contains("\"launch\":{\"enabled\":true}", text);
+        File.WriteAllText(path, text.Replace("\"launch\":{\"enabled\":true}", "\"launch\":true"));
+        var receipt = await GrantedLaunch(pipe, Ungranted());
+        Assert.Equal((LaunchOutcome.Refused, "settings", 0), (receipt.Result.Outcome, receipt.Reason, launcher.Launches));
     }
 
     // An ungranted launch has no counter row: its repeat is told the first refusal's code from the request's record.
@@ -1331,7 +1372,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
     [Theory]
     [InlineData("workspace", "scope")]
     [InlineData("caller", "scope")]
-    [InlineData("name", "policy")]
+    [InlineData("name", "settings")]
     public async Task Grant_scope_and_excluded_sessions_are_checked_on_the_receiver(string why, string reason)
     {
         using var key = P256KeyPair.Generate();
@@ -1746,7 +1787,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
             _ => subject with { ProcessInstance = new(0, subject.ProcessInstance.StartedAt) },
         };
         var denied = await Assert.ThrowsAsync<FleetLaunchDenied>(() => launch.PrepareRemoteAsync(broken, RemoteInput(grant)));
-        Assert.Equal("policy", denied.Message);
+        Assert.Equal(bad == "account" ? "account" : "policy", denied.Message);
     }
 
     [Fact]
@@ -1892,7 +1933,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
 
     // One VM (Dec 14): a remote launch refused as "policy" left no line on the target. The target now logs the request, the peer and the cause.
     [Theory]
-    [InlineData("App", true, "the stated subject is not a session on another host of this host's account")]
+    [InlineData("App", true, "the stated subject is not of this host's account")]
     public async Task A_remote_launch_refused_as_policy_is_logged_on_the_target_with_its_request_and_cause(string workspace, bool otherAccount, string cause)
     {
         using var key = P256KeyPair.Generate();
@@ -1900,9 +1941,9 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var r = OpenRemote(key, source: new FleetPublisherTests.Source(), account: otherAccount ? () => "another-account" : null, log: lines.Add);
         var input = new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty, "SG Builder 271", workspace, "claude", Permissions: "ask", Prompt: "hello");
         var refused = await r.Receiver.ReceiveAsync(r.Channel, r.Data(input, stated: r.Subject));
-        Assert.Equal((LaunchOutcome.Refused, "policy", 0), (refused.Result.Outcome, refused.Reason, launcher.Launches));
-        Assert.Contains($"fleet launch refused: request={request} principal={AgentProtocol.Principal(r.Subject.SourceHost, r.Subject.Session)} reason=policy cause={cause}", lines);
-        Assert.Contains(lines, l => l.StartsWith($"fleet remote launch received: request={request} peer={r.Channel.PeerId[..8]} outcome=refused reason=policy ms=", StringComparison.Ordinal));
+        Assert.Equal((LaunchOutcome.Refused, "account", 0), (refused.Result.Outcome, refused.Reason, launcher.Launches));
+        Assert.Contains($"fleet launch refused: request={request} principal={AgentProtocol.Principal(r.Subject.SourceHost, r.Subject.Session)} reason=account cause={cause}", lines);
+        Assert.Contains(lines, l => l.StartsWith($"fleet remote launch received: request={request} peer={r.Channel.PeerId[..8]} outcome=refused reason=account ms=", StringComparison.Ordinal));
         Assert.DoesNotContain(lines, l => l.Contains("hello", StringComparison.Ordinal));
     }
 
@@ -1913,7 +1954,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var r = OpenRemote(key, source: new FleetPublisherTests.Source(), account: () => "another-account", log: _ => throw new IOException("console gone"));
         var input = new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty, "SG Builder 271", "App", "claude", Permissions: "ask", Prompt: "hello");
         var refused = await r.Receiver.ReceiveAsync(r.Channel, r.Data(input, stated: r.Subject));
-        Assert.Equal((LaunchOutcome.Refused, "policy", 0), (refused.Result.Outcome, refused.Reason, launcher.Launches));
+        Assert.Equal((LaunchOutcome.Refused, "account", 0), (refused.Result.Outcome, refused.Reason, launcher.Launches));
     }
 
     [Fact]
@@ -1954,7 +1995,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         else { launcher.BeforeDispatch = () => account = "456"; }
         var input = new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty, "SG Builder 271", "App", "claude", Permissions: "ask", Prompt: "hello");
         var receipt = await r.Receiver.ReceiveAsync(r.Channel, r.Data(input, stated: r.Subject));
-        Assert.Equal((LaunchOutcome.Refused, "policy", 0), (receipt.Result.Outcome, receipt.Reason, launcher.Launches));
+        Assert.Equal((LaunchOutcome.Refused, "account", 0), (receipt.Result.Outcome, receipt.Reason, launcher.Launches));
     }
 
     // G9c2 (Quality R4zzB536 P2): the lite kill switches remote launch off, before any parse or side effect.
@@ -2678,14 +2719,14 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Fact]
-    public async Task An_unwritable_audit_is_the_audit_unavailable_refusal_and_nothing_is_sent()
+    public async Task An_unwritable_refusal_audit_keeps_the_refusal_reason_and_nothing_is_sent()
     {
         using var key = P256KeyPair.Generate();
         var s = OpenSender(key, mode: new Mode(false), audited: true);
         await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
         using var blocked = new BlockedAuditFile(Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "launches-*.jsonl").Single());
         var receipt = await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
-        Assert.Equal((LaunchOutcome.Refused, "audit-unavailable", 0), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
+        Assert.Equal((LaunchOutcome.Refused, "kill-switch", 0), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
     }
 
     [Theory]

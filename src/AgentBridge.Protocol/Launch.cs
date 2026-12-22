@@ -238,6 +238,10 @@ public sealed record LaunchRequest
     public string? SeatRole { get; init; }
     [JsonIgnore]
     public string? SeatClass { get; init; }
+    // The exact full session id a fleet launch replaces (roster replaces); in process only, like SeatRole.
+    [JsonIgnore]
+    public string? Replaces { get; init; }
+
     // shared-launch-brief.md T2b: the role, provider and digest a fleet launch's prompt was composed from, for its results ledger row.
     // In process only, like SeatRole: set from the fleet input FleetGrantLaunch already checked, never read from a wire request.
     [JsonIgnore]
@@ -332,6 +336,9 @@ public sealed record LaunchOptions
     // Set when the host admits a headless Copilot launch now (its headless path is composed and agents.headless.copilot is on): a client may
     // then offer the Headless tick (headless on the launch).
     public bool? Headless { get; init; }
+    // #8558: with Headless, the permissions a headless launch needs ("allowAll": a headless session cannot answer permission prompts). A
+    // client offers the Headless tick only while these are picked.
+    public string? HeadlessPermissions { get; init; }
     // B3 (#7698): increases with each change within one host run (a restart may start it again, so any other value is a change).
     public int? Version { get; init; }
 }
