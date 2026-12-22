@@ -103,6 +103,88 @@ test('of two devices creating at once, one key wins and the other device waits f
   assert.equal((await manifestOf(records)).holders.length, 1);
 });
 
+test('a creator whose manifest write committed but lost its reply still holds and wraps the key', async () => {
+  const records = relayRecords();
+  const put = records.put;
+  let lose = true;
+  records.put = async (kind, id, expected, body) => {
+    const r = await put(kind, id, expected, body);
+    if (kind === 'manifest' && lose) { lose = false; return { error: 'disconnected', version: 0, body: null }; }
+    return r;
+  };
+  const a = await device(records);
+  assert.deepEqual(await a.ring.pull(), { state: 'unavailable', reason: 'disconnected' });
+  const again = await a.ring.pull();
+  assert.equal(again.state, 'ready', 'the staged candidate is the committed key');
+  assert.ok(records.rows.has(`keywrap/${a.deviceId}`), 'and it wraps to itself once it knows');
+  await a.store.delete();
+  assert.deepEqual((await a.ring.pull()).key.epochKey, again.key.epochKey);
+});
+
+test('a creator whose manifest write commits only after a retry found none reuses its staged key, so the committed one is kept', async () => {
+  const records = relayRecords();
+  const put = records.put;
+  let held = null;
+  records.put = async (kind, id, expected, body) => {
+    // The first manifest write is still on its way when the client gives up on it.
+    if (kind === 'manifest' && !held) { held = () => put(kind, id, expected, body); return { error: 'disconnected', version: 0, body: null }; }
+    return put(kind, id, expected, body);
+  };
+  const a = await device(records);
+  assert.deepEqual(await a.ring.pull(), { state: 'unavailable', reason: 'disconnected' });
+  const putNow = records.put;
+  records.put = async (kind, id, expected, body) => {
+    // The retry finds no manifest; the first write commits just before the retry's.
+    if (kind === 'manifest' && held) { const late = held; held = () => {}; await late(); }
+    return putNow(kind, id, expected, body);
+  };
+  const again = await a.ring.pull();
+  assert.equal(again.state, 'ready');
+  const m = await manifestOf(records);
+  assert.equal(again.key.epoch, m.epoch, 'the key held is the committed one');
+  assert.ok(records.rows.has(`keywrap/${a.deviceId}`), 'and it wraps to itself');
+  await a.store.delete();
+  assert.deepEqual((await a.ring.pull()).key.epochKey, again.key.epochKey);
+});
+
+test('two first pulls sharing one store, whose winning manifest write lost its reply, keep the winning key', async () => {
+  const records = relayRecords();
+  const put = records.put;
+  let lose = true;
+  records.put = async (kind, id, expected, body) => {
+    const r = await put(kind, id, expected, body);
+    if (kind === 'manifest' && lose && !r.error) { lose = false; return { error: 'disconnected', version: 0, body: null }; }
+    return r;
+  };
+  const a = await device(records);
+  const tab = new Keyring({ records, account: ACCOUNT, store: a.store, identity: a.ring.identity });
+  await Promise.all([a.ring.pull(), tab.pull()]);
+  const again = await a.ring.pull();
+  assert.equal(again.state, 'ready', 'the committed key is still kept');
+  assert.ok(records.rows.has(`keywrap/${a.deviceId}`), 'and it wraps to itself');
+  await a.store.delete();
+  assert.deepEqual((await tab.pull()).key.epochKey, again.key.epochKey);
+});
+
+test('a creator whose self-wrap failed retries it, so clearing its storage later still recovers the key', async () => {
+  const records = relayRecords();
+  const put = records.put;
+  let fail = true;
+  records.put = async (kind, id, expected, body) => {
+    if (kind === 'keywrap' && fail) { fail = false; return { error: 'disconnected', version: 0, body: null }; }
+    return put(kind, id, expected, body);
+  };
+  const a = await device(records);
+  const { key } = await a.ring.pull();
+  assert.equal(records.rows.has(`keywrap/${a.deviceId}`), false);
+  assert.equal((await a.ring.pull()).state, 'ready');
+  assert.ok(records.rows.has(`keywrap/${a.deviceId}`), 'the next pull repairs the missing self-wrap');
+  await a.store.delete();
+  const again = await a.ring.pull();
+  assert.equal(again.state, 'ready');
+  assert.deepEqual(again.key.epochKey, key.epochKey);
+});
+
 test('a manifest that is not canonical, or names another account, is refused', async () => {
   const records = relayRecords();
   const a = await device(records);
