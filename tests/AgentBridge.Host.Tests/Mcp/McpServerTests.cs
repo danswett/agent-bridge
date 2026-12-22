@@ -650,6 +650,7 @@ public sealed class McpServerTests
     [Theory]
     [InlineData("bad", "get_launch_options", "{}", 5)]
     [InlineData("bad", "list_agent_sessions", "{}", 1)]
+    [InlineData("bad", "resume_agent_session", "{\"version\":1,\"request\":\"22222222-2222-4222-8222-222222222222\",\"session\":\"11111111-1111-4111-8111-111111111111\"}", 4)]
     [InlineData("tok", "get_launch_options", "{}", 6)]
     [InlineData("tok", "list_fleet_sessions", "{}", 5)]
     [InlineData("tok", "find_fleet_session", "{\"sessionId\":\"Old name\"}", 2)]
