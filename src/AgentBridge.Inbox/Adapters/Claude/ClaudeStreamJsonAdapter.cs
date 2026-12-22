@@ -61,6 +61,8 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         // Into: for a steer, the turn it was meant for (it is written "next"); null for a send. Digest: the payload's, which is what the
         // two doors compare, since a steer envelope and an append envelope for one message never share a fingerprint.
         public string? Into { get; init; }
+        // Begun: its write holds the line and has started (set under the gate); from then it may be on the wire, whole or in part.
+        public bool Begun;
         public required string Digest { get; init; }
         public bool Urgent { get; init; }
     }
@@ -470,7 +472,18 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             }
             if (stale) { op.Admission.TrySetResult(Stale.Result); continue; }
             // A send waits for the turn's end ("later"); a steer is read inside the open turn ("next"). Never "now", which interrupts.
-            try { await client.SendUserAsync(op.Uuid, sessionId, text, op.Into is null ? "later" : "next", default); }
+            try
+            {
+                // Begun only while the adapter is up: one that went down while this waited for the line was never written.
+                if (!await client.SendUserAsync(op.Uuid, sessionId, text, op.Into is null ? "later" : "next", default, () => { lock (gate) { return op.Begun = down is null; } }))
+                {
+                    string why;
+                    // Going down already landed everything else: this one alone is refused with no effect.
+                    lock (gate) { ops.Remove(op.Key.Id); (writing, sending, why) = (false, null, down!); }
+                    op.Admission.TrySetResult(new(Outcome.Refused, Reason: why, ProvenNoEffect: true));
+                    return;
+                }
+            }
             // Refused before any of it was written: the transport was already down, so nothing more is written and this one had no effect.
             catch (ClaudeClosedException)
             {
@@ -488,7 +501,8 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
                 lock (gate)
                 {
                     // This one's "unknown" is the adapter's: said once, for it.
-                    if (op.Now.State == Queued) { op.Now.Reconciling = true; Emit("unknown", op, null); wentDown = true; }
+                    // Not again when going down already said it (#8377 review: a begun send that failed after the stream closed said it twice).
+                    if (op.Now.State == Queued) { op.Now.Reconciling = true; if (!wentDown) { Emit("unknown", op, null); wentDown = true; } }
                     (writing, sending, fell) = (false, null, Broken());
                 }
                 op.Admission.TrySetResult(new(Outcome.Unknown, Reason: "outcome-unknown:" + e.GetType().Name)); // before Land: its own reason wins
@@ -712,7 +726,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     (Op[] Dropped, Op[] Unsettled) Fall(string why, bool ends = true)
     {
         down ??= "claude:" + why;
-        Op[] dropped = [.. held], unsettled = [.. ops.Values.Where(o => !o.Now.Settled && !held.Contains(o) && o != sending)];
+        Op[] dropped = [.. held], unsettled = [.. ops.Values.Where(o => !o.Now.Settled && !held.Contains(o) && (o != sending || o.Begun))];
         foreach (var op in unsettled) { op.Now.Reconciling = true; }
         // Once: the stream closing after the adapter already went down this way (no msg_lifecycle_v1) says nothing new.
         if (!wentDown) { wentDown = true; Emit("unknown", open, null); }

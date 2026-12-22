@@ -106,8 +106,10 @@ public sealed class ClaudeClient(IAcpLines lines)
         Names(Prop(await RequestAsync(new ClaudeInitialize("initialize", null), ClaudeJson.Default.ClaudeInitialize, ct), "capabilities"));
     // One user message under a uuid we choose; the runtime names that uuid in command_lifecycle and in the turn's result. Priority is
     // "next" (read at the next tool boundary of an open turn), "later" (waits for the turn's end) or absent.
-    public Task SendUserAsync(string uuid, string sessionId, string text, string? priority, CancellationToken ct) =>
-        WriteAsync(JsonSerializer.Serialize(new("user", uuid, sessionId, null, new("user", [new("text", text)]), priority), ClaudeJson.Default.ClaudeUser), ct);
+    // begin: asked once this write holds the line and the client is open, immediately before it is written; false and nothing is
+    // written (the result is false). True marks the write as begun for the caller, under the caller's own lock.
+    public Task<bool> SendUserAsync(string uuid, string sessionId, string text, string? priority, CancellationToken ct, Func<bool>? begin = null) =>
+        WriteAsync(JsonSerializer.Serialize(new("user", uuid, sessionId, null, new("user", [new("text", text)]), priority), ClaudeJson.Default.ClaudeUser), ct, begin: begin);
     // Answers a request of the runtime's (can_use_tool) with a control_response naming its id. response is JSON the caller built with a
     // JSON writer; the id is encoded here, so nothing reaches the line unescaped. still: asked once this write holds the line,
     // immediately before it is written; false and nothing is written (the answer is false). An answer can wait here behind another
@@ -121,7 +123,7 @@ public sealed class ClaudeClient(IAcpLines lines)
     // reached the line writer). A caller that stops waiting on a write that blocks (review, Dec 21: a cancel could hang on it) leaves it
     // holding the line until it ends, so nothing is written alongside it; if it then fails, part of a line may be on the stream, and
     // every later write fails as after the stream closed.
-    async Task<bool> WriteAsync(string line, CancellationToken ct, Func<bool>? still = null)
+    async Task<bool> WriteAsync(string line, CancellationToken ct, Func<bool>? still = null, Func<bool>? begin = null)
     {
         // Request ids are fixed ASCII or encoded, and the JSON is unindented with control characters escaped, so the line has no embedded newline.
         await writes.WaitAsync(ct);
@@ -130,7 +132,9 @@ public sealed class ClaudeClient(IAcpLines lines)
         try
         {
             if (still?.Invoke() == false) { return false; }
-            write = closed ? throw new ClaudeClosedException() : lines.WriteLineAsync(line, CancellationToken.None).AsTask();
+            if (closed) { throw new ClaudeClosedException(); }
+            if (begin?.Invoke() == false) { return false; }
+            write = lines.WriteLineAsync(line, CancellationToken.None).AsTask();
             try { await write.WaitAsync(ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { abandoned = true; throw; }
             return true;
@@ -139,7 +143,9 @@ public sealed class ClaudeClient(IAcpLines lines)
         {
             // A write its caller stopped waiting on goes to the handler even if it has ended by now (#8377 review: one that failed between
             // the caller's cancel and this check released the line and left the client open).
-            if (write is null || (!abandoned && write.IsCompleted)) { writes.Release(); }
+            // A write its caller waited on that failed may have left part of a line too (#8377 review: a write queued behind it went out
+            // after the partial line), so the client closes before the line is released.
+            if (write is null || (!abandoned && write.IsCompleted)) { if (write is { IsCompletedSuccessfully: false }) { closed = true; } writes.Release(); }
             // The line is released whatever a WriteFailed handler throws (#8377 review: one that threw held every later write for good).
             else { _ = write.ContinueWith(t => { try { if (!t.IsCompletedSuccessfully) { _ = t.Exception; closed = true; if (Interlocked.Exchange(ref writeFailed, 1) == 0) { WriteFailed?.Invoke(); } } } finally { writes.Release(); } }, TaskScheduler.Default); }
         }

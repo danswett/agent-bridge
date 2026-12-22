@@ -116,10 +116,6 @@ public sealed class ClaudeClientTests
     [Fact]
     public async Task A_user_message_is_written_as_the_captured_line_with_a_priority_only_when_one_is_given()
     {
-        // A write the stream refuses reaches the caller; the client itself stays open for the next one.
-        fake.FailWrites = true;
-        await Assert.ThrowsAsync<IOException>(() => client.SendUserAsync(A, Session, "lost", "later", default).WaitAsync(Within));
-        fake.FailWrites = false;
         await client.SendUserAsync(A, Session, "Reply with the single word LATER.", "later", default).WaitAsync(Within);
         Assert.Equal("""{"type":"user","uuid":"11111111-1111-4111-8111-111111111111","session_id":"00000000-0000-4000-8000-000000000001","parent_tool_use_id":null,"message":{"role":"user","content":[{"type":"text","text":"Reply with the single word LATER."}]},"priority":"later"}""", await fake.Next());
         // Text with quotes, line breaks and non-ASCII stays one line and reads back unchanged.
