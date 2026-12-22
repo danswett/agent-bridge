@@ -55,7 +55,14 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
         var gone = !hosts.Alive(record.OldPair.HostPid, record.OldPair.HostStarted) && !hosts.Alive(record.OldPair.LauncherPid, record.OldPair.LauncherStarted);
         if (gone && !launcherPassesSwitch)
         {
-            new LegacySwitch(profileFolder, time, log).FinishStart(record.Generation, hosts.StartRootAlias, exitBy < cutoff ? exitBy : cutoff, ct);
+            // Not finished while its own marker stands (its lock held, say): tried again until the exit cutoff, then
+            // recovered; never taken to the health gate with the root alias unstarted.
+            var legacy = new LegacySwitch(profileFolder, time, log);
+            while (!legacy.FinishStart(record.Generation, hosts.StartRootAlias, exitCutoff, ct) && legacy.Stands(record.Generation))
+            {
+                if (time.GetUtcNow() >= exitCutoff) { return await RecoverAsync(record, rollbackReserve, "the legacy start was not finished by its cutoff", hosts, recovery, ct); }
+                await Task.Delay(Poll, time, ct);
+            }
         }
         var exited = gone || await new SwitchExit(profileFolder, time, log) { Poll = Poll }
             .RunAsync(record, launcherPassesSwitch, exitCutoff, hosts.AskRestart, hosts.Alive, hosts.StartRootAlias, ct);
