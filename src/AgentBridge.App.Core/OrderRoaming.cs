@@ -411,7 +411,8 @@ public sealed class OrderRoaming
             _ => OrderRoamState.NotFullySynced,
         };
         if (state == OrderRoamState.Synced) { SyncedAt = time.GetUtcNow(); }
-        Report(state, again: state == OrderRoamState.Synced);
+        // Every settled cycle tells Settings, an unchanged state too: the status line's time moves on.
+        Report(state, again: true);
         Release();
     }
 
