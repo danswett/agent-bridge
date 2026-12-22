@@ -27,8 +27,6 @@ public sealed class RoleSeatBackend
             ? HMACSHA256.HashData(Convert.FromBase64String(options.TokenKey!), "agent-bridge launch index scope v1"u8) : null;
         var roles = (options.ReviewRecords.ReadAllRoles ?? "chief,quality").Split(',', StringSplitOptions.TrimEntries);
         ReviewReadAllSeats = roles.All(r => AgentBridge.Protocol.LaunchProtocol.IsRole(r)) ? [.. roles.Select(RoleSeatIdOf).Distinct()] : [];
-        LaunchScopeKey = Store is not null && options.RoleSeats.LaunchIndex
-            ? HMACSHA256.HashData(Convert.FromBase64String(options.TokenKey!), "agent-bridge launch index scope v1"u8) : null;
     }
 
     // The seat ID of a catalog role, exactly as the host's RoleSeatId computes it (a version-4 UUID from SHA-256 of the name).

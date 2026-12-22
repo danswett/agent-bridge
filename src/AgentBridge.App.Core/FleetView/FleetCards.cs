@@ -161,13 +161,14 @@ namespace AgentBridge.App.Core
         internal const int MaxRosterPages = 64;
 
         // The page's only source (owner rule, Dec 15): fleet.list from this machine's host, every page of one snapshot.
-        // Asked for while a read runs, it is that read: it ends when the roster has come, not at once with none.
+        // Asked for while a read runs, it is that read: it ends when the roster has come, not at once with none. The read is no one
+        // caller's, so a caller's token ends only its own wait, never the read the others are waiting on.
         public Task ReadRosterAsync(CancellationToken ct = default)
         {
             lock (rosterLock)
             {
-                if (rosterReading is not { IsCompleted: false }) { rosterReading = ReadRosterOnceAsync(ct); }
-                return rosterReading;
+                if (rosterReading is not { IsCompleted: false }) { rosterReading = ReadRosterOnceAsync(CancellationToken.None); }
+                return rosterReading.WaitAsync(ct);
             }
         }
 

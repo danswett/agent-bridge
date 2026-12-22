@@ -93,3 +93,17 @@ test('a card that changes session while the sheet is open converts nothing, and 
   now.update({ offered: true });
   assert.equal(now.status.textContent, '');
 });
+test('a card rebound to a session with nothing said clears what it said for the last one', async () => {
+  let id = 'session-a';
+  const view = new ToHeadless({ machineName: 'Test PC', key: () => `host-1\n${id}`, confirm: () => true, convert: () => ({ outcome: 'refused', reason: 'in-turn' }) });
+  view.update({ offered: true });
+  await view.press();
+  assert.equal(view.status.dataset.tone, 'warn');
+  id = 'session-b';
+  view.update({ offered: true });
+  assert.equal(view.status.textContent, '');
+  assert.equal(view.status.dataset.tone, undefined);
+  id = 'session-a';
+  view.update({ offered: true });
+  assert.equal(view.status.textContent, 'Not converted: it is in a turn; try again once it is between turns.');
+});

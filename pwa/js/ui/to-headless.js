@@ -82,7 +82,8 @@ export class ToHeadless {
     this.#key = key;
     shown.set(key, this);
     const kept = outcomes.get(key);
-    if (kept) { this.#show(kept.text, kept.tone); }
+    // A session with nothing said shows nothing: never what was said for the one the card showed before.
+    if (kept) { this.#show(kept.text, kept.tone); } else { delete this.status.dataset.tone; this.status.textContent = ''; }
   }
   #draw() { this.button.disabled = !this.pressable; }
   #show(text, tone) { this.status.dataset.tone = tone; this.status.textContent = text; }
