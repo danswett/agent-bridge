@@ -240,6 +240,23 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal(new (string, int)[] { (suspended, 1) }, store.HeldSessions());
     }
 
+    // #8593 review (GyOxk): a connected keeper's session is named from the store being cleared, so it is kept, and nothing reopens it.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void Clear_ended_keeps_a_connected_keepers_session_named_in_the_store_being_cleared()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now, logged.Add);
+        var store = inbox.OrCreate()!;
+        var (request, nonce, named) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+        Assert.Null(store.BeginLaunch(request, nonce));
+        Assert.Null(store.Register(request, nonce, "keeper"));
+        Assert.Null(store.NameSession(request, "keeper", named));
+        foreach (var s in new[] { named, "gone" }) { Assert.Null(Admit(store, s).Refused); }
+        var preview = System.Text.Json.JsonSerializer.SerializeToElement(inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { }), _ => false, () => [request]));
+        Assert.Equal(1, preview.GetProperty("ops").GetInt32());
+        inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { apply = true, expect = preview.GetProperty("expect").GetString() }), _ => false, () => [request]);
+        Assert.Equal(new (string, int)[] { (named, 1) }, store.HeldSessions());
+    }
+
     // #7218 verdict follow-up: an agent's headless launch keeps its authenticated agent origin on the first prompt (never a person's), as an
     // agent's later mail does; a person's launch stays a person's.
     [Theory]

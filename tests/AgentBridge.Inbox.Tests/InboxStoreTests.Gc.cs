@@ -225,6 +225,31 @@ public sealed partial class InboxStoreTests
         Assert.Equal(after + InboxStore.MetaPerOp, s.Usage().Metadata); // repricing settles once
     }
 
+    // #8593 review (G8UX5): a settled steer stays provider-admitted but is final, so settling it charges its real size and the sweep
+    // reprices one settled at the worst case, as any other final row.
+    [Fact]
+    public void A_settled_steer_is_charged_its_real_size_when_it_settles_and_by_the_sweep()
+    {
+        using var s = Open();
+        var steer = E(1);
+        Assert.Equal("ok", R(s, steer));
+        Assert.Null(s.Transition(steer.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+        Assert.Equal(InboxStore.MetaPerOp, s.Usage().Metadata);
+        Assert.Null(s.Transition(steer.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted, false, AgentBridge.Inbox.Host.InboxHost.SteerSettled)));
+        var real = s.Usage().Metadata;
+        Assert.InRange(real, 1, InboxStore.MetaPerOp / 4);
+        var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
+        using (var raw = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={file};Pooling=False"))
+        {
+            raw.Open();
+            using var c = raw.CreateCommand();
+            c.CommandText = $"UPDATE operations SET meta_bytes = {InboxStore.MetaPerOp}";
+            c.ExecuteNonQuery();
+        }
+        Assert.Equal(0, s.Collect());
+        Assert.Equal(real, s.Usage().Metadata);
+    }
+
     // #8568 item 4: the person's clear-ended deletes an ended session's operations (live ones too, past one GC batch) and its ownership row, and
     // leaves a live session and every stream's dedup alone.
     [Fact]
