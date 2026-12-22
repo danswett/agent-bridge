@@ -13,6 +13,9 @@ public sealed class CardContext
     public Func<string?> MachineName { get; init; } = () => null;
     // Whether a card names its machine: once the app shows more than one.
     public Func<bool> ShowMachine { get; init; } = () => false;
+    // The name the app shows for a machine, by its relay device id or a unique start of it (an agent's message names
+    // its sender's machine by id); null for one it does not know.
+    public Func<string, string?> MachineNameOf { get; init; } = _ => null;
     public Func<string?> ReadOnlyWhy { get; init; } = () => null;
     public Func<bool> ShowDetail { get; init; } = () => true;
     public Func<bool> ReturnSends { get; init; } = () => false;
@@ -23,6 +26,8 @@ public sealed class CardContext
     // 256 KiB (sessions.attach.blob). Null for this machine, whose pipe takes them.
     public IBlobStore? Blobs { get; init; }
     public string? BlobsFor { get; init; }
+    // The machine's key, which names what its host made for this device (sent-image thumbnails).
+    public string MachineKey { get; init; } = "";
     public Func<string, Task<Session?>>? FetchDetail { get; init; }
     // session.get { id, agent }: one delegate in full (Attribution.FetchDelegateAsync); null once
     // it has gone. Throws as the connection does.
@@ -65,6 +70,7 @@ public sealed partial class SessionCardViewModel : Observable
     ReplyViewModel? reply;
     EndSessionViewModel? end;
     SessionWindowViewModel? window;
+    ClearInputViewModel? clearInput;
     FleetNameViewModel? fleetName;
     string? orphanText;
     string? orphanNote;
@@ -120,6 +126,13 @@ public sealed partial class SessionCardViewModel : Observable
         result.Changed += OnStoredChanged;
         return result;
     }
+    // A sent image's thumbnail from the host (reference: "@<path>"); null when it cannot be asked.
+    public Task<SentThumbnail>? AskThumbnail(string reference) =>
+        ctx.Host is { State: LinkState.Connected } host && host.Can(ThumbnailProtocol.Capability)
+            ? SentThumbnailFetcher.Shared.FetchAsync(host, reference, ct => host.CallAsync<ThumbnailResult?>(ThumbnailProtocol.Op,
+                new ThumbnailRequest { Session = session.Id, Ref = reference }, TimeSpan.FromSeconds(15), ct))
+            : null;
+    public string HostKey => ctx.MachineKey;
     // Its delegates (ui.md §6.3): the strip, the Delegates tab, the inspector and the
     // conversation's one-line events.
     public DelegatesViewModel Delegates { get; }
@@ -128,6 +141,8 @@ public sealed partial class SessionCardViewModel : Observable
     public string AgentName => AgentNames.GetValueOrDefault(session.Agent, "Agent");
     public bool HasDisplayTitle => !string.IsNullOrWhiteSpace(session.DisplayTitle);
     public string Title => HasDisplayTitle ? session.DisplayTitle! : string.IsNullOrWhiteSpace(session.Title) ? "Untitled session" : session.Title;
+    public string? MachineNameOf(string id) => ctx.MachineNameOf(id);
+
     public string Meta => string.Join(" · ", new[] { ctx.ShowMachine() ? ctx.MachineName() : null, AgentName, session.Repository ?? Words.LastSegment(session.Cwd), session.Branch, session.Model }.Where(s => !string.IsNullOrEmpty(s)));
 
     public async Task<string> RenameAsync(string? title, string? initialTitle = null)
@@ -167,11 +182,13 @@ public sealed partial class SessionCardViewModel : Observable
     {
         get
         {
-            if (!ReferenceEquals(rulesFor, session)) { rules = StatusRules.For(session); rulesFor = session; }
+            var current = ctx.Current();
+            if (!ReferenceEquals(rulesFor, session) || rulesCurrent != current) { rules = StatusRules.For(session, current); rulesFor = session; rulesCurrent = current; }
             return rules!;
         }
     }
     Session? rulesFor;
+    bool rulesCurrent;
     StatusLine? rules;
 
     StatusLine? MovingLine => move is { IsMoving: true } m ? new StatusLine(StatusRules.Moving, StatusGlyph.Working, "working", [m.RowText], StatusTone.Plain, false) : null;
@@ -242,7 +259,17 @@ public sealed partial class SessionCardViewModel : Observable
     // carries the main agent's, and own's stands in when the top-level text is absent
     // (docs/design/subagents.md, "New clients"; Attribution.MainVoiceOf, the PWA's rule). A
     // delegate's words are only ever on its own row, strip item or inspector (Delegates).
-    MainVoice Voice => Attribution.MainVoiceOf(session);
+    // Read by most of the pane's properties, so once for each record, as Rules (#7703 P8).
+    MainVoice Voice
+    {
+        get
+        {
+            if (!ReferenceEquals(voiceFor, session)) { voice = Attribution.MainVoiceOf(session); voiceFor = session; }
+            return voice!;
+        }
+    }
+    Session? voiceFor;
+    MainVoice? voice;
     bool ResponseByDelegate => !string.IsNullOrEmpty(session.Activity.Source?.Response) || string.IsNullOrEmpty(session.Activity.Response);
     // Whether the host says whose the words are (pwa/js/attribution.js): source, own or a delegate
     // list. A host that doesn't (Claude and Codex until #84's later slices, an older host on another
@@ -360,6 +387,7 @@ public sealed partial class SessionCardViewModel : Observable
     public ReplyViewModel? Reply { get => reply; private set => Set(ref reply, value); }
     public EndSessionViewModel? End { get => end; private set => Set(ref end, value); }
     public SessionWindowViewModel? Window { get => window; private set => Set(ref window, value); }
+    public ClearInputViewModel? ClearInput { get => clearInput; private set => Set(ref clearInput, value); }
     public FleetNameViewModel? FleetName { get => fleetName; private set => Set(ref fleetName, value); }
 
     // An answer typed for a question that changed or went before it was sent: kept, not lost.
@@ -454,15 +482,34 @@ public sealed partial class SessionCardViewModel : Observable
 
     void RefreshPrompt()
     {
+        var shown = Shown();
+        promptSeen = prompts.Observe(shown);
+        prompt = PromptOrigin.Of(shown, promptSeen.Repeat, ctx.MachineNameOf);
+        if (promptSeen.Fresh || promptTurn != shown.Activity.Turn) { promptOpen = false; }
+        promptTurn = shown.Activity.Turn;
+    }
+
+    Session Shown()
+    {
         var shown = session;
         if (string.IsNullOrEmpty(shown.Activity.UserMessage) && stored?.PromptFor(shown.Activity.Turn) is { } held)
         {
             shown = shown with { Activity = shown.Activity with { UserMessage = held.Text, UserMessageFrom = held.From, UserMessageLabel = held.Label } };
         }
-        promptSeen = prompts.Observe(shown);
-        prompt = PromptOrigin.Of(shown, promptSeen.Repeat);
-        if (promptSeen.Fresh || promptTurn != shown.Activity.Turn) { promptOpen = false; }
-        promptTurn = shown.Activity.Turn;
+        return shown;
+    }
+
+    // Bumped when the machines' names change, so history drawn with the old names is drawn again.
+    public int MachineNames { get; private set; }
+
+    // A machine arrived or was named since this card's prompt was read: an agent's message from it names it now. The prompt is not
+    // observed again, which would count it as a repeat.
+    public void MachineNamesChanged()
+    {
+        prompt = PromptOrigin.Of(Shown(), promptSeen.Repeat, ctx.MachineNameOf);
+        MachineNames++;
+        Raise(nameof(MachineNames));
+        foreach (var name in ConversationProperties) { Raise(name); }
     }
 
     void OnStoredChanged() => (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>
@@ -497,6 +544,7 @@ public sealed partial class SessionCardViewModel : Observable
         reply?.Refresh();
         end?.Refresh();
         window?.Refresh();
+        clearInput?.Refresh();
         fleetName?.Refresh();
         RaiseAll();
     }
@@ -593,6 +641,15 @@ public sealed partial class SessionCardViewModel : Observable
         }
         else if (!windows && window is not null) { window.Dispose(); Window = null; }
         window?.Refresh();
+        var clears = caps.Contains(SessionInput.Capability) && session.Agent == AgentKind.Copilot;
+        if (clears && clearInput is null)
+        {
+            ClearInput = new(confirm => ctx.Host is { } host ? host.CallAsync(SessionInput.Clear, new { id = session.Id, confirm }, TimeSpan.FromSeconds(15))
+                : Task.FromException<System.Text.Json.JsonElement>(new IOException("the machine is not connected")),
+                () => ctx.Current() && ctx.SnapshotCurrent() && ctx.Host?.State == LinkState.Connected, ctx.MachineName);
+        }
+        else if (!clears && clearInput is not null) { clearInput.Dispose(); ClearInput = null; }
+        clearInput?.Refresh();
         var enrollment = LocalPersonEligibility.CanEnroll(ctx.EnrollmentOrigin, session.Agent, EnrollmentCaller.App, readOnly: false);
         if (enrollment && fleetName is null && ctx.Host is { } localHost)
         {
@@ -750,6 +807,7 @@ public sealed partial class SessionCardViewModel : Observable
         reply?.Detach();
         end?.Dispose();
         window?.Dispose();
+        clearInput?.Dispose();
         fleetName?.Dispose();
         receipt?.Dispose();
         EndClosed();

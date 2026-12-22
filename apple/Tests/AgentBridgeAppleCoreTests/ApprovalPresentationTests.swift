@@ -36,3 +36,49 @@ import Testing
     #expect(mixed.hasHidden && mixed.hasRightToLeft && mixed.hasPowerShellLookAlikes)
     #expect(!ApprovalPresentation("…−").hasPowerShellLookAlikes)
 }
+
+@Test func approvalWarnsAboutHostEscapesWithoutExpandingThemInTheCard() {
+    let source = #"a\u200Bdef\u000D \u05d0 \u{1EE00} \u{E0100}"#
+    let card = ApprovalPresentation(source)
+    #expect(card.hasHidden && card.hasRightToLeft)
+    #expect(!card.hasPowerShellLookAlikes)
+    #expect(card.text.utf8.elementsEqual(source.utf8))
+    #expect(ApprovalPresentation(#"\u000D"#).hasHidden)
+    #expect(ApprovalPresentation(#"\u{E0100}"#).hasHidden)
+    #expect(ApprovalPresentation(#"\u{1EE00}"#).hasRightToLeft)
+}
+
+@Test func approvalChecksEscapedMarksInContextAndLeavesPrintableEscapesAlone() {
+    #expect(ApprovalPresentation(#"\u0301"#).hasHidden)
+    #expect(ApprovalPresentation(#" \u0301\u0302"#).hasHidden)
+    let literal = #"e\u0301 \u0041 \u2014 \u{1f600} \u0009 \u000a"#
+    let card = ApprovalPresentation(literal)
+    #expect(!card.hasHidden && !card.hasRightToLeft && !card.hasPowerShellLookAlikes)
+    #expect(card.text == literal)
+    let mixed = ApprovalPresentation("\\u05D0\u{202E}—")
+    #expect(mixed.hasHidden && mixed.hasRightToLeft && mixed.hasPowerShellLookAlikes)
+    #expect(mixed.text == #"\u05D0\u202E—"#)
+}
+
+@Test func approvalHandlesSurrogatePairsAndContinuesAfterMalformedEscapes() {
+    let pair = ApprovalPresentation(#"\uD83B\uDE00"#)
+    #expect(pair.hasRightToLeft && !pair.hasHidden)
+    #expect(pair.text == #"\uD83B\uDE00"#)
+    #expect(ApprovalPresentation(#"\uD800"#).hasHidden)
+    let bad = #"\u123 \u{} \u{110000} \u{000200B} \u{zz} \U05D0 \u{200B"#
+    let plain = ApprovalPresentation(bad)
+    #expect(plain.text == bad && !plain.hasHidden && !plain.hasRightToLeft)
+    #expect(ApprovalPresentation(bad + #"\u2067"#).hasHidden)
+}
+
+@Test func approvalShowsAFallbackOnlyWhenTheMessageIsAbsent() {
+    #expect(ApprovalPresentation("").text == "No approval message was provided.")
+    #expect(ApprovalPresentation("  ").text == "  ")
+}
+
+@Test func approvalKeepsRawMarksOnTheLastVisibleDigitOfAnEscapedSpace() {
+    let source = #"\u00A0"# + "\u{301}\u{302}"
+    let card = ApprovalPresentation(source)
+    #expect(card.hasHidden)
+    #expect(card.text.utf8.elementsEqual(source.utf8))
+}

@@ -19,6 +19,17 @@ static partial class CiPlan
     // The merge-burst canceller (MainCoalesce): it reads the plan's list of earlier runs, not a selection, and checks nothing.
     const string Coalesce = "coalesce";
     const string CoalesceIf = "github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.coalesce != ''";
+    // One solution build per run and system (quality/README.md): hosted shards of one pull-request run may share a build.
+    const string BuildOnce = "product-build";
+    const string BuildOnceArtifact = "product-build-${{ matrix.os }}";
+    const string BuildOnceSwitch = "${{ vars.AB_CI_BUILD_ONCE == 'true' && github.event_name == 'pull_request' && matrix.os != 'windows-11-arm' && 'true' || '' }}";
+    const string BuildOnceHosted = "env.BUILD_ONCE == 'true' && runner.environment == 'github-hosted'";
+    // The local composite actions a job other than product may call: neither touches an artifact (CiBuildOnceTests).
+    internal static readonly IReadOnlySet<string> BuildOnceSafeActions = new HashSet<string>(StringComparer.Ordinal) { "./.github/actions/install-trivy", "./.github/actions/arm64-foreground" };
+    const string BuildOnceRestore = "dotnet restore AgentBridge.slnx --nologo";
+    const string BuildOnceShares = BuildOnceHosted + " && steps.take-build.outputs.taken != 'true' && (matrix.os == 'windows-latest' && matrix.shard == '2' || matrix.os == 'ubuntu-latest' && matrix.shard == '1')";
+    // The look, unpack and stage scripts, whole: the manifest check (commit, system, SHA-256) before the unpack is in them.
+    const string BuildOnceScripts = "E0CC0F49C26BEE1DC07DCB5906296E869256E77ED64527D12D18281CDDC4C71F";
     const string PublishGate = "publish-gate";
     // The output the plan job sets, outside the selector, when the whole ring must run: it gates
     // nothing by its own name.
@@ -64,10 +75,10 @@ static partial class CiPlan
     const string AppStepNeeds = "${{ steps.waiver.outputs.needs || toJSON(needs) }}";
     // The step's whole command, compared exactly: a shell comment or another command in the script that
     // merely mentions the expression is not it (YAML comments never reach the parsed scalar).
-    const string AppStepRun = "echo \"result=$(echo \"$NEEDS\" | jq -r '.app.result')\" >> \"$GITHUB_OUTPUT\"";
+    const string AppStepRun = "\"result=$((ConvertFrom-Json $env:NEEDS -AsHashtable).app.result ?? 'null')\" | Add-Content $env:GITHUB_OUTPUT";
     const string ConcurrencyGroup =
-        "${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id) }}";
-    const string CancelInProgress = "${{ github.event_name == 'pull_request' }}";
+        "${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.ref == 'refs/heads/main' && github.event_name == 'push' && github.run_attempt == '1' && (vars.AB_CI_MAIN_LANES == '2' && ((endsWith(github.run_number, '1') || endsWith(github.run_number, '3') || endsWith(github.run_number, '5') || endsWith(github.run_number, '7') || endsWith(github.run_number, '9')) && 'main-b' || 'main-a') || vars.AB_CI_MAIN_LANES == '3' && ((endsWith(github.run_number, '0') || endsWith(github.run_number, '1') || endsWith(github.run_number, '2') || endsWith(github.run_number, '3')) && 'main-a' || (endsWith(github.run_number, '4') || endsWith(github.run_number, '5') || endsWith(github.run_number, '6')) && 'main-b' || 'main-c')) || github.run_id) }}";
+    const string CancelInProgress = "${{ github.event_name == 'pull_request' && (vars.AB_CI_PR_RERUN_WAITS != 'true' || github.run_attempt == '1') }}";
     // publish's own group, keeping every waiting publish (queue: max) where the default lets the
     // next to arrive replace the one waiting: a re-run of an old run could otherwise replace a
     // newer run's waiting publish (#938's review). Only publish: elsewhere a newer run is meant to
@@ -103,8 +114,10 @@ static partial class CiPlan
             : $"needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.{id} == 'true'";
         // Consumers fail on unavailable input rather than inheriting the producer's implicit skip.
         var guards = (id == "app-installer" || id == "app" && usesPack ? "!cancelled() && " : "") + (postMerge ? NotPullRequest + " && " : "")
-            // A main push with AB_CI_MAIN_PUSH_SHARDS skips runner-pool on purpose (docs/design/ci-runners.md); a failed one still stops product.
-            + (usesPool ? "!cancelled() && needs.plan.result == 'success' && (needs.runner-pool.result == 'success' || needs.runner-pool.result == 'skipped') && " : "");
+            // A main push with AB_CI_MAIN_PUSH_SHARDS skips runner-pool on purpose, and when it fails there it only loses borrowing,
+            // so product runs on its static lists (docs/design/ci-runners.md); anywhere else a failed one still stops product.
+            + (usesPool ? "!cancelled() && needs.plan.result == 'success' && (needs.runner-pool.result == 'success' || needs.runner-pool.result == 'skipped' || "
+                + "needs.runner-pool.result == 'failure' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '') && " : "");
         return guards.Length == 0 ? selected : $"{guards}({selected})";
     }
 
@@ -158,6 +171,8 @@ static partial class CiPlan
         if (jobs.TryGetValue(Coalesce, out var coalesce) && (!Needs(coalesce).SetEquals([Plan]) || Expression(Scalar(coalesce, "if") ?? "") != CoalesceIf
             || Scalar(coalesce, "continue-on-error") != "true"))
             Add($"ci.yml {Coalesce} must need exactly [plan], run only if: {CoalesceIf}, and continue on error");
+        foreach (var problem in BuildOnceProblems(jobs))
+            Add(problem);
 
         // Main replaces only the pending run; the running run and reruns finish (quality/README.md §4.7).
         if (Child(root, "concurrency") is not YamlMappingNode concurrency
@@ -258,7 +273,8 @@ static partial class CiPlan
             {
                 var shards = matrix is null ? null : Child(matrix, "shard") as YamlSequenceNode;
                 var excluded = matrix is null ? null : Child(matrix, "exclude") as YamlSequenceNode;
-                if (matrix?.Children.Count != 3 || shards is null || !shards.Children.Select(n => n.ToString()).SequenceEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"])
+                if (matrix?.Children.Count != 3 || shards is null || !shards.Children.Select(n => n.ToString()).SequenceEqual(["5", "6", "7", "8", "9", "1", "2", "3", "4"])
+                    || matrix.Children.Keys.First().ToString() != "shard"
                     || Normalize(Scalar(product, "name") ?? "") != ProductShardName || excluded?.Children.Count != 13
                     || !excluded.Children.OfType<YamlMappingNode>().All(e => e.Children.Count == 2)
                     || !excluded.Children.OfType<YamlMappingNode>().Select(e => $"{Scalar(e, "os")}/{Scalar(e, "shard")}").SequenceEqual(["windows-11-arm/2", "windows-11-arm/3", "windows-11-arm/4", "windows-11-arm/5", "windows-11-arm/6", "windows-11-arm/7", "windows-11-arm/8", "windows-11-arm/9", "ubuntu-latest/5", "ubuntu-latest/6", "ubuntu-latest/7", "ubuntu-latest/8", "ubuntu-latest/9"]))
@@ -652,6 +668,93 @@ static partial class CiPlan
     }
 
     /// <summary>An if: as an expression: normalized, and without the optional ${{ }} around it.</summary>
+    // A shared build is pull-request code built with the read-only token: the same trust as the shards of that run that test it,
+    // and no more. So only product's own steps may name the artifact, only behind the switch (a pull request, a hosted x64 leg),
+    // and a shard that took none builds, blocking, as it always did; no step of the five may fail the shard.
+    static IEnumerable<string> BuildOnceProblems(Dictionary<string, YamlMappingNode> jobs)
+    {
+        static bool Artifact(YamlMappingNode step, string kind) => (Scalar(step, "uses") ?? "").StartsWith($"actions/{kind}-artifact@", StringComparison.OrdinalIgnoreCase);
+        static string Selector(YamlMappingNode step) => Child(step, "with") is YamlMappingNode with ? Scalar(with, "name") ?? Scalar(with, "pattern") ?? "" : "";
+        // Either real name, by download-artifact's own matching (minimatch: * ? [..]; braces and extglobs count as a match). An
+        // expression stands for its job's matrix values if it is matrix.<key>, else for one of the strings it quotes, and for
+        // anything if there is none or one holds a brace; the values it stands for are globs too (a quoted 'product-*').
+        // Whatever this matcher does not model counts as a match: a negated pattern (!x matches every other name) and a
+        // backslash (minimatch's escape). A run: step is covered where it says `gh run download` or fetches an artifact's zip.
+        static bool Globs(YamlMappingNode job, string selector)
+        {
+            const string expression = @"\$\{\{(.*?)\}\}";
+            var literal = Regex.Replace(selector, expression, "", RegexOptions.Singleline);
+            if (literal.IndexOfAny(['{', '}', '(', ')', '|', '\\']) >= 0 || selector.TrimStart().StartsWith('!')) return true;
+            string Glob(string text) => Regex.Replace(text, @"\[!?[^\]]+\]|.", m => m.Value switch
+            {
+                "*" => ".*", "?" => ".", { Length: > 1 } set => set.Replace("[!", "[^", StringComparison.Ordinal), var one => Regex.Escape(one),
+            }, RegexOptions.Singleline);
+            string Values(string code)
+            {
+                var values = Regex.Match(code.Trim(), @"^matrix\.([\w-]+)$") is { Success: true } key && Child(job, "strategy") is YamlMappingNode strategy
+                    ? strategy.AllNodes.OfType<YamlMappingNode>().SelectMany(m => Child(m, key.Groups[1].Value) switch
+                        { YamlScalarNode one => [one.Value ?? ""], YamlSequenceNode list => list.OfType<YamlScalarNode>().Select(v => v.Value ?? ""), _ => Array.Empty<string>() }).ToList()
+                    : Regex.Matches(code, "'([^']*)'").Select(m => m.Groups[1].Value).ToList();
+                return values.Count > 0 && !values.Any(v => v.IndexOfAny(['{', '}', '(', ')', '|', '\\', '!']) >= 0) ? "(?:" + string.Join("|", values.Select(Glob)) + ")" : ".*";
+            }
+            var regex = "^" + Regex.Replace(selector, expression + @"|\[!?[^\]]+\]|.", m => m.Value.StartsWith("${{", StringComparison.Ordinal) ? Values(m.Groups[1].Value) : Glob(m.Value), RegexOptions.Singleline) + "$";
+            return new[] { "-ubuntu-latest", "-windows-latest" }.Any(os => Regex.IsMatch(BuildOnce + os, regex, RegexOptions.IgnoreCase));
+        }
+        static bool MayMatch(YamlMappingNode job, YamlMappingNode step)
+        {
+            var selectors = Child(step, "with") is YamlMappingNode with ? new[] { Scalar(with, "name"), Scalar(with, "pattern") }.OfType<string>().ToList() : [];
+            var run = Scalar(step, "run") ?? "";
+            return selectors.Any(s => s.Contains(BuildOnce, StringComparison.OrdinalIgnoreCase)) || run.Contains("gh run download", StringComparison.OrdinalIgnoreCase)
+                || run.Contains("archive_download_url", StringComparison.OrdinalIgnoreCase) || Regex.IsMatch(run, @"/artifacts/[^\s""']*/zip", RegexOptions.IgnoreCase)
+                || Artifact(step, "download") && (selectors.Count == 0 || selectors.Any(s => Globs(job, s)));
+        }
+        // The rule reads ci.yml alone, so it cannot see inside a reusable workflow or a composite action. Another job may call
+        // only the composite actions listed here, each reviewed to touch no artifact (CiBuildOnceTests reads them), and no
+        // reusable workflow at all.
+        static bool Opaque(YamlMappingNode step) => Scalar(step, "uses") is { } uses && uses.StartsWith("./", StringComparison.Ordinal) && !BuildOnceSafeActions.Contains(uses);
+        foreach (var (id, job) in jobs.Where(j => j.Key != "product"))
+            if (Needs(job).Contains(BuildOnce) || Child(job, "uses") is not null || Steps(job).Any(st => MayMatch(job, st) || Opaque(st)))
+                yield return $"ci.yml job {id} names, or may download, the build product's shards share ({BuildOnce}-*), or calls a reusable workflow or an unlisted local action the rule cannot see into: only product's own steps may, and what packs, signs, publishes or attests builds from its own checkout";
+        if (!jobs.TryGetValue("product", out var product))
+            yield break;
+        var steps = Steps(product).ToList();
+        YamlMappingNode? Id(string id) => steps.SingleOrDefault(st => Scalar(st, "id") == id);
+        var (look, fetch, take, clean, stage, share) = (Id("look-build"), Id("shared-build"), Id("take-build"), Id("clean-build"), Id("stage-build"), Id("share-build"));
+        var env = Child(product, "env") as YamlMappingNode;
+        if (look is null && fetch is null && take is null && clean is null && stage is null && share is null && !steps.Any(st => MayMatch(product, st)) && (env is null || Child(env, "BUILD_ONCE") is null))
+            yield break;
+        var builds = steps.Where(st => Normalize(Scalar(st, "run") ?? "") == "dotnet build AgentBridge.slnx -c Release --nologo").ToList();
+        if (builds.Count != 1 || Expression(Scalar(builds[0], "if") ?? "") != "steps.take-build.outputs.taken != 'true'" || Scalar(builds[0], "continue-on-error") is not null)
+            yield return "ci.yml product must build the solution itself, blocking, in exactly one step, whenever it took no shared build: if: steps.take-build.outputs.taken != 'true'";
+        if (builds.Count != 1)
+            yield break;
+        bool Step(YamlMappingNode? step, string condition) => step is not null && Expression(Scalar(step, "if") ?? "") == condition && Scalar(step, "continue-on-error") == "true";
+        var scripts = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(string.Join("\n",
+            new[] { look, take, clean, stage }.Select(st => (st is null ? "" : Scalar(st, "run") ?? "").Replace("\r\n", "\n", StringComparison.Ordinal).Trim())))));
+        var shared = share is not null && Child(share, "with") is YamlMappingNode upload ? upload : new YamlMappingNode();
+        if (env is null || Normalize(Scalar(env, "BUILD_ONCE") ?? "") != BuildOnceSwitch || !Step(look, BuildOnceHosted)
+            || !Step(fetch, "steps.look-build.outcome == 'success' && steps.look-build.outputs.found != '0'") || !Artifact(fetch!, "download") || Selector(fetch!) != BuildOnceArtifact
+            || !Step(take, "steps.shared-build.outcome == 'success'") || !Step(stage, BuildOnceShares)
+            || !Step(clean, "steps.shared-build.outcome == 'success' && steps.take-build.outputs.taken != 'true'")
+            || !Step(share, "steps.stage-build.outcome == 'success'") || !Artifact(share!, "upload") || Scalar(shared, "name") != BuildOnceArtifact
+            || Scalar(shared, "retention-days") != "1" || Child(shared, "overwrite") is not null
+            || steps.Count(st => MayMatch(product, st)) != 2 || steps.Count(st => (Scalar(st, "run") ?? "").Contains("taken=", StringComparison.Ordinal)) != 1
+            || !(steps.IndexOf(look!) < steps.IndexOf(fetch!) && steps.IndexOf(fetch!) < steps.IndexOf(take!) && steps.IndexOf(take!) < steps.IndexOf(clean!) && steps.IndexOf(clean!) < steps.IndexOf(builds[0])
+                && steps.IndexOf(builds[0]) < steps.IndexOf(stage!) && steps.IndexOf(stage!) < steps.IndexOf(share!)))
+            yield return $"ci.yml product may share a build only as its steps look-build, shared-build, take-build, clean-build, stage-build and share-build, in that order around the one build step, each continuing on error, behind env BUILD_ONCE: {BuildOnceSwitch} and {BuildOnceHosted}; the artifact is {BuildOnceArtifact}, kept 1 day, never overwritten, and only {BuildOnceShares} shares";
+        else if (scripts != BuildOnceScripts)
+            yield return $"ci.yml product's look-build, take-build, clean-build and stage-build scripts changed (SHA-256 {scripts}, pinned {BuildOnceScripts}): re-review that a shard unpacks only its own commit's and system's build with the manifest's digest and removes one it did not take whole, then update CiPlan's pin";
+        // look-build lists this run's artifacts, which needs actions: read; without it every look fails and every shard builds.
+        if (Child(product, "permissions") is not YamlMappingNode granted || granted.Children.Count != 2 || Scalar(granted, "contents") != "read" || Scalar(granted, "actions") != "read")
+            yield return "ci.yml product must have exactly permissions contents: read and actions: read: look-build lists the run's artifacts, and nothing in product writes";
+        // A taker skips the build, and with it the restore that fills the package folder its tests and publishes read from; the
+        // package cache may have missed. It restores instead, blocking, between the cleanup and the build.
+        var restores = steps.Where(st => Normalize(Scalar(st, "run") ?? "") == BuildOnceRestore).ToList();
+        if (restores.Count != 1 || Expression(Scalar(restores[0], "if") ?? "") != "steps.take-build.outputs.taken == 'true'" || Scalar(restores[0], "continue-on-error") is not null
+            || clean is null || !(steps.IndexOf(clean) < steps.IndexOf(restores[0]) && steps.IndexOf(restores[0]) < steps.IndexOf(builds[0])))
+            yield return $"ci.yml product must restore the solution, blocking, in exactly one step between clean-build and the build, whenever it took a shared build: {BuildOnceRestore}, if: steps.take-build.outputs.taken == 'true'";
+    }
+
     static string Expression(string condition)
     {
         var text = Normalize(condition);

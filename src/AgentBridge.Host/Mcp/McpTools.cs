@@ -128,19 +128,31 @@ public static class McpTools
     }
 
     const string NoGrant = "00000000-0000-0000-0000-000000000000";
-    // Ends a session the host's own launch record shows an agent started (#4286), by the host's fleet.end with no grant. Thin on purpose:
-    // every rule (provenance, own session, unpushed work, kill switch) is the host's. A lost answer is "unknown": resend the SAME request.
-    public static async Task<JsonObject> EndAsync(IMcpCalls host, string id, string? request, CancellationToken ct = default)
+    // Ends a session by the host's fleet.end with no grant (#4286; owner, Dec 15: any session, on this or another of the account's machines,
+    // a working one only with force). Thin on purpose: every rule (own session, working, kill switch) is the host's, and a machine pin is
+    // the host's remote route, as fleet end --target. A lost answer is "unknown": resend the SAME request.
+    public static async Task<JsonObject> EndAsync(IMcpCalls host, string id, string? request, CancellationToken ct = default, string? machine = null, bool force = false)
     {
         request ??= Guid.NewGuid().ToString();
         JsonObject? receipt;
-        try { receipt = Node(await host.CallAsync("fleet.end", new { version = 1, request, grant = NoGrant, session = id }, ct: ct))?.AsObject(); }
+        var data = new JsonObject { ["version"] = 1, ["request"] = request, ["grant"] = NoGrant, ["session"] = id };
+        if (machine is not null) { data["target"] = machine; }
+        if (force) { data["force"] = true; }
+        // A remote end may wait on the far host's answer, as fleet end does.
+        try { receipt = Node(await host.CallAsync("fleet.end", data, machine is null ? null : TimeSpan.FromSeconds(45), ct))?.AsObject(); }
         catch (McpToolException e)
         {
             return new JsonObject { ["id"] = id, ["request"] = request, ["outcome"] = e.Kind == McpFailure.Unavailable ? "unknown" : "refused", ["reason"] = e.Message };
         }
-        var answer = new JsonObject { ["id"] = id, ["request"] = request, ["outcome"] = receipt?["outcome"]?.DeepClone() };
-        if (receipt?["reason"] is JsonValue r && r.TryGetValue<string>(out var reason) && reason.Length > 0) { answer["reason"] = reason; }
+        // The host's unconfirmed (a lost or late answer, here or from the far host) is the tool's "unknown": resend the SAME request.
+        var outcome = (string?)receipt?["outcome"];
+        var answer = new JsonObject { ["id"] = id, ["request"] = request, ["outcome"] = outcome == "unconfirmed" ? "unknown" : outcome };
+        if (machine is not null) { answer["machine"] = machine; }
+        if (receipt?["reason"] is JsonValue r && r.TryGetValue<string>(out var reason) && reason.Length > 0)
+        {
+            answer["reason"] = reason;
+            if (FleetEndCommands.Hint(reason) is { } next) { answer["next"] = next; }
+        }
         return answer;
     }
 
@@ -172,17 +184,18 @@ public static class McpTools
         var (prompt, tooLong) = FleetRoleCatalog.WithBrief(role, (string?)options["prompt"]);
         if (tooLong is not null) { throw new McpToolException(tooLong, McpFailure.Refused); }
         var machine = (string?)options["machine"];
-        // Owner (Dec 14): headless as fleet launch --headless. Its ACP runtime applies only the model, so effort or context (given or from a role)
-        // is refused here with the CLI's words; the host checks the rest (copilot, a plain workspace, agents.headless.copilot).
-        var headless = options["headless"] is JsonValue hv && hv.TryGetValue<bool>(out var on) && on;
+        // Owner (Dec 14): headless as fleet launch --headless; unset, the host decides (headless by default where it can take it, Dec 15) and
+        // false is typed (--typed). Its ACP runtime applies only the model, so an asked-for headless with an effort or context (given or from a
+        // role) is refused here with the CLI's words; the host checks the rest (copilot, a plain workspace, agents.headless.copilot).
+        bool? headless = options["headless"] is JsonValue hv && hv.TryGetValue<bool>(out var on) ? on : null;
         var (effort, context) = role is null ? ((string?)options["effort"], (string?)options["context"]) : (role.Effort, role.Context);
-        if (headless && (effort is not null || context is not null))
+        if (headless == true && (effort is not null || context is not null))
         { throw new McpToolException("refused: headless takes no effort or context yet (its ACP runtime applies only the model); drop them, or pick a role entry without them", McpFailure.Refused); }
         // A machine pin is another device of this account: the host's grantless remote route, as fleet launch --target (G9c2).
         var data = new FleetLaunchInput(1, id, Guid.Empty, (string?)options["name"] ?? $"MCP {id:D}",
             (string?)options["workspace"] ?? "", (string)options["agent"]!, Target: machine, Model: role is null ? (string?)options["model"] : role.Model,
             LaunchProfile: (string?)options["profile"], Effort: effort, Context: context, Permissions: permissions, Prompt: prompt,
-            DisplayRole: role?.Kind, Headless: headless ? true : null, Resume: (string?)options["resume"]);
+            DisplayRole: role?.Kind, Headless: headless, Resume: (string?)options["resume"], Replaces: (string?)options["replaces"]);
         var answer = new JsonObject { ["request"] = request, ["launch_request"] = id.ToString("D"), ["registered"] = false };
         if (machine is not null) { answer["machine"] = machine; }
         FleetLaunchReceipt Read(JsonElement wire)
@@ -237,6 +250,9 @@ public static class McpTools
                 if (watched.Result!.Outcome == LaunchOutcome.Started && watched.Registered || watched.Result.Outcome == LaunchOutcome.Failed
                     || watched.Result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Busy && watched.Reason is null)
                 { Apply(watched); }
+                // #7799: still queueing or starting on its machine. Said so, so the agent follows it by this id and never launches it again under a new one.
+                else if (watched.Reason == Delivery.Launch.LaunchService.StartingCode)
+                { answer["reason"] = "starting: the launch is still starting on its machine; call again with the same request to follow it, never a new one"; }
             }
             catch (Exception e) when (e is McpToolException or JsonException) { }
         }
@@ -248,13 +264,13 @@ public static class McpTools
     // signs it as this session's credential, judges the target by the same-person rule (#5881) and audits it; every rule and code is the
     // host's. The common mapper preserves its evidence; MCP stays single-attempt so a caller timeout cannot leave a retry running.
     public static async Task<JsonObject> SendAsync(IMcpCalls host, string? machine, string? session, string text, CancellationToken ct = default,
-        string priority = "normal", string? reason = null, bool expectsReply = false, string? role = null)
+        string priority = "normal", string? reason = null, bool expectsReply = false, string? role = null, IReadOnlyList<string>? attachments = null)
     {
         // By role (R2, #6866) the target is the role's seat holder, resolved like an ID; the typed send checks the role.
         var byId = role is not null || machine is null || expectsReply || session!.Length != 29;
         using var error = new StringWriter();
-        var result = await SendCommands.ExecuteAsync(role is not null ? new(machine, null, null, text, priority, reason, expectsReply, Role: role)
-            : new(machine, byId ? null : session, byId ? session : null, text, priority, reason, expectsReply),
+        var result = await SendCommands.ExecuteAsync(role is not null ? new(machine, null, null, text, priority, reason, expectsReply, Role: role, Attachments: attachments)
+            : new(machine, byId ? null : session, byId ? session : null, text, priority, reason, expectsReply, Attachments: attachments),
             "", "default", null, CallAsync, error, ct: ct, retryBusy: false);
         var answer = JsonSerializer.SerializeToNode(result.Reply, ProtocolJson.Options)!.AsObject();
         answer["machine"] = machine;
@@ -266,7 +282,7 @@ public static class McpTools
 
         async Task<JsonElement> CallAsync(string op, object? data)
         {
-            try { return await host.CallAsync(op, data, SendTimeout, ct); }
+            try { return await host.CallAsync(op, data, op == LiteAgentSend.Op && attachments is not null ? SendCommands.AttachTimeout : SendTimeout, ct); }
             // McpHost wraps wire refusals; restore their type for the shared fleet.find retry and fresh-target fences.
             catch (McpToolException e) when (e.Kind == McpFailure.Refused) { throw new AgentBridge.Local.HostErrorException(e.Message); }
         }

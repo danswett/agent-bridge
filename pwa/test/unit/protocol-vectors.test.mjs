@@ -17,7 +17,7 @@ import {
 import { checkAnswer } from '../../js/answers.js';
 import { checkReply } from '../../js/replies.js';
 import { checkHistoryRequest, readDelegateEvent, readHistoryResult, readPart, readPrompt, readStart, readTurn } from '../../js/history.js';
-import { checkLaunch, readLaunchOptions, readLaunchResult, readTrustQuestion, readTrustResult } from '../../js/launch.js';
+import { checkLaunch, readLaunchOptions, readLaunchOptionsChanged, readLaunchResult, readTrustQuestion, readTrustResult } from '../../js/launch.js';
 import { acceptOf, nowArgs, readBusy, readUpdateCommandResult, readUpdateState } from '../../js/update.js';
 import { readSignInDevices } from '../../js/signin-devices.js';
 import { readUsage } from '../../js/usage.js';
@@ -261,6 +261,7 @@ const READS = {
   },
   // The notice for a partial list is #95 S3's; until then the PWA does not read it.
   LaunchOptions: { read: readLaunchOptions, unread: ['resumableIncomplete'] },
+  LaunchOptionsChanged: { read: readLaunchOptionsChanged },
   LaunchAgent: { read: (j) => readLaunchOptions({ agents: [j] }).agents[0] ?? null },
   LaunchTuning: { read: (j) => readLaunchOptions({ agents: [{ id: 'copilot', label: 'Copilot', kind: 'copilot', defaults: j }] }).agents[0].defaults },
   LaunchWorkspace: { read: (j) => readLaunchOptions({ workspaces: [j] }).workspaces[0] ?? null },
@@ -300,6 +301,7 @@ const READS = {
   DiagnosticsReadiness: { read: inSnapshot('readiness') },
   DiagnosticsAgent: { read: (j) => inSnapshot('readiness')({ checkedAt: null, omitted: 0, missing: null, agents: [j] })?.agents[0] ?? null },
   DiagnosticsJournalPart: { read: inSnapshot('journal'), unread: ['entries'] },
+  DiagnosticsRoster: { read: inSnapshot('roster') },
 };
 
 // Records the PWA sends that it checks first, mirroring the host's check word for word.
@@ -461,6 +463,7 @@ const NOT_REPLAYED = {
   MachineHealth: 'signed registry health is not projected by the PWA yet',
   LaneDeliveryStop: 'signed registry health is not projected by the PWA yet',
   HeldSince: 'signed registry health is not projected by the PWA yet',
+  HealthBand: 'signed registry health is not projected by the PWA yet',
   PendingMessage: 'opt-in queue metadata; the PWA queue view is deferred (#4891)',
   SessionQueue: 'opt-in session.get queue result; the PWA does not request it yet (#4891)',
   MachineLoadFigures: 'the local pipe\'s load.get reply, for launch admission; the PWA only talks to the relay and never receives it',
@@ -470,11 +473,14 @@ const NOT_REPLAYED = {
   PushKeys: 'part of PushSubscribeRequest',
   PushNotify: 'part of PushSubscribeRequest; PushRegistrar builds it from the Settings filters and the pinned set (test/unit/push.test.mjs)',
   PushUnsubscribeRequest: 'PushRegistrar sends the browser\'s own endpoint, from a private method',
+  ThumbnailRequest: 'the PWA does not fetch sent-image thumbnails yet (#8052 slice 4)',
+  ThumbnailResult: 'the PWA does not fetch sent-image thumbnails yet (#8052 slice 4)',
   PushSubscribeResult: 'the PWA does not read push.subscribe\'s result',
   PushUnsubscribeResult: 'the PWA does not read push.unsubscribe\'s result',
   PushListResult: 'the PWA does not call push.list',
   PushDevice: 'the PWA does not call push.list',
   AttachmentRef: 'written as ReplyRequest\'s attachments, replayed there',
+  AttachmentFacts: 'host-only: what a signed agent message says a file is; never on the wire',
   BlobRef: 'written by the blob-store path of uploadAttachment, which needs a relay',
   ResumableIncomplete: 'read only within LaunchOptions, and not yet by the PWA (#95 S3)',
   LaunchDefaults: 'read only within LaunchOptions, where it must name an agent and a workspace offered',
@@ -530,6 +536,8 @@ const NOT_REPLAYED = {
   ShowWindowResult: 'the PWA does not read session.window.show results yet (#5058)',
   ClearInputRequest: 'sent as a plain { id, confirm? } object by sessions-page clearInput; no typed writer yet (owner P0, Dec 14)',
   ClearInputResult: 'read by ClearInput by outcome only, an unknown one shown as not cleared (clear-input.test.mjs)',
+  ToHeadlessRequest: 'sent as a plain { id } object by sessions-page toHeadless; no typed writer yet',
+  ToHeadlessResult: 'read by ToHeadless by outcome only, an unknown one shown as not converted (to-headless.test.mjs)',
 
   JournalEntry: 'read by readEntry into what Review shows, not as sent; test/unit/diagnostics.test.mjs replays it',
   JournalStage: 'part of JournalEntry, read by readEntry',
@@ -557,6 +565,8 @@ const NOT_REPLAYED = {
   RelayMessageUnavailable: 'local typed relay result; no PWA typed relay client yet (#5566)',
   RelayMessageRefused: 'local typed relay result; no PWA typed relay client yet (#5566)',
   FleetFlagsRead: 'each host\'s fleet flags read, shown in the Windows app only; the PWA view is a follow-up (#6873)',
+  PausedList: 'the session.paused reply; the PWA has no relieve view yet',
+  PausedSession: 'part of PausedList; the PWA has no relieve view yet',
 };
 
 // ---- the replay ----

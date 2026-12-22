@@ -1,10 +1,13 @@
+using Microsoft.Data.Sqlite;
+
 namespace AgentBridge.Inbox.Store;
 
 // Starting while Keeper is null; registered once an authenticated keeper identity is committed for the row's current nonce. Session: the
 // session that keeper named (keeper.session, L3), once named. Both live in the keeper column as "<identity> <session>", inside its
 // MaxNameBytes bound, so no schema change and no new rows (BootstrapDb unchanged); an identity never holds a space. Given up: an empty
 // keeper column, which no identity can be (Register refuses an empty one): a row still starting when a host restarted and its keeper never
-// registered within the grace. The row stays, so the request never starts again; the person relaunches under a new request.
+// registered within the grace. The row stays, so the request never starts again (until a full store prunes it, below); the person
+// relaunches under a new request.
 // Suspended ("* <session>"): an app update stopped the keeper between turns, and the session is kept for a new keeper to load (Resume, then
 // Register at the new nonce). Resume failed ("! <session>"): that load failed; the session stays the launch's and is not loaded again.
 public sealed record LaunchRow(Guid Nonce, string? Keeper, DateTimeOffset StartedAt, string? Session = null)
@@ -20,11 +23,28 @@ public sealed record LaunchRow(Guid Nonce, string? Keeper, DateTimeOffset Starte
         ? new(nonce, keeper, started, session) : new(nonce, column, started);
 }
 
-// f2 launch-once rows (§7.6, `launches`): one per request ID, never a second start. Rows are kept (no GC yet); MaxLaunches bounds them and
-// BootstrapDb charges them.
+// A keeper suspended for a person's update (SuspendIdle): its row's keeper and nonce before, and the nonce it was suspended at.
+public sealed record KeeperHold(Guid Request, string Keeper, string Session, Guid Nonce, Guid Held);
+
+// f2 launch-once rows (§7.6, `launches`): one per request ID, never a second start. MaxLaunches bounds them and BootstrapDb charges them.
+// A launch is never refused for this bookkeeping (owner, Dec 15): at the cap the oldest finished row (given up, or its named session no
+// longer inbox-owned: ended, or moved back to the console) is pruned to make room. Only a store whose every row is live (starting,
+// registered, suspended, or its session still inbox-owned) refuses.
 public sealed partial class InboxStore
 {
     internal const int MaxLaunches = 128;
+
+    // What BeginLaunch would refuse a new request for now (its cap, or the WAL threshold for new custody), read without writing or waiting:
+    // a caller with another way to start the session (a defaulted headless launch goes typed) chooses it before anything is persisted.
+    public string? LaunchRoom()
+    {
+        using (new HostGate(host))
+        lock (gate)
+        {
+            return Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches && Finished() is null ? "backpressure: launches"
+                : Measure().Wal + LaunchWal > limits.WalBackpressure ? "backpressure: wal" : null;
+        }
+    }
 
     public LaunchRow? Launch(Guid requestId) => Rows("SELECT nonce, keeper, started FROM launches WHERE request = $0",
         r => LaunchRow.Read(r.GetGuid(0), r.IsDBNull(1) ? null : r.GetString(1), new DateTimeOffset(r.GetInt64(2), TimeSpan.Zero)), requestId).SingleOrDefault();
@@ -62,15 +82,30 @@ public sealed partial class InboxStore
         });
     }
 
+    // The oldest finished row, if any (by start, then request id). Read under the store's lock; at most MaxLaunches rows.
+    Guid? Finished() => Rows("SELECT request, nonce, keeper, started FROM launches WHERE keeper IS NOT NULL ORDER BY started, request",
+            r => (Request: r.GetGuid(0), Row: LaunchRow.Read(r.GetGuid(1), r.GetString(2), new DateTimeOffset(r.GetInt64(3), TimeSpan.Zero))))
+        .Where(x => x.Row.GivenUp || x.Row is { Suspended: false, Session: { } session } && OwnerOf(session) != InputOwner.Inbox)
+        .Select(x => (Guid?)x.Request).FirstOrDefault();
+
     public IReadOnlyList<(Guid Request, LaunchRow Row)> StartingLaunches() => Rows("SELECT request, nonce, started FROM launches WHERE keeper IS NULL",
         r => (r.GetGuid(0), new LaunchRow(r.GetGuid(1), null, new DateTimeOffset(r.GetInt64(2), TimeSpan.Zero))));
+
+    // #8665: each registered keeper that named its session, as (keeper identity, session); discovery links the keeper's runtime by it.
+    public IReadOnlyList<(string Keeper, string Session)> NamedKeepers() => [.. Rows("SELECT keeper FROM launches WHERE keeper LIKE '% %'",
+            r => LaunchRow.Read(Guid.Empty, r.GetString(0), default))
+        .Where(row => row is { Registered: true, Keeper: not null, Session: not null }).Select(row => (row.Keeper!, row.Session!))];
 
     // Persists `starting(request, nonce)` before any spawn; a known request keeps its row and nonce.
     public string? BeginLaunch(Guid requestId, Guid nonce) => Progress(() =>
     {
         using var t = Begin();
         if (Scalar<long>("SELECT count(*) FROM launches WHERE request = $0", requestId) > 0) { return "known-request"; }
-        if (Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches) { return "backpressure: launches"; }
+        if (Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches)
+        {
+            if (Finished() is not { } old) { return "backpressure: launches"; }
+            Exec("DELETE FROM launches WHERE request = $0", old);
+        }
         // New custody, like an admission: it leaves the completion headroom above the admission threshold to accepted work (§4).
         if (Measure().Wal + LaunchWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
         Exec("INSERT INTO launches VALUES($0, $1, NULL, $2)", requestId, nonce, clock().UtcTicks);
@@ -118,8 +153,8 @@ public sealed partial class InboxStore
         return true;
     });
 
-    // Gives up a still-starting, unregistered row at this nonce (the keeper reconnect, NATIVE Dec 14: a host restart lost the spawn
-    // parameters, which are never persisted); false means a registration, a replacement or an earlier give-up won.
+    // Gives up a still-starting, unregistered row at this nonce (the keeper reconnect, NATIVE Dec 14: after a host restart, the spawn
+    // parameters are not used for a row that never registered); false means a registration, a replacement or an earlier give-up won.
     public bool GiveUpStarting(Guid requestId, Guid nonce) => Progress(() =>
     {
         using var t = Begin();
@@ -141,12 +176,99 @@ public sealed partial class InboxStore
         return true;
     });
 
+    // An app update's stop: every given keeper still registered to its named session is suspended in one transaction, or none is. Busy: the
+    // first of those sessions with a turn in flight (a live dispatch claim, or an operation admitted to its runtime and not yet processed);
+    // the update then waits. Once suspended no claim is made for the session (Transition), so no turn starts before its keeper ends.
+    public (string? Busy, IReadOnlyList<Guid> Suspended) SuspendAll(IReadOnlyCollection<(Guid Request, string Keeper)> keepers) => Progress(() =>
+    {
+        using var t = Begin();
+        var named = keepers.Select(k => Launch(k.Request) is { Registered: true, Session: { } session } row && row.Keeper == k.Keeper
+            ? (k.Request, k.Keeper, session) : default).Where(k => k.session is not null).ToList();
+        if (named.FirstOrDefault(k => InFlight(k.session)) is { session: { } busy }) { return (busy, (IReadOnlyList<Guid>)[]); }
+        foreach (var (request, keeper, session) in named)
+        {
+            Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", request, $"{LaunchRow.SuspendedMark} {session}", Guid.NewGuid(),
+                $"{keeper} {session}");
+        }
+        Commit();
+        return ((string?)null, (IReadOnlyList<Guid>)[.. named.Select(k => k.Request)]);
+    });
+
+    // #8864, a person's update waiting out turns: each given keeper registered to its named session and between turns is suspended now (so
+    // no turn starts there) and the rest are named busy; called again until none is. Keepers dispatch on their own, so all-or-none might never
+    // find every session idle at once. A hold given back (Unsuspend) restores the keeper at its old nonce.
+    public (IReadOnlyList<string> Busy, IReadOnlyList<KeeperHold> Held) SuspendIdle(IReadOnlyCollection<(Guid Request, string Keeper)> keepers) => Progress(() =>
+    {
+        using var t = Begin();
+        var (busy, held) = (new List<string>(), new List<KeeperHold>());
+        foreach (var (request, keeper) in keepers)
+        {
+            if (Launch(request) is not { Registered: true, Session: { } session } row || row.Keeper != keeper) { continue; }
+            if (InFlight(session)) { busy.Add(session); continue; }
+            var hold = new KeeperHold(request, keeper, session, row.Nonce, Guid.NewGuid());
+            Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", request, $"{LaunchRow.SuspendedMark} {session}", hold.Held,
+                $"{keeper} {session}");
+            held.Add(hold);
+        }
+        Commit();
+        return ((IReadOnlyList<string>)busy, (IReadOnlyList<KeeperHold>)held);
+    });
+
+    // A hold given back while still exactly as taken (nothing resumed or gave it up meanwhile): false otherwise, and the row is left as it is.
+    public bool Unsuspend(KeeperHold hold) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3 AND nonce = $4", hold.Request, $"{hold.Keeper} {hold.Session}",
+            hold.Nonce, $"{LaunchRow.SuspendedMark} {hold.Session}", hold.Held) != 1) { return false; }
+        Commit();
+        return true;
+    });
+
+    bool InFlight(string session) => Scalar<long>("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND" +
+        " ((r.state IN ($1, $2, $3) AND NOT (r.state = $1 AND r.reconciling = 0 AND r.reason IS $6)) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))",
+        session, (int)Contract.ReceiptState.ProviderAdmitted, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied,
+        (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching, Host.InboxHost.SteerSettled) > 0;
+
+    // Transition: a dispatch claim (queued, made reconciling) on a session whose launch is suspended or failed to resume.
+    bool ClaimHeld(Guid operationId) => Scalar<long>("SELECT count(*) FROM operations o JOIN launches l ON l.keeper IN ($1 || ' ' || o.session, $2 || ' ' || o.session)" +
+        " WHERE o.id = $0", operationId, LaunchRow.SuspendedMark, LaunchRow.FailedMark) > 0;
+
     public IReadOnlyList<(Guid Request, string Session)> SuspendedLaunches() => Rows($"SELECT request, keeper FROM launches WHERE keeper LIKE '{LaunchRow.SuspendedMark} %'",
         r => (r.GetGuid(0), r.GetString(1)[(LaunchRow.SuspendedMark.Length + 1)..]));
 
-    // Convert to headless: a typed session (its console still running, between turns) becomes a launch born suspended at this nonce, its
-    // input inbox-owned, in one transaction. The caller then stops the console and resumes the row like an update's (Resume, then the new
-    // keeper's Register). Refused when any launch named the session or it is inbox-owned already, so one session has one launch at most.
+    // #6230: the sessions a store's launches keep suspended or failed to resume, and (#8170 read) every session the inbox owns, held from
+    // its keeper's Register until the end releases it, read like HasSessionRow (read-only by path, any account's store, nothing given up).
+    // A store from before launches (user_version 1-2) keeps none, one before the ownership gate (3-4) only its launches' rows;
+    // an unknown schema or anything unreadable throws.
+    public static IReadOnlyList<string> SuspendedSessions(string file)
+    {
+        if (!File.Exists(file)) { throw new FileNotFoundException("no inbox store file", file); }
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = file, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+        db.Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "PRAGMA query_only=1";
+        command.ExecuteNonQuery();
+        command.CommandText = "PRAGMA user_version";
+        var version = (long)command.ExecuteScalar()!;
+        if (version is 1 or 2) { return []; }
+        if (version is not (>= 3 and <= 6)) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
+        command.CommandText = $"SELECT keeper FROM launches WHERE keeper LIKE '{LaunchRow.SuspendedMark} %' OR keeper LIKE '{LaunchRow.FailedMark} %'";
+        var found = new List<string>();
+        using var reader = command.ExecuteReader();
+        while (reader.Read()) { found.Add(reader.GetString(0)[2..]); }
+        reader.Close();
+        if (version >= 5)
+        {
+            command.CommandText = "SELECT session FROM sessions";
+            using var owned = command.ExecuteReader();
+            while (owned.Read()) { found.Add(owned.GetString(0)); }
+        }
+        return [.. found.Distinct(StringComparer.OrdinalIgnoreCase)];
+    }
+
+    // Convert to headless: a typed session, once its console has exited between turns, becomes a launch born suspended at this nonce, its
+    // input inbox-owned, in one transaction. The caller then resumes the row like an update's (Resume, then the new keeper's Register).
+    // Refused when any launch named the session or it is inbox-owned already, so one session has one launch at most.
     public string? Adopt(Guid requestId, Guid nonce, string session)
     {
         if (!Guid.TryParseExact(session, "D", out var id) || id.ToString("D") != session) { return "bad-session"; }
@@ -166,26 +288,20 @@ public sealed partial class InboxStore
         });
     }
 
-    // The console did not stop: an adopted row still at its adopt nonce (never resumed) is given up, and the session's input is the console's
-    // again. The request never starts; converting again takes a new request. False once a resume turned the nonce over, or another state won.
-    public bool Unadopt(Guid requestId, Guid nonce) => Progress(() =>
-    {
-        using var t = Begin();
-        if (Launch(requestId) is not { Suspended: true, Session: { } session } row || row.Nonce != nonce) { return false; }
-        Exec("UPDATE launches SET keeper = '' WHERE request = $0 AND nonce = $1", requestId, nonce);
-        Exec("DELETE FROM sessions WHERE session = $0", session);
-        Commit();
-        return true;
-    });
-
     // Before a suspended row's keeper is spawned again: the nonce that keeper is given (only it can register). False when the row is not suspended.
     public bool Resume(Guid requestId, Guid fresh) => Progress(() =>
     {
         using var t = Begin();
         if (Exec($"UPDATE launches SET nonce = $1 WHERE request = $0 AND keeper LIKE '{LaunchRow.SuspendedMark} %'", requestId, fresh) != 1) { return false; }
         Commit();
+        lock (resumes) { resumes.Add((requestId, fresh)); }
         return true;
     });
+
+    // The nonces Resume gave out in this host's lifetime: a registered row is failed only from one of them, so a launch never suspended (its
+    // first keeper's nonce) is never marked resume-failed. A resume does not outlive its host: the next host resumes only suspended rows. The set is process-wide (resume nonces are
+    // fresh) because the host reopens the store on an account switch while a resume's session/load may still be pending.
+    static readonly HashSet<(Guid Request, Guid Nonce)> resumes = [];
 
     // The resumed keeper could not load its session (or never registered): the row keeps the session, marked failed, so it is not loaded again.
     // From the resume's nonce only, suspended or registered by that resume's keeper; false when another state won.
@@ -193,6 +309,7 @@ public sealed partial class InboxStore
     {
         using var t = Begin();
         if (Launch(requestId) is not { Session: { } session } row || row.Nonce != nonce || row.ResumeFailed || row.GivenUp) { return false; }
+        lock (resumes) { if (!row.Suspended && !resumes.Contains((requestId, nonce))) { return false; } }
         Exec("UPDATE launches SET keeper = $1 WHERE request = $0 AND nonce = $2", requestId, $"{LaunchRow.FailedMark} {session}", nonce);
         Commit();
         return true;
