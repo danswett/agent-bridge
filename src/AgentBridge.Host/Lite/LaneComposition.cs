@@ -45,6 +45,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     readonly ConcurrentQueue<LaneNoticeEvent> pending = new();
     DeliveryJournal? journal;
     DeliveryJournal? priorityJournal;
+    PriorityRun? priorityRun;
     MailboxDelivery? mailbox;
     ITimer? orphanSweep; // #8315
     long? recoveryProbe;
@@ -76,8 +77,8 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         TypingRate = new(Time);
         this.open = open ?? (() => new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), log, Time));
         this.open = Attached(this.open);
-        // Option A: fresh authority/quota each host run; old run files remain audit evidence only.
-        this.openPriority = openPriority ?? (() => new DeliveryJournal(Path.Combine(folder, "priority", Guid.NewGuid().ToString("N"), "diagnostics-journal.jsonl"), log));
+        // Fresh authority per run; only settled, authenticated predecessor evidence can be retired.
+        this.openPriority = openPriority ?? (() => (priorityRun = new(folder, journal!, log, Time)).Journal);
     }
 
     public TimeProvider Time { get; }
@@ -205,6 +206,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
                 StopSweep();
                 journal?.Dispose();
                 priorityJournal?.Dispose();
+                priorityRun?.Dispose();
                 priorityJournal = null;
                 journal = null;
                 scheduler = null;
@@ -360,6 +362,18 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     }
 
     public bool HasPending(string session) { RetryResidues(session); return Built?.HasPending(session) == true; }
+    // Convert to headless: turning the lane off does not deliver what a built lane already accepted, so a built lane is counted and fenced
+    // either way; with the lane off and never built nothing was accepted. Settings that cannot be read, or a lane that cannot be resolved,
+    // cannot be counted, so it refuses.
+    internal (string? Refusal, IDisposable? Hold) HoldForHeadless(string session)
+    {
+        const string unreadable = "the session's waiting console mail could not be read; try again later";
+        bool on;
+        try { on = modeOn() && ReadSettings().LaneDelivery; }
+        catch (Exception e) when (e is not OutOfMemoryException) { return (unreadable, null); }
+        if (!on) { return Built is { } built ? built.HoldForHeadless(session) : (null, null); }
+        return Resolve() is { Status: LaneStatus.Ready, Scheduler: { } lane } ? lane.HoldForHeadless(session) : (unreadable, null);
+    }
     internal string[] PendingTargets() => Built?.PendingTargets() ?? [];
     internal DateTimeOffset? WakeAt(string session) => Built?.WakeAt(session);
     internal bool Lingering(string session) => Built?.Lingering(session) == true;
@@ -488,7 +502,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         catch (Exception e) when (e is not OutOfMemoryException) { log($"lane subscriber failed ({e.GetType().Name}); delivery is unaffected"); }
     }
 
-    public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; StopSweep(); journal?.Dispose(); priorityJournal?.Dispose(); } }
+    public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; StopSweep(); journal?.Dispose(); priorityJournal?.Dispose(); priorityRun?.Dispose(); } }
     void ReaderChanged(string session)
     {
         bool owed; DeliveryLaneScheduler? lane;

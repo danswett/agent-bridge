@@ -1,5 +1,6 @@
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
@@ -22,8 +23,8 @@ public sealed class HeadlessLauncherTests : IDisposable
     InboxStore? Store() => account is null ? null : store ??= InboxStore.Open(root, account, () => DateTimeOffset.UtcNow);
 
     HeadlessLauncher Open(TimeSpan? wait = null, Func<KeeperProcess, bool>? alive = null, Func<int, AgentBridge.Local.ProcessAncestry>? ancestry = null,
-        Func<KeeperProcess>? starts = null, bool composed = true) => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, alive: alive, ancestry: ancestry)
+        Func<KeeperProcess>? starts = null, bool composed = true, Func<DateTimeOffset>? clock = null) => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, clock: clock, alive: alive, ancestry: ancestry)
     { CommitWait = wait ?? TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) }, composed);
 
     static HeadlessStart Start(Guid key, Action<string>? committed = null, Action? ended = null) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
@@ -454,6 +455,73 @@ public sealed class HeadlessLauncherTests : IDisposable
         return (key, session);
     }
 
+    // #8170 read: profiles share the Copilot home, so retention in one profile keeps another profile's suspended session too; a profile
+    // folder that cannot be listed decides nothing.
+    [Fact]
+    public async Task Retention_keeps_every_profiles_suspended_sessions_and_fails_closed_when_the_profiles_cannot_be_listed()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Suspended(Open());
+        store!.Dispose();
+        store = null;
+        var kept = Directory.GetDirectories(root).Single(d => AgentBridge.Inbox.Store.InboxStore.IsStoreFolder(Path.GetFileName(d)));
+        var profiles = Path.Combine(root, "profiles");
+        var mine = Directory.CreateDirectory(Path.Combine(profiles, "work", "inbox")).FullName;
+        Directory.Move(kept, Path.Combine(Directory.CreateDirectory(Path.Combine(profiles, "other", "inbox")).FullName, Path.GetFileName(kept)));
+        Directory.CreateDirectory(Path.Combine(profiles, "no-inbox-yet"));
+        HeadlessLauncher Over(string? all) => new(() => true, () => null, () => null, mine, () => null, (_, _) => Keeper) { Profiles = all };
+
+        Assert.Empty(Over(null).SuspendedSessions()!);
+        Assert.Equal([session], Over(profiles).SuspendedSessions());
+        var unlisted = Path.Combine(root, "not-a-folder");
+        File.WriteAllText(unlisted, "");
+        Assert.Null(Over(unlisted).SuspendedSessions());
+    }
+
+    // #8170 read: a live keeper's session stays kept past the launch's hand-off grace, for as long as the inbox owns it, in any profile.
+    [Fact]
+    public async Task Retention_keeps_an_inbox_owned_session_until_its_ownership_ends()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Equal(session, (await launching).Session);
+
+        Assert.Equal([session], headless.SuspendedSessions());
+        Assert.Null(Store()!.SetOwner(session, InputOwner.Inbox, InputOwner.Legacy));
+        Assert.Empty(headless.SuspendedSessions()!);
+    }
+
+    // #8665: discovery's link from a keeper's `copilot --acp` runtime (no lock, no session on its command line) to its session: under a
+    // registered keeper that named it, by pid and start, a resumed keeper too; none while suspended, under another keeper or at another start.
+    [Fact]
+    public async Task A_runtime_under_a_keeper_that_named_its_session_is_that_sessions_for_discovery()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var at = DateTimeOffset.UtcNow;
+        var runtime = new AgentBridge.Host.Core.Processes.AgentProcess(5001, at, "copilot --acp");
+        AgentBridge.Local.PeerProcess P(int id, DateTimeOffset? started) => new(id, started, null);
+        var trees = new Dictionary<int, AgentBridge.Local.ProcessAncestry> { [5001] = new([P(5001, at), P(Keeper.Pid, Keeper.StartedAt)], true) };
+        HeadlessLauncher Over() => Open(ancestry: id => trees.GetValueOrDefault(id, AgentBridge.Local.ProcessAncestry.Unknown));
+        var (key, session) = await Suspended(Over());
+        var headless = Over();
+        Assert.Empty(headless.SessionsOf([runtime]));
+
+        var resuming = headless.ResumeAsync(Start(key), session, CancellationToken.None);
+        var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, nonce, Keeper));
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Null(await resuming);
+        Assert.Equal(session, headless.SessionsOf([runtime])[5001]);
+        Assert.Empty(headless.SessionsOf([runtime with { StartedAt = at.AddSeconds(5) }]));
+        trees[5001] = new([P(5001, at), P(Keeper.Pid, Keeper.StartedAt.AddMinutes(-3))], true);
+        Assert.Empty(headless.SessionsOf([runtime]));
+    }
+
     [Fact]
     public async Task A_suspended_launch_is_resumed_by_a_keeper_that_loads_its_session()
     {
@@ -535,6 +603,207 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(new[] { connected, broken }.Order(), headless.Suspended().Select(s => s.Key).Order());
     }
 
+    // #8864: a person's update waits out a turn up to its bound, holding each keeper already between turns so no new turn starts there, and
+    // never cuts one. Past the bound every hold is given back, as it was, and the stop is refused; a turn that ends in time lets it go on.
+    [Fact]
+    public async Task A_persons_update_holds_idle_keepers_while_a_turn_finishes_and_gives_them_back_past_the_bound()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var now = new DateTimeOffset(2026, 12, 20, 9, 0, 0, TimeSpan.Zero);
+        var headless = Open(clock: () => now);
+        var (idle, busy) = (await Named(headless), await Named(headless));
+        var turn = Turn(busy.Session);
+        void Move(AgentBridge.Inbox.Contract.ReceiptState to) => this.Move(turn, to);
+        var idleKeeper = Store()!.Launch(idle.Key)!;
+        // The idle keeper is held at once; the busy one only once its turn ends (end), and is then held too.
+        async Task<HeadlessLauncher.TurnHold> HoldTurnsAfter(Action end)
+        {
+            var hold = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+            await Until(() => Store()!.Launch(idle.Key)!.Suspended);
+            end();
+            return await hold;
+        }
+        var waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        await Until(() => headless.TurnWaiting is not null);
+        Assert.Equal((1, now.AddMinutes(10)), headless.TurnWaiting!.Value);
+        Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Registered));
+        now = now.AddMinutes(10);
+        Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => waiting)).Busy);
+        Assert.Equal(idleKeeper, Store()!.Launch(idle.Key));
+        Assert.Null(headless.TurnWaiting);
+        Assert.Empty(idle.Channel.Sent);
+        Assert.Empty(busy.Channel.Sent);
+        // Q17: a turn that ends only past the bound still refuses the stop.
+        waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        await Until(() => headless.TurnWaiting is not null);
+        now = now.AddMinutes(10).AddSeconds(1);
+        Move(AgentBridge.Inbox.Contract.ReceiptState.Processed);
+        Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => waiting)).Busy);
+        Assert.Equal(idleKeeper, Store()!.Launch(idle.Key));
+
+        // A hold the update then does not use (its fence refused) gives every keeper back.
+        using (await HoldTurnsAfter(() => { }))
+        {
+            Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Suspended));
+        }
+        Assert.Equal(idleKeeper, Store()!.Launch(idle.Key));
+        Assert.False(Store()!.Launch(busy.Key)!.Suspended);
+
+        var held = await HoldTurnsAfter(() => { });
+        Assert.Empty(busy.Channel.Sent);
+        var suspension = (await headless.SuspendForUpdateAsync(held))!;
+        Assert.Equal([Keeper, Keeper], suspension.Ended);
+        Assert.True(suspension.Complete);
+        Assert.Equal(["keeper.end"], idle.Channel.Sent);
+        Assert.Equal(["keeper.end"], busy.Channel.Sent);
+        Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Suspended));
+    }
+    // #9039: an update's stop refused for a headless turn says so (the app keeps the reason), not the plain 'a delivery or typing is still in
+    // progress': the session in a turn at the stop is named, and a session that began one while the holds waited is counted; nothing is ended.
+    [Fact]
+    public async Task An_update_refused_for_a_turn_says_which_session_is_in_it()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (idle, busy) = (await Named(headless), await Named(headless));
+        var turn = Turn(busy.Session);
+        var now = await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
+        Assert.Equal($"{AgentBridge.Local.HostStopRequest.DeliveryBusy} (headless session {busy.Session[..8]} is in a turn; none was interrupted)", now.Message);
+        Assert.False(Store()!.Launch(idle.Key)!.Suspended);
+
+        Move(turn, AgentBridge.Inbox.Contract.ReceiptState.Processed);
+        var held = await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        var late = await Named(headless);
+        Turn(late.Session);
+        var began = await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync(held));
+        Assert.Equal($"{AgentBridge.Local.HostStopRequest.DeliveryBusy} (1 headless session began a turn while the update waited; none was interrupted, and every session held was resumed)", began.Message);
+        Assert.Equal((false, false), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Suspended));
+        Assert.Empty(idle.Channel.Sent);
+        Assert.Empty(busy.Channel.Sent);
+    }
+
+    // #8864 with the real fence (Q6): a turn still running at a person's press gets the reply it needs delivered while turns are waited for,
+    // commits, and the update then fences and suspends every session.
+    [Fact]
+    public async Task A_turn_running_at_a_persons_update_gets_its_reply_delivered_and_the_update_then_goes_on()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (idle, busy) = (await Named(headless), await Named(headless));
+        var turn = Turn(busy.Session);
+        var gate = new DeliveryGate();
+        KeeperSuspension? suspension = null;
+        var update = new PlannedStops(gate, TimeSpan.FromSeconds(30), _ => { }).PrepareUpdateStopAsync(
+            async ct => await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10), ct),
+            async (held, ct) => (suspension = await headless.SuspendForUpdateAsync(held as HeadlessLauncher.TurnHold, ct)) is { Complete: true } ? new Released(() => { }) : null);
+        await Until(() => headless.TurnWaiting is not null);
+        using (var reply = gate.TryEnterDelivery())
+        {
+            Assert.NotNull(reply);
+            Move(turn, AgentBridge.Inbox.Contract.ReceiptState.Processed);
+        }
+        using var stop = await update.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotNull(stop);
+        Assert.Null(gate.TryEnterDelivery());
+        Assert.Equal([Keeper, Keeper], suspension!.Ended);
+        Assert.Equal(["keeper.end"], idle.Channel.Sent);
+        Assert.Equal(["keeper.end"], busy.Channel.Sent);
+    }
+
+    // #8864: holds are taken one session at a time, so two sessions that are never idle at once still let the update go on. The one held
+    // first gets work meanwhile but starts no turn (its claim is refused); the other is held once its turn ends.
+    [Fact]
+    public async Task Sessions_never_idle_at_the_same_time_are_held_one_by_one()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (first, second) = (await Named(headless), await Named(headless));
+        var turn = Turn(first.Session);
+        var holding = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        await Until(() => Store()!.Launch(second.Key)!.Suspended);
+        var late = Turn(second.Session, admitted: false);
+        var o = Store()!.Outcome(late)!.Value;
+        Assert.Equal(LaunchRow.SuspendedCode, Store()!.Transition(late, o.Revision, o.Receipt.Uncertain(AgentBridge.Inbox.Host.InboxHost.Dispatching)));
+        Move(turn, AgentBridge.Inbox.Contract.ReceiptState.Processed);
+        using var held = await holding.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal((true, true), (Store()!.Launch(first.Key)!.Suspended, Store()!.Launch(second.Key)!.Suspended));
+        Assert.Null(headless.TurnWaiting);
+    }
+
+    // Q17: a held keeper whose link ends before the hold is given back is not restored as registered (it took no mail); it stays suspended,
+    // and its keeper is handed over to be resumed once it exits.
+    [Fact]
+    public async Task A_held_keeper_whose_link_ended_stays_suspended_for_its_resume()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var dead = false;
+        var headless = Open(alive: _ => !dead);
+        var (gone, kept) = (await Named(headless), await Named(headless));
+        IReadOnlyList<KeeperProcess>? lost = null;
+        headless.LinkLost = ended => lost = ended;
+        var held = await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        gone.Channel.Closing.SetResult();
+        held.Dispose();
+        Assert.Equal((true, true), (Store()!.Launch(gone.Key)!.Suspended, Store()!.Launch(kept.Key)!.Registered));
+        Assert.Equal([Keeper], lost);
+        // A keeper that died while held, its pipe not yet seen closed, is not given back either.
+        held = await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        dead = true;
+        held.Dispose();
+        Assert.True(Store()!.Launch(kept.Key)!.Suspended);
+    }
+
+    // #8945 (c): recovery from an earlier update resumes what that update left suspended, never a later update's live holds (a second keeper
+    // beside the held one, and the hold's nonce turned over under it).
+    [Fact]
+    public async Task Recovery_resumes_an_earlier_updates_sessions_but_not_a_later_updates_live_holds()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (left, later) = (await Named(headless), await Named(headless));
+        using (await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10))) { left.Channel.Closing.SetResult(); }
+        Assert.Equal((true, true), (Store()!.Launch(left.Key)!.Suspended, Store()!.Launch(later.Key)!.Registered));
+        using (await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10)))
+        {
+            Assert.True(Store()!.Launch(later.Key)!.Suspended);
+            Assert.Equal([left.Key], headless.Suspended().Select(s => s.Key));
+        }
+        Assert.True(Store()!.Launch(later.Key)!.Registered);
+        Assert.Equal([left.Key], headless.Suspended().Select(s => s.Key));
+    }
+
+    async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named(HeadlessLauncher headless)
+    {
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel);
+        return (key, session, channel);
+    }
+
+    // An operation admitted for the session, by default moved into a turn (ProviderAdmitted).
+    Guid Turn(string session, bool admitted = true)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes("a turn");
+        var turn = AgentBridge.Inbox.Contract.Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AgentBridge.Inbox.Contract.AddressMode.SuccessorAllowed, null),
+            Guid.NewGuid(), 1, 1, AgentBridge.Inbox.Contract.Verb.Append, AgentBridge.Inbox.Contract.MessageClass.Normal, AgentBridge.Inbox.Contract.Schedule.NextTurn, null, null, null,
+            "text/plain", bytes.Length, Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "c", null, null),
+            new(AgentBridge.Inbox.Contract.OriginKind.Agent, "local", "peer"));
+        Assert.NotNull(Store()!.Admit(turn).Receipt);
+        if (admitted) { Move(turn.Fields.OperationId, AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted); }
+        return turn.Fields.OperationId;
+    }
+
+    void Move(Guid operation, AgentBridge.Inbox.Contract.ReceiptState to)
+    {
+        var o = Store()!.Outcome(operation)!.Value;
+        Assert.Null(Store()!.Transition(operation, o.Revision, o.Receipt.Move(to)));
+    }
+
+    static async Task Until(Func<bool> done) { for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(10); } Assert.True(done()); }
     // Convert to headless: a typed session whose console exited is adopted as a launch born suspended, inbox-owned, with its spawn settings
     // kept, and resumed as an update's is. A second adoption of the session is refused and keeps nothing.
     [Fact]
