@@ -189,31 +189,35 @@ public sealed class AttachmentThumbnailsTests : IDisposable
     {
         using var release = new ManualResetEventSlim();
         var held = 0;
-        // Like #8323: a held decode lasts until released; a 10 s wall-clock wait let a starved runner free a slot before the busy ask.
-        codec.Next = () => { Interlocked.Increment(ref held); release.Wait(TimeSpan.FromMinutes(2)); return null; };
+        // Like #8323: a held decode lasts until released, with no wall-clock wait of its own (a starved runner once freed a slot before the busy ask); the deadlock bound is on the request awaits.
+        codec.Next = () => { Interlocked.Increment(ref held); release.Wait(); return null; };
         var quick = new AttachmentThumbnails(root, codec, timeout: TimeSpan.FromMilliseconds(50));
-        Task<ThumbnailResult> Ask(string reference) => quick.GetAsync(new ThumbnailRequest { Session = "s", Ref = reference }, Prompts(reference));
-        var slow = Stage();
-        Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(slow)).Outcome);
-        var started = DateTime.UtcNow.AddSeconds(10);
-        while (codec.Calls == 0 && DateTime.UtcNow < started) { await Task.Delay(10); }
-        Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(slow)).Outcome);
-        Assert.Equal(1, codec.Calls);
-        for (var i = 1; i < AttachmentThumbnails.Decodes; i++) { Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(Stage())).Outcome); }
-        Assert.Equal(ThumbnailProtocol.Busy, (await Ask(Stage())).Outcome);
-        // Every held request has timed out, but its worker may not have reached the codec yet: wait until all are in the old callback, so the slow replay below can only land on a fresh decode.
-        var entered = DateTime.UtcNow.AddSeconds(10);
-        while (Volatile.Read(ref held) < AttachmentThumbnails.Decodes && DateTime.UtcNow < entered) { await Task.Delay(10); }
-        Assert.Equal(AttachmentThumbnails.Decodes, Volatile.Read(ref held));
-        // On a slow runner, the first decode after the release can itself run past the 50 ms (#8696): replay that.
-        var slowOnce = 1;
-        codec.Next = () => { if (Interlocked.Exchange(ref slowOnce, 0) == 1) { Thread.Sleep(200); } return new ThumbnailImage(4000, 3000, "image/png", codec.Bytes); };
-        release.Set();
-        var deadline = DateTime.UtcNow.AddSeconds(10);
-        var freed = await Ask(Stage());
-        // The freed slot must serve a fresh file; a slow decode on that file is too-large too, so ask again with another file.
-        while (freed.Outcome is ThumbnailProtocol.Busy or ThumbnailProtocol.TooLarge && DateTime.UtcNow < deadline) { await Task.Delay(10); freed = await Ask(Stage()); }
-        Assert.Null(freed.Outcome);
+        Task<ThumbnailResult> Ask(string reference) => quick.GetAsync(new ThumbnailRequest { Session = "s", Ref = reference }, Prompts(reference)).WaitAsync(TimeSpan.FromMinutes(1));
+        try
+        {
+            var slow = Stage();
+            Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(slow)).Outcome);
+            var started = DateTime.UtcNow.AddSeconds(10);
+            while (codec.Calls == 0 && DateTime.UtcNow < started) { await Task.Delay(10); }
+            Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(slow)).Outcome);
+            Assert.Equal(1, codec.Calls);
+            for (var i = 1; i < AttachmentThumbnails.Decodes; i++) { Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(Stage())).Outcome); }
+            Assert.Equal(ThumbnailProtocol.Busy, (await Ask(Stage())).Outcome);
+            // Every held request has timed out, but its worker may not have reached the codec yet: wait until all are in the old callback, so the slow replay below can only land on a fresh decode.
+            var entered = DateTime.UtcNow.AddSeconds(10);
+            while (Volatile.Read(ref held) < AttachmentThumbnails.Decodes && DateTime.UtcNow < entered) { await Task.Delay(10); }
+            Assert.Equal(AttachmentThumbnails.Decodes, Volatile.Read(ref held));
+            // On a slow runner, the first decode after the release can itself run past the 50 ms (#8696): replay that.
+            var slowOnce = 1;
+            codec.Next = () => { if (Interlocked.Exchange(ref slowOnce, 0) == 1) { Thread.Sleep(200); } return new ThumbnailImage(4000, 3000, "image/png", codec.Bytes); };
+            release.Set();
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            var freed = await Ask(Stage());
+            // The freed slot must serve a fresh file; a slow decode on that file is too-large too, so ask again with another file.
+            while (freed.Outcome is ThumbnailProtocol.Busy or ThumbnailProtocol.TooLarge && DateTime.UtcNow < deadline) { await Task.Delay(10); freed = await Ask(Stage()); }
+            Assert.Null(freed.Outcome);
+        }
+        finally { release.Set(); }
     }
 
     [Fact]
