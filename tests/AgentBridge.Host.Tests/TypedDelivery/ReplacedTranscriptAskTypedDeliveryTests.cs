@@ -4,7 +4,7 @@ using Xunit;
 // #6682: the transcript read that holds a Copilot send while an ask_user is open (ReplyService's last check before typing)
 // forgets that ask when the file is replaced by another of the same or greater length, rather than reading on from the old
 // offset and keeping it. The source's session refresh drops the read altogether; this is the window before it does.
-public sealed class ReplacedTranscriptAskTests : IDisposable
+public sealed class ReplacedTranscriptAskTypedDeliveryTests : IDisposable
 {
     const string Id = "99999999-9999-4999-8999-999999999999";
     readonly Fixture fixture = new();
