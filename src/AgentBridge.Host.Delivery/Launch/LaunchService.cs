@@ -1285,8 +1285,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Workspace = plan.Workspace,
             Cwd = plan.Directory,
             Model = plan.Model.Length > 0 ? plan.Model : null,
-            Effort = plan.Effort.Length > 0 ? plan.Effort : null,
-            Context = plan.Context.Length > 0 ? plan.Context : null,
+            // As HeadlessStart below: the host's default for a field the request left out is not forwarded, so it is not reported either.
+            Effort = request.Effort is not null && plan.Effort.Length > 0 ? plan.Effort : null,
+            Context = request.Context is not null && plan.Context.Length > 0 ? plan.Context : null,
             Permissions = plan.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask,
         };
         async Task<LaunchResult> Registered(Task<LaunchResult> registering, string? session)

@@ -20,11 +20,14 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public bool Composed { get; init; } = true;
         // What the headless side would refuse a new launch for (its account, its launch store's room).
         public string? Refuses { get; init; }
+        // A session the keeper names at once (a Started answer), so the launch follows its registration and reports what it launched with.
+        public string? Names { get; init; }
         public string? Admits() => Refuses;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
         {
             Seen.Add(start);
-            return Task.FromResult(new LaunchResult(LaunchOutcome.Unconfirmed, "keeper starting"));
+            return Task.FromResult(Names is { } session ? new LaunchResult(LaunchOutcome.Started) { Session = session }
+                : new LaunchResult(LaunchOutcome.Unconfirmed, "keeper starting"));
         }
     }
 
@@ -147,19 +150,25 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.DoesNotContain(logged, l => l.Contains("not applied", StringComparison.Ordinal));
     }
 
-    // A person's explicit headless launch hands the keeper the effort it named, and never the host's default for one it left out.
+    // A person's explicit headless launch hands the keeper the effort and context it named, and never the host's default for one it left
+    // out; the launch result (and so SessionStarted) reports what was forwarded, not the default (#8447 review).
     [Theory]
-    [InlineData(null)]
-    [InlineData("low")]
-    public async Task A_headless_start_gets_only_the_effort_the_request_named(string? effort)
+    [InlineData(null, null)]
+    [InlineData("low", null)]
+    [InlineData(null, "default")]
+    public async Task A_headless_start_gets_only_the_effort_the_request_named(string? effort, string? context)
     {
-        var taken = new Taken();
-        var config = Config(c => c with { Agents = new Dictionary<string, AgentConfig> { ["copilot"] = new() { Effort = "high", Efforts = ["low", "high"] } } });
+        var taken = new Taken { Names = "copilot-1" };
+        var config = Config(c => c with { Agents = new Dictionary<string, AgentConfig>
+            { ["copilot"] = new() { Effort = "high", Efforts = ["low", "high"], Context = "long_context", Contexts = ["long_context", "default"] } } });
         var launcher = Launcher(config, headless: taken, headlessOn: () => true, wait: TimeSpan.FromMilliseconds(200));
 
-        await launcher.LaunchAsync(Request() with { Effort = effort }, "phone");
+        var result = await launcher.LaunchAsync(Request() with { Effort = effort, Context = context }, "phone");
 
-        Assert.Equal(effort, Assert.Single(taken.Seen).Effort);
+        var seen = Assert.Single(taken.Seen);
+        Assert.Equal((effort, context), (seen.Effort, seen.Context));
+        Assert.NotNull(result.Launched);
+        Assert.Equal((effort, context), (result.Launched.Effort, result.Launched.Context));
     }
 
     sealed class Excluding(HashSet<string> excluded) : ILaunchAccount
