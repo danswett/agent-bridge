@@ -480,6 +480,7 @@ const NOT_REPLAYED = {
   PushListResult: 'the PWA does not call push.list',
   PushDevice: 'the PWA does not call push.list',
   AttachmentRef: 'written as ReplyRequest\'s attachments, replayed there',
+  AttachmentFacts: 'host-only: what a signed agent message says a file is; never on the wire',
   BlobRef: 'written by the blob-store path of uploadAttachment, which needs a relay',
   ResumableIncomplete: 'read only within LaunchOptions, and not yet by the PWA (#95 S3)',
   LaunchDefaults: 'read only within LaunchOptions, where it must name an agent and a workspace offered',

@@ -2969,6 +2969,41 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.False(settings.SlotInstalls);
         Assert.Contains("not an installation", settings.Error, StringComparison.Ordinal);
     }
+
+    // #8860: with slots off the hosts run from current\, where an older host admits only current\AgentBridge.exe. An app
+    // still in a slot restarts onto it; one that cannot says to quit and start it from the Start menu.
+    [Fact]
+    public void Slots_off_moves_an_app_in_a_slot_onto_current_or_says_how()
+    {
+        var moved = new List<string>();
+        Assert.Null(SettingsViewModel.AfterSlotsOff([], null, e => { moved.Add(e); return null; }));
+        Assert.Empty(moved);
+
+        Assert.Null(SettingsViewModel.AfterSlotsOff([], @"C:\i\current\AgentBridge.exe", e => { moved.Add(e); return null; }));
+        Assert.Equal([@"C:\i\current\AgentBridge.exe"], moved);
+
+        var refused = SettingsViewModel.AfterSlotsOff([], @"C:\i\current\AgentBridge.exe", _ => "access denied");
+        Assert.Contains("access denied", refused, StringComparison.Ordinal);
+        Assert.Contains("quit Slipgates and start it from the Start menu", refused, StringComparison.Ordinal);
+        Assert.Contains("Start menu", SettingsViewModel.AfterSlotsOff([], @"C:\i\current\AgentBridge.exe", null), StringComparison.Ordinal);
+
+        var both = SettingsViewModel.AfterSlotsOff(["profile work: no answer"], @"C:\i\current\AgentBridge.exe", _ => "access denied");
+        Assert.Contains("profile work: no answer", both, StringComparison.Ordinal);
+        Assert.Contains("Start menu", both, StringComparison.Ordinal);
+
+        // #8945 (e): this profile's own host still runs from its slot, so the app is not moved: it stays open and says so.
+        moved.Clear();
+        var stayed = SettingsViewModel.AfterSlotsOff(["default: no answer"], @"C:\i\current\AgentBridge.exe", e => { moved.Add(e); return null; }, ownStayed: true);
+        Assert.Empty(moved);
+        Assert.Contains("its host was not restarted", stayed, StringComparison.Ordinal);
+    }
+    // #8886: the app moved onto current\ comes back as it ran, so one started in the background is not brought forward.
+    [Fact]
+    public void Slots_off_restarts_the_app_with_its_profile_and_keeps_it_in_the_background()
+    {
+        Assert.Equal(["--profile", "work", "--background"], SettingsViewModel.SlotsOffRestartArguments("work", background: true));
+        Assert.Equal(["--profile", "default"], SettingsViewModel.SlotsOffRestartArguments("default", background: false));
+    }
     [Fact]
     public async Task A_switch_set_to_what_it_already_says_installs_or_sends_nothing()
     {

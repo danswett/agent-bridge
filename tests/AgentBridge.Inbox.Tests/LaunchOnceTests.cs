@@ -76,6 +76,7 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.True(store.Suspend(request, "keeper-1"));
         Assert.Equal((true, false, session), (store.Launch(request)!.Suspended, store.Launch(request)!.Registered, store.Launch(request)!.Session));
         Assert.Equal((request, session), Assert.Single(store.SuspendedLaunches()));
+        Assert.Equal([session], InboxStore.SuspendedSessions(Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single()));
         Assert.Equal(request, store.LaunchOf(session));
         Assert.Equal("stale-nonce", store.Register(request, nonce, "keeper-1"));
         Assert.Equal(LaunchRow.SuspendedCode, store.NameSession(request, "keeper-1", session));
@@ -96,6 +97,8 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.Equal((true, session), (store.Launch(request)!.ResumeFailed, store.Launch(request)!.Session));
         Assert.Equal(LaunchRow.ResumeFailedCode, store.Register(request, again, "keeper-5"));
         Assert.Empty(store.SuspendedLaunches());
+        // #6230: retention reads the store by path (any account's): a session failed to resume is still kept from archiving.
+        Assert.Equal([session], InboxStore.SuspendedSessions(Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single()));
         Assert.False(store.Resume(request, Guid.NewGuid()));
     }
 

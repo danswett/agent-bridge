@@ -214,7 +214,13 @@ static partial class SelfTest
             }
             // Choose changes selection, not focus. Replacing history under inherited MessageTime
             // focus asks WinUI to bring it into view and releases the end pin (#2018).
-            var laneFocusedBeforeReopen = window.Sessions.Rows.Focus(FocusState.Programmatic) && FocusInLane();
+            // The list's own Focus keeps focus anywhere inside it, the Needs you lane in its header
+            // among them, and from a lane link the switch can leave focus on the conversation's
+            // MessageTime (#8973). So focus starts on the chosen row's own item.
+            bool FocusOnRow() => Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(window.RootElement.XamlRoot) is ListViewItem { Content: SessionCardViewModel c } item
+                && ReferenceEquals(window.Sessions.Rows.ContainerFromItem(c), item);
+            var laneFocusedBeforeReopen = window.Sessions.Rows.ContainerFromItem(window.Sessions.Rows.SelectedItem) is ListViewItem chosenRow
+                && chosenRow.Focus(FocusState.Programmatic) && FocusOnRow();
             var focusBeforeReopen = FocusedName(window);
             Away(window, main);
             var pinnedView = await Choose(window, main, id, "Response");
@@ -346,6 +352,8 @@ static partial class SelfTest
                     var arrived = await Until(() => card.Response == response, TimeSpan.FromSeconds(3));
                     observer.Observe(GrowthStage.AfterArrival);
                     await Task.Delay(350);
+                    // Follow lands one layout pass behind each growth step (#1981); sample once it settles.
+                    await Still(scroll);
                     var offset = scroll.VerticalOffset;
                     var extent = scroll.ScrollableHeight;
                     observer.Observe(GrowthStage.Sample, offset, extent);
@@ -538,14 +546,14 @@ static partial class SelfTest
                 && growth.GetProperty("extent").GetDouble() == 100,
                 $"records all growing-reply values on {(atBottom ? "pass at the scroll tolerance" : "failure outside the scroll tolerance")}");
         }
-        foreach (var (followed, tabbed, arrived, offset, status, gates) in new[]
+        foreach (var (followed, tabbed, arrived, offset, gates) in new[]
         {
-            (true, true, true, 98.5, "INFO", true),
-            (true, true, true, 98.4, "WARN", true),
-            (false, true, true, 98.5, "INFO", false),
-            (true, false, true, 98.5, "INFO", false),
-            (true, true, false, 98.5, "INFO", false),
-            (false, false, false, 98.4, "WARN", false),
+            (true, true, true, 98.5, true),
+            (true, true, true, 98.4, false),
+            (false, true, true, 98.5, false),
+            (true, false, true, 98.5, false),
+            (true, true, false, 98.5, false),
+            (false, false, false, 98.4, false),
         })
         {
             var result = new Dictionary<string, object?>();
@@ -553,14 +561,12 @@ static partial class SelfTest
             var gated = new List<bool>();
             ReportHistoryHeaderGrowth(followed, tabbed, arrived, offset, 100, (ok, _) => gated.Add(ok), log.Add, result);
             var evidence = JsonSerializer.SerializeToElement(result);
-            var report = evidence.GetProperty("historyHeaderGrowthReport");
-            check(report.GetProperty("status").GetString() == status
-                && report.GetProperty("issue").GetString() == "https://github.com/danswett/agent-bridge/issues/2579"
-                && report.GetProperty("message").GetString() is { } message
-                && log.Count == 1 && log[0].Contains(status) && log[0].Contains(message)
-                && gated.Count == 1 && gated[0] == gates
-                && evidence.GetProperty("historyHeaderGrowth").GetProperty("atBottom").GetBoolean() == (status == "INFO"),
-                $"reports the growing-reply offset as {status} and preserves prerequisite gating");
+            check(gated.Count == 1 && gated[0] == gates
+                && !evidence.TryGetProperty("historyHeaderGrowthReport", out _)
+                && log.Count == 1 && log[0].Contains($"{offset:0.0} of {100.0:0.0}", StringComparison.Ordinal)
+                && !log[0].Contains("WARN", StringComparison.Ordinal) && !log[0].Contains("/issues/", StringComparison.Ordinal)
+                && evidence.GetProperty("historyHeaderGrowth").GetProperty("atBottom").GetBoolean() == (offset >= 98.5),
+                $"gates the growing-reply offset at {offset:0.0} of 100 ({(gates ? "passes" : "fails")}) with no quarantine");
         }
     }
 
@@ -951,18 +957,8 @@ static partial class SelfTest
     static void ReportHistoryHeaderGrowth(bool followed, bool tabbed, bool arrived, double offset, double extent,
         Action<bool, string> check, Action<string> log, Dictionary<string, object?> result)
     {
-        // Quarantined while the real fix is tracked in #2579.
-        const string issue = "https://github.com/danswett/agent-bridge/issues/2579";
-        CheckHistoryHeaderGrowth(followed, tabbed, arrived, offset, extent, (_, message) =>
-        {
-            var prerequisitesPassed = followed && tabbed && arrived;
-            check(prerequisitesPassed, prerequisitesPassed
-                ? "follows the growing reply and receives Tab and response arrival"
-                : message);
-            var status = offset >= extent - 1.5 ? "INFO" : "WARN";
-            result["historyHeaderGrowthReport"] = new { status, issue, message };
-            log($"self-test: {status}: growing-reply scroll offset; {message}; {issue}");
-        }, result);
+        log($"self-test: growing-reply scroll offset {offset:0.0} of {extent:0.0}");
+        CheckHistoryHeaderGrowth(followed, tabbed, arrived, offset, extent, check, result);
     }
 
     static void Wheel(MainWindow window, ListView list)

@@ -202,13 +202,13 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                 S.Compactions++;
                 break;
             case "custom-title":
-                if (Json.Str(e, "customTitle") is { } set && !Invisible.Blank(set)) { S.CustomTitle = set; }
+                if (ClaudeTitle.Clean(Json.Str(e, "customTitle")) is { } set) { S.CustomTitle = set; }
                 break;
             case "ai-title":
-                S.AgentTitle = Text.NonBlank(Json.Str(e, "aiTitle")) ?? S.AgentTitle;
+                S.AgentTitle = ClaudeTitle.Clean(Json.Str(e, "aiTitle")) ?? S.AgentTitle;
                 break;
             case "summary":
-                S.AgentTitle ??= Text.NonBlank(Json.Str(e, "summary"));
+                S.AgentTitle ??= ClaudeTitle.Clean(Json.Str(e, "summary"));
                 break;
         }
     }

@@ -1088,6 +1088,22 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal("2 sessions need you", Assert.Single(Received()).Notification.GetProperty("title").GetString());
     }
 
+    // FABLE-TURNS-REVIEW step 2: the held-mail notice has its own slot, so it and a watch digest waiting together both go.
+    [Fact]
+    public async Task A_held_mail_notice_and_a_watch_digest_do_not_replace_each_other()
+    {
+        Start();
+        Subscribe(Phone);
+
+        notifier.NotifyWatch("1 session needs you", "1 waiting at a prompt: a");
+        notifier.NotifyHeld("Urgent mail is held behind a turn", "Held over 10 min: b");
+        await After(TimeSpan.FromSeconds(1));
+
+        var sent = Received();
+        Assert.Equal(["1 session needs you", "Urgent mail is held behind a turn"], sent.Select(r => r.Notification.GetProperty("title").GetString()).Order());
+        Assert.All(sent, r => Assert.Equal(("question", "high"), (Kind(r.Notification), r.Urgency)));
+    }
+
     async Task QueuePromptWatch()
     {
         using var cts = new CancellationTokenSource();

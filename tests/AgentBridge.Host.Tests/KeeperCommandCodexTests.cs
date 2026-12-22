@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Inbox.Keeper;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 // X4 (K2): the keeper verb runs Copilot or Codex by the launch's agent, with the executable the host's ack named. A Copilot
@@ -71,10 +72,9 @@ public sealed class KeeperCommandCodexTests
         Assert.Equal(@"C:\tools\copilot.exe", KeeperCommand.Runtime(launch with { Agent = KeeperArguments.Copilot }, none).FileName);
     }
 
-    [Fact]
+    [WindowsFact("ack paths are Windows full paths")]
     public void The_ack_may_name_a_codex_and_one_that_is_not_a_full_path_is_a_bad_ack()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var named = KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", codex = @"C:\tools\codex.exe" }));
         Assert.Equal((Both, (string?)null), named);
         // Absent, as from a host that serves no Codex keepers: read as none, and the rest of the ack stands.
