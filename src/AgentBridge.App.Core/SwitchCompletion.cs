@@ -50,8 +50,20 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
         // Started (or woken) past its health cutoff: nothing was observed, so nothing is evidence (#7824).
         if (time.GetUtcNow() >= cutoff) { return await RecoverAsync(record, rollbackReserve, Expired, hosts, recovery, ct); }
         // An old pair already gone left for this switch before (an observer relaunched after the exit): nothing is asked
-        // again, and the root alias is never started a second time.
+        // again. A legacy switch's start is finished if its observer ended between the pair leaving and that start (its own
+        // stop marker still stands); otherwise the root alias is never started a second time.
         var gone = !hosts.Alive(record.OldPair.HostPid, record.OldPair.HostStarted) && !hosts.Alive(record.OldPair.LauncherPid, record.OldPair.LauncherStarted);
+        if (gone && !launcherPassesSwitch)
+        {
+            // Not finished while its own marker stands (its lock held, say): tried again until the exit cutoff, then
+            // recovered; never taken to the health gate with the root alias unstarted.
+            var legacy = new LegacySwitch(profileFolder, time, log);
+            while (!legacy.FinishStart(record.Generation, hosts.StartRootAlias, exitCutoff, ct) && legacy.Stands(record.Generation))
+            {
+                if (time.GetUtcNow() >= exitCutoff) { return await RecoverAsync(record, rollbackReserve, "the legacy start was not finished by its cutoff", hosts, recovery, ct); }
+                await Task.Delay(Poll, time, ct);
+            }
+        }
         var exited = gone || await new SwitchExit(profileFolder, time, log) { Poll = Poll }
             .RunAsync(record, launcherPassesSwitch, exitCutoff, hosts.AskRestart, hosts.Alive, hosts.StartRootAlias, ct);
         var (failed, passed) = exited ? await HealthAsync(record, cutoff, hosts, ct) : ("the old pair did not leave by its cutoff", null);

@@ -562,5 +562,46 @@ public sealed class UpdateObserverLoopTests : IDisposable
 
         Assert.Null(new UpdateRequest(root).Take());
     }
+
+    // U5: a legacy switch's observer ended after the old pair left but before it started the root alias (its own stop
+    // marker still stands): the relaunched observer finishes that start once, and the switch completes. A person's Stop in
+    // its place starts nothing.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_legacy_start_left_unfinished_is_finished_once_by_a_relaunched_observer(bool ours)
+    {
+        Pending();
+        Healthy();
+        running.Remove((OldPair.HostPid, OldPair.HostStarted));
+        running.Remove((OldPair.LauncherPid, OldPair.LauncherStarted));
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, ours ? LegacySwitch.MarkerText(3) : "stopped by a person");
+
+        Assert.Equal("committed", await Step());
+        Assert.Equal(ours ? ["root-alias"] : [], acts);
+        // Its own marker gone, no later look can start it again.
+        Assert.Equal(!ours, File.Exists(marker));
+    }
+
+    // One that cannot be finished yet (its marker's lock is held a while) is tried again, never skipped to the health gate:
+    // its own marker still stands, so the root alias has not started.
+    [Fact]
+    public async Task A_legacy_start_that_cannot_take_its_lock_yet_is_tried_again()
+    {
+        Pending();
+        Healthy();
+        running.Remove((OldPair.HostPid, OldPair.HostStarted));
+        running.Remove((OldPair.LauncherPid, OldPair.LauncherStarted));
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, LegacySwitch.MarkerText(3));
+        var held = HostLauncherContract.LockStopMarker(profile, TimeSpan.FromSeconds(5)) ?? throw new TimeoutException();
+        var release = Task.Delay(TimeSpan.FromSeconds(2.5)).ContinueWith(_ => held.Dispose());
+        try { Assert.Equal("committed", await Step()); }
+        finally { await release; }
+
+        Assert.Equal(["root-alias"], acts);
+        Assert.False(File.Exists(marker));
+    }
 }
 
