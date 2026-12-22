@@ -17,7 +17,7 @@ internal sealed class SystemNotices(LaneComposition lane, ISessionSource source,
 
     internal SystemNotice Notify(string session, string key, string text)
     {
-        if (session is null || !SessionId.IsMatch(session) || string.IsNullOrEmpty(key) || text is null || Normalized(text) is not { } body)
+        if (session is null || !SessionId.IsMatch(session) || string.IsNullOrEmpty(key) || Normalized(key) is null || text is null || Normalized(text) is not { } body)
         { return SystemNotice.Unavailable("invalidNotice"); }
         if (source.ProcessOf(session) is not { } process)
         { return source.Held is not null ? SystemNotice.Unavailable(LiteCodes.SessionResolutionIncomplete) : new(SystemNoticeOutcome.Ended); }
@@ -31,7 +31,7 @@ internal sealed class SystemNotices(LaneComposition lane, ISessionSource source,
         { return SystemNotice.Unavailable("uncertain"); }
     }
 
-    // Text with an unpaired surrogate cannot be normalized (String.Normalize throws ArgumentException): an invalid notice, not a throw.
+    // Text or a key with an unpaired surrogate cannot be normalized (String.Normalize throws ArgumentException): an invalid notice, not a throw.
     static string? Normalized(string text)
     {
         try { return DeliveryEnvelope.NormalizeBody(text); }
