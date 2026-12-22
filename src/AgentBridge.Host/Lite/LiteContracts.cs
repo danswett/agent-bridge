@@ -15,6 +15,8 @@ public sealed record LiteOutcome(LiteKind Kind, string? Code, string Request, st
     public int? RetryAfter { get; init; }
     // #8536: LiteDoorbell's code when the receiver says the target gets no doorbell; null otherwise or from an older receiver.
     public string? Doorbell { get; init; }
+    // The files the sending host read and hashed for this send, for its audit row only; never on the wire.
+    [System.Text.Json.Serialization.JsonIgnore] public IReadOnlyList<LiteFile>? Files { get; init; }
 }
 public sealed record LiteSendInput(string Machine, string Session, string Text, long? SentAt = null, string Priority = "normal", string? Reason = null, string? Request = null, string? Topic = null, Guid? ReplyTo = null) // Text max 4096 chars
 {
@@ -35,12 +37,15 @@ public sealed record LiteDelivery(bool Typed, string? Code)
     public DateTimeOffset? At { get; init; }
     // Set only by the lane's queued, which follows its protected payload and journal flush; Claude's own queue is memory only.
     public bool Durable { get; init; }
+    // The lane's Offer took this attempt's body against its journal record (HMAC), so the durable record answers for this body (#7458).
+    // Never an inbox, legacy typed or refused path: their pending or queued says nothing about the body the lane holds.
+    public bool LaneBody { get; init; }
     // #8536: the canonical session the typed or lane path used (a node id resolved, a replay's bound target). Inbox mail leaves it unset: it has no doorbell to report.
     // Where the delivery went, not what it came to, so it stays out of equality.
     public string? Target { get; init; }
     public bool Equals(LiteDelivery? other) => other is not null && Typed == other.Typed && Code == other.Code && Outcome == other.Outcome
-        && MayHaveTyped == other.MayHaveTyped && At == other.At && Durable == other.Durable;
-    public override int GetHashCode() => HashCode.Combine(Typed, Code, Outcome, MayHaveTyped, At, Durable);
+        && MayHaveTyped == other.MayHaveTyped && At == other.At && Durable == other.Durable && LaneBody == other.LaneBody;
+    public override int GetHashCode() => HashCode.Combine(Typed, Code, Outcome, MayHaveTyped, At, Durable, LaneBody);
 }
 internal interface ILiteReplayQuery
 {
@@ -70,4 +75,7 @@ public interface ILiteSender { Task<LiteOutcome> SendAsync(AgentCredential calle
 // A receipt lookup's answer (docs/protocol/agent-lite.md "Receipt lookup", #3875): the receiver's recorded outcome of the first attempt, or `unknown`
 // (no record, or the lookup itself failed: Code then starts "lookup:"). Only an answered receipt can say `refused`.
 public sealed record LiteReceiptReply(string Outcome, string? Code, string Request);
+// The receiver's durable record of a request it holds (the lane's journal or the mailbox row: Eng, Dec 14): what it became, for the
+// principal that sent it to that target, for as long as that record is kept. Null: not held there (unknown).
+public interface ILiteReceiptRecord { LiteDelivery? Recorded(VerifiedEnvelope envelope); }
 public interface ILiteReceipts { Task<LiteReceiptReply?> ReceiptAsync(AgentCredential caller, string request, CancellationToken ct); }  // L3 implements; L7 calls
