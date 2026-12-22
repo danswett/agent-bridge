@@ -15,11 +15,13 @@ const launchButton = (page) => panel(page).getByRole('button', { name: 'Launch' 
 const log = (page) => page.evaluate(() => window.agentBridgeDemo.host.launchLog);
 const script = (page, ...outcomes) => page.evaluate((o) => window.agentBridgeDemo.scriptLaunches(...o), outcomes);
 
-async function openDemo(page, query = '') {
+// More options starts open here, as these tests pick what is in it; the short form's own tests start it closed (more: false).
+async function openDemo(page, query = '', { more = true } = {}) {
   await page.addInitScript(() => {
     window.__cspViolations = [];
     document.addEventListener('securitypolicyviolation', (e) => window.__cspViolations.push(`${e.violatedDirective} ${e.blockedURI}`));
   });
+  if (more) { await page.addInitScript(() => { if (!localStorage.getItem('agent-bridge.app.launchMoreOpen')) { localStorage.setItem('agent-bridge.app.launchMoreOpen', 'open'); } }); }
   await page.goto(`?demo=1&static=1&answerDelay=300${query}`);
   await page.waitForSelector('html[data-demo-ready]');
 }
@@ -72,12 +74,13 @@ test.describe('on a phone', () => {
     await expect(field(page, 'workspace')).toHaveValue('agent-bridge');
     await expect(field(page, 'model')).toHaveValue('claude-opus-5.5');
     await expect(field(page, 'effort')).toHaveValue('');
-    await expect(field(page, 'permissions')).toHaveValue('ask');
+    // Allow all unless Ask was picked (ui.md 6.15 rule 4), whatever the host's default.
+    await expect(field(page, 'permissions')).toHaveValue('allowAll');
     await expect(field(page, 'resume')).toHaveValue('');
 
     await field(page, 'model').selectOption('gpt-6-sol');
     await field(page, 'effort').selectOption('high');
-    await field(page, 'permissions').selectOption('allowAll');
+    await field(page, 'permissions').selectOption('ask');
     // Far past the old card's 255 characters, with a line break the machine flattens.
     const prompt = `Read docs/design.md first.\n${'Then implement the next slice carefully. '.repeat(20)}`;
     await field(page, 'prompt').fill(prompt);
@@ -88,7 +91,7 @@ test.describe('on a phone', () => {
     const [sent] = await log(page);
     expect(sent).toEqual({
       request: expect.stringMatching(UUID), agent: 'copilot', workspace: 'agent-bridge',
-      model: 'gpt-6-sol', effort: 'high', context: '', permissions: 'allowAll', prompt,
+      model: 'gpt-6-sol', effort: 'high', context: '', permissions: 'ask', prompt,
     });
     const id = await page.evaluate(() => window.agentBridgeDemo.launches.get('demo').detail.session);
     // Jumped to: its session's view, pushed on a phone (#179).
@@ -98,7 +101,163 @@ test.describe('on a phone', () => {
     await expect(field(page, 'prompt')).toHaveValue('');
   });
 
-  // The Fleet name box (#7614): a new session's name, trimmed; one the host would refuse is not sent; it clears once its session
+  // The short form (ui.md 6.15 rule 1, #7719): More options is closed the first time, and what in it differs from the defaults is named
+  // beside it; open or closed is kept for the next visit.
+  test('More options starts closed and names what in it differs from the defaults', async ({ page }) => {
+    await openDemo(page, '', { more: false });
+    await openPanel(page);
+    const more = panel(page).locator('.launch-more');
+    const summary = panel(page).locator('.launch-more-summary');
+    await expect(more).not.toHaveAttribute('open');
+    await expect(field(page, 'model')).toBeHidden();
+    await expect(summary).toBeHidden();
+    const order = await panel(page).locator('.launch-form > *:not([hidden])').evaluateAll((els) => els.map((el) => (el.matches('.launch-field') ? el.querySelector('[name]').getAttribute('name') : el.className)));
+    expect(order).toEqual(['agent', 'workspace', 'launch-resume-link', 'prompt', 'fleetName', 'launch-more', 'row']);
+
+    await panel(page).locator('.launch-more > summary').tap();
+    await field(page, 'model').selectOption('gpt-6-sol');
+    await field(page, 'permissions').selectOption('ask');
+    await panel(page).locator('.launch-more > summary').tap();
+    // Closed is kept on the toggle event too, and the summary's words come from the form's change events, not that toggle: wait for
+    // closed to be kept before the reload, as for open below.
+    await expect(more).not.toHaveAttribute('open');
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('agent-bridge.app.launchMoreOpen'))).toBe('closed');
+    await expect(summary).toHaveText('Model gpt-6-sol · Ask permission');
+    await expect(panel(page).locator('#launch-more-description')).toHaveText('Model gpt-6-sol · Ask permission');
+    await field(page, 'model').evaluate((s) => { s.value = 'claude-opus-5.5'; s.dispatchEvent(new Event('change', { bubbles: true })); });
+    await expect(summary).toHaveText('Ask permission');
+
+    await page.reload();
+    await page.waitForSelector('html[data-demo-ready]');
+    await go(page, 'launch');
+    await expect(more).not.toHaveAttribute('open');
+    await panel(page).locator('.launch-more > summary').tap();
+    // Open is kept on the details' toggle event, which comes as a task a few milliseconds after the tap's click: a reload sent at
+    // once got in first on a loaded runner, so nothing was kept and it came back closed. The tap opened it, and it was kept; then reload.
+    await expect(more).toHaveAttribute('open');
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('agent-bridge.app.launchMoreOpen'))).toBe('open');
+    await page.reload();
+    await page.waitForSelector('html[data-demo-ready]');
+    await go(page, 'launch');
+    await expect(more).toHaveAttribute('open');
+  });
+
+  // ui.md 6.15 rule 4 (#7711): what is picked is remembered on the machine, tuning by agent; one no longer offered falls back to the
+  // default with a note at its control, and is never sent.
+  test('Launch remembers what was picked on the machine and says when a remembered choice is gone', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await field(page, 'model').selectOption('gpt-6-sol');
+    await field(page, 'effort').selectOption('high');
+    await field(page, 'permissions').selectOption('ask');
+    const reopen = async () => { await page.reload(); await page.waitForSelector('html[data-demo-ready]'); await openPanel(page); };
+    await reopen();
+    await expect(field(page, 'model')).toHaveValue('gpt-6-sol');
+    await expect(field(page, 'effort')).toHaveValue('high');
+    await expect(field(page, 'permissions')).toHaveValue('ask');
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveCount(0);
+
+    await page.evaluate(() => {
+      const all = JSON.parse(localStorage.getItem('agent-bridge.app.launchChoices'));
+      const [id] = Object.keys(all);
+      all[id].workspace = 'retired-folder';
+      all[id].agents.copilot.model = 'retired-model';
+      localStorage.setItem('agent-bridge.app.launchChoices', JSON.stringify(all));
+    });
+    await reopen();
+    await expect(field(page, 'workspace')).toHaveValue('agent-bridge');
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveText([
+      'retired-folder is no longer offered on Demo machine. Using the default.',
+      'retired-model is no longer offered on Demo machine. Using the default.',
+    ]);
+    await field(page, 'model').selectOption('gpt-6-sol');
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveCount(1);
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [sent] = await log(page);
+    expect(sent).toMatchObject({ workspace: 'agent-bridge', model: 'gpt-6-sol', effort: 'high', permissions: 'ask' });
+  });
+
+  test('a remembered workspace no longer offered falls back to the configured default, not the first offered (#7961)', async ({ page }) => {
+    await page.addInitScript(() => {
+      let demo;
+      Object.defineProperty(window, 'agentBridgeDemo', { configurable: true, get: () => demo, set: (v) => {
+        demo = v;
+        v.host.launchOptions = { ...v.host.launchOptions, defaults: { ...v.host.launchOptions.defaults, workspace: 'notes' } };
+      } });
+    });
+    await openDemo(page);
+    await openPanel(page);
+    await expect(field(page, 'workspace')).toHaveValue('notes');
+    await field(page, 'workspace').selectOption('agent-bridge');
+    await page.evaluate(() => {
+      const all = JSON.parse(localStorage.getItem('agent-bridge.app.launchChoices'));
+      for (const id of Object.keys(all)) { all[id].workspace = 'retired-folder'; }
+      localStorage.setItem('agent-bridge.app.launchChoices', JSON.stringify(all));
+    });
+    await page.reload();
+    await page.waitForSelector('html[data-demo-ready]');
+    await openPanel(page);
+    await expect(field(page, 'workspace')).toHaveValue('notes');
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveText(['retired-folder is no longer offered on Demo machine. Using the default.']);
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page))[0]).toMatchObject({ workspace: 'notes' });
+  });
+
+  // Checked every time the form is drawn (rule 4), not only when the machine is picked: choices that change while it is open say so.
+  test('a remembered choice the machine stops offering while the form is open is named at its control', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await settled(page);
+    await field(page, 'workspace').selectOption('notes');
+    await field(page, 'model').selectOption('gpt-6-sol');
+    await page.evaluate(() => {
+      const h = window.agentBridgeDemo.host;
+      const agents = h.launchOptions.agents.map((a) => (a.id === 'copilot' ? { ...a, models: a.models.filter((m) => m !== 'gpt-6-sol') } : a));
+      h.launchOptions = { ...h.launchOptions, agents, workspaces: h.launchOptions.workspaces.filter((w) => w.label !== 'notes') };
+    });
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(field(page, 'workspace')).toHaveValue('agent-bridge');
+    await expect(field(page, 'model')).toHaveValue('claude-opus-5.5');
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveText([
+      'notes is no longer offered on Demo machine. Using the default.',
+      'gpt-6-sol is no longer offered on Demo machine. Using the default.',
+    ]);
+    // Said once: the next draw keeps the note, and names nothing again.
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveCount(2);
+  });
+
+  // More options looks clickable (ui.md 6.15 rule 9): a bordered row whose chevron turns when it opens, not bare text.
+  test('More options is drawn as a bordered row with a chevron that turns when it opens', async ({ page }) => {
+    await openDemo(page, '', { more: false });
+    await openPanel(page);
+    const toggle = panel(page).locator('.launch-more > summary');
+    const look = () => toggle.evaluate((el) => {
+      const s = getComputedStyle(el); const c = getComputedStyle(el, '::after');
+      return { cursor: s.cursor, border: s.borderTopStyle, chevron: c.content !== 'none' && c.borderRightStyle === 'solid', turn: c.transform };
+    });
+    const closed = await look();
+    expect(closed).toMatchObject({ cursor: 'pointer', border: 'solid', chevron: true });
+    await toggle.tap();
+    await expect(panel(page).locator('.launch-more')).toHaveAttribute('open');
+    await expect.poll(async () => (await look()).turn).not.toBe(closed.turn);
+  });
+
+  test('Resume a session opens More options at Resume, and a session picked is named beside it once closed', async ({ page }) => {
+    await openDemo(page, '', { more: false });
+    await openPanel(page);
+    await panel(page).getByRole('button', { name: 'Resume a session' }).tap();
+    await expect(panel(page).locator('.launch-more')).toHaveAttribute('open');
+    await expect(field(page, 'resume')).toBeFocused();
+    await field(page, 'resume').selectOption(RESUMABLE);
+    const title = await field(page, 'resume').evaluate((s) => s.selectedOptions[0].textContent.split(' · ')[0]);
+    await panel(page).locator('.launch-more > summary').tap();
+    await expect(panel(page).locator('.launch-more-summary')).toHaveText(`Resume: ${title}`);
+  });
+
+  // The fleet name box (#7614): a new session's name, trimmed; one the host would refuse is not sent; it clears once its session
   // started, as that session holds it; resuming has none.
   test('a fleet name goes with a new session, and a name the host would refuse or a resume sends none', async ({ page }) => {
     await openDemo(page);
@@ -273,8 +432,31 @@ test.describe('on a phone', () => {
     await expect(tick).toBeChecked();
   });
 
+  // #8558: a machine that says a headless launch needs Allow all (a headless session cannot answer permission prompts): with Ask picked the
+  // tick hides, a note says why, and the launch goes as a console session; Allow all shows it again, ticked.
+  test('Headless hides with Ask where the machine says it needs Allow all', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true, headlessPermissions: 'allowAll' }; });
+    await openPanel(page);
+    await field(page, 'workspace').selectOption('notes');
+    const tick = field(page, 'headless');
+    const needs = panel(page).locator('.launch-headless-needs');
+    await field(page, 'permissions').selectOption({ label: 'Ask permission' });
+    await expect(tick).toBeHidden();
+    await expect(needs).toBeVisible();
+    await field(page, 'permissions').selectOption({ label: 'Allow all' });
+    await expect(tick).toBeVisible();
+    await expect(tick).toBeChecked();
+    await expect(needs).toBeHidden();
+    await field(page, 'permissions').selectOption({ label: 'Ask permission' });
+    await expect(tick).toBeHidden();
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page))[0].headless).toBeUndefined();
+  });
+
   // A headless Codex launch (#8089's desktop form): its own tick, unticked by default and after every launch; Plan mode under it, only
-  // while ticked; and Allow all asked for here rather than refused by the machine.
+  // while ticked; and (#8558) only with Allow all picked, as nothing answers its approval requests yet: with Ask it hides and says so.
   test('Codex keeps its own Headless tick, with Plan mode under it, and asks for Allow all', async ({ page }) => {
     await openDemo(page);
     await page.evaluate(() => {
@@ -286,8 +468,14 @@ test.describe('on a phone', () => {
     await field(page, 'workspace').selectOption('notes');
     const tick = field(page, 'headless');
     const plan = field(page, 'plan');
+    const needs = panel(page).locator('.launch-headless-needs');
     await expect(tick).toBeChecked();
     await field(page, 'agent').selectOption('codex');
+    await field(page, 'permissions').selectOption({ label: 'Ask permission' });
+    await expect(tick).toBeHidden();
+    await expect(needs).toBeVisible();
+    await field(page, 'permissions').selectOption({ label: 'Allow all' });
+    await expect(needs).toBeHidden();
     await expect(tick).toBeVisible();
     await expect(tick).not.toBeChecked();
     await expect(plan).toBeHidden();
@@ -309,11 +497,6 @@ test.describe('on a phone', () => {
     await expect(tick).toBeChecked();
     await plan.check();
     await field(page, 'prompt').fill('Plan it.');
-    await field(page, 'permissions').selectOption({ label: 'Ask permission' });
-    await launchButton(page).tap();
-    await expect(status(page)).toHaveText('Not launched: a headless Codex session needs permissions “Allow all” for now: nothing answers its approval requests yet.');
-    expect(await log(page)).toHaveLength(0);
-    await field(page, 'permissions').selectOption({ label: 'Allow all' });
     await launchButton(page).tap();
     await expect(panel(page)).toHaveAttribute('data-launch', 'started');
     const [sent] = await log(page);
@@ -381,9 +564,11 @@ test.describe('on a phone', () => {
     expect(await log(page)).toEqual([]);
   });
 
-  test('a machine that cannot launch shows no Launch at all', async ({ page }) => {
+  test('a machine that cannot launch is still named on Launch with why, with no form to send from (#7949)', async ({ page }) => {
     await openDemo(page, '&launch=0');
-    await expect(panel(page)).toHaveJSProperty('hidden', true);
+    await expect(panel(page)).toHaveJSProperty('hidden', false);
+    await expect(panel(page).locator('select[name="machine"] option')).toHaveText(["Demo machine — Can't take launches"]);
+    await expect(panel(page).locator('.launch-form')).toBeHidden();
     expect(await page.evaluate(() => window.agentBridgeDemo.calls)).not.toContain('launch.options');
   });
 });
@@ -1418,5 +1603,53 @@ test.describe('the cached choices', () => {
     });
     await expect(field(page, 'model')).toBeVisible();
     await expect(launchButton(page)).toBeDisabled();
+  });
+
+  // #7707: a host that announces changes is not asked each time the page opens.
+  test.describe('from a host that announces changes', () => {
+    const asks = (page) => page.evaluate(() => window.agentBridgeDemo.calls.filter((c) => c === 'launch.options').length);
+    const add = (page) => page.evaluate(() => {
+      const h = window.agentBridgeDemo.host;
+      h.changeLaunchOptions({ workspaces: [...h.launchOptions.workspaces, { label: 'fresh', path: 'C:\\fresh' }] });
+    });
+    const offered = (page) => field(page, 'workspace').locator('option', { hasText: 'fresh' });
+
+    test('opening Launch again asks nothing, and shows no age, until the machine says its choices changed', async ({ page }) => {
+      await openDemo(page, '&notice=1');
+      await settled(page);
+      const before = await asks(page);
+      await openPanel(page);
+      await go(page, 'settings');
+      await openPanel(page);
+      expect(await asks(page)).toBe(before);
+      await expect(age(page)).toBeHidden();
+
+      await go(page, 'settings');
+      await add(page);
+      await openPanel(page);
+      await expect(offered(page)).toHaveCount(1);
+      expect(await asks(page)).toBe(before + 1);
+    });
+
+    test('a change announced while Launch shows is asked for at once', async ({ page }) => {
+      await openDemo(page, '&notice=1');
+      await settled(page);
+      await openPanel(page);
+      const before = await asks(page);
+      await add(page);
+      await expect(offered(page)).toHaveCount(1);
+      expect(await asks(page)).toBe(before + 1);
+    });
+
+    test('a host without the notice is still asked each time the page opens', async ({ page }) => {
+      await openDemo(page);
+      await settled(page);
+      const before = await asks(page);
+      await openPanel(page);
+      await expect.poll(() => asks(page)).toBe(before + 1);
+      await go(page, 'settings');
+      await openPanel(page);
+      await expect.poll(() => asks(page)).toBe(before + 2);
+    });
   });
 });
