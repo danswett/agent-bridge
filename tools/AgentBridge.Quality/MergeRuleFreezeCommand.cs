@@ -67,10 +67,11 @@ static class MergeRuleFreezeCommand
     {
         JsonElement[] Read(string path, string key)
         {
-            // The API answers 503 or a cut-off body now and then; one retry of the whole read keeps a single blip from reading as a
-            // freeze, and a second failure still throws, so the alarm fails closed.
+            // The API answers 503 or a cut-off body now and then, and gh can die mid-read; one retry of the whole read keeps a single
+            // blip from reading as a freeze, and a second failure still throws, so the alarm fails closed.
             try { return Once(path, key); }
-            catch (Exception e) when (e is InvalidOperationException or JsonException or KeyNotFoundException) { return Once(path, key); }
+            catch (Exception e) when (e is InvalidOperationException or JsonException or KeyNotFoundException or
+                IOException or System.ComponentModel.Win32Exception) { return Once(path, key); }
         }
         JsonElement[] Once(string path, string key)
         {

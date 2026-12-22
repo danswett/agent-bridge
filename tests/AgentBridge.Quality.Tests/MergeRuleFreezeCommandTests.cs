@@ -25,12 +25,14 @@ public sealed class MergeRuleFreezeCommandTests
         public readonly Dictionary<long, JsonArray> Jobs = new() { [1] = [Job("merge-rule-sweep-v1", "completed", 12, "success", 10)] };
         public readonly Dictionary<string, int> Failing = [];
         public readonly Dictionary<string, int> Garbled = [];
+        public readonly Dictionary<string, Queue<Exception>> Thrown = [];
         public readonly List<string> Called = [];
 
         public (int, string, string) Gh(IReadOnlyList<string> args, string? token)
         {
             var path = args[1];
             Called.Add(path);
+            if (Thrown.TryGetValue(path, out var errors) && errors.Count > 0) throw errors.Dequeue();
             if (Failing.TryGetValue(path, out var left) && left > 0) { Failing[path] = left - 1; return (1, "", "HTTP 503"); }
             if (Garbled.TryGetValue(path, out var cut) && cut > 0) { Garbled[path] = cut - 1; return (0, "{\"workflow_runs\": [", ""); }
             if (Lists.TryGetValue(path, out var runs)) return (0, new JsonObject { ["workflow_runs"] = runs.DeepClone() }.ToJsonString(), "");
@@ -179,6 +181,20 @@ public sealed class MergeRuleFreezeCommandTests
         f.Garbled[Success] = 1;
         Assert.Equal(0, f.Run().Code);
         f.Garbled[Success] = 2;
+        var (code, text) = f.Run();
+        Assert.Equal(1, code);
+        Assert.Contains("could not be read", text);
+    }
+
+    [Fact]
+    public void A_process_or_pipe_failure_is_retried_once_and_a_second_fails_closed()
+    {
+        var f = new Fake();
+        f.Thrown[Success] = new([new IOException("pipe broke")]);
+        Assert.Equal(0, f.Run().Code);
+        f.Thrown[Success] = new([new System.ComponentModel.Win32Exception(2)]);
+        Assert.Equal(0, f.Run().Code);
+        f.Thrown[Success] = new([new IOException("pipe broke"), new System.ComponentModel.Win32Exception(2)]);
         var (code, text) = f.Run();
         Assert.Equal(1, code);
         Assert.Contains("could not be read", text);
