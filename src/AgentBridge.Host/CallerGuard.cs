@@ -175,12 +175,18 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
         {
             if (AgentAncestry.FileName(process.Image) is not { Length: > 0 } file) { return false; }
             // A parent whose image query failed keeps only its snapshot name (ProcessChain.Windows): that is unreadable too.
-            if (!Path.IsPathFullyQualified(process.Image!)) { return false; }
+            if (!WindowsRooted(process.Image!)) { return false; }
             if (file.Equals("sshd.exe", StringComparison.OrdinalIgnoreCase)) { return string.Equals(process.Image, Sshd, StringComparison.OrdinalIgnoreCase); }
             if (Unattended.Contains(file) || file.Equals("svchost.exe", StringComparison.OrdinalIgnoreCase)) { return false; }
         }
         return false;
     }
+
+    // Images are Windows paths; Path.IsPathFullyQualified rejects "C:\..." on Linux, where the tests also run.
+    static bool WindowsRooted(string image) =>
+        OperatingSystem.IsWindows()
+            ? Path.IsPathFullyQualified(image)
+            : image.Length >= 3 && char.IsAsciiLetter(image[0]) && image[1] == ':' && image[2] is '\\' or '/';
 
     // The Terminal Services session a process runs in, or null when it cannot be read.
     public static uint? SessionOf(int pid) =>
