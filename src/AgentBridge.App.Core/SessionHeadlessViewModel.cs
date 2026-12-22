@@ -38,13 +38,15 @@ public sealed class SessionHeadlessViewModel(Func<Task<JsonElement>> convert, Fu
     // host, an answer lost or an error), which is kept as Exited is.
     enum ConsoleFate { Untouched, Exited, Unknown }
     bool pending, disposed, removed, published;
+    // Converted: like the PWA's #converted, the card never offers a second conversion.
+    bool converted;
     // A result that may need recovery at the machine, said only on this card so far.
     (string Text, Tone Tone)? unsaid;
     string statusText = "";
     Tone statusTone;
     public string MachineName => machine() ?? "this machine";
     public string Confirmation => $"The session's console on {MachineName} closes between turns, and the session goes on there with no window. Messages for it go to its inbox.";
-    public bool CanPress => !disposed && !pending && current();
+    public bool CanPress => !disposed && !pending && !converted && current();
     public string StatusText { get => statusText; private set { Set(ref statusText, value); Say(); } }
     public Tone StatusTone { get => statusTone; private set => Set(ref statusTone, value); }
     public string Announcement { get; private set; } = "";
@@ -64,7 +66,7 @@ public sealed class SessionHeadlessViewModel(Func<Task<JsonElement>> convert, Fu
     // Called once the person confirmed.
     public async Task<string> PressAsync()
     {
-        if (pending) { return StatusText; }
+        if (pending || converted) { return StatusText; }
         if (!CanPress) { StatusTone = Tone.Bad; return StatusText = "Not converted: the session is no longer current or connected."; }
         pending = true;
         unsaid = null;
@@ -77,7 +79,8 @@ public sealed class SessionHeadlessViewModel(Func<Task<JsonElement>> convert, Fu
             var result = await convert();
             var outcome = result.ValueKind == JsonValueKind.Object && result.TryGetProperty("outcome", out var o) && o.ValueKind == JsonValueKind.String ? o.GetString() : null;
             var reason = result.ValueKind == JsonValueKind.Object && result.TryGetProperty("reason", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
-            StatusTone = outcome == "converted" ? Tone.Ok : Tone.Warn;
+            converted = outcome == "converted";
+            StatusTone = converted ? Tone.Ok : Tone.Warn;
             var exited = result.ValueKind == JsonValueKind.Object && result.TryGetProperty("exited", out var x) && x.ValueKind is JsonValueKind.True or JsonValueKind.False ? x.GetBoolean() : (bool?)null;
             console = outcome == "converted" || exited == false ? ConsoleFate.Untouched : exited == true ? ConsoleFate.Exited : ConsoleFate.Unknown;
             StatusText = outcome == "converted" ? $"Converted to headless on {MachineName}."

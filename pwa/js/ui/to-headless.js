@@ -131,7 +131,8 @@ export class ToHeadless {
     try {
       if (!await this.confirm(this.#gone.signal) || this.#gone.signal.aborted) { this.#say('Not converted.', 'ok', key); return; }
       // The sheet named one session; convert() acts on whichever the card holds now, so refuse if that changed.
-      if ((this.key() ?? null) !== key || this.#key !== key) { this.#end('Not converted: the card moved to another session; open it again.', 'warn', key); return; }
+      // Kept under the session asked about, not reported: nothing was sent, and the page's notice names the last session converted.
+      if ((this.key() ?? null) !== key || this.#key !== key) { this.#say('Not converted: the card moved to another session; open it again.', 'warn', key); return; }
       this.#say(`Converting on ${this.machineName}...`, 'progress', key);
       const result = await this.convert();
       const reason = typeof result?.reason === 'string' ? headlessReason(result.reason) : null;
