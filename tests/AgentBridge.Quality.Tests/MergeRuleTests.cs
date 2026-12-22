@@ -4690,11 +4690,12 @@ public partial class MergeRuleTests
                     Assert.Equal(")", tokens[position++]);
                     return Convert.ToString(text, System.Globalization.CultureInfo.InvariantCulture) is { } s && s.EndsWith(suffix, StringComparison.OrdinalIgnoreCase);
                 }
-                if (token is "always" or "cancelled" or "failure")
+                if (token is "always" or "cancelled" or "failure" or "success")
                 {
                     Assert.Equal("(", tokens[position++]);
                     Assert.Equal(")", tokens[position++]);
-                    return token == "always" || context.TryGetValue(token, out var state) && state == "true";
+                    bool Is(string name) => context.TryGetValue(name, out var state) && state == "true";
+                    return token == "always" || (token == "success" ? !Is("failure") && !Is("cancelled") : Is(token));
                 }
                 if (token.StartsWith('\''))
                     return token[1..^1].Replace("''", "'", StringComparison.Ordinal);

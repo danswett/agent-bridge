@@ -3,6 +3,7 @@ using System.Text;
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Inbox.Contract;
+using AgentBridge.Inbox.Host;
 using AgentBridge.Inbox.Store;
 using AgentBridge.Protocol;
 using AgentBridge.Transport.Tests;
@@ -35,6 +36,53 @@ public sealed class HostInboxDeliveryTests : IDisposable
     }
 
     static ReplyRequest Reply(string session = "s1") => new() { Id = session, Request = Guid.NewGuid().ToString(), Text = "next" };
+
+    // Chief S54: mail to a headless session whose turn is still running (an ACP session takes one prompt per turn) tells its sender it is
+    // held behind that turn and for how long, not merely queued; with no open turn it reads as before.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_reply_queued_behind_a_running_turn_says_how_long_that_turn_has_run()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        var delivery = Open(inbox, "s1");
+        TimeSpan? age = null;
+        delivery.TurnAge = session => session == "s1" ? age : throw new InvalidOperationException();
+        Assert.Equal("inbox:queued", (await delivery.ReplyAsync(Reply(), "phone", default)).Reason);
+        age = TimeSpan.FromMinutes(47.9);
+        var held = await delivery.ReplyAsync(Reply(), "phone", default);
+        Assert.Equal((AnswerOutcome.Queued, "inbox:queued; held behind a turn running 47 min"), (held.Outcome, held.Reason));
+        delivery.TurnAge = _ => throw new InvalidOperationException();
+        Assert.Equal("inbox:queued", (await delivery.ReplyAsync(Reply(), "phone", default)).Reason);
+    }
+
+    // #8075 review: only mail still queued is held behind the turn; a retried reply the runtime already admitted (an injected steer) is not.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_retried_reply_already_admitted_is_not_said_to_be_held_behind_the_turn()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        var delivery = Open(inbox, "s1");
+        delivery.TurnAge = _ => TimeSpan.FromMinutes(5);
+        var reply = Reply();
+        Assert.Equal("inbox:queued; held behind a turn running 5 min", (await delivery.ReplyAsync(reply, "phone", default)).Reason);
+        Assert.Null(inbox.OrCreate()!.Transition(Guid.Parse(reply.Request), 1, new Receipt(ReceiptState.Queued).Move(ReceiptState.ProviderAdmitted)));
+        Assert.Equal((AnswerOutcome.Queued, "inbox:provider-admitted"), await delivery.ReplyAsync(reply, "phone", default) is var r ? (r.Outcome, r.Reason) : default);
+    }
+
+    // #8075 review: mail the dispatcher holds for good (revision-limit, no-effect retries spent) stays queued but never runs when the turn
+    // ends, so it is not said to be held behind that turn.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_reply_the_dispatcher_holds_for_good_is_not_said_to_be_held_behind_the_turn()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        var delivery = Open(inbox, "s1");
+        delivery.TurnAge = _ => TimeSpan.FromMinutes(5);
+        foreach (var hold in new[] { "revision-limit", "no-effect-retries-exhausted: no change" })
+        {
+            var reply = Reply();
+            Assert.Equal("inbox:queued; held behind a turn running 5 min", (await delivery.ReplyAsync(reply, "phone", default)).Reason);
+            Assert.Null(inbox.OrCreate()!.Transition(Guid.Parse(reply.Request), 1, new Receipt(ReceiptState.Queued) with { Reason = InboxHost.Held + hold }));
+            Assert.Equal((AnswerOutcome.Queued, "inbox:held: " + hold), await delivery.ReplyAsync(reply, "phone", default) is var r ? (r.Outcome, r.Reason) : default);
+        }
+    }
 
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task A_launchs_first_prompt_is_appended_once_under_its_request_for_the_session_its_keeper_named()
