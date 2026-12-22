@@ -968,6 +968,28 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(InputOwner.Legacy, Store()!.OwnerOf(session));
     }
 
+    // An unreadable keeper is remembered only while its launch is named: once the row is no longer named, the next sweep forgets it.
+    [Fact]
+    public async Task An_unreadable_keeper_is_forgotten_once_its_launch_is_no_longer_named()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; })
+        { CommitWait = TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromHours(1), Presence = _ => KeeperPresence.Unknown }); // only the explicit sweeps below run
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+
+        Assert.Equal(0, headless.Reap(Store()!));
+        Assert.Equal(1, headless.Unread);
+        var keeper = Store()!.NamedLaunches().Single(l => l.Request == key).Keeper;
+        Assert.NotNull(Store()!.EndSession(key, keeper));
+        Assert.Equal(0, headless.Reap(Store()!));
+        Assert.Equal(0, headless.Unread);
+    }
+
     // Without a way to tell a keeper is gone (alive unset), nothing ends.
     [Fact]
     public async Task Without_a_liveness_check_no_session_ends()

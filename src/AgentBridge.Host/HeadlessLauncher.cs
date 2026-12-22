@@ -79,6 +79,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public Func<KeeperProcess, KeeperPresence>? Presence { get; init; }
     // Launches whose keeper could not be read, logged once each until it can be.
     readonly ConcurrentDictionary<Guid, byte> unread = new();
+    internal int Unread => unread.Count;
     // How long a resumed keeper has to load and name its session again (Chief, Dec 15: two minutes each, one at a time).
     public TimeSpan ResumeWait { get; init; } = TimeSpan.FromMinutes(2);
     // The folder holding every profile (Identity.DefaultRoot): profiles share the user's Copilot home by default, so retention keeps the
@@ -135,6 +136,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 // snapshotted and given up after the grace (option (a), Dec 14). Such a keeper is refused here (it was not spawned by this
                 // incarnation) and exits; a keeper that had registered replays its registration and reconnects (KeeperLink), never a candidate.
                 launch.Reattach();
+                unread.Clear();
                 composed = held = (current, launch, new KeeperRegistration(launch, spawner, current));
                 _ = SweepAsync(launch);
                 _ = ReapAsync(current);
@@ -210,8 +212,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (alive is null && Presence is null) { return 0; }
         var connected = Channels.Connected().ToHashSet();
         var ended = 0;
+        var named = new HashSet<Guid>();
         foreach (var (request, keeper) in current.NamedLaunches())
         {
+            named.Add(request);
             if (pending.ContainsKey(request) || connected.Contains(request) || Process(keeper) is not { } process) { continue; }
             var presence = Presence?.Invoke(process) ?? (alive!(process) ? KeeperPresence.Alive : KeeperPresence.Gone);
             if (presence == KeeperPresence.Unknown && unread.TryAdd(request, 0))
@@ -225,6 +229,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 log($"headless: launch {request:D}'s keeper is gone; its session ended ({settled} queued message(s) settled as target-ended)");
             }
         }
+        // A launch no longer named (ended, archived, or of another store) is forgotten, so the set never outgrows the store's rows.
+        foreach (var stale in unread.Keys) { if (!named.Contains(stale)) { unread.TryRemove(stale, out _); } }
         return ended;
     }
 
