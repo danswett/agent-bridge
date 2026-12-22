@@ -399,6 +399,20 @@ public sealed class OrderRoamingTests
         Assert.Equal((OrderRoamState.Synced, OrderRoamState.Synced), (a.Roaming.State, b.Roaming.State));
     }
 
+    // #8242 review: the relay compared, the account taken and the records' relay are one read of the link, so a switch
+    // between reads never binds one connection's records under another's account.
+    [Fact]
+    public void Following_the_link_takes_the_relay_and_account_from_one_read()
+    {
+        var a = new Device(time);
+        object one = new(), two = new();
+        var reads = 0;
+        object? bound = null;
+        a.Roaming.Follow(() => FleetState.Connected, () => ++reads == 1 ? (one, "1") : (two, "2"), r => { bound = r; return records; },
+            () => a.Identity, _ => { });
+        Assert.Equal((one, "1"), (bound, a.Roaming.Account));
+    }
+
     [Fact]
     public async Task Signing_out_after_the_link_dropped_still_forgets_the_key()
     {
