@@ -32,22 +32,25 @@ public sealed class HostStartupTailTests
 
         Assert.True(tail.Run("reaper", () => { ran.Add("reaper"); time.Advance(TimeSpan.FromSeconds(3)); stop.Cancel(); }));
         Assert.False(tail.Run("resume", () => ran.Add("resume")));
+        Assert.Null(tail.Make<object>("roster job", () => { ran.Add("roster job"); return new(); }));
         Assert.False(tail.Run("lane pump", () => ran.Add("lane pump")));
         tail.Done();
 
         Assert.Equal(["reaper"], ran);
-        Assert.Equal("startup tail: 3.0 s (reaper 3.0 s); stopping, so resume and lane pump did not start", Assert.Single(logged));
+        Assert.Equal("startup tail: 3.0 s (reaper 3.0 s); stopping, so resume, roster job and lane pump did not start", Assert.Single(logged));
     }
 
     [Fact]
-    public void A_step_that_throws_is_still_timed()
+    public void A_step_that_throws_logs_the_line_itself_once()
     {
         using var stop = new CancellationTokenSource();
         var tail = new HostStartupTail(stop.Token, logged.Add, time);
 
+        Assert.True(tail.Run("reaper", () => time.Advance(TimeSpan.FromSeconds(2))));
         Assert.Throws<IOException>(() => tail.Run("roster", () => { time.Advance(TimeSpan.FromSeconds(1)); throw new IOException(); }));
-        tail.Done();
 
-        Assert.Equal("startup tail: 1.0 s (roster 1.0 s)", Assert.Single(logged));
+        Assert.Equal("startup tail: 3.0 s (reaper 2.0 s, roster 1.0 s); roster threw", Assert.Single(logged));
+        tail.Done();
+        Assert.Single(logged);
     }
 }

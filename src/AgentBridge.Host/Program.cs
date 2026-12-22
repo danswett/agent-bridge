@@ -1464,15 +1464,18 @@ async Task<int> ServeAsync(HostHandover handover)
     tail.Run("usage", () => usageMonitor?.Start());
     await using var reaper = tail.Make("reaper", () => AgentBridge.Host.Reaping.SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token,
         credentials: agentCredentials, profile: profile));
-    reaper.ReadStopIntents = () => AgentBridge.Host.Reaping.SessionReaperStopIntents.Read(agentAudit, Log);
-    tail.Run("reaper start", reaper.Start);
-    await using var rosterSnapshotJob = new AgentBridge.Host.Fleet.RosterSnapshotJob(identity.Folder, fleetRoster, () =>
+    if (reaper is not null)
+    {
+        reaper.ReadStopIntents = () => AgentBridge.Host.Reaping.SessionReaperStopIntents.Read(agentAudit, Log);
+        tail.Run("reaper start", reaper.Start);
+    }
+    await using var rosterSnapshotJob = tail.Make("roster job", () => new AgentBridge.Host.Fleet.RosterSnapshotJob(identity.Folder, fleetRoster, () =>
     {
         var (settings, problem) = HostSettings.Load(identity.Folder);
         if (problem is not null) { throw new InvalidDataException("host config unavailable"); }
         return settings.FleetRosterSnapshot;
-    }, Log, stopping: stop.Token);
-    tail.Run("roster snapshot", rosterSnapshotJob.Start);
+    }, Log, stopping: stop.Token));
+    if (rosterSnapshotJob is not null) { tail.Run("roster snapshot", rosterSnapshotJob.Start); }
     var hostVersion = HostVersion();
     diagnosticsJournal.Record(JournalEvents.HostStarted(hostVersion));
     var backoff = new ReconnectBackoff();

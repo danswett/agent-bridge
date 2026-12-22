@@ -12,25 +12,32 @@ internal sealed class HostStartupTail(CancellationToken stopping, Action<string>
     readonly long started = (time ?? TimeProvider.System).GetTimestamp();
     readonly List<string> timed = [];
     readonly List<string> skipped = [];
+    bool logged;
 
     // False, without running it, once the host is stopping.
-    public bool Run(string name, Action step)
-    {
-        if (stopping.IsCancellationRequested) { skipped.Add(name); return false; }
-        Make(name, () => { step(); return true; });
-        return true;
-    }
+    public bool Run(string name, Action step) => Make(name, () => { step(); return true; });
 
-    // Always made, as what it makes is disposed on the way out; only timed.
-    public T Make<T>(string name, Func<T> make)
+    // Null, without making it, once the host is stopping. A step that throws logs the line itself,
+    // as the failure is just what it is there to time.
+    public T? Make<T>(string name, Func<T> make)
     {
+        if (stopping.IsCancellationRequested) { skipped.Add(name); return default; }
         var at = clock.GetTimestamp();
         try { return make(); }
-        finally { timed.Add($"{name} {Seconds(at)} s"); }
+        catch { timed.Add($"{name} {Seconds(at)} s"); Log($"; {name} threw"); throw; }
+        finally { if (!logged) { timed.Add($"{name} {Seconds(at)} s"); } }
     }
 
-    public void Done() => log($"startup tail: {Seconds(started)} s ({string.Join(", ", timed)})" +
-        (skipped.Count == 0 ? "" : $"; stopping, so {string.Join(" and ", skipped)} did not start"));
+    public void Done() => Log(skipped.Count == 0 ? "" : $"; stopping, so {And(skipped)} did not start");
+
+    void Log(string end)
+    {
+        if (logged) { return; }
+        logged = true;
+        log($"startup tail: {Seconds(started)} s ({string.Join(", ", timed)}){end}");
+    }
+
+    static string And(List<string> names) => names.Count == 1 ? names[0] : $"{string.Join(", ", names[..^1])} and {names[^1]}";
 
     string Seconds(long since) => clock.GetElapsedTime(since).TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture);
 }
