@@ -93,6 +93,11 @@ public static class HostConfigFile
             }
             if (remoteFolderTrust is { } trust) { launch["remoteFolderTrust"] = trust; }
             if (remoteFolderTrustDevices is { } devices) { launch["remoteFolderTrustDevices"] = new JsonArray([.. devices.Select(d => (JsonNode)JsonValue.Create(d))]); }
+            // #8887 review: a broken saved choice is refused, not overwritten by the one being made.
+            if (copilotAuth is not null && launch["copilotAuth"] is { } was && !(was is JsonValue wv && wv.TryGetValue<string>(out var ws) && ws is "auto" or "pat" or "cli"))
+            {
+                throw new InvalidOperationException($"launch.copilotAuth in {path} is not auto, pat or cli; fix it by hand first");
+            }
             if (copilotAuth is not null) { launch["copilotAuth"] = copilotAuth; }
         }
         if (devBoxKeepAwake is { } keepAwake)

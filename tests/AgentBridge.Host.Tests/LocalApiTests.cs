@@ -809,6 +809,8 @@ public sealed class LocalApiTests : IAsyncLifetime
     [InlineData("token", "{}")]
     [InlineData("pat", """{"permissions":{"remoteApproval":"yes"}}""")]
     [InlineData("pat", """{"launch":false}""")]
+    [InlineData("cli", """{"launch":{"copilotAuth":"token"}}""")]
+    [InlineData("auto", """{"launch":{"resumeCount":"x"}}""")]
     public async Task An_invalid_copilot_account_choice_or_config_is_refused_without_writing(string auth, string config)
     {
         var path = Path.Combine(profile, "config.json");
