@@ -251,9 +251,13 @@ sealed class FakeHostProcesses : IHostProcesses
         return seen;
     }
 
+    // Handed each proof read's token, as a host's own read would register on it.
+    public Action<CancellationToken>? OnRead;
+
     public async Task<Proof?> ReadProof(HostSeen host, CancellationToken ct)
     {
         Block("proof");
+        OnRead?.Invoke(ct);
         var process = Processes.Single(p => p.Seen == host);
         var proof = ProofOf.TryGetValue(process.Version.Version, out var says) ? await says(Time.GetUtcNow() - process.StartedAt) : Serving;
         if (proof is { Serving: true }) { Did($"proof {process.Version.Version}", "proof"); }

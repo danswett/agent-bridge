@@ -167,6 +167,31 @@ public sealed class HostSwitcherClockTests : IDisposable
         Assert.Equal((SwitchResult.Switched, HostSwitcher.HandOver), (outcome.Result, machine.Elapsed));
     }
 
+    // #8821 review: the proof read's token is not linked to the caller's, so a callback the read registered that blocks
+    // holds a pool thread, never the thread that cancels the switch.
+    [Fact]
+    public void Cancelling_the_switch_runs_no_proof_read_callback_on_the_cancelling_thread()
+    {
+        var old = machine.Run(P, N);
+        machine.Blocks = "never";
+        using var reading = new ManualResetEventSlim();
+        using var cancelled = new ManualResetEventSlim();
+        // The read stays in progress until the switch is cancelled, so the clock cannot run its bound out first.
+        machine.OnRead = ct => { ct.Register(machine.Wait); reading.Set(); cancelled.Wait(TimeSpan.FromSeconds(30)); };
+        machine.ProofOf["0.1.5"] = _ => new TaskCompletionSource<Proof?>().Task;
+        var switcher = machine.Switcher();
+        var run = Task.Run(() => machine.Pump(switcher.RunAsync(P, machine.Record, X, old, machine.Cancelled.Token)));
+        Assert.True(reading.Wait(TimeSpan.FromSeconds(10)));
+
+        try { machine.Cancelled.Cancel(); }
+        catch (AggregateException) { }   // what a held callback ends in, after its five seconds
+        cancelled.Set();
+
+        Assert.False(machine.HeldTheSequence);
+        machine.Over();
+        Assert.ThrowsAny<OperationCanceledException>(() => run.GetAwaiter().GetResult());
+    }
+
     [Fact]
     public void A_failed_proof_the_record_will_not_take_is_said_and_handed_on_not_dropped()
     {
