@@ -514,6 +514,34 @@ public sealed class CallerGuardTests
         }
         finally { Directory.Delete(root, recursive: true); }
     }
+
+    // SlotPreparation names a SHA1 release's folder for the package's SHA256, which the pointer does not carry, so the
+    // name binds no digest: such a Current is trusted only once its kept verification matches (#8485 review).
+    [Fact]
+    public void A_sha1_current_is_trusted_only_once_verified_as_its_folder_name_binds_no_digest()
+    {
+        var root = Directory.CreateTempSubdirectory("ab-slot-sha1-").FullName;
+        try
+        {
+            var current = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "current")).FullName, CallerGuard.AppExecutable);
+            File.WriteAllText(current, "app");
+            File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+            var a = Install(root, "0.1.2", 'a');
+            var payload = Path.GetDirectoryName(current)!;
+            var sha1 = Target("0.1.2", 'a').Replace("\"SHA256\"", "\"SHA1\"").Replace($"\"Hex\":\"{Hex('A')}\"", $"\"Hex\":\"{new string('D', 40)}\"");
+            Assert.Contains("\"SHA1\"", sha1);
+            Point(root, sha1, null);
+            var notes = new List<string>();
+            Assert.Empty(Named(payload, notes));
+            Assert.Single(notes);
+            Assert.Contains("(Current)", notes[0]);
+            Assert.Contains("no app is trusted", notes[0]);
+            Assert.DoesNotContain("falls back to", notes[0]);
+            Verify(root, "0.1.2", 'a', sha1);
+            Assert.Equal([Final(a)], Named(payload));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
     // #8415 Q2: a link above the installation's root (a redirected profile folder) names on as before, in the spelling the
     // caller's image is reported in; a link on one named folder refuses that folder alone.
     [Fact]

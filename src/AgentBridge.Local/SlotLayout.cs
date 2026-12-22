@@ -145,7 +145,9 @@ public static class SlotLayout
                     switch (Verified(root, name, target, entry, new FileInfo(executable).Length))
                     {
                         case Verification.Matches: break;
-                        case Verification.Absent when key == "Current":
+                        // Only a SHA256 name binds the digest; a SHA1 folder is named for the package's SHA256, which the
+                        // pointer does not carry, so that Current needs a kept verification that matches (#8485 review).
+                        case Verification.Absent when key == "Current" && Text(target.GetProperty("Slot").GetProperty("Digest"), "Algorithm") == "SHA256":
                             note?.Invoke($"Slot {name} (Current) was accepted without a kept verification.");
                             break;
                         default:
@@ -165,7 +167,7 @@ public static class SlotLayout
                 // rewrites the kept file and starts the slot; LegacyFallback (current\) runs only if that Pin and a Repair
                 // both fail, which the host cannot tell beforehand. So current\ is not trusted; once the launcher has
                 // verified the slot again, the next check (namedApps runs per call) accepts it.
-                note?.Invoke($"In {root}, slot {mismatched} (Current) has a kept verification that does not match it, and no usable Previous; the launcher verifies it again in full before starting it and starts current\\ only if that and a repair fail, which cannot be told beforehand, so no app is trusted until the slot is verified again."
+                note?.Invoke($"In {root}, slot {mismatched} (Current) has no kept verification that matches it, and no usable Previous; the launcher verifies it again in full before starting it and starts current\\ only if that and a repair fail, which cannot be told beforehand, so no app is trusted until the slot is verified again."
                     + (refused.Count > 1 ? " " + string.Join(" ", refused.Where(r => !r.Contains("(Current)"))) : ""));
                 return [];
             }
@@ -255,7 +257,8 @@ public static class SlotLayout
         return name;
     }
 
-    // Whether a target SlotName accepts has its folder named <version>-<sha256>, as SlotPreparation names it.
+    // Whether a target SlotName accepts has its folder named <version>-<sha256>, as SlotPreparation names it. For a SHA1
+    // target that SHA256 is the package's, which the pointer does not carry, so the name binds only the version.
     static bool Bound(JsonElement target, string name)
     {
         var slot = target.GetProperty("Slot");
