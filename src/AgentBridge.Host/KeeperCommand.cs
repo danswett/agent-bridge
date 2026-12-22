@@ -178,8 +178,8 @@ public static class KeeperCommand
         catch (Exception e) when (e is not OutOfMemoryException) { return null; }
     }
 
-    internal static KeeperTurn? Behind(KeeperTurn? turn, Func<Backlog?> backlog) =>
-        turn is { Held: > 0 } t && backlog() is { } b ? t with { Held = Math.Max(t.Held, b.Count), Urgent = Math.Max(t.Urgent, b.Urgent), Oldest = b is { Oldest: { } o, Since: { } since } ? (o, since) : null } : turn;
+    // One merge: the report uses KeeperTurnReport.Merge, the code KeeperDrainTests covers (Copilot on #8683).
+    internal static KeeperTurn? Behind(KeeperTurn? turn, Func<Backlog?> backlog) => KeeperTurnReport.Merge(turn, backlog);
 
     internal static (string Turn, DateTimeOffset Since, int Held)? Behind((string Turn, DateTimeOffset Since, int Held)? running, Func<Backlog?> backlog) =>
         running is { Held: > 0 } r && backlog() is { } b ? r with { Held = Math.Max(r.Held, b.Count) } : running;
