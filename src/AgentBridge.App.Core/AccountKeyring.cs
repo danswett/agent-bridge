@@ -103,14 +103,40 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
     // One pass at a time per store scope and account, whichever adapter reached it: overlapping
     // creates would each stage a candidate, and the later one would overwrite a key the relay may
     // already have committed. The scope is held weakly and each account's gate is counted out when
-    // its last pass ends, so neither dropped stores nor switched accounts accumulate.
+    // its last pass ends, so neither dropped stores nor switched accounts accumulate. A string scope is
+    // matched by value (equal paths from separate adapters share a gate) and counted out the same way.
     static readonly ConditionalWeakTable<object, Dictionary<string, Gate>> gates = new();
+    static readonly Dictionary<(string Scope, string Account), Gate> named = [];
     sealed class Gate { public readonly SemaphoreSlim Lock = new(1, 1); public int Users; }
 
     internal static int GatesHeld(object scope)
     {
+        if (scope is string s) { lock (named) return named.Keys.Count(k => k.Scope == s); }
         if (!gates.TryGetValue(scope, out var map)) return 0;
         lock (map) return map.Count;
+    }
+
+    static (Gate Gate, Action Leave) Enter(object scope, string account)
+    {
+        if (scope is string s)
+        {
+            var key = (s, account);
+            Gate g;
+            lock (named)
+            {
+                if (!named.TryGetValue(key, out g!)) named[key] = g = new();
+                g.Users++;
+            }
+            return (g, () => { lock (named) { if (--g.Users == 0) named.Remove(key); } });
+        }
+        var map = gates.GetValue(scope, _ => []);
+        Gate gate;
+        lock (map)
+        {
+            if (!map.TryGetValue(account, out gate!)) map[account] = gate = new();
+            gate.Users++;
+        }
+        return (gate, () => { lock (map) { if (--gate.Users == 0) map.Remove(account); } });
     }
 
     // One pass: Ready with the key, Waiting for a device no holder has wrapped to yet, or Unavailable.
@@ -119,23 +145,14 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
     {
         try { if (Codec.Hex(SHA256.HashData(Point).AsSpan(0, 16)) != Me) return Unavailable("identity"); }
         catch (Exception e) when (e is AccountKeyException or CryptographicException or ObjectDisposedException) { return Unavailable("identity"); }
-        var map = gates.GetValue(store.Scope, _ => []);
-        Gate gate;
-        lock (map)
-        {
-            if (!map.TryGetValue(account, out gate!)) map[account] = gate = new();
-            gate.Users++;
-        }
+        var (gate, leave) = Enter(store.Scope, account);
         try
         {
             await gate.Lock.WaitAsync();
             try { return await PassAsync(); }
             finally { gate.Lock.Release(); }
         }
-        finally
-        {
-            lock (map) { if (--gate.Users == 0) map.Remove(account); }
-        }
+        finally { leave(); }
     }
 
     async Task<AccountKeyringPull> PassAsync()
