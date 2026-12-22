@@ -16,7 +16,7 @@ public interface IObservedProcess : IDisposable
 public static class UpdateWatchdog
 {
     public static async Task WatchAsync(UpdateObserver observer, UpdateObserver.Identity self,
-        Func<IObservedProcess> start, CancellationToken cancel, TimeSpan? retry = null)
+        Func<IObservedProcess> start, CancellationToken cancel, TimeSpan? retry = null, string? profile = null)
     {
         var pause = retry ?? TimeSpan.FromMilliseconds(250);
         try
@@ -37,7 +37,7 @@ public static class UpdateWatchdog
                     catch (Exception e) when (Recoverable(e)) { exited = Task.FromException(e); }
                     while (!exited.IsCompleted)
                     {
-                        try { observer.Ready(self, process.Identity); break; }
+                        try { observer.Ready(self, process.Identity, profile); break; }
                         catch (Exception e) when (Recoverable(e))
                         { await Task.WhenAny(exited, Task.Delay(pause, cancel)).ConfigureAwait(false); }
                     }

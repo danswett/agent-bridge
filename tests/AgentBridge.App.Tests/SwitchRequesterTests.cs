@@ -26,7 +26,7 @@ public sealed class SwitchRequesterTests : IDisposable
     SwitchRequester.Started Start(ProcessStartInfo info)
     {
         started.Add(info);
-        if (info.ArgumentList[0] == "--update-watchdog-v1" && watchdogReadies) { new UpdateObserver(root).Ready(Me(), Me()); }
+        if (info.ArgumentList[0] == "--update-watchdog-v1" && watchdogReadies) { new UpdateObserver(root).Ready(Me(), Me(), "work"); }
         var n = started.Count;
         return new(700 + n, 7000 + n, async ct =>
         {
@@ -43,7 +43,7 @@ public sealed class SwitchRequesterTests : IDisposable
     [Fact]
     public async Task The_helper_is_started_with_its_ask_and_the_observer_asked_to_admit_it()
     {
-        new UpdateObserver(root).Ready(Me(), Me());
+        new UpdateObserver(root).Ready(Me(), Me(), "work");
 
         Assert.Null(await Requester.RequestAsync(Next));
 
@@ -59,7 +59,7 @@ public sealed class SwitchRequesterTests : IDisposable
     [Fact]
     public async Task The_generation_is_the_one_after_every_one_used()
     {
-        new UpdateObserver(root).Ready(Me(), Me());
+        new UpdateObserver(root).Ready(Me(), Me(), "work");
         File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{JsonSerializer.Serialize(Next)}},"Previous":null,"Generation":4}""");
         File.WriteAllText(Path.Combine(root, "slot-generation.json"), """{"Generation":6}""");
 
@@ -94,7 +94,7 @@ public sealed class SwitchRequesterTests : IDisposable
     [InlineData(false, 0, "helper-did-not-end")]
     public async Task A_helper_that_did_not_commit_says_so(bool ends, int exit, string why)
     {
-        new UpdateObserver(root).Ready(Me(), Me());
+        new UpdateObserver(root).Ready(Me(), Me(), "work");
         (helperEnds, helperExit) = (ends, exit);
 
         Assert.Equal(why, await Requester.RequestAsync(Next));
@@ -105,7 +105,7 @@ public sealed class SwitchRequesterTests : IDisposable
     [Fact]
     public async Task A_request_that_cannot_be_written_lets_the_helper_go()
     {
-        new UpdateObserver(root).Ready(Me(), Me());
+        new UpdateObserver(root).Ready(Me(), Me(), "work");
         Directory.CreateDirectory(Path.Combine(root, UpdateRequest.FileName));
 
         // Windows refuses the move onto a folder with UnauthorizedAccessException; Unix (rename onto a directory: EISDIR) with IOException.
@@ -113,6 +113,55 @@ public sealed class SwitchRequesterTests : IDisposable
         Assert.True(failed is IOException or UnauthorizedAccessException, failed.GetType().Name);
 
         Assert.Equal(["--update-commit-v1"], released);
+    }
+
+    // No generation follows long.MaxValue: nothing is started or asked.
+    [Fact]
+    public async Task An_exhausted_generation_starts_nothing()
+    {
+        new UpdateObserver(root).Ready(Me(), Me(), "work");
+        File.WriteAllText(Path.Combine(root, "slot-generation.json"), $$"""{"Generation":{{long.MaxValue}}}""");
+
+        Assert.Equal("generation-exhausted", await Requester.RequestAsync(Next));
+        Assert.Empty(started);
+        Assert.Null(Asked);
+    }
+
+    // The observer a watchdog keeps is bound to its profile; another profile's is refused before anything starts.
+    [Fact]
+    public async Task Another_profiles_observer_is_refused()
+    {
+        new UpdateObserver(root).Ready(Me(), Me(), "home");
+
+        Assert.Equal("observer-profile-mismatch", await Requester.RequestAsync(Next));
+        Assert.Empty(started);
+        Assert.Null(Asked);
+    }
+
+    [Fact]
+    public async Task A_cancelled_request_starts_no_helper()
+    {
+        new UpdateObserver(root).Ready(Me(), Me(), "work");
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Requester.RequestAsync(Next, new CancellationToken(true)));
+        Assert.Empty(started);
+        Assert.Null(Asked);
+    }
+
+    // The helper's deadline is the injected clock's.
+    [Fact]
+    public async Task The_helper_deadline_follows_the_injected_clock()
+    {
+        new UpdateObserver(root).Ready(Me(), Me(), "work");
+        helperEnds = false;
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        var requester = new SwitchRequester(root, "work", Start, clock) { HelperWait = TimeSpan.FromMinutes(5) };
+
+        var asked = requester.RequestAsync(Next);
+        while (Asked is null) { await Task.Delay(10); }
+        clock.Advance(TimeSpan.FromMinutes(6));
+
+        Assert.Equal("helper-did-not-end", await asked.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 }
 

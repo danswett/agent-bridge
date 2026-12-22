@@ -78,6 +78,19 @@ public sealed partial class SlotPreparationTests
         Assert.Null(Transaction);
     }
 
+    // The serving folder comes from the pointer's strict metadata only: the helper never pins or verifies the active
+    // slot's payload (the committer does that under its lock), so it spends none of its writer budget on it.
+    [Fact]
+    public async Task The_serving_folder_is_found_without_verifying_the_active_slots_payload()
+    {
+        var old = PointerTarget("old");
+        new SlotPointer(Root).Publish(old);
+        Directory.Delete(Path.Combine(Root, old.Slot.RelativePath), recursive: true);
+        var ask = Admit(PointerTarget("new"), 2);
+
+        Assert.Equal("no-old-pair", await new CommitHelper(Root, new InstallProcesses(Root, () => [], _ => []), commitTime).RunAsync(ask, Helper, _ => Me()));
+    }
+
     [Fact]
     public void The_ask_travels_on_the_command_line_and_is_read_strictly()
     {
