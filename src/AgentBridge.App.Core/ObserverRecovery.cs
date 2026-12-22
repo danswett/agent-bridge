@@ -92,7 +92,8 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         // A census that cannot be read may hide a kept launcher's alias: no launcher is ended then, and the hosts only once
         // none of those runs (a host whose launcher has gone is still ended).
         if (running is not null) { foreach (var l in launchers) { if (!Stop(l)) { return false; } } }
-        else if (launchers.Any(l => live(l.Id, l.Started))) { return false; }
+        // A launcher still running could restart its host: the hosts wait until every one has gone.
+        if (launchers.Any(l => live(l.Id, l.Started))) { return false; }
         foreach (var p in known.Where(p => p.Kind == "host")) { if (!Stop(p)) { return false; } }
         // Nor is the proof's census begun past it.
         if (Left() <= TimeSpan.Zero) { return false; }
@@ -166,7 +167,8 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         // switch's deadline): left standing it would stop that launcher's restarts and refuse the next switch.
         string? text;
         // Only a missing marker is absent; one held open by another process leaves the step pending.
-        try { text = File.Exists(marker) ? File.ReadAllText(marker) : null; }
+        // Read, never asked first: File.Exists says false on an access error too.
+        try { text = File.ReadAllText(marker); }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { text = null; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
