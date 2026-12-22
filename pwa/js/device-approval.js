@@ -12,7 +12,7 @@ export const rosterModeSource = (connection) => ({ get mode() { return connectio
 
 // What the sign-in screen says after the connection signed out (a close code from the relay): why, in fixed words, for a removed device, and
 // what it always said for the rest. Nothing the relay sent is shown.
-export const signedOutText = (closed) => (closed?.code === 4030 ? EnrollmentTexts.forRefusal('removed') : 'The relay no longer accepts this sign-in. Sign in again.');
+export const signedOutText = (closed) => (closed?.code === 4030 ? EnrollmentTexts.REMOVED : 'The relay no longer accepts this sign-in. Sign in again.');
 
 export const openDeviceApproval = (source, make) => (rosterModeVisible(source?.mode) ? make() : null);
 
@@ -30,6 +30,8 @@ export const EnrollmentTexts = {
   LOCKED: 'Joining is locked for 15 minutes.',
   GENERIC: 'This device could not be added.',
   TOO_MANY_DEVICES: 'This account has too many devices connected or waiting. It will try again.',
+  // A removed device (close 4030). Signing in again keeps this device's key, which stays removed, so these words promise no way back.
+  REMOVED: 'This device was removed from this account, so the relay no longer accepts it.',
 
   // A closed code to its words, from the one module that lists them (roster/enrollment-refusal.js, the library's codes and words); anything
   // else, or nothing, is the generic line, so a code this build does not have degrades safely.

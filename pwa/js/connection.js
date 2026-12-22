@@ -243,8 +243,9 @@ export class BridgeConnection {
   #askRosterMode(r) {
     let asked;
     try { asked = Promise.resolve(r.rosterGet?.()); } catch { return; }
-    // No answer is not a mode: a pending device's request goes unanswered, and it was already told enforce by its presence.
-    asked.then((answer) => { if (this.relay === r && answer?.mode != null) { this.#setRosterMode(answer.mode); } }, () => {});
+    // No answer is not a mode: a pending device's request goes unanswered, and it was already told enforce by its presence. Pending is
+    // an enforce-mode signal, so while it holds no answer replaces that enforce.
+    asked.then((answer) => { if (this.relay === r && answer?.mode != null && !this.pending) { this.#setRosterMode(answer.mode); } }, () => {});
   }
 
   #setRosterMode(mode) {
@@ -441,8 +442,8 @@ export class BridgeConnection {
       return;
     }
     if (e.code === CLOSE_CODES.removed) {
-      // The roster holds a removal of this device's key: the device signs out and in again, as the fixed words say. Nothing the relay sent is shown.
-      this.#setState('signed-out', EnrollmentTexts.forRefusal('removed'));
+      // The roster holds a removal of this device's key: the device is signed out, in fixed words. Nothing the relay sent is shown.
+      this.#setState('signed-out', EnrollmentTexts.REMOVED);
       this.#emit('removed', e);
       this.#emit('signed-out', e);
       return;

@@ -127,7 +127,7 @@ test('a removed device (close 4030) is signed out with the fixed words, is not r
 
   relays[0].close(CLOSE_CODES.removed, 'removed <script>alert(1)</script>');
 
-  assert.deepEqual([CLOSE_CODES.removed, conn.state, conn.detail, removed], [4030, 'signed-out', EnrollmentTexts.forRefusal('removed'), [4030]]);
+  assert.deepEqual([CLOSE_CODES.removed, conn.state, conn.detail, removed], [4030, 'signed-out', EnrollmentTexts.REMOVED, [4030]]);
   assert.equal(relays.length, 1, 'no new connection is made');
   conn.stop();
 });
@@ -154,6 +154,19 @@ test('a pending device keeps the enforce it was told when the relay, which ignor
   await new Promise((resolve) => setImmediate(resolve));
 
   assert.deepEqual([conn.pending, conn.rosterMode], [true, 'enforce']);
+  conn.stop();
+});
+
+// Copilot review (#4338): pending is an enforce-mode signal, so a roster answer that says otherwise does not undo it.
+test('a pending device keeps enforce when a roster answer then says observe', async () => {
+  const { conn, relays, modes } = connection();
+  await conn.start();
+  relays[0].onPresence([], null, true);
+
+  relays[0].asks[0].resolve({ mode: 'observe' });
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual([conn.pending, conn.rosterMode, modes], [true, 'enforce', ['enforce']]);
   conn.stop();
 });
 
@@ -191,7 +204,9 @@ test('a roster request that throws as it is made is no answer, not a failed conn
 });
 
 test('the sign-in screen after a removal says why in fixed words, and after anything else says what it always did', () => {
-  assert.equal(signedOutText({ code: CLOSE_CODES.removed, reason: 'removed <b>x</b>' }), EnrollmentTexts.forRefusal('removed'));
+  assert.equal(signedOutText({ code: CLOSE_CODES.removed, reason: 'removed <b>x</b>' }), EnrollmentTexts.REMOVED);
+  // Copilot review (#4338): signing in again keeps this device's key, so the words promise no new one.
+  assert.doesNotMatch(EnrollmentTexts.REMOVED, /key|sign out|sign in/i);
   for (const e of [{ code: CLOSE_CODES.authFailed }, { code: 4003 }, {}, undefined]) {
     assert.equal(signedOutText(e), 'The relay no longer accepts this sign-in. Sign in again.');
   }
