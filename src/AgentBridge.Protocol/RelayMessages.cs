@@ -68,7 +68,9 @@ public static class RelayMessages
             // Present only when set: uncertain is exactly true on host custody, late is delivered or uncertain on expiry.
             var uncertain = values.TryGetValue("uncertain", out var flag)
                 ? flag.ValueKind == JsonValueKind.True ? true : throw new RelayMessageException("field") : false;
-            var late = String(values, "late");
+            // A present late must be a string: a null would read as absent and pass a malformed expiry as a plain refusal.
+            var late = values.TryGetValue("late", out var lateValue) && lateValue.ValueKind != JsonValueKind.String
+                ? throw new RelayMessageException("field") : String(values, "late");
             if (uncertain && state is not ("delivered-to-host" or "delivered-to-session") ||
                 late is not null && (late is not ("delivered" or "uncertain") || state != "failed" || reason != "expired"))
             { throw new RelayMessageException("outcome"); }
