@@ -11,14 +11,15 @@ namespace AgentBridge.App.Core.FleetView
     public sealed class FleetCardViewModel : Observable
     {
         FleetCard card;
-        bool runningOpen, showAll;
+        bool runningOpen, canRunOpen, showAll;
+        FleetHealthLines health = FleetHealthLines.None;
         MachineRowViewModel? actions;
         readonly ObservableCollection<FleetSessionRow> rows = [];
 
         public FleetCardViewModel(FleetCard card, bool narrow)
         {
             this.card = card;
-            runningOpen = !narrow;
+            runningOpen = canRunOpen = !narrow;
             Reconcile();
         }
 
@@ -36,6 +37,17 @@ namespace AgentBridge.App.Core.FleetView
         // Health is not in the roster yet (#4974, F3): its not-reported form, never a guess. Offline: when it was last seen (§6.6.1 rule 12).
         public string HealthText => card.Online ? "Not measured yet" : card.OfflineLine ?? "Offline";
         public string HealthIcon => MachineTile.Health(!card.Online, null).Icon;
+        // The figures and the measurement in words under it, from the load channel while the page is shown (FleetLoadWatch).
+        public FleetHealthLines Health
+        {
+            get => health;
+            internal set { if (health != value) { health = value; Raise(nameof(HealthFigures)); Raise(nameof(HealthNote)); Raise(nameof(FiguresShown)); Raise(nameof(FiguresGreyed)); } }
+        }
+        public string? HealthFigures => health.Figures;
+        public string? HealthNote => health.Note;
+        public string HealthReserve => FleetHealth.Reserve();
+        public bool FiguresShown => health.Figures is not null && !health.Greyed;
+        public bool FiguresGreyed => health.Figures is not null && health.Greyed;
         public bool HasRunning => card.Running is not null;
         public string RunningLine => card.Running?.Line ?? "";
 
@@ -91,6 +103,19 @@ namespace AgentBridge.App.Core.FleetView
         }
 
         public MachineRowViewModel? Actions { get => actions; internal set => Set(ref actions, value); }
+
+        // Can run (rule 4): hidden when not reported; a disclosure like Running, closed by default under 760 px.
+        public bool HasCanRun => card.CanRun is not null;
+        public string CanRunLine => card.CanRun?.Line ?? "";
+
+        public bool CanRunOpen
+        {
+            get => canRunOpen;
+            set { if (Set(ref canRunOpen, value)) { Raise(nameof(CanRunAgents)); Raise(nameof(CanRunName)); } }
+        }
+
+        public IReadOnlyList<FleetCanRunAgent> CanRunAgents => canRunOpen && card.CanRun is { } c ? c.Agents : [];
+        public string CanRunName => $"Can run, {CanRunLine}, {(canRunOpen ? "expanded" : "collapsed")}";
     }
 
     // The page's equal-width grid by the page's width (ui.md §6.6.1 rules 10 and 11): one column under 760 px, at most 640 px wide,
@@ -117,6 +142,7 @@ namespace AgentBridge.App.Core
 
         // The last roster read whole, and whether the latest read was. A failed read keeps the machines, every figure unconfirmed.
         FleetRoster? fleetRoster;
+        IReadOnlyDictionary<string, FleetCanRun>? fleetCanRun;
         bool rosterCurrent;
         int rosterReading;
         bool fleetShown;
@@ -125,7 +151,7 @@ namespace AgentBridge.App.Core
         public bool FleetShown
         {
             get => fleetShown;
-            set { if (Set(ref fleetShown, value) && value) { _ = ReadRosterAsync(); } }
+            set { if (Set(ref fleetShown, value)) { if (value) { _ = ReadRosterAsync(); } else { SyncFleetLoads(); } } }
         }
 
         // Narrower than 760 px: a new card's Running starts closed (ui.md §6.6.1 rule 10).
@@ -150,6 +176,8 @@ namespace AgentBridge.App.Core
                     data = new { page = new { cursor = next.GetString() } };
                 }
                 read = FleetRoster.Read([.. pages]);
+                // Can run is read only with a roster: a failed read keeps the last answer, as what a host can run rarely changes.
+                fleetCanRun = await ReadCanRunAsync(ct) ?? fleetCanRun;
             }
             catch (Exception e) when (e is HostErrorException or IOException or TimeoutException or InvalidOperationException or JsonException or OperationCanceledException) { }
             finally { Volatile.Write(ref rosterReading, 0); }
@@ -158,6 +186,25 @@ namespace AgentBridge.App.Core
             rosterCurrent = read is not null;
             SyncFleetCards();
             if (shown != FleetCardsShown) { Raise(nameof(FleetCardsShown)); }
+        }
+
+        // fleet.list canRun, every page (#7654). Null when it fails: a host from before it refuses the request.
+        async Task<IReadOnlyDictionary<string, FleetCanRun>?> ReadCanRunAsync(CancellationToken ct)
+        {
+            try
+            {
+                var pages = new List<JsonElement>();
+                object data = new { canRun = true };
+                for (var i = 0; i < MaxRosterPages; i++)
+                {
+                    var reply = (await host.CallAsync("fleet.list", data, ct: ct)).Clone();
+                    pages.Add(reply);
+                    if (!reply.TryGetProperty("next", out var next) || next.ValueKind != JsonValueKind.String) { break; }
+                    data = new { canRun = true, cursor = next.GetString() };
+                }
+                return FleetViewModel.CanRun(pages);
+            }
+            catch (Exception e) when (e is HostErrorException or IOException or TimeoutException or InvalidOperationException or JsonException) { return null; }
         }
 
         // A Needs you row opened from its card: the session as the lane opens it (rule 5, §6.1), keyboard focus with it.
@@ -172,7 +219,7 @@ namespace AgentBridge.App.Core
         {
             var source = fleetRoster is null ? FleetRoster.Empty : rosterCurrent ? fleetRoster
                 : new FleetRoster([.. fleetRoster.Machines.Select(m => m.Online ? m with { Complete = false, HostVersion = null, SessionsByState = null } : m)], []);
-            var page = FleetViewModel.Build(source, Time.GetUtcNow(), LocalMachineId);
+            var page = FleetViewModel.Build(source, Time.GetUtcNow(), LocalMachineId, fleetCanRun);
             var want = page.Cards.Select(card =>
             {
                 var vm = FleetCards.FirstOrDefault(c => c.Id == card.Id) ?? new FleetCardViewModel(card, FleetNarrow);
@@ -189,6 +236,7 @@ namespace AgentBridge.App.Core
             }
             var summary = FleetCardsShown ? page.Summary : FleetSummary;
             if (FleetPageSummary != summary) { FleetPageSummary = summary; Raise(nameof(FleetPageSummary)); }
+            SyncFleetLoads();
         }
     }
 }
