@@ -339,17 +339,25 @@ public sealed class OrderRoamingTests
         try
         {
             byte[] value = [.. Enumerable.Range(0, 48).Select(i => (byte)(i + 1))];
-            await new FileKeyValueStore(folder).PutAsync("account-key-p1:12345", value);
+            var first = new FileKeyValueStore(folder);
+            await first.PutAsync("account-key-p1:12345", value);
+            Assert.Equal(value, await first.GetAsync("account-key-p1:12345"));
             var again = new FileKeyValueStore(folder);
+            // Off Windows nothing is written: values last the run, so a restart finds none (#8216 CI, ubuntu).
+            if (!OperatingSystem.IsWindows())
+            {
+                Assert.Null(await again.GetAsync("account-key-p1:12345"));
+                Assert.False(Directory.Exists(folder));
+                await first.DeleteAsync("account-key-p1:12345");
+                Assert.Null(await first.GetAsync("account-key-p1:12345"));
+                return;
+            }
             Assert.Equal(value, await again.GetAsync("account-key-p1:12345"));
             Assert.Null(await again.GetAsync("account-key-p1:other"));
-            if (OperatingSystem.IsWindows())
-            {
-                var file = Assert.Single(Directory.GetFiles(folder));
-                Assert.DoesNotContain(Codec.Hex(value), Codec.Hex(File.ReadAllBytes(file)));
-                File.WriteAllBytes(file, [1, 2, 3]);
-                Assert.Null(await new FileKeyValueStore(folder).GetAsync("account-key-p1:12345"));
-            }
+            var file = Assert.Single(Directory.GetFiles(folder));
+            Assert.DoesNotContain(Codec.Hex(value), Codec.Hex(File.ReadAllBytes(file)));
+            File.WriteAllBytes(file, [1, 2, 3]);
+            Assert.Null(await new FileKeyValueStore(folder).GetAsync("account-key-p1:12345"));
             await again.PutAsync("account-key-p1:12345", value);
             await again.DeleteAsync("account-key-p1:12345");
             Assert.Null(await new FileKeyValueStore(folder).GetAsync("account-key-p1:12345"));
