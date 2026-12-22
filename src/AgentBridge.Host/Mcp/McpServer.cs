@@ -282,6 +282,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
         var (launch, problem) = FleetRoleCatalog.ForLaunch(ingest ?? "", role, (string?)a["agent"], (string?)a["model"],
             (string?)a["effort"], (string?)a["context"], null);
         if (launch is not null && FleetRoleCatalog.WithBrief(launch, (string?)a["prompt"]).Problem is { } tooLong) { problem = tooLong; launch = null; }
+        // shared-launch-brief.md T2: MCP launch states no provider yet, so a class with a briefRole is refused, never launched without it.
+        if (launch?.BriefRole is not null) { problem = $"role {role} launches with a launch brief; launch it with fleet launch --role {role} --provider github|ado"; launch = null; }
         return launch ?? throw new McpToolException(problem!, McpFailure.Refused);
     }
 

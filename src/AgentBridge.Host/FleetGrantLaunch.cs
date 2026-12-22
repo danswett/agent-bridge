@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AgentBridge.Blueprint.Briefs;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Protocol;
@@ -24,7 +25,11 @@ public sealed record FleetLaunchInput(int Version, Guid Request, Guid Grant, str
     // Refused only while it is live. Omitted when null, so a launch without one binds and serializes exactly as before.
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Resume = null,
     // The exact full session id this launch replaces, recorded on the roster; never a name, and never with resume. Omitted when null.
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Replaces = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Replaces = null,
+    // shared-launch-brief.md T2: the structured role and provider the prompt's standing brief was composed from, and its digest.
+    // The prompt is taken as bound (LaunchBrief.Receive), never composed again. Omitted when null, so a launch without one binds as before.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LaunchBriefDigest? Brief = null);
+public sealed record LaunchBriefDigest(string Role, string Provider, string Digest);
 public sealed record FleetLaunchReceipt(Guid Request, Guid Grant, long Generation, LaunchResult Result, string? Permissions,
     bool Registered, GrantUsage? Usage, GrantCaps? Caps, string? Reason = null)
 {
@@ -94,6 +99,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             || string.IsNullOrWhiteSpace(input.Name) || input.Resume is null && string.IsNullOrWhiteSpace(input.Workspace)
             || input.Resume is not null && (input.Grant != Guid.Empty || input.Workspace.Length != 0 || input.Isolated || input.Headless is not null
                 || input.DisplayRole is not null || input.SeatRole is not null || input.EndWhenIdle is not null || input.Claim is not null
+                || input.Brief is not null // shared-launch-brief.md: a resume is not a new assignment
                 || input.Resume.Length is 0 or > 128 || input.Resume.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_')))
             || !LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal) || input.Permissions is not (null or "ask" or "allowAll")
             || new[] { input.Model, input.Effort, input.Context }.Any(v => v is not null && !LaunchProtocol.IsTuning(v))
@@ -106,6 +112,12 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
                 || input.Effort is not null || input.Context is not null)
             || LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"),
                 Claim = input.Claim, DisplayRole = input.DisplayRole }) is not null)
+        { throw new FleetLaunchDenied("bad-argument"); }
+        // A composed prompt is received as bound: a known role and provider, and standing text that still matches the digest
+        // binding it to that role and provider.
+        if (input.Brief is { } brief && (!LaunchBrief.Roles.Contains(brief.Role, StringComparer.Ordinal)
+            || !LaunchBrief.Providers.Contains(brief.Provider, StringComparer.Ordinal)
+            || input.Prompt is null || LaunchBrief.Receive(input.Prompt, brief.Role, brief.Provider, brief.Digest).Problem is not null))
         { throw new FleetLaunchDenied("bad-argument"); }
         if (LaunchProtocol.CheckEndWhenIdle(new LaunchRequest { Request = input.Request.ToString("D"),
             EndWhenIdle = input.EndWhenIdle, DisplayRole = input.DisplayRole }) is not null) { throw new FleetLaunchDenied("bad-argument"); }
