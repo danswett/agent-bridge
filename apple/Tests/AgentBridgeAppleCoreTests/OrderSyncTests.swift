@@ -143,3 +143,22 @@ private func sync(_ order: SessionOrder, _ relay: Relay, key epochKey: UInt8 = 1
     #expect(await backwards.pull() == .notFullySynced("clock"))
     #expect(await fresh.puts == 0)
 }
+
+@MainActor @Test func theThirtyFirstPutInAMinuteIsRefusedUntilTheFirstIsAMinuteOld() async throws {
+    let relay = Relay()
+    let order = device()
+    order.setPinned(key("a"), true)
+    var now = 1000.0
+    let engine = try sync(order, relay) { now }
+    await relay.conflict(1000)
+    for _ in 0 ..< 10 {
+        #expect(await engine.pull() == .notFullySynced("retry-limit"))
+    }
+    #expect(await relay.puts == 30)
+    now += 59999
+    #expect(await engine.pull() == .notFullySynced("write-budget"))
+    #expect(await relay.puts == 30)
+    now += 1
+    #expect(await engine.pull() == .notFullySynced("retry-limit"))
+    #expect(await relay.puts == 33)
+}
