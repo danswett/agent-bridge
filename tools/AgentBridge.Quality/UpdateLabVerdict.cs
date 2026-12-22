@@ -5,19 +5,25 @@ namespace AgentBridge.Quality;
 internal sealed record UpdateLabPhase(string Name, string Outcome, string Detail = "");
 
 // One update the lab offered and then only watched: the feed override was pointed at Target at
-// OfferedUtc, and the installed app and host read Target at ReachedUtc, or never did.
+// OfferedUtc, and the installed app and host read Target at ReachedUtc, or never did. From is
+// the version the copy was on at the offer, which an offer it must not take is judged against.
 internal sealed record UpdateLabUpdate(string Name, string Target, DateTimeOffset OfferedUtc, DateTimeOffset? ReachedUtc,
-    int WaitSeconds, string AppAfter, string HostAfter);
+    int WaitSeconds, string AppAfter, string HostAfter, string From = "");
 
 // Setup is everything before the candidate is first offered; After is what is checked once the
 // last wait ended (still serving, uninstall, leftovers).
 internal sealed record UpdateLabRun(IReadOnlyList<UpdateLabPhase> Setup, IReadOnlyList<UpdateLabUpdate> Updates, IReadOnlyList<UpdateLabPhase> After);
 
 internal sealed record UpdateLabUpdateResult(string Name, string Target, bool Reached, long? TookMs, string AppAfter, string HostAfter,
-    long LongestHostAwayMs, long LongestWindowGoneMs, IReadOnlyList<UpdateLabGap> Gaps);
+    long LongestHostAwayMs, long LongestWindowGoneMs, IReadOnlyList<UpdateLabGap> Gaps, string Expect = UpdateLabOffer.Reach);
 
+// Kinds: for a fail, what each reason is, in the reasons' order, as "<offer>:<kind>" or
+// "after:<phase>". A case's known gaps are named in the same words (UpdateLabCases).
 internal sealed record UpdateLabResult(string Verdict, IReadOnlyList<string> Reasons, IReadOnlyList<UpdateLabUpdateResult> Updates,
-    int Samples, long LongestSpacingMs);
+    int Samples, long LongestSpacingMs)
+{
+    public IReadOnlyList<string> Kinds { get; init; } = [];
+}
 
 // The lab's three verdicts (#8399):
 //   invalid  the harness or the runner failed before the candidate was exercised, or the probe's
@@ -36,47 +42,62 @@ internal static class UpdateLabVerdict
     // The probe reads every 100 ms. One that went this long without a reading saw too little.
     public const long StallMs = 2000;
 
-    public static UpdateLabResult Judge(UpdateLabRun run, IReadOnlyList<UpdateLabSample> samples, long limitMs = LimitMs, long stallMs = StallMs)
+    // What an update is held to when no case says otherwise: it arrives, app and host, within the limits.
+    static readonly UpdateLabOffer Plain = new("", "", "");
+
+    public static UpdateLabResult Judge(UpdateLabRun run, IReadOnlyList<UpdateLabSample> samples, long limitMs = LimitMs, long stallMs = StallMs,
+        UpdateLabCase? @case = null)
     {
         var spacing = UpdateLabIntervals.LongestSpacingMs(samples);
+        UpdateLabOffer? Offer(UpdateLabUpdate update) => @case is null ? Plain : @case.Offers.FirstOrDefault(o => o.Name == update.Name);
         List<string> invalid = [.. run.Setup.Where(p => p.Outcome != "pass").Select(p => $"setup: {p.Name} {Said(p)}")];
         if (invalid.Count == 0 && run.Updates.Count == 0) invalid.Add("the candidate was never offered");
+        // The harness ran something the case does not have: its record cannot be judged as that case.
+        if (invalid.Count == 0 && run.Updates.Any(u => Offer(u) is null)) invalid.Add($"the harness recorded an offer that case {@case!.Name} does not make");
         if (invalid.Count == 0 && samples.Count == 0) invalid.Add("the outside probe recorded nothing");
         if (invalid.Count > 0) return new(Invalid, invalid, [], samples.Count, spacing);
 
         var host = UpdateLabIntervals.Gaps(samples, UpdateLabIntervals.HostAway, UpdateLabIntervals.HostServing);
         var window = UpdateLabIntervals.Gaps(samples, UpdateLabIntervals.WindowGone, s => s.Window);
-        List<string> failed = [];
+        List<string> failed = [], kinds = [];
         List<UpdateLabUpdateResult> updates = [];
         for (var i = 0; i < run.Updates.Count; i++)
         {
             var update = run.Updates[i];
+            var offer = Offer(update)!;
+            void Failed(string kind, string what) { kinds.Add($"{update.Name}:{kind}"); failed.Add($"{update.Name}: {what}"); }
+            bool On(string version) => (!offer.App || update.AppAfter == version) && update.HostAfter == version;
+            var read = offer.App ? $"app {Or(update.AppAfter)}, host {Or(update.HostAfter)}" : $"host {Or(update.HostAfter)}, the app being closed";
             // A gap belongs to every update it overlaps: one still open at an offer is not lost between them.
             var until = i + 1 < run.Updates.Count ? run.Updates[i + 1].OfferedUtc : DateTimeOffset.MaxValue;
             bool Mine(UpdateLabGap gap) => gap.EndUtc > update.OfferedUtc && gap.StartUtc < until;
             UpdateLabGap[] mine = [.. host.Where(Mine), .. window.Where(Mine)];
             var away = UpdateLabIntervals.LongestMs(mine.Where(g => g.Kind == UpdateLabIntervals.HostAway));
             var gone = UpdateLabIntervals.LongestMs(mine.Where(g => g.Kind == UpdateLabIntervals.WindowGone));
-            var reached = update.ReachedUtc is not null;
+            var stay = offer.Expect == UpdateLabOffer.Stay;
+            var reached = !stay && update.ReachedUtc is not null;
             updates.Add(new(update.Name, update.Target, reached, reached ? (long)(update.ReachedUtc!.Value - update.OfferedUtc).TotalMilliseconds : null,
-                update.AppAfter, update.HostAfter, away, gone, mine));
-            if (!reached)
-                failed.Add($"{update.Name}: never reached {update.Target} within {update.WaitSeconds} s (last read: app {Or(update.AppAfter)}, host {Or(update.HostAfter)})");
-            else if (update.AppAfter != update.Target || update.HostAfter != update.Target)
-                failed.Add($"{update.Name}: settled on app {Or(update.AppAfter)}, host {Or(update.HostAfter)}, not {update.Target}");
-            if (away > limitMs) failed.Add($"{update.Name}: the host was away {away} ms (limit {limitMs} ms)");
-            if (gone > limitMs) failed.Add($"{update.Name}: the app window was gone {gone} ms (limit {limitMs} ms)");
-            if (mine.Any(g => g.Open)) failed.Add($"{update.Name}: {string.Join(" and ", mine.Where(g => g.Open).Select(g => g.Kind))} had not ended when the readings stopped");
+                update.AppAfter, update.HostAfter, away, gone, mine, offer.Expect));
+            // An offer the copy must not take, or must come back from: it ends where it began.
+            if (stay) { if (!On(update.From)) Failed("moved", $"ended on {read}, not on {Or(update.From)} where it was before the offer"); }
+            else if (!reached) Failed("never-reached", $"never reached {update.Target} within {update.WaitSeconds} s (last read: {read})");
+            else if (!On(update.Target)) Failed("settled-elsewhere", $"settled on {read}, not {update.Target}");
+            if (offer.Timed && away > limitMs) Failed("host-away", $"the host was away {away} ms (limit {limitMs} ms)");
+            if (offer.Timed && offer.Window && gone > limitMs) Failed("window-gone", $"the app window was gone {gone} ms (limit {limitMs} ms)");
+            // Still away at the end is never right, timed or not; a window that is not there by the case's own staging is not judged.
+            string[] open = [.. mine.Where(g => g.Open && (offer.Window || g.Kind != UpdateLabIntervals.WindowGone)).Select(g => g.Kind)];
+            if (open.Length > 0) Failed("still-away", $"{string.Join(" and ", open)} had not ended when the readings stopped");
         }
         // A probe that stalled measured too little to judge by: what it did see is still reported, as numbers and not as a verdict.
         if (spacing > stallMs) return new(Invalid, [$"the outside probe went {spacing} ms without a reading (at most {stallMs} ms)"], updates, samples.Count, spacing);
-        failed.AddRange(run.After.Where(p => p.Outcome != "pass").Select(p => $"after: {p.Name} {Said(p)}"));
-        return new(failed.Count > 0 ? Fail : Pass, failed, updates, samples.Count, spacing);
+        foreach (var p in run.After.Where(p => p.Outcome != "pass")) { kinds.Add($"after:{p.Name}"); failed.Add($"after: {p.Name} {Said(p)}"); }
+        return new(failed.Count > 0 ? Fail : Pass, failed, updates, samples.Count, spacing) { Kinds = kinds };
     }
 
     // Whether the job fails (#8399): never while recording; under gate only a fail blocks, and
     // only this candidate. An invalid run did not judge the candidate, so it blocks nothing,
     // on the first attempt or the second.
+    // Given a case's standing instead (UpdateLabCases.Standing), a known gap and a closed one block nothing either.
     public static int ExitCode(string verdict, string mode) => mode switch
     {
         "record" => 0,
@@ -96,6 +117,8 @@ internal static class UpdateLabVerdict
     public static string Headline(string verdict, string mode, int attempt = 1) => verdict switch
     {
         Pass => "pass",
+        UpdateLabCases.KnownGap => "known gap (fails today as expected, until #8397 lands: not blocked)",
+        UpdateLabCases.GapClosed => "pass, and a known gap has closed: this case's expectation of today is out of date",
         Fail => mode == "gate" ? "fail: this candidate is blocked" : "fail (recorded only: the lab is not gating)",
         _ when attempt < Attempts => "lab not run (invalid: the candidate was not judged)",
         _ => mode == "gate" ? "lab not run twice (invalid again on a fresh runner): not judged, so not blocked, and not a pass"
