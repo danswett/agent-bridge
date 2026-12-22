@@ -279,4 +279,67 @@ public sealed class InstallWindowTests
         }
         finally { AppPreferences.BeforeMigrationSave -= Other; File.Delete(file); }
     }
+
+    // #8782 review: after a migration that could not be saved, a save of any other setting saves the marker with it, so a
+    // hold the supervisor sets before the next start is kept by it rather than migrated away.
+    [WindowsFact("File.Replace sharing semantics are Windows-only")]
+    public void Any_save_after_a_migration_that_could_not_be_saved_finishes_it()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(file, """{"whenUpdateReady":"restartToUpdate","installHold":true}""");
+            AppPreferences held;
+            using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read)) { held = AppPreferences.Load(file); }
+            Assert.False(held.UpdateWhenMigrated);
+
+            (held with { Toasts = !held.Toasts }).Save(file);
+            var raw = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsObject();
+            Assert.Equal((true, false), ((bool)raw["updateWhenMigrated"]!, raw["installHold"] is { } h && (bool)h));
+
+            raw["installHold"] = true;
+            File.WriteAllText(file, raw.ToJsonString());
+            Assert.True(AppPreferences.Load(file).InstallHold);
+        }
+        finally { File.Delete(file); }
+    }
+
+    // #8782 review: a first start, with no file yet, saves the marker alone, so a hold set before the next start is kept.
+    [Fact]
+    public void A_start_with_no_preferences_file_saves_the_marker_alone()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            Assert.True(AppPreferences.Load(file).UpdateWhenMigrated);
+            var raw = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsObject();
+            Assert.Equal(new[] { "updateWhenMigrated" }, raw.Select(p => p.Key));
+
+            File.WriteAllText(file, """{"updateWhenMigrated":true,"installHold":true}""");
+            Assert.True(AppPreferences.Load(file).InstallHold);
+        }
+        finally { File.Delete(file); }
+    }
+
+    // #8782 review: an ordinary save waits while another app session holds the file for its migration's read, comparison
+    // and write.
+    [Fact]
+    public void A_save_waits_while_another_session_holds_the_preferences()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            Thread saving;
+            using (AppPreferences.Exclusive(file))
+            {
+                saving = new Thread(() => new AppPreferences { Toasts = false }.Save(file));
+                saving.Start();
+                Assert.False(saving.Join(TimeSpan.FromMilliseconds(500)));
+                Assert.False(File.Exists(file));
+            }
+            Assert.True(saving.Join(TimeSpan.FromSeconds(30)));
+            Assert.False(AppPreferences.Load(file).Toasts);
+        }
+        finally { File.Delete(file); }
+    }
 }

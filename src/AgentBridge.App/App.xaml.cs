@@ -139,6 +139,8 @@ public partial class App : Application
         AppPreferences Prefs() => prefs;
         void SavePrefs(AppPreferences next)
         {
+            // As saved: a migration the load could not save is finished by this one (#8782 review).
+            next = next.Settled();
             if (next.UpdateDownloadTarget != prefs.UpdateDownloadTarget)
             {
                 next.Save(prefsFile);
@@ -418,7 +420,7 @@ public partial class App : Application
                 WindowOpen = () => shownIn.IsOpen,
                 ClientsEnded = most => PackageProcesses.ClientsEndedAsync(most),
                 Journal = CrashLog.Journal.Value,
-                SaveTaken = next => { next.Save(prefsFile); prefs = next; },
+                SaveTaken = next => { next.Save(prefsFile); prefs = next.Settled(); },
                 // After an update that took, the new host is watched for ten minutes (#1308).
                 Watch = announced is { Took: true }
                     ? new HostWatch(() => connection.Status?.Relay.State, () => manager.StartFailures,

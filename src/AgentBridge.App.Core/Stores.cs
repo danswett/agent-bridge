@@ -188,6 +188,13 @@ public sealed record AppPreferences
     // Read, not saved: whenUpdateReady was the legacy restartToUpdate itself, for a migration Load could not save and
     // Settings finishes with the next edit (#8782 review).
     [JsonIgnore] public bool SavedRestartToUpdate { get; init; }
+    // Read, not saved: Load decided the migration and could not save it. Every save finishes it (Settled), whatever else
+    // it saves, so no edit writes the marker back unset (#8782 review).
+    [JsonIgnore] public bool MigrationUnsaved { get; init; }
+
+    // These preferences as they are saved: a migration Load could not save is finished.
+    public AppPreferences Settled() => MigrationUnsaved && !UpdateWhenMigrated ? UpdateWhenMigration.Apply(this, SavedRestartToUpdate) : this;
+
     // Set just before an update is applied, and cleared by the new version's first start, which
     // announces it: the version updated from, and the new one's release notes.
     public string? UpdatedFrom { get; init; }
@@ -279,15 +286,28 @@ public sealed record AppPreferences
             }
             catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return UpdateWhenMigration.Apply(new(), savedRestartToUpdate: false); }
             var migrated = UpdateWhenMigration.Apply(read, explicitRestart);
-            // The marker is saved the moment the migration is decided, even when nothing else changed: a hold set in the file
-            // after this start (the supervisor's, #8401) is then never migrated away by a later one (#8782 Q2).
-            if (read.UpdateWhenMigrated || text is null) { return migrated; }
-            // Not saved, not in effect: what the file holds still applies, Settings finishes the migration with its next edit,
-            // and the next load tries again (#8782 review).
-            var unsaved = read with { SavedRestartToUpdate = explicitRestart };
+            // The marker is saved the moment the migration is decided, even when nothing else changed and there is no file
+            // yet: a hold set in the file after this start (the supervisor's, #8401) is then never migrated away by a later
+            // one (#8782 Q2, review).
+            if (read.UpdateWhenMigrated) { return migrated; }
+            // Not saved, not in effect: what the file holds still applies, the next save of any setting finishes the
+            // migration (Settled), and the next load tries again (#8782 review).
+            var unsaved = read with { SavedRestartToUpdate = explicitRestart, MigrationUnsaved = true };
             try
             {
+                // The read again, the comparison and the write are one step to every other app session's load and save
+                // (#8782 review).
+                using var exclusive = Exclusive(path);
+                if (exclusive is null) { return unsaved; }
                 BeforeMigrationSave?.Invoke(path);
+                if (text is null)
+                {
+                    // Only the marker and what the migration changed from the defaults, so a later version's defaults
+                    // still apply. A file that appeared meanwhile is read and migrated instead.
+                    if (File.Exists(path)) { if (attempt < 3) { continue; } return unsaved; }
+                    Write(path, Patched("{}", read, migrated), replace: false);
+                    return migrated;
+                }
                 // Another app session (one per Windows session, docs/app-windows.md) saved since this read: migrate what it
                 // saved rather than write over it (#8782 review).
                 if (File.ReadAllText(path) != text) { if (attempt < 3) { continue; } return unsaved; }
@@ -338,9 +358,38 @@ public sealed record AppPreferences
         return saved == JsonNamingPolicy.CamelCase.ConvertName(nameof(UpdateWhenReady.RestartToUpdate));
     }
 
-    public void Save(string path) => Write(path, JsonSerializer.SerializeToUtf8Bytes(this, Json));
+    // Whole, as settled, and one at a time with every other app session's save and migration (#8782 review).
+    public void Save(string path)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(Settled(), Json);
+        using var exclusive = Exclusive(path);
+        Write(path, bytes);
+    }
 
-    static void Write(string path, byte[] bytes)
+    // One writer of a preferences file at a time, across this person's app sessions (one per Windows session), by a name
+    // derived from its full path; the supervisor (#8401) can take the same name to write the file. Waited for briefly: a save
+    // that cannot have it in time still goes ahead, as every save did before; a migration then waits for the next load.
+    internal static IDisposable? Exclusive(string path)
+    {
+        var key = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(path).ToUpperInvariant())));
+        Mutex mutex;
+        try { mutex = new Mutex(false, $@"Global\AgentBridge.Preferences.{key}"); }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException or WaitHandleCannotBeOpenedException) { return null; }
+        try
+        {
+            if (mutex.WaitOne(TimeSpan.FromSeconds(5))) { return new Held(mutex); }
+        }
+        catch (AbandonedMutexException) { return new Held(mutex); }
+        mutex.Dispose();
+        return null;
+    }
+
+    sealed class Held(Mutex mutex) : IDisposable
+    {
+        public void Dispose() { mutex.ReleaseMutex(); mutex.Dispose(); }
+    }
+
+    static void Write(string path, byte[] bytes, bool replace = true)
     {
         path = Path.GetFullPath(path);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -352,8 +401,9 @@ public sealed record AppPreferences
                 stream.Write(bytes);
                 stream.Flush(flushToDisk: true);
             }
-            if (File.Exists(path)) { File.Replace(temp, path, null); }
-            else { File.Move(temp, path); }
+            if (replace && File.Exists(path)) { File.Replace(temp, path, null); }
+            // Not over a file that appeared meanwhile.
+            else { File.Move(temp, path, overwrite: false); }
         }
         finally { File.Delete(temp); }
     }
