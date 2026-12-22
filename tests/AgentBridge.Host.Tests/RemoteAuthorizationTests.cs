@@ -704,6 +704,36 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
         Assert.All(rows, r => Assert.Equal((SessionId, $"person:{peer.Id}"), (r.Target, r.Principal)));
     }
 
+    // question.input (sensitive) reaches only the person's own device over the relay; another host, a tool or agent (test kind)
+    // on it, and a service never get it. With agents.restrictions off another host may rename, but it is still not the person.
+    [Theory]
+    [InlineData(false, "pwa", null, true, false)]
+    [InlineData(false, "host", null, false, false)]
+    [InlineData(false, "test", null, false, false)]
+    [InlineData(true, "pwa", TrustedPeerStore.Person, true, false)]
+    [InlineData(true, "host", TrustedPeerStore.Service, false, false)]
+    [InlineData(true, "pwa", TrustedPeerStore.Service, false, false)]
+    [InlineData(false, "host", null, false, true)]
+    [InlineData(false, "pwa", null, true, true)]
+    public async Task Question_input_goes_over_the_relay_only_to_the_persons_device(bool pins, string kind, string? role, bool shown, bool restrictionsOff)
+    {
+        var asking = new FleetPublisherTests.Source();
+        asking.Sessions = [asking.Sessions[0] with { Status = SessionStatus.Waiting,
+            Question = FleetPublisherTests.Ask(QuestionKind.Approval) with { Input = "deploy --token secret-token-6c1" } }];
+        authorization.Dispose();
+        authorization = new RemoteAuthorization(pins, store, time, () => restrictionsOff);
+        authorization.Attach(host.Hub);
+        host.Hub.Handler = authorization.Handler(new SessionService(asking, new MachineInfo(host.Id, "Host", "windows", "0.1.0")));
+        var peer = await PeerAsync(kind);
+        if (role is not null) { Pin(peer, role); }
+        var channel = await peer.Hub.OpenAsync(host.Id, Patience);
+
+        var sent = Result(await channel.RequestAsync(Ops.SessionGet, new { id = asking.Sessions[0].Id }, Patience)).GetRawText();
+
+        Assert.Contains("private question text", sent);
+        Assert.Equal(shown, sent.Contains("secret-token-6c1", StringComparison.Ordinal));
+    }
+
     // The roster's own record of the device (kind and platform), never the channel's declaration.
     sealed class ClientRoster(string mode) : AgentBridge.Host.SignIn.IPersonDeviceRoster
     {
