@@ -1,4 +1,4 @@
-using AgentBridge.App.Core;
+﻿using AgentBridge.App.Core;
 using Xunit;
 
 // The app window swap (#8404): when it may run (D4) and the hand-over between the old window and
@@ -67,6 +67,26 @@ public sealed class WindowSwapTests
         Assert.False(shown);
     }
 
+    // A take-over the old window accepted just as the gap ran out cannot leave: the old window is closing.
+    [Fact]
+    public void A_new_window_whose_offer_was_accepted_waits_for_the_old_one_and_shows()
+    {
+        var s = new FakeSignals { OldLeaves = false, Accepted = true, LeavesOnSecondWait = true };
+        var shown = false;
+        Assert.Equal(HandoverOutcome.Shown, WindowHandover.TakeOver(s, () => true, () => shown = true, _ => { }));
+        Assert.True(shown);
+        Assert.Equal(["claim-next", "ready", "take-main", "withdraw", "take-main"], s.Calls);
+        Assert.Equal(Timeout.InfiniteTimeSpan, s.MainWait);
+    }
+
+    [Fact]
+    public void A_new_window_that_gave_up_withdraws_its_offer_before_it_leaves()
+    {
+        var s = new FakeSignals { OldLeaves = false };
+        Assert.Equal(HandoverOutcome.OldStayed, WindowHandover.TakeOver(s, () => true, () => { }, _ => { }));
+        Assert.Equal(["claim-next", "ready", "take-main", "withdraw"], s.Calls);
+    }
+
     [Fact]
     public void The_old_window_saves_its_view_and_lets_go_of_the_lock_before_it_closes()
     {
@@ -89,11 +109,14 @@ public sealed class WindowSwapTests
     {
         public bool NextHeld { get; init; }
         public bool OldLeaves { get; init; }
+        public bool Accepted { get; init; }
+        public bool LeavesOnSecondWait { get; init; }
         public TimeSpan MainWait { get; private set; }
         public List<string> Calls { get; } = [];
 
         public bool ClaimNext() { Calls.Add("claim-next"); return !NextHeld; }
         public void SayReady() => Calls.Add("ready");
-        public bool TakeMain(TimeSpan wait) { Calls.Add("take-main"); MainWait = wait; return OldLeaves; }
+        public bool TakeMain(TimeSpan wait) { Calls.Add("take-main"); var second = Calls.Count(c => c == "take-main") > 1; MainWait = wait; return OldLeaves || (second && LeavesOnSecondWait); }
+        public bool Withdraw() { Calls.Add("withdraw"); return !Accepted; }
     }
 }

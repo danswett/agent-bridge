@@ -1,4 +1,4 @@
-using AgentBridge.App.Core;
+﻿using AgentBridge.App.Core;
 using Xunit;
 
 // #8404 piece B: the named objects of a profile's window hand-over, and the view the old window leaves the new one.
@@ -86,6 +86,36 @@ public sealed class WindowHandoverSignalsTests : IDisposable
             Assert.True(OnAnotherThread(() => NamedHandoverSignals.Waiting(name)));
         }
         Assert.False(OnAnotherThread(() => NamedHandoverSignals.Waiting(name)));
+    }
+
+    // The offer is taken once, by one side: the old window accepting it, or the take-over withdrawing it as it gives up.
+    [Fact]
+    public void An_offer_is_either_accepted_by_the_old_window_or_withdrawn_never_both()
+    {
+        using var main = new Mutex(false, $@"Local\{name}");
+        using var signals = new NamedHandoverSignals(name, main);
+        Assert.True(signals.ClaimNext());
+        Assert.False(OnAnotherThread(() => NamedHandoverSignals.Accept(name)));
+
+        signals.SayReady();
+        Assert.True(OnAnotherThread(() => NamedHandoverSignals.Accept(name)));
+        Assert.False(signals.Withdraw());
+
+        signals.SayReady();
+        Assert.True(signals.Withdraw());
+        Assert.False(OnAnotherThread(() => NamedHandoverSignals.Accept(name)));
+    }
+
+    [Fact]
+    public void An_offer_left_by_a_take_over_that_is_gone_is_not_accepted()
+    {
+        using var main = new Mutex(false, $@"Local\{name}");
+        using (var gone = new NamedHandoverSignals(name, main))
+        {
+            Assert.True(gone.ClaimNext());
+            gone.SayReady();
+        }
+        Assert.False(OnAnotherThread(() => NamedHandoverSignals.Accept(name)));
     }
 
     [Fact]
