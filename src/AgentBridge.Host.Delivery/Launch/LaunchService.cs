@@ -360,6 +360,71 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     LaunchConfig Config => options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config;
+
+    // ResumableRetention, when launch.resumableKeep turns it on: a dry run, counting only; moving comes with a cross-process hold
+    // that every profile sharing the Copilot home honours (#8170 read). Null, deciding nothing, while discovery is held (a session
+    // missing from it may still be live) or suspended sessions cannot be read. Protected: every live session, every one a launch
+    // here started or is starting, and every headless one suspended or inbox-owned, in any profile. Launches and discovery are
+    // checked again as each folder is decided: a pass is minutes long, and either may change meanwhile.
+    public RetentionResult? RetainResumable()
+    {
+        if (Config.ResumableKeep == 0 || source.Held is not null) { return null; }
+        var live = new HashSet<string>(source.Snapshot().Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
+        IReadOnlySet<string> suspended = new HashSet<string>();
+        if (options.Headless is { } headless)
+        {
+            if (headless.SuspendedSessions() is not { } read)
+            {
+                log("resumable retention: suspended sessions could not be read; nothing archived");
+                return null;
+            }
+            suspended = read;
+        }
+        try
+        {
+            return new ResumableRetention(new CopilotResumableFolders(options.CopilotHome), options.Time, log)
+                .Prune(new RetentionLimits(Config.ResumableKeep, TimeSpan.FromDays(Config.ResumableMinAgeDays), DryRun: true),
+                    id => live.Contains(id) || suspended.Contains(id) || RetentionProtects(id));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log($"resumable retention: could not list sessions ({e.GetType().Name})");
+            return null;
+        }
+    }
+
+
+    // Discovery is read outside pendingGate: SessionSource takes its own lock for it. Get finds a session resumed since the pass's snapshot.
+    bool RetentionProtects(string id) => source.Held is not null || source.Get(id) is not null || LaunchHolds(id);
+
+    internal bool LaunchHolds(string id)
+    {
+        lock (pendingGate)
+        {
+            return launchedOn.ContainsKey(id)
+                || string.Equals(creatingConsole?.SessionId, id, StringComparison.OrdinalIgnoreCase)
+                || pending.Any(p => string.Equals(p.SessionId, id, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+
+    public async Task RetainResumableAsync(TimeSpan first, TimeSpan every, CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(first, options.Time, ct);
+            using var timer = new PeriodicTimer(every, options.Time);
+            do
+            {
+                try { await Task.Run(RetainResumable, ct); }
+                // One failed pass must not end the watch.
+                catch (Exception e) when (e is not OperationCanceledException) { log($"resumable retention failed: {e.GetType().Name}"); }
+            }
+            while (await timer.WaitForNextTickAsync(ct));
+        }
+        catch (OperationCanceledException) { }
+    }
+
     public IReadOnlyList<LaunchStatus> LaunchStatuses() => statusLedger.Read();
     public void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result)
     {
@@ -543,6 +608,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Trust = TrustQuestions() is { Count: > 0 } trust ? trust : null,
             ResumableIncomplete = omitted is { Count: >= 1 } ? new ResumableIncomplete(omitted.Count, omitted.Reason) : null,
         };
+        // #8558: a headless session cannot answer permission prompts, so the tick is offered with Allow all only.
+        if (result.Headless == true) { result = result with { HeadlessPermissions = LaunchProtocol.AllowAll }; }
         // Within its budget, losing the oldest resumable sessions first, then the longest lists.
         while (ProtocolJson.ByteCount(result) > LaunchProtocol.MaxOptionsBytes && result.Resumable.Count > 0)
         {
@@ -800,9 +867,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // never offered (found by the shadow comparison, #40). A workspace's start folder is the
     // workspace's own: a session launched into a folder of repositories ran there.
     // An agent's resume names no workspace, so Unsettled cannot hold it: its folder must still be in an approved workspace, one not excluded for agents.
-    string? AgentResumeUnsettled(Plan plan) => plan.Resume is null ? null
+    // A folder named by path (#9067) has no workspace either, so its exclusions are asked again here too.
+    string? AgentResumeUnsettled(Plan plan) => plan.Resume is null ? (plan.Workspace is null && InExcluded(plan.Directory) ? "scope" : null)
         : Approved(plan.Directory) is not { } workspace ? "workspace"
-        : options.AgentExcludedWorkspace?.Invoke(workspace.Label) == true ? "scope" : null;
+        : options.AgentExcludedWorkspace?.Invoke(workspace.Label) == true || InExcluded(plan.Directory) ? "scope" : null;
+
+    // Any workspace holding the folder that the person excluded for agents, not only the first listed.
+    bool InExcluded(string folder) => options.AgentExcludedWorkspace is { } excluded && Folders.AllContaining(Config.Workspaces, folder).Any(w => excluded(w.Label));
 
     WorkspaceConfig? Approved(string folder, CancellationToken ct = default)
     {
@@ -1098,8 +1169,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 }
                 if (restoring) { request = StillOffered(request, resolved); }
             }
-            var (plan, problem) = Settle(request, resolved);
-            if (plan is null) { return Refused(problem!); }
+            var (plan, problem) = Settle(request, resolved, worker, out var problemCode);
+            if (plan is null) { return problemCode is null ? Refused(problem!) : Refused(problem!, problemCode); }
             // Owner decision (Dec 15, headless by default): an agent's ungranted fleet launch that leaves headless unset is headless whenever this
             // host would take it as one, and otherwise typed, said in the log, never refused for it. false (--typed) is typed; true is asked for,
             // and refused when it cannot be. A person's, a script's and a granted launch are as before.
@@ -1198,11 +1269,20 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         : request.Attachments is { Count: > 0 } ? "it has attachments"
         : plan.Role is not null ? "a worker role runs typed (launch.workerMcp)"
         : plan.AgentScope is not null ? "the agent launch scope runs typed"
+        : !plan.AllowAll ? AskTyped
         // Asked for by the launcher; the host's own defaults alone do not keep it typed (they are not applied, logged in RunAsync).
         : request.Effort is not null || request.Context is not null ? "an effort or context was asked for (the headless runtime applies only the model)"
         : request.Profile is not null || request.McpProfiles is { Count: > 0 } ? "a launch profile or MCP profiles"
         // Last: it may open the headless store, so a launch that is typed anyway never touches it.
         : options.Headless.Admits();
+
+    // #8539: a headless session's permission requests are not routed (AnswerService answers only its forms), so an Ask session would wait on
+    // its first prompt for good. Until they are, Ask runs typed by default, and an asked-for headless Ask launch, or converting an Ask
+    // session to headless, is refused.
+    const string AskTyped = "permissions are ask (a headless session cannot answer permission prompts yet)";
+    const string AskCannotAnswer = "a headless session cannot answer permission prompts yet";
+    const string AskRefused = AskCannotAnswer + "; launch it with permissions allowAll, or typed; nothing was started";
+    const string AskNotConverted = AskCannotAnswer + "; this session asks for permissions, so it was left as it is";
 
     async Task<LaunchResult> HeadlessAsync(Plan plan, LaunchRequest request, Guid key, string peer, CancellationToken ct,
         Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)
@@ -1218,6 +1298,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (plan.AgentScope is not null) { return Refused("a headless session cannot be given the agent launch scope yet; nothing was started"); }
         // launch.workerMcp narrows a role's MCP servers by Copilot's command line (#1525), which the keeper's ACP runtime does not take yet.
         if (plan.Role is not null) { return Refused("a headless session cannot take a worker role yet (launch.workerMcp is not applied to it); nothing was started"); }
+        if (!plan.AllowAll) { return Refused(AskRefused); }
         var launched = new LaunchedWith
         {
             Agent = plan.Launcher.Id,
@@ -1263,7 +1344,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
         ApplyAccount(environment, plan.Launcher, plan.Account, account.Token);
-        if (dispatch is not null && Unsettled(plan) is { } unsettled) { return Refused(unsettled); }
+        // #9075 review: the whole dispatch check once more after the awaits (Excluded with it), and again at the keeper's spawn below.
+        if (dispatch?.Invoke() is { } unsettled) { return Refused(unsettled); }
         if (ct.IsCancellationRequested) { return Refused(Withdrawn); }
         Action<string>? auditRegistered = null;
         if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
@@ -1307,7 +1389,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         try
         {
             result = await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
-                plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = proofFresh,
+                plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = dispatch is null ? proofFresh : () => dispatch() ?? proofFresh?.Invoke(),
                 Depth = agentPrincipal is not null ? 1 : 0 }, ct);
         }
         catch { GiveUp(failed: false); throw; }
@@ -1445,23 +1527,30 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // Convert to headless (inbox-contract §7.6): a typed Copilot session this host sees is ended at its console and resumed by a keeper that
-    // loads it, in the folder and with the model it ran with, Allow all only as allowAll says (what this host launched it with; a session
-    // started by hand asks), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
+    // loads it, in the folder and with the model it ran with, with Allow all (what this host launched it with; a session started by hand
+    // asks, and one that asks is refused: #8539), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
     // (StopService.ExitToHeadlessAsync); nothing is typed unless the account check passes first. Null once the keeper loaded the session;
     // otherwise why not. Refused before /exit, the session is untouched; its console gone but not adopted, it is simply ended, resumable at
-    // the machine; adopted, a resume that fails is given up as an update's is (the session's error raised).
-    public async Task<string?> ToHeadlessAsync(string sessionId, bool allowAll, Func<Guid, Func<string?>, Task<HeadlessExit>> exit, CancellationToken ct)
+    // the machine; adopted, a resume that fails is given up as an update's is (the session's error raised). hold, when given, refuses while
+    // mail accepted for the console still waits (it would be dropped as target-ended once the console exits) and otherwise holds new
+    // console mail off from just before /exit until the adopt has settled.
+    public async Task<string?> ToHeadlessAsync(string sessionId, bool allowAll, Func<Guid, Func<string?>, Task<HeadlessExit>> exit, CancellationToken ct,
+        Func<string, (string? Refusal, IDisposable? Hold)>? hold = null)
     {
         if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return "headless-unavailable"; }
         // Checked before /exit, as a launch is: launching turned off, or no reply path, leaves the console as it is.
         if (!Config.Enabled) { return KillSwitchCode; }
         if (ReplyPathNotReady() is not null) { return "reply-path-not-ready"; }
+        if (!allowAll) { return AskNotConverted; }
         if (source.Get(sessionId) is not { Agent: AgentKind.Copilot } session) { return "session-ended"; }
         if (session.Cwd is not { } cwd || !Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) { return "folder-unknown"; }
         var key = Guid.NewGuid();
         if ((await ResolveAccountAsync(key, Launchers.Find("copilot")!, Config.Agent("copilot").Account, ct)).Refusal is { } refused) { return refused; }
         var settings = new HeadlessSuspended(key, sessionId, cwd, session.Model is { Length: > 0 } model ? model : null, allowAll, provenance.DepthKept(sessionId));
-        var exited = await exit(key, () => headless.Adopt(settings));
+        var (waiting, held) = hold?.Invoke(sessionId) ?? (null, null);
+        if (waiting is not null) { return waiting; }
+        HeadlessExit exited;
+        using (held) { exited = await exit(key, () => headless.Adopt(settings)); }
         if (!exited.Exited) { return exited.Refusal ?? "console-did-not-exit"; }
         if (exited.Refusal is { } notAdopted) { return $"its console exited but it was not adopted ({notAdopted}); resume it at the machine"; }
         var console = new HashSet<SessionProcess>(exited.Console ?? new HashSet<SessionProcess>());
@@ -1627,8 +1716,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // agent-ha-bridge's Resolve-DaemonRequestedLaunch: what the request names, against what this
     // machine offers, with its defaults filling what the request leaves out.
-    (Plan?, string?) Settle(LaunchRequest r, Resolved resolved)
+    // worker: an ungranted fleet launch (restrictions off), whose workspace may also be an existing folder by full path (#9067, owner u74 C1).
+    (Plan?, string?) Settle(LaunchRequest r, Resolved resolved, bool worker, out string? code)
     {
+        code = null;
         var o = resolved.Options;
         Launcher? launcher;
         ResumeEntry? resume = null;
@@ -1690,16 +1781,32 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 return (null, NotOffered("agent", agentId, [.. o.Agents.Select(a => a.Id)]));
             }
-            if (o.Workspaces.Count == 0)
-            {
-                return (null, "no workspace is approved on this machine yet; approve one at the machine (agent-bridge-host workspace add <folder>)");
-            }
             var label = r.Workspace ?? o.Defaults.Workspace;
             workspace = Config.Workspaces.FirstOrDefault(w => w.Label == label && o.Workspaces.Any(x => x.Label == w.Label));
-            if (workspace is null) { return (null, NotOffered("workspace", label, [.. o.Workspaces.Select(w => w.Label)])); }
-            if (Folders.Physical(workspace.Path) is not { } physical) { return (null, "Launch refused: select a currently configured workspace."); }
-            directory = physical;
-            where = workspace.Label;
+            if (workspace is null && worker)
+            {
+                // Not a listed label: an existing folder by full path starts there, not as a workspace; anything else is an unknown name.
+                if (!Folders.IsExistingPath(label) || Folders.Physical(label!) is not { } folder || options.IsSystemDirectory(folder))
+                {
+                    code = WorkspaceUnknownCode;
+                    return (null, $"Unknown workspace '{Limits.KeepStart(label, 64)}': name a workspace this machine lists or the full path of a folder that exists");
+                }
+                // Exclusions stay (#9067): a folder inside a workspace the person excluded for agents is out of scope.
+                if (InExcluded(folder)) { return (null, "scope"); }
+                directory = folder;
+                where = folder;
+            }
+            else
+            {
+                if (o.Workspaces.Count == 0)
+                {
+                    return (null, "no workspace is approved on this machine yet; approve one at the machine (agent-bridge-host workspace add <folder>)");
+                }
+                if (workspace is null) { return (null, NotOffered("workspace", label, [.. o.Workspaces.Select(w => w.Label)])); }
+                if (Folders.Physical(workspace.Path) is not { } physical) { return (null, "Launch refused: select a currently configured workspace."); }
+                directory = physical;
+                where = workspace.Label;
+            }
             if (launcher.NeedsPrompt && LaunchProtocol.Flatten(r.Prompt).Length == 0 && (r.Attachments?.Count ?? 0) == 0)
             {
                 return (null, $"{launcher.Label} starts its session only on a first message; give it a prompt");
@@ -1791,6 +1898,19 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (source is { Login: true }) { environment["GH_TOKEN"] = null; environment["GITHUB_TOKEN"] = null; }
     }
 
+    // An explicit `login` source on Claude or Codex: clear, in the child only, what each reads ahead of its stored login, so an
+    // inherited API key or provider switch never bills instead (docs/design/agent-accounts.md). Absent, nothing is cleared.
+    static void ClearLoginOverrides(IDictionary<string, string?> environment, AgentKind kind)
+    {
+        string[] names = kind switch
+        {
+            AgentKind.Claude => ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"],
+            AgentKind.Codex => ["OPENAI_API_KEY", "CODEX_API_KEY"],
+            _ => [],
+        };
+        foreach (var name in names) { environment[name] = null; }
+    }
+
     // launch.agents.<agent>.account names a token (docs/design/agent-accounts.md): it must be listed in launch.tokens for copilot
     // or agency (both run the Copilot CLI), saved in this user's credential store, and pass the identity check against its
     // expectedLogin, else fallbackLogin (launch.copilotAccount, for copilot and Agency alike: a profile is not an account). The
@@ -1812,8 +1932,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         try { return await launchAccount.CheckTokenAsync(name, value, listed.ExpectedLogin ?? fallbackLogin, ct); }
         catch (Exception e) when (e is not OperationCanceledException)
         {
-            log($"launch {Short(key)}: the account check failed: {e.GetType().Name}");
-            return LaunchAccount.Refuse("could not check the account; no Copilot session was started");
+            log($"launch {Short(key)}: the account check for token '{name}' failed: {e.GetType().Name}");
+            return LaunchAccount.Refuse($"could not check the account for token '{name}'; no Copilot session was started");
         }
     }
 
@@ -1966,6 +2086,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         Pending? preparing = null;
         LaunchedWith launched;
         var queueLeft = new StrongBox<Func<TimeSpan>?>();
+
         var (turn, early) = await TakeTurnAsync(plan, key, agentPrincipal is not null, dispatch, ct, queueLeft);
         // queue-full, queue-timeout or refused while waiting: a proven no-start, which settles a role launch's reservation (FleetRoleLaunchAdapter).
         if (early is not null) { RequestNotStarted?.Invoke(key); return early; }
@@ -2131,6 +2252,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // Set to nothing when none is issued, so a token of the host's own is never inherited.
             environment[Launchers.TokenVariable] = null;
             ApplyAccount(environment, plan.Launcher, plan.Account, resolvedAccount.Token);
+            if (plan.Account is { Login: true }) { ClearLoginOverrides(environment, plan.Launcher.Kind); }
             var spec = new StartSpec(plan.Executable, args, directory, environment);
             if (starter.CommandLine(spec, out var tooLong) is null)
             {
@@ -2402,14 +2524,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (screen.Rows is not { } rows) { p.UnreadableReads++; return screen; }
         p.LastReadAt = now;
         p.EverReady |= StartupQuestions.CopilotReady(rows);
-        p.FooterSeen = false;
-        p.InputBoxSeen = false;
-        for (var i = 0; i < rows.Count; i++)
-        {
-            var row = rows[i].TrimStart();
-            p.FooterSeen |= row.Contains(" / commands ", StringComparison.Ordinal);
-            p.InputBoxSeen |= row.StartsWith('\u257B') && i + 1 < rows.Count && rows[i + 1].TrimStart().StartsWith('\u2503');
-        }
+        p.FooterSeen = rows.Any(r => r.TrimStart().Contains(" / commands ", StringComparison.Ordinal));
+        p.InputBoxSeen = StartupQuestions.CopilotInputBoxSeen(rows);
         return screen;
     }
 
@@ -3356,6 +3472,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public const string CredentialCode = "credential";
     public const string KillSwitchCode = "kill-switch";
     public const string WorkspaceCode = "workspace";
+    // An ungranted launch naming a workspace that is neither a listed label nor an existing folder by full path (#9067).
+    public const string WorkspaceUnknownCode = "workspace-unknown";
     public const string BadArgumentCode = "bad-argument";
 
     // Needs-you text: Set up registers the hook; Codex then asks once for its hooks to be trusted, which
