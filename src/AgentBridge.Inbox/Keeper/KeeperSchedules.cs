@@ -55,14 +55,18 @@ public sealed class KeeperSchedules
 
     string? Correlated(InboxStore store, ScheduleNotice n)
     {
-        if (!n.Fired && n.Prompt is { } prompt && expected.TryGetValue((n.Session, prompt, Shape(n.IntervalMs, n.Recurring)), out var rows))
-        {
-            var row = rows.Dequeue();
-            planned.Remove((row, n.Epoch));
-            if (rows.Count == 0) { expected.Remove((n.Session, prompt, Shape(n.IntervalMs, n.Recurring))); }
-            if (store.Rearmed(row, n.Epoch, n.RuntimeId)) { return null; }
-        }
-        return Apply(store, n);
+        var key = (n.Session, n.Prompt ?? "", Shape(n.IntervalMs, n.Recurring));
+        // #9337: a repeated notice (already a row in this incarnation) takes no expectation; Apply says it is a duplicate. The expectation is
+        // consumed only once the store has answered, so a failed write leaves it for the same incarnation's reconnect, and a row deleted
+        // meanwhile (its ownership ended) is not made again.
+        if (n.Fired || n.Prompt is null || !expected.TryGetValue(key, out var rows)
+            || store.Schedules(n.Session).Any(s => s.Epoch == n.Epoch && s.RuntimeId == n.RuntimeId)) { return Apply(store, n); }
+        var row = rows.Peek();
+        store.Rearmed(row, n.Epoch, n.RuntimeId);
+        rows.Dequeue();
+        planned.Remove((row, n.Epoch));
+        if (rows.Count == 0) { expected.Remove(key); }
+        return null;
     }
 
     // The steps, in order, for each schedule not made in this incarnation. An overdue one gets one catch-up prompt, after its row is stamped

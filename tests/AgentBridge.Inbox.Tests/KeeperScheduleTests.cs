@@ -178,6 +178,29 @@ public sealed class KeeperScheduleTests : IDisposable
         using var after = Open();
         Assert.Equal((next, 1L), after.Schedules("sess") is [var only] ? (only.Epoch, only.RuntimeId) : default);
     }
+
+    // #9337 (#8305 r5013162669, r5013382719): a repeated created notice consumes no expectation, and one whose row was deleted meanwhile
+    // (its ownership ended) is consumed without making the row again.
+    [Fact]
+    public async Task A_repeated_notice_takes_no_rows_place_and_a_deleted_row_is_not_made_again()
+    {
+        using (var s = Open())
+        {
+            Assert.Null(s.RecordSchedule("sess", epoch, 1, "report", 3_600_000, true, now.AddMinutes(-30)));
+            Assert.Null(s.RecordSchedule("sess", epoch, 2, "report", 3_600_000, true, now.AddMinutes(-30)));
+            Assert.Null(s.RecordSchedule("sess", epoch, 3, "gone", 3_600_000, true, now.AddMinutes(-30)));
+        }
+        var next = Guid.NewGuid();
+        using var rig = new Rig(Open);
+        await rig.Rearm(next, now);
+        using (var s = Open()) { Assert.True(s.DeleteSchedule(s.Schedules("sess").Single(r => r.Prompt == "gone").Id)); }
+        foreach (var id in new long[] { 1, 1, 2 }) { rig.Schedules.Post(new("sess", next, id, false, "report", 3_600_000, true, now)); }
+        rig.Schedules.Post(new("sess", next, 3, false, "gone", 3_600_000, true, now));
+        await rig.Settle();
+        using var after = Open();
+        Assert.Equal<string>([$"1 {next}", $"2 {next}"], after.Schedules("sess").Select(r => $"{r.RuntimeId} {r.Epoch}"));
+    }
+
     [Fact]
     public async Task A_keeper_killed_before_the_created_notice_rearms_once_more_and_keeps_one_row()
     {
