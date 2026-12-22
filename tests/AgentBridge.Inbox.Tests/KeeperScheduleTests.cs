@@ -130,7 +130,8 @@ public sealed class KeeperScheduleTests : IDisposable
         Assert.False(done.IsCompleted);
         gate.SetResult();
         await done.WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.True(run.IsCompleted);
+        // RunAsync signals the drain in its finally, before its own task completes: await it rather than read its state (#8303 HaSls).
+        await run.WaitAsync(TimeSpan.FromSeconds(10));
         using var s = Open();
         Assert.Equal(Enumerable.Range(1, 20).Select(i => (long)i), s.Schedules("sess").Select(x => x.RuntimeId).Order());
     }
