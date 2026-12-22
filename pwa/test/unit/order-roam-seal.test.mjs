@@ -269,6 +269,61 @@ test('another window\'s stop during a first create leaves no key kept here (#819
   assert.equal((await a.start()).state, 'ready', 'the committed key is recovered through this device\'s own wrap');
 });
 
+test('a holder start serving a pending device publishes nothing after another window\'s stop (#8193 review)', async () => {
+  const other = await import('../../js/order-roam.js?ctx2');
+  const records = relayRecords(), a = await device(records), c = await device(records);
+  assert.equal((await a.start()).state, 'ready');
+  assert.equal((await c.start()).state, 'waiting');
+  const manifest = records.rows.get('manifest/p1').body.slice(), served = gate(), get = records.get;
+  records.get = async (...args) => { if (args[0] === 'keywrap' && args[1] === c.deviceId) { served.reached(); await served.held; } return get(...args); };
+  const starting = a.start();
+  await served.arrived;
+  await other.stopOrderRoam({ account: ACCOUNT, kept: a.kept, floors: a.floors });
+  served.open();
+  assert.notEqual((await starting).state, 'ready');
+  assert.equal(records.rows.has(`keywrap/${c.deviceId}`), false, 'no wrap to the pending device after the stop');
+  assert.deepEqual(records.rows.get('manifest/p1').body, manifest, 'the manifest is not moved on after the stop');
+});
+
+test('a stop while a first create\'s committed manifest reply is lost still leaves the key recoverable (#8193 review)', async () => {
+  const records = relayRecords(), a = await device(records), published = gate(), put = records.put;
+  records.put = async (...args) => {
+    if (args[0] !== 'manifest') { return put(...args); }
+    records.put = put;
+    published.reached(); await published.held;
+    await put(...args);
+    throw new Error('reply lost');
+  };
+  const starting = a.start();
+  await published.arrived;
+  const stopping = stopOrderRoam(a);
+  published.open();
+  await Promise.allSettled([starting, stopping]);
+  assert.equal((await a.start()).state, 'ready', 'the committed key is recovered, not left waiting');
+});
+
+test('a stop keeps the key when a lost first-create reply cannot be reconciled (#8193 review)', async () => {
+  const records = relayRecords(), a = await device(records), published = gate(), put = records.put, get = records.get;
+  let down = false;
+  records.put = async (...args) => {
+    if (args[0] !== 'manifest') { return down ? { error: 'transport' } : put(...args); }
+    published.reached(); await published.held;
+    await put(...args);
+    down = true;
+    throw new Error('reply lost');
+  };
+  records.get = async (...args) => (down ? { error: 'transport', version: 0, body: null } : get(...args));
+  const starting = a.start();
+  await published.arrived;
+  const stopping = stopOrderRoam(a);
+  published.open();
+  const [, stopped] = await Promise.allSettled([starting, stopping]);
+  assert.equal(stopped.status, 'rejected', 'the stop reports that it kept the key');
+  assert.notEqual(await a.kept.get(), null, 'the only copy of a possibly committed key stays');
+  records.put = put; records.get = get;
+  assert.equal((await a.start()).state, 'ready');
+});
+
 test('a same-window stop that completes while start reads its last stop mark leaves no ready engine (#8193 review)', async () => {
   const counting = await device(relayRecords());
   let reads = 0;
