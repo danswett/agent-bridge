@@ -36,7 +36,6 @@ public partial class App : Application
     DispatcherTimer? timer;
     static readonly TimeSpan MinDueWait = TimeSpan.FromMilliseconds(50);
     ResumeNotifier? dueResume;
-    DispatcherTimer? updateTimer;
     AutoUpdater? autoUpdater;
     UpdateReporter? updateReporter;
     HostConnection? connection;
@@ -488,9 +487,7 @@ public partial class App : Application
             // When an update is ready, changed in Settings, is acted on and said to the devices at once.
             var updates = autoUpdater;
             settings.PreferencesChanged += () => _ = updates.TickAsync();
-            updateTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
-            updateTimer.Tick += UiCallbacks.TimerTicks((_, _) => _ = autoUpdater.TickAsync());
-            updateTimer.Start();
+            autoUpdater.StartClock();
             _ = autoUpdater.TickAsync();
         }
         // What this machine's updater is doing, for the account's other devices to see, and their
@@ -680,7 +677,7 @@ public partial class App : Application
         quitting = true;
         timer?.Stop();
         dueResume?.Dispose();
-        updateTimer?.Stop();
+        autoUpdater?.StopClock();
         // What was seen since the last tick's flush (SessionOrder.MarkSeen).
         main?.Order.Flush();
         window?.SavePlacement();
