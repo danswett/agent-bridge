@@ -142,7 +142,7 @@ public sealed partial class DoorParityTests
     {
         var words = verb.Split(' ');
         var whole = $@"\[\s*{string.Join(@"\s*,\s*", words.Select(w => $"\"{Regex.Escape(w)}\""))}\s*\]";
-        var compared = SequenceArguments(file);
+        var compared = SequenceArguments(file, words.Length);
         var cases = CommandCases(program);
         return words.Select((w, i) =>
         {
@@ -172,11 +172,12 @@ public sealed partial class DoorParityTests
         return text.ToString();
     }
 
-    // The arguments of each SequenceEqual(...) call: a whole-verb array dispatches only where it is compared.
-    static string SequenceArguments(string file)
+    // The arguments of each args/arguments.Take(n).SequenceEqual(...) call, n = the verb's word count: a whole-verb array dispatches
+    // only where it is compared with the command line's own leading words (not an arbitrary receiver or a longer prefix).
+    static string SequenceArguments(string file, int count)
     {
         var text = new StringBuilder();
-        foreach (Match m in Regex.Matches(file, @"\bSequenceEqual\s*\("))
+        foreach (Match m in Regex.Matches(file, $@"\b(?:args|arguments)\s*\.\s*Take\s*\(\s*{count}\s*\)\s*\.\s*SequenceEqual\s*\("))
         {
             for (int at = m.Index + m.Length, depth = 1; at < file.Length; at++)
             {
@@ -287,6 +288,8 @@ public sealed partial class DoorParityTests
     [InlineData("watch", "switch (command) { case \"x\": switch (mode) { case \"watch\": break; } break; }", "", false)]
     [InlineData("fleet resume", "if (command == \"fleet\") { }", "string[] Example = [\"fleet\", \"resume\"];", false)]
     [InlineData("launches watch", "if (command == \"launches\") { }", "args.Take(2).SequenceEqual(op == 1 ? [\"fleet\", \"resume\"] : [\"launches\", \"watch\"])", true)]
+    [InlineData("fleet roles", "if (command == \"fleet\") { }", "example.SequenceEqual([\"fleet\", \"roles\"])", false)]
+    [InlineData("fleet roles", "if (command == \"fleet\") { }", "args.Take(3).SequenceEqual([\"fleet\", \"roles\"])", false)]
     public void A_verb_is_routed_only_by_a_dispatch_construct_not_any_quoted_word(string verb, string program, string file, bool routed) =>
         Assert.Equal(routed, Routed(verb, program, file));
 }
