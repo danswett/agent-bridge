@@ -2,9 +2,9 @@ namespace AgentBridge.App.Core;
 
 // The "+N" tile of a sent bubble's images (#8391): the images behind it are asked of the host only once it opens,
 // and it opens even when the boxes before it show nothing, waiting then for what is behind it.
-public sealed class SentMoreTile(IEnumerable<Func<Task>> behind)
+public sealed class SentMoreTile(IEnumerable<Func<Task?>> behind)
 {
-    readonly List<Func<Task>> waiting = [.. behind];
+    readonly List<Func<Task?>> waiting = [.. behind];
     readonly List<Task> started = [];
     bool opening;
 
@@ -17,8 +17,8 @@ public sealed class SentMoreTile(IEnumerable<Func<Task>> behind)
     public async Task<bool> OpenAsync(Func<int> shown)
     {
         if (opening) { return false; }
-        foreach (var start in waiting) { started.Add(start()); }
-        waiting.Clear();
+        // One that cannot be asked yet (its host reconnecting, #8392) stays waiting, for the next opening.
+        waiting.RemoveAll(start => start() is { } task && Started(task));
         if (shown() == 0 && started.Count > 0)
         {
             opening = true;
@@ -29,6 +29,8 @@ public sealed class SentMoreTile(IEnumerable<Func<Task>> behind)
 
         return true;
     }
+
+    bool Started(Task task) { started.Add(task); return true; }
 
     // The shared box click (#8718): refused at once while an open waits, before its box is touched, so an unrelated box
     // stays enabled and the waiting +N alone stays disabled; otherwise its box waits disabled while it opens.

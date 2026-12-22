@@ -26,7 +26,9 @@ reads a staged file back. The host deletes staged copies after `KeepStagedFor` (
    attachment id to its exact `@<staged path>` (`attachments: [{id, ref}]`,
    v1-sessions.md). The app keeps a thumbnail (240 px, PNG) of each image
    it sends, keyed by `(host, ref)`, in its local app data. It keeps at most 200 and none
-   older than 30 days. This needs no host change and covers most of the owner's pastes.
+   older than 30 days. An interrupted write's temporary file goes once it is 10 minutes
+   old, never one a save in this app is still writing or moving, however old (#8393).
+   This needs no host change and covers most of the owner's pastes.
 2. **The host.** For everything else (another device's sends, or a cleared cache) the
    app asks the host, using the new message below.
 
@@ -102,4 +104,6 @@ Result: `{ "width": <px>, "height": <px>, "type": "image/png" | "image/jpeg", "d
    and `busy` is asked once more, 3 s later, into the same box. Replies are checked (type, size, signature)
    and kept in the same cache. Images behind the "+N" tile are asked for only when it opens; it opens even
    when the boxes before it show nothing, then waits for them, and says "Not available" if none comes (#8391).
+   A bubble drawn while its host reconnects asks for the same boxes once the host can answer, without being
+   rebuilt; it waits only while it is loaded (#8392).
 4. PWA: show sent images.
