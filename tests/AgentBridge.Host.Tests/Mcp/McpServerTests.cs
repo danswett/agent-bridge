@@ -647,8 +647,13 @@ public sealed class McpServerTests
 
     // #8966 S2, on the production connection: a rejected token stays a refusal (5, not "not running" 6), a host error without the
     // refused: prefix is operational (6), and a find by session id checks the id and device pin before the host (2), as the CLI.
+    // An operational agent.hello failure ("down") is a host error too (6), while resume keeps its pre-send code (4).
     [Theory]
+    [Trait("Category", "Network")]
     [InlineData("bad", "get_launch_options", "{}", 5)]
+    [InlineData("down", "get_launch_options", "{}", 6)]
+    [InlineData("down", "list_agent_sessions", "{}", 1)]
+    [InlineData("down", "resume_agent_session", "{\"version\":1,\"request\":\"22222222-2222-4222-8222-222222222222\",\"session\":\"11111111-1111-4111-8111-111111111111\"}", 4)]
     [InlineData("bad", "list_agent_sessions", "{}", 1)]
     [InlineData("bad", "resume_agent_session", "{\"version\":1,\"request\":\"22222222-2222-4222-8222-222222222222\",\"session\":\"11111111-1111-4111-8111-111111111111\"}", 4)]
     [InlineData("tok", "get_launch_options", "{}", 6)]
@@ -666,6 +671,7 @@ public sealed class McpServerTests
             return op switch
             {
                 "agent.hello" when data.GetProperty("token").GetString() == "bad" => throw new InvalidOperationException("refused: invalidToken"),
+                "agent.hello" when data.GetProperty("token").GetString() == "down" => throw new InvalidOperationException("registry-get: disk"),
                 "agent.hello" => Task.FromResult<object?>(new { principal = "agent:m/s" }),
                 "launch.options" => throw new InvalidOperationException("registry-get: disk"),
                 "fleet.list" => throw new InvalidOperationException("refused: no"),
@@ -682,7 +688,7 @@ public sealed class McpServerTests
         var reply = JsonNode.Parse((await receive.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!;
         send.Close();
         Assert.Equal(0, await running.WaitAsync(TimeSpan.FromSeconds(10)));
-        Assert.Equal(token == "bad", listed.Length == 0);
+        Assert.Equal(token != "tok", listed.Length == 0);
         Assert.True((bool?)reply["result"]!["isError"]);
         Assert.Equal(exit, (int?)reply["result"]!["structuredContent"]?["exit_code"]);
         if (exit == 2) { Assert.DoesNotContain("fleet.find", ops); }

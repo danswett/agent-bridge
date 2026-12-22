@@ -89,11 +89,12 @@ const UNATTRIBUTED_OK = new Set(['list_agent_sessions', 'read_agent_session']);
 
 // #8966: the exit code each tool's CLI verb gives for the same failure, as the native server's DoorOutcomes. Additive: a failure of a
 // tool with a row carries structuredContent.exit_code; reply and the launch tools have no row yet.
-const SESSION_CODES = { arguments: 2, refusedBeforeSend: 1, refused: 1, hostError: 1, unavailable: 1, failed: 1 };
-const FLEET_CODES = { arguments: 2, refusedBeforeSend: 5, refused: 5, hostError: 6, unavailable: 6, failed: 6 };
+const SESSION_CODES = { arguments: 2, refusedBeforeSend: 1, refused: 1, hostError: 1, hostErrorBeforeSend: 1, unavailable: 1, failed: 1 };
+const FLEET_CODES = { arguments: 2, refusedBeforeSend: 5, refused: 5, hostError: 6, hostErrorBeforeSend: 6, unavailable: 6, failed: 6 };
 const EXIT_CODES = { list_agent_sessions: SESSION_CODES, read_agent_session: SESSION_CODES, read_agent_usage: SESSION_CODES, get_launch_options: FLEET_CODES };
 const outcome = (error, stage) => stage === 'validating' ? 'arguments'
-  : error?.kind === 'refused' ? (stage !== 'sent' ? 'refusedBeforeSend' : error.operational ? 'hostError' : 'refused')
+  // #9114: operational is checked first: a host error before sending (agent.hello failed) is not a refusal.
+  : error?.kind === 'refused' ? (error.operational ? (stage !== 'sent' ? 'hostErrorBeforeSend' : 'hostError') : stage !== 'sent' ? 'refusedBeforeSend' : 'refused')
   : error?.kind === 'unavailable' ? 'unavailable' : 'failed';
 
 const allowed = (conn, name) => new Set(conn.hello?.capabilities ?? []).has(NEEDS[name]) && (Boolean(conn.principal) || UNATTRIBUTED_OK.has(name));

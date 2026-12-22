@@ -517,4 +517,11 @@ test('a failure keeps the kind the CLI reports: operational host error and rejec
     codes.push(r.structuredContent?.exit_code);
   }
   assert.deepEqual(codes, [5, 1]);
+  const failing = await fakeHost({ hello: () => ({ capabilities: ['sessions.read', 'sessions.launch'] }),
+    'agent.hello': () => { throw new Error('registry-get: disk'); } });
+  t.after(() => failing.close());
+  const down = await clientFor(failing);
+  t.after(() => down.connection.close());
+  const failed = await down.client.callTool({ name: 'get_launch_options', arguments: {} });
+  assert.equal(failed.structuredContent?.exit_code, 6); // an operational agent.hello failure is a host error before send, as the CLI
 });

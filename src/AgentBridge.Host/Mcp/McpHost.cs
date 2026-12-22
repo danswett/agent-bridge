@@ -115,7 +115,7 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
         catch (Exception e) when (e is IOException or TimeoutException or HostErrorException)
         {
             await channel.DisposeAsync();
-            throw e is HostErrorException ? new McpToolException(Scrub(e.Message, token), McpFailure.Refused) : Unreachable();
+            throw e is HostErrorException ? McpToolException.FromHost(Scrub(e.Message, token)) : Unreachable();
         }
         catch
         {
