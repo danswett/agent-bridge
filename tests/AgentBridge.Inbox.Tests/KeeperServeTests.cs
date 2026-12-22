@@ -33,6 +33,8 @@ public sealed class KeeperServeTests
     Func<CancellationToken, Task> negotiation = _ => Task.CompletedTask;
     bool endExits = true;
 
+    Func<int, int>? runtimeExited;
+
     Task<int> Serve(string? session = Session, string? refused = null, bool drainable = true, CancellationToken ct = default) => KeeperServe.RunAsync(
         ct => { lock (steps) { steps.Add("negotiate"); } return negotiation(ct); },
         () => session,
@@ -41,7 +43,7 @@ public sealed class KeeperServeTests
         s => { steps.Add($"drain {s}"); return drainable ? Drain() : null; },
         events.Reader,
         () => { lock (steps) { steps.Add("end"); } if (endExits) { exited.TrySetResult(0); } return Task.CompletedTask; },
-        ct, e => { lock (failures) { failures.Add(e); } });
+        ct, e => { lock (failures) { failures.Add(e); } }, runtimeExited);
 
     // Self-review: the host's end is heard while a pass waits on the runtime (here the start's first drain never finishes).
     [Fact]
@@ -66,6 +68,20 @@ public sealed class KeeperServeTests
 
         Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Equal(["negotiate", "end"], steps);
+    }
+
+    // Quality on #7642: the runtime exiting by itself is the caller's to name (a resume never loaded exits 9); the host's end is not.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Only_the_runtimes_own_exit_is_given_to_the_caller(bool byItself)
+    {
+        negotiation = ct => Task.Delay(Timeout.Infinite, ct);
+        runtimeExited = code => code + 100;
+        var serving = Serve();
+        if (byItself) { exited.TrySetResult(3); } else { await events.Writer.WriteAsync(KeeperServe.End); }
+
+        Assert.Equal(byItself ? 103 : 0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
     // Self-review round 3: a failed start is reported once, however many wakes are waiting on it, and no wake drains.
@@ -161,6 +177,23 @@ public sealed class KeeperServeTests
             new(4, "turn-end:end_turn", op, "t1", null, AgentBridge.Inbox.Contract.ReceiptState.Processed)), wakes.Writer, default);
         wakes.Writer.Complete();
         Assert.Equal([KeeperServe.Wake, KeeperServe.Wake], await wakes.Reader.ReadAllAsync().ToListAsync());
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
+    // keeper.attention (#7646 PR 2): the adapter's faults reach the host as fixed codes, never the agent's text, and recovery clears them.
+    [Fact]
+    public async Task Runtime_faults_are_raised_as_fixed_codes_and_recovery_clears_them()
+    {
+        var raised = new List<string?>();
+        await KeeperServe.RaiseFaultsAsync(Events(
+            new(1, "fault:prompt-failed", null, null, null, null),
+            new(2, "turn-start", Guid.NewGuid(), "t1", null, AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted),
+            new(3, "fault:prompt-stalled", null, null, null, null),
+            new(4, "fault:something-else", null, null, null, null),
+            new(5, "recovered", null, null, null, null)), (code, _) => { raised.Add(code); return Task.CompletedTask; }, default);
+        Assert.Equal(["acp-prompt-failed", "acp-prompt-stalled", null], raised);
 
         static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
         { foreach (var e in all) { await Task.Yield(); yield return e; } }

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.IO.Compression;
 using AgentBridge.App.Core;
 using Xunit;
@@ -14,8 +15,28 @@ public sealed partial class SlotPreparationTests
     [InlineData("COM\u00b3.ext")]
     [InlineData("AGENTB~1.EXE")]
     [InlineData("ASSETS~12/resource.dat")]
-    public void Console_devices_and_short_name_aliases_are_not_safe_payload_paths(string name) =>
-        Assert.False(SlotPayloadRules.SafeRelative("lib/app/" + name));
+    public void Console_devices_and_short_name_aliases_are_not_safe_payload_paths(string name)
+    {
+        MakePackage(extra: "lib/app/" + name);
+        var failure = Assert.Throws<InvalidDataException>(ReadPayload);
+        Assert.Contains("unsafe archive entry", failure.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("conin$")]
+    [InlineData("conin$.txt")]
+    public void Console_devices_are_refused_under_the_Turkish_culture(string name)
+    {
+        MakePackage(extra: "lib/app/" + name);
+        var previous = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("tr-TR");
+            var failure = Assert.Throws<InvalidDataException>(ReadPayload);
+            Assert.Contains("unsafe archive entry", failure.Message, StringComparison.Ordinal);
+        }
+        finally { CultureInfo.CurrentCulture = previous; }
+    }
 
     [Theory]
     [InlineData("entries")]
@@ -43,7 +64,8 @@ public sealed partial class SlotPreparationTests
             }
             File.WriteAllBytes(Package, bytes);
         }
-        Assert.Throws<InvalidDataException>(ReadPayload);
+        var failure = Assert.Throws<InvalidDataException>(ReadPayload);
+        Assert.Contains("Slot archive exceeds", failure.Message, StringComparison.Ordinal);
         Assert.False(Directory.Exists(Root));
     }
 
