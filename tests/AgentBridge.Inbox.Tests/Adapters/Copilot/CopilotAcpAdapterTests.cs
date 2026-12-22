@@ -33,6 +33,7 @@ public sealed class CopilotAcpAdapterTests
         public void Reply(JsonElement request, string result) => Say($$"""{"jsonrpc":"2.0","id":{{request.GetProperty("id").GetInt64()}},"result":""" + result + "}");
         public void Update(string kind) => Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"KIND","content":{"type":"text","text":"ok"}}}}""".Replace("KIND", kind));
         public void Close() => toClient.Writer.Complete();
+        public int Pending => toClient.Reader.Count;
     }
     readonly FakeAgent agent = new();
     CopilotAcpAdapter adapter;
@@ -40,12 +41,12 @@ public sealed class CopilotAcpAdapterTests
     static Envelope Env(string text, Guid? op = null, int pad = 0, MessageClass cls = MessageClass.Normal) => Encoding.UTF8.GetBytes(text + new string('x', pad)) is var bytes ? Envelope.Create(new(1, op ?? Guid.NewGuid(), "acct",
         new("ls", AddressMode.SuccessorAllowed, null), Guid.Empty, 1, 1, Verb.Append, cls, Schedule.NextTurn, null, null, null, "text/plain", bytes.Length,
         Convert.ToHexString(SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "corr", null, null), new(OriginKind.Person, "pc", null)) : null!;
-    async Task<Negotiation> Ready(string capabilities = """{"loadSession":true}""")
+    async Task<Negotiation> Ready(string capabilities = """{"loadSession":true}""", string meta = "{}")
     {
         var negotiate = adapter.NegotiateAsync(default);
         var init = await agent.Next();
         Assert.Equal(("initialize", 1), (init.GetProperty("method").GetString(), init.GetProperty("params").GetProperty("protocolVersion").GetInt32()));
-        agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":""" + capabilities + ""","authMethods":[]}""");
+        agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":""" + capabilities + ""","authMethods":[],"_meta":""" + meta + "}");
         var (session, p) = await agent.Next() is var s ? (s, s.GetProperty("params")) : default;
         Assert.Equal(("session/new", @"C:\work", 0), (session.GetProperty("method").GetString(), p.GetProperty("cwd").GetString(), p.GetProperty("mcpServers").GetArrayLength()));
         agent.Reply(session, """{"sessionId":"sess_1"}""");
@@ -84,6 +85,109 @@ public sealed class CopilotAcpAdapterTests
         for (var i = 0; i < 200 && adapter.Config!.Value[0].GetProperty("id").GetString() != "mode"; i++) { await Task.Delay(10); }
         Assert.Equal(Plan, adapter.Config!.Value[0].GetProperty("currentValue").GetString());
         Assert.True(await agent.Silent());
+    }
+
+    // Holds negotiation's continuations until opened, so the reader can handle a line read after an answer but before negotiation goes on.
+    sealed class HeldContext : SynchronizationContext
+    {
+        public readonly ManualResetEventSlim Open = new(true);
+        public override void Post(SendOrPostCallback d, object? state) => ThreadPool.QueueUserWorkItem(_ =>
+        {
+            Open.Wait(HangGuard);
+            SetSynchronizationContext(this);
+            d(state);
+        });
+    }
+    Task<Negotiation> HeldNegotiation(HeldContext held)
+    {
+        var previous = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(held);
+        try { return adapter.NegotiateAsync(default); }
+        finally { SynchronizationContext.SetSynchronizationContext(previous); }
+    }
+    async Task Handled()
+    {
+        for (var i = 0; i < 200 && agent.Pending > 0; i++) { await Task.Delay(5); }
+        await Task.Delay(100);
+    }
+    static string ConfigUpdate(string option) =>
+        """{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"config_option_update","configOptions":[""" + option + "]}}}";
+
+    // #8308 thread: a config_option_update read right after session/new answers, before negotiation's continuation runs, is newer than the
+    // answer and is kept rather than dropped.
+    [Fact]
+    public async Task A_config_update_read_before_negotiation_resumes_after_session_new_is_kept()
+    {
+        var held = new HeldContext();
+        var negotiate = HeldNegotiation(held);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
+        var session = await agent.Next();
+        held.Open.Reset();
+        agent.Reply(session, """{"sessionId":"sess_1",""" + Configs(Option("mode", Agent, Agent, Plan))[1..]);
+        agent.Say(ConfigUpdate(Option("mode", Plan, Agent, Plan)));
+        await Handled();
+        held.Open.Set();
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Equal(Plan, adapter.Config!.Value[0].GetProperty("currentValue").GetString());
+    }
+
+    // A load replays the session's updates before it answers: those are superseded by the answer.
+    [Fact]
+    public async Task A_loaded_sessions_replayed_config_is_superseded_by_its_answer()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", resume: "sess_1");
+        var held = new HeldContext();
+        var negotiate = HeldNegotiation(held);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+        var load = await agent.Next();
+        held.Open.Reset();
+        agent.Say(ConfigUpdate(Option("model", "haiku", "haiku", "sonnet", "opus")));
+        agent.Reply(load, Configs(Option("model", "sonnet", "haiku", "sonnet", "opus")));
+        await Handled();
+        held.Open.Set();
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Equal("sonnet", adapter.Config!.Value[0].GetProperty("currentValue").GetString());
+    }
+
+    // One read after the load's answer but before negotiation goes on is newer than the answer, and is kept.
+    [Fact]
+    public async Task A_config_update_read_after_a_loads_answer_but_before_negotiation_resumes_is_kept()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", resume: "sess_1");
+        var held = new HeldContext();
+        var negotiate = HeldNegotiation(held);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+        var load = await agent.Next();
+        held.Open.Reset();
+        agent.Say(ConfigUpdate(Option("model", "haiku", "haiku", "sonnet", "opus")));
+        agent.Reply(load, Configs(Option("model", "sonnet", "haiku", "sonnet", "opus")));
+        agent.Say(ConfigUpdate(Option("model", "opus", "haiku", "sonnet", "opus")));
+        await Handled();
+        held.Open.Set();
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Equal("opus", adapter.Config!.Value[0].GetProperty("currentValue").GetString());
+    }
+
+    // #8308 P2: a config_option_update read after a set's answer but before its continuation runs is newer than that answer; the next option is
+    // checked against it, and the answer does not overwrite it.
+    [Fact]
+    public async Task A_config_update_read_after_a_sets_answer_but_before_negotiation_resumes_is_kept()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work") { Options = new("opus", "high", null, null) };
+        var held = new HeldContext();
+        var negotiate = HeldNegotiation(held);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1",""" + Configs(Option("model", "sonnet", "sonnet", "opus"))[1..]);
+        var set = await Set("model", "opus");
+        held.Open.Reset();
+        agent.Reply(set, Configs(Option("model", "opus", "sonnet", "opus")));
+        agent.Say(ConfigUpdate(Option("model", "opus", "sonnet", "opus") + "," + Option("reasoning_effort", "medium", "medium", "high")));
+        await Handled();
+        held.Open.Set();
+        agent.Reply(await Set("reasoning_effort", "high"), Configs(Option("model", "opus", "sonnet", "opus"), Option("reasoning_effort", "high", "medium", "high")));
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Empty(adapter.ConfigRefusals);
+        Assert.Equal("high", adapter.Config!.Value[1].GetProperty("currentValue").GetString());
     }
 
     // A loaded session gets them too. A value the runtime refuses is recorded once and never retried; a mode is matched by its name; an option
@@ -261,7 +365,7 @@ public sealed class CopilotAcpAdapterTests
         Assert.True(await agent.Silent());
     }
     [Fact]
-    public async Task Sends_while_a_turn_runs_are_held_never_refused_or_typed_then_submitted_in_fifo_order()
+    public async Task Sends_while_a_turn_runs_are_held_never_refused_or_typed_then_submitted_urgent_first_then_in_fifo_order()
     {
         await Ready();
         agent.Update("available_commands_update");
@@ -276,15 +380,375 @@ public sealed class CopilotAcpAdapterTests
         // And the keeper's report to its host counts the urgent one (KeeperTurnReport).
         Assert.Equal(("acp-turn-1", 2, 1), adapter.TurnReport is { } t1 ? (t1.Turn, t1.Held, t1.Urgent) : default);
         agent.Reply(first, """{"stopReason":"end_turn"}""");
-        var next = await Prompted("second");
-        Assert.Equal(Outcome.Admitted, (await second.WaitAsync(HangGuard)).Outcome);
-        Assert.Equal(("acp-turn-2", 1), adapter.Running is { } r2 ? (r2.Turn, r2.Held) : default);
-        Assert.Equal(1, adapter.TurnReport?.Urgent);
-        Assert.True(await agent.Silent() && !third.IsCompleted);
-        agent.Reply(next, """{"stopReason":"max_tokens"}""");
-        await Prompted("third");
+        // Urgent mail goes ahead of normal mail held before it (#8088 GlsQn).
+        var next = await Prompted("third");
         Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await third.WaitAsync(HangGuard) is var r ? (r.Outcome, r.State) : default);
+        Assert.Equal(("acp-turn-2", 1), adapter.Running is { } r2 ? (r2.Turn, r2.Held) : default);
+        Assert.Equal(0, adapter.TurnReport?.Urgent);
+        Assert.True(await agent.Silent() && !second.IsCompleted);
+        agent.Reply(next, """{"stopReason":"max_tokens"}""");
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await second.WaitAsync(HangGuard)).Outcome);
         Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn", "turn-start", "turn-end:max_tokens", "turn-start"], await Events(6));
+    }
+    static Envelope Urgent(string text, OriginKind from = OriginKind.Agent) => Env(text) is var e
+        ? Envelope.Create(e.Fields with { Class = MessageClass.Urgent }, new(from, "pc", from == OriginKind.Agent ? "peer" : null)) : null!;
+    const string Steering = """{"steering":{"supported":true}}""";
+    // Urgent mail during a turn goes into it with _session/steering when the agent advertises steering: provider-admitted on that turn, never
+    // cancelling it and never claimed ingested. promptRequired (the turn just ended) or an error answer sends it the usual way, as the next prompt.
+    [Theory]
+    [InlineData("injected")]
+    [InlineData("promptRequired")]
+    [InlineData("error")]
+    public async Task Urgent_mail_during_a_turn_is_steered_into_it_and_otherwise_becomes_the_next_prompt(string answer)
+    {
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var urgent = Urgent("now");
+        var sent = adapter.SendAsync(urgent, default);
+        var (steer, p) = await agent.Next() is var m ? (m, m.GetProperty("params")) : default;
+        Assert.Equal(("_session/steering", "sess_1", "now", "promptRequired"), (steer.GetProperty("method").GetString(), p.GetProperty("sessionId").GetString(),
+            p.GetProperty("prompt")[0].GetProperty("text").GetString(), p.GetProperty("_meta").GetProperty("steering").GetProperty("idleBehavior").GetString()));
+        if (answer == "error") { agent.Say("""{"jsonrpc":"2.0","id":ID,"error":{"code":-32601,"message":"no"}}""".Replace("ID", steer.GetProperty("id").GetInt64().ToString())); }
+        else { agent.Reply(steer, $$"""{"outcome":"{{answer}}"}"""); }
+        if (answer == "injected")
+        {
+            Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await sent.WaitAsync(HangGuard) is var r ? (r.Outcome, r.State) : default);
+            Assert.Equal(r.NativeId, (await adapter.NegotiateAsync(default)).Snapshot.TurnId);
+            agent.Reply(first, """{"stopReason":"end_turn"}""");
+            Assert.Equal<string>(["negotiated", "turn-start", "steered", "turn-end:end_turn"], await Events(4));
+            Assert.Equal(S.ProviderAdmitted, (await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default)).State);
+            Assert.True(await agent.Silent());
+            await adapter.SendAsync(Env("second"), default);
+            var second = await Prompted("second");
+            var again = adapter.SendAsync(Urgent("again"), default); // within a minute of the last steer: waits for the next prompt
+            Assert.True(await agent.Silent() && !again.IsCompleted);
+            var owner = adapter.SendAsync(Urgent("owner", OriginKind.Person), default); // the owner's mail is never limited
+            var steered = await agent.Next();
+            Assert.Equal(("_session/steering", "owner"), (steered.GetProperty("method").GetString(),
+                steered.GetProperty("params").GetProperty("prompt")[0].GetProperty("text").GetString()));
+            agent.Reply(steered, """{"outcome":"injected"}""");
+            Assert.Equal(Outcome.Admitted, (await owner.WaitAsync(HangGuard)).Outcome);
+            Assert.True(await agent.Silent() && !again.IsCompleted);
+            agent.Reply(second, """{"stopReason":"end_turn"}""");
+            await Prompted("again");
+            return;
+        }
+        Assert.True(await agent.Silent() && !sent.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("now");
+        Assert.Equal(Outcome.Admitted, (await sent.WaitAsync(HangGuard)).Outcome);
+    }
+    // Without the agent's steering advertisement, or with no turn running, urgent mail is a prompt like any other.
+    [Fact]
+    public async Task Urgent_mail_is_never_steered_unless_advertised_and_a_turn_runs()
+    {
+        await Ready();
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var held = adapter.SendAsync(Urgent("held"), default);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        agent.Reply(await Prompted("held"), """{"stopReason":"end_turn"}""");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal(Outcome.Admitted, (await adapter.SendAsync(Urgent("idle"), default).WaitAsync(HangGuard)).Outcome);
+        await Prompted("idle");
+    }
+    sealed class Ticks : TimeProvider
+    {
+        public long Now;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref Now);
+        public void Add(TimeSpan by) => Interlocked.Add(ref Now, by.Ticks);
+    }
+    async Task<JsonElement> Steered(string text, string answer = "injected")
+    {
+        var steer = await agent.Next();
+        Assert.Equal(("_session/steering", text), (steer.GetProperty("method").GetString(), steer.GetProperty("params").GetProperty("prompt")[0].GetProperty("text").GetString()));
+        agent.Reply(steer, $$"""{"outcome":"{{answer}}"}""");
+        return steer;
+    }
+    // Nothing waits on a turn held open by background agents: an agent's urgent mail limited inside the minute is steered once the minute is
+    // up, and normal mail once held HoldBound, each at most one a minute. A steer not injected is never tried again: it goes as the next prompt.
+    [Fact]
+    public async Task Held_mail_is_steered_into_a_running_turn_when_due_at_most_one_a_minute()
+    {
+        var time = new Ticks();
+        adapter = new(new AcpClient(agent), @"C:\work", wait: clock.Wait, time: time);
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var a = adapter.SendAsync(Urgent("a"), default);
+        await Steered("a");
+        Assert.Equal(Outcome.Admitted, (await a.WaitAsync(HangGuard)).Outcome);
+        var b = adapter.SendAsync(Urgent("b"), default);
+        var minute = await clock.Pending(CopilotAcpAdapter.SteerEvery);
+        Assert.True(await agent.Silent() && !b.IsCompleted);
+        time.Add(CopilotAcpAdapter.SteerEvery);
+        minute.SetResult();
+        await Steered("b");
+        Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await b.WaitAsync(HangGuard) is var r ? (r.Outcome, r.State) : default);
+        var c = adapter.SendAsync(Env("c"), default);
+        var bound = await clock.Pending(CopilotAcpAdapter.HoldBound);
+        Assert.True(await agent.Silent() && !c.IsCompleted);
+        time.Add(CopilotAcpAdapter.HoldBound);
+        _ = adapter.SendAsync(Env("d"), default); // held after c: c's failed steer keeps c ahead of it (#8134 GrDJr)
+        bound.SetResult();
+        await Steered("c", "promptRequired");
+        Assert.True(await agent.Silent() && !c.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("c");
+        Assert.Equal(Outcome.Admitted, (await c.WaitAsync(HangGuard)).Outcome);
+    }
+    // A turn the runtime started itself is a steering target too: held mail never waits on its idle, even once held HoldBound.
+    [Fact]
+    public async Task Held_mail_is_steered_into_a_turn_the_runtime_started()
+    {
+        var time = new Ticks();
+        adapter = new(new AcpClient(agent), @"C:\work", wait: clock.Wait, time: time);
+        await Ready(meta: Steering);
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start").AsTask().WaitAsync(HangGuard);
+        _ = adapter.SendAsync(Urgent("/compact", OriginKind.Person), default); // a slash command is never steered: it waits for idle (#8134 GquGM)
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        await Steered("now");
+        Assert.Equal((Outcome.Admitted, "acp-run-1"), await urgent.WaitAsync(HangGuard) is var u ? (u.Outcome, u.NativeId) : default);
+        var c = adapter.SendAsync(Env("c"), default);
+        var bound = await clock.Pending(CopilotAcpAdapter.HoldBound);
+        Assert.True(await agent.Silent() && !c.IsCompleted);
+        time.Add(CopilotAcpAdapter.HoldBound);
+        bound.SetResult();
+        await Steered("c");
+        Assert.Equal((Outcome.Admitted, "acp-run-1"), await c.WaitAsync(HangGuard) is var r ? (r.Outcome, r.NativeId) : default);
+        Runtime("assistant.idle");
+        agent.Reply(await Prompted("/compact"), """{"stopReason":"end_turn"}""");
+        await adapter.SendAsync(Env("next"), default);
+        await Prompted("next");
+    }
+    // Q12 on #8134: a runtime turn that ends and is succeeded before the steer is written is never steered (the mail goes as the next prompt);
+    // one succeeded after it is written leaves the steer unknown, never credited to the old turn.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [InlineData(null)] // #8134 GquGS: answered as the transport closes, never settled by that close
+    public async Task A_steer_is_never_credited_to_a_runtime_turn_that_was_succeeded(bool? beforeWrite)
+    {
+        // Closed as the steer's answer is taken, before the adapter acts on it (cancelling its answer bound runs this inline).
+        if (beforeWrite is null) { adapter = new(new AcpClient(agent), @"C:\work", wait: (d, ct) => { if (d == CopilotAcpAdapter.SteerAnswerWithin) { ct.Register(() => { agent.Close(); SpinWait.SpinUntil(() => adapter.Running is null, HangGuard); }); } return Task.Delay(d, ct); }); }
+        await Ready(meta: Steering);
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start").AsTask().WaitAsync(HangGuard);
+        void Succeed() { Runtime("assistant.idle"); Runtime("assistant.turn_start", """{"turnId":"1"}"""); Assert.True(SpinWait.SpinUntil(() => adapter.Running?.Turn == "acp-run-2", HangGuard)); }
+        if (beforeWrite == true) { adapter.BeforeWrite = _ => { adapter.BeforeWrite = null; Succeed(); return true; }; }
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        if (beforeWrite == true)
+        {
+            Assert.True(await agent.Silent());
+            Runtime("assistant.idle");
+            agent.Reply(await Prompted("now"), """{"stopReason":"end_turn"}""");
+            Assert.Equal((Outcome.Admitted, "acp-turn-1"), await urgent.WaitAsync(HangGuard) is var p ? (p.Outcome, p.NativeId) : default);
+            return;
+        }
+        var steer = await agent.Next();
+        if (beforeWrite == false) { Succeed(); }
+        agent.Reply(steer, """{"outcome":"injected"}""");
+        Assert.Equal(Outcome.Unknown, (await urgent.WaitAsync(HangGuard)).Outcome);
+    }
+    // Quiesce pauses steering as it pauses prompts: mail due while quiesced keeps custody and is steered once resumed.
+    [Fact]
+    public async Task Nothing_is_steered_while_quiesced_and_held_mail_goes_on_resume()
+    {
+        var time = new Ticks();
+        adapter = new(new AcpClient(agent), @"C:\work", wait: clock.Wait, time: time);
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var c = adapter.SendAsync(Env("c"), default);
+        var bound = await clock.Pending(CopilotAcpAdapter.HoldBound);
+        await adapter.QuiesceAsync(default);
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        time.Add(CopilotAcpAdapter.HoldBound);
+        bound.SetResult();
+        Assert.True(await agent.Silent() && !c.IsCompleted && !urgent.IsCompleted);
+        await adapter.ResumeAsync(adapter.RuntimeEpoch, default);
+        await Steered("now");
+        await Steered("c");
+        Assert.Equal(Outcome.Admitted, (await c.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+    }
+    // One steer is out at a time, so the first chosen (urgent before held) is the first written: a second waits for the first's answer.
+    [Fact]
+    public async Task A_second_steer_waits_for_the_first_steers_answer()
+    {
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var a = adapter.SendAsync(Urgent("a", OriginKind.Person), default);
+        var steer = await agent.Next();
+        Assert.Equal("a", steer.GetProperty("params").GetProperty("prompt")[0].GetProperty("text").GetString());
+        var b = adapter.SendAsync(Urgent("b", OriginKind.Person), default);
+        Assert.True(await agent.Silent() && !b.IsCompleted);
+        agent.Reply(steer, """{"outcome":"injected"}""");
+        Assert.Equal(Outcome.Admitted, (await a.WaitAsync(HangGuard)).Outcome);
+        await Steered("b");
+        Assert.Equal(Outcome.Admitted, (await b.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+    }
+    // Q16 #8134 P1: a steer never answered holds the one-steer guard only SteerAnswerWithin. It is then left reconciling, never sent again, and
+    // later urgent and held mail goes on; its late answer changes nothing.
+    [Fact]
+    public async Task A_steer_never_answered_releases_the_guard_after_its_bound_and_is_never_sent_again()
+    {
+        Clocked();
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var a = Urgent("a", OriginKind.Person);
+        var sentA = adapter.SendAsync(a, default);
+        var lostSteer = await agent.Next();
+        var b = adapter.SendAsync(Urgent("b", OriginKind.Person), default);
+        var held = adapter.SendAsync(Env("held"), default);
+        Assert.True(await agent.Silent() && !sentA.IsCompleted && !b.IsCompleted);
+        (await clock.Pending(CopilotAcpAdapter.SteerAnswerWithin)).SetResult();
+        Assert.Equal((Outcome.Unknown, "outcome-unknown:steer-unanswered"), await sentA.WaitAsync(HangGuard) is var r ? (r.Outcome, r.Reason) : default);
+        await Steered("b");
+        Assert.Equal(Outcome.Admitted, (await b.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(lostSteer, """{"outcome":"promptRequired"}""");
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("held");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.True(await agent.Silent());
+        Assert.Equal((Outcome.Unknown, "reconciling"), await adapter.QueryOutcomeAsync(a.Fields.OperationId, default) is var q ? (q.Outcome, q.Reason) : default);
+    }
+    // R10 P1: a turn whose prompt response was unreadable is lost (it stays current, never ended), so nothing is steered into it: no urgent
+    // mail, and no steer timer re-arming for held mail against a target that will never settle it.
+    [Fact]
+    public async Task Nothing_is_steered_into_a_lost_turn()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", wait: clock.Wait, time: new Ticks());
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        agent.Reply(await Prompted("first"), """{"unexpected":true}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "unknown"], await Events(3));
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        var normal = adapter.SendAsync(Env("later"), default);
+        Assert.True(await agent.Silent() && !urgent.IsCompleted && !normal.IsCompleted);
+        await Assert.ThrowsAsync<TimeoutException>(() => clock.Pending(CopilotAcpAdapter.HoldBound).WaitAsync(TimeSpan.FromMilliseconds(200)));
+    }
+    // R10 P3: mail cancelled while its steer is being answered is withdrawn when the steer is not taken, never sent later as a prompt.
+    [Theory]
+    [InlineData("promptRequired")]
+    [InlineData("error")]
+    public async Task A_steer_not_taken_after_its_mail_was_cancelled_is_withdrawn_never_prompted(string answer)
+    {
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        using var cts = new CancellationTokenSource();
+        var sent = adapter.SendAsync(Urgent("now"), cts.Token);
+        var steer = await agent.Next();
+        Assert.Equal("_session/steering", steer.GetProperty("method").GetString());
+        cts.Cancel();
+        if (answer == "error") { agent.Say("""{"jsonrpc":"2.0","id":ID,"error":{"code":-32601,"message":"no"}}""".Replace("ID", steer.GetProperty("id").GetInt64().ToString())); }
+        else { agent.Reply(steer, """{"outcome":"promptRequired"}"""); }
+        Assert.Equal((Outcome.Refused, "withdrawn-before-prompt", true), await sent.WaitAsync(HangGuard) is var r ? (r.Outcome, r.Reason, r.ProvenNoEffect) : default);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        Assert.True(await agent.Silent());
+        // Not cancelled, a steer not taken goes back to the FIFO with its withdrawal armed again: a cancel then still withdraws it.
+        await adapter.SendAsync(Env("second"), default);
+        var second = await Prompted("second");
+        using var later = new CancellationTokenSource();
+        var again = adapter.SendAsync(Urgent("again", OriginKind.Person), later.Token);
+        agent.Reply(await agent.Next(), """{"outcome":"promptRequired"}""");
+        Assert.True(await agent.Silent() && !again.IsCompleted);
+        later.Cancel();
+        Assert.Equal((Outcome.Refused, "withdrawn-before-prompt"), await again.WaitAsync(HangGuard) is var w ? (w.Outcome, w.Reason) : default);
+        agent.Reply(second, """{"stopReason":"end_turn"}""");
+        Assert.True(await agent.Silent());
+    }
+    // Q2 #8088 P1: a steer is a write like a prompt. The keeper's mark (single-shot, as the journal's is) is asked before its first byte; a steer
+    // it will not mark is refused unsent, and one that falls back to a prompt (promptRequired) was marked already, so it is not asked again.
+    [Fact]
+    public async Task A_steer_is_written_only_after_its_mark_and_its_prompt_fallback_keeps_that_mark()
+    {
+        await Ready(meta: Steering);
+        var (refused, marks) = (Urgent("refused", OriginKind.Person), new Dictionary<Guid, int>());
+        adapter.BeforeWrite = id => { lock (marks) { marks[id] = marks.GetValueOrDefault(id) + 1; return marks[id] == 1 && id != refused.Fields.OperationId; } };
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        Assert.Equal(new AdapterResult(Outcome.Refused, Reason: "acp:unmarked-before-write", ProvenNoEffect: true),
+            await adapter.SendAsync(refused, default).WaitAsync(HangGuard));
+        Assert.True(await agent.Silent());
+        var now = Urgent("now", OriginKind.Person);
+        var sent = adapter.SendAsync(now, default);
+        var steer = await agent.Next();
+        Assert.Equal("_session/steering", steer.GetProperty("method").GetString());
+        agent.Reply(steer, """{"outcome":"promptRequired"}""");
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("now");
+        Assert.Equal(Outcome.Admitted, (await sent.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal(1, marks[now.Fields.OperationId]);
+    }
+    // Q2 #8088 P1: only promptRequired or a JSON-RPC error proves a steer was not taken. Any other answer may have injected it, so it stays
+    // reconciling and is never sent again as a prompt.
+    [Theory]
+    [InlineData("""{"result":{"outcome":"queued"}}""")]
+    [InlineData("""{"result":{}}""")]
+    [InlineData("""{"result":{"outcome":7}}""")]
+    [InlineData("""{"result":{"outcome":"injected"},"error":{"code":-32601,"message":"no"}}""")] // #8088 Gq9iZ: both is malformed, not an error
+    public async Task An_unrecognised_steer_answer_leaves_it_reconciling_and_never_sends_it_again(string answer)
+    {
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var urgent = Urgent("now", OriginKind.Person);
+        var sent = adapter.SendAsync(urgent, default);
+        agent.Say($$"""{"jsonrpc":"2.0","id":{{(await agent.Next()).GetProperty("id").GetInt64()}},{{answer[1..^1]}}}""");
+        Assert.Equal(Outcome.Unknown, (await sent.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        Assert.True(await agent.Silent());
+        Assert.Equal((Outcome.Unknown, "reconciling"), await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default) is var q ? (q.Outcome, q.Reason) : default);
+    }
+    // #8088 GlsQn/GqoiO: urgent mail not steered (no steering, or a steer the agent declined) is held ahead of normal mail, and no prompt starts
+    // while a steer is out, so a steer meant for a turn that just ended is never injected into the next one.
+    [Theory]
+    [InlineData("{}")]
+    [InlineData(Steering)]
+    public async Task Urgent_mail_not_steered_goes_before_held_mail_and_no_prompt_starts_while_a_steer_is_out(string meta)
+    {
+        await Ready(meta: meta);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var normal = adapter.SendAsync(Env("normal"), default);
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        var steer = meta == Steering ? await agent.Next() : default;
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        if (meta == Steering)
+        {
+            Assert.True(await agent.Silent() && !normal.IsCompleted);
+            agent.Reply(steer, """{"outcome":"promptRequired"}""");
+        }
+        agent.Reply(await Prompted("now"), """{"stopReason":"end_turn"}""");
+        await Prompted("normal");
+        Assert.Equal(Outcome.Admitted, (await urgent.WaitAsync(HangGuard)).Outcome);
+    }
+    // Q2 #8088 P1: a steered message is settled when its turn ends: still provider-admitted (never claimed ingested), and reported settled.
+    [Fact]
+    public async Task A_steered_message_is_reported_settled_once_its_turn_ends()
+    {
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var urgent = Urgent("now", OriginKind.Person);
+        var sent = adapter.SendAsync(urgent, default);
+        agent.Reply(await agent.Next(), """{"outcome":"injected"}""");
+        await sent.WaitAsync(HangGuard);
+        Assert.Null((await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default)).Reason);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Events(4);
+        Assert.Equal((Outcome.Evidence, S.ProviderAdmitted, AgentBridge.Inbox.Host.InboxHost.SteerSettled),
+            await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default) is var q ? (q.Outcome, q.State, q.Reason) : default);
     }
     // #7800: one line on the runtime's stdout that was not a message ended the reader, and every later prompt read as transport-closed.
     [Theory]
@@ -313,6 +777,27 @@ public sealed class CopilotAcpAdapterTests
         agent.Close();
         Assert.Equal((Outcome.Refused, true, "acp:transport-closed"), await held.WaitAsync(HangGuard) is var h ? (h.Outcome, h.ProvenNoEffect, h.Reason) : default);
         Assert.Equal((Outcome.Unknown, S.ProviderAdmitted), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State) : default);
+    }
+    // #8397: the keeper's mark is asked before a prompt's first byte, never after. A prompt it will not mark is not written and is refused as
+    // never sent (the keeper journals it not-submitted), and the session takes its next prompt.
+    [Fact]
+    public async Task A_prompt_is_written_only_after_its_mark_and_an_unmarked_one_is_refused_unsent()
+    {
+        await Ready();
+        var order = new List<string>();
+        adapter.BeforeWrite = _ => { order.Add("mark"); return true; };
+        agent.OnPrompt = () => order.Add("write");
+        await adapter.SendAsync(Env("one"), default);
+        var prompt = await Prompted("one");
+        Assert.Equal<string>(["mark", "write"], order);
+        adapter.BeforeWrite = _ => false;
+        var held = adapter.SendAsync(Env("two"), default);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal(new AdapterResult(Outcome.Refused, Reason: "acp:unmarked-before-write", ProvenNoEffect: true), await held.WaitAsync(HangGuard));
+        Assert.True(await agent.Silent());
+        adapter.BeforeWrite = null;
+        _ = adapter.SendAsync(Env("three"), default);
+        await Prompted("three");
     }
     [Fact]
     public async Task Cancel_sends_session_cancel_and_a_cancelled_stop_stays_cancel_unknown_and_replays()
@@ -899,6 +1384,88 @@ public sealed class CopilotAcpAdapterTests
         var lines = await log.Reader.ReadAllAsync().Take(5).ToListAsync().AsTask().WaitAsync(HangGuard);
         Assert.Equal<string>(["keeper: acp-prompt-error: the prompt goes again after a backoff (acp-turn-1)", "keeper: acp-prompt-error: the prompt goes again after a backoff (acp-turn-1)",
             "keeper: acp-prompt-failed: prompts keep failing (acp-turn-1)", "keeper: acp-prompt-error: the prompt goes again after a backoff (acp-turn-1)", "keeper: acp-recovered (-)"], lines);
+        stop.Cancel();
+        await logging.WaitAsync(HangGuard);
+    }
+    // FABLE-KEEPER-TURN-NEVER-ENDS item 3: the trace keeps the last lines only, each on one line and cut short, and a streamed run as one line.
+    [Fact]
+    public void An_acp_trace_keeps_only_its_latest_lines_each_cut_short_and_a_repeated_line_once_with_its_count()
+    {
+        var trace = new AcpTrace(3) { Clock = () => new DateTimeOffset(2026, 1, 2, 3, 4, 5, 678, TimeSpan.Zero) };
+        foreach (var line in new[] { "a", "b", "c\r\nd", "c\r\nd", new string('e', 300) }) { trace.Add(line); }
+        var kept = trace.Since(0);
+        Assert.Equal<string>(["03:04:05.678 b", "03:04:05.678 c  d (x2)", "03:04:05.678 " + new string('e', AcpTrace.Width)], [.. kept.Select(l => l.Line)]);
+        Assert.Empty(trace.Since(kept[^1].Seq));
+        trace.Add("f");
+        Assert.Equal<string>(["03:04:05.678 f"], [.. trace.Since(kept[^1].Seq).Select(l => l.Line)]);
+    }
+    async Task<(Channel<string> Log, CancellationTokenSource Stop, Task Logging)> Traced(AcpTrace trace, bool clocked = false)
+    {
+        adapter = clocked ? new(new AcpClient(agent) { Trace = trace }, @"C:\work", wait: clock.Wait) : new(new AcpClient(agent) { Trace = trace }, @"C:\work");
+        await Ready();
+        var (log, stop) = (Channel.CreateUnbounded<string>(), new CancellationTokenSource());
+        return (log, stop, AgentBridge.Inbox.Keeper.KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, stop.Token), line => log.Writer.TryWrite(line), stop.Token, trace.Since));
+    }
+    static async Task<List<string>> Logged(Channel<string> log, int count) =>
+        [.. (await log.Reader.ReadAllAsync().Take(count).ToListAsync().AsTask().WaitAsync(HangGuard)).Select(l => l.StartsWith("keeper: acp-trace: ") ? "trace: " + l[(19 + 13)..] : l)];
+    // An error answer is logged with the frames that led to it, by shape only: the prompt's text and the agent's error words stay out.
+    [Fact]
+    public async Task An_error_answer_is_logged_with_the_acp_frames_before_it_by_shape_never_their_text()
+    {
+        var (log, stop, logging) = await Traced(new AcpTrace(), clocked: true);
+        await adapter.SendAsync(Env("secret words"), default);
+        var prompt = await Prompted("secret words");
+        agent.Say("a banner, not a message");
+        Fail(prompt);
+        Assert.Equal<string>(["keeper: acp-prompt-error: the prompt goes again after a backoff (acp-turn-1)", "trace: out: initialize id 0", "trace: in: result id 0",
+            "trace: out: session/new id 1", "trace: in: result id 1", "trace: out: session/prompt id 2", "trace: in: not a message (23 chars)", "trace: in: error id 2 code -32603"],
+            await Logged(log, 8));
+        stop.Cancel();
+        await logging.WaitAsync(HangGuard);
+    }
+    // Q8's read of #8549: what the agent names (a method, a request id, an update kind, an event type, a stop reason) is shown only when it
+    // is a value this client knows; anything else, even a short identifier, is a fixed marker, so an agent-chosen word never reaches the log.
+    [Fact]
+    public async Task An_agent_chosen_name_never_reaches_the_trace_only_known_labels_do()
+    {
+        var (log, stop, logging) = await Traced(new AcpTrace(), clocked: true);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        agent.Say("""{"jsonrpc":"2.0","method":"hunter2","params":{"type":"hunter2","update":{"sessionUpdate":"hunter2"}}}""");
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","type":"hunter2"}}""");
+        agent.Update("hunter2");
+        agent.Say("""{"jsonrpc":"2.0","id":"hunter2","method":"hunter2","params":{}}""");
+        agent.Reply(first, """{"stopReason":"hunter2"}""");
+        await adapter.SendAsync(Env("second"), default);
+        Fail(await Prompted("second"));
+        var lines = new List<string>();
+        while (lines.LastOrDefault()?.Contains("in: error id") != true) { lines.Add(await log.Reader.ReadAsync().AsTask().WaitAsync(HangGuard)); }
+        Assert.DoesNotContain(lines, l => l.Contains("hunter2"));
+        Assert.Contains(lines, l => l.EndsWith("in: other other"));
+        Assert.Contains(lines, l => l.Contains("in: session/update other"));
+        Assert.Contains(lines, l => l.EndsWith("in: other id string(7)"));
+        Assert.Contains(lines, l => l.EndsWith("stopReason other"));
+        stop.Cancel();
+        await logging.WaitAsync(HangGuard);
+    }
+    // An answer that cannot be read, and then the transport closing, are each logged under a fixed code with only the trace since the last dump.
+    [Fact]
+    public async Task An_unreadable_answer_and_a_closed_transport_are_logged_with_only_the_trace_since_the_last_dump()
+    {
+        var (log, stop, logging) = await Traced(new AcpTrace());
+        await adapter.SendAsync(Env("working"), default);
+        var prompt = await Prompted("working");
+        agent.Update("agent_message_chunk");
+        agent.Update("agent_message_chunk");
+        agent.Update("my token is hunter2");
+        agent.Reply(prompt, "{}");
+        Assert.Equal<string>(["keeper: acp-prompt-unknown: no readable answer (malformed, or the transport closed) (acp-turn-1)", "trace: out: initialize id 0",
+            "trace: in: result id 0", "trace: out: session/new id 1", "trace: in: result id 1", "trace: out: session/prompt id 2",
+            "trace: in: session/update agent_message_chunk (x2)", "trace: in: session/update other", "trace: in: result id 2"], await Logged(log, 9));
+        agent.Close();
+        var closed = await Logged(log, 2);
+        Assert.StartsWith("keeper: acp-prompt-unknown: ", closed[0]);
+        Assert.Equal("trace: closed with 0 pending", closed[1]);
         stop.Cancel();
         await logging.WaitAsync(HangGuard);
     }
