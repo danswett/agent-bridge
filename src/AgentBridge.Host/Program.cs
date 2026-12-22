@@ -1763,6 +1763,7 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         CoordinatorRoles = () => HostSettings.CurrentAgents(serveFolder!).Policy.ResumeRoles,
         // Unreadable settings exclude: an agent's resume is held to the person's workspace exclusions (owner, Dec 15).
         AgentExcludedWorkspace = label => HostSettings.Load(serveFolder!) is var (s, p) && (p is not null || s.LaunchProblemsBlocking.Any() || s.Agents.ExcludedWorkspaces.Contains(label)),
+        AgentExcludedSession = id => HostSettings.Load(serveFolder!) is var (s, p) && (p is not null || s.Agents.Excludes(id)),
         AgentLaunchOn = () => HostSettings.CurrentLaunchAgents(serveFolder!) is { Problem: null, Policy: { Enabled: true, LaunchEnabled: true } },
         AgentsOn = () => HostSettings.CurrentAgents(serveFolder!) is { Problem: null, Policy.Enabled: true },
         InputOwnership = owners,

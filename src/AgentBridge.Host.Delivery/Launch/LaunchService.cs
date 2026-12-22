@@ -53,6 +53,8 @@ public interface ISessionLauncher
     bool IsFleetWorker(string session, SessionProcess? process) => false;
     // #5650: that request's own fleet launch started this exact process (never a resume of it).
     bool LaunchedBy(Guid request, string session, SessionProcess? process) => false;
+    // This request's own launch record bound exactly this session and process.
+    bool BoundTo(Guid request, string session, SessionProcess? process) => false;
     bool IsAgentLaunched(string session, SessionProcess? process) => IsFleetWorker(session, process);
     bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => false;
     bool RecoveryHeld(string session, SessionProcess? process) => false;
@@ -66,8 +68,8 @@ public interface ISessionLauncher
     Task<LaunchResult>? ReplayAuditedAsync(LaunchRequest request, string peer) => null;
     // #8257 review: an audited headless resume retried after a host restart (its intent written, its outcome not remembered) whose request
     // already has a launch row: reconciled with that launch (its keeper's session, or the suspended row replayed), never a second intent.
-    // Null when the request has no such row.
-    Task<LaunchResult>? ReconcileHeadlessAsync(LaunchRequest request, string peer) => null;
+    // Null when the request has no such row. worker and dispatch are the original audited call's (an ungranted worker, its live checks).
+    Task<LaunchResult>? ReconcileHeadlessAsync(LaunchRequest request, string peer, bool worker = false, Func<string?>? dispatch = null) => null;
 
     Task<LaunchResult> LaunchVerificationAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default) =>
         Task.FromResult(new LaunchResult(LaunchOutcome.Refused, "This launcher cannot guarantee standard permissions for verification."));
@@ -123,6 +125,9 @@ public sealed class LaunchServiceOptions
     // Whether the person excluded agents from a workspace label (agents.inbound.exclude.workspaces); read when an agent resumes a session,
     // whose folder names no workspace in the request. Unset: none is excluded. A setting that cannot be read should answer true.
     public Func<string, bool>? AgentExcludedWorkspace { get; init; }
+    // Whether the person excluded agents from a session id (agents.inbound.exclude.sessions); read when an agent's unfinished headless resume
+    // is recovered after a restart. Unset: none is excluded. A setting that cannot be read should answer true.
+    public Func<string, bool>? AgentExcludedSession { get; init; }
     // Whether the machine's agent launch switch is on (agents.enabled and agents.launch.enabled). Null or false: off, so a launch cannot give a session the
     // agent launch scope (the May start agents tick, #2777) and launch.options does not offer the tick.
     public Func<bool>? AgentLaunchOn { get; init; }
@@ -963,7 +968,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         Guid.TryParseExact(request.Request, "D", out var key)
             ? requests.Read(key, new LaunchOwner(peer, RequestBinding(request))) : null;
 
-    public Task<LaunchResult>? ReconcileHeadlessAsync(LaunchRequest request, string peer) =>
+    public Task<LaunchResult>? ReconcileHeadlessAsync(LaunchRequest request, string peer, bool worker = false, Func<string?>? dispatch = null) =>
         request.Headless == true && request.Resume is not null && options.Headless is { Composed: true } keeper
             && Guid.TryParseExact(request.Request, "D", out var key) && keeper.HasLaunch(key)
             ? LaunchOnceAsync(request, peer, null) : null;
@@ -998,6 +1003,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         CancellationToken cancellationToken = default) => LaunchOnceAsync(request, principal, prepare, fleet: true);
     public bool IsFleetWorker(string session, SessionProcess? process) => provenance.IsFleetWorker(session, process);
     public bool LaunchedBy(Guid request, string session, SessionProcess? process) => provenance.LaunchedBy(request, session, process);
+    public bool BoundTo(Guid request, string session, SessionProcess? process) => provenance.BoundTo(request, session, process);
     public bool IsAgentLaunched(string session, SessionProcess? process) => provenance.IsAgentLaunched(session, process);
     public bool HoldRecoveryTree(string session, SessionProcess? process, bool pending) => provenance.HoldRecoveryTree(session, process, pending);
     public bool RecoveryHeld(string session, SessionProcess? process) => provenance.RecoveryHeld(session, process);

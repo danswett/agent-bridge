@@ -883,6 +883,41 @@ public sealed class AgentPipeLaunchTests : IDisposable
             var (rows, _) = GateAuditProjection.Load(folder);
             Assert.Single(rows, row => row.Action == "session.launch" && row.Gate?.Phase == "intent");
             Assert.Equal(first.Result.Session, Assert.Single(rows, row => row.Action == "session.launch" && row.Gate?.Phase == "terminal").Target);
+            Assert.True(launcher.ReconciledWorker);
+        }
+        finally { Directory.Delete(empty, true); }
+    }
+
+    // #8257 review: a remembered unstarted answer (Unconfirmed while the keeper loads) is read again from the launch row on a retry, and the
+    // terminal row names the process only when this request's own record bound it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_remembered_unconfirmed_headless_resume_is_reconciled_and_its_process_named_only_when_bound(bool bound)
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var caller = Guid.NewGuid().ToString();
+        var pipe = Open(session: caller, depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        launcher.SkipTerminal = true;
+        var body = JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder 7524", "App", "claude", Permissions: "ask"), ProtocolJson.Options);
+        var first = await GrantedLaunch(pipe, body);
+        launcher.Remembered = new(LaunchOutcome.Unconfirmed, "the keeper is still loading");
+        launcher.Reconciled = first.Result;
+        launcher.Bound = bound;
+        var empty = Directory.CreateTempSubdirectory("ab-pipe-launch-store-").FullName;
+        try
+        {
+            var again = Open(session: caller, depth: 1, grantKey: key, source: source, credentials: pipe.Credentials,
+                store: LaunchRequestStore.Open(empty, TimeProvider.System));
+            var replayed = await GrantedLaunch(again, body);
+            Assert.Equal((LaunchOutcome.Started, first.Result.Session), (replayed.Result.Outcome, replayed.Result.Session));
+            Assert.Equal(1, launcher.Launches);
+            var (rows, _) = GateAuditProjection.Load(folder);
+            var terminal = Assert.Single(rows, row => row.Action == "session.launch" && row.Gate?.Phase == "terminal");
+            Assert.Equal(bound, terminal.Gate!.LaunchProcess is not null);
         }
         finally { Directory.Delete(empty, true); }
     }
@@ -2951,7 +2986,15 @@ public sealed class AgentPipeLaunchTests : IDisposable
         public LaunchResult? Remembered;
         public Task<LaunchResult>? ReplayAuditedAsync(LaunchRequest request, string peer) => Remembered is { } r ? Task.FromResult(r) : null;
         public LaunchResult? Reconciled;
-        public Task<LaunchResult>? ReconcileHeadlessAsync(LaunchRequest request, string peer) => Reconciled is { } r ? Task.FromResult(r) : null;
+        public bool? ReconciledWorker;
+        public bool Bound;
+        public Task<LaunchResult>? ReconcileHeadlessAsync(LaunchRequest request, string peer, bool worker = false, Func<string?>? dispatch = null)
+        {
+            if (Reconciled is not { } r) { return null; }
+            ReconciledWorker = worker;
+            return Task.FromResult(r);
+        }
+        public bool BoundTo(Guid request, string session, SessionProcess? process) => Bound;
 
         public Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
             CancellationToken cancellationToken = default)

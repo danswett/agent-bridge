@@ -146,6 +146,16 @@ internal sealed class LaunchProvenance
         lock (gate) { Check(); return origins.TryGetValue(request, out var origin) && origin.Process is null; }
     }
 
+    // This request's own record bound exactly this session and process (#8257 review: what a reconciled start's audit row may name).
+    public bool BoundTo(Guid request, string session, SessionProcess? process)
+    {
+        lock (gate)
+        {
+            return !unavailable && process is not null && origins.TryGetValue(request, out var o) && o.Process == process
+                && string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
     // An unfinished launch record an agent or a fleet worker prepared (null when there is none unfinished): its resume after a restart is
     // held to the agents' workspace exclusions again (#8257 review).
     public bool? UnfinishedAgentOrigin(Guid request)

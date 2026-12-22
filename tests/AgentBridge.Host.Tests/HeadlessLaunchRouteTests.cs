@@ -343,6 +343,31 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
+    // #8257 review: a retry of a resume whose adoption is still suspended, refused or ended by the keeper path, keeps that adoption's own launch
+    // record (its roles) for recovery to bind or give up, rather than overwriting or deleting it.
+    [Theory]
+    [InlineData("refused")]
+    [InlineData("keeper-ended")]
+    public async Task A_retry_of_a_suspended_adoption_keeps_its_launch_record(string how)
+    {
+        const string Ended = "0d1e2f3a-4b5c-4d6e-8f7a-8b9c0d1e2f3a";
+        Resumable(Ended, app, "suspended headless");
+        var key = Guid.NewGuid();
+        var path = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        new LaunchProvenance(path, _ => { }).Preparing(key, "", null, displayRole: "reviewer", headless: true, resumes: Ended);
+        var playing = how == "refused" ? new Playing(f) { Answer = LaunchOutcome.Refused, AdoptingIt = true }
+            : new Playing(f) { Answer = LaunchOutcome.Unconfirmed, KeeperEnds = true, AdoptingIt = true };
+        var launcher = Launcher(Config(), headless: playing);
+
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Resume = Ended, Headless = true, Permissions = LaunchProtocol.AllowAll }, "phone");
+
+        Assert.NotEqual(LaunchOutcome.Started, result.Outcome);
+        var reread = new LaunchProvenance(path, _ => { });
+        Assert.True(reread.Unfinished(key));
+        reread.Bound(key, Ended, new SessionProcess(7101, DateTimeOffset.UtcNow));
+        Assert.Equal("reviewer", reread.DisplayRoleKept(Ended));
+    }
+
     sealed class Suspending(HeadlessSuspended suspended) : IHeadlessLauncher
     {
         public bool Composed => true;
@@ -360,7 +385,64 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             return Task.FromResult<string?>(null);
         }
         public void GiveUpResume(Guid key, string session, string reason) => GivenUp.Enqueue(reason);
-        public bool Adopting(Guid key) => key == suspended.Key;
+        public bool Adopting(Guid key) => key == suspended.Key && GivenUp.IsEmpty && Resumed.Count == 0;
+    }
+
+    // The record is dropped just after its resume is given up; wait for it rather than racing the drop.
+    static async Task<bool> Dropped(string path, Guid key)
+    {
+        for (var i = 0; i < 200 && new LaunchProvenance(path, _ => { }).Unfinished(key); i++) { await Task.Delay(25); }
+        return new LaunchProvenance(path, _ => { }).Unfinished(key);
+    }
+
+    // #8257 review: an unfinished adoption's policy is read again inside the nonce update with its holders: an agent excluded from the session
+    // (or the headless switch turned off) while its resume waited gives it up, and the unbound record with it.
+    [Theory]
+    [InlineData("session excluded during the update")]
+    [InlineData("headless switch off")]
+    [InlineData("workspace unapproved during the account check")]
+    public async Task An_unfinished_adoption_is_held_to_the_launch_switches_and_session_exclusions(string how)
+    {
+        const string Suspended = "8b9c0d1e-2f3a-4b4c-8d5e-6f7a8b9c0d1e";
+        Resumable(Suspended, app, "suspended headless");
+        var key = Guid.NewGuid();
+        var path = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        new LaunchProvenance(path, _ => { }).Preparing(key, "", "fleet", headless: true, resumes: Suspended, agentOrigin: true);
+        var suspending = new Suspending(new HeadlessSuspended(key, Suspended, app, null, true, 0));
+        var excluded = false;
+        suspending.DuringUpdate = () => excluded = how.StartsWith("session");
+        var unapproved = false;
+        var workspaces = Config().Workspaces;
+        var launcher = Launcher(Config(), headless: suspending, headlessOn: () => !how.StartsWith("headless"), agentExcludedSession: s => excluded && s == Suspended,
+            account: new AccountWhile(() => unapproved = how.StartsWith("workspace")), currentWorkspaces: () => unapproved ? [] : workspaces);
+
+        launcher.ResumeSuspended(CancellationToken.None);
+        for (var i = 0; i < 200 && suspending.GivenUp.IsEmpty && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+
+        Assert.Empty(suspending.Resumed);
+        Assert.Equal(how.StartsWith("session") ? "scope" : how.StartsWith("workspace") ? "workspace" : "headless-unavailable", Assert.Single(suspending.GivenUp));
+        Assert.False(await Dropped(path, key));
+    }
+
+    // #8257 review: an unfinished adoption whose resume is given up after the startup check (another process took the session) leaves no
+    // unbound record behind; its row is no longer suspended, so nothing would bind it.
+    [Fact]
+    public async Task An_unfinished_adoption_given_up_inside_its_resume_drops_its_record()
+    {
+        const string Suspended = "9c0d1e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f";
+        Resumable(Suspended, app, "suspended headless");
+        var key = Guid.NewGuid();
+        var path = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        new LaunchProvenance(path, _ => { }).Preparing(key, "", null, headless: true, resumes: Suspended);
+        var suspending = new Suspending(new HeadlessSuspended(key, Suspended, app, null, true, 0));
+        suspending.DuringUpdate = () => Live(Suspended, 7400);
+        var launcher = Launcher(Config(), headless: suspending);
+
+        launcher.ResumeSuspended(CancellationToken.None);
+        for (var i = 0; i < 200 && suspending.GivenUp.IsEmpty && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+
+        Assert.StartsWith("another process may hold that session (", Assert.Single(suspending.GivenUp));
+        Assert.False(await Dropped(path, key));
     }
 
     // #8257 review: the holder check is passed into the nonce update: a console that takes the session after the startup check, during the
@@ -399,7 +481,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
 
         Assert.Empty(suspending.Resumed);
         Assert.Equal("workspace", Assert.Single(suspending.GivenUp));
-        Assert.False(new LaunchProvenance(path, _ => { }).Unfinished(key));
+        Assert.False(await Dropped(path, key));
     }
 
     // #8257 review: at host start an adoption whose keeper never registered keeps its launch record (ResumeSuspended resumes and binds it),
@@ -563,6 +645,9 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         }
 
         public string? Named(Guid key) => NamedBefore;
+        // The request's row is a suspended adoption (an earlier attempt's resume the keeper has not finished).
+        public bool AdoptingIt;
+        public bool Adopting(Guid key) => AdoptingIt;
 
         public bool Owns(Guid key, SessionProcess process) => OwnsIt && process.Id == 7100;
     }
