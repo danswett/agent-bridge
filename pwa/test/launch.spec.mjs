@@ -535,6 +535,67 @@ test.describe('on a phone', () => {
     expect(sent).toMatchObject({ workspace: 'notes', headless: true });
   });
 
+  test('a refusal naming a model no longer offered says so and focuses Model, in More options opened for it (#7712)', async ({ page }) => {
+    await openDemo(page, '', { more: false });
+    await openPanel(page);
+    await expect(panel(page).locator('.launch-more')).not.toHaveAttribute('open');
+    await page.evaluate(() => window.agentBridgeDemo.scriptLaunches({ outcome: 'refused', reason: "model not offered by Demo machine: 'gpt-x' for Copilot; it offers a" }));
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText("Not launched: Demo machine doesn't offer gpt-x.");
+    await expect(panel(page).locator('.launch-more')).toHaveAttribute('open');
+    await expect(field(page, 'model')).toBeFocused();
+  });
+
+  test('picking another value for the setting a refusal named ends "doesn\'t offer" there; another setting does not (ui.md §6.15 rule 8)', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await page.evaluate(() => window.agentBridgeDemo.scriptLaunches({ outcome: 'refused', reason: "model not offered by Demo machine: 'gpt-x' for Copilot; it offers a" }));
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText("Not launched: Demo machine doesn't offer gpt-x.");
+    await field(page, 'prompt').fill('hello');
+    await expect(status(page)).toHaveText("Not launched: Demo machine doesn't offer gpt-x.");
+    const model = field(page, 'model');
+    const other = await model.evaluate((s) => [...s.options].find((o) => !o.selected)?.value);
+    await model.selectOption(other);
+    await expect(status(page)).toHaveText('');
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    // A redraw from the machine's list does not bring it back.
+    await page.evaluate(() => { const at = new Date().toISOString(); window.agentBridgeDemo.upsert({ id: 'redraw-7968', agent: 'copilot', title: 'Redraw.', cwd: 'C:\\Users\\demo\\repos\\notes', status: 'idle', statusSince: at, startedAt: at, updatedAt: at, processId: 4300, activity: { turnCount: 0 } }); });
+    await expect(status(page)).toHaveText('');
+  });
+  test('a "doesn\'t offer" put away on one machine stays away once another machine\'s is put away too', async ({ page }) => {
+    await openDemo(page, '&machines=2');
+    await openPanel(page);
+    const refuse = async (id, name, model) => {
+      await page.evaluate(([id, name, model]) => window.agentBridgeDemo.machines[id].scriptLaunches([{ outcome: 'refused', reason: `model not offered by ${name}: '${model}' for Copilot; it offers a` }]), [id, name, model]);
+      await launchButton(page).tap();
+      await expect(status(page)).toHaveText(`Not launched: ${name} doesn't offer ${model}.`);
+      const picker = field(page, 'model');
+      await picker.selectOption(await picker.evaluate((s) => [...s.options].find((o) => !o.selected)?.value));
+      await expect(status(page)).toHaveText('');
+    };
+    await refuse('demo', 'Demo machine', 'gpt-x');
+    await field(page, 'machine').selectOption('demo-laptop');
+    await refuse('demo-laptop', 'Laptop', 'gpt-y');
+    await field(page, 'machine').selectOption('demo');
+    await expect(field(page, 'model')).toBeVisible();
+    await expect(status(page)).toHaveText('');
+  });
+  test('a refusal naming an effort the refreshed choices no longer list leaves focus on Launch, not on a hidden picker (#7712)', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await page.evaluate(() => {
+      const h = window.agentBridgeDemo.host;
+      h.launchOptions = { ...h.launchOptions, agents: h.launchOptions.agents.map((a) => ({ ...a, efforts: [] })) };
+      window.agentBridgeDemo.scriptLaunches({ outcome: 'refused', reason: "Unknown effort 'high' for Copilot; it offers nothing" });
+    });
+    await expect(field(page, 'effort')).toBeVisible();
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText("Not launched: Demo machine doesn't offer high.");
+    await expect(field(page, 'effort')).toBeHidden();
+    await expect(launchButton(page)).toBeFocused();
+  });
+
   test('a ticked launch the machine refuses leaves Headless unticked, so the next press is a console session', async ({ page }) => {
     await openDemo(page);
     await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true }; });
@@ -1380,7 +1441,7 @@ test.describe('a launch followed after it was not confirmed', () => {
     await field(page, 'prompt').fill('Add pagination.');
     await field(page, 'fleetName').fill('SG Late');
     await launchButton(page).tap();
-    await expect(status(page)).toHaveText(/^Launched in a new worktree, but not confirmed/);
+    await expect(status(page)).toHaveText(/^Not confirmed whether the session started in a new worktree/);
     await expect(field(page, 'prompt')).toHaveValue('Add pagination.');
 
     await register(page, 'codex');
@@ -1408,7 +1469,7 @@ test.describe('a launch followed after it was not confirmed', () => {
     await field(page, 'agent').selectOption('codex');
     await field(page, 'prompt').fill('Add pagination.');
     await launchButton(page).tap();
-    await expect(status(page)).toHaveText(/^Launched in a new worktree, but not confirmed/);
+    await expect(status(page)).toHaveText(/^Not confirmed whether the session started in a new worktree/);
     await go(page, 'sessions');
 
     await register(page, 'codex');
@@ -1429,11 +1490,11 @@ test.describe('a launch followed after it was not confirmed', () => {
     await script(page, unconfirmed);
     await field(page, 'prompt').fill('Add pagination.');
     await launchButton(page).tap();
-    await expect(status(page)).toHaveText(/^Launched in a new worktree, but not confirmed/);
+    await expect(status(page)).toHaveText(/^Not confirmed whether the session started in a new worktree/);
 
     await register(page, 'copilot');
     await expect(row(page, LATE)).toHaveCount(1);
-    await expect(status(page)).toHaveText(/^Launched in a new worktree, but not confirmed/);
+    await expect(status(page)).toHaveText(/^Not confirmed whether the session started in a new worktree/);
     await expect(field(page, 'prompt')).toHaveValue('Add pagination.');
     await expect(view(page, LATE)).toBeHidden();
   });
@@ -1448,12 +1509,12 @@ test.describe('a launch followed after it was not confirmed', () => {
     await field(page, 'workspace').selectOption('agent-bridge');
     await field(page, 'prompt').fill('Add pagination.');
     await launchButton(page).tap();
-    await expect(status(page)).toHaveText(/^Launched in a new worktree, but not confirmed/);
+    await expect(status(page)).toHaveText(/^Not confirmed whether the session started in a new worktree/);
 
     await register(page, 'codex');
     await expect(row(page, LATE)).toHaveCount(1);
     await page.waitForTimeout(2000);
-    await expect(status(page)).toHaveText(/^Launched in a new worktree, but not confirmed/);
+    await expect(status(page)).toHaveText(/^Not confirmed whether the session started in a new worktree/);
     await expect(field(page, 'prompt')).toHaveValue('Add pagination.');
     await expect(panel(page).locator('.launch-open')).toBeHidden();
     await expect(page.locator('.session-view:visible')).toHaveCount(0);
