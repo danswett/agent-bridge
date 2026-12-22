@@ -125,8 +125,19 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // keeper's long-turn bound, KeeperWatch.After) is sent session/cancel and ends interrupted ("aborted") on its next assistant.idle, or once
     // a second bound passes without one. A turn with an open question waits on a person, not stuck. Checked every StuckCheckEvery.
     // Both must be positive: zero would cancel every runtime turn at once or spin the watch, and a negative delay throws inside it.
+    // StuckCheckEvery also feeds Task.Delay, which throws above uint.MaxValue - 1 ms and would leave the watch dead, so it is capped there.
     public TimeSpan StuckRuntimeTurn { get; init { ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(value, TimeSpan.Zero); field = value; } } = KeeperWatch.After;
-    public TimeSpan StuckCheckEvery { get; init { ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(value, TimeSpan.Zero); field = value; } } = KeeperWatch.Every;
+    public TimeSpan StuckCheckEvery
+    {
+        get;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(value, TimeSpan.Zero);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(value, MaxDelay);
+            field = value;
+        }
+    } = KeeperWatch.Every;
+    internal static readonly TimeSpan MaxDelay = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
     long runs;
     // #8288 row 9 (N9): background work the session still runs. `settling`: the main loop went idle (assistant.idle) but the session has not
     // (session.idle defers while background agents or attached shells are in flight, CLI 1.0.129); `agents`: subagents started and not yet
@@ -851,6 +862,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 if (runtime != r) { return; }
                 if (!Stuck(r)) { continue; }
                 if (!r.Cancelled && r.Pending is null) { r.Pending = Clock(); _ = CancelWhenFreeAsync(r); continue; }
+                // Life since the cancel was queued (an update, or a question opened and then claimed before its write could take `responding`):
+                // stuck again, it gets a fresh second bound from now, not the stale stamp; the queued cancel still decides again when it starts.
+                if (!r.Cancelled && r.Seen > r.Pending) { r.Pending = Clock(); continue; }
                 abandon = r.Cancelled || Clock() - r.Pending >= StuckRuntimeTurn;
                 if (!abandon) { continue; }
                 Settle(EndRuntimeUnderGate(r, true)); // no idle followed the cancel, or it never got to start: closed, so mail moves on

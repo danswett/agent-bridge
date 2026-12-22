@@ -1741,6 +1741,17 @@ public sealed class CopilotAcpAdapterTests
     public void The_stuck_bounds_must_be_positive(int stuckMs, int everyMs) => Assert.Throws<ArgumentOutOfRangeException>(() =>
         new CopilotAcpAdapter(new AcpClient(agent), @"C:\work") { StuckRuntimeTurn = TimeSpan.FromMilliseconds(stuckMs), StuckCheckEvery = TimeSpan.FromMilliseconds(everyMs) });
 
+    // #8353 HjKHO: the check period goes to Task.Delay, which throws inside the watch past its maximum (uint.MaxValue - 1 ms), leaving the turn
+    // unwatched; refused when set instead. The maximum itself is accepted.
+    [Fact]
+    public void The_stuck_check_period_must_fit_a_delay()
+    {
+        var max = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new CopilotAcpAdapter(new AcpClient(agent), @"C:\work") { StuckCheckEvery = max + TimeSpan.FromMilliseconds(1) });
+        Assert.Throws<ArgumentOutOfRangeException>(() => new CopilotAcpAdapter(new AcpClient(agent), @"C:\work") { StuckCheckEvery = TimeSpan.MaxValue });
+        Assert.Equal(max, new CopilotAcpAdapter(new AcpClient(agent), @"C:\work") { StuckCheckEvery = max }.StuckCheckEvery);
+    }
+
     // P2 on #8353: an earlier answer's write stalls while the turn is stuck and no idle ever comes. The watch cannot send the cancel behind
     // it, but the second bound still closes the turn, with no session/cancel, so mail moves on once the transport frees.
     [Fact]
@@ -1755,6 +1766,35 @@ public sealed class CopilotAcpAdapterTests
         Advance(31);
         Assert.True(await agent.Silent()); // the watch now waits behind the answer's write
         Advance(31);
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-end:aborted").AsTask().WaitAsync(HangGuard);
+        agent.Hold.SetResult();
+        Assert.Equal(7, (await agent.Next()).GetProperty("id").GetInt32());
+        Assert.Equal(Outcome.Answered, (await answer.WaitAsync(HangGuard)).Outcome);
+        await Prompted("after"); // no session/cancel before it
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.True(await agent.Silent());
+    }
+
+    // #8353 HjKIX: the cancel waits behind a stalled answer, and the turn then shows life (an update, or a question opened and claimed). When
+    // it is stuck again, the queued cancel's old stamp must not close it at once: it gets a fresh second bound from then.
+    [Fact]
+    public async Task A_stuck_runtime_turn_that_shows_life_while_its_cancel_waits_gets_a_fresh_second_bound()
+    {
+        var held = await StuckRuntimeTurn();
+        AskPermission("7");
+        var q = await Asked();
+        agent.HoldOn = "\"result\"";
+        var answer = adapter.AnswerAsync(q, Answer(q, "allow_once"), default);
+        await agent.Holding.Task.WaitAsync(HangGuard);
+        Advance(31);
+        Assert.True(await agent.Silent()); // the cancel now waits behind the answer's write
+        Advance(1);
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"still here"}}}}""");
+        Assert.True(await agent.Silent());
+        Advance(30); // stuck again, 31 minutes after the cancel was queued
+        Assert.True(await agent.Silent());
+        Assert.Equal("acp-run-1", adapter.Running?.Turn); // not closed on the stale stamp
+        Advance(30);
         await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-end:aborted").AsTask().WaitAsync(HangGuard);
         agent.Hold.SetResult();
         Assert.Equal(7, (await agent.Next()).GetProperty("id").GetInt32());
