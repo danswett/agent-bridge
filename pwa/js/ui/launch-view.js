@@ -218,8 +218,9 @@ export class LaunchPanel {
   // The launch request whose "Try again in a moment" has been timed, and the one whose line is over.
   #busyFor = null;
   #busyEnded = null;
-  // The refused request whose "doesn't offer" a pick of another value put away.
-  #dismissed = null;
+  // By machine, the refused request whose "doesn't offer" a pick of another value put away: one
+  // machine's correction never brings back another's.
+  #dismissed = new Map();
   #busyTimer = null;
   // Folder-trust questions the machine stopped listing, by machine and id: when the neutral line
   // saying so began, which is kept LINGER_READ_MS (#trustQuestions).
@@ -1130,9 +1131,9 @@ export class LaunchPanel {
   // so a later redraw of the same outcome does not say them again.
   #settingChanged(ev) {
     const entry = this.#target ? this.service.get(this.#target.hostId) : null;
-    const refusal = entry?.state === 'done' && entry.outcome === 'refused' && entry.request !== this.#dismissed ? classifyRefusal(entry.reason, entry.detail?.code) : null;
+    const refusal = entry?.state === 'done' && entry.outcome === 'refused' && entry.request !== this.#dismissed.get(entry.hostId) ? classifyRefusal(entry.reason, entry.detail?.code) : null;
     const named = refusal?.kind === 'notOffered' && ev?.target != null && ev.target === this.els[refusal.control];
-    if (named) { this.#dismissed = entry.request; }
+    if (named) { this.#dismissed.set(entry.hostId, entry.request); }
     if (!this.#localLine && !named) { return; }
     this.#localLine = null;
     this.#show(entry);
@@ -1298,7 +1299,7 @@ export class LaunchPanel {
       }, LAUNCH_BUSY_PAUSE_MS);
     }
     // What the form says of its own settings stands over the last launch's words until one changes.
-    if (entry?.state === 'done' && entry.request === this.#dismissed) { shown = { text: '', tone: '' }; }
+    if (entry?.state === 'done' && entry.request === this.#dismissed.get(entry.hostId)) { shown = { text: '', tone: '' }; }
     if (this.#localLine) { shown = this.#localLine; }
     this.root.dataset.launch = this.#localLine ? 'invalid' : !entry ? 'none' : entry.state !== 'done' ? entry.state : entry.outcome;
     // Said once: drawn again unchanged (each listing redraws it), a polite live region would say
