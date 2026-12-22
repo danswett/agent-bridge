@@ -201,7 +201,7 @@ enum OrderRecord {
 }
 
 /// JSON as OrderRecord.cs reads it, keeping object members in order.
-enum JSONNode {
+indirect enum JSONNode {
     case object([(String, JSONNode)]), array([JSONNode]), string(String), number(Double), bool(Bool), null
     var pairs: [(String, JSONNode)]? { if case let .object(pairs) = self { pairs } else { nil } }
     var text: String? { if case let .string(text) = self { text } else { nil } }
