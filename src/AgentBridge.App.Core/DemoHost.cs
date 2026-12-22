@@ -728,11 +728,12 @@ public sealed partial class DemoHost : IAsyncDisposable
             if (agent is null) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, $"{r.Agent} is not installed on this machine"); }
             var resumed = r.Resume is { } id ? resumable.FirstOrDefault(x => x.Id == id) : null;
             if (r.Resume is not null && resumed is null) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, "that session is not one this machine can resume"); }
-            if (resumed is not null) { resumable.Remove(resumed); }
             var prompt = LaunchProtocol.Flatten(r.Prompt);
             // Composed as a host does: from its own text, refusing a form that showed other text.
-            if (r.LaunchBrief is { Role: { } briefRole, Provider: { } briefProvider } chosen)
+            // LaunchProtocol.Check above has refused a brief without a role and provider, or with a resume.
+            if (r.LaunchBrief is { } chosen)
             {
+                var (briefRole, briefProvider) = (chosen.Role!, chosen.Provider!);
                 // As the host's pack does (Blueprint's LaunchBrief): only a role and provider brief.preview offers.
                 if (!LaunchProtocol.BriefRoles.Contains(briefRole)) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, $"role '{briefRole}' is not one of {string.Join(", ", LaunchProtocol.BriefRoles)}"); }
                 if (!LaunchProtocol.BriefProviders.Contains(briefProvider)) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, $"provider '{briefProvider}' is not one of {string.Join(", ", LaunchProtocol.BriefProviders)}"); }
@@ -740,6 +741,8 @@ public sealed partial class DemoHost : IAsyncDisposable
                 if (BriefDigest(briefRole, briefProvider, brief) != chosen.ShownDigest) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, LaunchProtocol.BriefStale); }
                 prompt = $"{brief}\n\n{prompt}";
             }
+            // Taken from the resumable list only once nothing above can refuse it, so a refusal leaves it to retry.
+            if (resumed is not null) { resumable.Remove(resumed); }
             var sessionId = resumed?.Id ?? Guid.NewGuid().ToString();
             started = new Session
             {
