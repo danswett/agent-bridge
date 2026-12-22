@@ -478,12 +478,25 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   serialized UTF-8 JSON as sent, escapes included (a default-encoded `<` is `\u003C`, six bytes), and
   `SessionRegistry.Put` refuses a record over it as `too-large`. This slice is relay ingress only; hosts
   start publishing it with claimed admission (native launcher S9).
-  Session `metadata` now admits only R1's `o` and `displayRole` group from
+  Session `metadata` admits `o` and the advertised groups from
   [the extension contract](fleet-registry-extension.md#encoding-observations-and-rejection).
-  `ready` advertises both `rosterMetadataV1` and `rosterMetadataDisplayRoleV1`.
-  The single observation must describe a person/launcher claim with `untrusted`
-  trust; a known value is `{role,roleId?}` (including `manual`, with a canonical
-  lowercase v4 UUID when present), unknown is null. Duplicate/unknown members,
+  `ready` advertises `rosterMetadataV1` and `rosterMetadataDisplayRoleV1`, so only `displayRole`
+  is admitted. The `name`, `lifecycle`, `launch` and `assignment` validators land dark (#4969 R2):
+  an unadvertised group refuses the record until the activation slice advertises its capability
+  ([roster-r2-transport.md](../design/roster-r2-transport.md)).
+  `o` holds 1..7 `untrusted` observations, each used by at
+  least one group (`partial` is refused until usage lands). `displayRole` needs a person or
+  launcher claim and a known value `{role,roleId?}` (including `manual`, with a canonical
+  lowercase v4 UUID when present); `name` needs a person, launcher or host-observed claim,
+  a known `{source}` of `person`/`launcher`/`import`, and the row's top-level `name`;
+  `lifecycle` needs a launcher claim and a known
+  `{class,policyRef,protected,keepAlive,endWhenIdle}`; `launch` needs a launcher claim or
+  host observation and lowercase UUIDs, with each session/activation pair whole and no launcher
+  pair for a person; `assignment` needs any of the three claims, ids, a sha `head` (on a ref, only
+  a PR's), at most 4 refs and a branch label that is never a path. Unknown is null.
+  Every value names its source in its observation; a reader that sees a host observation and a claim
+  disagree takes the observation. No claim authorizes, routes or seats anything. Seat, holder,
+  binding and custody stay out of metadata. Duplicate/unknown members,
   malformed tuples, wrong types, other enrichment groups and over-budget
   metadata refuse the whole record. The enclosing `metadata` key must be
   unescaped. Its budget charges 12 bytes for the canonical key/colon/comma
