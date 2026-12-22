@@ -1514,9 +1514,10 @@ for retained state, and `config/entity_registry/list` for ids:
 
 1. Daemon → host: the machine row stays (online, session count, version, `(dev)`); each card
    keeps rendering status, activity, the reply text, the trail, compactions and background
-   counts; Detailed activity toggles reasoning; usage rows stay; no `_2` ids; the update row
-   shows the Slipgates version and offers no Install or Check button; a question is answered
-   from the card, on a phone-sized browser too.
+   counts; Detailed activity toggles reasoning; usage rows stay; no `_2` ids; a question is
+   answered from the card, on a phone-sized browser too. The retired connector publishes and
+   clears nothing, so the update row can keep an older version and the Install and Check buttons an
+   older bridge left: pressing one starts no update (E18-06 in [parity-checklist.md](parity-checklist.md)).
 2. A session ending: it leaves the list, the writer drops its card, and only then do its
    entities go; all 29 topics are empty.
 3. Host restart (kill the process, start it): no new entities; a session that ended while the
