@@ -24,8 +24,8 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         Malformed = false;
     }
 
-    // #8458 Hp5Kx: a line read in full that could not be applied may have been any event (a turn start, a tool, a question), so the
-    // status may not be the runtime's own until a later readable, dated event moves it (or a reset).
+    // #8458 Hp5Kx, Hsma8: a line read in full that could not be applied may have been any event (a turn start, a tool, a sub-agent's
+    // start), and no later event says what it lost, so the status is not known to be the runtime's own until the transcript is read anew.
     internal bool Malformed { get; private set; }
 
     void ILineSink.Record(TranscriptRecord record) => _record = record;
@@ -147,7 +147,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         }
         finally { _line = default; _lineAt = null; }
         S.Observe(at, before, visible);
-        Malformed = applied ? Malformed && (at is null || S.Effective == before) : true;
+        if (!applied) { Malformed = true; }
         if (_mainText is { } text)
         {
             var record = _record is { } r ? r with { CompletePrefix = r.CompletePrefix && _completePrefix } : null;
