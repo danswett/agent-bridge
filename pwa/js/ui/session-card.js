@@ -1156,7 +1156,9 @@ export class SessionCard {
     // that lost it because its line's gap wasn't drawn yet (its turn still coming) gets it there.
     let from = [this.#live, this.#earlier, ...this.#gapGroups.values()].find((g) => g.events.contains(document.activeElement));
     let had = from ? document.activeElement : null;
-    let where = had && { from, key: had.closest('.delegate-event')?.dataset.key ?? null, id: had.dataset.id ?? null, more: had.classList.contains('delegate-more') };
+    // A fold's control is its gap's, held by the gap it was drawn for before #live.gap moves on.
+    const foldOf = (g, el) => (el === g.foldToggle ? 'toggle' : el === g.foldWorking ? 'working' : null);
+    let where = had && { from, gap: from.gap, fold: foldOf(from, had), key: had.closest('.delegate-event')?.dataset.key ?? null, id: had.dataset.id ?? null, more: had.classList.contains('delegate-more') };
     const lost = this.#lostFocus;
     this.#lostFocus = null;
     if (!had && lost && (!document.activeElement || document.activeElement === document.body)) { ({ had, from } = lost); where = lost; }
@@ -1169,10 +1171,10 @@ export class SessionCard {
     }
     for (const id of [...this.#gapGroups.keys()]) { if (id === liveId || !gaps.has(id)) { this.#gapGroups.delete(id); } }
     draws.push([this.#earlier, earlier]);
-    // Focus goes with its line to the gap it is now in; a fold's own control stays in its gap.
+    // Focus goes with its line to the gap it is now in; a fold's own control goes with its gap, to the group now drawing it.
     const holds = (lines) => where.key && lines.some((l) => l.key === where.key || l.was === where.key);
     const to = !where ? null
-      : (had === from.foldToggle || had === from.foldWorking ? null : draws.find(([, lines]) => holds(lines))?.[0])
+      : (where.fold ? draws.find(([g]) => g.gap === where.gap)?.[0] : draws.find(([, lines]) => holds(lines))?.[0])
         ?? (draws.some(([g]) => g === from) ? from : this.#live);
     const refocus = draws.map(([g, lines]) => this.#drawEvents(g, lines, st, g === to ? { had, ...where } : null));
     const shape = JSON.stringify([[...this.#gapGroups.keys()], earlier.length > 0]);
@@ -1235,8 +1237,9 @@ export class SessionCard {
 
   #refocusEvents(g, lines, fold, open, had, where, was) {
     // A control no longer drawn has lost focus, whatever activeElement says (WebKit keeps a
-    // hidden one there).
-    if (document.activeElement === had && had.isConnected && !had.hidden && had.getClientRects().length) { return true; }
+    // hidden one there). A fold control kept by a group that now draws another gap has too.
+    const moved = where.fold && g !== where.from;
+    if (!moved && document.activeElement === had && had.isConnected && !had.hidden && had.getClientRects().length) { return true; }
     // Its line went into a closed fold: to the fold's button. Its name still drawn, in its line or
     // one of its own it moved to: to its name there. Else to what its line has left. The fold
     // gone from under its button or link: to the working delegate's name the link named, else
@@ -1244,7 +1247,7 @@ export class SessionCard {
     const key = (where.key && lines.find((l) => was(l) === where.key)?.key) ?? where.key;
     const li = key ? [...g.events.querySelectorAll('li.delegate-event')].find((x) => x.dataset.key === key) : null;
     const byId = (root) => (where.id ? [...root.querySelectorAll('li.delegate-event .delegate-link')].find((b) => b.dataset.id === where.id) : null);
-    const target = had === g.foldToggle || had === g.foldWorking ? (fold ? g.foldToggle : byId(g.events) ?? g.events.querySelector('li.delegate-event .delegate-link'))
+    const target = where.fold ? (fold ? (where.fold === 'working' && fold.link ? g.foldWorking : g.foldToggle) : byId(g.events) ?? g.events.querySelector('li.delegate-event .delegate-link'))
       : (fold && !open) ? g.foldToggle
         : (li && byId(li)) ?? byId(g.events) ?? (li && ((where.more ? li.querySelector('.delegate-more') : null) ?? li.querySelector('.delegate-link')));
     target?.focus({ preventScroll: true });

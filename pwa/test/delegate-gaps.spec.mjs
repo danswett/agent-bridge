@@ -95,3 +95,22 @@ test('a focused name in the Earlier line keeps focus when loading earlier messag
   await expect(moved).toBeVisible();
   await expect(moved).toBeFocused();
 });
+test('a focused fold toggle goes with its fold when a new message moves the fold from under the latest reply into the gap after it', async ({ page }) => {
+  const running = [{ id: 'a', name: 'A run', status: 'idle', outcome: 'done', startedAt: 9, endedAt: 8 }, { id: 'b', name: 'B run', status: 'working', startedAt: 4 }];
+  const v = await gapped(page, 3, running);
+  const live = v.locator('.agent-block .delegate-events .delegate-fold-toggle');
+  await live.focus();
+  await expect(live).toBeFocused();
+  await page.evaluate(({ id, running }) => {
+    const d = window.agentBridgeDemo;
+    const ago = (m) => new Date(Date.now() - m * 60000).toISOString();
+    const t = { id: 't3', kind: 'person', at: ago(1), prompt: { from: 'person', text: 'Message 3' }, parts: [{ id: 't3-1', kind: 'response', text: 'Reply 3' }] };
+    d.host.historyTurns.set(id, [...d.host.historyTurns.get(id), t]);
+    d.upsert({ id, agent: 'copilot', title: 'Gapped', status: 'idle', updatedAt: t.at,
+      subagents: running.map((a) => ({ kind: 'background', shells: 0, ...a, startedAt: ago(a.startedAt), endedAt: a.endedAt ? ago(a.endedAt) : undefined })),
+      activity: { turn: t.id, kind: t.kind, responseTurn: t.id, responseId: t.parts[0].id, userMessage: t.prompt.text, userMessageFrom: t.prompt.from, response: t.parts[0].text, turnCount: 4 } });
+  }, { id: ID, running });
+  const moved = v.locator('.history > [data-turn="t2"] + .delegate-events .delegate-fold-toggle');
+  await expect(moved).toBeVisible();
+  await expect(moved).toBeFocused();
+});
