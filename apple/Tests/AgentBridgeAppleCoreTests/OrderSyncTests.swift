@@ -36,6 +36,10 @@ private actor Relay: AccountRecords {
     func conflict(_ count: Int) {
         conflicts = count
     }
+
+    func jumpOrder(to version: Int64) {
+        rows["order/p1"]?.version = version
+    }
 }
 
 private let epoch = String(repeating: "ab", count: 16)
@@ -108,6 +112,18 @@ private func sync(_ order: SessionOrder, _ relay: Relay, key epochKey: UInt8 = 1
     #expect(await engine.pull() == .synced)
     #expect(await (relay.gets, relay.puts) == (5, 5))
     #expect(await relay.orderVersion() == 1)
+}
+
+@MainActor @Test func aRecordAtTheLastVersionIsNeverPutOver() async throws {
+    let relay = Relay()
+    let order = device()
+    let engine = try sync(order, relay)
+    order.setPinned(key("a"), true)
+    #expect(await engine.pull() == .synced)
+    await relay.jumpOrder(to: Int64.max)
+    order.setPinned(key("b"), true)
+    #expect(await engine.pull() == .notFullySynced("remote-version"))
+    #expect(await (relay.puts, relay.orderVersion()) == (1, Int64.max))
 }
 
 @MainActor @Test func aRecordUnderAnotherKeyOrAClockGoingBackNeverWrites() async throws {
