@@ -65,10 +65,12 @@ public sealed class InstallStateTests : IDisposable
     [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"current\",\"PackageSha256\":\"SHA\"},\"Generation\":1}")]
     [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"C:/slots/x\",\"PackageSha256\":\"SHA\"},\"Generation\":1}")]
     [InlineData("{\"Current\":{\"Version\":\"one\",\"Folder\":\"slots/x\",\"PackageSha256\":\"SHA\"},\"Generation\":1}")]
-    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/x\",\"PackageSha256\":\"SHA\"},\"Generation\":0}")]
-    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/x\",\"PackageSha256\":\"SHA\"},\"Generation\":1,\"Pending\":7}")]
-    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/x\",\"PackageSha256\":\"SHA\"},\"Generation\":1,\"Previous\":{}}")]
-    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/x\",\"PackageSha256\":\"SHA\"}")]
+    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"config/0.1.1-SHA\",\"PackageSha256\":\"SHA\"},\"Generation\":1}")]
+    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/0.1.2-SHA\",\"PackageSha256\":\"SHA\"},\"Generation\":1}")]
+    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/0.1.1-SHA\",\"PackageSha256\":\"SHA\"},\"Generation\":0}")]
+    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/0.1.1-SHA\",\"PackageSha256\":\"SHA\"},\"Generation\":1,\"Pending\":7}")]
+    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/0.1.1-SHA\",\"PackageSha256\":\"SHA\"},\"Generation\":1,\"Previous\":{}}")]
+    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/0.1.1-SHA\",\"PackageSha256\":\"SHA\"}")]
     public void A_damaged_record_reads_as_damaged_with_a_reason_and_is_never_an_exception(string text)
     {
         Record(text.Replace("SHA", new string('a', 64)));
@@ -138,6 +140,8 @@ public sealed class InstallStateTests : IDisposable
         var three = Written(two, two with { Pending = null, Generation = 2 });
         Assert.Equal((1L, 2L, 3L), (one.Generation, two.Generation, three.Generation));
         Assert.Equal(4L, Written(three, three with { Generation = long.MinValue }).Generation);
+        // A generation carried in from elsewhere does not make the one on disk jump: only adoption, with no record, starts from it.
+        Assert.Equal(5L, Written(InstallStateFile.Read(root).State, three with { Generation = 50 }).Generation);
     }
 
     [Fact]
@@ -208,6 +212,24 @@ public sealed class InstallStateTests : IDisposable
     }
 
     [Fact]
+    public void A_failed_proof_list_built_by_hand_is_written_as_it_will_be_read()
+    {
+        FailedProof[] proofs = [new("0.3.0", 0, Now), new("", 1, Now), new("0.3.1", 1, Now), new("0.3.1", 2, Now),
+            .. Enumerable.Range(0, 40).Select(i => new FailedProof($"0.4.{i}", 1, Now))];
+        var (written, why) = InstallStateFile.Write(root, null, new InstallState(V1, null, null, 0, proofs));
+        Assert.Null(why);
+        Assert.Equal(written, InstallStateFile.Read(root).State);
+        Assert.Null(InstallStateFile.Write(root, written, written! with { Pending = V2 }).Why);
+    }
+
+    [Fact]
+    public void A_root_that_is_no_path_is_refused_and_nothing_throws()
+    {
+        var (written, why) = InstallStateFile.Write(null!, null, new(V1));
+        Assert.Null(written);
+        Assert.False(string.IsNullOrWhiteSpace(why));
+    }
+    [Fact]
     public void A_repeated_or_too_deep_unknown_member_still_leaves_a_record_that_reads()
     {
         var deep = string.Concat(Enumerable.Repeat("[", 20)) + string.Concat(Enumerable.Repeat("]", 20));
@@ -235,6 +257,8 @@ public sealed class InstallStateTests : IDisposable
     [InlineData("0.1.5-alpha", "0.1.5-beta", -1)]
     [InlineData("0.1.5-beta.10", "0.1.5-beta.2", 1)]
     [InlineData("0.1.5-beta.2", "0.1.5-beta.2.1", -1)]
+    [InlineData("9999999999.0.0", "0.1.0", 1)]
+    [InlineData("4294967296.0.0", "4294967295.0.0", 1)]
     public void Releases_are_ordered_by_number_and_a_release_is_above_its_pre_releases(string a, string b, int order)
     {
         Assert.Equal(order, VersionRef.Order(a, b));

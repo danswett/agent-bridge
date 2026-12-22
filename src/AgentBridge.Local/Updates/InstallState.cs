@@ -17,11 +17,11 @@ public sealed record VersionRef(string Version, string Folder, string PackageSha
     static readonly Regex VersionShape = new(@"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?\z", RegexOptions.CultureInvariant);
     static readonly Regex Sha256Shape = new(@"\A[0-9a-fA-F]{64}\z", RegexOptions.CultureInvariant);
 
-    // A folder is exactly <folder>/<name> under the root. Anything that could leave the root, and current\ (which no
-    // record ever names), is not a version folder.
+    // A folder is exactly slots/<version>-<sha256> under the root, naming this version and package: nothing else, so
+    // nothing that could leave the root and not current\ (which no record ever names), is a version folder.
     public bool Valid => Version is not null && Folder is not null && PackageSha256 is not null
         && VersionShape.IsMatch(Version) && Sha256Shape.IsMatch(PackageSha256)
-        && Folder.Split('/') is [var parent, var name] && SafeName(parent) && SafeName(name);
+        && Folder.Split('/') is ["slots", var name] && SafeName(name) && name == Version + "-" + PackageSha256;
 
     static bool SafeName(string name) => name.Length is > 0 and <= 200 && name is not ("." or "..") && name.Trim() == name
         && name.IndexOfAny([.. Path.GetInvalidFileNameChars(), ':', '\\', '/']) < 0;
@@ -40,7 +40,7 @@ public sealed record VersionRef(string Version, string Folder, string PackageSha
     {
         var (coreA, preA) = Parts(a);
         var (coreB, preB) = Parts(b);
-        var core = coreA.CompareTo(coreB);
+        var core = coreA.Zip(coreB, (x, y) => x.CompareTo(y)).FirstOrDefault(c => c != 0);
         if (core != 0) { return core; }
         if (preA.Length == 0 || preB.Length == 0) { return (preA.Length == 0 ? 1 : 0) - (preB.Length == 0 ? 1 : 0); }
         // SemVer: identifier by identifier, numbers by value and below words, fewer identifiers first (beta.10 > beta.2).
@@ -55,10 +55,16 @@ public sealed record VersionRef(string Version, string Folder, string PackageSha
         return idsA.Length.CompareTo(idsB.Length);
     }
 
-    static (Version Core, string Pre) Parts(string version)
+    // Major, minor and patch by value at any size: System.Version read a number above int32 as no version (0.0), and
+    // put 9999999999.0.0 below 0.1.0. What is not a version (a damaged count's name) orders as 0.0.0.
+    static (System.Numerics.BigInteger[] Core, string Pre) Parts(string version)
     {
         var dash = version.IndexOf('-');
-        return (System.Version.TryParse(dash < 0 ? version : version[..dash], out var core) ? core : new Version(0, 0), dash < 0 ? "" : version[(dash + 1)..]);
+        var core = (dash < 0 ? version : version[..dash]).Split('.');
+        System.Numerics.BigInteger[] numbers = [0, 0, 0];
+        if (core.Length == 3 && core.All(n => n.Length > 0 && n.All(char.IsAsciiDigit)))
+        { numbers = [.. core.Select(n => System.Numerics.BigInteger.Parse(n, System.Globalization.CultureInfo.InvariantCulture))]; }
+        return (numbers, dash < 0 ? "" : version[(dash + 1)..]);
     }
 }
 
@@ -212,19 +218,28 @@ public static partial class InstallStateFile
     // still in place (tests stop there).
     public static (InstallState? Written, string? Why) Write(string root, InstallState? expected, InstallState next, Action? beforeReplace = null)
     {
-        var path = Path.Combine(root, FileName);
-        var staging = Path.Combine(root, $".state-{Guid.NewGuid():N}.tmp");
+        string? staging = null;
         try
         {
+            var path = Path.Combine(root, FileName);
+            staging = Path.Combine(root, $".state-{Guid.NewGuid():N}.tmp");
             if (!next.Current.Valid || next.Previous is { Valid: false } || next.Pending is { Valid: false }) { return (null, "the next record names a version that cannot be used"); }
             if (Linked(path)) { return (null, "a link is in the record's path"); }
             using var writer = Lock(root);
             if (writer is null) { return (null, "another writer holds the record"); }
             var disk = Read(root);
             if (expected is null ? disk.Read == StateRead.Ok : disk.State != expected) { return (null, "the record changed since it was read"); }
-            var floor = Math.Max(disk.State?.Generation ?? 0, next.Generation > 0 ? next.Generation - 1 : 0);
+            // The record on disk sets the generation; only with none to read (adoption) does the caller's carry in.
+            var floor = disk.State?.Generation ?? (next.Generation > 0 ? next.Generation - 1 : 0);
             if (floor == long.MaxValue) { return (null, "the generation cannot rise further"); }
-            var written = next with { Generation = floor + 1 };
+            // The counts as Read will take them back, so what is returned is what the next look reads.
+            var proofs = new List<FailedProof>();
+            foreach (var p in next.FailedProofs ?? [])
+            {
+                if (proofs.Count == MostFailedProofs) { break; }
+                if (p is { Version.Length: > 0, Count: > 0 } && proofs.All(q => q.Version != p.Version)) { proofs.Add(p); }
+            }
+            var written = next with { Generation = floor + 1, FailedProofs = [.. proofs] };
             var json = Kept(path);
             json["Current"] = Node(written.Current);
             json["Previous"] = Node(written.Previous);
@@ -241,11 +256,11 @@ public static partial class InstallStateFile
             File.Move(staging, path, overwrite: true);
             return (written, null);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or NotSupportedException or System.Security.SecurityException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or NotSupportedException or ArgumentException or System.Security.SecurityException)
         { return (null, $"the record could not be written ({e.GetType().Name})"); }
         finally
         {
-            try { File.Delete(staging); }
+            try { if (staging is not null) { File.Delete(staging); } }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
     }
