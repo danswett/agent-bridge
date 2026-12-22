@@ -45,7 +45,15 @@ public sealed class UpdateRequest(string root, Action? claimed = null)
         claimed?.Invoke();
         try
         {
-            if (JsonSerializer.Deserialize<Request>(File.ReadAllBytes(claim), Json) is not { Transaction.Length: > 0, Generation: > 0, Next: { } next, HelperPid: > 0, HelperStarted: > 0 } read)
+            byte[] bytes;
+            using (var file = new FileStream(claim, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                // Bounded before it is loaded, as WriterIntent and UpdateAcknowledgment are: a damaged large one is damage.
+                if (file.Length is <= 0 or > 4096) { return null; }
+                bytes = new byte[file.Length];
+                file.ReadExactly(bytes);
+            }
+            if (JsonSerializer.Deserialize<Request>(bytes, Json) is not { Transaction.Length: > 0, Generation: > 0, Next: { } next, HelperPid: > 0, HelperStarted: > 0 } read)
             {
                 return null;
             }
@@ -53,7 +61,12 @@ public sealed class UpdateRequest(string root, Action? claimed = null)
             return read;
         }
         catch (Exception e) when (e is JsonException or InvalidDataException or IOException or UnauthorizedAccessException) { return null; }
-        finally { File.Delete(claim); }
+        finally
+        {
+            // The request read stands even if its claim can't be removed now; the claim names no live request.
+            try { File.Delete(claim); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
     }
 
     // Under the package lock: the request's gates, then the helper's durable intent. Null when admitted; otherwise why not.
