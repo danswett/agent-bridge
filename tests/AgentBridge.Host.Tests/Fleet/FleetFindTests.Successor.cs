@@ -93,6 +93,17 @@ public sealed partial class FleetFindTests
         Assert.Equal(("found", W), (Text(line, "result"), Text(line.GetProperty("session"), "sessionId")));
     }
 
+    // #8610 review: W's chain [Z, Y, X] makes a live Z (published by an older host with replaces Y only) the nearer session, so X
+    // answers Z, not W; and a chain's order is a link even for an id with no row: W [Z, Y, X] with Y replacing Z is a cycle.
+    [Fact]
+    public async Task Follow_successor_stops_at_a_published_intermediate_and_sees_a_cycle_through_a_missing_one()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var mixed = await Follow(Op(On(Row(Z, "idle", Y), Row(W, "idle", Z, Z, Y, X))), X);
+        Assert.Equal(("found", Z, X), (Text(mixed, "result"), Text(mixed.GetProperty("session"), "sessionId"), Text(mixed, "redirectedFrom")));
+        Assert.Equal("notFound", Text(await Follow(Op(On(Row(W, "idle", Z, Z, Y, X), Row(Y, "idle", Z))), X), "result"));
+    }
+
     // #8610 review: the cycle check visits each row and edge once; peeling one leaf per pass made a long chain quadratic.
     [Fact]
     public void The_lineage_cycle_check_is_linear_in_a_long_chain()

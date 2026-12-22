@@ -877,7 +877,12 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 outcome = "ambiguous";
                 return new { result = "ambiguous", fleetScope = snapshot.FleetScope, candidates = next.Concat(rivals).Select(r => Candidate(r.Machine, r.Session)).ToList() };
             }
-            hops += distance + 1;
+            // An id the chain skips that still has a covering row (an older host published it with replaces only) is the nearer
+            // session, as it would be hop by hop: stop there, charged only the hops to it.
+            var nearer = Enumerable.Range(0, distance).Reverse().FirstOrDefault(k => covering.Any(x => x.Sessions.Any(s =>
+                !FleetSessionMatch.IsStale(s) && FleetSessionId.ForNode(s.SessionId, s.Node) == lineage[k])), -1);
+            if (nearer >= 0) { id = lineage[nearer]; hops += distance - nearer; }
+            else { hops += distance + 1; }
             if (hops > MaxSuccessorHops || !visited.Add(id)) { return answer; }
             var hit = FindExact(snapshot, id, machine, now, out var reached);
             if (reached == "notFound") { from = id; continue; }
@@ -906,6 +911,13 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 if (!seen.Add(named)) { continue; }
                 foreach (var lineage in byId[named]) { rows.Add((named, lineage)); }
             }
+        }
+        // A chain's order is a link too, even for an id with no row: [Z, Y, X] says Z replaced Y and X, and Y replaced X.
+        var count = rows.Count;
+        for (var i = 0; i < count; i++)
+        {
+            var lineage = rows[i].Lineage;
+            for (var k = 0; k < lineage.Count - 1; k++) { rows.Add((lineage[k], lineage.Skip(k + 1).ToList())); }
         }
         return rows;
     }
