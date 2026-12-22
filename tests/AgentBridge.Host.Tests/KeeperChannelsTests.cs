@@ -159,6 +159,16 @@ public sealed class KeeperChannelsTests
         // #9334: the empty GUID names no op, as for epoch, and the writer leaves oldest out when there is none, so a null oldest is malformed.
         Assert.Equal("bad-argument", Reason(channels.Report(keeper, With(new { op = Guid.Empty.ToString("D"), since = "2026-12-16T17:00:00.0000000+00:00" }), now)));
         Assert.Equal("bad-argument", Reason(channels.Report(keeper, With(null!), now)));
+        // The writer names an oldest op only behind an open turn holding mail, so one between turns or with nothing held is malformed.
+        var waiting = new { op = op.ToString("D"), since = "2026-12-16T17:00:00.0000000+00:00" };
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, JsonSerializer.SerializeToElement(new
+        {
+            request = request.ToString("D"), turn = (string?)null, since = (string?)null, held = 0, urgent = 0, oldest = waiting,
+        }), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, JsonSerializer.SerializeToElement(new
+        {
+            request = request.ToString("D"), turn = "acp-turn-1", since = "2026-12-16T18:00:00.0000000+00:00", held = 0, urgent = 0, oldest = waiting,
+        }), now)));
         Assert.Null(channels.TurnOf(Session, now));
         Assert.Equal("reported", Result(channels.Report(keeper, With(new { op = op.ToString("D"), since = "2026-12-16T17:00:00.0000000+00:00" }), now)));
         Assert.Equal((op, DateTimeOffset.Parse("2026-12-16T17:00:00Z")), channels.TurnOf(Session, now)?.Turn.Oldest);
