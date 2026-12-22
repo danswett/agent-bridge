@@ -257,7 +257,7 @@ public sealed class RecordFramesTests
 
     static Task Reply(WebSocket ws, object frame) => ws.SendAsync(JsonSerializer.SerializeToUtf8Bytes(frame), WebSocketMessageType.Text, true, default);
 
-    [Fact]
+    [Fact, Trait("Category", "Network")]
     public async Task RecordGetAsync_returns_the_relays_version_and_body()
     {
         var (relay, client) = await Scripted(async ws =>
@@ -275,7 +275,7 @@ public sealed class RecordFramesTests
         Assert.Equal(new byte[] { 0, 1, 2, 3 }, r.Body);
     }
 
-    [Fact]
+    [Fact, Trait("Category", "Network")]
     public async Task RecordPutAsync_leads_with_its_type_and_returns_a_conflicts_current_version()
     {
         var (relay, client) = await Scripted(async ws =>
@@ -292,7 +292,7 @@ public sealed class RecordFramesTests
         Assert.Equal(new RecordResult("conflict", 5, null), await client.RecordPutAsync("order", "default", 2, [0, 255, 128]));
     }
 
-    [Fact]
+    [Fact, Trait("Category", "Network")]
     public async Task A_record_reply_of_the_wrong_type_is_ignored_and_odd_fields_read_leniently()
     {
         var (relay, client) = await Scripted(async ws =>
@@ -310,7 +310,7 @@ public sealed class RecordFramesTests
         Assert.Equal("records.put-result", await stray.Task.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
-    [Fact]
+    [Fact, Trait("Category", "Network")]
     public async Task Pending_record_requests_fail_when_the_connection_ends()
     {
         var (relay, client) = await Scripted(async ws =>
