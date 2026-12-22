@@ -61,6 +61,8 @@ size_cap:
     - { pr: 6606, head: 251628ffde3bf64fdeafbf91482e033c8b28ccf5, reason: "Owner standing size ceiling <=690 WHOLE (concurrent fleet end operations), 690 WHOLE, exact head only, void on growth" }
     - { pr: 6606, head: 47e6cce58e5a9e8c169cbcb63cfa11e569f2ae0d, reason: "Owner 06:5x PT Dec 10 size ceiling <=690 WHOLE (concurrent fleet end operations), exact head only, void on growth" }
     - { pr: 6426, head: b079e1b58305b6ad5654de4b627c02c64b5bec52, reason: "Owner 06:5x PT Dec 10 size ceiling <=527 WHOLE (inbox readers durable ingest log), exact head only, void on growth" }
+    - { pr: 8200, head: 1ddea034426a8a610f424fc9b8af7da888388f31, reason: "QL R11b Dec 21 size grant (sensitive), 743 WHOLE, exact head only, void on growth" }
+    - { pr: 8196, head: 075cf32c6d8a8effdb5f7e9f4969579855855783, reason: "QL R11b Dec 21 size grant (sensitive), 571 WHOLE, exact head only, void on growth" }
     - { pr: 6190, head: fce994b7f638230a906a262d1ae2b9f7c4c06342, reason: "Owner 06:5x PT Dec 10 size ceiling <=560 WHOLE (agent sender marks for busy prompts), exact head only, void on growth" }
     - { pr: 6616, head: bc59426fc03889dbb2234f152414e6aafdd4c94d, reason: "Owner S45 Dec 9 size exception <=620 WHOLE (ENG427 R2), 620 WHOLE, exact head only, void on growth" }
     - { pr: 6644, head: c6230d7df4cca0d954d8aa6327ab93baf2a0ac35, reason: 'Owner S45 Dec 9 size exception <=560 WHOLE (P0 beta MCP wiring #5880), 527 WHOLE, exact head only, void on growth' }
