@@ -55,12 +55,14 @@ public sealed partial class InboxStore
         return (string?)null;
     });
 
-    // N1c (§11.3): a re-armed schedule now lives in the runtime incarnation that re-made it. Its created time and interval stay, so a one-off
-    // still falls due when it first would have. False when the row is gone.
-    public bool Rearmed(Guid id, Guid epoch, long runtimeId) => Progress(() =>
+    // N1c (§11.3): a re-armed schedule now lives in the runtime incarnation that re-made it. Its created time stays; its due time is anchored
+    // where the runtime re-made it (at, with the interval as re-made: rounded, or a one-off's time left), so a crash and reload never sees it
+    // overdue against its old deadline (#8305). False when the row is gone.
+    public bool Rearmed(Guid id, Guid epoch, long runtimeId, DateTimeOffset at, long? intervalMs) => Progress(() =>
     {
         using var t = Begin();
-        if (Exec("UPDATE keeper_schedules SET epoch = $1, runtime_id = $2 WHERE id = $0", id, epoch, runtimeId) != 1) { return false; }
+        if (Exec("UPDATE keeper_schedules SET epoch = $1, runtime_id = $2, last_fired_at = $3, interval_ms = $4 WHERE id = $0",
+            id, epoch, runtimeId, at.UtcTicks, intervalMs) != 1) { return false; }
         Commit();
         return true;
     });

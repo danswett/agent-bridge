@@ -65,7 +65,7 @@ public sealed class KeeperSchedules
         if (n.Fired || n.Prompt is null || !expected.TryGetValue(key, out var rows)
             || store.Schedules(n.Session).Any(s => s.Epoch == n.Epoch && s.RuntimeId == n.RuntimeId)) { return Apply(store, n); }
         var row = rows.Peek();
-        store.Rearmed(row, n.Epoch, n.RuntimeId);
+        store.Rearmed(row, n.Epoch, n.RuntimeId, n.At, n.IntervalMs);
         rows.Dequeue();
         planned.Remove((row, n.Epoch));
         if (rows.Count == 0) { expected.Remove(key); }
@@ -92,7 +92,7 @@ public sealed class KeeperSchedules
             if (!Arm(r, text is null ? () => $"/after {Span(Math.Max(0, (long)(left - Clock()).TotalMilliseconds))} {s.Prompt}" : () => text, log)) { return; }
             // Expected only once armed, so a refused one leaves nothing behind; its created notice still cannot come first, as notices are
             // handled on this same loop after Plan returns.
-            var key = (r.Session, s.Prompt, Shape(s.SelfPaced ? null : Minutes(s.IntervalMs!.Value) * 60_000, s.Recurring));
+            var key = (r.Session, s.Prompt, Shape(s.SelfPaced ? null : Whole(s.IntervalMs!.Value), s.Recurring));
             if (!expected.TryGetValue(key, out var rows)) { expected[key] = rows = new(); }
             rows.Enqueue(s.Id);
             planned.Add((s.Id, r.Epoch));
@@ -105,6 +105,9 @@ public sealed class KeeperSchedules
 
     // Rounded up without overflowing near long.MaxValue (#8305).
     static long Minutes(long ms) => Math.Max(1, ms / 60_000 + (ms % 60_000 == 0 ? 0 : 1));
+
+    // The interval as re-armed, in milliseconds, saturating at long.MaxValue rather than overflowing (#8305).
+    static long Whole(long ms) => Minutes(ms) is var minutes && minutes > long.MaxValue / 60_000 ? long.MaxValue : minutes * 60_000;
 
     static DateTimeOffset Later(DateTimeOffset from, long ms) =>
         ms >= (DateTimeOffset.MaxValue - from).TotalMilliseconds ? DateTimeOffset.MaxValue : from.AddMilliseconds(ms);
