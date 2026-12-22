@@ -40,8 +40,8 @@ on as the repository stands. Two routes are left, and the owner chooses (section
 | | Route A: move the repository to an organization, finish #8282 | Route B: a landing train in main's merge step (this document) |
 | --- | --- | --- |
 | Works on this repository today | no | yes |
-| What tests a batch | the fast ring, hosted Linux, about 4 minutes (#8759) | the same jobs main's push run would run for the batch |
-| Main after a batch | still needs its own full run; can still go red on Windows-only failures | already tested as one tree |
+| What tests a batch | the fast ring, hosted Linux, about 4 minutes (#8759) | the pull request ring, on the batch as one tree on today's main (section 4, step 3) |
+| Main after a batch | still needs its own full run; can still go red on Windows-only failures | already tested as one tree on the pull request ring; main's own run still follows until T8 |
 | Cost outside CI | 350 files name `danswett/agent-bridge` (16 under `src/`) and 29 name its Pages host; both Apps and every self-hosted runner registration must be checked or redone; hosted concurrency follows the organization's plan, not the owner's | one ruleset for the train's branches; the merge step switched on |
 | Built so far | slices 1 and 2, unmerged | the merge step, late carry, test-after-review and main borrowing runners are on main |
 | Bisecting a red batch | GitHub's | ours (section 6) |
@@ -76,14 +76,37 @@ One train runs at a time, in the merge step (`merge-step-v1`, environment `merge
    moves `landing/<main8>-<n>` to it. Each step therefore has the same parent and the same tree that GitHub's squash
    of that member onto main will produce. A member that conflicts is left out with a comment, and the batch goes on
    without it. No checkout, no build.
-3. **Test the candidate.** The push to `landing/**` starts CI on the candidate as if it were a push to main from the
-   candidate's base: the same plan (`plan --main-push`), jobs, runner pools and `plan-base` record. Release, signing
-   and publishing stay keyed to `refs/heads/main` and do not run.
+3. **Test the candidate.** The train opens a pull request from `landing/<name>` into main and the ordinary pull
+   request ring tests it (ruled Dec 22 by the Chief and Engineering, in place of a run that imitates a push to main:
+   `ci.yml` has about 60 conditions keyed to a push to main). `ci.yml` knows the candidate by its branch and the
+   train's bot author together, never by a label, and skips only the wait for review receipts and the merge rule's
+   static rules for it: its members already passed both at their own heads. `merge-rule` stays required and never
+   succeeds on it, so it cannot be merged; the train closes it after the verdict. It is left out of the counts, the
+   merge-rule sweeps and "pull request zero". Release, signing and publishing do not run for a pull request.
+
+   What the candidate's run trusts: as for any same-repository pull request, its workflow files come from the
+   tested merge, so a member that changes `.github/workflows` changes the run that tests its batch. That is the
+   exposure the member's own pull request run already has, and less: a member is here only after both reviews and
+   `merge-rule` passed at its head, and workflows are sensitive paths. The run holds a pull request's token and
+   secrets, not the merge token. The verdict is read and acted on by main's code in the merge step, never by the
+   candidate's. Main's own push run still follows each batch (below); T8, which would drop it, must not apply to
+   a batch that changes a workflow, an action or the Quality tool.
 4. **Land.** When the candidate's named jobs are green (the `main_green` list, read from the API as GitHub Actions'
    check runs at their latest attempt), the job squash-merges each member in order with `expectedHeadOid`. Before each
    merge it reads main's head and requires its tree to equal the candidate's tree at the step before. That is the
    base fence auto-arm lacks today ("no base-sha fence exists", auto-arm.yml). A member whose head moved, or a main
-   that moved, stops the landing there.
+   that moved, stops the landing there. Before the first merge it also requires the tree the ring tested (the
+   candidate pull request's merge with main) to equal the candidate's tip tree; if main moved, the batch is tested
+   again.
+
+   This fence is a read and then a write, not one atomic step: GitHub's merge call takes an expected head, not an
+   expected base. So the train does not prevent main moving in that window; it narrows it and detects it. The merge
+   step is the only automation that merges into main and runs one at a time (group `merge-step`), which leaves an
+   admin merge or a direct push by the owner as the only writer that can race it. Step 5 detects that, and main is
+   then tested by its own push run as today, so an untested tree is never accepted as tested. Closing the window
+   needs main moved by a fast-forward of the ref to the candidate's tip, which GitHub refuses unless main is still
+   the candidate's base; that is a ruleset change and a different record on each pull request, and is the owner's
+   choice (O6).
 5. **Check.** After the last merge, main's tree must equal the candidate's. If it does, the `carry` job posts the
    checkpoint for the batch's last commit and the next train starts. If it does not (an admin merge raced it, or a
    landing stopped part way), main is left to its ordinary push run, exactly as today, and the train waits for that.
@@ -117,10 +140,11 @@ A batch fails if any member breaks the combination or a job flakes. With an inde
 a batch of `K` passes with chance `(1-f)^K`: at `f` = 2%, 85% for 8 and 74% for 15; at 5%, 66% and 46%. `f` is not
 measured. Shadow mode (section 8) measures it before `K` is raised.
 
-Runners: the candidate's run takes the place of main's push runs, on the main pools, one at a time; it is not
-added to them. Pull request runs are untouched. With one train at a time, a stale run can hold at most the train, and
-the train has a deadline (section 6), so the three lanes and the hand-cancelling of stale main runs are not needed
-once T8 lands.
+Runners: the candidate's run is one more pull request run on the pull request pools, one at a time. Main's push runs
+drop from one per merge to one per batch, on the main pools. Until T8 that run still follows each batch, so `W` for a
+merge is the candidate's run alone, but main's lanes are still used once per batch. With one train at a time a stale
+run can hold at most the train, and the train has a deadline (section 6), so the three lanes and the hand-cancelling
+of stale main runs are not needed once T8 lands.
 
 ## 6. Failure and bisect
 
@@ -170,13 +194,20 @@ What stops when it is on:
 
 ## 9. Decisions for the owner (nothing here is changed by a slice)
 
-- O1: Route A or Route B (section 2). Recommended: B.
+- O1: Route A or Route B (section 2). DECIDED, owner, Dec 22 00:04 PT, relayed by the Chief: Route B only, no move to an
+  organization.
 - O2: a ruleset for `landing/**`: only the automation App may create, update or delete these branches. Without it the
   train stays in `shadow` at most.
 - O3: `MERGE_STEP=on`. Its open preconditions are unchanged by this design: the `merge-step` environment holds no
   secret yet and the repository-level copy of the App key remains (#9097), and #8560 is unmerged.
 - O4: required checks on main do not change in any phase.
 - O5: #8759: hold it unmerged unless Route A is chosen.
+- O6 (optional, not needed for `on`): land a batch by fast-forwarding main to the tested candidate in place of one
+  squash per member. It is the only atomic form (section 4, step 4). It needs the automation App allowed to update
+  main without a pull request, and members would show as closed with a comment naming their commit, not as merged.
+  Recommendation: no for now; decide from what shadow mode counts as races.
+- For the Chief, not the owner: the variable `AB_LANDING_TRAIN_LOGIN` (#9377) names the train's bot login. It must be
+  the automation App's bot, never a person's login.
 
 ## 10. Slices (each its own pull request; workflows and the Quality tool are sensitive, 400 soft)
 
@@ -185,8 +216,8 @@ What stops when it is on:
 | T1 | this document, and the status updates in stacked-layer-ci.md | |
 | T2 | `landing-plan`: picks members and order from a snapshot, pure, with the member checks from #8759; prints in `shadow` | T1 |
 | T3 | the candidate builder (API only), conflict ejection, branch clean-up; `shadow` only | T2 |
-| T4 | `ci.yml`: a `landing/**` push plans and runs as a main push from the candidate's base; its own concurrency group | T3 |
-| T5 | the verdict, the tree fence, landing, the after-check and bisect; `on` | T4, O2, O3 |
+| T4 | `ci.yml`: the candidate's pull request (branch `landing/**` and the train's bot author) skips the receipt wait and the merge rule's static rules (#9377) | T3 |
+| T5 | the candidate's pull request opened and closed, the verdict, both tree checks, landing, the after-check and bisect; candidates left out of sweeps and counts; `on` | T4, O2, O3 |
 | T6 | the batch checkpoint in `carry`; one train a run in place of one pull request a run | T5 |
 | T7 | refresh of heads whose run failed on a red main (extends #8560) | #8560 |
 | T8 | main accepts the candidate's run for an identical tree | Quality's written agreement (`quality/pr-result-reuse.md`) |
@@ -194,10 +225,11 @@ What stops when it is on:
 
 ## 11. Open points
 
-- Whether a run started by an App's push to `landing/**` gets the same runner routing and caches as a main push
-  without widening who can write main's caches. T4 must answer this before any code.
+- Answered Dec 22: the candidate is not run as a push to main, so it gets the pull request ring's runner routing
+  and caches, and nothing about who can write main's caches changes. The cost is that main's own push run still
+  follows every batch until T8.
 - Whether GitHub's squash of a stack's top always yields the tree the candidate built. Step 5 detects a mismatch; it
   does not prevent one.
-- The merge call has no "expected base" argument, so the fence in step 4 is a read then a write. The window is the
-  time of one API call, and step 5 catches what gets through.
+- The merge call has no "expected base" argument, so the fence in step 4 is a read then a write (step 4 and O6).
+  Shadow mode counts how often main moved in that window.
 - `revert-culprit` has not been checked against a run that covers several commits (ci-runners.md says so today).
