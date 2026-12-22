@@ -25,6 +25,10 @@ public sealed class HostSwitcherCrashTests
         { true, "proof:1", "new", 0 },      // it proved itself; the record does not say so yet
         { true, "write:2", "new", 0 },      // committed
         // The release never serves: every stop is on the way to "still on previous, counted".
+        { false, "write:1", "old", 0 },
+        { false, "ask:1", "old", 0 },
+        { false, "end:1", "none", 0 },
+        { false, "start:1", "new", 0 },     // also the crash just after its proof fails: reading a proof changes nothing
         { false, "end:2", "none", 0 },      // the unproven host was ended; previous is not started yet
         { false, "start:2", "previous", 0 }, // previous runs again; the failed proof is not counted yet
         { false, "write:2", "previous", 1 }, // counted
