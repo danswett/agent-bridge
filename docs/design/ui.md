@@ -2434,12 +2434,14 @@ machine, online ones first, then the account's offline machines (#213):
        counts left out. Open: one session row per session (the §5.1 row: title, state; line 2 "model ·
        effort · context"), the first five, then "Show all N" in place. Not reported: the count from
        line 2 only. "Needs you" rows open the session as in the lane (§6.1).
-       The PWA (#7658) draws these rows and counts from the sessions held in the existing
-       per-machine store, in a stable order; its rows do not open a session yet.
-       Names are available only for already-held links (All machines or the chosen machine);
-       other machines keep their reported count until selected. It opens no new link or request.
-       Empty or missing data produces no list. Last-reported names stay through the reconnect grace
-       (#950), then a still-stale machine's list is hidden. **View sessions** and **Show sessions**
+       The PWA (#7658) draws these rows and counts from each machine's live roster record
+       (`sessions[]`: id, name, state, model, effort, context tier), in a stable order; its rows do
+       not open a session yet. Every machine has names, chosen or not, with no new link or request.
+       Empty or missing data, or no live record, produces no list. A complete live record with no
+       sessions reads "No sessions running", never the host's own count. A partial one (`truncated`, the
+       legacy companion or a discovery hold, roster.md Dual view) says so: "64 idle · partial, 64 of
+       100" and "Show 64 of 100", or "partial" and "Show 64 listed" with no `total`; with no rows,
+       "100 sessions · none listed" or "Partial · none listed". **View sessions** and **Show sessions**
        keep the existing machine callback. Can run stays absent when unreported.
     6. **Launch here.** In Actions when the machine is Online and not View only. Opens the New
        session flow (§6.15) with this machine chosen. Offline, View only and "Discovery held" hide it, and a
