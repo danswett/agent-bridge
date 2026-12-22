@@ -12,8 +12,16 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.14.0" />
-    <PackageReference Include="YamlDotNet" Version="18.1.2" />
+    <!-- 18.1.1, not 18.1.2: the self-hosted runners restore through packagefeedproxy.microsoft.io, which does not list 18.1.2 yet (NU1102).
+         Owner call 2026-12-21 22:47 PT: pin 18.1.1 and suppress GHSA-r5w3-c3gf-w53h (patched in 18.1.2) for this CI-only tool, which parses
+         the repository's own workflow and catalog YAML. Bump to 18.1.2 and drop the suppression once the proxy has it: #9326. -->
+    <PackageReference Include="YamlDotNet" Version="18.1.1" />
     <PackageReference Include="System.Reflection.MetadataLoadContext" Version="8.0.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- See the YamlDotNet pin above. -->
+    <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-r5w3-c3gf-w53h" />
   </ItemGroup>
 
   <ItemGroup>
