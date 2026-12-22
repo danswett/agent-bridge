@@ -723,13 +723,13 @@ public sealed class UpdateObserverLoopTests : IDisposable
         Assert.Equal(acknowledged ? "idle" : "aborted", await Step());
     }
 
+    // The loop this machine runs acknowledges every abort while nothing is fenced on the old host.
     [Fact]
     public void The_observer_acknowledges_aborts_while_nothing_is_fenced()
     {
-        var repo = new DirectoryInfo(AppContext.BaseDirectory);
-        while (!File.Exists(Path.Combine(repo.FullName, "AgentBridge.slnx"))) { repo = repo.Parent ?? throw new IOException("repository root not found"); }
-
-        Assert.Contains("AbortAcknowledged = _ => true,", File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.HostLauncher", "ObserverMode.cs")));
+        var loop = AgentBridge.HostLauncher.ObserverMode.Loop(root, profile, Me(), _ => { });
+        Assert.True(loop.AbortAcknowledged(new BaselineHandoff.Record("0123456789abcdef0123456789abcdef", 3, BaselineHandoff.Phase.Aborting, 10, 20,
+            time.GetUtcNow(), time.GetUtcNow(), 1, OldPair)));
     }
 
     // One that cannot be finished yet (its marker's lock is held a while) is tried again, never skipped to the health gate:
