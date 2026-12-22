@@ -91,6 +91,30 @@ public partial class AgentLiteSenderTests
         Assert.Equal(expects ? 2 : 1, calls);
     }
 
+    // #9134 review: an acknowledgement without the reply marker leaves a reply send unconfirmed; a receipt carries no marker either,
+    // so its record answers unsupported and asks nobody, rather than turning a matching hash into delivered.
+    [Fact]
+    public async Task A_reply_send_without_its_marker_is_never_proven_by_a_receipt()
+    {
+        using var r = new Rig();
+        var calls = 0;
+        string? sha = null;
+        r.Link.Reply = (message, _) =>
+        {
+            calls++;
+            var id = RequestOf(message);
+            sha ??= Envelope.Parse(Codec.TryBase64Url(System.Text.Json.JsonSerializer.SerializeToElement(message).GetProperty("envelope").GetString()!, out var b) ? b : []).Body.DataSha256;
+            return Task.FromResult(new LiteAck(calls == 1 ? "delivered" : "receipt", calls == 1 ? null : "delivered", id, 0) { DataSha256 = sha });
+        };
+        var sender = Probing(r);
+        var caller = Caller with { Session = "0b8e0d4c-5a3e-4f1b-9c2d-7e6f5a4b3c2d" };
+        var sent = await sender.SendAsync(caller, new LiteSendInput(Other, "agent-b2", "hello") { ReplyTo = Guid.NewGuid() }, default);
+        Assert.Equal((LiteKind.Unconfirmed, AgentLiteSender.BadAck), (sent.Kind, sent.Code));
+
+        Assert.Equal(new LiteReceiptReply("unknown", AgentLiteSender.LookupUnsupported, sent.Request), await sender.ReceiptAsync(caller, sent.Request, default));
+        Assert.Equal(1, calls);
+    }
+
     [Theory]
     [InlineData("timeout", AgentLiteSender.LookupTimeout)]
     [InlineData("off", AgentLiteSender.LookupOff)]

@@ -369,7 +369,8 @@ ended the open (an I/O error, a refused or failed handshake, a closed relay sock
 sent, so the send is offline and the sender's custody holds it for resend under the same request id (#7502). The receiver/probe and pipe foundation A
 are merged ([A](https://github.com/danswett/agent-bridge/pull/5250)); sender B is built ([#8954](https://github.com/danswett/agent-bridge/issues/8954)) for
 direct sends: a probe goes only to this host or a peer the sender is told answers one (a strict older host can drop the link on an
-unknown frame), so any other peer answers `unknown` with `lookup:unsupported` and nothing is sent. Relay-route sends keep no record.
+unknown frame), so any other peer answers `unknown` with `lookup:unsupported` and nothing is sent. A reply send (`replyTo`) answers the
+same without a probe, since a receipt carries no reply marker. Relay-route sends keep no record.
 Fleet-tool slice 3 is **DEFERRED**. No new envelope action is added: the vectors in `docs/protocol/vectors/agent-envelope.json` do not change.
 
 **What already holds.** The envelope id is the request id. The receiver remembers `peer/request` for 150 s (in memory, at most 4,096

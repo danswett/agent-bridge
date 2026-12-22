@@ -8,7 +8,8 @@ internal sealed class LiteReceiptRecords(TimeProvider time)
 {
     public const int PerCredential = 64, Total = 256, KeepSeconds = 120;
 
-    internal sealed record Entry(LiteSender From, string Request, string Peer, string Session, long IssuedAt, string DataSha256);
+    // Reply: a reply send (replyTo), which no receipt can prove, since a receipt carries no reply marker.
+    internal sealed record Entry(LiteSender From, string Request, string Peer, string Session, long IssuedAt, string DataSha256, bool Reply = false);
 
     readonly List<Entry> entries = []; // oldest first
 

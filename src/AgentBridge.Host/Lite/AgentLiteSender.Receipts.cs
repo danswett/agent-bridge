@@ -26,6 +26,8 @@ public sealed partial class AgentLiteSender : ILiteReceipts
         LiteReceiptReply Unknown(string code) => new("unknown", code, request);
         bool Open() => sent.Peer != link.Self && mode is FleetMode fleet ? fleet.RelayOn : mode.On;
         if (!Open()) { return Unknown(LookupOff); }
+        // A receipt carries no reply marker, so it cannot prove a reply send was accepted as one: asked of nobody.
+        if (sent.Reply) { return Unknown(LookupUnsupported); }
         var probes = Probes ?? (link is CustodialLiteLink ? null : link);
         if (probes is null || sent.Peer != link.Self && ReceiptPeers?.Invoke(sent.Peer) != true) { return Unknown(LookupUnsupported); }
         if (link.Account != sent.From.Account || signer() is not { } key) { return Unknown(LookupUnavailable); }
@@ -78,10 +80,10 @@ public sealed partial class AgentLiteSender : ILiteReceipts
     }
 
     // Keeps the record of an agent's send that ended unconfirmed, or that its caller reads as unconfirmed (keep); a script's send is never looked up.
-    LiteOutcome Remember(LiteOutcome outcome, LiteSender from, string peer, string session, long issuedAt, byte[] data, bool keep = false)
+    LiteOutcome Remember(LiteOutcome outcome, LiteSender from, string peer, string session, long issuedAt, byte[] data, bool reply, bool keep = false)
     {
         if ((keep || outcome.Kind == LiteKind.Unconfirmed) && from.Kind == "agent")
-        { receipts.Add(new(from, outcome.Request, peer, session, issuedAt, EnvelopeBody.HashOf(data))); }
+        { receipts.Add(new(from, outcome.Request, peer, session, issuedAt, EnvelopeBody.HashOf(data), reply)); }
         return outcome;
     }
 

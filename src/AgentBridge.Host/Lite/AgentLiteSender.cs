@@ -308,7 +308,7 @@ public sealed partial class AgentLiteSender(
         var data = LiteAttachments.Bind(input.Text, files);
         byte[] envelope;
         var issuedAt = time.GetUtcNow().ToUnixTimeSeconds();
-        LiteOutcome Out(LiteKind kind, string? code) => Remember(new(kind, code, request) { NothingSent = kind == LiteKind.Refused }, from, peerId, input.Session, issuedAt, data);
+        LiteOutcome Out(LiteKind kind, string? code) => Remember(new(kind, code, request) { NothingSent = kind == LiteKind.Refused }, from, peerId, input.Session, issuedAt, data, input.ReplyTo is not null);
         try { envelope = LiteProfile.Seal(from, new LiteTarget(peerId, input.Session, Zero12), request, data, issuedAt, key.Sign); }
         catch (EnvelopeException) { return Out(LiteKind.Refused, Malformed); }
 
@@ -332,7 +332,7 @@ public sealed partial class AgentLiteSender(
         var watcher = WatchAsync();
         LiteOutcome Unconfirmed(string code) => Out(LiteKind.Unconfirmed, switchedOff || !Open() ? ModeSwitchedOff : code);
         // A receiver refusal: an expects-reply caller reads it unconfirmed (it may follow typing), so its record is kept for a lookup.
-        LiteOutcome Refusal(string code) => input.ExpectsReply ? Remember(new(LiteKind.Refused, code, request), from, peerId, input.Session, issuedAt, data, keep: true) : new(LiteKind.Refused, code, request);
+        LiteOutcome Refusal(string code) => input.ExpectsReply ? Remember(new(LiteKind.Refused, code, request), from, peerId, input.Session, issuedAt, data, input.ReplyTo is not null, keep: true) : new(LiteKind.Refused, code, request);
         try
         {
             var message = new Dictionary<string, object?>
