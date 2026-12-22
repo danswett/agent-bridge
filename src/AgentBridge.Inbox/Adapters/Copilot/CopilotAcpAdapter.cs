@@ -68,7 +68,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         // session is idle, never as steering (a steer always skips it) and never counted as urgent mail a steer could take.
         public bool Command;
         // Marked: the keeper's written mark was taken before a steer, so its prompt fallback is not asked again. Steered: injected into a turn.
-        public bool Marked, Steered;
+        // IdleSettled: its turn was ended by its own idle (SettleAsync), not by the prompt response, so its runtime-ingested receipt is final.
+        public bool Marked, Steered, IdleSettled;
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
         // For steering held mail: its class and sender, when it was held, and whether a steer was already tried (never twice).
@@ -736,7 +737,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // An answer operation is known by its one written attempt: admitted, then answer-resolved once its correlated evidence is seen; its NativeId is
     // the answered one, so the keeper journal matches it to the admission it recorded.
     public Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct) { lock (gate) { return Task.FromResult(ops.TryGetValue(operationId, out var op)
-        ? new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Now.Turn, op.Now.Reconciling ? "reconciling" : op.Steered && op.Now.Settled ? Host.InboxHost.SteerSettled : null, State: op.Now.State)
+        ? new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Now.Turn, op.Now.Reconciling ? "reconciling" : op.Steered && op.Now.Settled ? Host.InboxHost.SteerSettled
+            : op.IdleSettled && op.Now is { Settled: true, State: RuntimeIngested } ? Receipt.IdleSettled : null, State: op.Now.State)
         : answers.TryGetValue(operationId, out var a) && a.Result is { IsCompletedSuccessfully: true, Result: { Outcome: Outcome.Answered } answered }
             ? new AdapterResult(Outcome.Evidence, answered.NativeId, State: answerResolved.Contains(operationId) ? AnswerResolved : ProviderAdmitted)
         : new AdapterResult(Outcome.Unknown, Reason: "unknown-operation")); } }
@@ -858,7 +860,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         lock (gate)
         {
             if (current != turn || turn.Idles != idle || turn.Claimed) { return; }
-            turn.Claimed = true;
+            turn.Claimed = turn.Op.IdleSettled = true;
         }
         await End(turn, aborted ? "cancelled" : IdleUnanswered);
         _ = PumpAsync();

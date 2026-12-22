@@ -159,6 +159,21 @@ public sealed partial class InboxStoreTests
     }
 
     [Fact]
+    // #8442: likewise a turn its idle settled without the prompt response: runtime-ingested, idle-settled, final, so it leaves the quota.
+    public void Idle_settled_turns_release_their_body_and_quota()
+    {
+        using var s = Open();
+        for (var seq = 1L; seq <= 100; seq++)
+        {
+            var e = E(seq);
+            Assert.Equal("ok", R(s, e));
+            Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+            Assert.Null(s.Transition(e.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted).Move(S.RuntimeIngested, Receipt.IdleSettled)));
+            Assert.Null(s.Load(e.Fields.OperationId));
+        }
+    }
+
+    [Fact]
     public void Settled_mail_growing_host_metadata_raises_one_alarm_before_the_cap_backpressures()
     {
         using var s = Open(limits: StoreLimits.Default with { Metadata = 40 * InboxStore.MetaPerOp });

@@ -1146,8 +1146,9 @@ public sealed class CopilotAcpAdapterTests
         agent.Reply(second, """{"stopReason":"end_turn"}""");
         Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:idle-unanswered", "turn-start", "turn-end:end_turn"], await Events(6));
         Assert.Null(adapter.Running);
-        // Settled without its response: nothing proves the input was processed.
-        Assert.Equal((Outcome.Evidence, S.RuntimeIngested), await adapter.QueryOutcomeAsync(op, default) is var q ? (q.Outcome, q.State) : default);
+        // Settled without its response: nothing proves the input was processed, but the turn is over, so the receipt is final (idle-settled).
+        Assert.Equal((Outcome.Evidence, S.RuntimeIngested, Receipt.IdleSettled),
+            await adapter.QueryOutcomeAsync(op, default) is var q ? (q.Outcome, q.State, q.Reason) : default);
     }
 
     // #8442: the prompt's whole turn, idle included, can be read before its write completes; that idle still settles the turn.
