@@ -21,7 +21,7 @@ static class InstallBlockers
     const int MostNamed = 5;
     static readonly SemaphoreSlim scan = new(1, 1);
     // Tests: raised when a scan starts waiting for the one in progress.
-    internal static Action? Waiting;
+    internal static Action? Waiting { get; set; }
     internal readonly record struct Holder(int Pid, long Started, string Name, string Service, string? Image);
 
     // The processes outside the installation holding files in it, with their confirmed file, or
