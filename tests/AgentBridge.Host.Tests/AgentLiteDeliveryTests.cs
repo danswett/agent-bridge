@@ -742,6 +742,41 @@ public sealed partial class AgentLiteDeliveryTests
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
 
+    // #7358 review: the stop's rollback of the recovery probe happens under the lock that saw the stop, so a wake from calling the
+    // stop off, landing as that open returns, recovers the backlog at once rather than finding the abandoned stamp and waiting 30 s.
+    [Fact]
+    public async Task A_stop_called_off_as_a_stopped_recovery_returns_recovers_at_once()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-probe-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using (var first = DurableComposition(f, folder))
+            { await f.Build(composition: first).DeliverAsync(Envelope("hi"), "hi", default); }
+            f.Status = SessionStatus.Idle;
+            var accepting = true;
+            var stopOnOpen = true;
+            using var lane = DurableComposition(f, folder, enabled: () =>
+            {
+                if (stopOnOpen) { stopOnOpen = false; accepting = false; }
+                return true;
+            });
+            lane.ObservePump(() => accepting);
+            string[]? woken = null;
+            lane.RecoveryResolved = resolved =>
+            {
+                if (resolved.Status != LaneStatus.Stopped || woken is not null) { return; }
+                accepting = true;
+                woken = lane.RecoverTargets();
+            };
+            Assert.Empty(lane.RecoverTargets());
+            Assert.NotNull(woken);
+            Assert.NotEmpty(woken);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
     [Theory]
     [InlineData("before")]
     [InlineData("during")]
