@@ -358,8 +358,16 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Null(KeeperRegisterOp.PipeRelease(Peer([new(4242, started, null)])));
         Assert.Null(KeeperRegisterOp.PipeRelease((PipePeer?)null));
         // #8649 (Q17 on #8618): ProcessChain falls back to the bare image name when the full path cannot be read; a name that is not fully
-        // qualified is never read against the host's working directory.
-        Assert.Null(KeeperRegisterOp.PipeRelease(Peer([new(4242, started, Path.GetRelativePath(Environment.CurrentDirectory, image))])));
+        // qualified is never read against the host's working directory. A copy under it keeps the name relative when the image is on another drive.
+        var under = Directory.CreateDirectory(Path.Combine(Environment.CurrentDirectory, Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            File.Copy(image, Path.Combine(under, Path.GetFileName(image)));
+            var relative = Path.GetRelativePath(Environment.CurrentDirectory, Path.Combine(under, Path.GetFileName(image)));
+            Assert.False(Path.IsPathFullyQualified(relative));
+            Assert.Null(KeeperRegisterOp.PipeRelease(Peer([new(4242, started, relative)])));
+        }
+        finally { Directory.Delete(under, true); }
         Assert.Null(KeeperRegisterOp.PipeRelease(Peer([new(4242, started, Path.GetFileName(image))])));
     }
 

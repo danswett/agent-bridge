@@ -685,6 +685,30 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(["keeper.end"], busy.Channel.Sent);
         Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Suspended));
     }
+    // #9039: an update's stop refused for a headless turn says so (the app keeps the reason), not the plain 'a delivery or typing is still in
+    // progress': the session in a turn at the stop is named, and a session that began one while the holds waited is counted; nothing is ended.
+    [Fact]
+    public async Task An_update_refused_for_a_turn_says_which_session_is_in_it()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (idle, busy) = (await Named(headless), await Named(headless));
+        var turn = Turn(busy.Session);
+        var now = await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
+        Assert.Equal($"{AgentBridge.Local.HostStopRequest.DeliveryBusy} (headless session {busy.Session[..8]} is in a turn; none was interrupted)", now.Message);
+        Assert.False(Store()!.Launch(idle.Key)!.Suspended);
+
+        Move(turn, AgentBridge.Inbox.Contract.ReceiptState.Processed);
+        var held = await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        var late = await Named(headless);
+        Turn(late.Session);
+        var began = await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync(held));
+        Assert.Equal($"{AgentBridge.Local.HostStopRequest.DeliveryBusy} (1 headless session began a turn while the update waited; none was interrupted, and every session held was resumed)", began.Message);
+        Assert.Equal((false, false), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Suspended));
+        Assert.Empty(idle.Channel.Sent);
+        Assert.Empty(busy.Channel.Sent);
+    }
+
     // #8864 with the real fence (Q6): a turn still running at a person's press gets the reply it needs delivered while turns are waited for,
     // commits, and the update then fences and suspends every session.
     [Fact]
@@ -822,9 +846,12 @@ public sealed class HeadlessLauncherTests : IDisposable
         headless.Channels.Registered(current, currentChannel, "1.0.1");
         headless.Channels.Report(busyChannel, KeeperChannelsTests.Turn(busy, "acp-turn-1"), DateTimeOffset.UtcNow);
         var resumed = new List<Guid>();
+        var inBulk = true;
 
-        Assert.Equal(idle, await headless.RefreshAsync("1.0.1", (key, _) => { resumed.Add(key); return Task.CompletedTask; }, CancellationToken.None));
+        Assert.Equal(idle, await headless.RefreshAsync("1.0.1", (key, _) =>
+        { resumed.Add(key); inBulk = headless.Suspended().Any(s => s.Key == key); return Task.CompletedTask; }, CancellationToken.None));
         Assert.Equal([idle], resumed);
+        Assert.False(inBulk); // a bulk resume (an ended keeper's LinkLost) must not start it beside the refresh's own resume
         Assert.Equal(["keeper.end"], idleChannel.Sent);
         Assert.Empty(busyChannel.Sent);
         Assert.Empty(currentChannel.Sent);
