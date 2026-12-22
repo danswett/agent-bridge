@@ -1,4 +1,4 @@
-using System.Runtime.CompilerServices;
+﻿using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -1337,8 +1337,53 @@ public sealed class CopilotAcpAdapterTests
         await Quiet(CopilotAcpAdapter.SilentAfter + TimeSpan.FromMinutes(1));
         Assert.Null(Silent());
         agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}}}""");
+        // A later update with no status (content only) leaves it completed.
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","content":[]}}}""");
         Assert.True(await agent.Silent());
         await Quiet(CopilotAcpAdapter.SilentAfter - TimeSpan.FromSeconds(1));
+        Assert.Null(Silent());
+        await Check(TimeSpan.FromSeconds(1));
+        Assert.Equal("turn-silent", Silent());
+    }
+
+    // A tool call read while the prompt write completes is that turn's: it still pauses the silent bound once the write has.
+    [Fact]
+    public async Task A_tool_call_read_during_the_prompt_write_pauses_the_silent_bound()
+    {
+        Clocked();
+        await Ready();
+        agent.OnPrompt = () => agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Build","kind":"execute","status":"in_progress"}}}""");
+        await adapter.SendAsync(Env("first"), default);
+        await Prompted("first");
+        Assert.True(await agent.Silent());
+        await Quiet(CopilotAcpAdapter.SilentAfter + TimeSpan.FromMinutes(1));
+        Assert.Null(Silent());
+    }
+
+    // A question opened on a turn already faulted clears the fault at the next check: the turn waits on a person.
+    [Fact]
+    public async Task A_question_opened_on_a_silent_turn_clears_its_fault()
+    {
+        await Silenced();
+        await Quiet(CopilotAcpAdapter.SilentAfter);
+        Assert.Equal("turn-silent", Silent());
+        AskPermission("7");
+        await Asked();
+        await Check(CopilotAcpAdapter.SilentCheck);
+        Assert.Null(Silent());
+    }
+
+    // Activity restarts the silence from its own time: the part of a check's interval before it is not counted.
+    [Fact]
+    public async Task Silence_is_counted_from_the_last_activity_not_the_last_check()
+    {
+        await Silenced();
+        await Quiet(CopilotAcpAdapter.SilentAfter - TimeSpan.FromSeconds(1));
+        now += TimeSpan.FromSeconds(20);
+        agent.Update("agent_message_chunk");
+        Assert.True(await agent.Silent());
+        await Check(TimeSpan.FromSeconds(10));
+        await Quiet(CopilotAcpAdapter.SilentAfter - TimeSpan.FromSeconds(11));
         Assert.Null(Silent());
         await Check(TimeSpan.FromSeconds(1));
         Assert.Equal("turn-silent", Silent());

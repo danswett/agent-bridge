@@ -797,10 +797,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 if (!tools.ContainsKey(tool) && tools.Count >= capacity) { tools.Remove(tools.Keys.First()); }
                 tools[tool] = (Text(update, "title") ?? known.Title, Text(update, "kind") ?? known.Kind, toolTurn);
                 // Our turn waits on a tool call until it says completed or failed (a long synchronous tool streams nothing meanwhile).
-                if (current is { } waiting && waiting.Id == toolTurn)
+                // A status-less tool_call_update leaves it as it was; one read while the prompt write completes is that turn's.
+                if ((current ?? writing) is { } waiting && waiting.Id == toolTurn)
                 {
-                    if (Text(update, "status") is "completed" or "failed") { waiting.Running.Remove(tool); }
-                    else if (waiting.Running.Count < capacity) { waiting.Running.Add(tool); }
+                    var status = Text(update, "status");
+                    if (status is "completed" or "failed") { waiting.Running.Remove(tool); }
+                    else if ((status is "pending" or "in_progress" || status is null && Text(update, "sessionUpdate") == "tool_call")
+                        && waiting.Running.Count < capacity) { waiting.Running.Add(tool); }
                 }
             }
             if (method == "session/update" && Text(p, "sessionId") == sessionId && Text(update, "sessionUpdate") == "tool_call_update"
@@ -889,7 +892,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // Takes the turn's end for its prompt response, unless its idle already settled it.
     bool Claim(Turn turn) { lock (gate) { return !turn.Claimed && (turn.Claimed = true); } }
     // Under gate: runtime activity for our session while our turn runs; it clears the turn's silence, never the session's prompt faults.
-    void Heard(Turn turn) { turn.Quiet = TimeSpan.Zero; if (turn.Silent) { turn.Silent = false; Emit("turn-heard", turn, null); } }
+    void Heard(Turn turn) { (turn.Quiet, turn.Checked) = (TimeSpan.Zero, Clock()); if (turn.Silent) { turn.Silent = false; Emit("turn-heard", turn, null); } }
     // The silent bound: a turn with no runtime activity for SilentHeld with prompts held, or SilentAfter at all, faults turn-silent; its next
     // activity clears that, and it may fault again. Kept apart from the prompt faults (Fault), so neither hides, replaces nor clears the other.
     // Silence is summed over the checks, each counting at most SilentGap, never read off the wall clock: a machine that slept, a paused VM or
@@ -906,7 +909,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 var now = Clock();
                 var step = now - turn.Checked;
                 (turn.Quiet, turn.Checked) = (turn.Quiet + (step < TimeSpan.Zero ? TimeSpan.Zero : step > SilentGap ? SilentGap : step), now);
-                if (turn.Running.Count > 0 || questions.Values.Any(q => q.Turn == turn.Id)) { turn.Quiet = TimeSpan.Zero; }
+                // Waiting on a person or a running tool is not silence, and clears a fault raised before the wait began.
+                if (turn.Running.Count > 0 || questions.Values.Any(q => q.Turn == turn.Id)) { Heard(turn); }
                 if (!turn.Silent && turn.Quiet >= (held.Count > 0 ? SilentHeld : SilentAfter)) { turn.Silent = true; Emit("fault:" + TurnSilent, turn, null); }
             }
         }

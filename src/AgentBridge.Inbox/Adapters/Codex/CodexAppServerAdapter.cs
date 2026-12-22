@@ -1,4 +1,4 @@
-using System.Runtime.CompilerServices;
+﻿using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Inbox.Contract;
@@ -71,6 +71,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     readonly List<RuntimeEvent> log = [];
     // While turn/start is in flight its notifications can be read before its answer: they are kept by turn id until the answer names it.
     readonly HashSet<string> earlyContent = [];
+    // Items started (true) or completed (false) before the turn/start answer, in order, by turn id: replayed into its Running.
+    readonly List<(string Turn, string Item, bool Started)> earlyItems = [];
     readonly Dictionary<string, string> earlyEnd = [];
     TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     Task<Negotiation>? negotiation;
@@ -288,7 +290,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         {
             if (writing is not null || current is not null || quiesced || lost || held.Count == 0) { return; }
             (writing, op) = (held[0], held[0]);
-            held.RemoveAt(0); earlyContent.Clear(); earlyEnd.Clear(); secretOnly.Clear();
+            held.RemoveAt(0); earlyContent.Clear(); earlyItems.Clear(); earlyEnd.Clear(); secretOnly.Clear();
             (start, op.Payload) = (new(threadId!, [new("text", Encoding.UTF8.GetString(op.Payload!.Value.Span))], planModel is { } planned ? new("plan", new(planned)) : null), null);
         }
         string id;
@@ -311,6 +313,9 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         {
             var seen = earlyContent.Contains(id);
             turn.Since = turn.Checked = Clock();
+            foreach (var (_, item, started) in earlyItems.Where(e => e.Turn == id))
+            { if (!started) { turn.Running.Remove(item); } else if (turn.Running.Count < capacity) { turn.Running.Add(item); } }
+            earlyItems.Clear();
             (current, writing, op.Now.Turn, op.Now.State) = (turn, null, id, seen ? RuntimeIngested : ProviderAdmitted);
             Emit("turn-start", op, ProviderAdmitted); if (seen) { Emit("ingested", op, RuntimeIngested); }
             CloseQuestions(id, others: true);
@@ -322,7 +327,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         if (endedEarly is not null) { End(id, endedEarly); } else { _ = SilentAsync(turn); }
     }
     // Under gate: runtime activity for our turn; it clears the turn's silence.
-    void Heard(Turn turn) { turn.Quiet = TimeSpan.Zero; if (turn.Silent) { turn.Silent = false; Emit("turn-heard", turn.Op, null); } }
+    void Heard(Turn turn) { (turn.Quiet, turn.Checked) = (TimeSpan.Zero, Clock()); if (turn.Silent) { turn.Silent = false; Emit("turn-heard", turn.Op, null); } }
     // The silent bound (TurnSettle): logged as a fault event and carried in TurnReport; nothing is ended or sent. A turn waiting on a person
     // (its question open) or on an item still running is not silent.
     async Task SilentAsync(Turn turn)
@@ -335,7 +340,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
                 if (current != turn || lost) { return; }
                 var now = Clock();
                 (turn.Quiet, turn.Checked) = (turn.Quiet + TurnSettle.Step(turn.Checked, now), now);
-                if (turn.Running.Count > 0 || questions.Values.Any(q => q.Turn == turn.Id)) { turn.Quiet = TimeSpan.Zero; }
+                // Waiting on a person or a running tool is not silence, and clears a fault raised before the wait began.
+                if (turn.Running.Count > 0 || questions.Values.Any(q => q.Turn == turn.Id)) { Heard(turn); }
                 if (!turn.Silent && TurnSettle.Silent(turn.Quiet, held.Count)) { turn.Silent = true; Emit("fault:" + TurnSettle.TurnSilent, turn.Op, null); }
             }
         }
@@ -435,7 +441,14 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             else if (method.StartsWith("item/", StringComparison.Ordinal)) { turnId = Text(p, "turnId"); }
             else { return; }
             if (turnId is null) { return; }
-            if (writing is not null) { if (status is not null) { earlyEnd[turnId] = status; } else { earlyContent.Add(turnId); } return; }
+            if (writing is not null)
+            {
+                if (status is not null) { earlyEnd[turnId] = status; return; }
+                earlyContent.Add(turnId);
+                if (Text(Prop(p, "item"), "id") is { } early && method is "item/started" or "item/completed" && earlyItems.Count < capacity)
+                { earlyItems.Add((turnId, early, method == "item/started")); }
+                return;
+            }
             if (status is null)
             {
                 if (current is not { } t || t.Id != turnId) { return; }

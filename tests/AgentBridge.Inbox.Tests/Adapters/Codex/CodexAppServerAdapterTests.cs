@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -242,6 +242,37 @@ public sealed class CodexAppServerAdapterTests
         server.Completed("turn_1", "completed");
         await Started("second");
         Assert.Null(adapter.TurnReport);
+    }
+
+    // An item started before the turn/start answer is the turn's once it is answered: it keeps the turn from silence until it completes.
+    [Fact]
+    public async Task An_item_started_before_the_turn_start_answer_is_not_silence()
+    {
+        adapter = new(new CodexClient(server), @"C:\work", wait: clock.Wait) { Clock = () => now };
+        await Ready();
+        var admission = adapter.SendAsync(Env("first"), default);
+        var start = await Started("first");
+        server.Item("turn_1");
+        server.Reply(start, """{"turn":{"id":"turn_1","status":"inProgress"}}""");
+        await admission.WaitAsync(TimeSpan.FromSeconds(5));
+        await clock.Pending(TurnSettle.SilentCheck);
+        await Quiet(TurnSettle.SilentAfter + TimeSpan.FromMinutes(1));
+        Assert.Null(Silent());
+        server.ItemDone("turn_1");
+        for (var i = 0; i < TurnSettle.SilentAfter / TurnSettle.SilentCheck + 10 && Silent() is null; i++) { await Check(TurnSettle.SilentCheck); }
+        Assert.Equal("turn-silent", Silent());
+    }
+
+    // A question opened on a turn already faulted clears the fault at the next check: the turn waits on a person.
+    [Fact]
+    public async Task A_question_opened_on_a_silent_turn_clears_its_fault()
+    {
+        await Silenced();
+        await Quiet(TurnSettle.SilentAfter);
+        Assert.Equal("turn-silent", Silent());
+        server.Say("""{"id":7,"method":"item/tool/requestUserInput","params":{"threadId":"thr_1","turnId":"turn_1","itemId":"item_9","isBlocking":true,"questions":[{"id":"size","header":"Size","question":"Which size?","isOther":false,"isSecret":false,"options":[{"label":"Small","description":"Compact"}]}]}}""");
+        for (var i = 0; i < 10 && Silent() is not null; i++) { await Check(TurnSettle.SilentCheck); }
+        Assert.Null(Silent());
     }
 
     // A long command streams nothing while it runs: an item started and not completed keeps the turn from silence; a clock jump adds at most SilentGap.
