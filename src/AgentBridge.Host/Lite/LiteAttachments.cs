@@ -189,6 +189,34 @@ public static partial class LiteAttachments
         return true;
     }
 
+    // Refusal checks a path, then the path is opened: a part of it swapped for a link to a share in between would be opened anyway. So the
+    // opened handle's own final path is checked too, before a byte is read (#8705). Null when it is on one of this machine's own disks.
+    public static string? OpenedRefusal(string? final, Func<string, bool?>? networkDrive = null)
+    {
+        const string Unknown = "cannot tell whether the opened attachment is on this machine's own disks";
+        if (final is null) { return Unknown; }
+        if (final.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) { return NotLocal; }
+        if (final.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase)) { return null; }
+        if (final.Length < 7 || !final.StartsWith(@"\\?\", StringComparison.Ordinal) || !char.IsAsciiLetter(final[4]) || final[5] != ':' || final[6] != '\\') { return Unknown; }
+        return (networkDrive ?? NetworkDrive)(final[4..7]) switch { true => NotLocal, false => null, null => Unknown };
+    }
+
+    // The handle's final path: \\?\C:\..., \\?\UNC\server\share\... for a share, or \\?\Volume{...}\... on a volume with no drive letter; null when unreadable.
+    public static string? FinalPath(SafeFileHandle handle)
+    {
+        var buffer = new char[1024];
+        foreach (var kind in new[] { 0, 1 }) // VOLUME_NAME_DOS, then VOLUME_NAME_GUID
+        {
+            var n = GetFinalPathNameByHandle(handle, buffer, buffer.Length, kind);
+            if (n >= buffer.Length) { buffer = new char[n + 1]; n = GetFinalPathNameByHandle(handle, buffer, buffer.Length, kind); } // a long path: n was the size it needs
+            if (n > 0 && n < buffer.Length) { return new string(buffer, 0, n); }
+        }
+        return null;
+    }
+
+    [DllImport("kernel32", EntryPoint = "GetFinalPathNameByHandleW", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern int GetFinalPathNameByHandle(SafeFileHandle file, char[] path, int size, int flags);
+
     [DllImport("kernel32", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern SafeFileHandle CreateFile(string name, uint access, int share, IntPtr security, int disposition, int flags, IntPtr template);
 
@@ -215,6 +243,7 @@ public static partial class LiteAttachments
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException) { throw new ArgumentException($"cannot read the attachment {name} ({e.GetType().Name})"); }
             await using (file)
             {
+                if (OperatingSystem.IsWindows() && OpenedRefusal(FinalPath(file.SafeFileHandle)) is { } opened) { throw new ArgumentException(opened); }
                 if (file.Length <= 0 || file.Length > max) { throw new ArgumentException($"{name} must be a file of 1 byte to {max / (1024 * 1024)} MiB"); }
                 var size = file.Length;
                 var sha = Attachments.Base64Url(await SHA256.HashDataAsync(file, ct));

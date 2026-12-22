@@ -252,6 +252,23 @@ public partial class AgentLiteSenderTests
         Assert.Null(LiteAttachments.Refusal(local));
     }
 
+    // #8705: the open is checked by the handle it got, so a path swapped for a link to a share after Refusal is still refused before a byte is read.
+    [Fact]
+    public void An_opened_file_on_a_share_is_refused_by_its_handles_final_path()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Assert.Contains("network", LiteAttachments.OpenedRefusal(@"\\?\UNC\agent-bridge.invalid\share\notes.txt"));
+        Assert.Contains("network", LiteAttachments.OpenedRefusal(@"\\?\Z:\notes.txt", root => root == @"Z:\"));
+        Assert.Contains("cannot tell", LiteAttachments.OpenedRefusal(null));
+        Assert.Contains("cannot tell", LiteAttachments.OpenedRefusal(@"\\?\GLOBALROOT\Device\Mup\x"));
+        Assert.Null(LiteAttachments.OpenedRefusal(@"\\?\C:\notes.txt", _ => false));
+        Assert.Null(LiteAttachments.OpenedRefusal(@"\\?\Volume{00000000-0000-0000-0000-000000000000}\notes.txt"));
+
+        using var files = new Files();
+        using var opened = File.OpenHandle(files.Put("a.txt", [1]));
+        Assert.Null(LiteAttachments.OpenedRefusal(LiteAttachments.FinalPath(opened)));
+    }
+
     // #8737: a link to a local volume (\\?\Volume{...}\...) proves nothing about what is beneath it: a later link to a share is still
     // refused; so is a link to a share by its NT name (\\?\GLOBALROOT\Device\Mup\...), and an extended path to a mapped drive (\\?\Z:\).
     [Fact]
