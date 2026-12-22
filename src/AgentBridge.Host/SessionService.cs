@@ -196,7 +196,8 @@ public sealed class SessionService
             : running.Agent(request.Agent ?? "").ExtraArgs.Count > 0 ? "extraArgs: this agent starts with extra arguments on this machine; agents may not launch it"
             // An ungranted fleet worker may also use an approved plain workspace (Phase 1, owner Dec 13 16:24).
             // A resume (owner, Dec 15) names no workspace: the launch service holds its own folder to an approved one when it settles it.
-            : request.Resume is not null && grant == GateLaunchAudit.Ungranted || running.Workspaces.Any(w => (w.Isolate || grant == GateLaunchAudit.Ungranted) && w.Label == request.Workspace) ? null
+            // So may an existing folder by full path (#9067, owner u74 C1); the launch service settles it.
+            : (request.Resume is not null || Folders.IsExistingPath(request.Workspace)) && grant == GateLaunchAudit.Ungranted || running.Workspaces.Any(w => (w.Isolate || grant == GateLaunchAudit.Ungranted) && w.Label == request.Workspace) ? null
             : "the workspace is not an isolated launch workspace on this machine");
         if (Dispatch() is { } problem) { return new(LaunchOutcome.Refused, problem); }
         // S3 row 3b: a remote launch's signed source revalidation, run once just before the process starts; on `live` the target's
@@ -358,8 +359,10 @@ public sealed class SessionService
         HandleAsync(channel, op, data, shape, null);
 
     internal async Task<object?> HandleAsync(IProtocolChannel channel, string op, JsonElement data, Func<HelloResult, HelloResult>? shape,
-        AgentAuditLog? actionAudit, GateLaunchIngress? launchIngress = null, Func<ReplyIntent>? replyIntent = null)
+        AgentAuditLog? actionAudit, GateLaunchIngress? launchIngress = null, Func<ReplyIntent>? replyIntent = null, bool person = false, Func<bool>? personNow = null)
     {
+        // Asked when it is used, never kept: a pipe that takes a credential (agent.hello) is no longer the person's.
+        bool Person() => personNow?.Invoke() ?? person;
         switch (op)
         {
             case DisplayTitles.Op:
@@ -473,14 +476,16 @@ public sealed class SessionService
                 return Load.Figures();                                  // only the figures launch admission reads, never the relay's full record (#2982)
             case "load.get" or "load.subscribe" or "load.unsubscribe" when LoadEnabled() && Load is not null && channel is SecureChannel:
                 return await Load.HandleAsync(channel, op);
+            // [Sensitive] fields (question.input) only to the person's own surfaces (SensitiveFields).
             case Ops.SessionsList:
-                return source.List(String(data, "cursor"));
+                return Person() ? source.List(String(data, "cursor")) : SensitiveFields.ForOthers(source.List(String(data, "cursor")));
             case Ops.SessionGet:
                 {
                     var id = String(data, "id") ?? throw new ArgumentException("session.get needs an id");
                     if (String(data, "agent") is { } agent) { return (object?)await source.GetAgentAsync(id, agent) ?? new { missing = true }; }
                     var session = source.Get(id);
                     if (session is null) { return new { missing = true }; }
+                    if (!Person()) { session = SensitiveFields.ForOthers(session); }
                     if (String(data, "include") != "queue") { return session; }
                     string? Option(string name)
                     {
@@ -497,11 +502,11 @@ public sealed class SessionService
                         with { Queue = queue };
                 }
             case Ops.SessionsSubscribe:
-                return await SubscribeAsync(channel, data);
+                return await SubscribeAsync(channel, data, Person);
             case Ops.SessionsFocus:
                 return Focus(channel, data);
             case HistoryProtocol.Op when source.ServesHistory:
-                return await HistoryAsync(data);
+                return await HistoryAsync(data, Person);
             case ThumbnailProtocol.Op when source.ServesHistory && Thumbnails is not null:
                 return await ThumbnailAsync(data);
             default:
@@ -511,12 +516,16 @@ public sealed class SessionService
 
     // session.history (docs/protocol/v1-history.md), read strictly as every request a client sends:
     // a request with a field missing, of the wrong type or out of range fails as a request.
-    async Task<HistoryResult> HistoryAsync(JsonElement data)
+    // person is asked after the read, so a reader that stopped being the person while it was pending gets the redacted page.
+    async Task<HistoryResult> HistoryAsync(JsonElement data, Func<bool> person)
     {
         if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("session.history needs a session id"); }
         var request = data.Deserialize<HistoryRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.history needs a session id");
         if (HistoryProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
-        return await source.HistoryAsync(request.Id, request.Before, request.Limit ?? HistoryLimits.DefaultTurns);
+        var page = await source.HistoryAsync(request.Id, request.Before, request.Limit ?? HistoryLimits.DefaultTurns);
+        // Only a reader that asked sees the new fields (#9100): a stricter one never meets them.
+        var result = request.Replies == true && request.Before is null && source.ServesReplies ? source.WithReplies(request.Id, page) : page;
+        return person() || result.Turns is not { Count: > 0 } turns ? result : result with { Turns = [.. turns.Select(SensitiveFields.ForOthers)] };
     }
 
     async Task<ThumbnailResult> ThumbnailAsync(JsonElement data)
@@ -530,7 +539,7 @@ public sealed class SessionService
     // A channel has one subscription. A second subscribe (a client recovering from a gap)
     // stops the first before answering, so nothing from the old one can follow the new
     // response, and the new snapshot covers whatever the old one never sent.
-    async Task<object> SubscribeAsync(IProtocolChannel channel, JsonElement data)
+    async Task<object> SubscribeAsync(IProtocolChannel channel, JsonElement data, Func<bool> person)
     {
         // Read strictly, as every request a client sends, but only an object is a request: clients
         // before patches send {} or nothing at all.
@@ -550,7 +559,7 @@ public sealed class SessionService
                 await old.StopAsync();
             }
             if (!channel.IsOpen) { throw new IOException("the channel is closed"); }
-            var feed = new Feed(source.Subscribe(since), request.Patch == true, state, Time, QuietInterval, request.Handles == true);
+            var feed = new Feed(source.Subscribe(since), request.Patch == true, state, Time, QuietInterval, request.Handles == true, person);
             state.Feed = feed;
             FeedCreated?.Invoke(feed);
             // The snapshot waits until the response has gone (ChannelReply), so the client
@@ -910,6 +919,7 @@ public sealed class SessionService
         if (DevicesOffered(channel)) { offered.Add(AgentSignIn.DevicesCapability); }
         // Who may read history is narrowed by the channel's caller (LocalApi, RemoteAuthorization).
         if (source.ServesHistory) { offered.Add(HistoryProtocol.Capability); }
+        if (source.ServesHistory && source.ServesReplies) { offered.Add(HistoryProtocol.RepliesCapability); }
         if (source.ServesHistory && Thumbnails is not null) { offered.Add(ThumbnailProtocol.Capability); }
         if (answers?.Available == true) { offered.Add(Capabilities.SessionsAnswer); }
         if (answers?.ApprovesPermissions == true) { offered.Add(Capabilities.SessionsApprove); }
@@ -1045,22 +1055,35 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
             return new LaunchResult(LaunchOutcome.Refused, $"a session from another machine is brought in through the relay, from {Product.Name}");
         }
         // #1008: a Bypass Permissions yes is a person's, from their own device through the relay; never this machine's pipe.
-        // A resend of a launch already admitted is answered by its remembered outcome even once its yes has expired (#9086 review): nothing
+        // A resend of a launch already admitted is answered by its remembered outcome once its yes has expired (#9086 review), and only
+        // then: a yes refused for anything but its age, or a request this device did not send word for word, is refused as ever. Nothing
         // starts again for it, and BypassBy stays unset, so a launch not remembered after all keeps Claude's warning.
         if (request.Bypass is { } bypass)
         {
             var refusal = channel is not SecureChannel || TrustAnswers is null ? "Claude's Bypass Permissions warning is confirmed only from a person's device, through the relay"
                 : TrustAnswers.BypassRefusal(channel.PeerId, bypass, request.Request);
-            var remembered = refusal is not null && channel is SecureChannel && TrustAnswers is not null
-                && Guid.TryParseExact(request.Request, "D", out var key) && launcher!.RemembersLaunch(key);
+            Guid.TryParseExact(request.Request, "D", out var key);
+            var binding = key != Guid.Empty ? LaunchService.RequestBinding(request) : "";
+            var remembered = refusal is not null && channel is SecureChannel && TrustAnswers is not null && key != Guid.Empty
+                && bypassAdmitted.TryGetValue(key, out var admitted) && admitted == (channel.PeerId, binding)
+                && launcher!.RemembersLaunch(key) && TrustAnswers.BypassRefusal(channel.PeerId, bypass, request.Request, allowExpired: true) is null;
             if (refusal is not null && !remembered) { return new LaunchResult(LaunchOutcome.Refused, refusal); }
-            if (refusal is null) { request = request with { BypassBy = channel.PeerId }; }
+            if (refusal is null)
+            {
+                foreach (var gone in bypassAdmitted.Keys.Where(k => !launcher!.RemembersLaunch(k)).ToList()) { bypassAdmitted.TryRemove(gone, out _); }
+                if (key != Guid.Empty) { bypassAdmitted.TryAdd(key, (channel.PeerId, binding)); }
+                request = request with { BypassBy = channel.PeerId };
+            }
         }
         var result = audit is null ? await launcher!.LaunchAsync(request, channel.PeerId)
             : await GateLaunchAudit.LaunchAsync(launcher!, request, channel.PeerId, audit,
                 ingress ?? new("local", "person-client", "person:local", audit.ControlWriterRun));
         return result.Trust is null ? result : result with { Trust = ForPeer(channel, result.Trust) };
     }
+
+    // #9086 review: each launch a Bypass yes was taken for, by its request UUID: the device that sent it and the request word for word
+    // (LaunchService.RequestBinding). Kept while the launcher remembers the launch, so only that device's exact resend is answered.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (string Peer, string Binding)> bypassAdmitted = new();
 
     // #1008: whether this caller's yes to Claude's Bypass Permissions warning would be taken now, by FolderTrustAnswers.BypassRefusal's
     // own conditions short of the command itself, so a device offers the warning only where its yes would not refuse the launch.
@@ -1093,7 +1116,7 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
     static string? String(JsonElement data, string name) =>
         data.ValueKind == JsonValueKind.Object && data.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
-    internal sealed class Feed(SessionSubscription subscription, bool patch, Subscriber state, TimeProvider time, TimeSpan quiet, bool useHandles = false)
+    internal sealed class Feed(SessionSubscription subscription, bool patch, Subscriber state, TimeProvider time, TimeSpan quiet, bool useHandles = false, Func<bool>? person = null)
     {
         // Put in the subscription's own queue, so what was held goes in order with everything else:
         // Tick when the quiet interval is up, Refocused when the client shows another session.
@@ -1139,8 +1162,10 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
             if (Interlocked.Exchange(ref started, 1) == 1) { return; }
             try
             {
-                await foreach (var ev in subscription.Events.ReadAllAsync(stop.Token))
+                await foreach (var arrived in subscription.Events.ReadAllAsync(stop.Token))
                 {
+                    // Stripped before it is held, compared or remembered: nothing this sends carries it.
+                    var ev = Strip(arrived);
                     if (ReferenceEquals(ev.Data, Tick) || ReferenceEquals(ev.Data, Refocused))
                     {
                         await ReleaseAsync(channel, log, all: ReferenceEquals(ev.Data, Tick));
@@ -1212,6 +1237,10 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
 
         long? Cap(long? revision) => revision is { } r ? Math.Min(r, held.Values.Min(h => h.Floor)) : null;
 
+        // Asked again at every send: a caller that became credentialed after subscribing (#8481 review) is sent nothing
+        // sensitive from then on, held changes and patches included.
+        SessionEvent Strip(SessionEvent ev) => person?.Invoke() != true && ev.Data is Session raw ? ev with { Data = SensitiveFields.ForOthers(raw) } : ev;
+
         void Hold(string id, SessionEvent ev, long floor, DateTimeOffset now)
         {
             held[id] = (ev, held.TryGetValue(id, out var before) ? before.Floor : floor);
@@ -1250,6 +1279,7 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
 
         async Task SendAsync(IProtocolChannel channel, SessionEvent ev, Action<string> log)
         {
+            ev = Strip(ev);
             var (name, data, id, json) = Shape(ev);
             if (name is null) { return; }
             try

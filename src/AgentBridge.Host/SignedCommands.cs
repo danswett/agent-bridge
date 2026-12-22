@@ -41,8 +41,9 @@ public static class SignedCommands
     }
 
     // The body, when the command is one this machine (self) may act on now for action; else why
-    // not. Its request still has to be remembered by the caller, so it is acted on once.
-    public static (CommandBody? Body, string? Problem) Verify(P256KeyPair self, SignedCommand command, string action, DateTimeOffset now)
+    // not. Its request still has to be remembered by the caller, so it is acted on once. allowExpired: whether it would be, but for
+    // having expired (a resend of what was already acted on, #9086 review); every other check still holds.
+    public static (CommandBody? Body, string? Problem) Verify(P256KeyPair self, SignedCommand command, string action, DateTimeOffset now, bool allowExpired = false)
     {
         if (TransferProtocol.Check(command, action) is { } malformed) { return (null, malformed); }
         var body = BlobFormat.FromBase64Url(command.Body);
@@ -71,7 +72,7 @@ public static class SignedCommands
         var expires = DateTimeOffset.FromUnixTimeSeconds(Math.Clamp(c.ExpiresAt, 0, 253402300799));
         if (expires <= issued || expires - issued > TransferProtocol.MaxLifetime) { return (null, $"a command lasts at most {TransferProtocol.MaxLifetime.TotalMinutes:0} minutes"); }
         if (issued - TransferProtocol.Skew > now) { return (null, "the command was signed in the future; check the clocks of the two devices"); }
-        if (expires < now) { return (null, "the command has expired; press again"); }
+        if (expires < now && !allowExpired) { return (null, "the command has expired; press again"); }
         return (c, null);
     }
 }

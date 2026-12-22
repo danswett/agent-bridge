@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
@@ -574,10 +574,43 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         Assert.Equal(first.GetProperty("outcome").GetString(), again.GetProperty("outcome").GetString());
         Assert.Single(starter.Specs);
 
+        // Only for its age, and only the request word for word: the same UUID asking for something else, or a yes refused for anything
+        // but its age, is refused as ever (Copilot on #9086).
+        var changed = JsonSerializer.SerializeToNode(launch, ProtocolJson.Options)!.AsObject();
+        changed["prompt"] = "something else";
+        var swapped = await RequestAsync(ch, LaunchProtocol.Launch, JsonSerializer.SerializeToElement(changed, ProtocolJson.Options));
+        Assert.Equal(("refused", "the command has expired; press again"), (swapped.GetProperty("outcome").GetString(), swapped.GetProperty("reason").GetString()));
+        var stranger = await RequestAsync(ch, LaunchProtocol.Launch, ClaudeLaunch(id, Bypass(ch, P256KeyPair.Generate(), id)));
+        Assert.Equal("refused", stranger.GetProperty("outcome").GetString());
+        Assert.Single(starter.Specs);
+
         var other = Guid.NewGuid().ToString();
         var late = await RequestAsync(ch, LaunchProtocol.Launch, ClaudeLaunch(other, Bypass(ch, client.Key, other)));
         Assert.Equal(("refused", "the command has expired; press again"), (late.GetProperty("outcome").GetString(), late.GetProperty("reason").GetString()));
         Assert.Single(starter.Specs);
+    }
+
+    // #9076 review: an otherwise valid yes carried into an agent's launch still leaves the warning for a person at the machine. A fleet
+    // launch is always an agent's (its principal is the agent principal); a restore cannot carry one, as its request is built from a ResumeAsk.
+    [Theory]
+    [InlineData("a-device", true)]
+    [InlineData("agent:worker", false)]
+    public async Task Only_a_persons_launch_skips_Claudes_Bypass_Permissions_warning(string principal, bool skipped)
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        screens.Rows = [" WARNING: Claude Code running in Bypass Permissions mode", "", " ❯ 1. No, exit", "   2. Yes, I accept"];
+        var launcher = Launcher(Config());
+        launcher.RemoteFolderTrust = true;
+        launcher.TrustDevices = [principal];
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "claude", Workspace = "App", Prompt = "go", Permissions = LaunchProtocol.AllowAll, BypassBy = principal };
+
+        var result = skipped ? await launcher.LaunchAsync(request, principal) : await launcher.LaunchWorkerAuditedAsync(request, principal, _ => _ => { }, () => null);
+
+        Assert.True(starter.Specs.Count == 1, result.Reason);
+        var args = starter.Specs[0].Arguments;
+        Assert.Contains("--dangerously-skip-permissions", args);
+        Assert.Equal(skipped, args.Contains(Launchers.SkipBypassWarning));
     }
 
     [Fact]
