@@ -126,16 +126,20 @@ public sealed class ClaudeClient(IAcpLines lines)
         // Request ids are fixed ASCII or encoded, and the JSON is unindented with control characters escaped, so the line has no embedded newline.
         await writes.WaitAsync(ct);
         Task? write = null;
+        var abandoned = false;
         try
         {
             if (still?.Invoke() == false) { return false; }
             write = closed ? throw new ClaudeClosedException() : lines.WriteLineAsync(line, CancellationToken.None).AsTask();
-            await write.WaitAsync(ct);
+            try { await write.WaitAsync(ct); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { abandoned = true; throw; }
             return true;
         }
         finally
         {
-            if (write is null || write.IsCompleted) { writes.Release(); }
+            // A write its caller stopped waiting on goes to the handler even if it has ended by now (#8377 review: one that failed between
+            // the caller's cancel and this check released the line and left the client open).
+            if (write is null || (!abandoned && write.IsCompleted)) { writes.Release(); }
             // The line is released whatever a WriteFailed handler throws (#8377 review: one that threw held every later write for good).
             else { _ = write.ContinueWith(t => { try { if (!t.IsCompletedSuccessfully) { _ = t.Exception; closed = true; if (Interlocked.Exchange(ref writeFailed, 1) == 0) { WriteFailed?.Invoke(); } } } finally { writes.Release(); } }, TaskScheduler.Default); }
         }

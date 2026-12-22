@@ -317,6 +317,51 @@ public sealed class ClaudeReviewFixTests
         await Assert.ThrowsAsync<ClaudeClosedException>(() => client.RespondAsync("r2", "{}", default).WaitAsync(Within));
     }
 
+    [Fact] // #8377 review: the caller's cancel won, and the write failed before the client looked at it: still a failed write.
+    public async Task A_write_that_fails_after_its_caller_stopped_waiting_but_before_the_client_looked_still_closes_the_client()
+    {
+        var raw = new FakeClaude();
+        var client = new ClaudeClient(raw);
+        var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.WriteFailed += () => failed.TrySetResult();
+        var hold = new TaskCompletionSource();
+        raw.Hold = hold.Task;
+        using var stop = new CancellationTokenSource();
+        var context = new LastFirst();
+        Task first;
+        var prior = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(context);
+        try { first = client.RespondAsync("r1", "{}", stop.Token); }
+        finally { SynchronizationContext.SetSynchronizationContext(prior); }
+        Assert.True(raw.Holding);
+        stop.Cancel(); // the caller's wait ends; the client's look at the write is queued
+        raw.Hold = null;
+        hold.TrySetException(new IOException("the pipe broke part-way")); // and the write fails, queued after it
+        context.Run(); // the write fails first, then the client looks: it finds it already over
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        await failed.Task.WaitAsync(Within);
+        await Assert.ThrowsAsync<ClaudeClosedException>(() => client.RespondAsync("r2", "{}", default).WaitAsync(Within));
+    }
+
+    // Runs what was posted to it, the last first.
+    sealed class LastFirst : SynchronizationContext
+    {
+        readonly Stack<(SendOrPostCallback, object?)> posted = new();
+        public override void Post(SendOrPostCallback d, object? state) { lock (posted) { posted.Push((d, state)); } }
+        public void Run()
+        {
+            while (true)
+            {
+                (SendOrPostCallback d, object? state) next;
+                lock (posted) { if (!posted.TryPop(out next)) { return; } }
+                var prior = Current;
+                SetSynchronizationContext(this);
+                try { next.d(next.state); }
+                finally { SetSynchronizationContext(prior); }
+            }
+        }
+    }
+
     [Fact] // #8377 review: a cancel its caller stopped in the queue was nothing written, even if the adapter went down meanwhile.
     public async Task A_cancel_stopped_in_the_queue_after_the_adapter_went_down_is_refused_with_no_effect_and_not_kept()
     {
