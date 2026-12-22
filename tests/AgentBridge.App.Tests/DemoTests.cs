@@ -103,6 +103,32 @@ public sealed class DemoTests
 
         Assert.Equal(before, demo.Count);
     }
+
+    // #8475 review: the demo's session.launch takes a launch brief as a real host does: only a role and provider it offers, a
+    // well-shaped shown digest, and only for a new session; a refusal starts nothing.
+    [Theory]
+    [InlineData("wizard", "github", null, "role 'wizard' is not one of builder, reviewer, lead, quality, helper")]
+    [InlineData("builder", "jira", null, "provider 'jira' is not one of github, ado")]
+    [InlineData("builder", null, null, "launchBrief needs a role")]
+    [InlineData("builder", "github", "demo-resumable", "launchBrief is only for a new session")]
+    public async Task The_demo_refuses_a_launch_brief_a_real_host_would(string role, string? provider, string? resume, string refusal)
+    {
+        await using var demo = DemoHost.Start();
+        await using var connection = new HostConnection(ct => LocalClient.ConnectAsync(demo.Endpoint, TimeSpan.FromSeconds(1), ct), new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) };
+        connection.Start();
+        await Wait.UntilAsync(() => connection.Status is not null, "the demo's status");
+        var before = demo.Count;
+
+        var result = await connection.CallAsync<LaunchResult>(LaunchProtocol.Launch, new LaunchRequest
+        {
+            Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = "agent-bridge", Prompt = "go", Resume = resume,
+            LaunchBrief = new LaunchBriefChoice { Role = role, Provider = provider, ShownDigest = "sha256:" + new string('0', 64) },
+        });
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.StartsWith(refusal, result.Reason);
+        Assert.Equal(before, demo.Count);
+    }
 }
 
 // The self-test's live-resize pass (#765) needs a window as heavy as a real one: more than 15

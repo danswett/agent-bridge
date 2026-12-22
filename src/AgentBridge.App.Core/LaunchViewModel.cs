@@ -922,7 +922,7 @@ public sealed partial class LaunchViewModel : Observable
             "busy" when e.Payload is LaunchRequest { Resume: not null } && e.Reason is { } w && w.StartsWith("Held:", StringComparison.Ordinal)
                 => ($"{(string.IsNullOrEmpty(machineName) ? "The machine" : machineName)} is still finding its sessions. Try Launch again in a moment.", Tone.Progress),
             "busy" => (BusyText(e.Reason), Tone.Warn),
-            "refused" when e.Reason == LaunchProtocol.BriefStale => ("Not launched: the launch brief changed on the machine. Its new text is shown; check it and press Launch again.", Tone.Bad),
+            "refused" when e.Reason == LaunchProtocol.BriefStale => ("Not launched: the launch brief changed on the machine. Its new text is being read; check it once it shows and press Launch again.", Tone.Bad),
             "refused" => ($"Not launched: {Sentence(e.Reason ?? "the machine refused it")}", Tone.Bad),
             _ => ($"Couldn't launch{(e.Reason is { } f ? $": {Sentence(f)}" : ". Check at the machine.")}{Again(e, machineName)}", Tone.Bad),
         };

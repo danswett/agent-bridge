@@ -192,7 +192,7 @@
                         <TextBox
                             Header="Launch brief (sent before the first message)"
                             AutomationProperties.AutomationId="LaunchBriefPreview"
-                            IsReadOnly="True" TextWrapping="Wrap" MaxHeight="240"
+                            IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" MaxHeight="240"
                             ScrollViewer.VerticalScrollBarVisibility="Auto"
                             Text="{x:Bind ViewModel.BriefText, Mode=OneWay}"
                             Visibility="{x:Bind local:Ui.Some(ViewModel.BriefText), Mode=OneWay}" />

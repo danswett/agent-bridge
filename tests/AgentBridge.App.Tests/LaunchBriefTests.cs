@@ -117,12 +117,27 @@ public sealed class LaunchBriefTests : IAsyncLifetime
             ? new LaunchResult(LaunchOutcome.Started) { Session = "new-2" } : new LaunchResult(LaunchOutcome.Refused, LaunchProtocol.BriefStale);
         ui.Post(() => { launch.Prompt = "Gate #3"; launch.Launch(); });
         await Wait.UntilAsync(() => launch.State == "refused", "refused");
-        Assert.Contains("brief changed on the machine", launch.StatusText, StringComparison.Ordinal);
+        Assert.Contains("brief changed on the machine. Its new text is being read", launch.StatusText, StringComparison.Ordinal);
         await Wait.UntilAsync(() => launch.BriefText.EndsWith("pack 2", StringComparison.Ordinal), "the new pack shown");
 
         ui.Post(launch.Launch);
         await Wait.UntilAsync(() => launch.State == "started", "started");
         Assert.Equal(Digest("quality on github, pack 2"), Sent()[^1].GetProperty("launchBrief").GetProperty("shownDigest").GetString());
+    }
+
+    // Copilot review (#8475): a preview that failed, or one the machine has changed since, is read again when the choices are reloaded.
+    [Fact]
+    public async Task Reloading_the_choices_reads_a_failed_or_changed_preview_again()
+    {
+        preview = _ => new BriefPreviewResult("", "sha256:none");
+        ui.Post(() => { launch.BriefRole = Pick(launch.BriefRoleChoices, "builder"); launch.BriefProvider = Pick(launch.BriefProviderChoices, "github"); });
+        await Wait.UntilAsync(() => launch.BriefNote.StartsWith("Couldn't read the brief", StringComparison.Ordinal), "the preview failed");
+        preview = null;
+        await launch.RefreshAsync();
+        await Wait.UntilAsync(() => launch.BriefText == "builder on github, pack 1", "the preview read again");
+        pack = 2;
+        await launch.RefreshAsync();
+        await Wait.UntilAsync(() => launch.BriefText == "builder on github, pack 2", "the changed preview read again");
     }
 
     // Q16 on #8475: the digest goes back as what the person saw, so a preview whose text is missing, empty or not the text the digest is of
