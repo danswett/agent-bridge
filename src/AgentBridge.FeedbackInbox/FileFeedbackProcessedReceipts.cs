@@ -61,14 +61,16 @@ public sealed class FileFeedbackProcessedReceipts : IFeedbackProcessedReceipts, 
         {
             CreatePrivateFolder();
             CheckPrivate();
-            if (File.Exists(path)) { return Task.CompletedTask; }
+            // An empty receipt (cut short before its flush) does not count in ContainsAsync, so it is replaced here (#7449).
+            var existing = new FileInfo(path);
+            if (existing.Exists && existing.Length > 0) { return Task.CompletedTask; }
             using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 file.Write(Encoding.UTF8.GetBytes(Hash(bundleName)));
                 file.Flush(flushToDisk: true);
             }
-            try { File.Move(staging, path, overwrite: false); }
-            catch (IOException) when (File.Exists(path)) { }
+            try { File.Move(staging, path, overwrite: existing.Exists); }
+            catch (IOException) when (new FileInfo(path) is { Exists: true, Length: > 0 }) { }
             return Task.CompletedTask;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)

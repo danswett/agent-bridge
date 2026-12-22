@@ -123,6 +123,7 @@ This section states C3's minimum person contract; [S4 cut C1](design/host-cli-s4
 | Claude Code | Permission prompts | Refused, `answerAtMachine`: agent-ha-bridge's hook reports them and offers only its reply box, best effort |
 | Codex | An approval its `PermissionRequest` hook recorded (`<id>.approval.json`) | Yes: approve or deny, always `unconfirmed` (below). Its message is the whole command, fenced; a marker holding only the hook's 300-character preview (agent-ha-bridge's hook, an older host) or a command past 16,384 characters is `truncated`, and refused like any truncated question (#209). One whose `tool_input` holds anything but the command and its description (an MCP tool's `host`, a `workdir`), or a network approval (`description` `network-access <target>`), is answered at the machine (#338). One the host escaped anything in carries `escaped`, and Approve on it takes the same two-step confirmation as a Copilot permission prompt's, which names the approval's `<DecisionId>#<digest>` id (#803, #958) |
 | Codex | An approval seen only in the rollout, or one agent-ha-bridge has already typed into | Refused, `answerAtMachine` |
+| Codex | Its blocking question, `request_user_input` (Plan mode) | Listed, and refused: `answerAtMachine` for now (#7947). As captured on codex-cli 0.172.0 a digit selects that option and submits at once, and the list wraps, so nothing is typed into it until each key is held to the screen. Its free text is "None of the above" with notes behind Tab |
 
 The no-fields and legacy-choices listings also carry `answerAtMachineReason: "shape"`.
 Only that reason adds the card's second line, "This kind of question can only be answered at
@@ -935,13 +936,20 @@ In order, for every answer:
    recording the outcome, a resend of that request within 15 minutes is `unconfirmed`:
    keys may have gone, and the host must not say it refused or type them again.
    A failed write is retryable: it refuses that request, the next one re-reads the file and keeps every
-   claim held in memory. A file that is not a ledger this build can read (not JSON, an unknown
-   version, an invalid entry) is different: it refuses every answer on every session, each
-   question reading `answerAtMachine`, and a restart does not clear it, because the next start
-   reads the same file and refuses again (#7828). The host log names the file ("the record of
-   answers already typed (...) could not be read, so nothing is typed"). The file is left byte for
-   byte as it is, on purpose: an unknown version may be a newer build's ledger after a rollback,
-   and nothing in it is guessed. Until it is repaired or taken away by hand nothing is typed from
+   claim held in memory. A file that is not JSON at all heals by itself (#7828): it is kept
+   as evidence, `answer-attempts.json.corrupt-<UTC time>` beside it (the newest 3 kept, older
+   ones deleted), and a new ledger is written in its place with a floor, the time it healed,
+   kept across restarts (as version 2, which an earlier build refuses rather than miss the
+   floor). Every question asked at or before the floor counts as claimed (`answerAtMachine`),
+   so nothing perhaps half typed is typed again; a question asked after it can be answered
+   from another device. The host log names the kept file, and the account's devices are told.
+   If that fails, nothing is typed until the next start tries again.
+   A file that is JSON but not a ledger this build can read (an unknown version, an invalid
+   entry) refuses every answer on every session, each question reading `answerAtMachine`, and
+   a restart does not clear it. The host log names the file ("the record of answers already
+   typed (...) could not be read, so nothing is typed"). That file is left byte for byte as it
+   is, on purpose: an unknown version may be a newer build's ledger after a rollback, and
+   nothing in it is guessed. Until it is repaired or taken away by hand nothing is typed from
    another device; taking it away forgets every claim in it, so a prompt that was claimed and
    perhaps half typed could then be answered a second time. The ledger's
    refusal reasons can name a question's label or field names (never answer text), and its folder's
