@@ -224,6 +224,10 @@ jobs:
           [ "$r0" = success ] || fail "R0 (ci.yml's push run) for $SHA is $r0, not green; release=$mode publishes only a validated commit"
           # R1 coalesces, so its run is found by the commit its title names (release-full-run's rule), past skipped and cancelled runs.
           r1=$(gh api "repos/$REPO/actions/workflows/full.yml/runs?branch=main&per_page=100" --jq "[.workflow_runs[] | select(.display_title == \"Full $SHA\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\")][0].conclusion // \"none\"") || unread R1
+          # Or the train's own FULL run on train/<sha> (publish-pending, #9170), for a commit main's pushed FULL stood down on.
+          if [ "$r1" = none ]; then
+            r1=$(gh api "repos/$REPO/actions/workflows/full.yml/runs?branch=train/$SHA&event=workflow_dispatch&per_page=100" --jq "[.workflow_runs[] | select(.display_title == \"Full $SHA\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\")][0].conclusion // \"none\"") || unread R1
+          fi
           [ "$r1" = success ] || fail "R1 (full.yml, Full $SHA) is $r1, not green; release=$mode publishes only a validated commit"
           daily=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=schedule&status=completed&per_page=1" --jq '.workflow_runs[0] // {} | "\(.id // "none") \(.conclusion // "none")"') || unread "the daily ring"
           read -r daily_id daily <<< "$daily"
@@ -2450,10 +2454,10 @@ jobs:
     needs: [publish]
     if: ${{ !cancelled() && needs.publish.outputs.published == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25 # 12 of them waiting on a train's attest-train.yml run (#9012)
     permissions:
       contents: read # the release's assets and this run's SBOM artifacts
-      actions: write # dispatches attest-train.yml for a train behind main's head (#9009)
+      actions: write # dispatches attest-train.yml for a train behind main's head (#9009), and reads its run (#9012)
       # Signs through Sigstore with this run's OIDC identity. No Azure principal trusts this job's
       # subject (each trusts only its relay.yml environment, or the sign job's `signing`
       # environment), so the token signs in nowhere.
@@ -2490,9 +2494,12 @@ jobs:
       # A train's commit may be behind main's head (Fable plan 6.1), and the attestation API refuses provenance naming any
       # commit but this run's OIDC sha (#9009). The release tag is at the train's commit, so attest-train.yml, dispatched on
       # it, attests with the default provenance, whose source is then that commit. A train older than attest-train.yml has
-      # no such workflow at its tag, so this fails; see #9009 for the backfill.
+      # no such workflow at its tag, so this fails; see #9009 for the backfill. The dispatch returns no run id, so this finds
+      # the tag's run created after it and waits on it: a provenance run that fails or never starts turns this job red,
+      # rather than leaving a release with no train provenance and a green train (#9012). The SBOM steps still run.
       - name: Dispatch the train commit's provenance on its release tag
         if: ${{ !cancelled() && inputs.release == 'train' && inputs.commit && inputs.commit != github.sha }}
+        timeout-minutes: 12
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -2500,7 +2507,19 @@ jobs:
         run: |
           digests=$(cd "$RUNNER_TEMP/release" && sha256sum -- */*)
           echo "$digests"
+          since=$(date -u -d '-30 seconds' +%Y-%m-%dT%H:%M:%SZ)
           gh workflow run attest-train.yml -R "$REPO" --ref "v$APP_VERSION" -f run-id="$GITHUB_RUN_ID" -f commit="$COMMIT" -f digests="$digests"
+          run=
+          for _ in $(seq 30); do
+            sleep 10
+            run=$(gh run list -R "$REPO" -w attest-train.yml -e workflow_dispatch -L 20 --json databaseId,createdAt,headSha,displayTitle \
+              --jq "[.[] | select(.createdAt >= \"$since\" and (.displayTitle == \"Attest train $COMMIT for run $GITHUB_RUN_ID\" or (.displayTitle == \"Attest train provenance\" and .headSha == \"$COMMIT\")))] | sort_by(.createdAt) | last | .databaseId // empty")
+            [[ -n "$run" ]] && break
+          done
+          [[ -n "$run" ]] || { echo "::error::no attest-train.yml run started on v$APP_VERSION; v$APP_VERSION has no train provenance (#9012)"; exit 1; }
+          echo "attest-train.yml run $GITHUB_SERVER_URL/$REPO/actions/runs/$run"
+          gh run watch "$run" -R "$REPO" --exit-status --interval 15 > /dev/null \
+            || { echo "::error::attest-train.yml run $run failed; v$APP_VERSION has no train provenance (#9012)"; exit 1; }
       - name: Attest the x64 packages' SBOM
         if: ${{ !cancelled() }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
