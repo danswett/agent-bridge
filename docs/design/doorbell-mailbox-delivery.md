@@ -393,7 +393,7 @@ to an older incarnation of the same session and account is instead the newer inc
 old binding holds it, so an authenticated resume keeps its unread reliable mail (#6760). The production fences judge such
 mail on the live incarnation rather than the filing one, so the ring and the reader neither drop nor hold it as revoked, and its doorbell is owed to
 the live incarnation. Mail filed this run also keeps its offer's own sender trust (the exact key a relay envelope verified, a
-live sender credential), since recovery pins only the sender's host, and stays behind the lane's live switch (#8824). A page of such messages is not
+live sender credential), since recovery pins only the sender's host, and stays behind the lane's live switch (#8824). While its payload cannot be read to rebuild that authority (a sharing lock), it is held, never judged on the filing incarnation's fence. A page of such messages is not
 rebuilt after a host restart, so its replay is refused, `last` included, never an older page in its place. Revoked bindings stay
 held for now; anything unverifiable is held, logged by id, and not shown. A page counts the held messages
 it examined by closed reason (`unloadable`, `mismatch`, `incarnation`, `authority`) in one host line,

@@ -63,6 +63,25 @@ public sealed partial class MailboxDeliveryTests
         Assert.False(rig.Mail.Readable(item, () => false));
     }
 
+    // #8824 review: a resumed session's reliable mail whose payload is briefly unreadable (a sharing lock) cannot rebuild its
+    // inherited authority; it is held, never judged on the dead incarnation's retained fence and dropped as revoked.
+    [Fact]
+    public void Inherited_mail_whose_payload_is_briefly_unreadable_is_held_not_dropped_as_revoked()
+    {
+        var (readable, resumed) = (true, new DoorbellTarget(S, 43, target.StartedAt + 1)); DoorbellTarget? now = target;
+        inherit = (_, _) => readable ? (() => true, () => false) : null;
+        bound = _ => now;
+        var rig = Open();
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, () => revoked, durable: item).State);
+        current = false; doors.Close(target); doors.Advertise(resumed); now = resumed;
+        (readable, revoked) = (false, true); // the retained fence pins the replaced incarnation
+                Assert.False(rig.Mail!.Authorized(S));
+        Assert.Equal("mailboxed", Assert.Single(rig.Journal.Mailbox(S)).State);
+        readable = true;
+        Assert.True(rig.Mail.Readable(item, () => false));
+    }
+
     // #8824: a read whose probe sampled no revocation still sees one another read latched meanwhile (RevocationLatch.Probe's rule).
     [Fact]
     public void An_inherited_read_that_sampled_no_revocation_honours_one_a_racing_read_latched()

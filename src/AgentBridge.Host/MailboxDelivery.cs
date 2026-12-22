@@ -268,8 +268,13 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         return known.All(a => !a.Revoked()) && known.Any(a => a.Current());
     }
 
-    (Func<bool> Current, Func<bool> Revoked)? Known(MailboxEntry e) => Inherited(e) is { } inherited ? inherited : authority.TryGetValue(e.Id, out var a) ? a
+    (Func<bool> Current, Func<bool> Revoked)? Known(MailboxEntry e) => Inherited(e) is { } inherited ? inherited : Inheritable(e) ? Held : authority.TryGetValue(e.Id, out var a) ? a
         : recover(e) is { } r ? authority[e.Id] = r : null;
+    // #8824 review: reliable mail a newer live incarnation inherits, whose authority could not be rebuilt (its payload briefly unreadable,
+    // a sharing lock), is held until it can be, never judged on the replaced incarnation's retained fence and dropped as revoked.
+    bool Inheritable(MailboxEntry e) => Inherit is not null && MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is null &&
+        e.Accepted.Mailbox is { StartedAt: { } start } && Current?.Invoke(e.Accepted.Session) is { } now && now.StartedAt > start;
+    static readonly (Func<bool> Current, Func<bool> Revoked) Held = (() => false, () => false);
     // #6813: what the reader would show by this message's own authority (Readable's rule); the doorbell counts only these.
     bool Countable(MailboxEntry e) => Known(e) is { } a && !a.Revoked() && a.Current();
 
