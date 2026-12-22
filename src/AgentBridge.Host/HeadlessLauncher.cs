@@ -618,7 +618,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     // #8439 part 2: one connected keeper on a release older than current, between turns, is suspended (none while its session has a turn in
     // flight), asked to end and, once it has exited, resumed alone by resume. The launch refreshed, or null. A keeper in a turn is left
-    // as it is; one never between turns past NeverIdleAfter is reported once.
+    // as it is; one never between turns past NeverIdleAfter is reported once. Null too when the keeper had not exited in RefreshExit.
     public async Task<Guid?> RefreshAsync(string current, Func<Guid, CancellationToken, Task> resume, CancellationToken ct)
     {
         if (!suspending.Wait(0)) { return null; }
@@ -650,15 +650,21 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     if (Channels.TurnOf(session, now) is null)
                     {
                         // Owned by this refresh before it is suspended: a bulk resume (the ending keeper's LinkLost) never starts it too.
+                        // #9368: given up on any outcome but a keeper that never exited (that one resumes at the next host start).
                         refreshing[request] = 0;
-                        var (busy, suspended) = store.SuspendAll([(request, keeper)]);
-                        if (busy is null && suspended.Count == 1)
+                        var held = false;
+                        try
                         {
-                            notIdle.TryRemove(request, out _);
-                            await EndRefreshedAsync(request, keeper, ct);
-                            return request;
+                            var (busy, suspended) = store.SuspendAll([(request, keeper)]);
+                            if (busy is null && suspended.Count == 1)
+                            {
+                                notIdle.TryRemove(request, out _);
+                                var resumed = await EndRefreshedAsync(request, keeper, ct);
+                                held = !resumed;
+                                return resumed ? request : null;
+                            }
                         }
-                        refreshing.TryRemove(request, out _);
+                        finally { if (!held) { refreshing.TryRemove(request, out _); } }
                     }
                 }
                 finally { if (claimed) { Gate!.Release(session, claim); } }
@@ -671,7 +677,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             }
             return null;
 
-            async Task EndRefreshedAsync(Guid request, string keeper, CancellationToken ct)
+            // True once resumed; false when its keeper had not exited in RefreshExit (the launch then stays the refresh's).
+            async Task<bool> EndRefreshedAsync(Guid request, string keeper, CancellationToken ct)
             {
                 var release = Channels.ReleaseOf(request) ?? "unknown";
                 using (var bound = new CancellationTokenSource(EndSend)) { await Channels.EndAsync(request, bound.Token); }
@@ -683,13 +690,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                         if (clock() >= until)
                         {
                             log($"[keeper-release] launch {request:D}: its keeper on release {release} has not exited; its session resumes at the next host start");
-                            return;
+                            return false;
                         }
                         await Task.Delay(KeeperCheck, ct);
                     }
                 }
                 log($"[keeper-release] launch {request:D}: its keeper on release {release} ended between turns; resuming it on {current}");
-                try { await resume(request, ct); } finally { refreshing.TryRemove(request, out _); }
+                await resume(request, ct);
+                return true;
             }
         }
         finally { suspending.Release(); }

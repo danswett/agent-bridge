@@ -987,6 +987,36 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.True(Store()!.Launch(key)!.Registered);
     }
 
+    // #9368: a refresh that throws while ending (here cancelled while its keeper is still up) gives up its ownership, so the suspended launch
+    // is resumed as any other rather than held until the host restarts.
+    [Fact]
+    public async Task A_refresh_that_throws_while_ending_leaves_its_launch_to_the_next_resume()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open(alive: _ => true);
+        var key = (await Named(headless)).Key;
+        headless.Channels.Registered(key, new KeeperChannelsTests.Chan(), "1.0.0");
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => headless.RefreshAsync("1.0.1", (_, _) => throw new InvalidOperationException("resumed"), new CancellationToken(true)));
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.Contains(headless.Suspended(), s => s.Key == key);
+    }
+
+    // #9368: a refreshed keeper that never exits is not reported refreshed; the launch stays the refresh's until the next host start.
+    [Fact]
+    public async Task A_refresh_whose_keeper_never_exits_is_not_reported_refreshed()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var now = DateTimeOffset.UtcNow;
+        var headless = Open(alive: _ => true, clock: () => now += TimeSpan.FromSeconds(20));
+        var key = (await Named(headless)).Key;
+        headless.Channels.Registered(key, new KeeperChannelsTests.Chan(), "1.0.0");
+
+        Assert.Null(await headless.RefreshAsync("1.0.1", (_, _) => throw new InvalidOperationException("resumed"), CancellationToken.None));
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.DoesNotContain(headless.Suspended(), s => s.Key == key);
+    }
+
     // Ha3Fr: an update's hold never suspends a refresh's replacement keeper, registered but not yet named; its naming then goes through.
     [Fact]
     public async Task An_update_hold_leaves_a_refreshs_replacement_to_name_its_session()
