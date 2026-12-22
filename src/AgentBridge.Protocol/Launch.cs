@@ -18,6 +18,15 @@ public static partial class LaunchProtocol
     public const string Notice = "launch.options.notice";
     public const string OptionsChanged = "launch.options.changed";
     public const string Launch = "session.launch";
+    // T5 (docs/design/shared-launch-brief.md): a host that says this answers BriefPreview and takes launchBrief on a launch, composing the
+    // prompt itself from its own brief pack. A client only shows the text and sends back the digest it showed; it never composes.
+    public const string BriefCapability = "launch.brief";
+    public const string BriefPreview = "brief.preview";
+    // The roles and providers a brief pack holds (Blueprint's LaunchBrief takes these), so a form offers what a host composes.
+    public static readonly IReadOnlyList<string> BriefRoles = ["builder", "reviewer", "lead", "quality", "helper"];
+    public static readonly IReadOnlyList<string> BriefProviders = ["github", "ado"];
+    // The refusal of a launch whose shownDigest is no longer the host's: a form previews again on it.
+    public const string BriefStale = "brief preview is stale; reopen the form";
 
     // The opening prompt. One request carries it whole, so it is bounded well inside a
     // message; a longer handover goes as an attachment (Copilot), as at the machine.
@@ -48,6 +57,12 @@ public static partial class LaunchProtocol
     {
         if (CheckMcpProfiles(launch.McpProfiles) is { } profiles) { return profiles; }
         if (launch.FleetName is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "fleetName is only for a new session"; }
+        if (launch.LaunchBrief is { } chosen)
+        {
+            if (!LaunchBriefDigest.Valid(new(chosen.Role ?? "", chosen.Provider ?? "", chosen.ShownDigest ?? "")))
+            { return "launchBrief needs a role, a provider and the shownDigest of the brief.preview the form showed"; }
+            if (launch.Resume is not null || launch.Transfer is not null || launch.OneShot == true) { return "launchBrief is only for a new session, without oneShot"; }
+        }
         if (launch.Agent is { } agent && !Agents.Contains(agent, StringComparer.Ordinal)) { return $"unknown agent '{Cut(agent)}'; this protocol launches {string.Join(", ", Agents)}"; }
         if (launch.Headless == true && (launch.Agent != "copilot" || launch.Resume is not null || launch.Transfer is not null || launch.OneShot == true
             || launch.Attachments is { Count: > 0 }))
@@ -214,6 +229,10 @@ public sealed record LaunchRequest
     // from the start and its first prompt sent through the inbox, never typed. Only an explicit new Copilot session; the host admits it only
     // while its person-set agents.headless.copilot is on.
     public bool? Headless { get; init; }
+    // T5: the standing brief a person's launch form showed (role and provider together, never a default) and the digest brief.preview
+    // gave for it. The host composes the prompt from its own pack ahead of Prompt (the assignment) and refuses a stale digest; the
+    // digest is checked, never trusted as the brief. Taken only by session.launch, which clears it once composed.
+    public LaunchBriefChoice? LaunchBrief { get; init; }
     [JsonConverter(typeof(LaunchDeadlineConverter))]
     public DateTimeOffset? QueueDeadline { get; init; }
     [JsonConverter(typeof(LaunchDeadlineConverter))]
@@ -227,7 +246,42 @@ public sealed record LaunchRequest
     // The exact full session id a fleet launch replaces (roster replaces); in process only, like SeatRole.
     [JsonIgnore]
     public string? Replaces { get; init; }
+
+    // shared-launch-brief.md T2b: the role, provider and digest a fleet launch's prompt was composed from, for its results ledger row.
+    // In process only, like SeatRole: set from the fleet input FleetGrantLaunch already checked, never read from a wire request.
+    [JsonIgnore]
+    public LaunchBriefDigest? Brief { get; init; }
 }
+
+// The structured standing brief a launch prompt was composed from (shared-launch-brief.md): role, provider and the digest of its text.
+public sealed record LaunchBriefDigest(string Role, string Provider, string Digest)
+{
+    // Shape only; FleetGrantLaunch checks the role and provider against the brief catalog and the digest against the prompt.
+    public static bool Valid(LaunchBriefDigest? brief) => brief is { Role: { Length: > 0 and <= 16 } role, Provider: { Length: > 0 and <= 16 } provider, Digest: { Length: 71 } digest }
+        && role.All(char.IsAsciiLetterLower) && provider.All(char.IsAsciiLetterLower)
+        && digest.StartsWith("sha256:", StringComparison.Ordinal) && digest[7..].All(char.IsAsciiHexDigitLower);
+
+    // The digest of a brief's standing text with the role and provider it was composed for bound in, as the host's LaunchBrief computes it.
+    public static string Of(string role, string provider, string text) =>
+        "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{role}\n{provider}\n{text}")));
+
+    // A brief.preview answer a form may show and send back: its text is present and is the text its digest is of.
+    public static bool Shows(string role, string provider, BriefPreviewResult? preview) =>
+        preview is { Text: { Length: > 0 } text, Digest: { } digest } && Valid(new(role, provider, digest))
+        && string.Equals(Of(role, provider, text), digest, StringComparison.Ordinal);
+}
+
+// T5: the launch form's brief choice (launchBrief on session.launch).
+public sealed record LaunchBriefChoice
+{
+    public string? Role { get; init; }
+    public string? Provider { get; init; }
+    public string? ShownDigest { get; init; }
+}
+
+// brief.preview: the standing text for a role and provider, and the digest a launch sends back as shownDigest.
+public sealed record BriefPreviewRequest(string? Role, string? Provider);
+public sealed record BriefPreviewResult(string Text, string Digest);
 
 // Session: the session's id, once known (always with started). Launched: what it was started
 // with, after the machine's defaults filled what the request left out.

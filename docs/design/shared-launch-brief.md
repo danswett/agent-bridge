@@ -66,6 +66,9 @@ policy input or oversized output refuse visibly before submission.
 `fleet launch` takes the role as `--brief-role` or from the role catalog class's
 `briefRole` (data, never the class name); both given must match. `--provider`
 is always stated with it, never defaulted from the repository URL.
+The host records the launch's {role, provider, digest} on its results ledger row
+(`launches status`), carried through later outcomes; that ledger keeps rows
+for 15 minutes only.
 
 Embed the tracked files at build time; do not duplicate them as C# string
 constants or read them from a mutable worktree, `FLEET_TOOLS`, OneDrive or CDN.
@@ -84,6 +87,13 @@ repeated request IDs retain their original binding, never reload newer text.
 Personal/raw launches and restores remain unchanged; a resume is not a new
 assignment. Brief text never supplies authority: host/grant/claim/kill-switch
 checks remain independently enforced by the existing native admission path.
+
+A person's launch form (T5) uses the same composer through the host, never its
+own copy: `brief.preview` returns the standing text and digest the form shows,
+and `session.launch` sends `launchBrief {role, provider, shownDigest}` with the
+assignment as `prompt`. The host composes from its own pack and refuses a stale
+digest ([v1-launch.md](../protocol/v1-launch.md#launch-brief)). T5a is the host
+side; T5b (Windows) and T5c (PWA) are the forms.
 
 ## Required-text assertion and red-first proof
 

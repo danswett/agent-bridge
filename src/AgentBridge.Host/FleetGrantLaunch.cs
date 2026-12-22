@@ -29,7 +29,6 @@ public sealed record FleetLaunchInput(int Version, Guid Request, Guid Grant, str
     // shared-launch-brief.md T2: the structured role and provider the prompt's standing brief was composed from, and its digest.
     // The prompt is taken as bound (LaunchBrief.Receive), never composed again. Omitted when null, so a launch without one binds as before.
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LaunchBriefDigest? Brief = null);
-public sealed record LaunchBriefDigest(string Role, string Provider, string Digest);
 public sealed record FleetLaunchReceipt(Guid Request, Guid Grant, long Generation, LaunchResult Result, string? Permissions,
     bool Registered, GrantUsage? Usage, GrantCaps? Caps, string? Reason = null)
 {
@@ -161,7 +160,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
                 Profile = input.Agent == "agency" ? input.LaunchProfile : null, Permissions = input.Permissions ?? "ask", Prompt = input.Prompt,
                 DisplayRole = input.DisplayRole, Claim = input.Claim, EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline,
                 FollowingDeadline = input.FollowingDeadline, SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole,
-                Headless = input.Headless, Replaces = input.Replaces } };
+                Headless = input.Headless, Brief = input.Brief, Replaces = input.Replaces } };
         }
         var old = counters.Lookup(input.Grant, input.Request, subject, context.Binding);
         if (old.Problem == GrantCounterProblem.Duplicate) { return context with { Replay = Recorded(context, old) }; }
@@ -186,7 +185,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             Context = effective.Context, Profile = input.Agent == "agency" ? effective.Profile : null,
             Permissions = effective.Permission, Prompt = input.Prompt, DisplayRole = input.DisplayRole, Claim = input.Claim,
             EndWhenIdle = input.EndWhenIdle, QueueDeadline = input.QueueDeadline, FollowingDeadline = input.FollowingDeadline,
-            SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole, Replaces = input.Replaces } };
+            SeatRole = input.SeatRole, SeatClass = input.SeatRole is null ? null : input.DisplayRole, Brief = input.Brief, Replaces = input.Replaces } };
     }
     // Unknown or the same live process keeps the slot; an unconfirmed start was never tracked, so it never frees one.
     void ReleaseEndedWorkers()

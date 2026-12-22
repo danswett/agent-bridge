@@ -39,6 +39,40 @@ public sealed class LaunchStatusFlowTests : LaunchFlowFixture
         Assert.Single(starter.Specs);
         Assert.Empty(screens.Typed);
     }
+    // shared-launch-brief.md T2b: a fleet launch's {role, provider, digest} lands on its results ledger row and is read back after the launch.
+    [Fact]
+    public async Task A_launch_brief_is_recorded_on_the_results_ledger_and_read_back()
+    {
+        var folder = Path.Combine(f.Root, "status");
+        var brief = new LaunchBriefDigest("reviewer", "ado", "sha256:" + new string('b', 64));
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = "App", Brief = brief };
+        var result = await Launcher(Config(), statusFolder: folder).LaunchAsync(request, "fixture");
+        Assert.True(result.Outcome == LaunchOutcome.Started, result.Reason);
+        Assert.False(JsonSerializer.SerializeToElement(request, ProtocolJson.Options).TryGetProperty("brief", out _));
+        var service = new SessionService(source, new MachineInfo("host", "fixture", "windows", "test"), launcher: Launcher(Config(), statusFolder: folder));
+        var row = Assert.IsType<LaunchStatus>(service.LaunchStatus(JsonSerializer.SerializeToElement(new { request = request.Request }), false));
+        Assert.Equal(("started", brief), (row.Outcome, row.Brief));
+        Assert.True(LaunchStatusLedger.Valid(row, wire: true));
+    }
+    // A trust follow-up settles unconfirmed and registers after its row has expired: the late started row still carries its brief.
+    [Fact]
+    public async Task A_late_started_outcome_after_the_unconfirmed_row_expired_keeps_its_brief()
+    {
+        starter.Registers = false;
+        var launcher = Launcher(Config(), follow: TimeSpan.FromHours(1), statusFolder: Path.Combine(f.Root, "status"));
+        var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        launcher.RequestRegistered += (_, _) => registered.TrySetResult();
+        screens.Rows = ["Confirm folder trust", app, "Do you trust the files in this folder?", "❯ 1. Yes", "  2. Yes, and remember this folder for future sessions", "  3. No (Esc)"];
+        var brief = new LaunchBriefDigest("reviewer", "ado", "sha256:" + new string('c', 64));
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = "App", Brief = brief }, "fixture");
+        Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
+        clock.Advance(LaunchStatusLedger.Retention + TimeSpan.FromMinutes(1));
+        screens.Rows = CopilotReady;
+        starter.Register(starter.Specs[0]);
+        await source.RefreshAsync();
+        await registered.Task.WaitAsync(Patience);
+        Assert.Equal(("started", brief), Assert.Single(launcher.LaunchStatuses()) is var row ? (row.Outcome, row.Brief) : default);
+    }
     [Fact]
     public async Task Unconfirmed_is_retained_without_claiming_registration()
     {

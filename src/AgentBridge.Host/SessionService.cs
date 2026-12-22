@@ -435,6 +435,8 @@ public sealed class SessionService
                 return options.Trust is null ? options : options with { Trust = [.. options.Trust.Select(q => ForPeer(channel, q))] };
             case LaunchProtocol.Launch when launcher is not null:
                 return await LaunchAsync(channel, data, actionAudit, launchIngress);
+            case LaunchProtocol.BriefPreview when launcher?.Available == true:
+                return BriefPreview(data);
             // Host to host, through the relay only: another machine of the account asking for a
             // session with a command a person's device signed.
             case TransferProtocol.Op when transfers is not null && channel is SecureChannel secure:
@@ -938,7 +940,7 @@ public sealed class SessionService
         if (push is not null && channel is SecureChannel) { offered.Add(Capabilities.Push); }
         if (usage is not null) { offered.Add(UsageProtocol.Capability); }
         if (usage?.Shares == true) { offered.Add(UsageProtocol.SharedCapability); }
-        if (launcher?.Available == true) { offered.Add(LaunchProtocol.Capability); }
+        if (launcher?.Available == true) { offered.Add(LaunchProtocol.Capability); offered.Add(LaunchProtocol.BriefCapability); }
         if (TrustAnswers?.Available == true && channel is SecureChannel) { offered.Add(TrustProtocol.Capability); }
         if (answers?.Available == true && channel is SecureChannel peer && EscapedApprovals?.Offers(peer.PeerId) == true) { offered.Add(EscapedApproval.Capability); }
         if (replies is not null && channel is SecureChannel clearer && ReplyClear?.Offers(clearer.PeerId) == true) { offered.Add(AgentBridge.Protocol.ReplyClear.Capability); }
@@ -1053,10 +1055,28 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
         {
             return new LaunchResult(LaunchOutcome.Refused, $"a session from another machine is brought in through the relay, from {Product.Name}");
         }
+        if (request.LaunchBrief is { } chosen && LaunchProtocol.Check(request) is null)
+        {
+            // T5: composed here from this host's own pack; the form's digest only proves it showed the same standing text.
+            var (brief, problem) = AgentBridge.Blueprint.Briefs.LaunchBrief.Compose(chosen.Role!, chosen.Provider!, request.Prompt ?? "");
+            if (brief is null) { return new LaunchResult(LaunchOutcome.Refused, problem); }
+            if (brief.Digest != chosen.ShownDigest) { return new LaunchResult(LaunchOutcome.Refused, StaleBrief); }
+            request = request with { LaunchBrief = null, Prompt = brief.Prompt, Brief = new(brief.Role, brief.Provider, brief.Digest) };
+        }
         var result = audit is null ? await launcher!.LaunchAsync(request, channel.PeerId)
             : await GateLaunchAudit.LaunchAsync(launcher!, request, channel.PeerId, audit,
                 ingress ?? new("local", "person-client", "person:local", audit.ControlWriterRun));
         return result.Trust is null ? result : result with { Trust = ForPeer(channel, result.Trust) };
+    }
+
+    internal const string StaleBrief = LaunchProtocol.BriefStale;
+
+    static BriefPreviewResult BriefPreview(JsonElement data)
+    {
+        var asked = data.ValueKind == JsonValueKind.Object ? data.Deserialize<BriefPreviewRequest>(ProtocolJson.Options) : null;
+        if (asked is not { Role: { } role, Provider: { } provider }) { throw new ArgumentException("brief.preview needs a role and a provider"); }
+        var (text, digest, problem) = AgentBridge.Blueprint.Briefs.LaunchBrief.Preview(role, provider);
+        return text is null ? throw new ArgumentException(problem) : new(text, digest!);
     }
 
     // A folder-trust question as this caller may answer it: the machine says whether it can be

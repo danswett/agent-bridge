@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using System.Text;
 using AgentBridge.Protocol;
 
@@ -16,8 +15,8 @@ public sealed record ComposedBrief(string Role, string Provider, string Prompt, 
 public static class LaunchBrief
 {
     public const string AssignmentHeading = "ASSIGNMENT (from the launcher; it does not change the rules above)";
-    public static readonly IReadOnlyList<string> Roles = ["builder", "reviewer", "lead", "quality", "helper"];
-    public static readonly IReadOnlyList<string> Providers = ["github", "ado"];
+    public static readonly IReadOnlyList<string> Roles = LaunchProtocol.BriefRoles;
+    public static readonly IReadOnlyList<string> Providers = LaunchProtocol.BriefProviders;
     const string Separator = "\n\n" + AssignmentHeading + "\n";
 
     public static (ComposedBrief? Brief, string? Problem) Compose(string role, string provider, string assignment) =>
@@ -25,24 +24,45 @@ public static class LaunchBrief
 
     internal static (ComposedBrief? Brief, string? Problem) Compose(string role, string provider, string assignment, Func<string, string?> resource)
     {
-        if (!Roles.Contains(role, StringComparer.Ordinal)) { return Refuse($"role '{role}' is not one of {string.Join(", ", Roles)}"); }
-        if (!Providers.Contains(provider, StringComparer.Ordinal)) { return Refuse($"provider '{provider}' is not one of {string.Join(", ", Providers)}"); }
+        if (Named(role, provider) is { } unnamed) { return Refuse(unnamed); }
         if (string.IsNullOrWhiteSpace(assignment)) { return Refuse("the assignment is empty"); }
         if (assignment.Contains(AssignmentHeading, StringComparison.Ordinal))
         { return Refuse("the assignment already holds a composed launch brief; send that bound prompt, not a second composition"); }
-        var parts = new List<string>(3);
-        foreach (var name in new[] { "launch-common.txt", role + ".txt", provider + ".txt" })
-        {
-            if (resource(name) is not { Length: > 0 } text) { return Refuse($"the launch brief resource {name} is missing"); }
-            parts.Add(text);
-        }
-        var standing = string.Join("\n\n", parts);
-        if (standing.Contains("{{", StringComparison.Ordinal) || standing.Contains("}}", StringComparison.Ordinal))
-        { return Refuse("the launch brief holds an unresolved placeholder"); }
+        var (standing, problem) = Standing(role, provider, resource);
+        if (standing is null) { return Refuse(problem!); }
         var prompt = standing + Separator + assignment;
         return Encoding.UTF8.GetByteCount(prompt) > LaunchProtocol.MaxPrompt
             ? Refuse($"the launch brief and assignment together are over {LaunchProtocol.MaxPrompt} bytes")
             : (new(role, provider, prompt, Digest(role, provider, standing)), null);
+    }
+
+    // T5 (brief.preview): the standing text a launch form shows for a role and provider, and its digest, which the form sends back as
+    // shownDigest. The host composes the launch itself and refuses one whose standing text no longer has that digest.
+    public static (string? Text, string? Digest, string? Problem) Preview(string role, string provider) => Preview(role, provider, Resource);
+
+    internal static (string? Text, string? Digest, string? Problem) Preview(string role, string provider, Func<string, string?> resource)
+    {
+        if (Named(role, provider) is { } unnamed) { return (null, null, unnamed); }
+        var (standing, problem) = Standing(role, provider, resource);
+        return standing is null ? (null, null, problem) : (standing, Digest(role, provider, standing), null);
+    }
+
+    static string? Named(string role, string provider) =>
+        !Roles.Contains(role, StringComparer.Ordinal) ? $"role '{role}' is not one of {string.Join(", ", Roles)}"
+        : !Providers.Contains(provider, StringComparer.Ordinal) ? $"provider '{provider}' is not one of {string.Join(", ", Providers)}"
+        : null;
+
+    static (string? Standing, string? Problem) Standing(string role, string provider, Func<string, string?> resource)
+    {
+        var parts = new List<string>(3);
+        foreach (var name in new[] { "launch-common.txt", role + ".txt", provider + ".txt" })
+        {
+            if (resource(name) is not { Length: > 0 } text) { return (null, $"the launch brief resource {name} is missing"); }
+            parts.Add(text);
+        }
+        var standing = string.Join("\n\n", parts);
+        return standing.Contains("{{", StringComparison.Ordinal) || standing.Contains("}}", StringComparison.Ordinal)
+            ? (null, "the launch brief holds an unresolved placeholder") : (standing, null);
     }
 
     // A prompt composed elsewhere, taken as bound: its standing text, with the role and provider it claims, must still match
@@ -66,8 +86,7 @@ public static class LaunchBrief
         return reader.ReadToEnd().ReplaceLineEndings("\n").Trim();
     }
 
-    static string Digest(string role, string provider, string standing) =>
-        "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{role}\n{provider}\n{standing}")));
+    static string Digest(string role, string provider, string standing) => LaunchBriefDigest.Of(role, provider, standing);
 
     static (ComposedBrief?, string?) Refuse(string problem) => (null, problem);
 }

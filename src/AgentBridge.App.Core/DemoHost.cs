@@ -281,8 +281,8 @@ public sealed partial class DemoHost : IAsyncDisposable
             case Ops.Hello:
                 {
                     var hello = new HelloResult(1, new MachineInfo(MachineId, MachineName, "windows", version, Dev: true, Sessions: Count), remote
-                        ? [Capabilities.SessionsRead, Capabilities.SessionsAnswer, Capabilities.SessionsApprove, Capabilities.SessionsReply, Capabilities.SessionsAttach, Capabilities.SessionsStop, Capabilities.SessionsProgress, UsageProtocol.Capability, LaunchProtocol.Capability, AuthState.Capability, DiagnosticsProtocol.Capability, Capabilities.Load]
-                        : [Capabilities.SessionsRead, Capabilities.SessionsAnswer, Capabilities.SessionsApprove, Capabilities.SessionsReply, Capabilities.SessionsAttach, Capabilities.SessionsAttachDirect, Capabilities.SessionsStop, Capabilities.SessionsProgress, UsageProtocol.Capability, LaunchProtocol.Capability, HostOps.Capability, HostOps.AgentReadinessCapability, HostOps.AgentSetupCapability, HostOps.AgentMcpSetupCapability, HostOps.AgentMcpMultiAgentSetupCapability, HostOps.AgentInstallCapability]);
+                        ? [Capabilities.SessionsRead, Capabilities.SessionsAnswer, Capabilities.SessionsApprove, Capabilities.SessionsReply, Capabilities.SessionsAttach, Capabilities.SessionsStop, Capabilities.SessionsProgress, UsageProtocol.Capability, LaunchProtocol.Capability, LaunchProtocol.BriefCapability, AuthState.Capability, DiagnosticsProtocol.Capability, Capabilities.Load]
+                        : [Capabilities.SessionsRead, Capabilities.SessionsAnswer, Capabilities.SessionsApprove, Capabilities.SessionsReply, Capabilities.SessionsAttach, Capabilities.SessionsAttachDirect, Capabilities.SessionsStop, Capabilities.SessionsProgress, UsageProtocol.Capability, LaunchProtocol.Capability, LaunchProtocol.BriefCapability, HostOps.Capability, HostOps.AgentReadinessCapability, HostOps.AgentSetupCapability, HostOps.AgentMcpSetupCapability, HostOps.AgentMcpMultiAgentSetupCapability, HostOps.AgentInstallCapability]);
                     // Held for a test: the reply a recovery reads before it subscribes again.
                     if (HoldHello is { } hold) { HoldHello = null; return After(hold.Task, hello); }
                     return Done(hello);
@@ -364,6 +364,14 @@ public sealed partial class DemoHost : IAsyncDisposable
                 return Done(new AgentInstallResult(false, "Windows Package Manager is unavailable. Install or update Microsoft's App Installer, then try again. No CLI was installed."));
             case LaunchProtocol.Options:
                 lock (gate) { return Done(LaunchChoices()); }
+            case LaunchProtocol.BriefPreview:
+                {
+                    var asked = data.Deserialize<BriefPreviewRequest>(ProtocolJson.Options);
+                    if (asked is not { Role: { } role, Provider: { } provider } || !LaunchProtocol.BriefRoles.Contains(role) || !LaunchProtocol.BriefProviders.Contains(provider))
+                    { throw new InvalidOperationException("brief.preview needs a role and a provider"); }
+                    var text = DemoBrief(role, provider);
+                    return Done(new BriefPreviewResult(text, BriefDigest(role, provider, text)));
+                }
             case LaunchProtocol.Launch:
                 return Done(Launch(data.Deserialize<LaunchRequest>(ProtocolJson.Options)!, now));
             case Ops.SessionStop:
@@ -423,6 +431,10 @@ public sealed partial class DemoHost : IAsyncDisposable
     }
 
     static Task<object?> Done(object? result) => Task.FromResult(result);
+
+    static string DemoBrief(string role, string provider) =>
+        $"You are a {role} in a demo fleet. Track your work in {(provider == "ado" ? "Azure DevOps" : "GitHub")}, report to your lead, and keep messages short.";
+    static string BriefDigest(string role, string provider, string text) => LaunchBriefDigest.Of(role, provider, text);
 
     // A session as sent: without its history, and with its attention (#800) when it has one.
     JsonObject Wire(Session s)
@@ -716,8 +728,21 @@ public sealed partial class DemoHost : IAsyncDisposable
             if (agent is null) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, $"{r.Agent} is not installed on this machine"); }
             var resumed = r.Resume is { } id ? resumable.FirstOrDefault(x => x.Id == id) : null;
             if (r.Resume is not null && resumed is null) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, "that session is not one this machine can resume"); }
-            if (resumed is not null) { resumable.Remove(resumed); }
             var prompt = LaunchProtocol.Flatten(r.Prompt);
+            // Composed as a host does: from its own text, refusing a form that showed other text.
+            // LaunchProtocol.Check above has refused a brief without a role and provider, or with a resume.
+            if (r.LaunchBrief is { } chosen)
+            {
+                var (briefRole, briefProvider) = (chosen.Role!, chosen.Provider!);
+                // As the host's pack does (Blueprint's LaunchBrief): only a role and provider brief.preview offers.
+                if (!LaunchProtocol.BriefRoles.Contains(briefRole)) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, $"role '{briefRole}' is not one of {string.Join(", ", LaunchProtocol.BriefRoles)}"); }
+                if (!LaunchProtocol.BriefProviders.Contains(briefProvider)) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, $"provider '{briefProvider}' is not one of {string.Join(", ", LaunchProtocol.BriefProviders)}"); }
+                var brief = DemoBrief(briefRole, briefProvider);
+                if (BriefDigest(briefRole, briefProvider, brief) != chosen.ShownDigest) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, LaunchProtocol.BriefStale); }
+                prompt = $"{brief}\n\n{prompt}";
+            }
+            // Taken from the resumable list only once nothing above can refuse it, so a refusal leaves it to retry.
+            if (resumed is not null) { resumable.Remove(resumed); }
             var sessionId = resumed?.Id ?? Guid.NewGuid().ToString();
             started = new Session
             {

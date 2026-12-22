@@ -53,6 +53,34 @@ public sealed class LaunchStatusLedgerTests : IDisposable
         Assert.Equal(["fleet-base", "fleet-ado"], row.McpProfiles);
     }
 
+    // shared-launch-brief.md T2b: the brief a launch was composed from stays on its row through later outcomes, an alias and a restart.
+    [Fact]
+    public void A_launch_brief_is_kept_through_outcomes_aliases_and_restart()
+    {
+        var brief = new LaunchBriefDigest("builder", "github", "sha256:" + new string('a', 64));
+        var ledger = Open();
+        Assert.True(ledger.Publish(new(Source, "starting", null, null, false, At) { Principal = "caller", Brief = brief }));
+        Assert.True(ledger.Publish(new(Request, "unconfirmed", null, null, false, At) { Principal = "caller", SourceRequest = Source }));
+        Assert.True(ledger.Publish(new(Source, "started", Session, "ask", false, At.AddSeconds(1)) { Principal = "caller" }));
+        var row = Assert.Single(Open().Read());
+        Assert.Equal(("started", brief), (row.Outcome, row.Brief));
+        Assert.True(LaunchStatusLedger.Valid(row with { Session = "abcdef0000004000" }, wire: true));
+        Assert.Empty(logs);
+    }
+
+    [Theory]
+    [InlineData("Builder", "github", "sha256:")]
+    [InlineData("builder", "", "sha256:")]
+    [InlineData("builder", "github", "sha1:")]
+    [InlineData("builder", "github", "")]
+    [InlineData(null, "github", "sha256:")]
+    public void A_malformed_launch_brief_is_not_a_valid_row(string? role, string provider, string prefix)
+    {
+        var digest = prefix.Length == 0 ? "" : prefix + new string('a', 64);
+        Assert.False(LaunchStatusLedger.Valid(new LaunchStatus(Request, "started", Session, "ask", false, At) { Brief = new(role!, provider, digest) }));
+        Assert.False(Open().Publish(new LaunchStatus(Request, "started", Session, "ask", false, At) { Brief = new(role!, provider, digest) }));
+    }
+
     [Fact]
     public void Legacy_mixed_case_alias_is_canonicalized_before_completion()
     {

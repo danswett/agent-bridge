@@ -184,8 +184,9 @@ public sealed class AgentPipeLaunch
         catch (JsonException) { }
         if (request is null || !Guid.TryParseExact(request.Request, "D", out var asked))
         { throw Refusal("a launch needs its own request id, a UUID"); }
-        // The seat role never travels in this request's JSON; a fleet launch restores it from its own trusted, parsed input.
-        request = request with { Request = asked.ToString("D"), SeatRole = fleet?.Request?.SeatRole, SeatClass = fleet?.Request?.SeatClass, Replaces = fleet?.Request?.Replaces };
+        // The seat role and launch brief never travel in this request's JSON; a fleet launch restores them from its own trusted, parsed input.
+        request = request with { Request = asked.ToString("D"), SeatRole = fleet?.Request?.SeatRole, SeatClass = fleet?.Request?.SeatClass,
+            Brief = fleet?.Request?.Brief, Replaces = fleet?.Request?.Replaces };
         var (settings, settingsProblem) = HostSettings.Load(folder);
         var (policy, policyProblem) = HostSettings.CurrentLaunchAgents(folder);
         if (settingsProblem is not null || policyProblem is not null)

@@ -1502,6 +1502,18 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.EndsWith("reading a session's history is for the person, from the app or a phone", thumbnail.Message);
     }
 
+    // T5 (#8474): brief.preview feeds a person's launch form, and an agent may not launch from the pipe; local-pipe.md does not list it among
+    // an agent's reads, so an agent asking for a standing brief is refused before anything is composed.
+    [Fact]
+    public async Task An_agent_on_the_pipe_is_refused_a_brief_preview()
+    {
+        callers.Current = new FixedCallerGuard(new Caller(CallerKind.Agent, "pid 4242, inside the copilot session 77777777"));
+        var agent = await ConnectAsync();
+        var refused = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(LaunchProtocol.BriefPreview, new { role = "builder", provider = "github" }));
+        Assert.Equal("refused: this connection is from pid 4242, inside the copilot session 77777777; a launch brief preview is for the person's launch form, from the app or a phone", refused.Message);
+        lock (logged) { Assert.Contains("local pipe: refused brief.preview from pid 4242, inside the copilot session 77777777", logged); }
+    }
+
     // #1190: a device that says it is in use holds back the person's pushes, so an agent on the pipe
     // saying so would silence their finished turns and questions; the app still says it.
     [Fact]
