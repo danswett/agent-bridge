@@ -384,7 +384,13 @@ public sealed class OrderRoaming
             return Live ? r : Gone;
         }
 
-        public Task<byte[]?> GetAsync(string key) => owner.kept.GetAsync(key);
+        // An ended start reads no kept key and gets none back; a null would read as "no key" and start a create.
+        public async Task<byte[]?> GetAsync(string key)
+        {
+            if (!Live) { throw new InvalidOperationException("ended"); }
+            var kept = await owner.kept.GetAsync(key);
+            return Live ? kept : throw new InvalidOperationException("ended");
+        }
         public Task PutAsync(string key, byte[] value) => Live ? owner.kept.PutAsync(key, value) : Task.CompletedTask;
         public Task DeleteAsync(string key) => Live ? owner.kept.DeleteAsync(key) : Task.CompletedTask;
 
