@@ -222,4 +222,18 @@ public sealed partial class AgentLiteDeliveryTests
 
         Assert.False(fence());
     }
+
+    // #8710: a replay query is never a direct send, so it takes no reservation: with files it is still the replay refusal, and holds nothing.
+    [Fact]
+    public async Task A_replay_query_with_files_is_refused_as_replay_and_holds_no_reservation()
+    {
+        var f = new Fixture(); f.LaunchGranted();
+        using var lane = Composition(f);
+        var deliver = f.Build(composition: lane);
+
+        var query = await ((ILiteReplayQuery)deliver).QueryAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default);
+
+        Assert.Equal((false, LiteReceiver.Replay), (query.Typed, query.Code));
+        Assert.True((await deliver.DeliverAsync(Bound("hello", TwoFiles), "hello", TwoFiles, default)).Typed);
+    }
 }
