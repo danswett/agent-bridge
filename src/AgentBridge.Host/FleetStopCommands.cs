@@ -29,8 +29,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     // null otherwise or unreadable.
     internal static string? EndWhenIdleRequest(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy = null) =>
         Latest(requests, session, launchedBy) is { EndWhenIdle: true } r ? r.Id : null;
+    // A reviewer launched with endWhenIdle stated false is kept (Chief S55, Dec 19): the reviewer idle end is only for one left unsaid or true.
     internal static string? ReviewerRequest(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy = null) =>
-        Latest(requests, session, launchedBy) is { DisplayRole: "reviewer" } r ? r.Id : null;
+        Latest(requests, session, launchedBy) is { DisplayRole: "reviewer", EndWhenIdle: not false } r ? r.Id : null;
     // The session's record: one launched under it, or (reaper, Dec 15) one whose launch answered unconfirmed and so recorded no session, when
     // launchedBy proves that very launch started this session (its launch record binds the session's process, as the host's idle end checks).
     static Core.Launch.LaunchRequestRecord? Latest(Core.Launch.LaunchRequestStore? requests, string session, Func<Guid, string, bool>? launchedBy)
