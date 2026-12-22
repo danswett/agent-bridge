@@ -92,6 +92,8 @@ public sealed partial class DeliveryJournal
     }
     // Q12 P2 (#8814): a ring record is intent, flushed before any key; a crash or uncertain keys leave it pending though nothing
     // may have shown. Only its sighting (ring-settled: the agent took the pointer) is notification.
+    // Tie rule (#8822): times are whole milliseconds and rings carry no journal order, so a sighting stamped in the same
+    // millisecond as until (an expiry) counts as before it: the ring wins, and a tie never hides mail as unrung.
     bool Rung(string session, DateTimeOffset since, DateTimeOffset until, long? m) => rings.GetValueOrDefault(session)?.Any(r => r.State == "ring-settled" &&
         r.At >= since && (r.Closed ?? r.At) <= until && (m is not { } x || r.First <= x && x <= r.Last)) == true;
 

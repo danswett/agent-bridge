@@ -90,7 +90,9 @@ range as unrung, once per new range, in `mailbox\unrung.txt`, a sidecar keyed wi
 HMAC key; a later covering ring closes it only once it is sighted (settled): its record is intent, written before any
 key, so a ring that parks, is recovered pending or retires unsighted leaves it open. While open, the sender's status reads
 `Mailbox: queued; not rung, console too narrow.` (or `expired; ...`), except while a ring is still in flight, `inbox show` adds
-`unrung=width`, and the expiry log adds `unrung=<count>`. The journal gains no record, so an older
+`unrung=width`, and the expiry log adds `unrung=<count>`. Journal times are whole milliseconds and a ring
+has no journal order, so a sighting stamped in the same millisecond as an expiry is a tie; the ring wins,
+so the expired mail reads rung and a tie never hides mail. The journal gains no record, so an older
 host reads it unchanged; an altered or unreadable sidecar is ignored (status only), and ranges older
 than eight days are dropped.
 

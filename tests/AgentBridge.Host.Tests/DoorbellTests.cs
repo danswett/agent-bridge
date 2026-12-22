@@ -156,6 +156,29 @@ public sealed class DoorbellTests : IDisposable
         Assert.True(journal.MailboxOutcome(second.Request, S, second.Sender)!.Unrung);
     }
 
+    // #8822 review: journal times are whole milliseconds and a ring has no journal order, so a ring sighted in the same
+    // millisecond mail expired is a tie. The fixed tie rule: the ring wins, so a tie never hides mail (it reads rung).
+    [Fact]
+    public void A_ring_sighted_in_the_same_millisecond_mail_expired_wins_the_tie_and_the_mail_reads_rung()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        store.Accept(Item(), "agent", "normal");
+        var expired = Item(); store.Accept(expired, "agent", "fyi");
+        composer.WidthFits = false;
+        Assert.Equal("doorbell-width", ringer.Ring(target, ++position));
+        time.Advance(TimeSpan.FromDays(1));
+        Assert.Equal(1, store.Expire(S));
+        store.Accept(Item(), "agent", "normal");
+        composer.WidthFits = true;
+        Assert.Equal("rung", RingAndSettle(ringer));
+        var ring = Assert.Single(journal.Rings(S));
+        var m = journal.Mailbox(S).Single(e => e.Id == expired.Request).M;
+        Assert.True(ring.First <= m && m <= ring.Last);
+        Assert.False(journal.MailboxOutcome(expired.Request, S, expired.Sender)!.Unrung);
+        using var replayed = Journal(lines); Open(replayed);
+        Assert.False(replayed.MailboxOutcome(expired.Request, S, expired.Sender)!.Unrung);
+    }
+
     // #8822 review: a sidecar loaded after a long downtime is pruned and rewritten, but a range naming unread mail no
     // sighted ring announced is kept however old.
     [Theory, InlineData(false), InlineData(true)]
