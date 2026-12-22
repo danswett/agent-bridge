@@ -65,7 +65,7 @@ public sealed class ReplyInputOwnershipTests : IDisposable
         var unchanged = await Reply(null);
         var owningNothing = await Reply(new Owners());
         Assert.Equal((unchanged.Item1, unchanged.Item2, unchanged.Item3), (owningNothing.Item1, owningNothing.Item2, owningNothing.Item3));
-        Assert.Equal(1, owningNothing.Item4);
+        Assert.Equal(2, owningNothing.Item4); // once on entry, once more as delivery starts
         Assert.Equal(scenario == "running" ? 1 : 0, unchanged.Item3); // the running case really reaches typing
     }
 
@@ -108,6 +108,59 @@ public sealed class ReplyInputOwnershipTests : IDisposable
         Assert.Equal(AnswerOutcome.Delivered, (await replies.ReplyAsync(request, "phone")).Outcome);
         Assert.Equal((request, "phone"), Assert.Single(routed));
         Assert.Equal(0, injector.Calls);
+    }
+
+    sealed class Converted : IInputOwnership { public bool Inbox; public bool InboxOwns(string sessionId) => Inbox; }
+
+    // A session that converts to headless after the reply is checked, before its delivery runs, is never typed into (#8082 review).
+    sealed class ConvertsAfterFirstAsk : IInputOwnership { int asks; public bool InboxOwns(string sessionId) => ++asks > 1; }
+
+    [Fact]
+    public async Task A_session_converted_to_headless_before_delivery_runs_is_not_typed_into()
+    {
+        var session = "11111111-1111-4111-8111-111111111111";
+        Fixture.Append(f.CopilotSession(session, 100), Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var injector = new Recording();
+        var replies = new ReplyService(new DeliveryGate(), source, f.Processes, new NoBridge(), new NoGuard(), injector,
+            new ReplyOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, PreRead = false, InputOwnership = new ConvertsAfterFirstAsk(),
+                ConfirmTimeout = TimeSpan.FromMilliseconds(200), PollInterval = TimeSpan.FromMilliseconds(10) });
+
+        var result = await replies.ReplyAsync(new ReplyRequest { Id = session, Request = Guid.NewGuid().ToString(), Text = "hello" });
+
+        Assert.Equal((AnswerOutcome.Refused, IInputOwnership.ConsoleRetired), (result.Outcome, result.Reason));
+        Assert.Equal(0, injector.Calls);
+    }
+
+    // #7953 P3: a console reply whose answer was lost is retried with its UUID after the session converted to headless; the retry gets the
+    // console's outcome and never reaches the inbox, so it is not delivered twice.
+    [Fact]
+    public async Task A_console_reply_retried_after_the_conversion_to_headless_is_answered_from_the_console_and_not_delivered_again()
+    {
+        var session = "11111111-1111-4111-8111-111111111111";
+        Fixture.Append(f.CopilotSession(session, 100), Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var (injector, ownership, routed) = (new Recording(), new Converted(), new List<ReplyRequest>());
+        var replies = new ReplyService(new DeliveryGate(), source, f.Processes, new NoBridge(), new NoGuard(), injector,
+            new ReplyOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, PreRead = false, InputOwnership = ownership,
+                ConfirmTimeout = TimeSpan.FromMilliseconds(200), PollInterval = TimeSpan.FromMilliseconds(10),
+                InboxReply = (r, _, _) => { routed.Add(r); return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered)); } });
+        var request = new ReplyRequest { Id = session, Request = Guid.NewGuid().ToString(), Text = "hello" };
+        var first = await replies.ReplyAsync(request);
+        Assert.Equal(1, injector.Calls);
+
+        ownership.Inbox = true;
+        var retried = await replies.ReplyAsync(request);
+
+        Assert.Equal((first.Outcome, first.Reason), (retried.Outcome, retried.Reason));
+        Assert.Empty(routed);
+        Assert.Equal(1, injector.Calls);
+        var fresh = await replies.ReplyAsync(request with { Request = Guid.NewGuid().ToString() });
+        Assert.Equal((AnswerOutcome.Delivered, 1), (fresh.Outcome, routed.Count)); // a new request still goes to the inbox
     }
 
     // headless ask_user Q3: an inbox-owned session's form answer goes whole to the inbox route, checked against the question it shows; one it
