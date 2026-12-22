@@ -82,7 +82,7 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(["reasoning_effort=high: acp:config-not-offered"], adapter.ConfigRefusals);
         Assert.Equal("long_context", adapter.Config!.Value[0].GetProperty("currentValue").GetString());
         agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"config_option_update","configOptions":[""" + Option("mode", Plan, Agent, Plan) + "]}}}");
-        for (var i = 0; i < 200 && adapter.Config!.Value[0].GetProperty("id").GetString() != "mode"; i++) { await Task.Delay(10); }
+        await Handled();
         Assert.Equal(Plan, adapter.Config!.Value[0].GetProperty("currentValue").GetString());
         Assert.True(await agent.Silent());
     }
@@ -232,6 +232,26 @@ public sealed class CopilotAcpAdapterTests
         await negotiate.WaitAsync(HangGuard);
         Assert.Equal<string>(["negotiated", "turn-start", "question"], await Events(3));
         Assert.True(await agent.Silent());
+    }
+
+    // #8308 review: past the hold cap a content update gives way, never a turn's start or idle, so the turn the runtime started while configuring
+    // ends once negotiated rather than holding later prompts.
+    [Fact]
+    public async Task A_turn_read_while_configuring_past_the_hold_cap_keeps_its_idle_over_its_content()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", capacity: 2) { Options = new(null, "high", null, null) };
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1",""" + Configs(Option("reasoning_effort", "medium", "medium", "high"))[1..]);
+        var set = await Set("reasoning_effort", "high");
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        agent.Update("agent_message_chunk");
+        agent.Update("agent_message_chunk");
+        Runtime("assistant.idle");
+        await Handled();
+        agent.Reply(set, Configs(Option("reasoning_effort", "high", "medium", "high")));
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Null(adapter.Running); // the held turn ended, so later prompts are not left waiting behind it
     }
 
     // #8308 review: a request read while configuring past what may be held is answered "cancelled" there and then, never left unanswered.
