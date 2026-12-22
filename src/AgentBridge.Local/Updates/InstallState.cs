@@ -89,7 +89,7 @@ public sealed record InstallState(VersionRef Current, VersionRef? Previous, Vers
 
     // Until when the release is not switched to again; null while it may be.
     public DateTimeOffset? HeldUntil(string version, DateTimeOffset now) =>
-        Live(version, now) is { Count: >= FailedProofLimit } proof ? proof.LastAt + FailedProofExpiry : null;
+        Live(version, now) is { Count: >= FailedProofLimit } proof ? (proof.LastAt > DateTimeOffset.MaxValue - FailedProofExpiry ? DateTimeOffset.MaxValue : proof.LastAt + FailedProofExpiry) : null;
 
     FailedProof? Live(string version, DateTimeOffset now) =>
         FailedProofs.FirstOrDefault(p => p.Version == version && p.LastAt <= now && now - p.LastAt < FailedProofExpiry);
@@ -99,7 +99,7 @@ public sealed record InstallState(VersionRef Current, VersionRef? Previous, Vers
     public InstallState WithFailedProof(string version, DateTimeOffset now) => this with
     {
         FailedProofs = (FailedProof[])[.. FailedProofs.Where(p => p.Version != version && Live(p.Version, now) is not null),
-            new(version, FailedProofsOf(version, now) + 1, now)] is var all && all.Length > InstallStateFile.MostFailedProofs
+            new(version, FailedProofsOf(version, now) is var count && count == int.MaxValue ? count : count + 1, now)] is var all && all.Length > InstallStateFile.MostFailedProofs
             ? all[^InstallStateFile.MostFailedProofs..] : all,
     };
 
@@ -190,7 +190,7 @@ public static partial class InstallStateFile
     internal static readonly AsyncLocal<Action<string>?> BeforeOpen = new();
 
     // The file's bytes; null with no reason when it is not there, null with a reason when it cannot be used.
-    static byte[]? Bytes(string path, int limit, out string? why)
+    internal static byte[]? Bytes(string path, int limit, out string? why)
     {
         why = null;
         if (Linked(path)) { why = "a link is in its path"; return null; }

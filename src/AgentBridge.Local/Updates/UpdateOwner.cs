@@ -15,11 +15,8 @@ public static class UpdateOwner
         try
         {
             var path = Path.Combine(Path.GetFullPath(root), FileName);
-            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) { return false; }
-            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-            if (file.Length is <= 0 or > 4096) { return false; }
-            var bytes = new byte[file.Length];
-            file.ReadExactly(bytes);
+            // The install record's reader: it judges what the handle opened, so a link swapped in after the look is refused.
+            if (InstallStateFile.Bytes(path, 4096, out _) is not { } bytes) { return false; }
             // A member written twice has no one meaning, so it is not an answer.
             using var document = JsonDocument.Parse(bytes, new() { AllowDuplicateProperties = false, MaxDepth = 4 });
             return document.RootElement.ValueKind == JsonValueKind.Object

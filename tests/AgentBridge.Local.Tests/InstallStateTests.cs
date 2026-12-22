@@ -258,6 +258,16 @@ public sealed class InstallStateTests : IDisposable
     }
 
     [Fact]
+    public void A_count_or_a_time_at_the_limit_the_record_accepts_neither_wraps_nor_throws()
+    {
+        var full = new InstallState(V1) with { FailedProofs = [new("0.1.2", int.MaxValue, Now)] };
+        Assert.Equal(int.MaxValue, full.WithFailedProof("0.1.2", Now).FailedProofsOf("0.1.2", Now));
+        var late = DateTimeOffset.MaxValue - TimeSpan.FromHours(1);
+        var held = new InstallState(V1) with { FailedProofs = [new("0.1.2", 3, late)] };
+        Assert.Equal(DateTimeOffset.MaxValue, held.HeldUntil("0.1.2", DateTimeOffset.MaxValue));
+    }
+
+    [Fact]
     public void A_repeated_or_too_deep_unknown_member_still_leaves_a_record_that_reads()
     {
         var deep = string.Concat(Enumerable.Repeat("[", 20)) + string.Concat(Enumerable.Repeat("]", 20));

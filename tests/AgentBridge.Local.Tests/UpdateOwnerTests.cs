@@ -32,6 +32,22 @@ public sealed class UpdateOwnerTests : IDisposable
     }
 
     [Fact]
+    public void A_link_swapped_in_between_the_look_and_the_open_means_todays_path()
+    {
+        // Only Windows opens the link itself; elsewhere the open follows it (#9396).
+        if (!OperatingSystem.IsWindows()) { return; }
+        var path = Path.Combine(root, UpdateOwner.FileName);
+        File.WriteAllText(path, "{\"Owner\":\"app\"}");
+        var outside = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "outside")).FullName, UpdateOwner.FileName);
+        File.WriteAllText(outside, "{\"Owner\":\"supervisor\"}");
+        try { File.CreateSymbolicLink(Path.Combine(root, "probe"), outside); }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException) { return; }
+        InstallStateFile.BeforeOpen.Value = p => { File.Delete(p); File.CreateSymbolicLink(p, outside); };
+        try { Assert.False(UpdateOwner.Supervisor(root)); }
+        finally { InstallStateFile.BeforeOpen.Value = null; }
+    }
+
+    [Fact]
     public void A_missing_or_oversized_switch_file_or_a_missing_root_means_todays_path()
     {
         Assert.False(UpdateOwner.Supervisor(root));
