@@ -20,7 +20,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         await screens.RefreshAsync(id);
         var gate = new DeliveryGate(); var logs = new List<string>();
         var replier = new ReplyService(gate, source, fixture.Processes, console, console, console,
-            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero }, log: logs.Add);
+            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero, RecoverySettle = TimeSpan.Zero }, log: logs.Add);
         using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }); ReplyResult? last = null;
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
             _ => { }, fixture.Time) { Dispatch = async (request, ct) => last = await replier.ReplyAsync(request, cancellationToken: ct), TargetFailure = _ => ended ? "targetEnded" : null };
@@ -37,6 +37,8 @@ public sealed partial class DeliveryLaneSchedulerTests
         await source.RefreshAsync(); Assert.Equal((SessionStatus.Idle, SessionStatus.Idle, NotificationClass.Done), (source.Get(id)!.Status, source.GetForDelivery(id)!.Status, source.GetForDelivery(id)!.Class));
         Assert.Equal((NotificationClass.Done, source.GetForDelivery(id)!.ClassSince), (source.Get(id)!.Class, source.Get(id)!.ClassSince));
         Assert.Equal(scheduler.ReadDeferral(id), source.Get(id)!.QueueDeferral);
+        // P0 (Dec 13): a whole paste's recovery Enter needs the same box on two looks a second apart; this first look only settles.
+        if (mode is "submit" or "submit-fence") { Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); fixture.Time.Advance(AgentBridge.Host.Delivery.ReplyService.SettleTime); }
         var worker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         if (mode == "worker-exited") { worker.SetResult(); gate.MarkWorkerUncertain(worker.Task); } if (mode == "worker-fence") console.BeforeInject = () => gate.MarkWorkerUncertain(worker.Task);
         if (mode == "worker") { gate.TypingQueued = new(); await gate.WaitToTypeAsync(); }
