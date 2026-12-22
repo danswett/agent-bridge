@@ -58,6 +58,9 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
 
     public long Offset => _offset;
 
+    // The bytes just before Offset as last read (KeeperTurnWatch.Current tells a same-size rewrite by them).
+    internal byte[] Anchor => _anchor[.._anchorLength];
+
     // A new one each time the parser is reset, before any I/O that can fail.
     internal Guid Epoch => _readEpoch;
 

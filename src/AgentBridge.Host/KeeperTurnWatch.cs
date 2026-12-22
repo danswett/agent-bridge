@@ -21,8 +21,10 @@ public sealed class KeeperTurnWatch
     readonly TimeSpan after;
     readonly Lock gate = new();
     // The turns a recovery was started for, by session: tried once each, never again. A turn is its keeper instance, its id and when it
-    // began, since ids restart in every keeper (Eng R5). recent: when each session was recovered, for the cap.
-    readonly Dictionary<string, (string Keeper, string Turn, DateTimeOffset Since)> tried = new(StringComparer.Ordinal);
+    // began, since ids restart in every keeper (Eng R5). Kept while the session is listed, whatever its keeper reports meanwhile (#8458 review:
+    // a report missing for one sweep never makes a turn new again), the last Tried per session. recent: when each session was recovered, for the cap.
+    readonly Dictionary<string, List<(string Keeper, string Turn, DateTimeOffset Since)>> tried = new(StringComparer.Ordinal);
+    const int Tried = 8;
     readonly Dictionary<string, List<DateTimeOffset>> recent = new(StringComparer.Ordinal);
     readonly HashSet<string> capped = new(StringComparer.Ordinal);
 
@@ -56,7 +58,18 @@ public sealed class KeeperTurnWatch
     public static bool Current(long? read, string? transcript, byte[]? anchor)
     {
         if (read is null || string.IsNullOrWhiteSpace(transcript)) { return false; }
-        try { return new FileInfo(transcript).Length == read; }
+        try
+        {
+            // #8458 review: the same size is not enough; the bytes the host last consumed (anchor) still end there, else it was rewritten.
+            using var stream = new FileStream(transcript, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (stream.Length != read) { return false; }
+            if (anchor is not { Length: > 0 }) { return true; }
+            if (read < anchor.Length) { return false; }
+            stream.Position = read.Value - anchor.Length;
+            var now = new byte[anchor.Length];
+            stream.ReadExactly(now);
+            return now.AsSpan().SequenceEqual(anchor);
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return false; }
     }
 
@@ -97,17 +110,19 @@ public sealed class KeeperTurnWatch
     {
         if (ReadOnly?.Invoke() is not null) { return Task.CompletedTask; }
         var now = clock();
-        foreach (var s in sessions())
+        var listed = sessions().ToList();
+        lock (gate)
         {
-            if (turnOf(s.Id, now) is not { } turn)
-            {
-                lock (gate) { tried.Remove(s.Id); }
-                continue;
-            }
-            if (!Stuck(s, turn.Since, now, after)) { continue; }
+            var ids = listed.Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+            foreach (var gone in tried.Keys.Where(k => !ids.Contains(k)).ToList()) { tried.Remove(gone); }
+        }
+        foreach (var s in listed)
+        {
+            if (turnOf(s.Id, now) is not { } turn || !Stuck(s, turn.Since, now, after)) { continue; }
             lock (gate)
             {
-                if (tried.TryGetValue(s.Id, out var was) && was == turn) { continue; }
+                var was = tried.TryGetValue(s.Id, out var list) ? list : tried[s.Id] = [];
+                if (was.Contains(turn)) { continue; }
                 var times = recent.TryGetValue(s.Id, out var t) ? t : recent[s.Id] = [];
                 times.RemoveAll(at => now - at >= CapWindow);
                 if (times.Count >= Cap)
@@ -117,7 +132,8 @@ public sealed class KeeperTurnWatch
                 }
                 capped.Remove(s.Id);
                 times.Add(now);
-                tried[s.Id] = turn;
+                was.Add(turn);
+                if (was.Count > Tried) { was.RemoveAt(0); }
             }
             log($"[keeper-turn] {Short(s.Id)} turn {turn.Turn} stuck: open since {turn.Since.UtcDateTime:HH:mm:ss}Z, runtime idle since {s.StatusSince.UtcDateTime:HH:mm:ss}Z; resuming it under a new keeper");
             _ = RecoverAsync(s.Id, turn, now, ct);
@@ -148,7 +164,7 @@ public sealed class KeeperTurnWatch
             catch (OperationCanceledException) { return; }
             lock (gate)
             {
-                if (tried.TryGetValue(session, out var was) && was == turn) { tried.Remove(session); }
+                if (tried.TryGetValue(session, out var was)) { was.Remove(turn); }
                 if (recent.TryGetValue(session, out var times)) { times.Remove(at); }
             }
             return;

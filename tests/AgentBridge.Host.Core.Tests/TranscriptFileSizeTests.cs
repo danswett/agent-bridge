@@ -110,6 +110,9 @@ public class TranscriptFileSizeTests
         Assert.Equal(SessionStatus.Idle, idle.Value.Session.Status);
         Assert.Equal(new FileInfo(path).Length, idle.Value.Consumed);
         Assert.Equal(path, idle.Value.Transcript);
+        var bytes = File.ReadAllBytes(path);
+        Assert.Equal(bytes[^idle.Value.Anchor!.Length..], idle.Value.Anchor);
+        Assert.NotEmpty(idle.Value.Anchor);
 
         Fixture.Append(path, Copilot.TurnStart(4));
         using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))

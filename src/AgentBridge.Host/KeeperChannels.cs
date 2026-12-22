@@ -46,6 +46,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     {
         lock (gate)
         {
+            // #8458 review: a connection replacing another takes none of its turn; what the old one reported is forgotten with it.
+            if (channels.TryGetValue(request, out var old) && !ReferenceEquals(old, channel)) { turns.TryRemove(request, out var _); Forget(request); }
             channels[request] = channel;
             releases[request] = release;
         }

@@ -20,6 +20,9 @@ internal sealed class SessionTracker
     // Nor is one since the transcript was read anew (emptied or replaced: Q8 at dfb20a52) until its own events date the status (_undated).
     // A new read epoch marks that reset even when the read then fails (Q17 at f04588e9), so a later unchanged pass stays undated.
     internal long? TranscriptConsumed { get => _undated ? null : field; private set; }
+    // The bytes just before TranscriptConsumed, so a same-size rewrite is not taken for that reading (KeeperTurnWatch.Current).
+    internal byte[]? TranscriptAnchor { get; private set; }
+    byte[]? _anchor;
     bool _undated;
     Guid _epoch;
     TranscriptObservation? _transcriptObservation;
@@ -162,6 +165,7 @@ internal sealed class SessionTracker
         TranscriptRead = false;
         TranscriptComplete = false;
         TranscriptConsumed = null;
+        TranscriptAnchor = null;
         // What Build reads: the parsed transcript, its nested agents, discovery's view and the
         // workspace, and for a working session the clock and its delegates' transcripts. Every pass
         // rebuilt and re-serialised every session, changed or not: about 35 MB/min of the host's
@@ -199,6 +203,8 @@ internal sealed class SessionTracker
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);
             TranscriptComplete = _tail.Complete;
             TranscriptConsumed = TranscriptRead && TranscriptComplete ? _tail.Offset : null;
+            TranscriptAnchor = !TranscriptRead || !TranscriptComplete ? null
+                : outcome == TailOutcome.Unchanged && _anchor is { } kept ? kept : _anchor = _tail.Anchor;
             _undated |= _tail.Epoch != _epoch;
             _epoch = _tail.Epoch;
             changed |= outcome is TailOutcome.Appended or TailOutcome.Restarted or TailOutcome.Unreadable;

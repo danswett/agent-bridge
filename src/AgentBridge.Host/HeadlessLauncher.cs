@@ -655,6 +655,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         if (Existing() is not { } current || current.LaunchOf(session) is not { } request
             || Channels.TurnOf(session, clock())?.Turn is not { } open || open.Turn != turn
+            // #8458 review: the same turn id under another keeper, or begun at another time, is not the turn the watch saw stuck.
+            || turnSince is { } at && open.Since != at || turnKeeper is not null && (KeeperOf(session) ?? "") != turnKeeper
             || idle?.Invoke(open.Since) == false
             || current.Launch(request) is not { Registered: true, Keeper: { } keeper, Session: { } named, Nonce: var was } || named != session) { return null; }
         var (tag, since) = (request.ToString("D")[..8], open.Since);
