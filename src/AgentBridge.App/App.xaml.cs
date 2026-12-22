@@ -12,6 +12,18 @@ namespace AgentBridge.App;
 public partial class App : Application
 {
     public static int ExitCode { get; private set; }
+    // The app Main starts once this one has closed and let go of its lock: an app that did not confirm the handover (one from before #8955), or null.
+    public static string? RestartWith { get; private set; }
+    // Slots off (#8860, #8945 d): the app from current is started while this one can still say why it did not; it waits for this one's lock.
+    string? MoveOnto(string exe, DispatcherQueue queue)
+    {
+        if (quitting) { return "it is already closing"; }
+        bool CloseThen(string? restart) => queue.TryEnqueueGuarded(() => { RestartWith = restart; AppLog.Write($"slots off: restart{(restart is null ? "ed" : "ing")} from {exe}"); Quit(); });
+        var why = AppHandover.Start(exe, options.Profile, s => AppHandover.StartConfirmed(s, options.Profile),
+            () => CloseThen(null), () => CloseThen(exe));
+        if (why is not null) { AppLog.Write($"slots off: {exe} not restarted: {why}"); }
+        return why;
+    }
 
     readonly AppOptions options;
     // The UI thread's watchdog (#2869, a hang takes one minidump): the real app only, never the self-test or the demo.
@@ -22,7 +34,6 @@ public partial class App : Application
     MainWindow? window;
     TrayIcon? tray;
     DispatcherTimer? timer;
-    DispatcherTimer? updateTimer;
     AutoUpdater? autoUpdater;
     UpdateReporter? updateReporter;
     HostConnection? connection;
@@ -143,7 +154,7 @@ public partial class App : Application
         // does is what the account's other devices are told (#51).
         var updater = new ObservedUpdater(new VelopackUpdater(() => prefs.Prereleases, ui, options.Profile, manager.Layout.ProfileFolder, AppLog.Write));
         IAppAtSignIn atSignIn = installed ? new RunKey(Paths.Exe) : new NoRunKey();
-        var settings = new SettingsViewModel(connection, manager, updater, atSignIn, Prefs, SavePrefs, version, HostDefaults.Relay, relayEditable: !installed) { LogTo = AppLog.Write, OpenGuideAtFirstLaunch = installed && !options.Demo && options.SelfTest is null && !options.Background && !options.ToastActivated };
+        var settings = new SettingsViewModel(connection, manager, updater, atSignIn, Prefs, SavePrefs, version, HostDefaults.Relay, relayEditable: !installed) { LogTo = AppLog.Write, MoveApp = installed ? exe => MoveOnto(exe, queue) : null, OpenGuideAtFirstLaunch = installed && !options.Demo && options.SelfTest is null && !options.Background && !options.ToastActivated };
 
         Action? setUp = null;
         if (installed)
@@ -187,6 +198,7 @@ public partial class App : Application
                 Shrinker = shrinker,
                 Blobs = blobs,
                 BlobsFor = blobs is null ? null : key,
+                MachineKey = key,
                 FetchDetail = async id =>
                 {
                     try { return await conn.ReadAsync<Session>(Ops.SessionGet, new { id }, TimeSpan.FromSeconds(15)); }
@@ -216,7 +228,7 @@ public partial class App : Application
         main = self = new MainViewModel(localMachine, new UsageViewModel(cache: new UsageCache(Path.Combine(appData, $"{options.Profile}-usage.json"))), settings, new SessionOrder(Path.Combine(appData, $"{options.Profile}-order.json")),
             recovery: options.SelfTest is null ? new SessionRecovery(Path.Combine(appData, $"{options.Profile}-reading.json"), AppLog.Write) : null);
         settings.PreferencesChanged += () => { foreach (var c in main.AllCards) { c.CapabilitiesChanged(); } };
-        settings.FleetFlags.Hosts = () => main.AllMachines.Select(m => (m.Name, m.Host.Hello?.Machine, !m.Offline && m.Host.State == LinkState.Connected));
+        settings.FleetFlags.Follow(main);
         settings.AgentSwitches.Hosts = () => main.AllMachines.Select(m => (m.Name, m.Key, m.IsLocal, m.Host, !m.Offline && m.Host.State == LinkState.Connected));
         settings.AgentSwitches.Sign = (key, machine, args, request) => main.SignAgents(key, machine, args, request);
         responder = new ToastResponder(key => main.MachineOf(key)?.Deliveries, sink, (machine, id) => ShowWindow(machine, id))
@@ -243,7 +255,11 @@ public partial class App : Application
         var launch = this.launch = new LaunchViewModel(main, ui) { Prefs = Prefs, SavePrefs = SavePrefs };
         // Where the window was left, kept beside the settings (#180).
         window = new MainWindow(main, launch, options.SelfTest is not null, Path.Combine(appData, $"{options.Profile}-window.json"));
-        if (options.SelfTest is null) { UiCallbacks.LayoutCycled = () => window?.LayoutCycled(); }
+        if (options.SelfTest is null)
+        {
+            UiCallbacks.LayoutCycled = () => window?.LayoutCycled();
+            LayoutCycleTrace.CorrectionCycled = LayoutCycleCapture.Cycled;
+        }
         var feedbackMain = main;
         var feedbackFactory = new FeedbackSenderFactory(Prefs, () => (link as RelayFleetLink)?.Relay, feedbackHttp);
         // #742: marks the host crash offered once its dialog has opened (whether or not it can send), never while its
@@ -276,7 +292,7 @@ public partial class App : Application
                     feedbackMain.AllMachines.Select(m => m.Host.Hello?.Machine.HostVersion).OfType<string>().ToArray()),
                 appData, prefsFile, _ => Task.FromResult(connection.Status?.Agents),
                 (id, limit, ct) => sessionHost is null ? Task.FromResult<HistoryResult?>(null)
-                    : ReadFeedbackHistoryAsync(sessionHost, id, limit, ct)) { Diagnostics = () => CrashLog.Journal.Value, WerFolders = WerFolders() };
+                    : ReadFeedbackHistoryAsync(sessionHost, id, limit, ct)) { Diagnostics = () => CrashLog.Journal.Value, WerFolders = WerFolders(), EventLog = WindowsEventLog.Read };
             return new FeedbackDialog(new FeedbackBundleSource(sources), sender, selected?.Id, selected?.Title, PickFeedbackScreenshotAsync, recovery);
         }
         // Where Windows Error Reporting keeps reports: the person's, then the machine's.
@@ -354,6 +370,8 @@ public partial class App : Application
         tray = new TrayIcon(window.Handle, Path.Combine(AppContext.BaseDirectory, AppAssets.Icon), () => ShowWindow(null, null), window.FeedbackFromTray, Quit,
             () => main.AllCards.Select(c => c.Window).OfType<SessionWindowViewModel>().ToArray(),
             async session => tray?.ShowInfo(await session.PressAsync()));
+        tray.SetTip(MainViewModel.TrayTip(main.Waiting));
+        main.TrayTipChanged += tip => tray?.SetTip(tip);
         timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += UiCallbacks.TimerTicks((_, _) =>
         {
@@ -363,7 +381,6 @@ public partial class App : Application
             {
                 _ = relay.ReportTimingsAsync(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray());
             }
-            tray?.SetTip(MainViewModel.TrayTip(main.Waiting));
         });
         timer.Start();
 
@@ -441,9 +458,7 @@ public partial class App : Application
             // When an update is ready, changed in Settings, is acted on and said to the devices at once.
             var updates = autoUpdater;
             settings.PreferencesChanged += () => _ = updates.TickAsync();
-            updateTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
-            updateTimer.Tick += UiCallbacks.TimerTicks((_, _) => _ = autoUpdater.TickAsync());
-            updateTimer.Start();
+            autoUpdater.StartClock();
             _ = autoUpdater.TickAsync();
         }
         // What this machine's updater is doing, for the account's other devices to see, and their
@@ -632,7 +647,7 @@ public partial class App : Application
         if (quitting) { return; }
         quitting = true;
         timer?.Stop();
-        updateTimer?.Stop();
+        autoUpdater?.StopClock();
         // What was seen since the last tick's flush (SessionOrder.MarkSeen).
         main?.Order.Flush();
         window?.SavePlacement();

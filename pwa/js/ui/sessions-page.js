@@ -13,6 +13,7 @@ import { h } from './dom.js';
 import { SessionListView, renderMachines, renderMachineTabs } from './views.js';
 import { LaunchPanel } from './launch-view.js';
 import { AnswerService } from '../answer-service.js';
+import { keepAnswers } from '../answer-state.js';
 import { TurnClock } from '../turn-clock.js';
 import { ReplyService } from '../reply-service.js';
 import { accountStore } from '../signin.js';
@@ -20,7 +21,9 @@ import { replyAccount } from '../reply-state.js';
 import { StopService } from '../stop-service.js';
 import { LaunchService } from '../launch-service.js';
 import { LaunchOptionsCache } from '../launch-options-cache.js';
-import { LAUNCH, TRUST } from '../launch.js';
+import { VIEW_ONLY, launchWhy, machineChoices, rosterChoice } from '../launch-machines.js';
+import { awayWords } from '../details-rows.js';
+import { LAUNCH, TRUST, readLaunchOptionsChanged } from '../launch.js';
 import { TRANSFER } from '../transfer.js';
 import { Capabilities } from '../protocol.js';
 import { AttachmentLimits } from '../attachments.js';
@@ -202,7 +205,9 @@ export class SessionsPage {
     // holds even if one is pressed anyway. What was sent before stays to be resent: the machine
     // checks it against the live question or session.
     const accepts = (hostId) => !!hosts.route(hostId);
+    const replyScope = replyAccount(accountStore.load(storage));
     this.answers = new AnswerService({ current, accepts, ...timing, marks: 'answer' });
+    if (replyScope) { keepAnswers(this.answers, { storage, account: replyScope }); }
     this.turns = new TurnClock();
     const doc = globalThis.document;
     let timingPending = false;
@@ -221,7 +226,6 @@ export class SessionsPage {
       unready?.();
       doc?.removeEventListener('visibilitychange', hidden);
     };
-    const replyScope = replyAccount(accountStore.load(storage));
     this.replies = new ReplyService({ current, accepts, ...timing, blobs, onTap: (e) => this.turns.sent(e.hostId, e.sessionId),
       persistence: replyScope ? { storage, account: replyScope } : null });
     this.stops = new StopService({ current, accepts, ...timing });
@@ -306,6 +310,10 @@ export class SessionsPage {
     $('needs-you').before(this.needsToggle);
     this.needsEmpty = h('p', { class: 'note', hidden: true }, 'Nothing else needs you on connected machines.');
     this.view.said.after(this.needsEmpty);
+    // What an action on a session said, kept where the session's card can't take it away (Convert to headless ends the
+    // session's console, and its card goes with it, often before the machine answers). Replaced by the next.
+    this.notice = h('p', { class: 'note session-notice', hidden: true });
+    this.needsEmpty.after(this.notice);
     // An agent that needs sign-in (#800): a banner for each machine, agent and account, above the lane.
     this.signIns = $('sign-in-banners') ? new SignInBanners($('sign-in-banners'), hosts, {
       live: $('sign-in-said'),
@@ -351,6 +359,11 @@ export class SessionsPage {
       this.launchOptions.stale(id);
       this.refresh();
       this.launchPanel.reopened(id);
+    });
+    // A machine announcing a change to what it can launch (#7707): asked again at once while its
+    // choices show, otherwise when they next do. Never on a timer.
+    hosts.onEvent?.((id, m) => {
+      if (m?.ev === LAUNCH.changed && this.launchOptions.changed(id, readLaunchOptionsChanged(m.data).version)) { this.launchPanel.noticed(id); }
     });
     hosts.onChange(() => this.refresh());
     if (shell) {
@@ -552,18 +565,33 @@ export class SessionsPage {
         if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
         return route.client.request('session.input.clear', confirm ? { id, confirm } : { id }, { timeoutMs: 15000 });
       },
+      // The machine waits up to 30 s for the console to exit and up to 2 minutes for the keeper to load the session.
+      toHeadless: (id) => {
+        const route = this.hosts.route(hostId);
+        if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
+        return route.client.request('session.to-headless', { id }, { timeoutMs: 180000 });
+      },
       // #5868's person verbs for one session's inbox (#5891), offered with inbox.person.
       inbox: (verb, session) => {
         const route = this.hosts.route(hostId);
         if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
         return route.client.request(INBOX.op, { verb, session }, { timeoutMs: 15000 });
       },
+      // speak: the card that would have said it has gone, so the page says it.
+      report: (text, tone, speak) => this.#notify(text, tone, speak),
       capabilities: link.capabilities, readOnly: link.machine?.readOnly ?? null,
       stale: this.hosts.staleOf(hostId),
       largeAttachments: () => largeLimit(link.capabilities, this.relayMax()),
       // Signs an escaped approval's confirmation for this machine (#803), or null.
       confirm: this.confirm(hostId),
     };
+  }
+
+  #notify(text, tone, speak) {
+    this.notice.className = `note session-notice${tone === 'ok' ? '' : ' warn'}`;
+    this.notice.textContent = text;
+    this.notice.hidden = false;
+    if (speak) { this.view.said.textContent = text; }
   }
 
   // A session, once it has arrived: selected on the sessions page, its row scrolled to and its
@@ -837,6 +865,7 @@ export class SessionsPage {
   clear() {
     this.needsToggle?.remove();
     this.needsEmpty?.remove();
+    this.notice?.remove();
     for (const m of [this.wide, this.phone]) { m.removeEventListener?.('change', this.#onResize); }
     this.phone.destroy?.();
     this.#sortPopup.close(false);
@@ -1065,14 +1094,30 @@ export class SessionsPage {
     if (hosts.selection === null) { panel.setMachines(null); panel.setTarget(null); return; }
     const links = hosts.links();
     const launches = links.filter((l) => this.#launches(l));
-    const inspect = hosts.all && launches.length ? [] : links.filter((l) => !this.#launches(l) && this.#inspectOnly(l));
-    const can = [...launches, ...inspect];
-    const has = (id) => !!id && can.some((l) => l.id === id);
-    const pick = hosts.all ? [this.#launchHost, this.#read(LAUNCH_HOST), panel.hostId].find(has) ?? can[0]?.id ?? null : can[0]?.id ?? null;
+    const viewOnly = links.filter((l) => !this.#launches(l) && this.#inspectOnly(l));
+    const inspect = hosts.all && launches.length ? [] : viewOnly;
+    const can = [...launches, ...viewOnly];
+    // Every machine shown is listed, and with every machine shown, those the roster keeps offline too (#7710).
+    const listed = new Set(links.map((l) => l.id));
+    const roster = hosts.all ? (this.connection.known ?? []).filter((k) => k?.id && k.id !== hosts.me && !listed.has(k.id)) : [];
+    const choices = machineChoices([
+      ...links.map((l) => ({ hostId: l.id, name: hosts.nameOf(l.id) ?? l.id.slice(0, 8), why: this.#launchWhy(l) })),
+      ...roster.map((k) => rosterChoice(k)),
+    ]);
+    // The one picked last, if it can be picked; then the one shown, kept when it goes away, unless
+    // it is only View only and another can launch.
+    const entry = (id) => (can.some((l) => l.id === id) ? choices.find((m) => m.hostId === id) : null);
+    const open = (id) => !!id && choices.some((m) => m.hostId === id && !m.disabled);
+    const shown = entry(panel.hostId);
+    const pick = [this.#launchHost, this.#read(LAUNCH_HOST)].find(open)
+      ?? (shown && shown.why !== VIEW_ONLY ? shown.hostId : null)
+      ?? choices.find((m) => m.why === null && entry(m.hostId))?.hostId
+      ?? shown?.hostId
+      ?? choices.find((m) => !m.disabled && entry(m.hostId))?.hostId ?? can[0]?.id ?? null;
     // Every machine that launches and is open is asked in the background, so its form is ready before it is picked.
     // Raw ask, not launchTarget().load: that one goes through the cache, which would wait on itself.
-    this.launchOptions.sync(launches.filter((l) => l.phase === 'open').map((l) => ({ hostId: l.id, load: () => this.#askMachine(l.id) })));
-    panel.setMachines(hosts.all ? can.map((l) => ({ hostId: l.id, name: hosts.nameOf(l.id) ?? l.id.slice(0, 8) })) : null, pick);
+    this.launchOptions.sync(launches.filter((l) => l.phase === 'open').map((l) => ({ hostId: l.id, load: () => this.#askMachine(l.id), notice: l.capabilities.includes(LAUNCH.notice) })));
+    panel.setMachines(choices, pick);
     panel.setTarget(pick ? this.launchTarget(pick) : null);
     // The others shown only for their questions: a question on one lights the Launch way too.
     panel.probeOthers(inspect.filter((l) => l.id !== pick && l.phase === 'open').map((l) => ({ hostId: l.id, load: this.launchTarget(l.id).load })));
@@ -1090,6 +1135,12 @@ export class SessionsPage {
   #inspectOnly(l) {
     const panel = this.launchPanel;
     return l.phase === 'open' ? !!l.machine?.readOnly : l.id === panel.hostId && panel.inspectOnly;
+  }
+
+  // Why the picker cannot launch on it now, from what this device holds of it, or null.
+  #launchWhy(l) {
+    const away = l.phase === 'open' ? null : awayWords(this.hosts.staleOf(l.id));
+    return launchWhy({ away, launches: this.#launches(l), viewOnly: this.#inspectOnly(l) });
   }
 
   #askMachine(id) {
@@ -1112,10 +1163,13 @@ export class SessionsPage {
     const base = {
       hostId: id,
       machineName: name,
+      os: link?.machine?.os ?? null,
       held,
       // Through the cache: one ask at a time per machine, and its answer is kept for the next time the page shows.
       load: ({ fresh = false } = {}) => this.launchOptions.ask(id, () => this.#askMachine(id), { fresh }),
       cached: () => this.launchOptions.get(id),
+      // Whether that answer is what it offers now, by its own change notices (#7707).
+      current: () => !held && this.launchOptions.current(id),
     };
     if (link && !this.#launches(link) && this.#inspectOnly(link)) {
       return { ...base, transfers: null, trust: null, inspectOnly: true, readOnly: link.phase === 'open' ? link.machine?.readOnly ?? null : panel.readOnly };

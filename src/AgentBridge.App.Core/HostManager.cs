@@ -46,6 +46,8 @@ public interface ILogonTasks
     void Stop(string name);
     // Whether the task would run at sign-in: false when there is no such task or a person disabled it.
     bool IsEnabled(string name) => Exists(name);
+    // The task's definition as registered (its XML), or null when there is no such task or it cannot be read.
+    string? Xml(string name) => null;
 }
 
 // Starting and ending processes, behind an interface for the same reason.
@@ -227,7 +229,9 @@ public sealed partial class HostManager
         PackageKeepers = () => [.. NativeHostProcesses.Keepers(layout.AppFolder, NativeHostProcesses.Running()).Select(p => p.Pid)];
     }
 
-    public TimeSpan StartTimeout { get; init; } = TimeSpan.FromSeconds(20);
+    // A host replaying a large journal answers late: 30 s on one VM (#8992), where 20 s called a slow start a failed one.
+    // As long as AutoUpdater.HostStartWait, which bounds the update tick's own start of the host.
+    public TimeSpan StartTimeout { get; init; } = TimeSpan.FromSeconds(60);
     public TimeSpan StopTimeout { get; init; } = TimeSpan.FromSeconds(10);
     public TimeSpan Poll { get; init; } = TimeSpan.FromMilliseconds(250);
     public TimeSpan RecoveryReportTimeout { get; init; } = TimeSpan.FromMinutes(10);
@@ -293,8 +297,9 @@ public sealed partial class HostManager
     // the logon tasks and the Run entry already go through resolve legacy current again, which a legacy install replaces.
     // The bootstrap ledger and the aliases stay for a later activation: a native install is no longer refused for the
     // ledger alone (SlotLayout.RefusesNativeApply). Last, each profile's running host is restarted through the root alias
-    // onto current. Returns how many were restarted and, for each that was not, why: those move at their next restart.
-    public async Task<(int Restarted, IReadOnlyList<string> NotRestarted)> DeactivateSlotsAsync(Func<string?>? guard = null, CancellationToken ct = default)
+    // onto current. Returns how many were restarted and, for each that was not, why: those move at their next restart. OwnStayed: this
+    // profile's own running host was not restarted, so it still runs from its slot (#8945 e).
+    public async Task<(int Restarted, IReadOnlyList<string> NotRestarted, bool OwnStayed)> DeactivateSlotsAsync(Func<string?>? guard = null, CancellationToken ct = default)
     {
         SwitchSlots(false, guard, root =>
         {
@@ -304,6 +309,7 @@ public sealed partial class HostManager
         Log("slots turned off: the stable entry runs legacy current again");
         var restarted = 0;
         var notRestarted = new List<string>();
+        var ownStayed = false;
         foreach (var owner in ProfileManagers())
         {
             try
@@ -316,10 +322,11 @@ public sealed partial class HostManager
             catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException))
             {
                 notRestarted.Add($"{owner.layout.Profile}: {e.Message}");
+                ownStayed |= owner == this;
                 Log($"slots turned off: the {owner.layout.Profile} host was not restarted onto current ({e.Message})");
             }
         }
-        return (restarted, notRestarted);
+        return (restarted, notRestarted, ownStayed);
     }
 
     // The person-facing switch turning slot installs on (C6): the same person-only guard, install lock and update-record
@@ -360,6 +367,8 @@ public sealed partial class HostManager
 
     // Whether this installation installs updates into slots; false where the app is not an installation.
     public bool SlotsOn => SlotEntry.RootForPayload(layout.AppFolder) is { } root && SlotActivation.IsOn(root);
+    // Where this app must restart once slots are off (#8860), or null where it already runs from current\ or nowhere.
+    public string? LegacyAppToMoveTo => SlotEntry.LegacyAppFor(layout.AppFolder);
     // The unattended-start switch (#1624). Null where it is not offered, which refuses like a laptop.
     public IUnattendedStart? Unattended { get; init; }
     // Why this machine cannot start unattended (a laptop), or null; the default asks Windows.
@@ -831,6 +840,8 @@ public sealed partial class HostManager
     sealed class UpdateRecovery
     {
         public RecoveryStop? Stopped; public required InstallOwnership Ownership; public bool Refused;
+        // A person's press (#8864): headless turns under way get this long to finish before the host refuses the stop.
+        public TimeSpan? TurnWait;
         // Every same-account profile that joined (#6497), each with the host generation held, and
         // those asked to stop; one restoration of these is shared by a failed update and Quit.
         public readonly SortedDictionary<string, (string Folder, int Pid, DateTimeOffset? Started)> Joined = new(StringComparer.OrdinalIgnoreCase);
@@ -914,7 +925,7 @@ public sealed partial class HostManager
 
     // Updates may abandon usage probes so they cannot starve the install; ordinary Stop still waits.
     public async Task StopAndApplyAsync(Action begin, Action apply, Func<CancellationToken, string?>? preflight = null, bool waitForFiles = true, InstallationFiles.Budget? fileBudget = null, bool abandonUsageProbes = false,
-        bool keepsHostRunning = false)
+        bool keepsHostRunning = false, TimeSpan? turnWait = null)
     {
         if (keepsHostRunning) { ApplyKeepingHosts(begin, apply); return; }
         fileBudget ??= new InstallationFiles.Budget(Time);
@@ -922,7 +933,7 @@ public sealed partial class HostManager
         await CheckInstallationFilesAsync(preflight, fileBudget);
         Task<Dictionary<int, DateTimeOffset?>> stop;
         var recovery = new UpdateRecovery { Ownership = new InstallOwnership(Guid.NewGuid().ToString("N"), userSid,
-            Path.GetFullPath(layout.AppFolder), Path.GetFullPath(layout.ProfileFolder), null) };
+            Path.GetFullPath(layout.AppFolder), Path.GetFullPath(layout.ProfileFolder), null), TurnWait = turnWait };
         lock (updating)
         {
             if (quitting) { throw new OperationCanceledException("the app is quitting"); }
@@ -1086,6 +1097,7 @@ public sealed partial class HostManager
     string? stoppedMarker;
     bool stopPossiblyAccepted;
     (int Pid, DateTimeOffset? Started)? stoppingHost;
+    TimeSpan? stoppingTurnWait;
     // Every stop begun, refused or not: what a start owed from an earlier stop checks, so a later stop (a person's, in
     // Settings) is never undone by it (#7819).
     int stops;
@@ -1121,6 +1133,7 @@ public sealed partial class HostManager
         try
         {
             stoppingInstall = recovery?.Ownership;
+            stoppingTurnWait = recovery?.TurnWait;
             await StopNowAsync(probeWait, ct, hold, host, recovery is not null);
         }
         finally
@@ -1241,7 +1254,9 @@ public sealed partial class HostManager
             MarkStopped();
             try
             {
-                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null, replacement), timeout: replacement ? HostStopRequest.ReplacementCall : TimeSpan.FromSeconds(25), ct: ct);
+                var turnWait = replacement ? HostStopRequest.TurnWaitFor(stoppingTurnWait) : null;
+                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null, replacement, turnWait),
+                    timeout: replacement ? HostStopRequest.ReplacementCall + (turnWait ?? TimeSpan.Zero) : TimeSpan.FromSeconds(25), ct: ct);
                 (stopPossiblyAccepted, stoppingHost) = (true, stopping);
             }
             catch (HostErrorException e) { throw new HostRefusedException(e.Message); }
@@ -1352,10 +1367,18 @@ public sealed partial class HostManager
         return null;
     }
 
-    // Restarting is stopping first, so a refused stop starts nothing either.
+    // Restarting is stopping first, so a refused stop starts nothing either. One refusal is not left at that (#8338): an
+    // older host that does not take this app for its own, after a slot switch, is moved through its sign-in task.
     public async Task RestartAsync(CancellationToken ct = default)
     {
-        await StopAsync(ct);
+        try { await StopAsync(ct); }
+        catch (HostRefusedException e) when (RefusedTheCaller(e.Message))
+        {
+            var (outcome, detail) = await HandOverAsync(e.Message, ct: ct);
+            if (outcome == SlotHandover.Done) { return; }
+            if (outcome is SlotHandover.NeedsYou or SlotHandover.HostDown) { throw new HostRefusedException(detail); }
+            throw;
+        }
         await StartAsync(ct);
     }
 
@@ -1692,6 +1715,16 @@ public sealed class WindowsLogonTasks : ILogonTasks
         try { task = Call(folder, "GetTask", name); }
         catch (Exception e) when (e is COMException or FileNotFoundException) { return false; }
         try { return Convert.ToBoolean(Invoke(task!, "Enabled", System.Reflection.BindingFlags.GetProperty, []), System.Globalization.CultureInfo.InvariantCulture); }
+        finally { Release(task); }
+    });
+
+    // IRegisteredTask.Xml: what the task runs, as Task Scheduler holds it now.
+    public string? Xml(string name) => Use(folder =>
+    {
+        object? task;
+        try { task = Call(folder, "GetTask", name); }
+        catch (Exception e) when (e is COMException or FileNotFoundException) { return null; }
+        try { return Invoke(task!, "Xml", System.Reflection.BindingFlags.GetProperty, []) as string; }
         finally { Release(task); }
     });
 

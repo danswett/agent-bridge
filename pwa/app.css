@@ -1042,6 +1042,21 @@ html[data-touch-only-keys]:not([data-keyboard-seen]) .row-menu-key { display: no
   min-width: 0; color: var(--ab-text2); font-size: var(--type-meta); line-height: var(--type-meta-line);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* Lines 2 and 3 give way from the end (#6851): the machine or repository first, then the status
+   or queue; a badge ("Lane parked", "Errored") never. */
+.row-facts, .row-lane { display: flex; align-items: baseline; }
+.row-lane { min-width: 0; overflow: hidden; white-space: nowrap; font-size: var(--type-meta); line-height: var(--type-meta-line); }
+.row-lane[hidden] { display: none; }
+:is(.row-facts, .row-lane) > * { flex: none; }
+:is(.row-facts, .row-lane) > .sep { white-space: pre; }
+/* Strict order, not weighted shrinking: an earlier fact never shrinks (it is capped to the line), so only
+   the trailing one gives way. */
+:is(.row-facts, .row-lane) > :not(.badge, .sep) { flex: none; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+:is(.row-facts, .row-lane) > :last-child:not(.badge, .sep) { flex: 0 1 auto; }
+/* The queue count is never cut either: when the badge and the count don't fit one line (e.g.
+   "Lane parked · 2 waiting to be typed" on a phone), the count wraps below the badge. */
+.row-lane { flex-wrap: wrap; }
+.row-lane > .row-queue:last-child { flex: none; }
 .row-status[data-tone="needs"] { color: var(--ab-needs-text); }
 .row-status[data-tone="agent"] { color: var(--ab-agent-text); }
 .row-age {
@@ -1477,13 +1492,22 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
 .question-slot > .question { margin: 0; }
 /* The bar over the reply box while an open question is scrolled out of sight (#1657). */
 .question-waiting {
-  flex: none; align-self: center; min-height: 36px; margin: var(--ab-space-2) var(--ab-space-4) 0; padding: 0 var(--ab-space-4);
+  position: absolute; left: 50%; transform: translateX(-50%); bottom: var(--ab-space-2); z-index: 3;
+  min-height: 36px; margin: 0; padding: 0 var(--ab-space-4);
   border: 1px solid currentColor; border-radius: 999px; background: Canvas; color: inherit; font: inherit; font-weight: 600; cursor: pointer;
 }
 .question-waiting[hidden] { display: none; }
-@media (max-width: 759px) {
-  .question-waiting { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(var(--foot-h) + var(--ab-space-2)); margin: 0; z-index: 3; }
+.jump-row { --jump-covered: 0px; position: relative; flex: none; height: 0; z-index: 3; }
+.jump-latest {
+  position: absolute; left: 0; right: 0; bottom: var(--ab-space-2); margin-inline: auto; width: fit-content;
+  min-height: var(--tap); max-width: calc(100% - 2 * var(--ab-space-4)); padding: 0 var(--ab-space-4);
+  border: 1px solid var(--ab-stroke2); border-radius: 999px; background: var(--ab-card); color: var(--ab-text);
+  font: inherit; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer;
 }
+.jump-latest[data-question] { color: var(--ab-needs-text); border-color: currentColor; }
+@media (max-width: 759px) { .jump-latest, .question-waiting { bottom: calc(var(--jump-covered, 0px) + var(--ab-space-2)); } }
+@media (max-width: 759px) and (prefers-reduced-motion: no-preference) { .fanimating :is(.jump-latest, .question-waiting) { transition: bottom var(--ab-motion-collapse-duration) var(--ab-motion-collapse-ease); } }
+:root[data-platform="ios"][data-standalone="true"] :is(.jump-latest, .question-waiting) { bottom: calc(var(--jump-covered, 0px) + var(--ab-space-2)); }
 /* What the main agent is doing now: the tool's glyph, its name and arguments, in mono. */
 .tool-line { margin: var(--ab-space-2) 0 0; display: flex; gap: var(--ab-space-2); align-items: baseline; min-width: 0; font-size: var(--type-meta); line-height: var(--type-meta-line); }
 .tool-line .glyph { align-self: center; }
@@ -1732,7 +1756,25 @@ summary {
 .launch-count.warn { color: var(--ab-danger-text); }
 /* The short form's More options (ui.md 6.15 rule 1): its fields keep the form's two columns. */
 .launch-more { grid-column: 1 / -1; margin: 0; }
-.launch-more > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; color: var(--ab-text); }
+/* It looks like what it is (rule 9): a bordered row, as WinUI's Expander draws it on Windows, with a chevron at its trailing
+   edge that turns when open, and a hover and a focus state. A flex summary loses the browser's own marker, so it draws one. */
+.launch-more > summary {
+  position: relative; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; color: var(--ab-text);
+  padding: 10px 40px 10px 12px; background-color: var(--ab-card); border: 1px solid var(--ab-stroke2);
+  border-radius: var(--ab-radius-control); list-style: none;
+}
+.launch-more > summary::-webkit-details-marker { display: none; }
+.launch-more > summary::after {
+  content: ""; position: absolute; inset-inline-end: 16px; top: 50%; width: 8px; height: 8px; margin-top: -6px;
+  border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(45deg);
+}
+.launch-more[open] > summary::after { margin-top: -2px; transform: rotate(-135deg); }
+.launch-more > summary:hover { background-image: linear-gradient(var(--ab-selected), var(--ab-selected)); }
+.launch-more > summary:focus-visible { outline: 2px solid var(--ab-bridge); outline-offset: 2px; }
+.launch-more[open] > summary { margin-bottom: 10px; }
+@media (prefers-reduced-motion: no-preference) {
+  .launch-more > summary::after { transition: transform var(--ab-motion-feedback-disclosure-duration) var(--ab-motion-ease-feedback-disclosure); }
+}
 .launch-more-summary { margin: 0; font-weight: 400; color: var(--ab-text2); overflow-wrap: anywhere; }
 .launch-more-summary[hidden] { display: none; }
 .launch-more-body { display: grid; gap: 10px; grid-template-columns: 1fr 1fr; }

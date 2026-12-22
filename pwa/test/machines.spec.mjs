@@ -478,10 +478,33 @@ test.describe('one truthful update line', () => {
     await expect(update(page).getByRole('button').first()).toBeVisible({ timeout: 15_000 });
     // Each page's timers stop short of its first fleet look (REFRESH_EVERY_MS after it opened).
     await page.clock.pauseAt(new Date(now.getTime() + 30_000));
-    // Drain the subscription's initial reply before seeding a newer event on the same channel.
-    await settle(page, page.evaluate(() => window.agentBridgeDemo.client.request('update.get')));
+    // Drain the subscription's initial reply before seeding a newer event on the same channel: the
+    // demo transport's hops are timers, so the paused clock run on delivers them, with no page
+    // request to wait on whose answer might never come (#5752).
+    await flush(page);
     await set(page, { current: '0.1.4415', available: null, checkedAt: '2026-11-10T17:12:00Z', last: null, ...change });
   }
+
+  // #5752: show() must not wait on a page request's answer once the clock is paused. One that
+  // never comes (a channel the pause left reconnecting) was waited out 1 ms per round trip, its
+  // 15 s timeout 15,000 of them, past the test's own on a loaded WebKit runner (machines:467).
+  test('the update block is shown though no update.get is ever answered', async ({ page }) => {
+    test.setTimeout(20_000);
+    await page.addInitScript(() => {
+      let demo;
+      Object.defineProperty(window, 'agentBridgeDemo', {
+        configurable: true,
+        get: () => demo,
+        set: (d) => {
+          demo = d;
+          const receive = d.host.receive.bind(d.host);
+          d.host.receive = (t, m) => (m.op === 'update.get' ? undefined : receive(t, m));
+        },
+      });
+    });
+    await show(page, { available: '0.1.4448' });
+    await expect(update(page).locator('.machine-update-line')).toHaveText('Update available \u00b7 0.1.4448 (running 0.1.4415)');
+  });
 
   for (const [kind, waiting] of [
     ['Needs you', 'Needs you: restart the app to finish its update.'],
@@ -1218,23 +1241,32 @@ test.describe('a machine back from offline', () => {
     await expect(page.locator(`#needs-you .needs-entry[data-host-id="${LAPTOP}"]`)).toHaveCount(1);
   });
 
-  test('with every machine shown, a machine away stays in the launch picker, held, though another was picked since', async ({ page }) => {
+  test('with every machine shown, a machine away stays in the launch picker, disabled with why, and stays chosen if it was', async ({ page }) => {
     await openDemo(page, { machines: 2 });
     await go(page, 'launch');
     const which = page.locator('#launch select[name="machine"]');
-    await which.selectOption('demo');
+    await which.selectOption(LAPTOP);
     await expect(page.locator('#launch [name="agent"]')).toBeVisible();
     await setOnline(page, false);
     await expect(card(page, LAPTOP, IDLE)).toHaveAttribute('data-stale', 'offline');
     await page.evaluate(() => window.agentBridgeDemo.retarget());
-    await expect(which.locator(`option[value="${LAPTOP}"]`)).toHaveCount(1);
-    await which.selectOption(LAPTOP);
+    const away = which.locator(`option[value="${LAPTOP}"]`);
+    await expect(away).toHaveText(/^Laptop — Offline · last seen /);
+    await expect(away).toHaveJSProperty('disabled', true);
+    await expect(which).toHaveValue(LAPTOP);
     await expect(page.locator('#launch .launch-title')).toHaveText('Start a session on Laptop');
-    await expect(page.locator('#launch .launch-note')).toHaveText('Laptop is offline. Sessions can be started on it once it is back.');
-    await expect(page.locator('#launch').getByRole('button', { name: 'Launch' })).toBeHidden();
+    await expect(page.locator('#launch .launch-busy')).toHaveText('Laptop is offline. Sessions can be started on it once it is back.');
+    await expect(page.locator('#launch').getByRole('button', { name: 'Launch' })).toBeDisabled();
+    // Another can still be picked, and then the one away cannot be picked back while away.
+    await which.selectOption('demo');
+    await expect(page.locator('#launch .launch-title')).toHaveText('Start a session on Demo machine');
+    await expect(away).toHaveJSProperty('disabled', true);
+    await expect(which.locator('option')).toHaveCount(2);
 
-    // Back, and its list whole: its choices are asked for, and it launches again.
+    // Back, and its list whole: it can be picked, its choices are asked for, and it launches again.
     await setOnline(page, true);
+    await expect(away).toHaveJSProperty('disabled', false);
+    await which.selectOption(LAPTOP);
     await expect(page.locator('#launch [name="agent"]')).toBeVisible();
     await expect(page.locator('#launch').getByRole('button', { name: 'Launch' })).toBeEnabled();
   });
@@ -1302,8 +1334,10 @@ test('with every machine shown, the launch panel asks which machine to launch on
   await go(page, 'launch');
   const which = panel.locator('select[name="machine"]');
   await expect(which).toBeVisible();
-  // The shadow machine takes no launches, so it is not offered.
-  await expect(which.locator('option')).toHaveText(['Demo machine', 'Laptop']);
+  // Every machine is listed: the shadow machine takes no launches, so it comes last, saying why,
+  // and can still be picked for a folder-trust question waiting there.
+  await expect(which.locator('option')).toHaveText(['Demo machine', 'Laptop', 'DEV-VM1 (shadow) — View only']);
+  await expect(which.locator('option').last()).toHaveJSProperty('disabled', false);
   await expect(which).toHaveValue('demo');
   await which.selectOption(LAPTOP);
   await expect(panel.locator('.launch-title')).toHaveText('Start a session on Laptop');
@@ -1323,12 +1357,35 @@ test('with every machine shown, the launch panel asks which machine to launch on
   await go(page, 'launch');
   await expect(page.locator('#launch select[name="machine"]')).toHaveValue(LAPTOP);
 
-  // One machine chosen: its panel asks nothing.
+  // One machine chosen: its panel still names it, the one entry, and asks nothing.
   await go(page, 'sessions');
   await tab(page, 'demo').click();
   await go(page, 'launch');
-  await expect(page.locator('#launch select[name="machine"]')).toBeHidden();
+  await expect(page.locator('#launch select[name="machine"] option')).toHaveText(['Demo machine']);
+  await expect(page.locator('#launch select[name="machine"]')).toHaveValue('demo');
   await expect(page.locator('#launch .launch-title')).toHaveText('Start a session on Demo machine');
+});
+
+test('with every machine shown, a machine only the roster keeps offline is listed last, disabled, saying when it was last seen', async ({ page }) => {
+  await page.goto('?demo=1&static=1&machines=2&offline=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  await go(page, 'launch');
+  const which = page.locator('#launch select[name="machine"]');
+  await expect(which.locator('option')).toHaveText(['Demo machine', 'Laptop', 'Travel laptop — Offline · last seen 3d ago']);
+  await expect(which.locator('option').last()).toHaveJSProperty('disabled', true);
+  await expect(which).toHaveValue('demo');
+});
+
+test('with no machine able to launch, Launch still lists every machine with its reason, and has no form to send from (#7949)', async ({ page }) => {
+  await page.goto('?demo=1&static=1&offline=1&launch=0');
+  await page.waitForSelector('html[data-demo-ready]');
+  await go(page, 'launch');
+  const which = page.locator('#launch select[name="machine"]');
+  await expect(which).toBeVisible();
+  await expect(which.locator('option')).toHaveText(["Demo machine — Can't take launches", 'Travel laptop — Offline · last seen 3d ago']);
+  await expect(which.locator('option:not([disabled])')).toHaveCount(0);
+  await expect(page.locator('#launch .launch-note')).toHaveText('None of your machines can start a session now.');
+  await expect(page.locator('#launch .launch-form')).toBeHidden();
 });
 
 test('a session chosen is named by its machine and session, so a session of the same id elsewhere is not chosen with it', async ({ page }) => {

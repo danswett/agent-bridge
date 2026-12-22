@@ -26,6 +26,9 @@ public sealed class ClaudeClient(IAcpLines lines)
     // system/init, written at the start of every turn (not once, and so only after the first message is written).
     public event Action<ClaudeTurnInit>? TurnInit;
     public event Action<ClaudeControlRequest>? Requested;
+    // control_cancel_request: the runtime withdrew a request of its own (its turn was interrupted). It must never be answered afterwards.
+    public event Action<string>? Withdrawn;
+    public event Action<ClaudeToolResult>? ToolResult;
     public event Action? Closed;
     public Task RunAsync() => Task.Run(async () =>
     {
@@ -62,6 +65,17 @@ public sealed class ClaudeClient(IAcpLines lines)
                     case "control_request" when Text(m, "request_id") is { } id:
                         Requested?.Invoke(new(id, Text(Prop(m, "request"), "subtype"), Kept(Prop(m, "request"))));
                         break;
+                    case "control_cancel_request" when Text(m, "request_id") is { } id:
+                        Withdrawn?.Invoke(id);
+                        break;
+                    // A tool's result as the runtime hands it to the model. Only its tool_result_meta is read: the tool call's id and what
+                    // was decided about it. Our own messages' echoes and results without a decision carry none and are passed over.
+                    case "user" when Prop(m, "tool_result_meta") is { ValueKind: JsonValueKind.Array } metas:
+                        foreach (var meta in metas.EnumerateArray())
+                        {
+                            if (Text(meta, "id") is { } tool && Prop(meta, "permission_decision") is var d && Text(d, "decision") is { } decision) { ToolResult?.Invoke(new(tool, decision, Text(d, "source"), Text(m, "session_id"))); }
+                        }
+                        break;
                 }
             }
         }
@@ -74,11 +88,12 @@ public sealed class ClaudeClient(IAcpLines lines)
         }
     });
     // {"type":"control_request","request_id":"<id>","request":{...}}, answered by a control_response naming that id: returns its inner response.
-    public async Task<JsonElement> RequestAsync<T>(T request, JsonTypeInfo<T> info, CancellationToken ct)
+    // still: as for RespondAsync, asked once this write holds the line; false and nothing is written (ClaudeException "not-written").
+    public async Task<JsonElement> RequestAsync<T>(T request, JsonTypeInfo<T> info, CancellationToken ct, Func<bool>? still = null)
     {
         var id = "bridge-" + Interlocked.Increment(ref nextId);
         var call = pending[id] = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        try { await WriteAsync($"{{\"type\":\"control_request\",\"request_id\":\"{id}\",\"request\":{JsonSerializer.Serialize(request, info)}}}", ct); return await call.Task.WaitAsync(ct); }
+        try { return await WriteAsync($"{{\"type\":\"control_request\",\"request_id\":\"{id}\",\"request\":{JsonSerializer.Serialize(request, info)}}}", ct, still) ? await call.Task.WaitAsync(ct) : throw new ClaudeException("not-written"); }
         finally { pending.TryRemove(id, out _); }
     }
     // The handshake: the answer's own capability names.
@@ -88,11 +103,22 @@ public sealed class ClaudeClient(IAcpLines lines)
     // "next" (read at the next tool boundary of an open turn), "later" (waits for the turn's end) or absent.
     public Task SendUserAsync(string uuid, string sessionId, string text, string? priority, CancellationToken ct) =>
         WriteAsync(JsonSerializer.Serialize(new("user", uuid, sessionId, null, new("user", [new("text", text)]), priority), ClaudeJson.Default.ClaudeUser), ct);
-    async Task WriteAsync(string line, CancellationToken ct)
+    // Answers a request of the runtime's (can_use_tool) with a control_response naming its id. response is JSON the caller built with a
+    // JSON writer; the id is encoded here, so nothing reaches the line unescaped. still: asked once this write holds the line,
+    // immediately before it is written; false and nothing is written (the answer is false). An answer can wait here behind another
+    // write, and the request it answers may be withdrawn meanwhile.
+    public Task<bool> RespondAsync(string requestId, string response, CancellationToken ct, Func<bool>? still = null) =>
+        WriteAsync($"{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{JsonEncodedText.Encode(requestId)}\",\"response\":{response}}}}}", ct, still);
+    async Task<bool> WriteAsync(string line, CancellationToken ct, Func<bool>? still = null)
     {
-        // Request ids are fixed ASCII and the source-generated JSON is unindented with control characters escaped, so the line has no embedded newline.
+        // Request ids are fixed ASCII or encoded, and the JSON is unindented with control characters escaped, so the line has no embedded newline.
         await writes.WaitAsync(ct);
-        try { await (closed ? throw new IOException("claude transport closed") : lines.WriteLineAsync(line, ct)); }
+        try
+        {
+            if (still?.Invoke() == false) { return false; }
+            await (closed ? throw new IOException("claude transport closed") : lines.WriteLineAsync(line, ct));
+            return true;
+        }
         finally { writes.Release(); }
     }
     static JsonElement Prop(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) ? v : default;
@@ -109,11 +135,16 @@ public sealed record ClaudeTurnInit(string? SessionId, IReadOnlyList<string> Cap
 public sealed record ClaudeResult(string? Subtype, bool IsError, string? TerminalReason, IReadOnlyList<string> UserMessageUuids, string? SessionId);
 // A request from the runtime (can_use_tool: a permission or an AskUserQuestion). Request is the raw "request" member, kept for the questions slice.
 public sealed record ClaudeControlRequest(string RequestId, string? Subtype, JsonElement Request);
+// What the runtime decided about one tool call, from a tool result's tool_result_meta: Decision is "accept" or "reject"; Source says who
+// decided ("user_temporary" and "user_reject" for an answer of ours, "config" for the owner's own rules).
+public sealed record ClaudeToolResult(string ToolUseId, string Decision, string? Source, string? SessionId);
 public sealed record ClaudeInitialize(string Subtype, string? Hooks);
+// {"subtype":"interrupt"}: ends the turn that is running. Its answer's still_queued lists the messages left waiting, which then run.
+public sealed record ClaudeInterrupt(string Subtype);
 public sealed record ClaudeText(string Type, string Text);
 public sealed record ClaudeMessage(string Role, IReadOnlyList<ClaudeText> Content);
 public sealed record ClaudeUser(string Type, string Uuid, string SessionId, string? ParentToolUseId, ClaudeMessage Message,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Priority);
-[JsonSerializable(typeof(ClaudeInitialize)), JsonSerializable(typeof(ClaudeUser))]
+[JsonSerializable(typeof(ClaudeInitialize)), JsonSerializable(typeof(ClaudeInterrupt)), JsonSerializable(typeof(ClaudeUser))]
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]
 public sealed partial class ClaudeJson : JsonSerializerContext;
