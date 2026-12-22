@@ -26,7 +26,7 @@ static partial class CiCluster
 
     [QualityCommand("ci-cluster", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) =>
-        Run(args, output, RerunKnownFlakesCommand.ExecuteGh, CiClusterTrx.Download, Environment.GetEnvironmentVariable, () => DateTimeOffset.UtcNow);
+        Run(args, output, CiClusterTrx.Api, CiClusterTrx.Download, Environment.GetEnvironmentVariable, () => DateTimeOffset.UtcNow);
 
     internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<IReadOnlyList<string>, string> gh,
         Func<string, byte[]> download, Func<string, string?> env, Func<DateTimeOffset> now)
@@ -58,7 +58,11 @@ static partial class CiCluster
         var s = new CiClusterSession(repository, gh, download);
         IReadOnlyList<CiClusterFinding> clusters = [];
         try { clusters = CiClusterMain.Classify(CiClusterPrs.Clusters(s, at - TimeSpan.FromHours(hours)), s); }
-        catch (Exception e) when (CiClusterPrs.IsReadFailure(e)) { s.Warnings.Add($"couldn't read the armed pull requests ({e.Message})."); }
+        catch (Exception e) when (CiClusterPrs.IsReadFailure(e))
+        {
+            s.Warnings.Add($"couldn't read the armed pull requests ({e.Message}).");
+            s.Incomplete.Add("the armed pull requests not read");
+        }
         var actions = CiClusterIssue.Publish(clusters, s, gh, hours, dry);
 
         foreach (var warning in s.Warnings) output.WriteLine($"::warning::ci-cluster: {CiClusterTrx.Plain(warning)}");

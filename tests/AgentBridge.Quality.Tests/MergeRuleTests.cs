@@ -1938,8 +1938,7 @@ public partial class MergeRuleTests
     //   whichever branch CI ran; it only reads and writes its summary, judges no pull request; quality/README.md §5).
     static readonly string[] OnlyOnTheDefaultBranchOrByHand =
     [
-        "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Attest train provenance", "Beta acceptance", "CI cluster", "Flake hunt", "Lab nightly (held)",
-        "Lab release verification (held)",
+        "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Attest train provenance", "Beta acceptance", "CI cluster", "Flake hunt", "Lab nightly (held)", "Lab release verification (held)",
         "FULL app preparation", "Merge rule sweep", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
     ];
 

@@ -2490,8 +2490,8 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   (writes `known-flakes=` to `GITHUB_OUTPUT`), with `RerunKnownFlakesTests`, `ProductTestRetryTests` and `ProductTestShardsTests`.
 - **CI clusters: a test failing on several armed pull requests, slices C1a and C1b (summary, issues, comments)**
   ([ci-cluster.yml](../.github/workflows/ci-cluster.yml), CI cluster design, Dec 15). A failed pull_request run of CI
-  wakes it, with a 30-minute schedule as the backstop; it checks out main, never the run's code, reads with `contents` and
-  `actions: read`, and writes only issues and comments (`issues` and `pull-requests: write`). The native `ci-cluster` command reads the open pull requests and
+  wakes it, with a 30-minute schedule as the backstop; it checks out main, never the run's code, reads with `contents`,
+  `actions`, `checks` and `statuses: read`, and writes only issues and comments (`issues` and `pull-requests: write`). The native `ci-cluster` command reads the open pull requests and
   their head's checks in GraphQL pages (most recently updated first, at most 5 of 100 pull requests, and 5 of 100 checks each), keeps the non-draft,
   auto-merge-armed ones' failed `product (OS, K/N)` checks completed in the last 3 hours, and names each shard's failed
   tests from its `test-hang-OS-K` artifact (a missing or expired artifact, or one withholding a TRX as `NotPublished`, names none and is unread coverage). A test failing on 2 or more of

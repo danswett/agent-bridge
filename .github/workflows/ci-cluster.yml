@@ -30,7 +30,9 @@ jobs:
     permissions:
       contents: read
       actions: read # runs and their artifacts
-      pull-requests: write # the armed pull requests and their checks; one marked comment on each clustered one
+      pull-requests: write # the armed pull requests; one marked comment on each clustered one
+      checks: read # their heads' check runs (statusCheckRollup)
+      statuses: read # and commit statuses
       issues: write # one CI cluster issue per cluster, opened, updated and closed
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
