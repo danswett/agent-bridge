@@ -70,7 +70,8 @@ const byClass = (node, cls) => typeof node !== 'object' || node === null ? []
   : [...(node.props?.class?.split(' ').includes(cls) ? [node] : []), ...(node.children ?? []).flatMap((child) => byClass(child, cls))];
 const text = (node) => typeof node === 'object' && node !== null ? (node.children ?? []).map(text).join('') : String(node);
 const runningTile = (sessions, more = {}) => tile({ name: 'Test machine', raw: { sessions: '3 sessions' }, sessions, more: [], expanded: true, ...more });
-const held = (status, more = {}) => ({ id: `${status}-${Math.random()}`, title: status, agent: 'copilot', status, activity: {}, ...more });
+// A roster row as fleet-card.js makes it: a person's wait reads as needs you.
+const held = (status, more = {}) => ({ id: `${status}-${Math.random()}`, title: status, running: status === 'waiting' ? 'needs' : status, ...more });
 
 test('the Fleet Running disclosure lists the existing session titles without interpreting them', () => {
   const titles = ['Build service', '<ready> & tests', ''];
@@ -117,6 +118,28 @@ test('a Fleet Running list shows the first five, then Show all N, and all once a
   assert.equal(byClass(runningTile(sessions.slice(0, 5)), 'tile-running-all').length, 0);
 });
 
+test('a complete roster with no sessions reads No sessions running, never the host\'s own count', () => {
+  const drawn = runningTile([], { roster: { complete: true, total: null } });
+  assert.equal(text(byClass(drawn, 'tile-running-toggle')[0]), 'Running, No sessions running');
+  assert.equal(elements(drawn, 'li').length, 0);
+});
+
+test('a partial roster says its counts are partial and how many of the total it lists', () => {
+  const sessions = Array.from({ length: 64 }, (_, i) => held('idle', { id: `s${i}` }));
+  const drawn = runningTile(sessions, { roster: { complete: false, total: 100 } });
+  const [toggle] = byClass(drawn, 'tile-running-toggle');
+  assert.equal(text(toggle), 'Running, 64 idle \u00b7 partial, 64 of 100');
+  const [all] = byClass(drawn, 'tile-running-all');
+  assert.equal(text(all), 'Show 64 of 100');
+  assert.equal(all.props['aria-label'], 'Show 64 of 100 running sessions on Test machine');
+  const untotalled = runningTile(sessions, { roster: { complete: false, total: null } });
+  assert.equal(text(byClass(untotalled, 'tile-running-toggle')[0]), 'Running, 64 idle \u00b7 partial');
+  assert.equal(text(byClass(untotalled, 'tile-running-all')[0]), 'Show 64 listed');
+  const said = (total) => text(byClass(runningTile([], { roster: { complete: false, total } }), 'tile-running-toggle')[0]);
+  assert.equal(said(300), 'Running, 300 sessions \u00b7 none listed');
+  assert.equal(said(null), 'Running, Partial \u00b7 none listed', 'a discovery hold is never read as absence');
+});
+
 for (const [name, sessions] of [['missing', undefined], ['empty', []]]) {
   test(`the Fleet Running disclosure invents no list or rows when session data is ${name}`, () => {
     const drawn = runningTile(sessions);
@@ -125,7 +148,7 @@ for (const [name, sessions] of [['missing', undefined], ['empty', []]]) {
   });
 }
 
-test('the Fleet Health line reads its band and how old it is, never a figure', () => {
+test('the Fleet Health line reads the roster band and how old it is, from the record', () => {
   const now = Date.parse('2026-12-16T12:00:00Z');
   const said = (health) => [text(byClass(runningTile([], { health, now }), 'tile-health-word')[0]), text(byClass(runningTile([], { health, now }), 'tile-measured')[0])];
   assert.deepEqual(said({ word: 'tight', state: 'fresh', measuredAt: now - 12000 }), ['Tight', 'Updated 12 s ago']);
@@ -148,33 +171,31 @@ test('the Fleet card draws CPU and Memory from the bridge load record, and none 
   assert.equal(byClass(runningTile([]), 'machine-load').length, 0, 'no load record, no bars');
 });
 
-test('Fleet keeps reported names during reconnect grace, then clears stale or unheld lists', () => {
+test('Fleet cards take Running rows and Health only from a live roster record, never a host list', () => {
   const pageSource = readFileSync(new URL('../../js/ui/sessions-page.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
-  let shown, stale = null, linked = true;
-  const sessions = [{ id: 'existing', title: 'Existing session' }];
+  let options;
   const draw = vm.runInNewContext(`${pageSource}\nSessionsPage.prototype.drawMachines`, {
-    renderMachines: (_list, options) => { shown = options.sessions('held-host'); return 1; },
+    renderMachines: (_list, o) => { options = o; return 1; },
     renderMachineTabs() {},
+    rosterCard: (e) => e.live ? { sessions: [{ id: 's', title: 'From the roster' }], health: { word: 'healthy' }, complete: true, total: null } : null,
   }, { filename: 'sessions-page.js' });
+  const facts = () => null;
   const page = {
-    hosts: { staleOf: () => stale, link: () => linked ? { store: { list: () => sessions } } : null, away: () => [] },
-    connection: { presence: [] }, $: () => ({}),
+    facts,
+    hosts: { link: () => ({ store: { list: () => [{ id: 'held', title: 'From the host' }] } }), away: () => [] },
+    connection: { presence: [], registry: { snapshot: () => [{ id: 'a', live: true }, { id: 'b', live: false }] } }, $: () => ({}),
   };
   draw.call(page);
-  assert.deepEqual(shown, sessions);
-  for (const drawn of [false, true]) {
-    stale = { reason: 'confirming', grace: true, drawn };
-    draw.call(page);
-    assert.deepEqual(shown, sessions, 'the last reported names stay throughout reconnect grace');
+  assert.deepEqual(options.sessions('a').map((s) => s.title), ['From the roster']);
+  assert.equal(options.facts, facts, 'the status line stays on the host facts');
+  assert.equal(options.health('a').word, 'healthy');
+  assert.deepEqual({ ...options.roster('a') }, { complete: true, total: null }, 'a known-empty roster is not missing data');
+  for (const id of ['b', 'unknown']) {
+    assert.equal(options.sessions(id).length, 0, "a host's own list is never shown");
+    assert.equal(options.health(id), null);
+    assert.equal(options.roster(id), null);
   }
-  stale = { reason: 'confirming' };
-  draw.call(page);
-  assert.equal(shown.length, 0);
-  stale = null;
-  linked = false;
-  draw.call(page);
-  assert.equal(shown.length, 0, 'unheld machines do not invent session names');
 });
 
 test('Fleet keeps its controls when activity reorders otherwise unchanged sessions', () => {
