@@ -120,6 +120,7 @@ An observed failure invalidates its idle episode even after attention clears, in
 A finished or mixed digest opens its first still-current finished session through the existing session link, clearing search and Needs you
 filters that hide it, with the existing Details > End session control and confirmation unchanged. Its link replaces subscription routing,
 including Needs-you and sign-in flags. Prompt-only digests still open Needs you.
+A digest carries no session, so the app's stale-question cleanup on a roster update leaves it shown: it is no one session's question.
 The separate "Session watch stopped" notice is not tied to a prompt.
 
 **Owner agent:** `AgentLiteSender` needs a live session or script credential, and a receiver refuses a launcher it did not launch
