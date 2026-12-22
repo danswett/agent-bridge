@@ -52,8 +52,9 @@ public sealed class CommitHelper(string root, InstallProcesses install, TimeProv
         try
         {
             intent = intents.Read() ?? throw new InvalidDataException("no-writer-intent");
-            using var pointer = new SlotPointer(root).Read();
-            active = pointer?.Target.Slot.RelativePath ?? "current";
+            // Strict pointer metadata only: the committer verifies the payload under its lock, so the helper spends none
+            // of its writer budget pinning or hashing the active slot.
+            active = new SlotPointer(root).Targets() is [var current, ..] ? current.Slot.RelativePath : "current";
         }
         catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { return $"unreadable: {e.Message}"; }
         // The pair serving now is the one the switch replaces; without it there is nothing to hand off from.
