@@ -1765,6 +1765,58 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(1, store.Count);
     }
 
+    // #8710: a lite caller reads attachmentFailed from the flag, never from the reason's words.
+    [Fact]
+    public async Task A_Codex_handoff_with_attachments_is_refused_as_an_attachment_failure()
+    {
+        console.Rows = CodexIdle();
+        var result = await Replier().ReplyAsync(new ReplyRequest
+        {
+            Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "see", StillCurrent = () => true, HandoffText = () => "see",
+            Attachments = [new AttachmentRef { Id = Upload(Png(100)) }],
+        }, Peer);
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.True(result.AttachmentFailed);
+        Assert.Empty(console.Plans);
+    }
+
+    [Fact]
+    public async Task A_claim_failure_is_an_attachment_failure()
+    {
+        console.Rows = CodexIdle();
+
+        var result = await ReplyAsync(CodexId, "read this", Upload("# plan\n"u8.ToArray(), "plan.md"));
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.True(result.AttachmentFailed);
+    }
+
+    [Fact]
+    public async Task A_staging_failure_is_an_attachment_failure()
+    {
+        console.Rows = ClaudeIdle();
+        store.Dispose();
+        store = new AttachmentStore(new AttachmentOptions { StagingRoot = Path.Combine(f.Root, "pro file", "attachments") }, sweep: false);
+
+        var result = await ReplyAsync(ClaudeId, "see", Upload(Png(100)));
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.True(result.AttachmentFailed);
+        Assert.Empty(console.Plans);
+    }
+
+    [Fact]
+    public async Task A_refusal_unrelated_to_attachments_is_not_an_attachment_failure()
+    {
+        console.Rows = CodexIdle();
+        var result = await Replier().ReplyAsync(new ReplyRequest
+        { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "next turn", QueueSubmit = true }, Peer);
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.False(result.AttachmentFailed);
+    }
+
     // ---- helpers ----
 
     string Upload(byte[] bytes, string name = "shot.png", bool direct = false)
