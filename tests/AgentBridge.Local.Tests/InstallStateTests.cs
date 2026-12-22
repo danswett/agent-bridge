@@ -296,11 +296,17 @@ public sealed class InstallStateTests : IDisposable
     }
 
     // #8828: a power cut while the generation is kept in the lock tears that write, as it may, anywhere. Whatever the
-    // lock is left holding, a record rebuilt after damage still carries on above the generation kept before the cut.
-    [Fact]
-    public void A_torn_write_of_the_kept_generation_never_lets_it_go_back()
+    // lock is left holding, a record rebuilt after damage still carries on above the generation kept before the cut:
+    // with one slot filled the write goes into the empty one, and with both filled it goes over the older, never the
+    // slot holding the generation kept last.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_torn_write_of_the_kept_generation_never_lets_it_go_back(bool bothSlotsFilled)
     {
-        var kept = Written(null, new InstallState(V1) with { Generation = 19 });
+        var kept = Written(null, new InstallState(V1) with { Generation = bothSlotsFilled ? 18 : 19 });
+        if (bothSlotsFilled) { kept = Written(kept, kept with { Previous = V3 }); }
+        Assert.Equal(19, kept.Generation);
         var before = System.IO.File.ReadAllBytes(File(".state.lock"));
         Written(kept, kept with { Pending = V2 });
         var after = System.IO.File.ReadAllBytes(File(".state.lock"));
