@@ -76,6 +76,7 @@ size_cap:
     - { pr: 8529, head: dd0d101c7a248ebe0f26996922299be99c0dda1b, reason: "Chief S55 m4431 Dec 21 size grant for the exact head: 613 WHOLE, exact head only, void on growth" }
     - { pr: 8041, head: 998de37398af30d3de85973396582bca91824e91, reason: "Chief S55 m4431 Dec 21 size grant for the exact head: 859 WHOLE, exact head only, void on growth" }
     - { pr: 7279, head: ac71c4a67793a0c21ddec090723e2d6b4f8c80bc, reason: "Chief S55 m4431 Dec 21 size grant for the exact head: 1060 WHOLE, exact head only, void on growth" }
+    - { pr: 8469, head: 262fbb6cb06c89dd2047aacdb2493ea150067cb1, reason: "QL R11b Dec 22 size grant for the exact head: 895 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8259, head: 8827c7054b25cabfa22a3aabe2b069a8f29ba20c, reason: "QL R11b Dec 22 size grant for the exact head: 505 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8306, head: 5c6dcedc774b77fe4dc6a6a0049eeaecdd635924, reason: "QL R11b Dec 22 size grant for the exact head: 595 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8730, head: 6cb48eac20841be242a031248826780f79915bf8, reason: "QL R11b Dec 22 size grant for the exact head: 475 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
