@@ -85,12 +85,12 @@ public class ResolveBotThreadsTests
         new { id, path = "file.cs", isResolved = resolved, comments = new { nodes = comments, pageInfo = new { hasNextPage = more } } };
 
     static (int Code, string Text, List<string[]> Calls) Execute(object[] threads, object[]? statuses = null, bool apply = false, bool paginate = false,
-        Func<string[], string?>? answer = null, List<string[]>? requests = null)
+        Func<string[], string?>? answer = null, List<string[]>? requests = null, string rule = Good)
     {
         var folder = Directory.CreateTempSubdirectory().FullName;
         try
         {
-            var rule = Path.Combine(folder, "rule.yml"); File.WriteAllText(rule, Good);
+            var ruleFile = Path.Combine(folder, "rule.yml"); File.WriteAllText(ruleFile, rule);
             using var output = new StringWriter { NewLine = "\n" }; var calls = requests ?? [];
             string Gh(string[] args)
             {
@@ -123,7 +123,7 @@ public class ResolveBotThreadsTests
                     }
                 });
             }
-            var code = ResolveBotThreadsCommand.Run(["--pr", "1", "--rule-file", rule, .. apply ? new[] { "--apply" } : []], output, Gh);
+            var code = ResolveBotThreadsCommand.Run(["--pr", "1", "--rule-file", ruleFile, .. apply ? new[] { "--apply" } : []], output, Gh);
             return (code, output.ToString(), calls);
         }
         finally { Directory.Delete(folder, true); }
@@ -179,6 +179,17 @@ public class ResolveBotThreadsTests
             Status("independent-review-2", "success", "CLAUDE-sonnet")]).Code);
     }
 
+    [Theory]
+    [InlineData("slipgates-reviewers[bot]", 0)]
+    [InlineData("slipgates-reviewers", 0)]
+    [InlineData("other[bot]", 1)]
+    public void A_reviewer_App_receipt_counts_under_its_listed_poster_name(string app, int code)
+    {
+        var rule = Good.Replace("[danswett]", "[danswett, slipgates-reviewers]", StringComparison.Ordinal);
+        var result = Execute([], [Status("independent-review", "success", "gpt-6.1-sol", app),
+            Status("independent-review-2", "success", "claude-sonnet-5.5", app)], rule: rule);
+        Assert.Equal(code, result.Code);
+    }
     [Fact]
     public void Apply_paginates_threads_and_never_retries_a_failed_mutation()
     {
