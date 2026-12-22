@@ -600,6 +600,31 @@ test('bootstrap overflow releases pending changes, cancels retries on disconnect
   assert.equal(r.watched, 1);
 });
 
+// A first create's reply may still be on its way: roaming's sign-out waits for it before taking
+// the key, so the relay stays open until then (#8195 review).
+test('sign-out keeps the relay open until order roaming has signed out', async () => {
+  const calls = [];
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  const elements = { signout: {}, feedback: {} };
+  const source = readFileSync(new URL('../../js/main.js', import.meta.url), 'utf8');
+  const handler = source.match(/\$\('signout'\)\.onclick = async \(\) => \{[\s\S]*?\n  \};/)[0];
+  vm.runInNewContext(`let earlyLink, followLink;\n${handler}`, {
+    $: (id) => elements[id], connection: { stop: () => calls.push('stop') }, sentImages: { clear: async () => {} }, setLinked() {},
+    hosts: { forget() {} }, fleet: { clear() {} }, page: { clear() {} },
+    reading: { stop() {} }, feedbackDialog: { open: false },
+    roaming: { signedOut: () => { calls.push('roaming'); return pending.then(() => { calls.push('roamed'); }); } },
+    accountStore: { clear: async () => {} },
+    notices: { forget: async () => {} }, dropKeptUsage: async () => {}, setTimeout() {},
+    location: { pathname: '/', replace() {} },
+  });
+  const signingOut = elements.signout.onclick();
+  await flush();
+  assert.deepEqual(calls, ['roaming']);
+  finish(); await signingOut;
+  assert.deepEqual(calls, ['roaming', 'roamed', 'stop']);
+});
+
 for (const frame of ['baseline', 'change']) {
   test(`sign-out rejects a late registry ${frame} while account cleanup is pending`, async (t) => {
     const { conn, relays } = connected();
