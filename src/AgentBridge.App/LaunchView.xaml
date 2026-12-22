@@ -176,6 +176,11 @@
                                 ItemsSource="{x:Bind ViewModel.Profiles, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Profile, Mode=OneWay}"
                                 SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowProfile), Mode=OneWay}" />
                             <ComboBox
+                                Tag="account" Header="Account" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchAccount"
+                                ItemTemplate="{StaticResource ChoiceTemplate}"
+                                ItemsSource="{x:Bind ViewModel.Accounts, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Account, Mode=OneWay}"
+                                SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowAccount), Mode=OneWay}" />
+                            <ComboBox
                                 Tag="model" Header="Model" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchModel"
                                 ItemTemplate="{StaticResource ChoiceTemplate}"
                                 ItemsSource="{x:Bind ViewModel.Models, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Model, Mode=OneWay}"

@@ -2,7 +2,7 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core;
 
-// The short form's More options (ui.md 6.15 rule 1, #7719): one disclosure for Resume, Profile, Model, Effort, Context, Permissions,
+// The short form's More options (ui.md 6.15 rule 1, #7719): one disclosure for Resume, Profile, Account, Model, Effort, Context, Permissions,
 // Headless, May start agents and Role, closed the first time and remembered open or closed for every machine (the app's preferences).
 // While it is closed, a choice in it that differs from the machine's default for the agent is named on one line beside it.
 public sealed partial class LaunchViewModel
@@ -11,7 +11,7 @@ public sealed partial class LaunchViewModel
     internal const int SummaryRoom = 80;
     static readonly HashSet<string> SummaryInputs =
     [
-        nameof(Resume), nameof(Profile), nameof(Model), nameof(Effort), nameof(Context), nameof(Permissions), nameof(Headless),
+        nameof(Resume), nameof(Profile), nameof(Account), nameof(Model), nameof(Effort), nameof(Context), nameof(Permissions), nameof(Headless),
         nameof(ShowHeadless), nameof(MayStartAgents), nameof(ShowMayStartAgents), nameof(CoordinatorRole), nameof(ShowForm),
     ];
 
@@ -53,6 +53,7 @@ public sealed partial class LaunchViewModel
         if (Resumed is { } r) { list.Add($"Resume: {r.Title}"); }
         else if (Brought is { } b) { list.Add($"Bring over: {b.Session.Title}"); }
         if (ShowProfile && profile is { } p && p.Value != (a?.Defaults?.Profile ?? AgentDefault)) { list.Add($"Profile {p.Label}"); }
+        if (ShowAccount && account is { Value.Length: > 0 } ac) { list.Add($"Account {ac.Label}"); }
         if (ShowModel && model is { } m && m.Value != (a?.Defaults?.Model ?? AgentDefault)) { list.Add($"Model {m.Label}"); }
         if (ShowEffort && effort is { } e && e.Value != (a?.Defaults?.Effort ?? AgentDefault)) { list.Add($"Effort {e.Label}"); }
         if (ShowContext && context is { } c && c.Value != (a?.Defaults?.Context ?? AgentDefault)) { list.Add($"Context {c.Label}"); }
