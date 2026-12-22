@@ -164,6 +164,19 @@ public sealed class CiClusterPrsTests
         Assert.DoesNotContain(f.Calls, c => c[1].Contains("/runs/200/", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData("https://github.com/o/r/actions/runs/9999999999999999999/job/2000")]
+    [InlineData("https://github.com/o/r/actions/runs/200/job/9999999999999999999")]
+    public void A_check_whose_run_or_job_id_overflows_is_ignored_and_the_scan_goes_on(string url)
+    {
+        var f = new CiClusterFixture();
+        object Check(string u) => new { __typename = "CheckRun", name = "product (ubuntu-latest, 1/4)", conclusion = "FAILURE", completedAt = Now.AddHours(-1).ToString("O"), detailsUrl = u };
+        f.Shard(3, ["T.X"]);
+        f.Prs(f.Failed(1, ["T.X"]), Pr(2, [Check(url)]), Pr(3, [Check("https://github.com/o/r/actions/runs/300/job/3000")]));
+        var (clusters, _) = f.Clusters();
+        Assert.Equal([1, 3], Assert.Single(clusters).Failures.Select(x => x.Pr));
+    }
+
     [Fact]
     public void A_downloaded_zip_the_caller_refuses_is_warned_about_and_unread()
     {
