@@ -165,6 +165,13 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         if (!running && install.PairIn(previous) is not null) { running = true; }
         // And a root alias that came up meanwhile (a person's, or the launcher restarting) is not started a second time.
         if (!running && install.RootAliasMayRun(control)) { return false; }
+        // Nor while the recorded old launcher still runs (a legacy switch timed out after its host exited, before that
+        // launcher saw the stop): cleared, the marker would let it restart its host beside the root alias's pair (Hvexy).
+        if (!running && (alive ?? WriterIntent.Alive)(record.OldPair.LauncherPid, record.OldPair.LauncherStarted))
+        {
+            Log("switch recovery: the old launcher still runs; the previous pair is not started yet");
+            return false;
+        }
         var marker = Path.Combine(profileFolder, HostLauncherContract.StopMarker);
         // This switch's own marker is cleared even when the previous pair already runs (a legacy pair that outlived the
         // switch's deadline): left standing it would stop that launcher's restarts and refuse the next switch.
