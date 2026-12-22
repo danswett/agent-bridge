@@ -25,6 +25,8 @@ public sealed class RoleSeatLaunchHook
 
     // The relay refuses a claim "not-allowed" until this host's published registry carries the session, so that is retried.
     public static readonly TimeSpan RetryEvery = TimeSpan.FromSeconds(5);
+    // The longest wait between retries of a claim that has not settled after Attempts.
+    public static readonly TimeSpan SettleMax = TimeSpan.FromMinutes(5);
     const int Attempts = 12;
     readonly Func<TimeSpan, Task> delay;
     // How often a seated session's exact process (pid and start time) is checked for its end.
@@ -155,16 +157,23 @@ public sealed class RoleSeatLaunchHook
         bool Record(int epoch) => records!.Put(new(role, kind, session, activation, device!, epoch, bound!.Id, bound.StartedAt!.Value, at!));
         if (Persisting && (at is null || bound is not { StartedAt: not null } || !Record(0)))
         { log($"role seat: role={role} session={who} not claimed (its process could not be recorded); the session runs unseated"); return; }
+        // #8634: a restored claim, or one still uncertain after Attempts (the relay down at startup) whose exact process is recorded,
+        // keeps being retried while that process runs, backing off past Attempts (RetryEvery doubled, at most SettleMax); never once
+        // it has ended, so a late claim cannot outlive its session's end.
+        bool Settling() => restoring || uncertain && Persisting && processEnded is not null;
         var (error, epoch) = await Attempt();
-        for (var attempt = 1; Retried(error) && (attempt < Attempts || restoring); attempt++)
+        var (wait, late) = (RetryEvery, false);
+        for (var attempt = 1; Retried(error) && (attempt < Attempts || Settling()); attempt++)
         {
             ct.ThrowIfCancellationRequested();
-            await delay(RetryEvery);
-            if (restoring && await ProbeAsync(bound!, role, who, ct))
-            { log($"role seat: role={role} session={who} process ended while restoring"); await EndWhenExitedAsync(role, session, activation, who, bound, at); return; }
+            if (attempt >= Attempts) { wait = wait * 2 < SettleMax ? wait * 2 : SettleMax; }
+            await delay(wait);
+            if ((restoring || attempt >= Attempts) && await ProbeAsync(bound!, role, who, ct))
+            { log($"role seat: role={role} session={who} process ended {(restoring ? "while restoring" : "before the claim settled")}"); await EndWhenExitedAsync(role, session, activation, who, bound, at); return; }
             (error, epoch) = await Attempt();
+            late = attempt >= Attempts;
         }
-        log(error is null ? $"role seat: role={role} session={who} claimed epoch={epoch}"
+        log(error is null ? $"role seat: role={role} session={who} claimed epoch={epoch}{(late ? " (settled late)" : "")}"
             : $"role seat: role={role} session={who} not claimed ({error}); the session runs unseated");
         if (error == "moved") { return; }
         // #8628 D14: quiesced for a handoff, the binding is pending at the relay and its holder's end is still the stop proof, so the
