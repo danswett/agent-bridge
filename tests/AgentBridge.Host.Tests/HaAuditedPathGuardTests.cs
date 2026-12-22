@@ -8,8 +8,8 @@ public sealed class HaAuditedPathGuardTests
     static readonly (string What, Regex Pattern)[] Forbidden =
     [
         ("a plain AnswerAsync", new(@"\.AnswerAsync\(")),
-        ("a stop that is not StopAudit.StopAsync", new(@"(?<!StopAudit)\.StopAsync\(")),
-        ("a launch that is not GateLaunchAudit.LaunchAsync", new(@"(?<!GateLaunchAudit)\.LaunchAsync\(")),
+        ("any stop, StopAudit.StopAsync included", new(@"\.StopAsync\(")),
+        ("any launch, GateLaunchAudit.LaunchAsync included", new(@"\.LaunchAsync\(")),
         ("another launch entry", new(@"\b(?:LaunchGateAsync|LaunchFleetAsync|LaunchAuditedAsync)\b")),
         ("a SessionService start", new(@"\bSessionService\s*\.\s*Start|\bnew\s+SessionService\b")),
     ];
@@ -54,6 +54,8 @@ public sealed class HaAuditedPathGuardTests
     [InlineData("return launcher.LaunchGateAsync(request, peer, prepare, ct);")]
     [InlineData("var s = new SessionService(source, machine);")]
     [InlineData("SessionService.StartSomething();")]
+    [InlineData("return StopAudit.StopAsync(stops, request, ct);")]
+    [InlineData("return GateLaunchAudit.LaunchAsync(launcher, request, ct);")]
     public void A_planted_direct_call_in_HaRunning_turns_the_guard_red(string planted)
     {
         var real = File.ReadAllText(Path.Combine(SourceRoot(), "AgentBridge.Host", "HaRunning.cs"));
