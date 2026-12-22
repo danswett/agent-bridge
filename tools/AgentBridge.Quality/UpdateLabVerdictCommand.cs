@@ -24,6 +24,7 @@ internal static class UpdateLabVerdictCommand
         var mode = options["mode"];
         _ = UpdateLabVerdict.ExitCode(UpdateLabVerdict.Pass, mode);
         var limit = UpdateLabProbe.Number(options, "limit-ms", (int)UpdateLabVerdict.LimitMs);
+        RejectAliases(options);
         var result = Judge(options["run"], options["samples"], limit, out var record);
         var headline = UpdateLabVerdict.Headline(result.Verdict, mode);
         File.WriteAllText(options["out"], JsonSerializer.Serialize(new
@@ -35,6 +36,18 @@ internal static class UpdateLabVerdictCommand
         output.Write(summary);
         if (options.TryGetValue("summary", out var path)) File.AppendAllText(path, summary);
         return UpdateLabVerdict.ExitCode(result.Verdict, mode);
+    }
+
+    // Each output is its own file: --out and --summary never name each other or either receipt read.
+    internal static void RejectAliases(Dictionary<string, string> options)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var named = new[] { "out", "summary", "run", "samples" }
+            .Where(options.ContainsKey).Select(name => (name, path: Path.GetFullPath(options[name]))).ToList();
+        for (var i = 0; i < named.Count && named[i].name is "out" or "summary"; i++)
+            for (var j = i + 1; j < named.Count; j++)
+                if (string.Equals(named[i].path, named[j].path, comparison))
+                    throw new ArgumentException($"--{named[i].name} and --{named[j].name} name the same file.");
     }
 
     static UpdateLabResult Judge(string runFile, string samplesFile, long limit, out JsonElement? record)

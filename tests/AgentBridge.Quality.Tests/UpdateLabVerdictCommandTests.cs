@@ -17,6 +17,9 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
     [InlineData("mode must be record or gate, not 'off'.", "--run", "r", "--samples", "s", "--mode", "off", "--out", "o")]
     [InlineData("--limit-ms must be a whole number above zero.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--limit-ms", "0")]
     [InlineData("--limit-ms must be a whole number above zero.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--limit-ms", "-5")]
+    [InlineData("--out and --summary name the same file.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--summary", "o")]
+    [InlineData("--out and --run name the same file.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "r")]
+    [InlineData("--summary and --samples name the same file.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--summary", "s")]
     public void Arguments_are_refused_before_anything_is_read_or_written(string expected, params string[] args)
     {
         // Were a bad value ever let through, whatever it wrote would land in the scratch folder.
