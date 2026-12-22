@@ -215,6 +215,32 @@ public class TranscriptFileSizeTests
         Assert.Equal(bytes[^tracker.TranscriptAnchor!.Length..], tracker.TranscriptAnchor);
     }
 
+    // #8458 Hp5Kx: a malformed line after a dated Idle may have been a turn start, a tool or a question: no consumed length (no recovery
+    // reading) until a later event moves the status with its own time.
+    [Fact]
+    public void A_malformed_line_after_a_dated_idle_gives_no_reading_until_a_later_event_dates_the_status()
+    {
+        using var f = new Fixture();
+        const string id = "6a6a6a6a-6a6a-46a6-86a6-6a6a6a6a6a6a";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        Assert.Equal(SessionStatus.Idle, tracker.Update(discovered).Status);
+        Assert.NotNull(tracker.TranscriptConsumed);
+        Fixture.Append(path, "{\"type\":\"assistant.turn_start\",\"data\":{");
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(SessionStatus.Idle, tracker.Update(discovered).Status);
+        Assert.True(tracker.TranscriptComplete);
+        Assert.Null(tracker.TranscriptConsumed);
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        tracker.Update(discovered);
+        Assert.Null(tracker.TranscriptConsumed);
+        Fixture.Append(path, Copilot.TurnStart(5));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal((SessionStatus.Working, new FileInfo(path).Length), (tracker.Update(discovered).Status, tracker.TranscriptConsumed));
+    }
+
     // Q8's P1 at dfb20a52, again on #8458's threads: a metadata event (session.start, session.resume) changes no status, so the default Idle it
     // dates is not the runtime's own idle. A cold start or a reset transcript that holds only metadata gives no consumed length.
     [Theory]
