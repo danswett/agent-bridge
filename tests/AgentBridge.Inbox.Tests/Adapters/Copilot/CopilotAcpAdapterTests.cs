@@ -1970,6 +1970,42 @@ public sealed class CopilotAcpAdapterTests
         finally { Directory.Delete(folder, true); }
     }
 
+    // #8316 review: a cut reasoning part leaves the response whole, so the saved answer must equal the replayed one ("NOT OK" holding "OK" is
+    // still a different turn).
+    [Fact]
+    public void A_cut_reasoning_part_still_needs_the_same_answer()
+    {
+        var folder = Folder();
+        try
+        {
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            var thought = new string('t', AgentBridge.Protocol.HistoryLimits.Reasoning + 1);
+            var kept = new KeeperTranscript(folder);
+            foreach (var (prompt, answer) in new[] { ("p0", "a"), ("p1", "b"), ("x", "OK") })
+            {
+                kept.Begin(AgentBridge.Protocol.TurnKind.User, prompt);
+                if (prompt == "x") { kept.Apply(Update("agent_thought_chunk", thought)); }
+                kept.Apply(Update("agent_message_chunk", answer));
+                kept.End("sess_1");
+            }
+            kept.Flush();
+            var before = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.True(before[^1].Parts[0].Truncated);
+            var resumed = new KeeperTranscript(folder);
+            resumed.BeginReplay();
+            resumed.ApplyReplay(Update("user_message_chunk", "x"));
+            resumed.ApplyReplay(Update("agent_thought_chunk", thought));
+            resumed.ApplyReplay(Update("agent_message_chunk", "NOT OK"));
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            var after = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.Equal<string>(["p0:a", "p1:b", "x:OK", "x:NOT OK"], after.Select(t => t.Prompt!.Text + ":" + t.Parts[^1].Text));
+            Assert.Equal(before.Select(t => t.Id), after.Take(3).Select(t => t.Id));
+            Assert.Equal(AgentBridge.Protocol.UserMessageFrom.Other, after[^1].Prompt!.From);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     // #8316 review: a tool-only turn says nothing, so its prompt alone never identifies it: a replayed one calling another tool is a different turn.
     [Fact]
     public void A_replayed_tool_only_turn_with_other_tools_is_a_different_turn()
