@@ -20,7 +20,11 @@ public sealed record HostSeen(string Profile, int Pid, long Started, string? Ver
 // Pointer is what active-slot.json names (InstallStateFile.PointerNames), PointerLooked whether it was looked at.
 public sealed record Observed(StateRead Read, InstallState? State, InstallState? Adoptable, IReadOnlyList<FolderSeen> Folders,
     IReadOnlyList<string> Profiles, IReadOnlyList<HostSeen> Hosts, VersionRef? Offered, DateTimeOffset Now,
-    InstallState? Pointer = null, bool PointerLooked = false);
+    InstallState? Pointer = null, bool PointerLooked = false)
+{
+    // What the installation is and what it was left in (#8413); null when not taken. Nothing below reads it yet (B2 does).
+    public InstallCensus? Census { get; init; }
+}
 
 public abstract record Step
 {
