@@ -377,7 +377,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public readonly List<string> Resumed = [];
         public readonly System.Collections.Concurrent.ConcurrentQueue<string> GivenUp = new();
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
-        public IReadOnlyList<HeadlessSuspended> Suspended() => [suspended];
+        public IReadOnlyList<HeadlessSuspended> Suspended() => [suspended, .. Also];
+        public HeadlessSuspended[] Also = [];
         // Runs inside the nonce update, before its holder read (a console taking the session during the store wait).
         public Action? DuringUpdate;
         public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
@@ -444,6 +445,29 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal(how.StartsWith("session") ? "scope" : how.StartsWith("workspace") ? "workspace" : how.StartsWith("agent-ha-bridge") ? "agent-ha-bridge"
             : how.StartsWith("agent launch") ? LaunchService.KillSwitchCode : "headless-unavailable", Assert.Single(suspending.GivenUp));
         Assert.False(await Dropped(path, key));
+    }
+
+    // #8257 review (HwXlj): an unfinished adoption whose policy read throws stops only its own resume; the pass goes on to the next row.
+    [Fact]
+    public async Task An_unfinished_adoption_whose_policy_read_throws_does_not_stop_the_next_rows_resume()
+    {
+        const string Throwing = "2f3a4b5c-6d7e-4f8a-9b0c-1d2e3f4a5b6c";
+        const string Bound = "3a4b5c6d-7e8f-4a9b-8c0d-2e3f4a5b6c7d";
+        Resumable(Throwing, app, "suspended headless");
+        Resumable(Bound, app, "suspended headless");
+        var key = Guid.NewGuid();
+        new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { })
+            .Preparing(key, "", "fleet", headless: true, resumes: Throwing, agentOrigin: true);
+        var suspending = new Suspending(new HeadlessSuspended(key, Throwing, app, null, true, 0))
+        { Also = [new HeadlessSuspended(Guid.NewGuid(), Bound, app, null, true, 0)] };
+        var launcher = Launcher(Config(), headless: suspending,
+            agentExcludedSession: s => s == Throwing ? throw new IOException("exclusions unreadable") : false);
+
+        launcher.ResumeSuspended(CancellationToken.None);
+        for (var i = 0; i < 200 && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+
+        Assert.Equal(Bound, Assert.Single(suspending.Resumed));
+        Assert.Empty(suspending.GivenUp);
     }
 
     // #8257 review: an update's bound keeper is not a new launch: it resumes while agent-ha-bridge runs or agent launch is off.
