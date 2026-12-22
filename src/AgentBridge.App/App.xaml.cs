@@ -12,6 +12,18 @@ namespace AgentBridge.App;
 public partial class App : Application
 {
     public static int ExitCode { get; private set; }
+    // The app Main starts once this one has closed and let go of its lock: an app that did not confirm the handover (one from before #8955), or null.
+    public static string? RestartWith { get; private set; }
+    // Slots off (#8860, #8945 d): the app from current is started while this one can still say why it did not; it waits for this one's lock.
+    string? MoveOnto(string exe, DispatcherQueue queue)
+    {
+        if (quitting) { return "it is already closing"; }
+        bool CloseThen(string? restart) => queue.TryEnqueueGuarded(() => { RestartWith = restart; AppLog.Write($"slots off: restart{(restart is null ? "ed" : "ing")} from {exe}"); Quit(); });
+        var why = AppHandover.Start(exe, options.Profile, s => AppHandover.StartConfirmed(s, options.Profile),
+            () => CloseThen(null), () => CloseThen(exe));
+        if (why is not null) { AppLog.Write($"slots off: {exe} not restarted: {why}"); }
+        return why;
+    }
 
     readonly AppOptions options;
     // The UI thread's watchdog (#2869, a hang takes one minidump): the real app only, never the self-test or the demo.
@@ -24,7 +36,6 @@ public partial class App : Application
     DispatcherTimer? timer;
     static readonly TimeSpan MinDueWait = TimeSpan.FromMilliseconds(50);
     ResumeNotifier? dueResume;
-    DispatcherTimer? updateTimer;
     AutoUpdater? autoUpdater;
     UpdateReporter? updateReporter;
     HostConnection? connection;
@@ -145,7 +156,7 @@ public partial class App : Application
         // does is what the account's other devices are told (#51).
         var updater = new ObservedUpdater(new VelopackUpdater(() => prefs.Prereleases, ui, options.Profile, manager.Layout.ProfileFolder, AppLog.Write));
         IAppAtSignIn atSignIn = installed ? new RunKey(Paths.Exe) : new NoRunKey();
-        var settings = new SettingsViewModel(connection, manager, updater, atSignIn, Prefs, SavePrefs, version, HostDefaults.Relay, relayEditable: !installed) { LogTo = AppLog.Write, OpenGuideAtFirstLaunch = installed && !options.Demo && options.SelfTest is null && !options.Background && !options.ToastActivated };
+        var settings = new SettingsViewModel(connection, manager, updater, atSignIn, Prefs, SavePrefs, version, HostDefaults.Relay, relayEditable: !installed) { LogTo = AppLog.Write, MoveApp = installed ? exe => MoveOnto(exe, queue) : null, OpenGuideAtFirstLaunch = installed && !options.Demo && options.SelfTest is null && !options.Background && !options.ToastActivated };
 
         Action? setUp = null;
         if (installed)
@@ -385,13 +396,19 @@ public partial class App : Application
         tick.Tick += UiCallbacks.TimerTicks((_, _) =>
         {
             tick.Stop();
-            main.Tick();
-            window.TryShowRecovery();
-            Arm();
+            // Re-armed whatever the tick throws: the guard swallows it, and a stopped timer would stay stopped.
+            try
+            {
+                main.Tick();
+                window.TryShowRecovery();
+            }
+            finally { Arm(); }
         });
         main.DueChanged += Arm;
         // Back from sleep the timer's wait has not counted the time away: what fell due meanwhile goes now.
         dueResume = new ResumeNotifier(() => queue.TryEnqueueGuarded(Arm));
+        // A due time is on the wall clock and the timer's wait is not: set forward, what is now due goes now.
+        tray.ClockChanged += () => queue.TryEnqueueGuarded(Arm);
         window.OnScreenChanged += shown => main.OnScreen = shown;
         main.OnScreen = window.IsOpen;
         Arm();
@@ -470,9 +487,7 @@ public partial class App : Application
             // When an update is ready, changed in Settings, is acted on and said to the devices at once.
             var updates = autoUpdater;
             settings.PreferencesChanged += () => _ = updates.TickAsync();
-            updateTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
-            updateTimer.Tick += UiCallbacks.TimerTicks((_, _) => _ = autoUpdater.TickAsync());
-            updateTimer.Start();
+            autoUpdater.StartClock();
             _ = autoUpdater.TickAsync();
         }
         // What this machine's updater is doing, for the account's other devices to see, and their
@@ -662,7 +677,7 @@ public partial class App : Application
         quitting = true;
         timer?.Stop();
         dueResume?.Dispose();
-        updateTimer?.Stop();
+        autoUpdater?.StopClock();
         // What was seen since the last tick's flush (SessionOrder.MarkSeen).
         main?.Order.Flush();
         window?.SavePlacement();

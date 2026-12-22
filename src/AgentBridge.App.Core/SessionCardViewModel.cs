@@ -70,6 +70,7 @@ public sealed partial class SessionCardViewModel : Observable
     ReplyViewModel? reply;
     EndSessionViewModel? end;
     SessionWindowViewModel? window;
+    ClearInputViewModel? clearInput;
     FleetNameViewModel? fleetName;
     string? orphanText;
     string? orphanNote;
@@ -207,11 +208,13 @@ public sealed partial class SessionCardViewModel : Observable
     {
         get
         {
-            if (!ReferenceEquals(rulesFor, session)) { rules = StatusRules.For(session); rulesFor = session; }
+            var current = ctx.Current();
+            if (!ReferenceEquals(rulesFor, session) || rulesCurrent != current) { rules = StatusRules.For(session, current); rulesFor = session; rulesCurrent = current; }
             return rules!;
         }
     }
     Session? rulesFor;
+    bool rulesCurrent;
     StatusLine? rules;
 
     StatusLine? MovingLine => move is { IsMoving: true } m ? new StatusLine(StatusRules.Moving, StatusGlyph.Working, "working", [m.RowText], StatusTone.Plain, false) : null;
@@ -410,6 +413,7 @@ public sealed partial class SessionCardViewModel : Observable
     public ReplyViewModel? Reply { get => reply; private set => Set(ref reply, value); }
     public EndSessionViewModel? End { get => end; private set => Set(ref end, value); }
     public SessionWindowViewModel? Window { get => window; private set => Set(ref window, value); }
+    public ClearInputViewModel? ClearInput { get => clearInput; private set => Set(ref clearInput, value); }
     public FleetNameViewModel? FleetName { get => fleetName; private set => Set(ref fleetName, value); }
 
     // An answer typed for a question that changed or went before it was sent: kept, not lost.
@@ -566,6 +570,7 @@ public sealed partial class SessionCardViewModel : Observable
         reply?.Refresh();
         end?.Refresh();
         window?.Refresh();
+        clearInput?.Refresh();
         fleetName?.Refresh();
         RaiseAll();
     }
@@ -662,6 +667,15 @@ public sealed partial class SessionCardViewModel : Observable
         }
         else if (!windows && window is not null) { window.Dispose(); Window = null; }
         window?.Refresh();
+        var clears = caps.Contains(SessionInput.Capability) && session.Agent == AgentKind.Copilot;
+        if (clears && clearInput is null)
+        {
+            ClearInput = new(confirm => ctx.Host is { } host ? host.CallAsync(SessionInput.Clear, new { id = session.Id, confirm }, TimeSpan.FromSeconds(15))
+                : Task.FromException<System.Text.Json.JsonElement>(new IOException("the machine is not connected")),
+                () => ctx.Current() && ctx.SnapshotCurrent() && ctx.Host?.State == LinkState.Connected, ctx.MachineName);
+        }
+        else if (!clears && clearInput is not null) { clearInput.Dispose(); ClearInput = null; }
+        clearInput?.Refresh();
         var enrollment = LocalPersonEligibility.CanEnroll(ctx.EnrollmentOrigin, session.Agent, EnrollmentCaller.App, readOnly: false);
         if (enrollment && fleetName is null && ctx.Host is { } localHost)
         {
@@ -821,6 +835,7 @@ public sealed partial class SessionCardViewModel : Observable
         reply?.Detach();
         end?.Dispose();
         window?.Dispose();
+        clearInput?.Dispose();
         fleetName?.Dispose();
         receipt?.Dispose();
         EndClosed();

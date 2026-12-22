@@ -698,9 +698,14 @@ public sealed partial class MainViewModel : Observable
         {
             if (onScreen == value) { return; }
             onScreen = value;
-            if (value) { CatchUp(); }
-            else { Order.Flush(); }
-            DueChanged?.Invoke();
+            // The timer is re-armed even if catching up throws: idle off screen it was stopped, and on
+            // screen nothing else would start it again.
+            try
+            {
+                if (value) { CatchUp(); }
+                else { Order.Flush(); }
+            }
+            finally { DueChanged?.Invoke(); }
         }
     }
 
