@@ -121,7 +121,8 @@ public sealed class QuestionInputFeedTests
 
         var sent = JsonSerializer.Serialize(result, ProtocolJson.Options);
         Assert.Equal(person, sent.Contains(Secret, StringComparison.Ordinal));
-        Assert.Equal(QuestionProtocol.Digest(result.Question!), result.Digest);
+        // The answer is checked against the question as held, Input included, so only the person's digest could ever match it.
+        Assert.Equal(person ? QuestionProtocol.Digest(source.GetUnbudgeted(Waiting().Id)!.Question!) : null, result.Digest);
     }
 
     // The person is asked after the history read, not before it: a pipe that becomes credentialed (agent.hello) while the

@@ -830,7 +830,7 @@ bytes; anything else is malformed). Result, one of:
 
 | Result | Meaning |
 |---|---|
-| `{ "question": {...}, "digest": "<hex>" }` | The whole question, never `truncated`, and the SHA-256 of its JSON without `answerAtMachine`. Send `digest` as `whole` with the answer |
+| `{ "question": {...}, "digest": "<hex>" }` | The whole question, never `truncated`, and the SHA-256 of its JSON without `answerAtMachine`. Send `digest` as `whole` with the answer. A reader that isn't the person gets a question that has an `input` without it, and then no `digest`: the answer is checked against the question with its `input`, so no digest of the stripped one could match |
 | `{ "outcome": "not-asking" }` | The session is gone or no longer asking that question |
 | `{ "outcome": "cut" }` | The agent's own question is too large to send whole; it stays answerable only at the machine |
 | `{ "outcome": "too-large", "bytes": n, "maxBytes": m }` | The whole question is `n` bytes, over the `m` a response can carry. Never cut silently |
