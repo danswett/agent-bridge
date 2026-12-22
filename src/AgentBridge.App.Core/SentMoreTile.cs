@@ -31,4 +31,13 @@ public sealed class SentMoreTile(IEnumerable<Func<Task?>> behind)
     }
 
     bool Started(Task task) { started.Add(task); return true; }
+
+    // The shared box click (#8718): refused at once while an open waits, before its box is touched, so an unrelated box
+    // stays enabled and the waiting +N alone stays disabled; otherwise its box waits disabled while it opens.
+    public async Task<bool> ClickAsync(Func<int> shown, Action<bool> enable)
+    {
+        if (opening) { return false; }
+        enable(false);
+        return await OpenAsync(shown);
+    }
 }

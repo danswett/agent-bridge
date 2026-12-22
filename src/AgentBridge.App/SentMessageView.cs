@@ -341,8 +341,8 @@ public sealed partial class SentMessageView : StackPanel
                 try
                 {
                     var before = pictures.Count;
-                    button.IsEnabled = false;
-                    await tile.OpenAsync(() => pictures.Count);
+                    // Refused by the tile before this box is touched while an earlier open waits; that open enlarges (#8693, #8718).
+                    if (!await tile.ClickAsync(() => pictures.Count, enabled => button.IsEnabled = enabled)) { return; }
                     if (version != generation) { return; }
                     if (pictures.Count == 0)
                     {
