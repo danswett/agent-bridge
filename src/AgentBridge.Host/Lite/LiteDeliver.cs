@@ -117,8 +117,9 @@ public sealed class LiteDeliver(
         string? preview = null;
         if (string.IsNullOrEmpty(text) || text.Length > MaxChars || !body.BindsData(LiteAttachments.Bind(text, files)) || target.Length == 0 || !Guid.TryParseExact(body.Request, "D", out _)) { return Refused(LiteCodes.NotReplyTarget); }
         if (inboxTarget is not null) { return await InboxAsync(envelope, text, files, target, inboxTarget, InputOwnership!, InboxReply!, ct); }
-        // A typed session takes no files yet (slice S3): refused before anything is typed.
-        if (files.Count > 0) { return Refused(LiteAttachments.Unsupported); }
+        // S3: files go to a typed session directly, as a person's attached reply does (OwnerReplyQueue): the lane journals text only, so
+        // they never enter it. The replier claims them under the sender's principal, stages them and mentions each as @path.
+        var direct = files.Count > 0;
         var id = target;
         Session? session = null;
         var byNode = false;
@@ -128,10 +129,10 @@ public sealed class LiteDeliver(
             session = source.GetForDelivery(target);
             if (session is null && FromNodeId(target, out sawHold) is { } resolved) { id = resolved; byNode = true; session = source.GetForDelivery(id); }
         }
-        if (Lane is null) { Resolve(); }
+        if (Lane is null || direct) { Resolve(); }
         // A refused journal fails closed here, never to legacy typing.
-        var lane = Lane;
-        if (lane is null && Composition is { } composition && (session is null || SubmitGuard.Supports(session.Agent)))
+        var lane = direct ? null : Lane;
+        if (lane is null && !direct && Composition is { } composition && (session is null || SubmitGuard.Supports(session.Agent)))
         {
             var resolved = composition.Resolve();
             if (resolved.Status == LaneStatus.Stopped || resolved.Status == LaneStatus.Refused && !composition.Accepting)
@@ -179,6 +180,10 @@ public sealed class LiteDeliver(
         // switch (or no account) while the composer is read or the typing slot is awaited types nothing, here and at both replier fences.
         bool Signed() => account is null || account() == body.Account;
         if (!Signed()) { return Refused(LiteReceiver.NotSameAccount); }
+        // A request the lane already holds stays text: it never becomes an attachment send typed beside it, nor after a restart or with the
+        // lane off, while its journal still names it (Saved fails closed).
+        if (direct && ((Lane ?? Composition?.Built)?.BoundTarget(request, sender) is not null || Composition?.Saved(request) == true))
+        { return Refused(LiteAttachments.Unsupported); }
         if (lane is { } history)
         {
             // A known UUID's authenticated target is history, not renewed node routing.
@@ -195,6 +200,11 @@ public sealed class LiteDeliver(
         bool InboxNow() => InputOwnership is { } gateNow && InboxReply is not null && gateNow.InboxOwns(id);
         if (InboxNow()) { return Refused(LiteCodes.Busy); }
         if (session is null) { return Refused(UnresolvedCode(target, sawHold)); }
+        // Codex takes text only through the lane, and images only: no direct send with files.
+        if (direct && session.Agent == AgentKind.Codex) { return Refused(LiteAttachments.Unsupported); }
+        // #7670 review P1: Copilot's handoff does not take @path mentions, so its files go unfenced; a strict (ask) Copilot target is
+        // promised the guarded handoff (host-replies.md), so it refuses files rather than risk sending a draft typed partway.
+        if (direct && session.Agent == AgentKind.Copilot && EmptyOnly(id)) { return Refused(LiteAttachments.Unsupported); }
         if (priority.Priority == "urgent" && (lane is null || !SubmitGuard.Supports(session.Agent)))
         { return Refused("urgent-unavailable"); }
         var stillAllowed = targetFence?.Invoke(id);
@@ -203,7 +213,7 @@ public sealed class LiteDeliver(
         if (!allowed) { return Refused(LiteCodes.NotReplyTarget); }
         if (InboxNow()) { return Refused(LiteCodes.Busy); } // ownership moved to the inbox during the permission await
         // claudeBusyQueue (#3828): a working Claude is typed once and Claude Code queues it. Read once per send; a pending question still refuses.
-        var busyQueue = lane is null && session.Agent == AgentKind.Claude && BusyQueueOn();
+        var busyQueue = lane is null && !direct && session.Agent == AgentKind.Claude && BusyQueueOn();
         if (!SubmitGuard.Supports(session.Agent) || session.ProcessId is not { } pid ||
             lane is null && session.Agent == AgentKind.Codex)
         { return Refused(LiteCodes.NotReplyTarget); }
@@ -232,7 +242,10 @@ public sealed class LiteDeliver(
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
         var strict = EmptyOnly(id);
-        var emptyBox = busyQueue || strict;
+        // #7670 review: files to Claude go through the fenced handoff (its per-chunk read-back, screen checks and separately verified Enter,
+        // around the text and its @path mentions alike), so its box must be positively empty, as a strict target's is.
+        var claudeFiles = direct && session.Agent == AgentKind.Claude;
+        var emptyBox = busyQueue || strict || claudeFiles;
         var composer = await ComposerAsync(session, pid, busyQueue, emptyBox, ct);
         if (composer.Idle != true || composer.Empty != true)
         {
@@ -245,15 +258,19 @@ public sealed class LiteDeliver(
         // makes it ambiguous now, whatever it named a moment ago.
         if (source.GetForDelivery(id) is not { } now || now.ProcessId != pid || (byNode && FromNodeId(target) != id)) { return Refused(byNode && source.Held is not null ? LiteCodes.SessionResolutionIncomplete : LiteCodes.NoSuchSession); }
         if (!Ready(now, busyQueue)) { return Refused(LiteCodes.Busy, now.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
-        var handoff = session.Agent is AgentKind.Claude or AgentKind.Copilot && emptyBox && (!busyQueue || strict);
+        var handoff = (!direct || claudeFiles) && session.Agent is AgentKind.Claude or AgentKind.Copilot && emptyBox && (!busyQueue || strict);
         if (handoff) { safe = Escape(DeliveryEnvelope.NormalizeBody(text)); if (safe.Length == 0) { return Refused(LiteCodes.NotReplyTarget); } }
         // Busy-Claude queue (#3856): one relay message per session at a time. A held slot or a full store refuses before any key, with its own code
         // (never busy, which would allow the one HA fallback and so bypass the cap).
         var store = busyQueue ? BusyStore : null;
         var peer = Principal(body.Principal);
+        // #6061 item 4: a throw after this send claims the slot and before any key goes frees it at once, not after the 150 s record window.
+        // Every other exit has already settled, held or released the record, so only one still in flight with no key is touched.
+        using var unclaim = new Unclaim(store, body.Request, peer);
         if (store is not null)
         {
             var begin = store.TryBegin(body.Request, peer, id);
+            unclaim.Claimed = begin == BusyQueueStore.Begin.Started;
             var process = source.ProcessOf(id)?.StartedAt;
             var transcript = source.Files(id)?.Transcript;
             // A held slot is freed when Claude restarted since (its queue is gone, D2b-2c) or took the prompt after the report (D2b-2b1, #3856).
@@ -263,6 +280,7 @@ public sealed class LiteDeliver(
                 case BusyQueueStore.Begin.Held: return Refused(LiteCodes.QueueHeld);
                 case BusyQueueStore.Begin.Full: return Refused(LiteCodes.StatusFull);
             }
+            unclaim.Claimed = true;
             // The store forgets a host restart; the transcript does not (D2b-2c): a relay prompt enqueued since this Claude process started and not
             // taken still holds the slot. With no known process start, rows count from the last hour.
             if (begin == BusyQueueStore.Begin.Started && transcript is not null && ClaudeQueue.Unconsumed(transcript, process ?? time.GetUtcNow() - TimeSpan.FromHours(1)))
@@ -279,6 +297,7 @@ public sealed class LiteDeliver(
         var keysWent = false;
         var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = emptyBox, RequireSoftWrap = handoff,
             HandoffText = handoff ? () => safe : null,
+            Attachments = direct ? [.. files.Select(f => new AttachmentRef { Id = f.Id })] : null,
             StillCurrent = handoff || byNode || stillAllowed is not null || account is not null || InputOwnership is not null && InboxReply is not null
                 ? () => Signed() && (!byNode || FromNodeId(target) == id) && (stillAllowed?.Invoke() ?? true) && !InboxNow() : null,
             KeysGoing = () =>
@@ -322,6 +341,8 @@ public sealed class LiteDeliver(
             // Keys went but nothing was recorded: the sender is told unconfirmed (never delivered, never resent; docs/message-delivery.md, #3856).
             AnswerOutcome.Unconfirmed => new LiteDelivery(false, null) { Outcome = LiteKind.Unconfirmed },
             AnswerOutcome.Busy => Refused(LiteCodes.Busy, result.Refusal == ReplyRefusal.Asking ? LiteRefusalCause.Question : LiteRefusalCause.State),
+            // A file the replier could not claim, stage or mention: refused before any key, and its copy stays for a retry.
+            AnswerOutcome.Refused when direct && result.Reason?.Contains("attachment", StringComparison.Ordinal) == true => Refused($"{LiteAttachments.Failed}: {result.Reason}"),
             AnswerOutcome.Stale => Refused(Signed() ? (byNode && source.Held is not null ? LiteCodes.SessionResolutionIncomplete : LiteCodes.NoSuchSession) : LiteReceiver.NotSameAccount),
             _ => Refused(result.Refusal switch { ReplyRefusal.Asking or ReplyRefusal.Busy => LiteCodes.Busy, ReplyRefusal.ComposerUnverified or ReplyRefusal.Occupied => LiteCodes.ComposerNotEmpty, _ => LiteCodes.NotReplyTarget },
                 result.Refusal == ReplyRefusal.Asking ? LiteRefusalCause.Question : null),
@@ -564,6 +585,15 @@ public sealed class LiteDeliver(
     }
     static bool Ready(Session s, bool busyQueue) => s.Question is null && (s.Status == SessionStatus.Idle ||
         busyQueue && s.Status == SessionStatus.Working || SubmitGuard.BackgroundWaitCandidate(s));
+
+    sealed class Unclaim(BusyQueueStore? store, string request, string principal) : IDisposable
+    {
+        public bool Claimed;
+        public void Dispose()
+        {
+            if (Claimed) { store?.ReleaseIf(request, r => r.State == BusyQueueStore.InFlight && !r.Held, principal); }
+        }
+    }
 
     bool BusyQueueOn()
     {
