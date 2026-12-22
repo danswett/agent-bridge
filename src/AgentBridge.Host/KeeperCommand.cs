@@ -69,6 +69,7 @@ public static class KeeperCommand
         Task? linking = null;
         // A Claude session is named by its keeper, on Claude's command line, before Claude starts (ClaudePermissions.Arguments).
         var claudeSession = Guid.NewGuid().ToString("D");
+        KeeperSchedules? schedules = null;
         try
         {
             return await KeeperMain.RunAsync(launch, Environment.ProcessId.ToString(CultureInfo.InvariantCulture), Job.EnterSelf,
@@ -101,6 +102,11 @@ public static class KeeperCommand
                         var acpAdapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
                         (copilot, adapter, sessionId, resumeFailure) = (acpAdapter, acpAdapter, () => acpAdapter.SessionId, () => acpAdapter.ResumeFailure);
                         forms = new KeeperQuestionReports(launch.RequestId, sessionId, acpAdapter.RuntimeEpoch, () => link.Current, error.WriteLine, adapter: acpAdapter);
+                        // #8288 row 1 (N1b): the runtime's schedules go to the keeper's ledger, which outlives the runtime's memory.
+                        schedules = new KeeperSchedules();
+                        acpAdapter.Scheduled += schedules.Post;
+                        // Kept to the end: the finally below writes every notice already raised before the keeper exits (#8303 GUsFm/HH_9i).
+                        _ = schedules.RunAsync(() => InboxStore.Open(host!.Store, host.Account, () => DateTimeOffset.UtcNow), error.WriteLine, linked.Token);
                     }
                     linking = link.RunAsync(linked.Token);
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
@@ -158,6 +164,9 @@ public static class KeeperCommand
             // Cleanup never masks the keeper's exit code: a failure here is logged, and the code (or the exception) above stands.
             try { if (runtime is not null) { await runtime.DisposeAsync(); } }
             catch (Exception e) { error.WriteLine($"keeper: closing the runtime failed: {e.GetType().Name}"); }
+            // The runtime has stopped raising schedules: the ones it raised are written before the store goes (#8303 GUsFm/HH_9i).
+            try { if (schedules is not null && !await schedules.CompleteAsync(TimeSpan.FromSeconds(10))) { error.WriteLine("keeper: schedules not all recorded before exit (timeout)"); } }
+            catch (Exception e) { error.WriteLine($"keeper: recording schedules failed: {e.GetType().Name}"); }
             // The link's last connection goes with it.
             linked.Cancel();
             try { if (linking is not null) { await linking; } else { await link.Current.DisposeAsync(); } }
