@@ -674,6 +674,13 @@ public static class ProtocolVectors
             .Valid("recorded-differently", new AnswerResult(AnswerOutcome.Unconfirmed, "the session recorded a different answer for \"spike\"; check at the machine", AnswerStage.Recorded))
             .Reads("an-unknown-outcome-reads-as-unconfirmed", """{"outcome":"future","reason":"later"}""")
             .Reads("an-unknown-stage-reads-as-typed", """{"outcome":"unconfirmed","reason":"later","stage":"acknowledged"}""");
+        f.Record<QuestionRequest>(Client)
+            .Valid("the-whole-of-a-cut-question", new QuestionRequest { Id = SessionId, Question = Form.Id });
+        f.Record<QuestionResult>(Host)
+            .Valid("the-whole-question", new QuestionResult { Question = Form, Digest = QuestionProtocol.Digest(Form) })
+            .Valid("not-asking", new QuestionResult { Outcome = QuestionProtocol.NotAsking })
+            .Valid("cut-at-the-machine", new QuestionResult { Outcome = QuestionProtocol.Cut })
+            .Valid("too-large", new QuestionResult { Outcome = QuestionProtocol.TooLarge, Bytes = QuestionProtocol.MaxBytes + 1, MaxBytes = QuestionProtocol.MaxBytes });
 
         ReplyRequest Reply(string? text, params string[] attachments) => new()
         {
