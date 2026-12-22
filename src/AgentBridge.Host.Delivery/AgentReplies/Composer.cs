@@ -59,31 +59,41 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
         && Dense(words).StartsWith(dense, StringComparison.Ordinal);
 
     // Code 2.1.334: two-cell gutter, rule-width-minus-four input; only proven display-cell wraps may drop one ASCII space.
-    internal bool HoldsExactly(AgentKind agent, string words)
+    internal bool HoldsExactly(AgentKind agent, string words) => Consumed(agent, words) is var at and > 0
+        && (agent == AgentKind.Claude ? words.AsSpan(at).Trim(' ').IsEmpty : words.AsSpan(at).IsWhiteSpace());
+
+    // #8527: whether the box shows, character for character, the start of the first `typed` characters of these words (the
+    // most the sends so far put there), under the same wrap rules as HoldsExactly; a box whose spacing differs does not.
+    internal bool BeginsExactly(AgentKind agent, string words, int typed) => Consumed(agent, words[..Math.Clamp(typed, 0, words.Length)], takeback: true) > 0;
+
+    // How many characters of `words` the box's rows read back as, from the start; -1 when any row does not.
+    int Consumed(AgentKind agent, string words, bool takeback = false)
     {
         var at = 0;
         var previous = "";
         foreach (var (row, i) in (agent == AgentKind.Claude ? Rows.Skip(1).SkipLast(1) : Rows).Select((r, i) => (r.Text, i)))
         {
-            if (agent == AgentKind.Claude && (row.Length < 2 || (i == 0 ? row[1] is not (' ' or '\u00A0') : !row.StartsWith("  ", StringComparison.Ordinal)))) { return false; }
-            var line = i == 0 || agent == AgentKind.Claude ? row[Math.Min(2, row.Length)..] : row;
-            line = agent == AgentKind.Claude ? line.TrimEnd(' ') : i == 0 ? line.TrimEnd() : line.Trim();
-            if (i > 0 && agent == AgentKind.Claude)
+            if (agent == AgentKind.Claude && (row.Length < 2 || (i == 0 ? row[1] is not (' ' or '\u00A0') : !row.StartsWith("  ", StringComparison.Ordinal)))) { return -1; }
+            // #8808: Codex's rows carry no width to prove a wrap by, and a person's Enter looks the same; a takeback refuses any
+            // second row, and a handoff's readback steps over only ASCII spaces and newlines at one.
+            if (i > 0 && agent == AgentKind.Codex && takeback) { return -1; }
+            var line = agent == AgentKind.Codex && i > 0 ? row.Trim(' ') : row[Math.Min(2, row.Length)..].TrimEnd(' ');
+            if (i > 0 && agent == AgentKind.Codex) { while (at < words.Length && words[at] is ' ' or '\n') { at++; } }
+            else if (i > 0)
             {
                 var rest = words[at..];
                 var gap = rest.StartsWith(' ') ? 1 : 0;
                 // Past a space, the whole next word must not have fit; cut without one, its next character.
                 var next = Cells(gap == 1 ? rest[1..].Split(' ')[0] : rest.Length > 0 ? StringInfo.GetNextTextElement(rest) : "");
                 var (columns, used) = (Rows[^1].Text.Length - 4, Cells(previous));
-                if (columns <= 0 || used < 0 || next < 0 || used > columns || used + gap + next <= columns || Cells(words) < 0) { return false; }
+                if (columns <= 0 || used < 0 || next < 0 || used > columns || used + gap + next <= columns || Cells(words) < 0) { return -1; }
                 at += gap;
             }
-            else { while (i > 0 && at < words.Length && char.IsWhiteSpace(words[at])) { at++; } }
-            if (!words.AsSpan(at).StartsWith(line, StringComparison.Ordinal)) { return false; }
+            if (!words.AsSpan(at).StartsWith(line, StringComparison.Ordinal)) { return -1; }
             at += line.Length;
             previous = line;
         }
-        return at > 0 && (agent == AgentKind.Claude ? words.AsSpan(at).Trim(' ').IsEmpty : words.AsSpan(at).IsWhiteSpace());
+        return at;
     }
 
     // -1 unless every character is its own assigned cluster of known width. A lone surrogate reads as U+FFFD.

@@ -46,7 +46,8 @@ public sealed class Arm64PublishWorkflowTests
         var attest = Job("attest");
         Assert.Contains("publish-gate", ((YamlSequenceNode)attest.Children[new YamlScalarNode("needs")]).Children.Select(n => n.ToString()));
         var steps = Steps(attest);
-        Assert.Equal(Ok, Field(Assert.Single(steps, s => Field(s, "name") == "Attest the Arm64 packages' SBOM"), "if"));
+        // Still not cancelled() (#9011): a failed x64 attest must not skip Arm64's.
+        Assert.Equal($"${{{{ !cancelled() && {Ok} }}}}", Field(Assert.Single(steps, s => Field(s, "name") == "Attest the Arm64 packages' SBOM"), "if"));
         var download = Field(Assert.Single(steps, s => Field(s, "name") == "Download the packages publish uploaded"), "run")!;
         Assert.True(download.IndexOf("if [ \"$ARM64\" = ok ]", StringComparison.Ordinal) < download.IndexOf("release/win-arm64", StringComparison.Ordinal));
     }
