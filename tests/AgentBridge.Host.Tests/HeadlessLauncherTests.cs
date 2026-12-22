@@ -604,11 +604,12 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(new[] { connected, broken }.Order(), headless.Suspended().Select(s => s.Key).Order());
     }
 
-    // #8991: an automatic update waited forever on work left in flight (a receipt no turn will finish) though the session's keeper was between
-    // turns. Once its keeper has said so after that work last moved, and kept saying so for SettledAfter, the update goes on; a turn its
-    // keeper reports open still holds it. The log names the session holding the update and why.
+    // #9046 review (Q19 P1): a keeper's report that it is between turns can be up to a poll old, and the runtime may start a turn of its own
+    // that no receipt shows; keeper.end ends the keeper unconditionally. So work in flight holds an update however long its keeper has said
+    // it is between turns, and no keeper.end is sent; the log names the session holding the update and why. (A keeper-side conditional end
+    // that could let such work go is #9046's follow-up issue.)
     [Fact]
-    public async Task An_update_is_not_held_forever_by_work_left_in_flight_once_its_keeper_is_between_turns()
+    public async Task Work_in_flight_holds_an_update_however_long_its_keeper_says_it_is_between_turns()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var now = DateTimeOffset.UtcNow;
@@ -618,60 +619,18 @@ public sealed class HeadlessLauncherTests : IDisposable
             { CommitWait = TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) }, true);
         var (key, session, channel) = await Named(headless);
         Turn(session);
-        void Report(string? turn) => Assert.NotNull(headless.Channels.Report(channel, System.Text.Json.JsonDocument.Parse(turn is null
-            ? $"{{\"request\":\"{key:D}\",\"held\":0,\"urgent\":0}}"
-            : $"{{\"request\":\"{key:D}\",\"turn\":\"{turn}\",\"since\":\"{now:O}\",\"held\":0,\"urgent\":0}}").RootElement, now));
+        void Report(string? turn) => Assert.NotNull(headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, turn), now));
 
+        Report("t1");
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
+        Assert.Contains(lines, l => l.Contains($"headless session {session[..8]} is in a turn (open since"));
+        storeNow = now = now.AddHours(9);
+        for (var i = 0; i < 6; i++) { Report(null); now = now.Add(AgentBridge.Inbox.Keeper.KeeperTurnReport.Refresh); } // cached idle, sampled every Refresh
+        Report(null);
         await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
         Assert.Contains(lines, l => l.Contains($"headless session {session[..8]} has work in flight its keeper has not reported finished"));
-        Report("t1");
-        storeNow = now = now.AddHours(9);
-        Report("t1");
-        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync()); // a turn its keeper reports open is never cut
-        Assert.Contains(lines, l => l.Contains($"headless session {session[..8]} is in a turn (open since"));
-        lines.Clear();
-        now = now.Add(AgentBridge.Inbox.Keeper.KeeperTurnReport.Stale);
-        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync()); // #9046 review: a turn whose report went stale is still named as the holder
-        Assert.Contains(lines, l => l.Contains($"headless session {session[..8]} is in a turn (open since"));
-
-        Report(null);
-        now = now.Add(HeadlessLauncher.SettledAfter).AddSeconds(-1);
-        Report(null);
-        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync()); // a receipt may still trail the turn's end
-        now = now.AddSeconds(1);
-        Report(null);
-        var suspension = (await headless.SuspendForUpdateAsync())!;
-        Assert.Equal([Keeper], suspension.Ended);
-        Assert.True(Store()!.Launch(key)!.Suspended);
-        Assert.Equal(["keeper.end"], channel.Sent);
-    }
-
-    // #9046 review: one report that the keeper is between turns, then silence, is not believed; and work that moves after the keeper first
-    // said so needs the keeper to still be saying so SettledAfter after that move.
-    [Fact]
-    public async Task Work_in_flight_is_let_go_only_on_a_fresh_report_made_SettledAfter_after_it_last_moved()
-    {
-        if (!OperatingSystem.IsWindows()) { return; }
-        var now = DateTimeOffset.UtcNow;
-        storeNow = now;
-        var headless = Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe", (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, clock: () => now, log: _ => { })
-            { CommitWait = TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) }, true);
-        var (key, session, channel) = await Named(headless);
-        var op = Turn(session);
-        void Idle() => Assert.NotNull(headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, null), now));
-
-        Idle();
-        now = now.Add(HeadlessLauncher.SettledAfter).AddMinutes(1);
-        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync()); // said once, then silent
-
-        storeNow = now;
-        Move(op, AgentBridge.Inbox.Contract.ReceiptState.RuntimeIngested); // the work moves after the keeper first said it was between turns
-        Idle();
-        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
-        now = now.Add(HeadlessLauncher.SettledAfter);
-        Idle();
-        var suspension = (await headless.SuspendForUpdateAsync())!;
-        Assert.Equal([Keeper], suspension.Ended);
+        Assert.False(Store()!.Launch(key)!.Suspended);
+        Assert.Empty(channel.Sent);
     }
     // #8864: a person's update waits out a turn up to its bound, holding each keeper already between turns so no new turn starts there, and
     // never cuts one. Past the bound every hold is given back, as it was, and the stop is refused; a turn that ends in time lets it go on.
@@ -738,7 +697,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         var (idle, busy) = (await Named(headless), await Named(headless));
         var turn = Turn(busy.Session);
         var now = await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
-        Assert.Equal($"{AgentBridge.Local.HostStopRequest.DeliveryBusy} (headless session {busy.Session[..8]} has work in flight its keeper has not reported finished (let go {HeadlessLauncher.SettledAfter.TotalMinutes:0} min after its keeper says it is between turns); none was interrupted)", now.Message);
+        Assert.Equal($"{AgentBridge.Local.HostStopRequest.DeliveryBusy} (headless session {busy.Session[..8]} has work in flight its keeper has not reported finished; none was interrupted)", now.Message);
         Assert.False(Store()!.Launch(idle.Key)!.Suspended);
 
         Move(turn, AgentBridge.Inbox.Contract.ReceiptState.Processed);

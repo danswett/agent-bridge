@@ -15,9 +15,6 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     readonly ConcurrentDictionary<Guid, IProtocolChannel> channels = new();
     // Each connected keeper's last turn report (keeper.turn), with when it came; forgotten with its connection or when its turn ends.
     readonly ConcurrentDictionary<Guid, (KeeperTurn Turn, DateTimeOffset At)> turns = new();
-    // #8991: since when each keeper has said, over which connection, that its session is between turns, and when it last said so (#9046: a
-    // keeper refreshes it every KeeperTurnReport.Refresh); forgotten when a turn opens.
-    readonly ConcurrentDictionary<Guid, (IProtocolChannel Channel, DateTimeOffset First, DateTimeOffset Last)> between = new();
     public Action<string> Log { get; init; } = _ => { };
 
     // Each connected keeper's release as the host read it at registration (KeeperRegisterOp.PipeRelease); null when it could not be read.
@@ -36,7 +33,6 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     {
         channels[request] = channel;
         releases[request] = release;
-        between.TryRemove(request, out _);
         _ = channel.Closed.ContinueWith(_ => { if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); releases.TryRemove(request, out var _); } }, CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
@@ -69,12 +65,10 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
         {
             if (turns.TryRemove(request, out var ended)) { Log($"[keeper-turn] launch {request:D} turn {ended.Turn.Turn} ended"); }
-            between.AddOrUpdate(request, (channel, now, now), (_, b) => ReferenceEquals(b.Channel, channel) ? b with { Last = now } : (channel, now, now));
             return new { result = "reported" };
         }
         var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent, epoch == Guid.Empty ? null : epoch);
         turns[request] = (turn, now);
-        between.TryRemove(request, out _);
         if (was.Turn?.Turn != id)
         {
             if (was.Turn is { } previous) { Log($"[keeper-turn] launch {request:D} turn {previous.Turn} ended"); }
@@ -92,13 +86,6 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     // The open turn last reported, however old: what the log names as holding an update.
     public (KeeperTurn Turn, DateTimeOffset At)? ReportedTurnOf(string session) =>
         launchOf(session) is { } request && turns.TryGetValue(request, out var report) ? report : null;
-
-    // #8991: since when a connected keeper has said its session is between turns, and when it last said so (InboxStore.Settled); null while a
-    // turn is open, before it has said so over its current connection (#9046: a report from a connection since replaced is not its), or with
-    // no keeper connected.
-    public (DateTimeOffset First, DateTimeOffset Last)? Between(Guid request) =>
-        between.TryGetValue(request, out var b) && channels.TryGetValue(request, out var c) && ReferenceEquals(b.Channel, c) && c.IsOpen
-            && !turns.ContainsKey(request) ? (b.First, b.Last) : null;
 
     // StopOptions.InboxEnd: true once the keeper was asked to end its runtime.
     public Task<bool> EndAsync(string session, CancellationToken ct) => SendAsync(session, KeeperServe.End, ct);

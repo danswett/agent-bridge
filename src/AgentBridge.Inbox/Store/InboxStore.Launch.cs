@@ -179,12 +179,12 @@ public sealed partial class InboxStore
     // An app update's stop: every given keeper still registered to its named session is suspended in one transaction, or none is. Busy: the
     // first of those sessions with a turn in flight (a live dispatch claim, or an operation admitted to its runtime and not yet processed);
     // the update then waits. Once suspended no claim is made for the session (Transition), so no turn starts before its keeper ends.
-    public (string? Busy, IReadOnlyList<Guid> Suspended) SuspendAll(IReadOnlyCollection<(Guid Request, string Keeper)> keepers, Settled? settled = null) => Progress(() =>
+    public (string? Busy, IReadOnlyList<Guid> Suspended) SuspendAll(IReadOnlyCollection<(Guid Request, string Keeper)> keepers) => Progress(() =>
     {
         using var t = Begin();
         var named = keepers.Select(k => Launch(k.Request) is { Registered: true, Session: { } session } row && row.Keeper == k.Keeper
             ? (k.Request, k.Keeper, session) : default).Where(k => k.session is not null).ToList();
-        if (named.FirstOrDefault(k => Busy(k.Request, k.session, settled)) is { session: { } busy }) { return (busy, (IReadOnlyList<Guid>)[]); }
+        if (named.FirstOrDefault(k => InFlight(k.session)) is { session: { } busy }) { return (busy, (IReadOnlyList<Guid>)[]); }
         foreach (var (request, keeper, session) in named)
         {
             Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", request, $"{LaunchRow.SuspendedMark} {session}", Guid.NewGuid(),
@@ -197,14 +197,14 @@ public sealed partial class InboxStore
     // #8864, a person's update waiting out turns: each given keeper registered to its named session and between turns is suspended now (so
     // no turn starts there) and the rest are named busy; called again until none is. Keepers dispatch on their own, so all-or-none might never
     // find every session idle at once. A hold given back (Unsuspend) restores the keeper at its old nonce.
-    public (IReadOnlyList<string> Busy, IReadOnlyList<KeeperHold> Held) SuspendIdle(IReadOnlyCollection<(Guid Request, string Keeper)> keepers, Settled? settled = null) => Progress(() =>
+    public (IReadOnlyList<string> Busy, IReadOnlyList<KeeperHold> Held) SuspendIdle(IReadOnlyCollection<(Guid Request, string Keeper)> keepers) => Progress(() =>
     {
         using var t = Begin();
         var (busy, held) = (new List<string>(), new List<KeeperHold>());
         foreach (var (request, keeper) in keepers)
         {
             if (Launch(request) is not { Registered: true, Session: { } session } row || row.Keeper != keeper) { continue; }
-            if (Busy(request, session, settled)) { busy.Add(session); continue; }
+            if (InFlight(session)) { busy.Add(session); continue; }
             var hold = new KeeperHold(request, keeper, session, row.Nonce, Guid.NewGuid());
             Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", request, $"{LaunchRow.SuspendedMark} {session}", hold.Held,
                 $"{keeper} {session}");
@@ -224,27 +224,10 @@ public sealed partial class InboxStore
         return true;
     });
 
-    // #8991: work in flight holds an update (Busy) unless settled says, given when that work last moved, that the session's keeper has been
-    // between turns since: a record a turn left behind then no longer holds the update forever. Without settled, any work in flight holds it.
-    public delegate bool Settled(Guid request, string session, DateTimeOffset moved);
-
-    bool Busy(Guid request, string session, Settled? settled)
-    {
-        if (!InFlight(session)) { return false; }
-        if (settled is null) { return true; }
-        var at = Scalar<long>(InFlightSql("max(h.at)", " JOIN receipt_history h ON h.op = r.op AND h.revision = r.revision"), InFlightArgs(session));
-        if (at == 0) { return true; }
-        var moved = new DateTimeOffset(at, TimeSpan.Zero);
-        return !settled(request, session, moved);
-    }
-
-    bool InFlight(string session) => Scalar<long>(InFlightSql("count(*)"), InFlightArgs(session)) > 0;
-
-    static string InFlightSql(string select, string join = "") => $"SELECT {select} FROM receipts r JOIN operations o ON o.id = r.op{join} WHERE o.session = $0 AND" +
-        " ((r.state IN ($1, $2, $3) AND NOT (r.state = $1 AND r.reconciling = 0 AND r.reason IS $6)) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))";
-
-    static object?[] InFlightArgs(string session) => [session, (int)Contract.ReceiptState.ProviderAdmitted, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied,
-        (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching, Host.InboxHost.SteerSettled];
+    bool InFlight(string session) => Scalar<long>("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND" +
+        " ((r.state IN ($1, $2, $3) AND NOT (r.state = $1 AND r.reconciling = 0 AND r.reason IS $6)) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))",
+        session, (int)Contract.ReceiptState.ProviderAdmitted, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied,
+        (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching, Host.InboxHost.SteerSettled) > 0;
 
     // Transition: a dispatch claim (queued, made reconciling) on a session whose launch is suspended or failed to resume.
     bool ClaimHeld(Guid operationId) => Scalar<long>("SELECT count(*) FROM operations o JOIN launches l ON l.keeper IN ($1 || ' ' || o.session, $2 || ' ' || o.session)" +
