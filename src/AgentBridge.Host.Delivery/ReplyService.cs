@@ -1418,7 +1418,7 @@ public sealed partial class ReplyService : ISessionReplier
     {
         try
         {
-            var paths = attachments!.Stage(claim, mention: true);
+            var paths = attachments!.Stage(claim);
             log($"staged {paths.Count} attachment(s) ({claim.Bytes / 1024.0:F0} KiB) privately in {(paths.Count > 0 ? Path.GetDirectoryName(paths[0]) : attachments.StagingRoot)}");
             return null;
         }

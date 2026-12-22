@@ -216,9 +216,10 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     }
 
     // A claim's files, staged privately, as the prompt names them. Throws, leaving nothing staged, as AttachmentStore.Stage does.
+    // Their paths travel in JSON, not a typed @ mention, so a spaced folder keeps its long name.
     static List<InboxPromptFile> Stage(AttachmentStore files, Claim claim) =>
         // A staged name is 32 hex digits, a dash, then the safe name the person sees.
-        [.. files.Stage(claim).Select(path => new InboxPromptFile(Path.GetFullPath(path), Path.GetFileName(path)[33..],
+        [.. files.Stage(claim, mentionable: false).Select(path => new InboxPromptFile(Path.GetFullPath(path), Path.GetFileName(path)[33..],
             AttachmentFiles.MimeType(path), new FileInfo(path).Length))];
 
     // Under `staging`. At the cap the oldest entry makes room. A pending entry another reply displaces under its key is settled: released when

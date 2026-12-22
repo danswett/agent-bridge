@@ -1,4 +1,5 @@
 using System.Text;
+using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
 using Xunit;
 
@@ -47,23 +48,24 @@ public sealed class AttachmentThumbnailsTests : IDisposable
         Assert.Equal((ThumbnailProtocol.MaxSide, ThumbnailProtocol.MaxBytes), codec.Asked);
     }
 
-    // #9094: a reply staged in a spaced folder names it by its 8.3 short name (#1015), and that
-    // ref is still the staging folder's.
+    // A typed reply from a spaced folder stages under its short name (#1015), and a thumbnail of it
+    // still comes back; where the volume gives no short name there is nothing to ask for.
     [Fact]
-    public async Task A_ref_naming_the_staging_folder_by_its_short_name_comes_back()
+    public async Task An_image_staged_under_a_spaced_folders_short_name_comes_back()
     {
-        var spaced = Path.Combine(root, "Dan Swett");
-        var file = Path.GetFileName(Stage(folder: spaced));
-        if (AgentBridge.Host.Delivery.Staging.AttachmentStore.ShortName(spaced) is not { } shortName || shortName.Any(char.IsWhiteSpace)) { return; }
-        var reference = "@" + Path.Combine(shortName, file);
-        var spacedThumbnails = new AttachmentThumbnails(spaced, codec);
-        Task<ThumbnailResult> Short(string r) => spacedThumbnails.GetAsync(new ThumbnailRequest { Session = "s", Ref = r }, Prompts($"look at {r} please"));
-        var result = await Short(reference);
+        var spaced = Path.Combine(root, "Dan Swett", "attachments");
+        Directory.CreateDirectory(spaced);
+        if (AttachmentStore.MentionableFolder(spaced) is not { } alias || alias == spaced) { return; }
+        var name = Path.GetFileName(Stage(folder: spaced)[1..]);
+        var reference = "@" + Path.Join(alias, name);
+
+        var result = await new AttachmentThumbnails(spaced, codec).GetAsync(new ThumbnailRequest { Session = "s", Ref = reference }, Prompts($"look at {reference} please"));
+
         Assert.Null(result.Outcome);
         Assert.Equal(codec.Bytes, Convert.FromBase64String(result.Data!));
-        // Not in its normal form, as with the long name: refused.
-        var doubled = "@" + shortName + Path.DirectorySeparatorChar + Path.DirectorySeparatorChar + file;
-        Assert.Equal(ThumbnailProtocol.NotFound, (await Short(doubled)).Outcome);
+        // #9094: under the short name too, a ref not in its normal form is refused.
+        var doubled = "@" + alias + Path.DirectorySeparatorChar + Path.DirectorySeparatorChar + name;
+        Assert.Equal(ThumbnailProtocol.NotFound, (await new AttachmentThumbnails(spaced, codec).GetAsync(new ThumbnailRequest { Session = "s", Ref = doubled }, Prompts($"look at {doubled} please"))).Outcome);
         Assert.Equal(1, codec.Calls);
     }
 

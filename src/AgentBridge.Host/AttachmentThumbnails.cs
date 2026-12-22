@@ -72,28 +72,21 @@ public sealed class AttachmentThumbnails(string stagingRoot, IThumbnailCodec cod
     }
 
     // The staged file a ref names, or null unless it is directly in the staging folder, under a
-    // name the store gives, as an image by its extension. The folder may be named by its 8.3 short
-    // name, as @ mentions carry a spaced one. The path must already be in its full,
-    // normal form: one GetFullPath would change (dots, doubled separators, \\?\) is refused.
+    // name the store gives, as an image by its extension. The path must already be in its full,
+    // normal form: one GetFullPath would change (dots, doubled separators, \\?\) is refused. The
+    // folder may be named as a typed reply stages under it, by the short name of a spaced part; that
+    // name is read as the folder's own (GetFullPath would expand it, so it is checked in long form).
     internal string? Confined(string reference)
     {
         if (!reference.StartsWith('@')) { return null; }
         var path = reference[1..];
         try
         {
-            if (!Path.IsPathFullyQualified(path)) { return null; }
             var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(stagingRoot));
-            var folder = Path.GetDirectoryName(path);
-            if (string.Equals(folder, root, PathCase))
-            {
-                if (!string.Equals(Path.GetFullPath(path), path, StringComparison.Ordinal)) { return null; }
-            }
-            // GetFullPath expands a short name, so a short ref must be spelled exactly as the
-            // short root plus the file name, and come out as the file in the root.
-            else if (AgentBridge.Host.Delivery.Staging.AttachmentStore.ShortName(root) is not { } shortRoot
-                || !string.Equals(folder, Path.TrimEndingDirectorySeparator(shortRoot), PathCase)
-                || !string.Equals(path, Path.Combine(Path.TrimEndingDirectorySeparator(shortRoot), Path.GetFileName(path)), PathCase)
-                || !string.Equals(Path.GetFullPath(path), Path.Combine(root, Path.GetFileName(path)), PathCase)) { return null; }
+            if (AttachmentStore.MentionableFolder(root) is { } alias && !string.Equals(alias, root, StringComparison.Ordinal)
+                && path.StartsWith(alias + Path.DirectorySeparatorChar, PathCase)) { path = root + path[alias.Length..]; }
+            if (!Path.IsPathFullyQualified(path) || !string.Equals(Path.GetFullPath(path), path, StringComparison.Ordinal)) { return null; }
+            if (!string.Equals(Path.GetDirectoryName(path), root, PathCase)) { return null; }
         }
         catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
         var name = Path.GetFileName(path);

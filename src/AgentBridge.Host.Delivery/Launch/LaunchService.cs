@@ -2035,7 +2035,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (claim is not null)
             {
                 IReadOnlyList<string> staged;
-                try { staged = attachments!.Stage(claim, mention: true); }
+                try { staged = attachments!.Stage(claim); }
                 catch (SpacedFolderException e) { return Refused($"{e.Message}; nothing was started"); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
                 {

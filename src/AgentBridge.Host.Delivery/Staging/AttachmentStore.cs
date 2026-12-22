@@ -410,9 +410,10 @@ public sealed partial class AttachmentStore : IDisposable
 
     // Writes a claim's files into the staging folder, in the reply's order, and returns their
     // paths. Throws, leaving nothing written behind, when a file cannot be handed over or the
-    // folder cannot be made private. For an @ mention (mention), the paths name the folder as
-    // one can carry it, or SpacedFolderException is thrown first; otherwise by its own name.
-    public IReadOnlyList<string> Stage(Claim claim, bool mention = false)
+    // folder cannot be made private. Mentionable: the paths go in a typed @ mention, so a spaced
+    // folder is named by its short name, or refused (SpacedFolderException); the inbox, whose
+    // paths travel in JSON, keeps the long one.
+    public IReadOnlyList<string> Stage(Claim claim, bool mentionable = true)
     {
         var names = new List<string>();
         foreach (var h in claim.Items)
@@ -422,7 +423,7 @@ public sealed partial class AttachmentStore : IDisposable
             names.Add(name);
         }
         var root = PrivateFolder.Ensure(options.StagingRoot);
-        if (mention) { root = Mentionable(root); }
+        if (mentionable) { root = MentionableFolder(root) ?? throw new SpacedFolderException("the host's attachment folder has a space in its path, which an @ mention cannot carry"); }
         var paths = new List<string>();
         try
         {
@@ -446,22 +447,23 @@ public sealed partial class AttachmentStore : IDisposable
         return paths;
     }
 
-    // The folder as an @ mention can carry it: by its 8.3 short name when its own has a space
-    // (a profile under "C:\Users\Dan Swett"). Throws when even that has one.
-    static string Mentionable(string root)
+    // The folder as an @ mention can carry it: each part with a space by its 8.3 short name (a
+    // profile under "C:\Users\Dan Swett"), every other part as it is, so "attachments" stays a
+    // part the sent views find. Null when a part has no short name without a space.
+    public static string? MentionableFolder(string folder)
     {
-        if (!root.Any(char.IsWhiteSpace)) { return root; }
-        if (ShortName(root) is { } shortName && !shortName.Any(char.IsWhiteSpace)) { return shortName; }
-        throw new SpacedFolderException("the host's attachment folder has a space in its path, which an @ mention cannot carry");
-    }
-
-    // An existing folder's 8.3 short name; null off Windows or when the volume gives none.
-    public static string? ShortName(string folder)
-    {
-        if (!OperatingSystem.IsWindows()) { return null; }
-        var buffer = new char[1024];
-        var n = GetShortPathNameW(folder, buffer, buffer.Length);
-        return n > 0 && n < buffer.Length ? new string(buffer, 0, n) : null;
+        if (!folder.Any(char.IsWhiteSpace)) { return folder; }
+        var leaf = Path.GetFileName(folder);
+        if (Path.GetDirectoryName(folder) is not { } parent || leaf.Length == 0 || MentionableFolder(parent) is not { } shortParent) { return null; }
+        if (leaf.Any(char.IsWhiteSpace))
+        {
+            if (!OperatingSystem.IsWindows()) { return null; }
+            var buffer = new char[1024];
+            var n = GetShortPathNameW(folder, buffer, buffer.Length);
+            leaf = n > 0 && n < buffer.Length ? Path.GetFileName(new string(buffer, 0, n)) : "";
+            if (leaf.Length == 0 || leaf.Any(char.IsWhiteSpace)) { return null; }
+        }
+        return Path.Join(shortParent, leaf);
     }
 
     [System.Runtime.InteropServices.DllImport("kernel32", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
