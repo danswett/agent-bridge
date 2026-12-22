@@ -94,6 +94,7 @@ export class SessionListView {
     Object.assign(this, { container, sessions, history, fetchDetail, fetchDelegate, machine, machineNameOf, answering, order, shows, settled, layout, viewing, stale, heading, awake, showEmptyGroups });
     // A session is read once open, visible and focused for about a second (session-order-roaming.md section 8).
     this.dwell = new ReadDwell({ mark: (key, at) => { this.order.markSeen(key, at); this.render(); }, timers });
+    this.#menu.onClose = () => this.#quieted();
     for (const [target, event] of [[globalThis.window, 'focus'], [globalThis.window, 'blur'], [globalThis.document, 'visibilitychange']]) { target?.addEventListener?.(event, () => this.schedule()); }
     this.views = views ?? h('div');
     sessions.onChange((change) => {
