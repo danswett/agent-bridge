@@ -667,7 +667,7 @@
                             BorderThickness="1"
                             CornerRadius="{StaticResource AbRadiusCard}"
                             AutomationProperties.AutomationId="YourMessage">
-                            <local:SentMessageView Message="{x:Bind Card.UserMessage, Mode=OneWay}" />
+                            <local:SentMessageView Message="{x:Bind Card.UserMessage, Mode=OneWay}" Owner="{x:Bind Card, Mode=OneWay}" />
                         </Border>
                     </Grid>
 
@@ -900,7 +900,7 @@
                             BorderThickness="1"
                             CornerRadius="{StaticResource AbRadiusCard}"
                             AutomationProperties.AutomationId="YourMessageBelow">
-                            <local:SentMessageView Message="{x:Bind Card.UserMessage, Mode=OneWay}" />
+                            <local:SentMessageView Message="{x:Bind Card.UserMessage, Mode=OneWay}" Owner="{x:Bind Card, Mode=OneWay}" />
                         </Border>
                     </Grid>
                 </local:ReadingColumn>
