@@ -29,7 +29,8 @@ namespace AgentBridge.App.Core.FleetView
         // Health is not in the roster yet (#4974, F3): its not-reported form, never a guess. Offline: when it was last seen (§6.6.1 rule 12).
         public string HealthText => card.Online ? "Not measured yet" : card.OfflineLine ?? "Offline";
         public string HealthIcon => MachineTile.Health(!card.Online, null).Icon;
-        // The figures and the measurement in words under it, from the load channel while the page is shown (FleetLoadWatch).
+        // The figures and the measurement in words under it. Not filled until the roster carries them: the page reads nothing but
+        // fleet.list (#7657), so no load channel.
         public FleetHealthLines Health
         {
             get => health;
@@ -118,7 +119,7 @@ namespace AgentBridge.App.Core
         public bool FleetShown
         {
             get => fleetShown;
-            set { if (Set(ref fleetShown, value)) { if (value) { _ = ReadRosterAsync(); } else { SyncFleetLoads(); } } }
+            set { if (Set(ref fleetShown, value) && value) { _ = ReadRosterAsync(); } }
         }
 
         // Narrower than 760 px: a new card's Running starts closed (ui.md §6.6.1 rule 10).
@@ -198,7 +199,6 @@ namespace AgentBridge.App.Core
             var summary = FleetCardsShown ? page.Summary : rosterTried ? RosterUnreadable : FleetViewModel.NotConfirmed;
             if (FleetPageSummary != summary) { FleetPageSummary = summary; Raise(nameof(FleetPageSummary)); }
             DrawUpdateAll();
-            SyncFleetLoads();
         }
     }
 }

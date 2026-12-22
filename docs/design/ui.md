@@ -2398,8 +2398,9 @@ machine, online ones first, then the account's offline machines (#213):
          (the host's working-set sum, labelled "memory in use", not unique RAM). Fewer than three: show
          those; none: "No session to pause." and no Relieve (rule 7).
        - A change of the Health word is announced once, politely; refreshed figures are not announced.
-       - **PWA card (#7658):** the owner's roster-only rule (Dec 15) overrides the load channel here:
-         the PWA shows the roster's word and its age, "Updated 12 s ago" or "Last measured 4 min ago",
+       - **Windows and PWA cards (#7657, #7658):** the owner's roster-only rule (Dec 15) overrides the
+         load channel here: the page subscribes to no machine's load, and the card shows the roster's word
+         and its age, "Updated 12 s ago" or "Last measured 4 min ago",
          from `measuredAt`, never a new timer, and no CPU or Memory figures, bars or heaviest sessions.
          Until the roster publishes the band, Health says "Not measured yet"; offline says "Offline".
     4. **Can run.** Collapsed line "2 agents · 6 models". Open: each agent with its models, efforts and
