@@ -2511,7 +2511,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   waiting or pending, means waiting; that judge in progress with a start means running (the `backstop` job never
   counts). A re-read costs 2 of 20 reads a sweep, so at most 10 runs are checked (the script acts on 15); the rest
   wait for the next sweep. A run with neither a pull request nor a head_sha is skipped; a listing missing workflow_runs
-  or total_count, or short of its total_count, refuses before any write; an unwritable ghost file refuses before any
+  or total_count refuses before any write. One short of its total_count (run 51066043747: GitHub counted pending runs
+  it never listed) or past the page cap warns and sweeps what it listed, keeping the ghost and holder files whole: a run
+  is not newest only beside a newer listed run, so a missing one can only keep a run. An unwritable ghost file refuses before any
   read, and a failed ghost save still prints every action and exits 1. Pull-request state comes from the sweep's single
   GraphQL snapshot, so a pull request that changes after it is a bounded race: the only write it can lead to is a plain
   cancel of a run the fresh re-read confirms still queued, waiting or pending (2 reads, as above), with that run's

@@ -145,6 +145,7 @@ static class MergeRuleSweepCommand
         // the sweep is the script's.
         var locks = holderFile.Length > 0;
         var listed = new HashSet<long>();
+        var partial = false;
         var all = new List<Entry>();
         foreach (var status in Unfinished)
         {
@@ -174,7 +175,7 @@ static class MergeRuleSweepCommand
                     }
                 }
                 using var page = JsonDocument.Parse(body);
-                // A missing field is not an empty listing, and a short page under total_count is a truncated one.
+                // A missing field is not an empty listing.
                 if (Field(page.RootElement, "workflow_runs") is not { ValueKind: JsonValueKind.Array } list ||
                     Field(page.RootElement, "total_count") is not { ValueKind: JsonValueKind.Number } count || !count.TryGetInt32(out var total))
                     throw new InvalidOperationException($"the {status} Merge rule listing has no workflow_runs or total_count; nothing was cancelled");
@@ -197,10 +198,20 @@ static class MergeRuleSweepCommand
                     all.Add(new() { Id = id, Since = since, Attempt = attempt, Key = pr > 0 ? $"pr:{pr}" : $"head:{head}", Status = status, Head = head,
                         Branch = Text(Field(run, "head_branch")) });
                 }
+                // A partial listing is swept as listed: a run is "not newest" only beside a newer listed run, so a missing run
+                // can only make one look newest (kept). It never prunes the ghost or holder files.
                 if (runs.Count < 100 && seen < total)
-                    throw new InvalidOperationException($"the {status} Merge rule listing stopped short of its total_count; nothing was cancelled");
+                {
+                    partial = true;
+                    lines.Add($"warning: the {status} Merge rule listing stopped short of its total_count ({seen} of {total}); swept the runs it listed");
+                }
                 if (runs.Count < 100 || seen >= total) break;
-                if (pageNo >= maxPages) throw new InvalidOperationException($"more than {maxPages * 100} {status} Merge rule runs; the listing is truncated, so nothing was cancelled");
+                if (pageNo >= maxPages)
+                {
+                    partial = true;
+                    lines.Add($"warning: more than {maxPages * 100} {status} Merge rule runs ({total}); swept the first {seen}");
+                    break;
+                }
             }
         }
         var newest = all.GroupBy(e => e.Key).ToDictionary(g => g.Key, g => g.OrderBy(e => e.Since).ThenBy(e => e.Id).Last().Id);
@@ -348,7 +359,7 @@ static class MergeRuleSweepCommand
         if (ghostFile.Length > 0 && !dryRun)
             try
             {
-                File.WriteAllLines(ghostFile, ghosts.Where(listed.Contains).Concat(newGhosts).Distinct().Order()
+                File.WriteAllLines(ghostFile, ghosts.Where(g => partial || listed.Contains(g)).Concat(newGhosts).Distinct().Order()
                     .Select(g => g.ToString(CultureInfo.InvariantCulture)), new UTF8Encoding(false));
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failed++; lines.Add($"FAILED to save the ghost file: {Diagnostic(e.Message)}"); }
@@ -356,7 +367,7 @@ static class MergeRuleSweepCommand
             try
             {
                 foreach (var (job, held) in holders)
-                    if (!seenJudges.Contains(job) && held.Run != 0 && listed.Contains(held.Run)) stillHeld.TryAdd(job, held);
+                    if (!seenJudges.Contains(job) && held.Run != 0 && (partial || listed.Contains(held.Run))) stillHeld.TryAdd(job, held);
                 File.WriteAllLines(holderFile, stillHeld.OrderBy(h => h.Key).Select(h =>
                     $"{h.Key.ToString(CultureInfo.InvariantCulture)} {h.Value.Seen.UtcDateTime:yyyy-MM-dd'T'HH:mm:ss'Z'} {h.Value.Run.ToString(CultureInfo.InvariantCulture)}"),
                     new UTF8Encoding(false));
