@@ -43,7 +43,12 @@ A sender must be able to tell accepted-but-never-rung mail from mail that was ru
    no mail unrung (status only). A range is kept while any message in it is still in the mailbox,
    however long that is (`MailboxStore.Trim` keeps unread mail, and the TTL expires only agent
    `fyi` notices); a message is dropped from its range once it is read or removed, so the sidecar
-   never outgrows the mailbox. The one exception is a TTL drop of a message in an open range:
+   never outgrows the mailbox. An older host ignores the sidecar, so mail it reads or removes
+   leaves the ranges stale; the sidecar is therefore never trusted alone. On load, and again
+   whenever status or `inbox show` would say `not rung`, each range is intersected with the
+   messages the mailbox and journal hold as queued now: a message no longer queued leaves its
+   range, an emptied range is removed, and a tombstone is reported only when the journal shows a
+   `ttl` drop of that `m` number and message id. The one exception is a TTL drop of a message in an open range:
    the range gives way to an **expiry tombstone** in the same sidecar (the message's `m` number,
    its message id and the drop time, nothing more). A tombstone is kept for 24 hours after the
    drop and at most 256 per session, oldest dropped first, so it is bounded by time and count. It
@@ -80,7 +85,9 @@ a range after a partial read leaves nothing open; a range outlives eight days wh
 unread; a TTL drop in an open range leaves a tombstone, the sender's status then says `expired; not
 rung`, and the tombstone is gone after 24 hours or past 256; a reader without the sidecar (a
 downgrade) sees no damage and another session's typed
-enqueue still delivers; the sender's status says `not rung` while open.
+enqueue still delivers; a downgrade, a read or removal by the older host, and a re-upgrade leave
+nothing reported `not rung` for mail no longer queued, and the stale range is trimmed on load;
+the sender's status says `not rung` while open.
 
 ## Slice 2: a compact pointer (wake-up)
 
