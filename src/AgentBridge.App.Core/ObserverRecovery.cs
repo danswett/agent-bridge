@@ -39,22 +39,34 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     public static Func<TimeSpan, bool> PipeAnswers(string profileFolder, TimeSpan most) => left =>
     {
         var wait = left < most ? left : most;
-        if (wait <= TimeSpan.Zero) { return false; }
-        var probe = Task.Run(async () =>
+        return wait > TimeSpan.Zero && Bounded(wait, async token =>
         {
-            using var bounded = new CancellationTokenSource(wait);
             try
             {
-                await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(profileFolder), wait, bounded.Token).ConfigureAwait(false);
-                await channel.CallAsync(HostOps.Status).WaitAsync(bounded.Token).ConfigureAwait(false);
+                await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(profileFolder), wait, token).ConfigureAwait(false);
+                await channel.CallAsync(HostOps.Status).WaitAsync(token).ConfigureAwait(false);
                 return true;
             }
             catch (HostErrorException) { return true; }
             catch (Exception e) when (e is not OutOfMemoryException) { return false; }
         });
-        try { return probe.Wait(wait) && probe.Result; }
-        catch (AggregateException) { return false; }
     };
+
+    // The probe's window is the caller's: it starts before the probe is queued and is cancelled the moment the caller stops
+    // waiting, so a probe the pool starts late never gets a fresh window past the deadline or outlives a retry.
+    internal static bool Bounded(TimeSpan wait, Func<CancellationToken, Task<bool>> probe)
+    {
+        var bounded = new CancellationTokenSource(wait);
+        var run = Task.Run(() => probe(bounded.Token), bounded.Token);
+        _ = run.ContinueWith(_ => bounded.Dispose(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        try
+        {
+            if (run.Wait(wait)) { return run.Result; }
+            try { bounded.Cancel(); } catch (ObjectDisposedException) { }
+            return false;
+        }
+        catch (AggregateException) { return false; }
+    }
 
     public UpdateReconciler.RecoveryActions Actions => new(StopFailedPair, StartPreviousPair, Account);
 
@@ -184,6 +196,7 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
 
     // How many failed activations of this release the journal records, and whether its history was lost (damaged, incomplete,
     // or missing beside a damaged copy), read only: nothing is moved aside here (Account does that when it next writes).
+    // One that cannot be read yet (IO, access) throws: unread is not lost.
     public static (int Failed, bool Lost) FailuresOf(string root, string release)
     {
         var path = Path.Combine(root, FailuresFile);
@@ -196,7 +209,7 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
                 return (failures.Count(f => f.Release == release), read.HistoryLost);
             }
         }
-        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { }
+        catch (JsonException) { }
         return (0, true);
     }
 

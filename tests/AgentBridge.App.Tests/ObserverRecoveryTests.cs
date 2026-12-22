@@ -426,6 +426,24 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Equal(answers, await Task.Run(() => ObserverRecovery.PipeAnswers(folder, TimeSpan.FromSeconds(3))(TimeSpan.FromMinutes(1))));
     }
 
+    // The window is the caller's: once it stops waiting the probe's token is already cancelled, however late the probe began.
+    [Fact]
+    public async Task A_rollback_probe_is_cancelled_when_its_caller_stops_waiting()
+    {
+        var seen = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.False(ObserverRecovery.Bounded(TimeSpan.FromMilliseconds(50), async token =>
+        {
+            seen.TrySetResult(token);
+            await Task.Delay(Timeout.Infinite, token);
+            return true;
+        }));
+        // The caller cancelled it before returning: no window started inside the probe keeps it alive.
+        var token = await seen.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(token.IsCancellationRequested);
+        Assert.False(ObserverRecovery.Bounded(TimeSpan.FromSeconds(5), _ => Task.FromResult(false)));
+        Assert.True(ObserverRecovery.Bounded(TimeSpan.FromSeconds(5), _ => Task.FromResult(true)));
+    }
+
     [Fact]
     public void The_observer_probes_its_profiles_pipe_for_rollback_health()
     {
