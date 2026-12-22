@@ -129,6 +129,8 @@ public sealed class RoleOrderTests : IDisposable
         var other = new SessionOrder(null);
         other.SetHolders(Holds(A));
         other.Arrange([E(C), E(B), E(A)]);
+        // New rows that tie on activity sort by id, so the other device's own C-before-B is placed, not left to the GUIDs.
+        Assert.True(other.Place(K(B), K(C), after: true));
         other.SyncStore().ApplyBatch(order.SyncStore().Read());
         var drawn = other.Arrange([E(A), E(B), E(C)]);
         Assert.Equal([A], Ids(drawn.Pinned));
