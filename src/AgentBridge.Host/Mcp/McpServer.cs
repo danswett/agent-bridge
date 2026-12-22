@@ -241,7 +241,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             if (urgent <= 0) { return null; }
             var minutes = waiting.TryGetProperty("minutes", out var m) && m.TryGetInt32(out var mm) ? mm : 0;
             var one = urgent == 1;
-            return $"Slipgates: {urgent} urgent message{(one ? " is" : "s are")} held for you behind your open turn (running {minutes} min). "
+            return $"{Product.Name}: {urgent} urgent message{(one ? " is" : "s are")} held for you behind your open turn (running {minutes} min). "
                 + $"read_inbox cannot show {(one ? "it; it arrives" : "them; they arrive")} as your next prompt when this turn ends. Finish or stop any background agents you no longer need, and end the turn.";
         }
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { return null; }
