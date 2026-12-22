@@ -15,8 +15,9 @@ public sealed class UpdateRequest(string root, Action? claimed = null)
 {
     public const string FileName = "update-request.json";
     // Trigger: Explicit (a person's press, Update all, the launcher's trigger) or Window (an unasked install the window started).
+    // Profile: whose settings judge a window trigger (the requester's, as each profile has its own window and hold).
     public sealed record Request(string Transaction, long Generation, long? OldGeneration, SlotPointer.Target Next, int HelperPid, long HelperStarted,
-        string Trigger);
+        string Trigger, string Profile);
     public const string Explicit = "explicit", Window = "window";
 
     readonly string root = Path.GetFullPath(root);
@@ -48,7 +49,8 @@ public sealed class UpdateRequest(string root, Action? claimed = null)
         claimed?.Invoke();
         try
         {
-            if (JsonSerializer.Deserialize<Request>(File.ReadAllBytes(claim), Json) is not { Transaction.Length: > 0, Generation: > 0, Next: { } next, HelperPid: > 0, HelperStarted: > 0, Trigger.Length: > 0 } read)
+            if (JsonSerializer.Deserialize<Request>(File.ReadAllBytes(claim), Json) is not { Transaction.Length: > 0, Generation: > 0, Next: { } next, HelperPid: > 0, HelperStarted: > 0, Trigger.Length: > 0 } read
+                || !AgentBridge.Transport.ProfileFolders.IsValidProfile(read.Profile))
             {
                 return null;
             }
@@ -61,7 +63,7 @@ public sealed class UpdateRequest(string root, Action? claimed = null)
 
     // Under the package lock: the request's gates, then the helper's durable intent. Null when admitted; otherwise why not.
     public static string? Admit(string root, WriterIntent.PackageLock held, Request request, Func<int, long, bool> running,
-        Func<string, string?> halt, Func<string, string?> trigger, TimeProvider? time = null)
+        Func<string, string?> halt, Func<string, string, string?> trigger, TimeProvider? time = null)
     {
         string? Gates()
         {
@@ -75,7 +77,7 @@ public sealed class UpdateRequest(string root, Action? claimed = null)
             if (!Directory.Exists(Path.Combine(root, request.Next.Slot.RelativePath))) { return "slot-missing"; }
             // The trigger and the release, as late as possible: a window that closed, a hold set or a halt published while
             // the request waited still refuses it.
-            return trigger(request.Trigger) ?? halt(request.Next.Slot.Version);
+            return trigger(request.Trigger, request.Profile) ?? halt(request.Next.Slot.Version);
         }
         try
         {
