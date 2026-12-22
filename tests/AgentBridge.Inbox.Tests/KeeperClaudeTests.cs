@@ -37,7 +37,7 @@ public sealed class KeeperClaudeTests
         { KeeperArguments.ClaudeResumeUnsupported, Claude("ask", "--resume", "6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e12") },
         { "keeper:bad-arguments", Claude("ask", "--mode", "plan") },
         { "keeper:bad-arguments", Claude("ask", "--agent", "claude") },
-        { "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "ask", "--agent", "codex"] },
+        { "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "ask", "--agent", "gemini"] },
         // A model that would be read as a flag, or as two arguments, is not a model.
         { "keeper:bad-arguments", Claude("ask", "--model", "--dangerously-skip-permissions") },
         { "keeper:bad-arguments", Claude("ask", "--model", "-opus") },

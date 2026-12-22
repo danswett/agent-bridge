@@ -9,6 +9,7 @@ using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
 using AgentBridge.Local;
 using AgentBridge.Transport;
+using Backlog = (int Count, int Urgent, System.Guid? Oldest, System.DateTimeOffset? Since);
 
 namespace AgentBridge.Host;
 
@@ -57,7 +58,10 @@ public static class KeeperCommand
                 try { await connected.HelloAsync(c); return connected; }
                 catch { await connected.DisposeAsync(); throw; }
             },
-            async (again, c) => ReadAck(await again.CallAsync(KeeperRegisterOp.Op, Registration(), ct: c)).Refused, error.WriteLine);
+            async (again, c) => ReadAck(await again.CallAsync(KeeperRegisterOp.Op, Registration(), ct: c)).Refused, error.WriteLine)
+        {
+            Raise = async (over, code, c) => Refusal(await over.CallAsync(KeeperAttentionOp.Op, new { request = launch.RequestId.ToString("D"), code }, ct: c), "recorded"),
+        };
         using var linked = new CancellationTokenSource();
         await link.ConnectAsync(default);
         KeeperHostDetails? host = null;
@@ -81,7 +85,7 @@ public static class KeeperCommand
                     IInboxAdapter adapter;
                     Func<string?> sessionId, resumeFailure = () => null;
                     KeeperQuestionReports? forms = null;
-                    Func<KeeperTurn?>? turns = null;
+                    CopilotAcpAdapter? copilot = null;
                     if (launch.Agent == KeeperArguments.Claude)
                     {
                         // CK R1: `claude -p` over stream-json, under the session id this keeper chose. Its questions are not reported to
@@ -92,24 +96,31 @@ public static class KeeperCommand
                     }
                     else
                     {
+                        var acp = new AcpClient(runtime) { Trace = runtime.Trace }; // one trace: frames and stderr in the order they came
                         // Headless ask_user Q3: forms are offered, and each one opened is reported to the host (keeper.question) to be answered through the inbox.
-                        var copilot = new CopilotAcpAdapter(new AcpClient(runtime), launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
-                        (adapter, sessionId, resumeFailure) = (copilot, () => copilot.SessionId, () => copilot.ResumeFailure);
-                        forms = new KeeperQuestionReports(launch.RequestId, sessionId, copilot.RuntimeEpoch, () => link.Current, error.WriteLine);
-                        // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent.
-                        _ = KeeperWatch.RunAsync(() => copilot.Running, () => DateTimeOffset.UtcNow, error.WriteLine, KeeperWatch.Every, KeeperWatch.After, linked.Token);
-                        turns = () => copilot.TurnReport;
+                        var acpAdapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
+                        (copilot, adapter, sessionId, resumeFailure) = (acpAdapter, acpAdapter, () => acpAdapter.SessionId, () => acpAdapter.ResumeFailure);
+                        forms = new KeeperQuestionReports(launch.RequestId, sessionId, acpAdapter.RuntimeEpoch, () => link.Current, error.WriteLine, adapter: acpAdapter);
                     }
                     linking = link.RunAsync(linked.Token);
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
-                    _ = KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, linked.Token), error.WriteLine, linked.Token);
+                    _ = KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, linked.Token), error.WriteLine, linked.Token, runtime.Trace.Since);
+                    _ = KeeperServe.RaiseFaultsAsync(adapter.SubscribeAsync(0, linked.Token), link.RaiseAsync, linked.Token);
                     if (forms is not null) { _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token); }
-                    // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1). Copilot only, like the watch.
-                    if (turns is not null)
+                    KeeperDrain? opened = null;
+                    Backlog? Backlog() => Read(() => Volatile.Read(ref opened));
+                    // Copilot only: a Claude keeper has no turn report or watch yet (CK R1).
+                    if (copilot is { } watched)
                     {
-                        _ = KeeperTurnReport.RunAsync(turns, () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
+                        // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent. #8600:
+                        // the count is the session's whole backlog, not only the one prompt ACP holds while the drain's pass waits on it.
+                        _ = KeeperWatch.RunAsync(() => Behind(watched.Running, Backlog), () => DateTimeOffset.UtcNow, error.WriteLine,
+                            KeeperWatch.Every, KeeperWatch.After, linked.Token, () => Backlog() is { Oldest: { } o, Since: { } s } ? (o, s) : null);
+                        // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1).
+                        _ = KeeperTurnReport.RunAsync(() => Behind(watched.TurnReport, Backlog),
+                            () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
                             async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, Turn(t), ct: c), "reported"),
                             () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
                     }
@@ -117,11 +128,13 @@ public static class KeeperCommand
                         // Each connection the session is named on (reconnects too) is told the forms still open.
                         (session, c) => link.NameAsync(async (over, c2) =>
                         {
-                            if (Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed") is { } refused) { return refused; }
-                            if (forms is not null) { await forms.ReportAllAsync(over, c2); }
+                            var ack = await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2);
+                            if (Refusal(ack, "committed") is { } refused) { return refused; }
+                            // This connection's host says in its ack whether it takes what a form asks, and closes (KeeperQuestionReports).
+                            if (forms is not null) { await forms.ReportAllAsync(over, c2, KeeperQuestionReports.TakesContent(ack)); }
                             return null;
                         }, c),
-                        session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
+                        session => Drain(host!, session, adapter, error, d => Volatile.Write(ref opened, d)), link.Events, async () => await runtime.DisposeAsync(), ct,
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"),
                         // The runtime exiting before the session to resume was loaded is a failed resume too (§7.6: exit 9 and its line).
                         exit => launch.Resume is null || sessionId() is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"));
@@ -202,11 +215,27 @@ public static class KeeperCommand
     static string? Text(JsonElement reply, string name) =>
         reply.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
-    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, IInboxAdapter adapter, TextWriter error)
+    // #8600: what a turn holds is the session's whole backlog, not only the one prompt ACP holds while the drain's pass waits on it, urgent
+    // mail counted with it. The backlog is read only while the runtime holds a prompt; when the drain is gone (keeper end) or its read fails,
+    // the runtime's own counts stand.
+    internal static Backlog? Read(Func<KeeperDrain?> drain)
+    {
+        try { return drain()?.Backlog; }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
+
+    internal static KeeperTurn? Behind(KeeperTurn? turn, Func<Backlog?> backlog) =>
+        turn is { Held: > 0 } t && backlog() is { } b ? t with { Held = Math.Max(t.Held, b.Count), Urgent = Math.Max(t.Urgent, b.Urgent) } : turn;
+
+    internal static (string Turn, DateTimeOffset Since, int Held)? Behind((string Turn, DateTimeOffset Since, int Held)? running, Func<Backlog?> backlog) =>
+        running is { Held: > 0 } r && backlog() is { } b ? r with { Held = Math.Max(r.Held, b.Count) } : running;
+
+    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, IInboxAdapter adapter, TextWriter error, Action<KeeperDrain> opened)
     {
         var store = InboxStore.Open(host.Store, host.Account, () => DateTimeOffset.UtcNow);
         var drain = KeeperDrain.TryOpen(Path.Combine(host.Store, "drain-locks"), store, host.Account, session, adapter, () => DateTimeOffset.UtcNow);
         if (drain is null) { store.Dispose(); return null; }
+        opened(drain);
         return KeeperDrainHandle.Of(drain, DrainEvery, e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
     }
 
