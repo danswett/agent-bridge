@@ -751,7 +751,7 @@ public sealed partial class SettingsViewModel : Observable
         ? WhenReadyBetweenTurns
         : WhenReadyRestart;
     public const string WhenReadyRestart = "Nothing restarts until you choose Restart to update, here or on the banner at the top of the app.";
-    public const string WhenReadyBetweenTurns = "Installs without waiting for running turns or questions; waits only until its sessions are read in full.";
+    public const string WhenReadyBetweenTurns = "Installs without waiting for running turns; still waits for questions to be answered and sessions to be read in full.";
 
     public string? Error { get => error; private set { if (Set(ref error, value)) { Raise(nameof(HasError)); } } }
     public bool HasError => error is not null;
