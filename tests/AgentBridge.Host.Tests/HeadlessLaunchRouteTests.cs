@@ -264,6 +264,30 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
+    // #8257 review: a person reopening a fleet-started headless session keeps its recorded depth and roles (DepthKept, SessionRoleKept,
+    // DisplayRoleKept), as a typed resume does, not depth 0 and the request's empty roles.
+    [Fact]
+    public async Task A_persons_headless_resume_keeps_the_sessions_recorded_depth_and_roles()
+    {
+        const string Ended = "6e7f8a9b-0c1d-4e2f-8a3b-4c5d6e7f8a9b";
+        Resumable(Ended, app, "fleet headless");
+        var path = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        var first = Guid.NewGuid();
+        var record = new LaunchProvenance(path, _ => { });
+        record.Preparing(first, Ended, "fleet", depth: 1, sessionRole: SessionRoles.Lead, displayRole: "reviewer", headless: true);
+        record.Bound(first, Ended, new SessionProcess(7100, DateTimeOffset.UtcNow.AddHours(-1)));
+        var taken = new Taken();
+        var launcher = Launcher(Config(), headless: taken);
+        var key = Guid.NewGuid();
+
+        await launcher.LaunchAsync(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Resume = Ended, Headless = true, Permissions = LaunchProtocol.AllowAll }, "phone");
+
+        Assert.Equal(1, Assert.Single(taken.Seen).Depth);
+        var reread = new LaunchProvenance(path, _ => { });
+        reread.Bound(key, Ended, new SessionProcess(7101, DateTimeOffset.UtcNow));
+        Assert.Equal((1, SessionRoles.Lead, "reviewer"), (reread.DepthKept(Ended), reread.SessionRoleKept(Ended), reread.DisplayRoleKept(Ended)));
+    }
+
     sealed class Suspending(HeadlessSuspended suspended) : IHeadlessLauncher
     {
         public bool Composed => true;

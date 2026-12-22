@@ -1349,9 +1349,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         Action<string>? auditRegistered = null;
         if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
         // Marked headless, so a restart before the keeper's launch row exists is still recovered (RecoverHeadless).
-        provenance.Preparing(key, "", worker ? "fleet" : null, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), depth: agentPrincipal is not null ? 1 : 0,
+        // A resume keeps the session's recorded depth and roles, as a typed resume does (#8257 review).
+        var depth = agentPrincipal is not null ? 1 : plan.Resume is not { } kept ? 0 : provenance.DepthKept(kept.Id);
+        provenance.Preparing(key, "", worker ? "fleet" : null, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), depth: depth,
             supersedesFleet: worker && plan.Resume is not null, resumes: plan.Resume?.Id,
-            sessionRole: plan.SessionRole, displayRole: plan.DisplayRole, agentOrigin: agentPrincipal is not null, headless: true, replaces: plan.Replaces);
+            sessionRole: plan.Resume is { } roled ? provenance.SessionRoleKept(roled.Id) : plan.SessionRole,
+            displayRole: plan.Resume is { } shown ? provenance.DisplayRoleKept(shown.Id) : plan.DisplayRole, agentOrigin: agentPrincipal is not null, headless: true, replaces: plan.Replaces);
         // H2 (Eng ruling, Dec 14): the session's agent credential, issued before Copilot chooses the session's id, one per launch under the
         // launch's provisional session with a short life to commit. It is bound to the keeper at spawn and answers nothing until the keeper
         // names its session (NameLaunched, on the first keeper.session ack). It reaches the keeper by its environment only (Eng's (5)), which
@@ -1359,7 +1362,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // Only with agents on (a host with no switch wired mints nothing: fails closed).
         if (credentials is not null && options.AgentsOn?.Invoke() == true)
         {
-            try { environment[Launchers.TokenVariable] = credentials.PrepareHeadless(Provisional(key), Provisional(key), agentPrincipal is not null ? 1 : 0); }
+            try { environment[Launchers.TokenVariable] = credentials.PrepareHeadless(Provisional(key), Provisional(key), depth); }
             catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
             { log($"launch {Short(key)}: no agent credential was issued: {e.GetType().Name}"); }
         }
@@ -1391,7 +1394,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             result = await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
                 plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = dispatch is null ? proofFresh : () => dispatch() ?? proofFresh?.Invoke(),
                 Holder = plan.Resume is null ? null : Holder,
-                Depth = agentPrincipal is not null ? 1 : 0 }, ct);
+                Depth = depth }, ct);
         }
         catch { GiveUp(failed: false); throw; }
         if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed) { GiveUp(failed: false); return result; }
