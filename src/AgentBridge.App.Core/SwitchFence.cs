@@ -43,7 +43,7 @@ public static class SwitchFence
         FileStream held;
         try
         {
-            held = new FileStream(Path.Combine(root, InPlaceFile), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None | FileShare.Inheritable);
+            held = new FileStream(Path.Combine(root, InPlaceFile), FileMode.OpenOrCreate, FileAccess.ReadWrite, Exclusive);
         }
         catch (IOException e) when (e is not FileNotFoundException and not DirectoryNotFoundException)
         { throw new InvalidOperationException("another in-place install is under way", e); }
@@ -60,6 +60,10 @@ public static class SwitchFence
         }
         return held;
     }
+
+    // Inheritable only on Windows (Update.exe holds it). Elsewhere .NET takes flock's exclusive lock only for exactly
+    // FileShare.None: None | Inheritable becomes a shared one, which no other opener's shared probe is kept out by.
+    static FileShare Exclusive => OperatingSystem.IsWindows() ? FileShare.None | FileShare.Inheritable : FileShare.None;
 
     // Exactly Velopack's own check (windows/util.rs is_directory_writable): .velopack_dir_test created or truncated for
     // writing, shared for reading, writing and deleting (Rust's default), deleted on close.
