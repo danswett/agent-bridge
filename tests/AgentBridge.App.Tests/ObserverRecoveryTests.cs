@@ -355,6 +355,26 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Empty(starts);
     }
 
+    // #7343 review (Hvexr): generations only grow, so a kept record naming a later one is damaged evidence, never stale:
+    // the host it kept, whose launcher has gone, can no longer be told by its ancestry, and the stop is never proven.
+    [Fact]
+    public void A_kept_record_of_a_later_generation_never_proves_the_stop()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var refusals = 1;
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => { if (pid == 300 && refusals-- > 0) { return false; } table.Remove(pid); return true; }, starts.Add, (pid, _) => table.ContainsKey(pid)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
+        Assert.False(actions.StopFailedPair(Record));
+        table[300] = [table[300][0], new(5, T, Path.Combine(root, Exe("explorer")))];
+        var path = Path.Combine(root, ObserverRecovery.FailedPairFile);
+        var kept = JsonSerializer.Deserialize<ObserverRecovery.FailedPair>(File.ReadAllBytes(path))!;
+        File.WriteAllText(path, JsonSerializer.Serialize(kept with { Generation = Record.Generation + 1 }));
+
+        Assert.False(actions.StopFailedPair(Record));
+        Assert.Contains(300, table.Keys);
+        Assert.Single(Directory.GetFiles(root, "switch-failed-pair.damaged-g3-*.json"));
+    }
+
     [Fact]
     public void Without_the_stop_markers_lock_nothing_is_started()
     {
