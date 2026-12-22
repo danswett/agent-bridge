@@ -10,6 +10,10 @@ public struct AccountKeyWrapContext: Sendable, Equatable {
     public var recipient: String
     public var add: String
     public var manifestHash: String
+
+    public init(key: AccountKeyContext, recipient: String, add: String, manifestHash: String) {
+        (self.key, self.recipient, self.add, self.manifestHash) = (key, recipient, add, manifestHash)
+    }
 }
 
 /// The epoch key's commitment and wraps (account-key.md §3-4), as pwa/js/account-key.js.
@@ -67,6 +71,11 @@ public enum AccountKey {
         return header + box.ciphertext + box.tag
     }
 
+    /// Two key commitments match only as exactly 32 bytes each, compared in fixed time.
+    static func sameCommitment(_ a: Data, _ b: Data) -> Bool {
+        a.count == 32 && b.count == 32 && zip(a, b).reduce(UInt8(0), { (sum: UInt8, pair: (UInt8, UInt8)) in sum | (pair.0 ^ pair.1) }) == 0
+    }
+
     /// `expectedCommitment` must come from the current manifest, never the wrap.
     public static func unwrap(device: NoiseKeyPair, context: AccountKeyWrapContext, sealed: Data, expectedCommitment: Data) throws -> Data {
         let (recipient, add) = try wrapParts(context)
@@ -79,7 +88,7 @@ public enum AccountKey {
         let box = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: object[103 ..< 115]), ciphertext: object[115 ..< 147], tag: object[147...])
         guard let epochKey = try? AES.GCM.open(box, using: key, authenticating: aad(context, object)) else { throw AccountKeyFailure(code: "tag") }
         let commitment = try keyCommitment(epochKey: epochKey, context: context.key)
-        guard zip(commitment, expectedCommitment).reduce(UInt8(0), { (sum: UInt8, pair: (UInt8, UInt8)) in sum | (pair.0 ^ pair.1) }) == 0 else { throw AccountKeyFailure(code: "commitment") }
+        guard sameCommitment(commitment, expectedCommitment) else { throw AccountKeyFailure(code: "commitment") }
         return epochKey
     }
 }
@@ -241,7 +250,7 @@ public actor AccountKeyring {
         let key = Data(value.suffix(32))
         if value.count == 48, RelayWire.hex(Data(value.prefix(16))) == manifest.epoch,
            let commitment = try? AccountKey.keyCommitment(epochKey: key, context: keyContext(manifest.epoch)),
-           BridgeBase64URL.encode(commitment) == manifest.commitment { return key }
+           let expected = BridgeBase64URL.decode(manifest.commitment), AccountKey.sameCommitment(commitment, expected) { return key }
         try await store.delete(name); return nil
     }
 
