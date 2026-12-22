@@ -180,7 +180,8 @@ public sealed partial class MainViewModel : Observable
     // host offers update.* (a read-only one offers none), each with Check and Install.
     public ObservableCollection<MachineUpdateViewModel> MachineUpdates { get; } = [];
     public bool ShowMachineUpdates => MachineUpdates.Count > 0;
-    public bool CanCheckAll => MachineUpdates.Any(u => u.CanCheck) || CheckLocal is not null;
+    // Checks cannot interrupt an Update all machines run's turns (v1-update.md, #6365): Check all waits for it to end.
+    public bool CanCheckAll => !UpdatingAll && (MachineUpdates.Any(u => u.CanCheck) || CheckLocal is not null);
     // This machine's own check, for Check all: its updater's, which Settings shows. Set by the app.
     public Action? CheckLocal
     {
@@ -207,6 +208,7 @@ public sealed partial class MainViewModel : Observable
     // Check all: every machine listed, and this one.
     public void CheckAll()
     {
+        if (UpdatingAll) { return; }
         CheckLocal?.Invoke();
         foreach (var u in MachineUpdates.Where(u => u.CanCheck).ToList()) { u.Check(); }
     }

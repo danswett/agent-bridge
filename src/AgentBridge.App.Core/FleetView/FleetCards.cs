@@ -11,7 +11,8 @@ namespace AgentBridge.App.Core.FleetView
     public sealed class FleetCardViewModel : Observable
     {
         FleetCard card;
-        bool runningOpen, canRunOpen, showAll;
+        bool runningOpen, canRunOpen, showAll, together;
+        string? turnLine;
         FleetHealthLines health = FleetHealthLines.None;
         MachineRowViewModel? actions;
         readonly ObservableCollection<FleetSessionRow> rows = [];
@@ -53,6 +54,10 @@ namespace AgentBridge.App.Core.FleetView
         public string? Updates => card.Updates;
         public bool UpdatePending => card.UpdatePending;
         public string? LaunchWhy => card.LaunchWhy;
+        // Update all machines is shown in place of this card's Update now; and this machine's place in a run, kept once it ended.
+        public bool Together { get => together; internal set { if (Set(ref together, value)) { Raise(nameof(UpdateNowAlone)); } } }
+        public bool UpdateNowAlone => card.UpdatePending && !together;
+        public string? TurnLine { get => turnLine; internal set => Set(ref turnLine, value); }
 
         // A disclosure, closed by default under 760 px (rule 10); its state is kept while the page is shown, never saved.
         public bool RunningOpen
@@ -248,6 +253,7 @@ namespace AgentBridge.App.Core
             }
             var summary = FleetCardsShown ? page.Summary : FleetSummary;
             if (FleetPageSummary != summary) { FleetPageSummary = summary; Raise(nameof(FleetPageSummary)); }
+            DrawUpdateAll();
             SyncFleetLoads();
         }
     }

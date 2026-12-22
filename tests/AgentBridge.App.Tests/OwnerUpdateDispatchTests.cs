@@ -43,6 +43,45 @@ public sealed class OwnerUpdateDispatchTests
         Assert.True(fixture.Row.CanInstall);
         Assert.Single(fixture.Dispatch.Presses);
     }
+    [Theory]
+    [InlineData(UpdateAck.Accepted, "under way")]
+    [InlineData(UpdateAck.Refused, "not updated")]
+    [InlineData(UpdateAck.Confirm, "not sent")]
+    public async Task Update_all_machines_reads_how_each_press_ended_from_the_hosts_answer(UpdateAck outcome, string expected)
+    {
+        await using var fixture = await Fixture.OpenAsync();
+        Assert.Equal(AgentBridge.App.Core.FleetView.UpdateAll.NotSent, AgentBridge.App.Core.FleetView.UpdateAll.Ended(fixture.Row));
+        fixture.Dispatch.Install = (_, _) => Task.FromResult(new UpdateCommandResult(outcome));
+        await fixture.Row.InstallNowAsync(_ => Task.FromResult(outcome != UpdateAck.Confirm));
+        Assert.Equal(expected, AgentBridge.App.Core.FleetView.UpdateAll.Ended(fixture.Row));
+    }
+    // #7774: a run takes only a row that can update now (or is checking), holds its Check, keeps the request from when it is sent,
+    // and a reply after the machine's result does not undo the phase that result gave.
+    [Fact]
+    public async Task Update_all_machines_holds_checks_and_keeps_the_request_from_when_it_is_sent()
+    {
+        await using var fixture = await Fixture.OpenAsync(quiet: true);
+        Assert.True(AgentBridge.App.Core.FleetView.UpdateAll.Eligible(fixture.Row));
+        fixture.Row.Held = true;
+        Assert.False(fixture.Row.CanCheck);
+        fixture.Row.Held = false;
+        Assert.True(fixture.Row.CanCheck);
+        var answer = new TaskCompletionSource<UpdateCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Dispatch.Install = (_, _) => answer.Task;
+        var turn = new AgentBridge.App.Core.FleetView.UpdateAllTurn("card") { Phase = AgentBridge.App.Core.FleetView.UpdateAll.UnderWay };
+        fixture.Row.PropertyChanged += (_, _) => turn.Request ??= fixture.Row.NowRequest;
+        var press = fixture.Row.InstallNowAsync(_ => Task.FromResult(true));
+        await Wait.UntilAsync(() => fixture.Dispatch.Presses.Count == 1, "press");
+        Assert.NotNull(turn.Request);
+        Assert.Equal(fixture.Row.NowRequest, turn.Request);
+        AgentBridge.App.Core.FleetView.UpdateAll.Follow(turn, new UpdateState { Last = new UpdateResult { Request = turn.Request, Outcome = UpdateOutcome.Updated, At = Make.T0 } });
+        answer.SetResult(new UpdateCommandResult(UpdateAck.Accepted));
+        await press;
+        AgentBridge.App.Core.FleetView.UpdateAll.Settle(turn, fixture.Row);
+        Assert.Equal(AgentBridge.App.Core.FleetView.UpdateAll.Updated, turn.Phase);
+        await fixture.PublishAsync(fixture.Dispatch.State with { CanUpdateNow = false });
+        Assert.False(AgentBridge.App.Core.FleetView.UpdateAll.Eligible(fixture.Row));
+    }
     [Fact]
     public async Task Unanswered_confirmation_is_reported_before_60_seconds_without_duplicate_dispatch()
     {

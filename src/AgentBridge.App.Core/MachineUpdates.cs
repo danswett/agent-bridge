@@ -97,7 +97,11 @@ public sealed class MachineUpdateViewModel : Observable
     };
 
     bool Settled => State is { Installer: true, Phase: UpdatePhase.Idle };
-    public bool CanCheck => !busy && Settled;
+    public bool CanCheck => !busy && Settled && !held;
+
+    // Held by an Update all machines run (#7774): its own Check would race the run's wait for the check under way.
+    bool held;
+    internal bool Held { get => held; set { if (held != value) { held = value; Raise(nameof(CanCheck)); } } }
     public bool CanInstall => !busy && Settled && State?.Available is not null;
     public string InstallName => $"Install {State?.Available ?? "the update"} on {Name}";
     public string CheckName => $"Check {Name} for updates";
@@ -114,6 +118,12 @@ public sealed class MachineUpdateViewModel : Observable
     (MachineUpdateNowChoice Choice, long Connection)? nowTaken;
     bool retired;
     public bool CanUpdateNow => !nowInFlight && NowAvailable;
+    // For Update all machines: the last press's request once sent and the machine's answer to it (null: none heard), the state as
+    // shown, and whether a check is under way there (its turn waits for it).
+    internal string? NowRequest => nowRequest;
+    internal UpdateCommandResult? NowResult { get; private set; }
+    internal UpdateState? Shown => State;
+    internal bool Checking => busy || State?.Phase == UpdatePhase.Checking;
     bool NowAvailable => !retired && !busy && !machine.IsLocal && !machine.Offline
         && machine.Host.State == LinkState.Connected && machine.Host.Can(UpdateProtocol.Capability)
         && State is { CanUpdateNow: true, Available: not null };
@@ -175,7 +185,7 @@ public sealed class MachineUpdateViewModel : Observable
 
     internal void Retire() { retired = true; CancelNow(); }
 
-    public void Check() => _ = AskAsync(UpdateProtocol.Check);
+    public void Check() { if (!held) { _ = AskAsync(UpdateProtocol.Check); } }
     public void Install() => _ = AskAsync(UpdateProtocol.Install);
 
     public async Task InstallNowAsync(Func<MachineUpdateNowPrompt, Task<bool>> confirm)
@@ -183,6 +193,7 @@ public sealed class MachineUpdateViewModel : Observable
         if (busy || nowInFlight) { return; }
         nowInFlight = true;
         (nowStarted, nowRequest) = (true, null);
+        NowResult = null;
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(55), time);
         requestNote = false;
         note = null;
@@ -204,6 +215,7 @@ public sealed class MachineUpdateViewModel : Observable
                 { note = UpdateNowWords.NotSent; return; }
                 nowRequest = request;
                 var result = await SendAsync(UpdateProtocol.Install, new UpdateCommand { Now = signed }, budget.Token);
+                NowResult = result;
                 if (result is not { Outcome: UpdateAck.Confirm }) { return; }
                 prompt = PrepareNow(result, choice);
             }
