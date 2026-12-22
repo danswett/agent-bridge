@@ -20,7 +20,8 @@ public sealed record SwitchOutcome(SwitchResult Result, InstallState State, stri
 //
 // Nothing is kept between the steps but the record: stop after any one of them and Reconcile.Next names the step that
 // goes on from there. `write(expected, next)` is InstallStateFile.Write for the root: the written record, or null.
-// One switcher serves every look on the machine: it is what knows a start from an earlier look has not returned.
+// One switcher serves every look on the machine: it is what knows a start or an end from an earlier look has not
+// returned (#8821's review, #9251).
 public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, InstallState, InstallState?> write, TimeProvider time, Action<string> log)
 {
     // The old host is ended this long after it was asked, whatever it answered (#8397, decision D3).
@@ -45,6 +46,11 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         // A release on trial, or (to is current) a host being put on the version the record already names.
         var trial = to != state.Current;
         var back = (trial ? state.Current : state.Previous) ?? to;
+
+        // An end given up on by an earlier look may still land (#9251): until it returns, a host proved and committed
+        // here could be the one it ends, so nothing, the record included, is touched. A start given up on is StartAsync's.
+        if (Outstanding)
+        { return Said(SwitchResult.Unfinished, state, $"an end asked of {profile}'s host by an earlier look has not returned, so nothing was done; the next look tries again", null, false, null); }
 
         // The record first, and always: pending names the folder before anything runs from it, and a record that
         // cannot be written stops the switch here, before a host is touched. Without this write a machine whose record
@@ -82,7 +88,7 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
                 {
                     forced = true;
                     log($"switch: {profile}'s host (pid {leaving.Pid}) had not left {HandOver.TotalSeconds:0} s after it was asked; ending it");
-                    var ended = await Unstopped(() => hosts.End(leaving.Pid, leaving.Started)).ConfigureAwait(false);
+                    var ended = await Ending(() => hosts.End(leaving.Pid, leaving.Started)).ConfigureAwait(false);
                     if (ended is not (true, true))
                     {
                         return Said(SwitchResult.Unfinished, recorded, $"{profile}'s host (pid {leaving.Pid}) {NotEnded(ended.Returned)}, so {to.Version} was not started; "
@@ -150,7 +156,7 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
             : up == false ? "exited before it proved itself"
             : proof is null ? $"gave no proof within {ProofWithin.TotalSeconds:0} s"
             : $"was not serving within {ProofWithin.TotalSeconds:0} s ({proof.Missing})";
-        var failed = started is null ? (true, true) : await Unstopped(() => hosts.End(started.Pid, started.Started)).ConfigureAwait(false);
+        var failed = started is null ? (true, true) : await Ending(() => hosts.End(started.Pid, started.Started)).ConfigureAwait(false);
         if (failed is not (true, true))
         {
             // Two hosts of one profile cannot run, so the previous one is not started over it. Not counted: the next
@@ -234,6 +240,23 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
     // Ending or starting a host is never cancelled part-way: once the old host is asked to go, a cancel would leave
     // no host running. Each call is still bounded by CallWithin.
     Task<(bool Returned, T? Value)> Unstopped<T>(Func<T> call) => Off(call, CallWithin, CancellationToken.None);
+
+    // An end given up on at its bound is still this switcher's until it returns (#9251): it may yet end the host a
+    // later look would commit, so RunAsync does nothing meanwhile.
+    Task<(bool Returned, T? Value)> Ending<T>(Func<T> call)
+    {
+        Interlocked.Increment(ref outstanding);
+        return Unstopped(() =>
+        {
+            try { return call(); }
+            finally { Interlocked.Decrement(ref outstanding); }
+        });
+    }
+
+    int outstanding;
+
+    // True while an end this switcher asked for has not returned, however long ago it was given up on.
+    public bool Outstanding => Volatile.Read(ref outstanding) > 0;
 
     // Cancels what is still asked of a host, off the sequence: a cancellation callback that blocks holds nothing here.
     void Release(CancellationTokenSource asked) => Run(() =>
