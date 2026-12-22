@@ -2,7 +2,7 @@ using AgentBridge.Host;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
-// VM5's 15813 install (#8602): a host the app stopped as it started took 71 s to exit, and its log
+// One VM's 15813 install (#8602): a host the app stopped as it started took 71 s to exit, and its log
 // said nothing between the Stop and "watching". The steps after the pipe opens are timed into one
 // line, and none of them starts once the host is stopping.
 public sealed class HostStartupTailTests

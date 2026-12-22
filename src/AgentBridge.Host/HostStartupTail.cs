@@ -2,7 +2,7 @@ using System.Globalization;
 
 namespace AgentBridge.Host;
 
-// VM5's 15813 install (#8602): a host the app stopped as it started took 71 s to exit, past the app's
+// One VM's 15813 install (#8602): a host the app stopped as it started took 71 s to exit, past the app's
 // wait, and its log said nothing between the Stop and "watching". Each step of the start after the pipe
 // opens is timed into one line, and none starts once the host is stopping: the host then goes straight
 // to its loop, which ends at once, and stops as any host does.
