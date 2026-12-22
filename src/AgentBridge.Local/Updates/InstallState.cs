@@ -235,8 +235,10 @@ public static partial class InstallStateFile
         {
             if ((next.Current.Invalid ?? next.Previous?.Invalid ?? next.Pending?.Invalid) is { } bad) { return (null, $"the next record names a version that cannot be used: {bad}"); }
             if (Linked(path)) { return (null, "a link is in the record's path"); }
-            using var writer = Lock(root);
+            using var writer = Lock(root, out var created);
             if (writer is null) { return (null, "another writer holds the record"); }
+            // The lock's name is durable before the high-water it holds is relied on (#8828 review).
+            if (created) { SyncDirectory(root); }
             var disk = Read(root);
             if (expected is null ? disk.Read == StateRead.Ok : disk.State != expected) { return (null, "the record changed since it was read"); }
             long generation;
@@ -267,7 +269,8 @@ public static partial class InstallStateFile
             at?.Invoke("marked");
             // One rename: a reader sees the old record or the new one, and a power cut leaves one of them whole.
             // On Windows the rename is written through (#8828 review): it is on the disk, not only in the cache, before "replaced".
-            if (!OperatingSystem.IsWindows()) { File.Move(staging, path, overwrite: true); }
+            // Elsewhere the rename is durable once the folder holding it is synced (#8828 review).
+            if (!OperatingSystem.IsWindows()) { File.Move(staging, path, overwrite: true); SyncDirectory(root); }
             else if (!MoveFileEx(staging, path, 0x9)) { throw new IOException("write-through replace failed", Marshal.GetHRForLastWin32Error()); } // REPLACE_EXISTING | WRITE_THROUGH
             at?.Invoke("replaced");
             return (written, null);
@@ -284,13 +287,27 @@ public static partial class InstallStateFile
     [DllImport("kernel32", EntryPoint = "MoveFileExW", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool MoveFileEx(string from, string to, int flags);
 
+    // Unix makes a create or rename durable only once its directory is fsynced. Windows has no managed directory flush;
+    // the record's replace is written through there instead.
+    static void SyncDirectory(string directory)
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+        var closeOnExec = OperatingSystem.IsLinux() ? 0x80000 : OperatingSystem.IsMacOS() ? 0x1000000 : 0;
+        using var handle = new Microsoft.Win32.SafeHandles.SafeFileHandle((nint)OpenUnix(directory, closeOnExec), ownsHandle: true);
+        if (handle.IsInvalid || SyncUnix(handle) != 0) { throw new IOException($"record directory sync failed ({Marshal.GetLastPInvokeError()})"); }
+    }
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)] static extern int OpenUnix(string path, int flags);
+    [DllImport("libc", EntryPoint = "fsync", SetLastError = true)] static extern int SyncUnix(Microsoft.Win32.SafeHandles.SafeFileHandle handle);
+
     // A handle, so a writer that dies lets go by itself. Tried for a second and then given up: a hung writer delays
     // this look, and the next look tries again.
-    static FileStream? Lock(string root)
+    static FileStream? Lock(string root, out bool created)
     {
+        var path = Path.Combine(root, ".state.lock");
         for (var tries = 0; ; tries++)
         {
-            try { return new(Path.Combine(root, ".state.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None); }
+            created = !File.Exists(path);
+            try { return new(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None); }
             catch (DirectoryNotFoundException) { return null; }
             catch (IOException) when (tries < 20) { Thread.Sleep(50); }
             catch (IOException) { return null; }
