@@ -105,7 +105,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     public Task<bool> WakeAsync(string session, CancellationToken ct) => SendAsync(session, KeeperServe.Wake, ct);
 
     // A connected keeper's release, null when it was not read or the keeper is not connected.
-    public string? ReleaseOf(Guid request) => channels.ContainsKey(request) && releases.TryGetValue(request, out var release) ? release : null;
+    public string? ReleaseOf(Guid request) { lock (gate) { return channels.ContainsKey(request) && releases.TryGetValue(request, out var release) ? release : null; } }
 
     // #8439: the connected keepers on an older release than current (this host's), and how many have a release that could not be read (never
     // counted as current). A prerelease ranks below the stable release of the same number, as FleetHostBuild ranks hosts.
@@ -114,9 +114,12 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         var host = Fleet.FleetHostBuild.Numeric(current);
         List<Guid> older = [];
         var unknown = 0;
-        foreach (var (request, _) in channels)
+        // Read under the lock that registers them, so a reconnect's channel is never judged by the old connection's release.
+        List<(Guid, string?)> pairs;
+        lock (gate) { pairs = [.. channels.Keys.Select(r => (r, releases.GetValueOrDefault(r)))]; }
+        foreach (var (request, release) in pairs)
         {
-            if (!releases.TryGetValue(request, out var release) || release is null || Fleet.FleetHostBuild.Numeric(release) is not { } version) { unknown++; continue; }
+            if (release is null || Fleet.FleetHostBuild.Numeric(release) is not { } version) { unknown++; continue; }
             if (host is not null && (version < host || version == host && Prerelease(release) && !Prerelease(current))) { older.Add(request); }
         }
         return (older, unknown);
