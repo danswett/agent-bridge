@@ -4,7 +4,7 @@ import { FleetStatus, PROBE_EVERY_MS } from '../../js/fleet.js';
 import { UsageBook } from '../../js/usage.js';
 import { SessionsStore } from '../../js/sessions-store.js';
 import { readUpdateState } from '../../js/update.js';
-import { HostClient } from '../../js/host-client.js';
+import { HostClient, HostError } from '../../js/host-client.js';
 
 const flush = async () => { for (let i = 0; i < 10; i++) { await new Promise((r) => setImmediate(r)); } };
 const usage = (percent) => ({ agents: [{ agent: 'copilot', label: 'GitHub Copilot', account: 'octo', source: 'api', measuredAt: '2026-10-28T20:00:00.000Z', windows: [{ key: 'plan', label: 'Plan', percent }] }] });
@@ -682,4 +682,35 @@ test('a machine not shown has its load read once with the look, kept with when i
   assert.notEqual(fleet.probedLoad('a'), null);
   fleet.forget('a');
   assert.equal(fleet.probedLoad('a'), null);
+});
+// #9105 review: a machine that refuses load.get loses its bars; one that cannot be reached keeps them.
+test('a machine not shown that refuses load.get has its probed load dropped, but one whose load.get gets no answer keeps it', async () => {
+  let now = 1000;
+  let answer = () => ({ state: 'fresh', ageMs: 0, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 } });
+  const { fleet } = fleetWith({ a: { machine: {}, capabilities: ['sessions.read', 'load'], answer: (op) => (op === 'load.get' ? answer() : null) } }, { now: () => now });
+  fleet.probe();
+  await fleet.idle();
+  assert.notEqual(fleet.probedLoad('a'), null);
+
+  answer = () => { throw new HostError('load.get', 'timed out'); };
+  now += 60000;
+  fleet.probe();
+  await fleet.idle();
+  assert.notEqual(fleet.probedLoad('a'), null);
+
+  answer = () => { throw new HostError('load.get', 'not available', { fromHost: true }); };
+  now += 60000;
+  fleet.probe();
+  await fleet.idle();
+  assert.equal(fleet.probedLoad('a'), null);
+});
+test('a machine shown whose hello no longer offers load has its probed load dropped', async () => {
+  const { hosts, fleet } = fleetWith({ a: { machine: {}, capabilities: ['sessions.read', 'load'], answer: (op) => (op === 'load.get' ? { state: 'fresh', ageMs: 0, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 } } : null) } });
+  fleet.probe();
+  await fleet.idle();
+  assert.notEqual(fleet.probedLoad('a'), null);
+
+  hosts.view({ id: 'a', client: { synced: true, on() {} }, machine: {}, capabilities: ['sessions.read'] });
+  assert.equal(fleet.probedLoad('a'), null);
+  fleet.clear();
 });
