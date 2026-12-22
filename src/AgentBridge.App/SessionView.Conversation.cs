@@ -73,6 +73,8 @@ public sealed partial class SessionView
         var reading = reset || atEnd ? null : ReadingHistory();
         var leading = blocks.FirstOrDefault();
         if (atEnd) { SetEndPin(true); }
+        // The reply's start in view under a followed end, before it grows: following must not push it above the view (#7937).
+        var startShown = (atEnd || pinEnd) && ReplyStartShown();
         var retained = false;
         if (reset)
         {
@@ -104,7 +106,7 @@ public sealed partial class SessionView
         // A reply arriving or growing under a view still at the end (#1646); a view a key or focus moved away is left.
         // Retained blocks keep the list's own item anchoring when no stored turn is in view: restoring the
         // pre-trim offset would move the reader on in the response, even if queued before this update (#3576).
-        if (!reset && (atEnd || pinEnd || reading is not null || !retained)) { KeepPlace(atEnd, offset, reading, arrived: arrived); }
+        if (!reset && (atEnd || pinEnd || reading is not null || !retained)) { KeepPlace(atEnd, offset, reading, arrived: arrived || startShown); }
         else if (pinEnd && follow.AtEnd) { KeepPlace(true, 0); }
         // The response's empty view held 8 under its label, as its first block does.
         FooterLead.Height = card is { HasVoice: true } && blocks.Count == 0 ? 8 : 0;

@@ -149,7 +149,10 @@ Phase 1 adds no permission checks beyond account admission and device kind.
 
 A reader sees only seat state:
 - seats: `roleId`, `roleClass`, `state`, `holderEpoch`, binding `state` (`active`/`noHolder`),
-  `holderSessionId`, `activationId` and `expiresAt`;
+  `holderSessionId`, `activationId` and `expiresAt`, and `load.assignedSubjects` ([S.load](roster-seat-index.md#seat-fields):
+  the seat's distinct assigned, unexpired custody keys, read in the same view; `load` is null when unknown, as when an
+  assigned record has expired without a release or a custody row cannot be read, never zero; `queuedMessages` is not counted
+  yet);
 - custody: `roleClass`, `subject`, `roleId`, `state`, `revision` and `expiresAt`.
 
 Never shown: `hostDevice`, host keys or tokens, connection or device credentials, process IDs,

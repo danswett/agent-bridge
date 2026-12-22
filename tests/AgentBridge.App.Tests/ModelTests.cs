@@ -852,6 +852,18 @@ public sealed class ReceivedLimitsTests
         Assert.Equal(q.Id, fit.Id);
     }
 
+    [Theory]
+    [InlineData(8 * 1024, false)]
+    [InlineData(8 * 1024 + 1, true)]
+    public void An_approval_input_over_the_limit_is_dropped_whole_and_answered_at_the_machine(int bytes, bool over)
+    {
+        var q = Make.Form() with { Input = new string('x', bytes) };
+
+        var fit = ReceivedLimits.Fit(Make.Session(question: q)).Question!;
+
+        Assert.Equal((over, over), (fit.Input is null, fit.Truncated is true));
+    }
+
     [Fact]
     public void A_delegates_own_response_over_the_limit_keeps_its_end()
     {

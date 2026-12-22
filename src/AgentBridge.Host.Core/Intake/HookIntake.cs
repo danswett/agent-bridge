@@ -926,6 +926,37 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
                 }
             }
         }
+        RemovePartials(now);
+    }
+
+    // #7449: a hook killed between writing a .json.tmp and renaming it leaves the partial, which nothing reads or
+    // removes. Once older than any write takes, it is deleted: only that name, never a link or through a linked folder.
+    internal static readonly TimeSpan PartialMaxAge = TimeSpan.FromHours(1);
+
+    void RemovePartials(DateTimeOffset now)
+    {
+        foreach (var folder in new[] { _spool, SpoolContract.FailureDirectory(_options.RuntimeRoot) })
+        {
+            string[] partials;
+            try
+            {
+                if ((File.GetAttributes(folder) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != FileAttributes.Directory) { continue; }
+                partials = Directory.GetFiles(folder, "*.json.tmp");
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
+            foreach (var partial in partials)
+            {
+                try
+                {
+                    var info = new FileInfo(partial);
+                    if (!partial.EndsWith(".json.tmp", StringComparison.Ordinal) || (info.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) { continue; }
+                    if (now.UtcDateTime - info.LastWriteTimeUtc < PartialMaxAge) { continue; }
+                    if (!Ours()) { return; }
+                    File.Delete(partial);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+        }
     }
 
     // Before each delete of something the daemon would own: false (and standing back) once
