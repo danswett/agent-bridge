@@ -49,6 +49,8 @@ size_cap:
     - { pr: 8458, head: 6b7089684c3f9c88e42fc2140b5dbe8b31b36da3, reason: "S56 Dec 22 size grant for the exact head: 1613 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 9043, head: b2591f5a6beb9267a7be236061ef9d6b5ba87370, reason: "QL R11b Dec 22 size grant for the exact head: 555 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 7343, head: 790dff7086d7adfe789232c4a87da16bbffffc61, reason: "QL R11b Dec 22 size grant for the exact head: 611 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8316, head: fc23c4b22847387af69ec4103a6764e6a31191bd, reason: "QL R11b Dec 22 size grant for the exact head: 714 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 7291, head: 5bc7d6d0d937309dfe19f41ae74738dbdfbdcf35, reason: "QL R11b Dec 22 size grant for the exact head: 1086 WHOLE vs main, exact head only, void on growth" }
     - { pr: 7154, head: 929d61bac8ebe2e36c75613a178c3dd0abfb406e, reason: "Owner 09:14 PT Dec 13 size ceiling <=657 WHOLE (ruling A: R1 full.yml runs beside R0 on every main push; retires the workflow_run trigger), 657 WHOLE, exact head only, void on growth" }
     - { pr: 7074, head: 31300b804cd8cd69ae4442228c7950edcc0573e7, reason: "Owner 13:06 PT Dec 12 size ceiling <=468 WHOLE (U2 coordinator adapter for the launcher image, not wired; C1), 468 WHOLE, exact head only, void on growth" }
     - { pr: 7029, head: ac6defa1039f0347a1e8ca5478ec6bb85cf5aea2, reason: "Owner 14:56 PT Dec 12 size ceiling <=658 WHOLE (#7004 slice 2 fix round: per-ask answer slots, recovery custody), 658 WHOLE, exact head only, void on growth" }
