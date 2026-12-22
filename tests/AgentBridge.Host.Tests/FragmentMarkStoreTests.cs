@@ -28,18 +28,21 @@ public sealed class FragmentMarkStoreTests : IDisposable
         Assert.Empty(Open().All());
     }
 
+    // Copilot review (#9132): age alone never removes a mark (only its process going does, judged by the reply service); one that
+    // cannot be read is removed and never restored.
     [Fact]
-    public void A_stale_or_unreadable_mark_is_removed_and_never_restored()
+    public void A_mark_of_any_age_is_kept_and_an_unreadable_one_is_removed_and_never_restored()
     {
         var store = Open();
-        store.Save(Mark("stale-session"));
-        time.Advance(FragmentMarkStore.Kept + TimeSpan.FromMinutes(1));
+        var old = Mark("old-session");
+        store.Save(old);
+        time.Advance(TimeSpan.FromDays(8));
         var fresh = Mark();
         store.Save(fresh);
         File.WriteAllText(Path.Combine(root, "handoff-marks", new string('a', 32) + ".json"), "{");
-        Assert.Equal(fresh, Assert.Single(store.All()));
-        Assert.Single(Directory.GetFiles(Path.Combine(root, "handoff-marks"), "*.json"));
-        Assert.Equal(2, logs.Count(l => l.StartsWith("stopped-handoff marks: removed a mark", StringComparison.Ordinal)));
+        Assert.Equal([fresh, old], store.All().OrderBy(m => m.Session == old.Session));
+        Assert.Equal(2, Directory.GetFiles(Path.Combine(root, "handoff-marks"), "*.json").Length);
+        Assert.Equal(1, logs.Count(l => l.StartsWith("stopped-handoff marks: removed a mark", StringComparison.Ordinal)));
     }
 
     // #9132 review: a mark whose ticks are out of range, or a file past the limit, is pruned; one that cannot be opened is

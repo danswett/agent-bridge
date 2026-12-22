@@ -174,6 +174,7 @@ public sealed partial class AgentReplyFlowTests
         console.Rows = CodexIdle();
         var fenced = source.ProcessOf(CodexId)!;
         var newer = fenced with { Id = 401, StartedAt = fenced.StartedAt!.Value.AddHours(1) };
+        f.Processes.Run(AgentKind.Codex, newer.Id, startedAt: newer.StartedAt);
         var marks = new MemoryMarks();
         marks.Save(new FragmentMark(CodexId, newer.Id, newer.StartedAt!.Value));
         var rebound = new Rebound(source);
@@ -186,6 +187,58 @@ public sealed partial class AgentReplyFlowTests
         Assert.Equal(AnswerOutcome.Stale, next.Outcome);
         Assert.Empty(console.Plans);
         Assert.Single(marks.Kept.Values);
+    }
+
+    // Copilot review (#9132): discovery rebinding the session after the reply's stale check, as the mark is looked up, never
+    // drops the newly bound process's mark: one process snapshot answers both, and a mark for another process is dropped only
+    // once that process is confirmed gone (no longer listed with its start) or its id is reused.
+    [Fact]
+    public async Task A_rebind_after_the_stale_check_never_drops_a_live_processes_mark()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        var fenced = source.ProcessOf(CodexId)!;
+        var newer = fenced with { Id = 401, StartedAt = fenced.StartedAt!.Value.AddHours(1) };
+        f.Processes.Run(AgentKind.Codex, newer.Id, startedAt: newer.StartedAt);
+        var marks = new MemoryMarks();
+        marks.Save(new FragmentMark(CodexId, newer.Id, newer.StartedAt!.Value));
+        var rebound = new Rebound(source);
+        var service = Replier(over: rebound);
+        service.UseMarks(marks);
+        var reads = 0;
+        console.AfterRead = _ => { console.AfterRead = null; rebound.Process = _ => reads++ == 0 ? fenced : newer; };
+
+        await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+
+        Assert.Single(marks.Kept.Values);
+    }
+
+    // Copilot review (#9132): a mark outlives any age while its process lives, so a restart more than a week after the handoff still
+    // refuses a reply onto the same process's fragment; a mark whose process is gone is dropped when the marks are read back.
+    [Fact]
+    public async Task A_restart_past_a_week_still_refuses_for_the_same_process_and_drops_a_gone_processes_mark()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        var live = source.ProcessOf(CodexId)!;
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Fixture.T0);
+        var dir = Path.Combine(Path.GetTempPath(), "marks-" + Guid.NewGuid().ToString("N")[..8]);
+        try
+        {
+            var store = new AgentBridge.Host.FragmentMarkStore(dir, clock, _ => { });
+            store.Save(new FragmentMark(CodexId, live.Id, live.StartedAt!.Value));
+            store.Save(new FragmentMark("c0de0000-0000-4000-8000-0000000000ff", 402, Fixture.T0.AddHours(-2)));
+            clock.Advance(TimeSpan.FromDays(8));
+            console.Rows = CodexIdle("journal envelope q1 left");
+            var restarted = Replier();
+            restarted.UseMarks(new AgentBridge.Host.FragmentMarkStore(dir, clock, _ => { }));
+            var next = await restarted.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+            Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+            Assert.Equal([CodexId], new AgentBridge.Host.FragmentMarkStore(dir, clock, _ => { }).All().Select(m => m.Session));
+        }
+        finally { try { Directory.Delete(dir, true); } catch (IOException) { } }
     }
 
     sealed class MemoryMarks : IFragmentMarks

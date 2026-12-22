@@ -1097,8 +1097,9 @@ public sealed partial class ReplyService : ISessionReplier
             // #8504: words a stopped handoff could not take back out are never sent on with the next text, whoever's it is.
             // #9132 review: discovery may have rebound the session while this reply waited or read the screen; a stale id is refused
             // before any mark is judged by it, so the newly bound process's mark is kept.
-            if (source.ProcessOf(session.Id) is { Id: var rebound } && rebound != pid) { return Done(Stale("the session's process changed while the reply waited")); }
-            if (Marked(session.Id, pid))
+            var boundNow = source.ProcessOf(session.Id);
+            if (boundNow is { Id: var rebound } && rebound != pid) { return Done(Stale("the session's process changed while the reply waited")); }
+            if (Marked(session.Id, pid, agent, boundNow))
             {
                 if (box.Empty) { Unmark(session.Id); }
                 else { return Done(Refused($"{name}'s input box still holds part of an agent message the host could not take back out; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }

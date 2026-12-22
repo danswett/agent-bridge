@@ -8,11 +8,11 @@ namespace AgentBridge.Host;
 
 // #8623: a stopped Claude/Codex handoff's occupied mark (FragmentMark), one file per session under <host>\handoff-marks, so a
 // restart still refuses replies onto words it could not take out of the same process's box. It holds no message text, only the
-// session, process id and start time, so it is not encrypted. Written through a temp file and a move; a mark older than Kept, or
-// one that cannot be read, is removed and never restored.
+// session, process id and start time, so it is not encrypted. Written through a temp file and a move; a mark that cannot be read
+// is removed and never restored. Copilot review (#9132): no mark expires by age, since its process may still hold the words; the
+// reply service drops one once its process is confirmed gone or replaced.
 internal sealed class FragmentMarkStore : IFragmentMarks
 {
-    internal static readonly TimeSpan Kept = TimeSpan.FromDays(7);
     const int MaxFileBytes = 4 * 1024;
     readonly string folder;
     readonly TimeProvider time;
@@ -65,9 +65,9 @@ internal sealed class FragmentMarkStore : IFragmentMarks
             Saved? saved;
             try { saved = Read(file); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"stopped-handoff marks: skipped a mark that could not be opened: {e.GetType().Name}"); continue; }
-            if (saved is null || time.GetUtcNow().UtcTicks - saved.At > Kept.Ticks || Path.GetFileNameWithoutExtension(file) != NameOf(saved.Session))
+            if (saved is null || Path.GetFileNameWithoutExtension(file) != NameOf(saved.Session))
             {
-                var why = saved is null ? "could not be read" : "was stale";
+                var why = saved is null ? "could not be read" : "did not match its file";
                 try { File.Delete(file); log($"stopped-handoff marks: removed a mark that {why}"); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"stopped-handoff marks: could not remove a mark that {why}: {e.GetType().Name}"); }
                 continue;

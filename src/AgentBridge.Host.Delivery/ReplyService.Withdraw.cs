@@ -32,8 +32,20 @@ public sealed partial class ReplyService
     public void UseMarks(IFragmentMarks marks)
     {
         kept = marks;
-        try { foreach (var mark in marks.All()) { restored[mark.Session] = mark; } }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"stopped-handoff marks could not be read back: {e.GetType().Name}"); }
+        IReadOnlyList<FragmentMark> all;
+        try { all = marks.All(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"stopped-handoff marks could not be read back: {e.GetType().Name}"); return; }
+        foreach (var mark in all)
+        {
+            // Copilot review (#9132): marks never expire by age; one whose process is confirmed gone is dropped on read back.
+            if (Gone(AgentKind.Claude, mark.ProcessId, mark.ProcessStarted) && Gone(AgentKind.Codex, mark.ProcessId, mark.ProcessStarted))
+            {
+                try { marks.Drop(mark.Session); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"a stopped handoff's mark for {Short(mark.Session)} could not be removed: {e.GetType().Name}"); }
+                continue;
+            }
+            restored[mark.Session] = mark;
+        }
     }
 
     // #9132 review: the identity the handoff was fenced on, never a later lookup (a lost binding, or a reused process id).
@@ -56,24 +68,45 @@ public sealed partial class ReplyService
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"a stopped handoff's mark for {Short(session)} could not be removed: {e.GetType().Name}"); }
     }
 
-    // Whether pid's box is marked. A mark is dropped only for a confirmed other process (another id, or this id with another
-    // start); while the live start is not known it holds, and one read back after a restart is adopted once its start matches.
-    bool Marked(string session, int pid)
+    // Whether pid's box is marked, judged on the one process snapshot the reply's stale check used (Copilot review, #9132: a
+    // second lookup could see a rebind and drop the new process's mark). A mark for another process is dropped only once that
+    // process is confirmed gone or its id reused with another start; while the live start is not known it holds, and one read
+    // back after a restart is adopted once its start matches.
+    bool Marked(string session, int pid, AgentKind agent, SessionProcess? snapshot)
     {
-        var live = source.ProcessOf(session) is { Id: var id, StartedAt: { } now } && id == pid ? now : (DateTimeOffset?)null;
+        var live = snapshot is { Id: var id, StartedAt: { } now } && id == pid ? now : (DateTimeOffset?)null;
+        bool Ended(int recPid, DateTimeOffset? recStart) =>
+            snapshot is { Id: var sid, StartedAt: { } at } && sid == recPid && recStart is { } r && at.UtcTicks != r.UtcTicks
+            || Gone(agent, recPid, recStart);
         if (fragments.TryGetValue(session, out var f))
         {
             if (f.Pid == pid && (f.Started is not { } s || live is not { } n || n.UtcTicks == s.UtcTicks)) { return true; }
-            Unmark(session);
+            if (Ended(f.Pid, f.Started)) { Unmark(session); }
             return false;
         }
         if (!restored.TryGetValue(session, out var mark)) { return false; }
-        if (mark.ProcessId != pid || live is { } at && at.UtcTicks != mark.ProcessStarted.UtcTicks) { Unmark(session); return false; }
+        if (mark.ProcessId != pid || live is { } at2 && at2.UtcTicks != mark.ProcessStarted.UtcTicks)
+        {
+            if (Ended(mark.ProcessId, mark.ProcessStarted)) { Unmark(session); }
+            return false;
+        }
         if (live is null) { return true; }
         fragments[session] = (pid, mark.ProcessStarted, "");
         restored.TryRemove(session, out _);
         log($"a stopped handoff's mark for {Short(session)} was restored after a host restart");
         return true;
+    }
+
+    // Whether the process a mark was made for is confirmed no longer running: the agent's processes were listed in full and
+    // none has its id with its start (an unknown start matches any). A list that cannot be read never confirms it.
+    bool Gone(AgentKind agent, int recPid, DateTimeOffset? recStart)
+    {
+        try
+        {
+            var observed = processes.Observe(agent);
+            return observed.Known && !observed.Processes.Any(p => p.Id == recPid && (recStart is not { } r || p.StartedAt is not { } s || s.UtcTicks == r.UtcTicks));
+        }
+        catch (Exception e) { log($"stopped-handoff marks: could not list {agent} processes: {e.GetType().Name}"); return false; }
     }
     // Stopped handoffs per session since its last whole one, which bounds the stop, take out and offer again loop.
     readonly ConcurrentDictionary<string, int> withdrawals = new(StringComparer.Ordinal);
