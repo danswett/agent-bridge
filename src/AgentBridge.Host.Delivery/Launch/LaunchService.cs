@@ -1131,6 +1131,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var settings = string.Join(", ", new[] { ("agent", request.Agent), ("workspace", request.Workspace), ("resume", request.Resume), ("profile", request.Profile), ("model", request.Model), ("effort", request.Effort), ("context", request.Context), ("permissions", request.Permissions) }
                 .Where(x => x.Item2 is not null).Select(x => $"{x.Item1}={x.Item2}"));
             log($"launch {Short(key)} received ({(settings.Length > 0 ? settings : "machine defaults")}; prompt of {(request.Prompt ?? "").Length} chars{((request.Attachments?.Count ?? 0) > 0 ? $", {request.Attachments!.Count} attachment(s)" : "")})");
+            // A replayed headless resume (a host restart after the keeper named this request's session) answers with that session before
+            // anything checks whether it is running: it is, because this request started it. The key is the caller's own request id.
+            if (request.Headless == true && request.Resume is { } replayed && options.Headless is { Composed: true } keeper
+                && keeper.Named(key) is { } replaying && string.Equals(replaying, replayed, StringComparison.OrdinalIgnoreCase))
+            {
+                slotProofs.TryRemove(key, out _);
+                return await HeadlessReplayAsync(key, replaying, peer, null, request.Workspace ?? "its folder");
+            }
             // An agent's launch waits for its start turn instead (TakeTurnAsync).
             if (!fleet && !peer.StartsWith("agent:", StringComparison.Ordinal) && BusyReason() is { } busy) { return new LaunchResult(LaunchOutcome.Busy, busy) { Trust = BusyQuestion() }; }
 
@@ -1296,19 +1304,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Model = plan.Model.Length > 0 ? plan.Model : null,
             Permissions = plan.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask,
         };
-        async Task<LaunchResult> Registered(Task<LaunchResult> registering, string? session)
-        {
-            var waited = await Task.WhenAny(registering, Task.Delay(options.RegistrationWait, options.Time, CancellationToken.None));
-            return waited == registering ? await registering : new(LaunchOutcome.Unconfirmed,
-                $"the headless Copilot session started in {plan.Where}, but it had not registered after {options.RegistrationWait.TotalSeconds:0} s; check the host log")
-            { Session = session, Launched = launched };
-        }
+        Task<LaunchResult> Registered(Task<LaunchResult> registering, string? session) => RegisteredAsync(registering, session, launched, plan.Where);
         // A replay (a host restart between the keeper naming its session and that session registering) finishes the launch's record; nothing
         // is spawned or audited again (the audit's own replay answers an audited one).
-        if (headless.Named(key) is { } named)
-        {
-            return provenance.Unfinished(key) ? await Registered(FollowHeadless(key, named, peer, launched, null), named) : new(LaunchOutcome.Started) { Session = named };
-        }
+        if (headless.Named(key) is { } named) { return await HeadlessReplayAsync(key, named, peer, launched, plan.Where); }
         if (dispatch?.Invoke() is { } denied) { return Refused(denied); }
         var account = await CheckAccount(key, ct);
         if (account.Refusal is { } why) { return Refused(why); }
@@ -1406,6 +1405,19 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // One registration follower per headless launch request, whoever asks first: the keeper's commit, a Started answer, a replay or the
     // recovery at host start. Forgotten once it ends; the record it settled is then bound or gone, so a later ask finds nothing to follow.
     readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, Lazy<Task<LaunchResult>>> headlessFollows = new();
+
+    // A replayed headless launch answers with the session its keeper named: following its registration while the record is unfinished.
+    async Task<LaunchResult> HeadlessReplayAsync(Guid key, string session, string peer, LaunchedWith? launched, string where) =>
+        provenance.Unfinished(key) ? await RegisteredAsync(FollowHeadless(key, session, peer, launched, null), session, launched, where)
+            : new(LaunchOutcome.Started) { Session = session };
+
+    async Task<LaunchResult> RegisteredAsync(Task<LaunchResult> registering, string? session, LaunchedWith? launched, string where)
+    {
+        var waited = await Task.WhenAny(registering, Task.Delay(options.RegistrationWait, options.Time, CancellationToken.None));
+        return waited == registering ? await registering : new(LaunchOutcome.Unconfirmed,
+            $"the headless Copilot session started in {where}, but it had not registered after {options.RegistrationWait.TotalSeconds:0} s; check the host log")
+        { Session = session, Launched = launched };
+    }
 
     Task<LaunchResult> FollowHeadless(Guid key, string session, string? principal, LaunchedWith? launched, Action<string>? auditRegistered)
     {

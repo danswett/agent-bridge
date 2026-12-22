@@ -288,6 +288,24 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal((1, SessionRoles.Lead, "reviewer"), (reread.DepthKept(Ended), reread.SessionRoleKept(Ended), reread.DisplayRoleKept(Ended)));
     }
 
+    // #8257 review: after a host restart, a person's retry of a headless resume its keeper already named answers with that session, not
+    // "already running": the replay is read before the resume is settled against the session now live under that keeper.
+    [Fact]
+    public async Task A_persons_replayed_headless_resume_answers_with_its_session_not_already_running()
+    {
+        const string Ended = "7f8a9b0c-1d2e-4f3a-8b4c-5d6e7f8a9b0c";
+        Resumable(Ended, app, "ended headless");
+        Live(Ended, 7400);
+        var playing = new Playing(f) { NamedBefore = Ended };
+        var launcher = Launcher(Config(), headless: playing);
+
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Ended, Headless = true, Permissions = LaunchProtocol.AllowAll }, "phone");
+
+        Assert.Equal((LaunchOutcome.Started, Ended), (result.Outcome, result.Session));
+        Assert.Empty(playing.Seen);
+        Assert.Empty(starter.Specs);
+    }
+
     sealed class Suspending(HeadlessSuspended suspended) : IHeadlessLauncher
     {
         public bool Composed => true;
