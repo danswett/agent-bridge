@@ -3,8 +3,9 @@
 **Phase 2 (owner decision, Dec 8, 2026 21:28 PT; [#6381](https://github.com/danswett/agent-bridge/issues/6381),
 [#6382](https://github.com/danswett/agent-bridge/issues/6382)).** The ask-only rule, the hourly cap and the grant
 checks below apply only with `agents.restrictions` `on`. In Phase 1, the default (`off`), agent launches follow the
-[`agents.restrictions` row in host-config.md](../host-config.md); only the own-account boundary and the kill switches
-are kept as hard limits.
+[`agents.restrictions` row in host-config.md](../host-config.md); the only authorization limits kept are the
+own-account boundary and the kill switches. Operational refusals listed there (exclusions, low disk, malformed
+settings, an approved workspace the launcher no longer has, configured extra arguments) still apply.
 
 **Fleet exception superseded, December 1, 2026, 21:35/21:40 PT:**
 the dispatcher/per-process-grant fleet proposal below is historical.
