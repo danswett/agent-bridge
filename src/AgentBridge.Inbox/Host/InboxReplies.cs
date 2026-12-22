@@ -58,17 +58,20 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
     }
 
     // A retry of a reply already admitted: its retained outcome, read before the session's ownership, so one admitted before its session
-    // ended is told target-ended, never not-owned (and resent elsewhere). The same sender, session and text only; else refused undisclosed.
-    // Null for a request this store has not admitted.
-    public ReplyResult? Replied(ReplyRequest request, string? peer)
+    // ended is told target-ended, never not-owned (and resent elsewhere). The same sender, session and payload only; else refused undisclosed.
+    // A reply with attachments is the same payload only re-encoded with the files it was first staged with (files, as for a live retry): its
+    // digest then binds the words and the files; without them it is not known to be the same reply. Null for a request this store has not admitted.
+    public ReplyResult? Replied(ReplyRequest request, string? peer, IReadOnlyList<InboxPromptFile>? files = null)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var key) || store() is not { } inbox || inbox.Sent(key) is not { } first) { return null; }
         var origin = request.Sender is { Owner: false } agent
             ? new Origin(OriginKind.Agent, peer ?? "local", agent.Id) : new Origin(OriginKind.Person, peer ?? "local", null);
-        // Attachments are named by their staged paths, which a retry restages: their text is not compared, the rest is.
-        var text = request.Attachments is { Count: > 0 } ? null : Encoding.UTF8.GetBytes(request.Text ?? "");
-        if (first.Origin != origin || first.Fields.Verb != Verb.Append || first.Fields.Destination.LogicalSessionId != request.Id
-            || (text is not null && !first.Fields.PayloadDigest.Equals(Convert.ToHexStringLower(SHA256.HashData(text)), StringComparison.OrdinalIgnoreCase)))
+        var attached = request.Attachments?.Count ?? 0;
+        var bytes = attached == 0 ? Encoding.UTF8.GetBytes(request.Text ?? "")
+            : files?.Count == attached ? InboxPrompt.Encode(request.Text ?? "", files) : null;
+        if (bytes is null || first.Origin != origin || first.Fields.Verb != Verb.Append || first.Fields.Destination.LogicalSessionId != request.Id
+            || first.Fields.ContentType != (attached == 0 ? "text/plain" : InboxPrompt.ContentType)
+            || !first.Fields.PayloadDigest.Equals(Convert.ToHexStringLower(SHA256.HashData(bytes)), StringComparison.OrdinalIgnoreCase))
         {
             return Refused("identity-conflict");
         }

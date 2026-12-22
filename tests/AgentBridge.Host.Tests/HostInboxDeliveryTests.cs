@@ -282,6 +282,44 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal(new ReplyResult(AnswerOutcome.Refused, "identity-conflict"), await delivery.ReplyAsync(reply with { Text = "other" }, "phone", default));
         Assert.Equal(new ReplyResult(AnswerOutcome.Busy, InboxStore.NotOwned), await delivery.ReplyAsync(Reply(session), "phone", default));
         Assert.Null(delivery.Replied(Reply(session), "phone"));
+
+        // A store that cannot be read may hold the reply: busy and retried, never null (typed into a console).
+        inbox.Dispose();
+        Assert.Equal(new ReplyResult(AnswerOutcome.Busy, "inbox:unavailable"), delivery.Replied(reply, "phone"));
+    }
+
+    // #8306: after its session ended, a reply with attachments is the retained one only with the same words and the same files; other
+    // words, other files, or files added to a text-only reply under its key are refused, never told the first one's outcome.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_retry_with_attachments_after_the_session_ended_is_bound_to_its_words_and_files()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var files = new AttachmentStore(new AttachmentOptions { StagingRoot = staging }, sweep: false);
+        using var delivery = Open(inbox);
+        delivery.Attachments = files;
+        var (launch, nonce, session) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+        var store = inbox.OrCreate()!;
+        Assert.Null(store.BeginLaunch(launch, nonce));
+        Assert.Null(store.Register(launch, nonce, "keeper-1"));
+        Assert.Null(store.NameSession(launch, "keeper-1", session));
+        var png = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3 };
+        var id = Upload(files, png, "phone", "shot.png");
+        var other = Upload(files, png, "phone", "other.png");
+        var reply = Reply(session) with { Text = "what is this?", Attachments = [new() { Id = id }] };
+        var plain = Reply(session);
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(reply, "phone", default)).Outcome);
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(plain, "phone", default)).Outcome);
+        Assert.Equal(2, store.EndSession(launch, "keeper-1"));
+
+        Assert.Equal(AnswerOutcome.Stale, (await delivery.ReplyAsync(reply, "phone", default)).Outcome);
+        Assert.Equal(AnswerOutcome.Stale, delivery.Replied(reply, "phone")!.Outcome);
+        var conflict = new ReplyResult(AnswerOutcome.Refused, "identity-conflict");
+        foreach (var changed in new[] { reply with { Text = "something else" }, reply with { Attachments = [new() { Id = other }] },
+            plain with { Attachments = [new() { Id = other }] } })
+        {
+            Assert.Equal(conflict, await delivery.ReplyAsync(changed, "phone", default));
+            Assert.Equal(conflict, delivery.Replied(changed, "phone"));
+        }
     }
 
     // The launch answers Started before its first prompt is appended; a reply arriving in between, or while the host is read-only, never

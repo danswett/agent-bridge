@@ -97,17 +97,35 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     }
 
     // A reply this host's inbox already admitted (ReplyOptions.InboxReplied): its retained outcome, so a retry after its session ended is
-    // told target-ended rather than typed into a console; null for one not admitted here.
+    // told target-ended rather than typed into a console; null for one not admitted here (or with no account signed in, so no store).
+    // A store that cannot be read is busy, never null: whether it holds the reply is unknown, so it must not be typed.
     public ReplyResult? Replied(ReplyRequest request, string? peer)
     {
         if (account() is not { Length: > 0 } owner) { return null; }
-        try { return inbox.OrCreate() is not { } store ? null : new InboxReplies(owner, () => store, _ => { }, clock).Replied(request, peer); }
+        try
+        {
+            if (inbox.OrCreate() is not { } store) { return null; }
+            staging.Wait();
+            try { return new InboxReplies(owner, () => store, _ => { }, clock).Replied(request, peer, StagedFiles(request, peer)); }
+            finally { staging.Release(); }
+        }
         catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
         {
             log($"inbox: a reply's outcome for {request.Id} could not be read ({e.GetType().Name})");
-            return null;
+            return new(AnswerOutcome.Busy, Unavailable);
         }
     }
+
+    // An attachment reply's files as first staged and appended, for the same words, files and device only (under `staging`): with them its
+    // retry re-encodes the same envelope bytes, so the store's digest binds its text and files. Null for a text-only reply, or none kept.
+    IReadOnlyList<InboxPromptFile>? StagedFiles(ReplyRequest request, string? peer) =>
+        request.Attachments is { Count: > 0 } && Guid.TryParseExact(request.Request, "D", out var key)
+        && staged.TryGetValue((request.Id, key), out var earlier) && earlier.Peer == (peer ?? "") && earlier.Ids == AttachmentIds(request)
+        && earlier.Text == request.Text ? earlier.Files : null;
+
+    // A signed send's file facts are part of what it is: different facts under the same ids claim afresh, so the store checks them.
+    static string AttachmentIds(ReplyRequest request) => string.Join("\n", request.Attachments!.Select(a => a.Signed is { } s
+        ? $"{a.Id.ToLowerInvariant()}\0{s.Size}\0{s.Sha256}\0{s.Name}" : a.Id.ToLowerInvariant()));
 
     // The envelope names the account, and the store refuses another account's (busy), so a sign-in change never moves input across accounts.
     async Task<ReplyResult> AppendAsync(string? owner, ReplyRequest request, string? peer, CancellationToken ct, bool first)
@@ -120,7 +138,13 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
             if (inbox.OrCreate() is not { } store) { return new(AnswerOutcome.Busy, Unavailable); }
             var replies = new InboxReplies(owner, () => store, session => _ = WakeAsync(session), clock);
             // A retry of a reply admitted before its session ended is told its retained outcome, never not-owned.
-            if (store.OwnerOf(request.Id) != InputOwner.Inbox) { return (first ? null : replies.Replied(request, peer)) ?? new(AnswerOutcome.Busy, InboxStore.NotOwned); }
+            if (store.OwnerOf(request.Id) != InputOwner.Inbox)
+            {
+                if (first) { return new(AnswerOutcome.Busy, InboxStore.NotOwned); }
+                await staging.WaitAsync(ct);
+                try { return replies.Replied(request, peer, StagedFiles(request, peer)) ?? new(AnswerOutcome.Busy, InboxStore.NotOwned); }
+                finally { staging.Release(); }
+            }
             // The launch answers Started before its first prompt is appended: a reply that comes first appends that prompt first, so the keeper
             // (draining in admission order) never runs a follow-up before its instructions.
             if (!first && store.LaunchOf(request.Id) is { } launch && held.ContainsKey(launch) &&
@@ -164,9 +188,7 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         if (request.Clear is not null || !Guid.TryParseExact(request.Request, "D", out var key)) { return await replies.ReplyAsync(request, peer, ct); }
         if (Attachments is not { } files) { return new(AnswerOutcome.Refused, "this host does not take attachments; send the reply without them"); }
         var from = peer ?? "";
-        // A signed send's file facts are part of what it is: different facts under the same ids claim afresh, so the store checks them.
-        var ids = string.Join("\n", request.Attachments!.Select(a => a.Signed is { } s
-            ? $"{a.Id.ToLowerInvariant()}\0{s.Size}\0{s.Sha256}\0{s.Name}" : a.Id.ToLowerInvariant()));
+        var ids = AttachmentIds(request);
         await staging.WaitAsync(ct);
         try
         {

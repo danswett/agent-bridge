@@ -138,7 +138,7 @@ public sealed class EndSessionTests : IDisposable
         Assert.Equal(1, s.EndSession(request, "keeper-1"));
     }
 
-    // #8306 fix 4: the end settles every open operation of the session in one transaction, so its WAL waits for EndWal, not one
+    // #8306 fix 4: the end settles every open operation of the session in one transaction, so its WAL waits for EndWalFor them, not one
     // transition's ProgressWal. The worst case is a session full to its caps: most body bytes freed, or most operations settled.
     [Theory]
     [InlineData((256 << 10) - 1024)]
@@ -156,6 +156,42 @@ public sealed class EndSessionTests : IDisposable
         Assert.Equal(n, s.EndSession(request, "keeper-1"));
         var grew = new FileInfo(wal).Length - before;
         Assert.True(grew > InboxStore.ProgressWal, $"n={n} grew={grew}");
-        Assert.InRange(grew, 1, InboxStore.EndWal);
+        Assert.InRange(grew, 1, InboxStore.EndWalFor(n));
+    }
+
+    // #8306: in a populated store the session's open rows are scattered among other maximum-envelope rows (settled and acked, still kept),
+    // so each settles on pages of its own. The end's WAL stays within its reservation for that many open operations.
+    [Theory]
+    [InlineData(16, (256 << 10) - 1024)]
+    [InlineData(16, 0)]
+    [InlineData(1, 0)]
+    public void An_end_among_scattered_maximum_envelope_rows_stays_within_its_wal_reservation(int between, int size)
+    {
+        var s = Named(StoreLimits.Default with { Wal = 1L << 30, WalBackpressure = 1L << 30, CheckpointAbove = 1L << 30 });
+        var pad = new string('c', 3300);
+        Envelope Big(int bytes) => Mail(size: bytes) is var e ? Envelope.Create(e.Fields with { CorrelationId = pad }, e.Origin) : null!;
+        var (n, fillers) = (0, 0);
+        string? why = null;
+        while (n < 1000)
+        {
+            for (var i = 0; i < between; i++)
+            {
+                var filler = Big(0);
+                if (s.Admit(filler).Refused is not null) { break; }
+                Assert.Null(s.Transition(filler.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.Withdrawn)));
+                fillers++;
+            }
+            s.AckAllSettled();
+            if ((why = s.Admit(Big(size)).Refused) is not null) { break; }
+            n++;
+        }
+        Assert.True(n is > 1 and < 1000, $"n={n} why={why}");
+        Assert.True(s.Checkpoint());
+        var wal = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single() + "-wal";
+        var before = File.Exists(wal) ? new FileInfo(wal).Length : 0;
+        Assert.Equal(n, s.EndSession(request, "keeper-1"));
+        var grew = new FileInfo(wal).Length - before;
+        Assert.True(fillers >= n, $"n={n} fillers={fillers}");
+        Assert.InRange(grew, 1, InboxStore.EndWalFor(n));
     }
 }

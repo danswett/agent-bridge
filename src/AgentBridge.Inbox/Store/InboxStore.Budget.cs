@@ -43,8 +43,11 @@ public sealed partial class InboxStore
     // WAL frames are 4120 bytes; a worst-case admission measured 84 (65 body overflow pages, envelope overflow, index/table pages and
     // splits), so 448 KiB (111 frames) keeps margin; a worst-case transition or ack stays well under 64 KiB. Both are pinned by a test.
     internal const long AdmissionWal = 448 << 10, ProgressWal = 64 << 10;
-    // EndSession deletes a whole session's rows in one transaction; a full session measured 40 frames (165 KB), pinned by a test (#8306).
-    internal const long EndWal = 512 << 10;
+    // EndSession settles all of a session's open operations in one transaction, so it reserves per open operation: a full contiguous
+    // session measured 40 frames (165 KB); 77 open operations scattered among maximum-envelope rows measured 223 frames (~11 KB each,
+    // every one on pages of its own). Both are pinned by tests (#8306).
+    internal const long EndWal = 128 << 10, EndWalPerOp = 16 << 10;
+    internal static long EndWalFor(long open) => EndWal + open * EndWalPerOp;
     // §4 maintenance reservation, per migration transaction: MigrationBatch rewritten operations rows (leaf, overflow, free-list and
     // pointer-map pages) plus their keeper rows stay inside it; a worst-case batch (largest envelopes) measured 79 frames (325 KB), pinned
     // by a test.
@@ -205,7 +208,10 @@ public sealed partial class InboxStore
     // Transitions and acks: wait, without writing, until the WAL plus this writer's worst case fits the cap; the checkpoint is retried each round.
     T Progress<T>(Func<T> write) => Progress(write, ProgressWal);
 
-    T Progress<T>(Func<T> write, long wal)
+    T Progress<T>(Func<T> write, long wal) => Progress(write, () => wal);
+
+    // The reservation is computed under the gate, so it sizes the write that follows.
+    T Progress<T>(Func<T> write, Func<long> wal)
     {
         var deadline = Environment.TickCount64 + 30_000;
         while (true)
@@ -213,7 +219,7 @@ public sealed partial class InboxStore
             using (new HostGate(host))
             lock (gate)
             {
-                if (Measure().Wal + wal <= limits.Wal) { return write(); }
+                if (Measure().Wal + wal() <= limits.Wal) { return write(); }
                 WalWaits++;
             }
             if (!Checkpoint() && Environment.TickCount64 > deadline) { throw new StoreBackpressureException("backpressure: wal-wait"); }

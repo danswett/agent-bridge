@@ -352,5 +352,8 @@ public sealed partial class InboxStore
         Exec("UPDATE launches SET keeper = $1 WHERE request = $0 AND keeper = $2", requestId, $"{LaunchRow.EndedMark} {session}", $"{keeper} {session}");
         Commit();
         return (int?)open.Count;
-    }, EndWal);
+    }, () => EndWalFor(Launch(requestId) is { Session: { } s }
+        ? Rows("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND r.reconciling = 0 AND r.state IN ($1, $2)",
+            r => r.GetInt64(0), s, (int)Contract.ReceiptState.Queued, (int)Contract.ReceiptState.CancelRequested)[0]
+        : 0));
 }
