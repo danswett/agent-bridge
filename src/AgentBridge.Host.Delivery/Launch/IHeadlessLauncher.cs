@@ -38,6 +38,9 @@ public interface IHeadlessLauncher
     Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) => Task.FromResult<string?>("unsupported");
     // Whether this request's row is a suspended one (an adoption, or an update's keeper, not yet resumed): RecoverHeadless keeps its record.
     bool Adopting(Guid key) => false;
+    // #8257 review: whether this request's resume is still owned (suspended, or claimed by an attempt whose keeper is loading the session): an
+    // unbound adoption record is dropped only when its row recorded a terminal failure, never under a winner that has yet to bind it.
+    bool ResumeOwned(Guid key) => Adopting(key);
     // Whether this request already has a launch row (any state): an audited retry after a restart is reconciled with it, never launched anew.
     bool HasLaunch(Guid key) => false;
     // A suspended launch that is not resumed: marked resume-failed, logged with a fixed code, and the session raises an error.

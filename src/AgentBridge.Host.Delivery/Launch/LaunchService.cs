@@ -1392,8 +1392,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // Marked headless, so a restart before the keeper's launch row exists is still recovered (RecoverHeadless).
         // A resume keeps the session's recorded depth and roles, as a typed resume does (#8257 review).
         var depth = agentPrincipal is not null ? 1 : plan.Resume is not { } kept ? 0 : provenance.DepthKept(kept.Id);
-        // #8257 review: a retry of a resume whose adoption is still suspended keeps that adoption's own record; recovery binds or gives it up.
-        if (!(plan.Resume is not null && headless.Adopting(key) && provenance.Unfinished(key)))
+        // #8257 review: a retry of a resume whose adoption is still suspended (or claimed by an attempt now loading it) keeps that adoption's
+        // own record; recovery or that attempt binds or gives it up.
+        if (!(plan.Resume is not null && headless.ResumeOwned(key) && provenance.Unfinished(key)))
         {
             provenance.Preparing(key, "", worker ? "fleet" : null, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), depth: depth,
                 supersedesFleet: worker && plan.Resume is not null, resumes: plan.Resume?.Id,
@@ -1418,9 +1419,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         void GiveUp(bool failed)
         {
             // #8257 review: an adoption still suspended (a refused retry, or a keeper that could not be spawned after the adopt committed) is
-            // recovered at the next host start, which binds or gives up its record; only this attempt's credential goes.
+            // recovered at the next host start, which binds or gives up its record; only this attempt's credential goes. One that lost the
+            // row's claim to another attempt (its keeper loading the session) leaves the record for that winner to bind.
             bool suspended;
-            try { suspended = plan.Resume is not null && headless.Adopting(key); }
+            try { suspended = plan.Resume is not null && headless.ResumeOwned(key); }
             catch (Exception e) when (e is not OutOfMemoryException) { suspended = true; log($"launch {Short(key)}: its row could not be read ({e.GetType().Name}); its record is kept"); }
             if (suspended) { DropCredential(key, "its headless resume stays suspended"); return; }
             bool gone;
@@ -1593,7 +1595,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // empty session would block role and fleet-history reads. One still suspended keeps it for the next host start.
     void AbandonGivenUp(IHeadlessLauncher headless, Guid key)
     {
-        try { if (!headless.Adopting(key) && provenance.AbandonUnbound(key)) { credentials?.AbandonUnnamed(Provisional(key)); } }
+        try { if (!headless.ResumeOwned(key) && provenance.AbandonUnbound(key)) { credentials?.AbandonUnnamed(Provisional(key)); } }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {Short(key)}: its given-up record could not be dropped ({e.GetType().Name}); it is kept"); }
     }
 

@@ -616,6 +616,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     }
 
     public bool Adopting(Guid key) => Existing()?.Launch(key) is { Suspended: true };
+    public bool ResumeOwned(Guid key) => Existing()?.Launch(key) is { Suspended: true } or { Loading: true };
     public bool HasLaunch(Guid key) => Existing()?.Launch(key) is not null;
 
     // The launches an app update suspended, each with its spawn settings; one whose settings were not kept is given up here.
