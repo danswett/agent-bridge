@@ -621,16 +621,26 @@ public sealed class UpdateObserverLoopTests : IDisposable
         Healthy();
         var handoff = Path.Combine(root, "baseline-handoff.json");
         var open = new FileStream(handoff, FileMode.Open, FileAccess.Read, FileShare.Read);
-        // Released only after several polls of the commit's retry, all inside the health cutoff.
+        // Released only after several polls of the commit's retry, all inside the health cutoff; never waited on unbounded,
+        // and released whatever happens, so a commit that does not retry fails here instead of hanging the run.
         var timers = Volatile.Read(ref time.Timers);
         var release = Task.Run(async () =>
         {
-            while (Volatile.Read(ref time.Timers) < timers + 3) { await Task.Delay(1); }
-            Assert.True(File.Exists(handoff));
-            Assert.NotNull(TransactionNow);
-            open.Dispose();
+            try
+            {
+                var waited = System.Diagnostics.Stopwatch.StartNew();
+                while (Volatile.Read(ref time.Timers) < timers + 3)
+                {
+                    if (waited.Elapsed > TimeSpan.FromSeconds(30)) { throw new TimeoutException("the commit did not retry"); }
+                    await Task.Delay(1);
+                }
+                Assert.True(File.Exists(handoff));
+                Assert.NotNull(TransactionNow);
+            }
+            finally { open.Dispose(); }
         });
-        Assert.Equal("committed", await Step());
+        try { Assert.Equal("committed", await Step()); }
+        finally { open.Dispose(); }
         await release;
 
         Assert.False(File.Exists(handoff));
