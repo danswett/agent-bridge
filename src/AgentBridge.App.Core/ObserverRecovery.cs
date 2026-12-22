@@ -27,8 +27,8 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     public sealed record Failure(string Release, long Generation, DateTimeOffset At);
     // HistoryLost: an earlier journal was damaged, so failures before these are unknown.
     public sealed record Journal(bool HistoryLost, List<Failure> Failures);
-    // Every member present: one missing (HistoryLost too) is damage, never a healthy empty history.
-    static readonly JsonSerializerOptions JournalJson = new() { RespectRequiredConstructorParameters = true };
+    // Every member present, and once: one missing (HistoryLost too) or repeated is damage, never a healthy empty history.
+    static readonly JsonSerializerOptions JournalJson = new() { AllowDuplicateProperties = false, RespectRequiredConstructorParameters = true };
     public TimeProvider Time { get; init; } = TimeProvider.System;
     public Action<string> Log { get; init; } = _ => { };
 
@@ -51,7 +51,7 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         var running = install.In(record.Next.Slot.RelativePath);
         // A launcher whose parent cannot be told (its image, or a root alias's start, unknown) may sit under an alias still
         // running: the stop stays unproven and that launcher is not orphaned behind it.
-        var above = (running ?? []).Where(IsLauncher).Select(l => install.RootAliasAbove(l.Id)).ToList();
+        var above = (running ?? []).Where(IsLauncher).Select(l => install.RootAliasAbove(l)).ToList();
         var doubt = above.Any(a => !a.Known);
         var found = (running ?? []).Select(p => new Process(p.Id, p.StartedAt!.Value.UtcTicks, IsLauncher(p) ? "launcher" : "host"))
             .Concat(above.Select(a => a.Alias).OfType<PeerProcess>().Select(a => new Process(a.Id, a.StartedAt!.Value.UtcTicks, "alias")))
@@ -93,6 +93,8 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         if (!File.Exists(path)) { return new(generation, [], lost); }
         try
         {
+            // A link is never followed (it may name a file outside the root): damaged, and the link itself set aside.
+            if (Linked(path)) { throw new JsonException("linked"); }
             // Whole or damaged: every member, a generation, and every process named by pid, start and kind.
             if (JsonSerializer.Deserialize<FailedPair>(File.ReadAllBytes(path), JournalJson) is { Generation: > 0, Processes: { } processes } read
                 && processes.All(p => p is { Id: > 0, Started: > 0, Kind: "alias" or "launcher" or "host" }))
@@ -104,6 +106,8 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         File.Move(path, Path.Combine(root, $"{aside}{Time.GetUtcNow().UtcTicks}.json"));
         return new(generation, [], true);
     }
+
+    static bool Linked(string path) => new FileInfo(path).LinkTarget is not null;
 
     static void Write<T>(string path, T value)
     {
@@ -137,6 +141,8 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         if (held is null || Time.GetUtcNow() >= UpdateTransaction.Deadline(record)) { return false; }
         // Proven again under the lock: a pair that ended while it was awaited is not done; the next look takes the start path.
         if (running && install.PairIn(previous) is null) { return false; }
+        // And a root alias that came up meanwhile (a person's, or the launcher restarting) is not started a second time.
+        if (!running && install.RootAliasMayRun(control)) { return false; }
         var marker = Path.Combine(profileFolder, HostLauncherContract.StopMarker);
         // This switch's own marker is cleared even when the previous pair already runs (a legacy pair that outlived the
         // switch's deadline): left standing it would stop that launcher's restarts and refuse the next switch.
@@ -152,7 +158,12 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         }
         if (running) { return true; }
         if (Time.GetUtcNow() >= UpdateTransaction.Deadline(record)) { return false; }
-        (start ?? ObserverHosts.Start)(ObserverHosts.RootAliasStart(root, profile)); // started while the lock is held
+        // Started while the lock is held. One that cannot be started leaves the step pending (the next look tries again).
+        try { (start ?? ObserverHosts.Start)(ObserverHosts.RootAliasStart(root, profile)); }
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or IOException)
+        {
+            Log($"switch recovery: the previous pair could not be started: {e.Message}");
+        }
         return false;
     }
 
@@ -166,6 +177,7 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         {
             // Absent: a fresh history, unless damaged evidence says one was lost (a crash after it was set aside).
             journal = !File.Exists(path) ? new(Directory.EnumerateFiles(root, "switch-failures.damaged-*.json").Any(), [])
+                : Linked(path) ? throw new JsonException("linked")
                 : JsonSerializer.Deserialize<Journal>(File.ReadAllBytes(path), JournalJson) is { Failures: { } failures } read
                     && failures.All(f => f is { Release.Length: > 0, Generation: > 0 } && f.At != default) ? read
                 : throw new JsonException("incomplete");
