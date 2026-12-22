@@ -717,7 +717,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // agent-ha-bridge decides it over its cached list (the newest 200 in approved folders,
         // live ones still in it). Decided over every session found instead, one Claude session
         // in a folder nobody approved put "Agency: " on every label of a Copilot-only list.
-        var prefixed = eligible.Select(x => x.Entry.Agent).Distinct().Count() > 1;
+        var prefixed = eligible.Take(KindsAmong).Select(x => x.Entry.Agent).Distinct().Count() > 1;
         // Labels are told apart over that same list, live ones included and ignoring case, as
         // agent-ha-bridge's Get-BridgeResumableSessions does: a repeat gets its id's first eight
         // characters, and one that still repeats is not offered. Told apart over what is left
@@ -770,6 +770,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             var approvals = new Dictionary<string, WorkspaceConfig?>(StringComparer.Ordinal);
             var approved = 0;
+            var offerable = 0;
             foreach (var e in ordered)
             {
                 token.ThrowIfCancellationRequested();
@@ -784,7 +785,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     if (closed) { return; }
                     checkedSoFar.Add((e, w, read));
                 }
-                if (w is not null && ++approved >= KindsAmong) { return; }
+                if (w is null) { continue; }
+                // The newest KindsAmong approved decide the labels; past them the walk goes on only until enough could be offered (#8484 review).
+                if (read is { Owned: false, Unreadable: null }) { offerable++; }
+                if (++approved >= KindsAmong && offerable >= Config.ResumeCount) { return; }
             }
         }
         var pass = Task.Run(Pass, CancellationToken.None);
@@ -800,7 +804,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             done = [.. checkedSoFar];
         }
         var left = ordered.Count - done.Count;
-        return ([.. done.Where(x => x.Workspace is not null).Take(KindsAmong)], expired && left > 0 ? new Omission(left, "deadline") : null);
+        return ([.. done.Where(x => x.Workspace is not null)], expired && left > 0 ? new Omission(left, "deadline") : null);
     }
 
     // #8584 review: the admission reads the launch store, whose lock a stuck ownership read may hold, so within a budget it runs on a

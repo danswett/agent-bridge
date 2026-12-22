@@ -83,6 +83,27 @@ public sealed partial class LaunchFlowTests
         finally { held.Release.Set(); }
     }
 
+    sealed class OwnsAllBut(params string[] free) : IInputOwnership
+    {
+        public bool InboxOwns(string sessionId) => !free.Contains(sessionId);
+    }
+
+    // #8484 review: inbox-owned sessions among the newest 200 approved do not use up the pass, leaving an older one, here another agent's, unoffered.
+    [Fact]
+    public async Task Owned_sessions_filling_the_newest_200_approved_still_leave_older_ones_offered()
+    {
+        const string Free = "55555555-5555-4555-8555-555555555555";
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        ClaudeResumable(Free, app, "Free");
+        File.SetLastWriteTimeUtc(Path.Combine(f.ClaudeHome, "projects", "-" + Path.GetFileName(app), Free + ".jsonl"), DateTime.UtcNow.AddDays(-1));
+        var (service, _, _) = await BudgetedAsync(hold: false, ownership: _ => new OwnsAllBut(Free));
+        for (var i = 0; i < 200; i++) { Resumable($"44444444-4444-4444-8444-{i:D12}", app, $"Owned {i}", DateTimeOffset.UtcNow.AddMinutes(-10).AddSeconds(-i)); }
+
+        var resolved = await service.OptionsResolvedAsync();
+
+        Assert.Equal([Free], resolved.Options.Resumable.Select(r => r.Id));
+    }
+
     // #8484 review: sessions left out at the budget and ones whose ownership could not be read are counted apart, and the log names both.
     [Fact]
     public async Task A_budget_omission_and_an_unreadable_ownership_store_are_both_reported()
