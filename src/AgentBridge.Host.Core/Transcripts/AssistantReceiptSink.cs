@@ -1,4 +1,6 @@
 using System.Text.Json;
+using AgentBridge.Host.Core.Conversation;
+using AgentBridge.Host.Core.Parsing;
 
 namespace AgentBridge.Host.Core.Transcripts;
 
@@ -12,8 +14,11 @@ internal sealed class AssistantReceiptSink(string session, AssistantMessageJourn
     bool _complete;
     bool _indexKnown;
     bool _failed;
+    // This pass's replies with words, and the newest one's record, as history makes its parts (#9100).
+    long _worded;
+    string? _line;
 
-    public void Reset() { journal.BeginReplay(session); _observed.Clear(); (_turnIndex, _record, _complete, _indexKnown) = (-1, null, true, true); parser.Reset(); }
+    public void Reset() { journal.BeginReplay(session); _observed.Clear(); (_turnIndex, _record, _complete, _indexKnown, _worded, _line) = (-1, null, true, true, 0, null); parser.Reset(); }
 
     public void Record(TranscriptRecord record) { _record = record; parser.Record(record); }
     public void Parse(ReadOnlyMemory<byte> line) { Observe(line); parser.Parse(line); }
@@ -49,6 +54,11 @@ internal sealed class AssistantReceiptSink(string session, AssistantMessageJourn
             if (kind == "assistant.turn_start") { _turnIndex++; return; }
             boundaryKnown = true;
             if (kind != "assistant.message") { return; }
+            if (e.TryGetProperty("data", out var said) && said.ValueKind == JsonValueKind.Object && CopilotParser.MainText(said, null) is not null)
+            {
+                _worded++;
+                _line = TurnIds.Of(line.Span);
+            }
             // A main-agent message whose text cannot be hashed is a gap too, but its turn is still known.
             if (!_indexKnown || _record is not { Start: >= 0 } record || _turnIndex < 0 || !Find(span, _top, "timestamp"u8, out var timestamp, out _) || timestamp.TokenType != JsonTokenType.String
                 || !timestamp.TryGetDateTimeOffset(out var at) || !Find(span, _top, "data"u8, out var data, out var dataAt) || data.TokenType != JsonTokenType.StartObject
@@ -117,5 +127,8 @@ internal sealed class AssistantReceiptSink(string session, AssistantMessageJourn
             journal.Flush();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { _failed = true; Gap(indexLost: false); }
+        // Only a transcript read whole since the host started says how many replies it holds; any other pass
+        // leaves the last whole one's mark in place, and before the first there is none (#9100).
+        if (!_failed && _complete) { journal.Mark(session, new ReplyMark(_worded, _line)); }
     }
 }
