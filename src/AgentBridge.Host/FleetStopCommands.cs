@@ -108,11 +108,13 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
         // The check behind a "policy" refusal, a fixed word for the host log: the wire keeps the one code older clients know.
         string? why = null;
         string Policy(string check) { why = check; return "policy"; }
+        // #9129: the same for "scope", which a peer that does not know the finer codes must still receive.
+        string Scope(string check) { why = check; return "scope"; }
         FleetStopReceipt Noted(FleetStopReceipt receipt, string? session)
         {
             if (receipt.Outcome != "ended")
             {
-                log?.Invoke($"fleet end {Short(session)}: {receipt.Outcome} {receipt.Reason ?? "none"}{(receipt.Reason == "policy" && why is not null ? $" ({why})" : "")}");
+                log?.Invoke($"fleet end {Short(session)}: {receipt.Outcome} {receipt.Reason ?? "none"}{(receipt.Reason is "policy" or "scope" && why is not null ? $" ({why})" : "")}");
             }
             return receipt;
         }
@@ -263,8 +265,11 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             {
                 // A held tree's recovery whose root has exited (proven on its held handle) keeps the exact target it bound.
                 var found = sessions.GrantTarget(selected) ?? (rootExited && intent is not null ? target : null);
-                if (found is null || target is not null && target != found || source.Held is not null
-                    || string.Equals(found.Session, subject.Session, StringComparison.OrdinalIgnoreCase) || !FleetGrantLaunch.Local(input.Target, device)) { return "scope"; }
+                if (found is null) { return Scope("no-process"); }
+                if (target is not null && target != found) { return Scope("process-changed"); }
+                if (source.Held is not null) { return Scope("discovery-held"); }
+                if (string.Equals(found.Session, subject.Session, StringComparison.OrdinalIgnoreCase)) { return Scope("self"); }
+                if (!FleetGrantLaunch.Local(input.Target, device)) { return Scope("not-local"); }
                 target = found;
                 if (Machine() is { } machine) { return machine; }
                 return input.Force != true && (source.GetForStop(found.Session) ?? (rootExited ? recoverySession : null)) is { Status: SessionStatus.Working } busy && !StopService.Recoverable(busy)

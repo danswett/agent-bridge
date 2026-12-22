@@ -1393,6 +1393,19 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal((outcome, reason, reason is null ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
         Assert.Equal(why is null ? Array.Empty<string>() : [$"fleet end {id[..8]}: refused policy ({why})"], logs);
     }
+    // #9129: an end by the record refused out of reach stays "scope" on the wire; the host log names the check that refused it.
+    [Theory]
+    [InlineData("held", "discovery-held")]
+    [InlineData("unknown", "no-process")]
+    public async Task A_record_end_out_of_reach_logs_its_check_and_keeps_scope_on_the_wire(string state, string why)
+    {
+        if (state == "held") { source.Held = new("an unrecognised claude process (pid 1)", [AgentKind.Claude]); }
+        var session = state == "unknown" ? Guid.NewGuid().ToString() : id;
+        var logs = new List<string>();
+        var receipt = await EndByRecord(Provenance((_, _) => false, logs: logs), session);
+        Assert.Equal(("refused", "scope", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        Assert.Equal([$"fleet end {session[..8]}: refused scope ({why})"], logs);
+    }
     [Fact]
     public async Task A_session_a_person_started_or_with_an_unreadable_launch_record_is_ended_too()
     {
