@@ -70,6 +70,19 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
         finally { gate.Release(); }
     }
 
+    // #8628 D9/D14: a restarted host's recovery of a binding its launch recorded. Only that exact binding, held now or pending after a
+    // mere lapse, is renewed or taken back; a seat a kill or a person cleared, or another took, answers "gone" and is never claimed
+    // afresh, and the binding quiesced for a handoff answers "quiesced" (its holder's end is still the stop proof).
+    public async Task<SeatClaim> RecoverAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default)
+    {
+        var roleId = RoleSeatId.For(roleName);
+        var gate = Gate(roleId);
+        await gate.WaitAsync(ct);
+        try { return await ClaimLockedAsync(roleId, roleClass, sessionId, activationId, ct, recover: true); }
+        catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { return new("unavailable", roleId, 0); }
+        finally { gate.Release(); }
+    }
+
     SemaphoreSlim Gate(string roleId) => gates.GetOrAdd(roleId, _ => new SemaphoreSlim(1, 1));
 
     async Task<SeatClaim> ClaimLockedAsync(string roleId, string roleClass, string sessionId, string activationId, CancellationToken ct, bool recover = false)
@@ -95,9 +108,9 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
                 held[roleId] = new(roleId, sessionId, activationId, epoch, time.GetUtcNow(), RoleClass: roleClass);
                 return new(null, roleId, epoch);
             }
-            // #9246: a take-back claims only its own pending binding (the relay refuses that once quiesced or ended), at the epoch read;
-            // a seat a person or a kill vacated, or another session took, is never claimed afresh.
-            if (recover && !(state == "quiescing" && own)) { return new("stale", roleId, 0); }
+            // A recovery, or a take-back after a lost renewal (#9246), claims only its own pending binding (the relay refuses that once
+            // quiesced or ended), at the epoch read: a seat a person or a kill vacated, or another session took, is never claimed afresh.
+            if (recover && !(state == "quiescing" && own)) { return new("gone", roleId, 0); }
             var claimed = await RequestAsync(id => new { t = "seat-claim", id, roleId, epoch, holderSessionId = sessionId, activationId }, ct);
             if (Error(claimed) is not { } failed)
             {
@@ -105,6 +118,8 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
                 held[roleId] = new(roleId, sessionId, activationId, now, time.GetUtcNow(), RoleClass: roleClass);
                 return new(null, roleId, now);
             }
+            // The relay answers held for another's seat and for this very binding quiesced for a handoff, whose end is still owed.
+            if (failed == "held" && state == "quiescing" && own) { return new("quiesced", roleId, 0); }
             if (failed != "stale" || attempt == 1) { return new(failed, roleId, 0); }
         }
     }

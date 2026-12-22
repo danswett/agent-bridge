@@ -178,10 +178,19 @@ supersedes "records no launch role" for the lead classes `quality`, `engineering
 claim is logged and the session runs unseated; the launch never fails for it. Once claimed, the host watches that
 session's exact process (pid and start time) and, when it ends, sends `seat-end` (resent until the relay confirms), the stop
 proof a successor waits for ([roster-seats-phase1.md](roster-seats-phase1.md#succession)); leaving discovery proves nothing.
-Known limit: the claim's binding and this exit watch live only in the host's memory. A host restart while the session runs
-loses both, so the lease lapses within 60 seconds into a pending binding that routes to no one, and because the restarted
-host never reports an end it did not watch, a successor waits for a person's `seat-vacate`. Persisting the binding and
-restoring renewal and the exit watch at startup is tracked in #8601.
+The host records each binding before its first claim attempt (role, session, activation, its own device, epoch once known,
+the process's pid and start time, and the account and relay signed in to) in `role-seats.json` in its profile folder, so a
+claim whose reply was lost when the host stopped is still restored. A claim whose exact process cannot be recorded (no
+process, the file unreadable or full; a record is never evicted for another) is not sent, and the session runs unseated. The
+file survives restarts, not the user's own sessions: Phase 1 runs them as the host's Windows user
+([agent-accounts.md](agent-accounts.md#who-may-change-it)). It drops the record once the end is confirmed or the claim
+refused for good (#8601). At startup it restores each of its own records: a process still running is claimed again under
+its activation (renewed, or a merely lapsed binding retaken), retried until the relay is connected and the session published,
+and its exit watched; one that ended while the host was down is ended. The recorded pid and start time decide, never the
+session's absence, and a probe that cannot tell (access denied) is probed again with the seat left as it is. A claim, retry
+or end runs only while the host is signed in to the record's account and relay. A record of another device, account or
+relay, or a file that cannot be read or holds a record without an exact start time, is never acted on (kept as found), so
+that seat waits for a person's `seat-vacate`.
 `--role` cannot be combined with `--json`. Handover limits are not applied here. The class's
 `brief` (#6071, N9) is the launched session's prompt, followed by a blank line and the caller's own
 prompt when one is given; together they must fit the prompt limit, or the launch refuses the same
