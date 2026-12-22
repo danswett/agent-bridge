@@ -2139,9 +2139,10 @@ jobs:
         run: |
           . ./build/app-channels.ps1
           $channel = (Get-AppChannel '${{ matrix.runtime }}').Channel
-          $tags = gh release list -R $env:REPO --exclude-drafts --limit 30 --json tagName | ConvertFrom-Json
+          # Every page of the feed: it is ordered by creation, not version, so a fixed window can hold no older release.
+          $tags = @(gh api --paginate "repos/$env:REPO/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name')
           if ($LASTEXITCODE) { Write-Error 'the release feed cannot be read'; exit 1 }
-          $tag = $tags.tagName | Where-Object { $_ -cmatch '^v\d+\.\d+\.\d+$' -and [semver]$_.Substring(1) -lt [semver]$env:APP_VERSION } |
+          $tag = $tags | Where-Object { $_ -cmatch '^v\d+\.\d+\.\d+$' -and [semver]$_.Substring(1) -lt [semver]$env:APP_VERSION } |
             Sort-Object { [semver]$_.Substring(1) } -Descending | Select-Object -First 1
           if (-not $tag) { Write-Error "no release older than $env:APP_VERSION in $env:REPO's feed"; exit 1 }
           $previous = gh api "repos/$env:REPO/releases/tags/$tag" | ConvertFrom-Json
