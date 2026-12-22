@@ -184,6 +184,8 @@ export function readLaunchOptions(raw) {
     headless: typeof o.headless === 'boolean' ? o.headless : null,
     // The host's agent launch switch is on: the form may offer May start agents.
     agentLaunch: o.agentLaunch === true,
+    // #8558: with headless, the permissions a headless launch needs (allowAll: a headless session cannot answer permission prompts).
+    headlessPermissions: str(o.headlessPermissions),
     trust: (Array.isArray(o.trust) ? o.trust : []).map(readTrustQuestion).filter(Boolean),
     // From a host with launch.options.notice: the answer's version, which its notices name.
     ...(Number.isSafeInteger(o.version) ? { version: o.version } : {}),

@@ -16,12 +16,14 @@ public partial class AgentLiteSenderTests
     static async Task<(Custody Custody, EnvelopeBody First)> IdleItem(Rig rig, Guid request)
     {
         var first = new Custody();
-        rig.Link.Reply = (_, _) => throw new IOException("channel lost");
+        object? sent = null;
+        // The send, not the receipt lookups that follow its lost channel.
+        rig.Link.Reply = (request, _) => { sent ??= request; throw new IOException("channel lost"); };
         await Custodial(rig, first).SendAsync(Caller, Held(request), default);
         var custody = new Custody();
         custody.Held[request] = first.Held[request];
         custody.Idled.Add(request);
-        return (custody, Body(rig.Link.Request!));
+        return (custody, Body(sent!));
     }
 
     [Theory]

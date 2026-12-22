@@ -38,7 +38,7 @@ export function queueSummary(s) {
   if (!Number.isSafeInteger(q?.pendingCount) || q.pendingCount <= 0) { return null; }
   const age = Number.isFinite(q.oldestAgeSeconds) && q.oldestAgeSeconds >= 0
     ? `, oldest ${durationSeconds(Math.floor(q.oldestAgeSeconds))}` : '';
-  return `${q.pendingCount} queued${age}`;
+  return `${q.pendingCount} waiting to be typed${age}`;
 }
 
 const laneParkingAdvice = (s) => `(${s.queueDeferral.laneError}); clear the input box at the machine`;

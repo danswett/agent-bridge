@@ -211,7 +211,7 @@ export class LaunchPanel {
     // Every machine's: one launched on and then left is still followed.
     service.onAny?.((entry) => {
       this.#follow.follow(entry?.hostId, entry, (id) => !!this.session(entry?.hostId, id), (id) => this.session(entry?.hostId, id));
-      this.#heldName(entry);
+      this.#startedElsewhere(entry);
     });
     this.#build();
   }
@@ -231,8 +231,9 @@ export class LaunchPanel {
   // The launch request whose "Try again in a moment" has been timed, and the one whose line is over.
   #busyFor = null;
   #busyEnded = null;
-  // The refused request whose "doesn't offer" a pick of another value put away.
-  #dismissed = null;
+  // By machine, the refused request whose "doesn't offer" a pick of another value put away: one
+  // machine's correction never brings back another's.
+  #dismissed = new Map();
   #busyTimer = null;
   // Folder-trust questions the machine stopped listing, by machine and id: when the neutral line
   // saying so began, which is kept LINGER_READ_MS (#trustQuestions).
@@ -276,7 +277,7 @@ export class LaunchPanel {
     e.model = h('select', { name: 'model' });
     e.effort = h('select', { name: 'effort' });
     e.context = h('select', { name: 'context' });
-    e.permissions = h('select', { name: 'permissions' },
+    e.permissions = h('select', { name: 'permissions', onchange: () => this.#drawHeadless() },
       h('option', { value: ASK }, 'Ask permission'),
       h('option', { value: ALLOW_ALL }, 'Allow all'));
     // The Headless tick (session-adoption.md section 4), as the desktop Launch form has it: no console, its input its inbox. It reads the
@@ -309,6 +310,7 @@ export class LaunchPanel {
       context: field('Context', e.context, e.gone.context),
       permissions: field('Permissions', e.permissions),
       headless: h('label', { class: 'check launch-headless', hidden: true }, e.headless, ' Headless (no console: messages go to its inbox)'),
+      headlessNeeds: h('p', { class: 'note launch-headless-needs', hidden: true }, 'Headless needs Allow all: a headless session cannot answer permission prompts, so with Ask it starts in a console.'),
       plan: h('label', { class: 'check launch-plan', hidden: true }, e.plan, ' Plan mode (Codex plans before it acts)'),
       mayStart: h('label', { class: 'check launch-may-start', hidden: true }, e.mayStart, ' May start agents (the session can start more sessions)'),
       role: field('Role (coordinators only)', e.role),
@@ -333,7 +335,7 @@ export class LaunchPanel {
       h('summary', { 'aria-describedby': 'launch-more-description' }, h('span', { class: 'launch-more-title' }, 'More options'), e.moreSummary),
       e.moreDescription,
       h('div', { class: 'launch-more-body' },
-        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'headlessNote', 'plan', 'mayStart', 'mayStartNote', 'role'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete] : [e.fields[name]])));
+        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'headlessNeeds', 'headlessNote', 'plan', 'mayStart', 'mayStartNote', 'role'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete] : [e.fields[name]])));
     e.more.open = this.#readMoreOpen();
     e.form = h('form', { class: 'launch-form', novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.#press(); } },
       e.fields.agent, e.fields.workspace, e.resumeLink, e.fields.prompt, e.fields.fleetName, e.more,
@@ -640,11 +642,17 @@ export class LaunchPanel {
     const worktree = o?.workspaces.find((w) => w.label === e.workspace.value)?.isolate === true;
     const agent = this.#agent(e.agent.value);
     const offered = agent?.id === 'copilot' ? (o?.headless ?? agent.headless) === true : agent?.id === 'codex' && agent.headless;
-    e.fields.headless.hidden = !(offered && !this.#resumable() && !worktree);
+    // #8558: only with the permissions a headless launch needs (a headless session cannot answer permission prompts): the machine's for
+    // Copilot, and Allow all for Codex, whose approval requests nothing answers yet. With others it hides and says so.
+    const needs = agent?.id === 'codex' ? ALLOW_ALL : o?.headlessPermissions;
+    const shown = offered && !this.#resumable() && !worktree;
+    e.fields.headless.hidden = !(shown && (!needs || e.permissions.value === needs));
+    e.fields.headlessNeeds.hidden = !(shown && e.fields.headless.hidden);
     e.headless.checked = this.#headlessFor[agent?.id] === true;
     // Offered on this machine for some agent: Copilot by the top-level flag (or its own), Codex only by its own.
     const anyOffered = o && ((o.headless ?? this.#agent('copilot')?.headless) === true || this.#agent('codex')?.headless === true);
-    const why = !o || !e.fields.headless.hidden ? ''
+    // Shown but hidden for its permissions is said by headlessNeeds (#8558), so this note stays empty then.
+    const why = !o || shown ? ''
       : !anyOffered ? `Headless isn't available on ${this.#target?.machineName || 'this machine'}.`
         : this.#resumable() ? "Headless isn't available for a resumed session."
           : !offered ? `Headless isn't available for ${agent?.label ?? 'this agent'}.`
@@ -800,18 +808,25 @@ export class LaunchPanel {
     // A machine newly picked starts from what was remembered on it (ui.md 6.15 rule 4), checked against what it offers now.
     const fresh = e.agent.dataset.scope === undefined;
     const mem = this.#target ? recall(this.storage, this.#target.hostId) : { agents: {} };
+    // Checked on every draw, not only a fresh one (#7961): a remembered choice showing until a push removed it is named.
+    // Said once: a later draw never clears a note; a person's pick does (#remember).
+    const shown = { agent: e.agent.value, workspace: e.workspace.value };
+    const lost = (key, ok) => ok && mem[key] && (fresh || shown[key] === mem[key]) && e[key].value !== mem[key];
     LaunchPanel.#fill(e.agent, agents.map((a) => [a.id, a.label]), resume?.launcher ?? [fresh ? mem.agent : null, o.defaults.agent]);
-    if (fresh) { LaunchPanel.#gone(e.gone.agent, !resume && mem.agent && e.agent.value !== mem.agent ? goneNote(mem.agentLabel ?? mem.agent, name) : ''); }
+    if (lost('agent', !resume)) { LaunchPanel.#gone(e.gone.agent, goneNote(mem.agentLabel ?? mem.agent, name)); } else if (fresh) { LaunchPanel.#gone(e.gone.agent, ''); }
     const agent = this.#agent(e.agent.value);
     LaunchPanel.#fill(e.workspace, o.workspaces.map((w) => [w.label, w.isolate ? `${w.label} (new worktree)` : w.label]), [fresh ? mem.workspace : null, o.defaults.workspace]);
-    if (fresh) { LaunchPanel.#gone(e.gone.workspace, (!resume || resume.remote) && o.workspaces.length > 0 && mem.workspace && e.workspace.value !== mem.workspace ? goneNote(mem.workspace, name) : ''); }
+    if (lost('workspace', (!resume || resume.remote) && o.workspaces.length > 0)) { LaunchPanel.#gone(e.gone.workspace, goneNote(mem.workspace, name)); } else if (fresh) { LaunchPanel.#gone(e.gone.workspace, ''); }
     if (agent?.profiles) { LaunchPanel.#fill(e.profile, [[AGENT_DEFAULT, 'Default profile'], ...agent.profiles.map((p) => [p, p])], agent.defaults.profile ?? AGENT_DEFAULT, agent.id); }
     for (const axis of ['model', 'effort', 'context']) {
       const values = tuning(agent?.[`${axis}s`] ?? [], agent?.defaults[axis]);
       // Another agent (or machine): that agent's remembered value here, else its default.
       const was = e[axis].dataset.scope !== (agent?.id ?? '') ? mem.agents[agent?.id]?.[axis] ?? null : undefined;
+      const rem = mem.agents[agent?.id]?.[axis];
+      const held = was === undefined && rem != null && e[axis].value === rem;
       LaunchPanel.#fill(e[axis], [[AGENT_DEFAULT, 'Agent default'], ...values.map((v) => [v, v])], [was, agent?.defaults[axis] ?? AGENT_DEFAULT], agent?.id ?? '');
       if (was !== undefined) { LaunchPanel.#gone(e.gone[axis], values.length > 0 && was !== null && e[axis].value !== was ? goneNote(was, name) : ''); }
+      else if (held && values.length > 0 && e[axis].value !== rem) { LaunchPanel.#gone(e.gone[axis], goneNote(rem, name)); }
       e.fields[axis].hidden = values.length === 0;
       e.fields[axis].dataset.offered = values.length > 0 ? 'yes' : '';
     }
@@ -1171,9 +1186,9 @@ export class LaunchPanel {
   // so a later redraw of the same outcome does not say them again.
   #settingChanged(ev) {
     const entry = this.#target ? this.service.get(this.#target.hostId) : null;
-    const refusal = entry?.state === 'done' && entry.outcome === 'refused' && entry.request !== this.#dismissed ? classifyRefusal(entry.reason, entry.detail?.code) : null;
+    const refusal = entry?.state === 'done' && entry.outcome === 'refused' && entry.request !== this.#dismissed.get(entry.hostId) ? classifyRefusal(entry.reason, entry.detail?.code) : null;
     const named = refusal?.kind === 'notOffered' && ev?.target != null && ev.target === this.els[refusal.control];
-    if (named) { this.#dismissed = entry.request; }
+    if (named) { this.#dismissed.set(entry.hostId, entry.request); }
     if (!this.#localLine && !named) { return; }
     this.#localLine = null;
     this.#show(entry);
@@ -1214,19 +1229,30 @@ export class LaunchPanel {
   #clearName(sent) {
     if (sent == null) { return; }
     this.#launchedNames.add(sent);
-    if (this.els.fleetName.value.trim() !== sent) { return; }
+    if (this.els.fleetName.value !== sent) { return; }
     this.els.fleetName.value = '';
     this.#nameEdited = false;
     this.#suggestName();
   }
 
-  // A launch started on a machine not shown (picked away while it ran) holds its name too: the
-  // box, unless edited, is suggested past it; an edit is kept, its problem drawn again.
+  // A launch started on a machine not shown (picked away while it ran) took its first message and
+  // Role with it, as one started here does: each goes from the box once, if unchanged since.
+  #startedElsewhere(entry) {
+    if (entry?.state !== 'done' || entry.outcome !== 'started' || entry.hostId === this.#target?.hostId || this.#startedRequests.has(entry.request)) { return; }
+    this.#startedRequests.add(entry.request);
+    this.#clearPrompt(entry.answer?.prompt, entry.answer?.coordinatorRole);
+    this.#heldName(entry);
+  }
+
+  #startedRequests = new Set();
+
+  // It holds its name too: the box, unless edited, is suggested past it; an edit is kept, its
+  // problem drawn again.
   #heldName(entry) {
-    const sent = entry?.state === 'done' && entry.outcome === 'started' ? entry.answer?.fleetName : null;
-    if (sent == null || entry.hostId === this.#target?.hostId || this.#launchedNames.has(sent)) { return; }
+    const sent = entry.answer?.fleetName;
+    if (sent == null || this.#launchedNames.has(sent)) { return; }
     this.#launchedNames.add(sent);
-    if (this.els.fleetName.value.trim() === sent) { this.#nameEdited = false; }
+    if (this.els.fleetName.value === sent) { this.#nameEdited = false; }
     this.#suggestName();
   }
 
@@ -1391,7 +1417,7 @@ export class LaunchPanel {
       }, LAUNCH_BUSY_PAUSE_MS);
     }
     // What the form says of its own settings stands over the last launch's words until one changes.
-    if (entry?.state === 'done' && entry.request === this.#dismissed) { shown = { text: '', tone: '' }; }
+    if (entry?.state === 'done' && entry.request === this.#dismissed.get(entry.hostId)) { shown = { text: '', tone: '' }; }
     if (this.#localLine) { shown = this.#localLine; }
     this.root.dataset.launch = this.#localLine ? 'invalid' : !entry ? 'none' : entry.state !== 'done' ? entry.state : entry.outcome;
     // Said once: drawn again unchanged (each listing redraws it), a polite live region would say
