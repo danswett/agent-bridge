@@ -77,12 +77,20 @@ public static partial class InstallStateFile
     // The folders this installation's programs may run from, as full paths: exactly the record's current, previous and
     // pending. Without a usable record, what Adopt would start from. current\ is named only when there is nothing else
     // to name, the installation not yet converted; once a record or a pointer exists, a program in current\ is the
-    // pre-slot copy an old shortcut starts (audit row 11) and is not one of ours. Never throws.
+    // pre-slot copy an old shortcut starts (audit row 11) and is not one of ours. Never throws: a root that is no path
+    // names no folder, so nothing may run from it.
     public static IReadOnlyList<string> NamedFolders(string root)
     {
-        var state = Read(root).State ?? Adopt(root);
-        return state is null ? [Path.Combine(Path.GetFullPath(root), "current")]
-            : [.. new[] { state.Current, state.Previous, state.Pending }.OfType<VersionRef>()
-                .Select(v => Path.GetFullPath(Path.Combine(root, v.Folder))).Distinct(StringComparer.OrdinalIgnoreCase)];
+        try
+        {
+            var state = Read(root).State ?? Adopt(root);
+            return state is null ? [Path.Combine(Path.GetFullPath(root), "current")]
+                : [.. new[] { state.Current, state.Previous, state.Pending }.OfType<VersionRef>()
+                    .Select(v => Path.GetFullPath(Path.Combine(root, v.Folder))).Distinct(StringComparer.OrdinalIgnoreCase)];
+        }
+        catch (Exception e) when (e is ArgumentException or IOException or NotSupportedException or System.Security.SecurityException or UnauthorizedAccessException)
+        {
+            return [];
+        }
     }
 }

@@ -229,6 +229,32 @@ public sealed class InstallStateTests : IDisposable
         Assert.Null(written);
         Assert.False(string.IsNullOrWhiteSpace(why));
     }
+
+    [Theory]
+    [InlineData(null), InlineData(""), InlineData("\0")]
+    public void A_root_that_is_no_path_names_no_folder_and_nothing_throws(string? bad) =>
+        Assert.Empty(InstallStateFile.NamedFolders(bad!));
+
+    [Fact]
+    public void A_link_swapped_in_between_the_look_and_the_open_is_refused()
+    {
+        Written(null, new InstallState(V1));
+        var outside = Directory.CreateDirectory(Path.Combine(root, "outside")).FullName;
+        Assert.Null(InstallStateFile.Write(outside, null, new InstallState(V2)).Why);
+        var target = Path.Combine(outside, InstallStateFile.FileName);
+        try { System.IO.File.CreateSymbolicLink(Path.Combine(root, "probe"), target); }
+        catch (Exception e) when (OperatingSystem.IsWindows() && e is UnauthorizedAccessException or IOException) { return; }
+        InstallStateFile.BeforeOpen.Value = p => { System.IO.File.Delete(p); System.IO.File.CreateSymbolicLink(p, target); };
+        try
+        {
+            var read = InstallStateFile.Read(root);
+            Assert.Equal(StateRead.Damaged, read.Read);
+            Assert.Contains("link", read.Why);
+        }
+        finally { InstallStateFile.BeforeOpen.Value = null; }
+        Assert.Equal(V2, InstallStateFile.Read(outside).State!.Current);
+    }
+
     [Fact]
     public void A_repeated_or_too_deep_unknown_member_still_leaves_a_record_that_reads()
     {

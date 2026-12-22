@@ -1,6 +1,8 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace AgentBridge.Local.Updates;
 
@@ -184,22 +186,52 @@ public static partial class InstallStateFile
         return [.. read];
     }
 
+    // Tests swap the file between the path's look and the open.
+    internal static readonly AsyncLocal<Action<string>?> BeforeOpen = new();
+
     // The file's bytes; null with no reason when it is not there, null with a reason when it cannot be used.
     static byte[]? Bytes(string path, int limit, out string? why)
     {
         why = null;
         if (Linked(path)) { why = "a link is in its path"; return null; }
+        BeforeOpen.Value?.Invoke(path);
         FileStream file;
-        try { file = new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete); }
+        try { file = Open(path); }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return null; }
         using (file)
         {
+            // What the handle opened, not what the path showed a moment ago: a link swapped in between is refused here.
+            if ((File.GetAttributes(file.SafeFileHandle) & FileAttributes.ReparsePoint) != 0) { why = "a link is in its path"; return null; }
             if (file.Length is <= 0 || file.Length > limit) { why = $"its size ({file.Length} bytes) is outside 1 to {limit}"; return null; }
             var bytes = new byte[file.Length];
             file.ReadExactly(bytes);
             return bytes;
         }
     }
+
+    // On Windows the link itself is opened, never what it points at (FILE_FLAG_OPEN_REPARSE_POINT). Elsewhere a link is
+    // followed and only the look before the open guards it.
+    static FileStream Open(string path)
+    {
+        if (!OperatingSystem.IsWindows()) { return new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete); }
+        var handle = CreateFile(Path.GetFullPath(path), 0x80000000, FileShare.Read | FileShare.Delete, 0, 3, 0x00200000, 0);
+        if (handle.IsInvalid)
+        {
+            var error = Marshal.GetLastPInvokeError();
+            handle.Dispose();
+            throw error switch
+            {
+                2 => new FileNotFoundException(null, path),
+                3 => new DirectoryNotFoundException(),
+                5 => new UnauthorizedAccessException(),
+                _ => new IOException($"the record could not be opened (error {error})"),
+            };
+        }
+        return new(handle, FileAccess.Read);
+    }
+
+    [DllImport("kernel32", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFile(string name, uint access, FileShare share, nint security, uint disposition, uint flags, nint template);
 
     // A link standing where the file should be would have it read from, or written to, somewhere else. Only the path
     // itself is looked at. SlotLayout and SlotPointer refuse a link anywhere above it as well, and an installation under
