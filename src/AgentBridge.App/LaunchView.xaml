@@ -214,6 +214,9 @@
                                 ItemTemplate="{StaticResource ChoiceTemplate}"
                                 ItemsSource="{x:Bind ViewModel.PermissionChoices}" SelectedItem="{x:Bind ViewModel.Permissions, Mode=OneWay}"
                                 SelectionChanged="OnPicked" />
+                            <TextBlock
+                                AutomationProperties.AutomationId="LaunchPermissionsNote" Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                                Text="{x:Bind ViewModel.PermissionsNote, Mode=OneWay}" Visibility="{x:Bind local:Ui.Some(ViewModel.PermissionsNote), Mode=OneWay}" />
                             <CheckBox
                                 Content="Headless (no console: messages go to its inbox)"
                                 AutomationProperties.AutomationId="LaunchHeadless"

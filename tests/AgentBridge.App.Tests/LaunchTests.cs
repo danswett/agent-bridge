@@ -407,7 +407,7 @@ public sealed class LaunchTests : IAsyncLifetime
         {
             LaunchChoices = new Dictionary<string, LaunchMemory>
             {
-                [Machine.LocalKey] = new() { Agent = "gone", AgentLabel = "Old agent", Workspace = "moved", Agents = new Dictionary<string, LaunchAgentMemory> { ["copilot"] = new(Model: "retired-model", Effort: "low") } },
+                [Machine.LocalKey] = new() { Agent = "gone", AgentLabel = "Old agent", Workspace = "moved", Permissions = "askFirst", Agents = new Dictionary<string, LaunchAgentMemory> { ["copilot"] = new(Model: "retired-model", Effort: "low") } },
             },
         };
         var page = TestUi.Read(() => { var l = new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }; l.Opened(); return l; });
@@ -416,13 +416,16 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal("moved is no longer offered on Test PC. Using the default.", page.WorkspaceNote);
         Assert.Equal("retired-model is no longer offered on Test PC. Using the default.", page.ModelNote);
         Assert.Equal("", page.EffortNote);
+        Assert.Equal("askFirst is no longer offered on Test PC. Using the default.", page.PermissionsNote);
         var s = page.Settings();
-        Assert.Equal(("copilot", "bridge", "gpt-6.1-sol", "low"), (s.Agent, s.Workspace, s.Model, s.Effort));
+        Assert.Equal(("copilot", "bridge", "gpt-6.1-sol", "low", LaunchProtocol.AllowAll), (s.Agent, s.Workspace, s.Model, s.Effort, s.Permissions));
 
         ui.Post(() => page.Model = Pick(page.Models, "claude-opus-5.5"));
         Assert.Equal("", page.ModelNote);
         Assert.Equal("Old agent is no longer offered on Test PC. Using the default.", page.AgentNote);
         Assert.Equal("claude-opus-5.5", prefs.LaunchChoices![Machine.LocalKey].Agents!["copilot"].Model);
+        ui.Post(() => page.Permissions = Pick(page.PermissionChoices, LaunchProtocol.Ask));
+        Assert.Equal("", page.PermissionsNote);
     }
 
     // ui.md 6.15 rules 3 and 4: checked every time the form is drawn, so a pick that survived an earlier draw and that a
