@@ -549,12 +549,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             // Q2 GPT on #8626: a refresh still waiting for its keeper (its row suspended, so not among these) is waited for too when the stop
             // is given back; otherwise the bulk resume would start its session while the old keeper still holds the drain.
             KeeperProcess[] refreshing = ending is { Process: { } p } ? [p] : [];
-            if (Existing() is not { } current) { return new(refreshing, true); }
+            if (Existing() is not { } current) { return Took(new(refreshing, true)); }
             var keepers = Connected(current);
             IReadOnlyList<Guid> suspended;
             if (held is null)
             {
-                if (keepers.Count == 0) { return new(refreshing, true); }
+                if (keepers.Count == 0) { return Took(new(refreshing, true)); }
                 var (busy, all) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
                 if (busy is not null) { log($"not stopping for the update yet: headless session {busy[..Math.Min(8, busy.Length)]} is in a turn"); return null; }
                 suspended = all;
@@ -576,7 +576,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 suspended = [.. holds.Select(h => h.Request)];
                 foreach (var h in holds) { holding.TryRemove(h.Request, out _); }
                 holds = [];
-                if (suspended.Count == 0) { return new(refreshing, true); }
+                if (suspended.Count == 0) { return Took(new(refreshing, true)); }
             }
             using var bound = new CancellationTokenSource(EndSend);
             var sent = await Task.WhenAll(suspended.Select(request => Channels.EndAsync(request, bound.Token)
@@ -585,7 +585,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             var ended = suspended.Select(request => Process(keepers[request])).OfType<KeeperProcess>().Concat(refreshing).ToList();
             log(missed == 0 ? $"suspended {ended.Count} headless keeper(s) for the update; the new host resumes their sessions"
                 : $"not stopping for the update yet: {missed} suspended headless keeper(s) could not be asked to end; all are resumed once they have exited");
-            return new(ended, missed == 0);
+            return Took(new(ended, missed == 0));
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
@@ -594,6 +594,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             return null;
         }
         finally { suspending.Release(); }
+
+        // Copilot on #8626: the update now owns the pending refresh's keeper (it is among those ended), so no later tick resumes it under a
+        // stopping host; a stop given back resumes it with the other suspended sessions once its keeper has exited.
+        KeeperSuspension Took(KeeperSuspension suspension) { ending = null; return suspension; }
     }
 
     // #8439 part 2: taken by an update's suspension and by a refresh, held only while either sends its end or resumes, never while a keeper exits.
@@ -694,7 +698,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             var older = Channels.Releases(current).Older.ToHashSet();
             foreach (var request in Channels.Connected())
             {
-                if (store.Launch(request) is { Registered: true, Session: { } session }) { now[session] = new(Channels.ReleaseOf(request), older.Contains(request)); }
+                // Copilot on #8626: a keeper suspended and asked to end is still shown until it disconnects.
+                if (store.Launch(request) is { Session: { } session } row && (row.Registered || row.Suspended)) { now[session] = new(Channels.ReleaseOf(request), older.Contains(request)); }
             }
         }
         var changed = new List<string>();

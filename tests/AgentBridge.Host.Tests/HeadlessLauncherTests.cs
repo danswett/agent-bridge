@@ -919,8 +919,9 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Null(refreshed);
         Assert.NotNull(await headless.SuspendForUpdateAsync());
         Volatile.Write(ref running, false);
-        Assert.Equal(ended, await Tick());
-        Assert.Equal([ended], resumed);
+        // Copilot on #8626: the update's suspension took the pending refresh over, so no tick resumes it under a stopping host.
+        Assert.Null(await Tick());
+        Assert.Empty(resumed);
     }
 
     // #8439 part 4: each connected keeper's release as its session's row shows it; a refresh tick returns the sessions whose keeper changed.
@@ -942,6 +943,26 @@ public sealed class HeadlessLauncherTests : IDisposable
         olderChannel.Closing.SetResult();
         Assert.Equal([olderSession], headless.KeepersChanged("1.0.1"));
         Assert.Null(headless.KeeperOf(olderSession));
+    }
+
+    // Copilot on #8626: a keeper suspended and asked to end stays connected until it exits; its row keeps its release meanwhile.
+    [Fact]
+    public async Task A_suspended_keeper_still_connected_keeps_its_release_shown()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var older = (await Named(headless)).Key;
+        var session = Store()!.Launch(older)!.Session!;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(older, channel, "1.0.0");
+        Assert.Equal([session], headless.KeepersChanged("1.0.1"));
+
+        Assert.True((await headless.SuspendForUpdateAsync())!.Complete);
+        Assert.True(Store()!.Launch(older)!.Suspended);
+        Assert.Empty(headless.KeepersChanged("1.0.1"));
+        Assert.Equal(new SessionKeeper("1.0.0", true), headless.KeeperOf(session));
+        channel.Closing.SetResult();
+        Assert.Equal([session], headless.KeepersChanged("1.0.1"));
     }
 
     // Q2 GPT on #8626: an update's suspension taken while a refresh still waits for its keeper names that keeper among those to end, so its
@@ -968,6 +989,9 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.False(given.IsCompleted);
         Volatile.Write(ref running, false);
         await given;
+        var resumed = new List<Guid>();
+        Assert.Null(await headless.RefreshAsync("1.0.1", (k, _) => { resumed.Add(k); return Task.CompletedTask; }, CancellationToken.None));
+        Assert.Empty(resumed);
     }
 
     // Convert to headless: a typed session whose console exited is adopted as a launch born suspended, inbox-owned, with its spawn settings
