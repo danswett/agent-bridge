@@ -375,6 +375,27 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Single(Directory.GetFiles(root, "switch-failed-pair.damaged-g3-*.json"));
     }
 
+    // #7343 review (Hvexy): a legacy switch timed out after the old host exited but before its launcher saw the stop: no
+    // pair and no root alias run, but clearing the marker would let that launcher restart its host beside the root alias's
+    // pair. The step waits, the marker standing, until the recorded old launcher (pid and start) has gone.
+    [Fact]
+    public void The_previous_pair_waits_for_the_recorded_old_launcher_before_clearing_the_marker()
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, LegacySwitch.MarkerText(3));
+        table[Record.OldPair.LauncherPid] = [new(Record.OldPair.LauncherPid, T, Path.Combine(root, "current", Exe("agent-bridge-hostw"))), new(5, T, Path.Combine(root, Exe("explorer")))];
+        var actions = Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Empty(starts);
+        Assert.Equal(LegacySwitch.MarkerText(3), File.ReadAllText(marker));
+
+        table.Remove(Record.OldPair.LauncherPid);
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Single(starts);
+        Assert.False(File.Exists(marker));
+    }
+
     [Fact]
     public void Without_the_stop_markers_lock_nothing_is_started()
     {
