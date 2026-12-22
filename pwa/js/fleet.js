@@ -304,8 +304,8 @@ export class FleetStatus {
       if (link.phase !== 'open' || !client) { continue; }
       // What the machine says now, refreshed hellos included (read-only, say).
       this.#note(id, link.machine, link.capabilities);
-      // Its own channel draws its live load; a hello that no longer offers it leaves no probed bars behind.
-      if (!link.capabilities.includes('load')) { this.#loads.delete(id); }
+      // Its own channel draws its live load: a probed reading is for a machine not shown (#8940).
+      this.#loads.delete(id);
       this.#followUpdates(link);
       this.#readSignIns(link);
       if (this.#viewed.get(id) === client) { continue; }
@@ -406,20 +406,29 @@ export class FleetStatus {
       const hello = await client.hello();
       if (viewed() || forgotten()) { return; }
       this.#note(id, hello.machine, hello.capabilities);
-      if (hello.capabilities.includes(USAGE.capability)) {
-        const report = await client.usage({ shared: hello.capabilities.includes(USAGE.shared) });
-        if (!viewed() && !forgotten()) { this.book.set(id, report, hello.machine?.name); }
-      } else {
-        // Said by the machine itself, so its last report goes; one that cannot be reached keeps it.
-        this.book.delete(id);
-      }
-      if (hello.capabilities.includes(UPDATE.capability)) {
-        const state = await client.updateState();
-        if (!viewed() && !forgotten()) { this.#updates.set(id, state); }
-      } else if (!viewed() && !forgotten()) { this.#updates.delete(id); }
+      // Each optional read on its own: one that fails (usage, update state, sign-in devices) must not keep the load
+      // from being read, nor a machine that stopped offering load from losing its bars. The first failure is rethrown last.
+      let failed = null;
+      try {
+        if (hello.capabilities.includes(USAGE.capability)) {
+          const report = await client.usage({ shared: hello.capabilities.includes(USAGE.shared) });
+          if (!viewed() && !forgotten()) { this.book.set(id, report, hello.machine?.name); }
+        } else {
+          // Said by the machine itself, so its last report goes; one that cannot be reached keeps it.
+          this.book.delete(id);
+        }
+      } catch (e) { failed ??= e; }
+      try {
+        if (hello.capabilities.includes(UPDATE.capability)) {
+          const state = await client.updateState();
+          if (!viewed() && !forgotten()) { this.#updates.set(id, state); }
+        } else if (!viewed() && !forgotten()) { this.#updates.delete(id); }
+      } catch (e) { failed ??= e; }
       if (hello.capabilities.includes(SIGN_IN_DEVICES.capability)) {
-        const read = readSignInDevices(await client.request(SIGN_IN_DEVICES.op));
-        if (!viewed() && !forgotten()) { if (read) { this.#signIns.set(id, read); } else { this.#signIns.delete(id); } }
+        try {
+          const read = readSignInDevices(await client.request(SIGN_IN_DEVICES.op));
+          if (!viewed() && !forgotten()) { if (read) { this.#signIns.set(id, read); } else { this.#signIns.delete(id); } }
+        } catch (e) { failed ??= e; }
       } else if (!viewed() && !forgotten()) { this.#signIns.delete(id); }
       // One load.get, no subscription: its channel closes with the look.
       if (hello.capabilities.includes('load')) {
@@ -427,6 +436,7 @@ export class FleetStatus {
         const read = await client.request('load.get').then(readLoad, (e) => { if (e instanceof HostError && e.fromHost) { return null; } throw e; });
         if (!viewed() && !forgotten()) { if (read) { this.#loads.set(id, { ...read, readAt: this.now() }); } else { this.#loads.delete(id); } }
       } else if (!viewed() && !forgotten()) { this.#loads.delete(id); }
+      if (failed) { throw failed; }
       this.#retime();
     } catch {
       if (forgotten()) { return; }

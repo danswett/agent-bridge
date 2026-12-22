@@ -714,3 +714,45 @@ test('a machine shown whose hello no longer offers load has its probed load drop
   assert.equal(fleet.probedLoad('a'), null);
   fleet.clear();
 });
+test('a machine shown that still offers load has its probed load dropped: its own feed is the only figure', async () => {
+  const { hosts, fleet } = fleetWith({ a: { machine: {}, capabilities: ['sessions.read', 'load'], answer: (op) => (op === 'load.get' ? { state: 'fresh', ageMs: 0, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 } } : null) } });
+  fleet.probe();
+  await fleet.idle();
+  assert.notEqual(fleet.probedLoad('a'), null);
+
+  hosts.view({ id: 'a', client: { synced: true, on() {} }, machine: {}, capabilities: ['sessions.read', 'load'] });
+  assert.equal(fleet.probedLoad('a'), null);
+  fleet.clear();
+});
+test('a refused or failed sign-in devices read does not keep a machine not shown from having its load read', async () => {
+  const { connection, fleet } = fleetWith({ a: { machine: {}, capabilities: ['sessions.read', 'signin.devices', 'load'], answer: (op) => {
+    if (op === 'signin.devices') { throw new HostError('signin.devices', 'not available', { fromHost: true }); }
+    return op === 'load.get' ? { state: 'fresh', ageMs: 0, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 } } : null;
+  } } });
+  fleet.probe();
+  await fleet.idle();
+  assert.deepEqual(connection.hosts.a.requests.map((r) => r.op), ['signin.devices', 'load.get']);
+  assert.notEqual(fleet.probedLoad('a'), null);
+});
+// #9105 review HmN6q: a failed usage or update-state read must not keep the load from being read, nor
+// keep a machine that stopped offering load from losing its bars.
+for (const failing of ['usage', 'update']) {
+  test(`a failed ${failing} read does not keep a machine not shown from having its load read, or dropped once not offered`, async () => {
+    let now = 1000;
+    const { connection, fleet } = fleetWith({ a: { machine: {}, capabilities: ['sessions.read', 'usage', 'update', 'load'], usage: usage(40), update: null,
+      answer: (op) => (op === 'load.get' ? { state: 'fresh', ageMs: 0, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 } } : null) } },
+    { now: () => now });
+    const makeClient = fleet.makeClient;
+    fleet.makeClient = (ch) => ({ ...makeClient(ch), [failing === 'usage' ? 'usage' : 'updateState']: async () => { throw new HostError(failing, 'not available', { fromHost: true }); } });
+    fleet.probe();
+    await fleet.idle();
+    assert.ok(connection.hosts.a.requests.some((r) => r.op === 'load.get'));
+    assert.notEqual(fleet.probedLoad('a'), null);
+
+    connection.hosts.a.capabilities = ['sessions.read', 'usage', 'update'];
+    now += 60000;
+    fleet.probe();
+    await fleet.idle();
+    assert.equal(fleet.probedLoad('a'), null);
+  });
+}
