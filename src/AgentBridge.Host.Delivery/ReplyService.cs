@@ -1167,6 +1167,8 @@ public sealed partial class ReplyService : ISessionReplier
                 }
                 sends = [.. fenced, new("", true, plan.Composed)];
             }
+            // #8812 review: a fenced direct reply stopped part way leaves its words marked as a handoff's are, so no later reply submits them.
+            var marks = handoff is not null || stillCurrent is not null;
             result = new InjectionResult(InjectionStatus.Typed, "ok");
             for (var next = 0; next < sends.Count;)
             {
@@ -1178,8 +1180,8 @@ public sealed partial class ReplyService : ISessionReplier
                     try { (shown, check) = await AwaitBoxAsync(agent, pid, after, handoff is not null, requireIdle, box.Rows); }
                     catch (Exception e)
                     {
-                        // Keys have gone: the staged files must stay for the agent; a handoff's words may be in the box, so nothing joins them.
-                        if (handoff is not null) { fragments[session.Id] = (pid, plan.Composed); }
+                        // Keys have gone: the staged files must stay for the agent; a fenced send's words may be in the box, so nothing joins them.
+                        if (marks) { fragments[session.Id] = (pid, plan.Composed); }
                         return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"could not read the screen of {name} {Short(session.Id)} part way through a reply", e), null, KeysWent: true);
                     }
                     if (shown is null)
@@ -1203,8 +1205,8 @@ public sealed partial class ReplyService : ISessionReplier
                 try { result = await injector.InjectAsync(pid, keys); if (!sent && result.Status == InjectionStatus.NothingTyped) { nothingTyped?.Invoke(); } }
                 catch (Exception e)
                 {
-                    // #8527 P2: the injector may have typed part of this send before it threw, so a handoff's words may be in the box.
-                    if (handoff is not null) { fragments[session.Id] = (pid, plan.Composed); }
+                    // #8527 P2: the injector may have typed part of this send before it threw, so a fenced send's words may be in the box.
+                    if (marks) { fragments[session.Id] = (pid, plan.Composed); }
                     return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"the injector failed while typing a reply into {name} {Short(session.Id)}", e), null, KeysWent: true);
                 }
                 finally { timeline.InjectEnd(); }
@@ -1222,7 +1224,7 @@ public sealed partial class ReplyService : ISessionReplier
                         var bound = (send.After?.Length ?? 0) + wrote;
                         return await StoppedAsync(plan.Composed, $"injector {result.Status}: {result.Detail}", result.Status == InjectionStatus.NothingTyped || result.TextWritten is not null ? bound : null, bound, box.Rows);
                     }
-                    if (handoff is not null && entered) { fragments[session.Id] = (pid, plan.Composed); }
+                    if (handoff is not null ? entered : marks && (sent || result.Status != InjectionStatus.NothingTyped)) { fragments[session.Id] = (pid, plan.Composed); }
                     break;
                 }
                 sent = true;
@@ -1331,6 +1333,15 @@ public sealed partial class ReplyService : ISessionReplier
         bool Says(AgentPrompt p) => plan.Says(p) || before is not null && plan.SaysAfter(p, before);
         var pressed = 0;
         var began = options.Time.GetTimestamp();
+        // #8812 review: a fenced retry stopped with the reply still unrecorded marks it while the typing slot is held, so no later reply submits it.
+        void MarkLeft()
+        {
+            if (fence is null) { return; }
+            bool recorded;
+            try { recorded = Prompts(agent, transcript, from).Prompts.Any(Says); }
+            catch (Exception e) when (e is not OutOfMemoryException) { recorded = false; }
+            if (!recorded) { fragments[sessionId] = (pid, plan.Composed); }
+        }
         while (true)
         {
             var started = options.Time.GetTimestamp();
@@ -1354,7 +1365,7 @@ public sealed partial class ReplyService : ISessionReplier
                 // runs, and only into the box holding this reply, so never into a prompt.
                 if (probe.Active() is not null) { return; }
                 // A fenced send (Lite) whose authority is gone presses nothing more: killed, revoked or another account.
-                if (fence?.Invoke() is { } lost) { log($"not pressing Enter again in {Short(sessionId)}: {lost}"); return; }
+                if (fence?.Invoke() is { } lost) { MarkLeft(); log($"not pressing Enter again in {Short(sessionId)}: {lost}"); return; }
                 if (Prompts(agent, transcript, from).Prompts.Any(Says)) { return; }
                 if (!processes.GetAgentProcesses(agent).Any(p => p.Id == pid) || guard.Refuse(pid) is not null) { return; }
                 var screen = await injector.ReadScreenAsync(pid);
@@ -1376,10 +1387,11 @@ public sealed partial class ReplyService : ISessionReplier
                 finally { timeline.InjectEnd(); }
                 pressed++;
                 log($"pressed Enter again in {Short(sessionId)} (pid {pid}): the reply was still in its input box -> {enter.Status} {enter.Detail}");
-                if (enter.Status != InjectionStatus.Typed) { return; }
+                if (enter.Status != InjectionStatus.Typed) { MarkLeft(); return; }
             }
             catch (Exception e)
             {
+                MarkLeft();
                 log($"not pressing Enter again in {Short(sessionId)}: {e.Message}");
                 return;
             }

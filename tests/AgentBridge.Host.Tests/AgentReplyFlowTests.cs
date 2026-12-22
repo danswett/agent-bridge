@@ -554,6 +554,10 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             Assert.Single(console.Plans);
             Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
             Assert.Equal(atAttach, hooked);
+            // #8812 review: the reply left unrecorded in the box is marked, so a later ordinary reply is refused, never submitted with it.
+            var next = await replier.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+            Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+            Assert.Single(console.Plans);
             return;
         }
         Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
@@ -1666,6 +1670,25 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         // take-back is kept to retry; no later direct reply is typed on the end of them.
         Assert.NotNull(result.ResumeHandoff);
         failing = false;
+        var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+        Assert.Single(console.Plans);
+    }
+
+    // #8812 review: a fenced direct Claude reply the worker stopped part way leaves its words marked, so a later ordinary reply
+    // is refused rather than typed on the end of them and submitted with them.
+    [Fact]
+    public async Task A_fenced_direct_Claude_reply_stopped_part_way_leaves_its_words_marked()
+    {
+        console.Rows = ClaudeIdle();
+        console.OnInject = plan => console.Rows = ClaudeIdle(Typed(plan)[..5]);
+        console.Result = _ => new InjectionResult(InjectionStatus.Interrupted, "the fence stopped the keys") { TextWritten = 5 };
+        var service = Replier();
+
+        var result = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "a fenced reply", StillCurrent = () => true }, Peer);
+
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        console.Result = null;
         var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
         Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
         Assert.Single(console.Plans);
