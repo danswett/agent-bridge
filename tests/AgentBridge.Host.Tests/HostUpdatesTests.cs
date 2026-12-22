@@ -45,6 +45,8 @@ public sealed class HostUpdatesTests : IDisposable
         Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe audit gate --since 2026-12-16T00:00:00Z" }]));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe keeper --profile work" }]));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe serve --profile work" }]));
+        // This host itself is not another one.
+        Assert.Null(HostUpdateGate.OtherHosts(root, mcp.Pid, [mcp with { CommandLine = "host.exe serve --profile work" }]));
         Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { Image = Path.Combine(root + "-other", "host.exe") }]));
         Assert.Null(HostUpdateGate.OtherHosts(root, 1,
             [mcp with { Image = Path.Combine(root + "-other", "host.exe"), CommandLine = "host.exe serve --profile work" }]));

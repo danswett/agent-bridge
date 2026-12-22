@@ -200,8 +200,8 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
         }
     }
 
-    // Back in the background for this app's profile, as the host's own updates restart it
-    // (HostUpdates.RestartArguments): without --profile it would come back as the default one.
+    // Back in the background for this app's profile: without --profile it would come back as the
+    // default one.
     // Only the release named, downloaded here from the source selected now (Ready, which the mark
     // vouches for): anything else throws, before anything is replaced. A check or a download from
     // Settings may have replaced the one the person chose while the host stopped (r4487830884).
