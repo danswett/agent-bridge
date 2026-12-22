@@ -500,6 +500,7 @@ public sealed class HookRunnerTests : IDisposable
 
     // #8183: a linked failure folder is one the host never reads, so the hook neither prunes nor writes through it.
     [Fact]
+    [Trait("Category", "Process")]
     public void A_linked_failure_folder_is_left_alone()
     {
         var outside = Path.Combine(_root, "outside");
