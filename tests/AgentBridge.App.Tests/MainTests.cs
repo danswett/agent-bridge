@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
@@ -529,6 +530,123 @@ public sealed class MainTests : IAsyncLifetime
         await Wait.UntilAsync(() => main.Sessions.Single(c => c.Id == "old").Session.Status == SessionStatus.Working, "the update");
 
         Assert.Equal(["asking", "old"], Order());
+    }
+
+    // #7700: off screen the app has no clock of its own; it wakes for a toast when one is due, and for nothing else.
+    [Fact]
+    public async Task Off_screen_the_app_wakes_only_when_a_toast_is_due()
+    {
+        await SnapshotAsync();
+        var told = 0;
+        TestUi.Read(() => { main.OnScreen = false; main.DueChanged += () => told++; return 0; });
+        Assert.Equal(TimeSpan.FromSeconds(2), TestUi.Read(() => main.NextDue));
+
+        clock.Advance(TimeSpan.FromSeconds(2));
+        TestUi.Read(() => { main.Tick(); return 0; });
+        lock (shown) { Assert.Single(shown); }
+        Assert.Null(TestUi.Read(() => main.NextDue));
+
+        await host.SendAsync(Events.SessionUpsert, Make.Session("old", question: Make.Choice(), updated: Make.T0.AddMinutes(2)));
+        await Wait.UntilAsync(() => main.Sessions.Single(c => c.Id == "old").Question is not null, "the new question");
+        Assert.True(TestUi.Read(() => told) > 0);
+        Assert.Equal(TimeSpan.FromSeconds(2), TestUi.Read(() => main.NextDue));
+        clock.Advance(TimeSpan.FromSeconds(2));
+        TestUi.Read(() => { main.Tick(); return 0; });
+        lock (shown) { Assert.Equal(2, shown.Count); }
+    }
+
+    // Idle off screen (no timer), a sign-in that comes due arms the timer at once and is toasted on that wake.
+    [Fact]
+    public async Task Off_screen_and_idle_a_sign_in_arms_the_timer_and_is_toasted_on_that_wake()
+    {
+        await SnapshotAsync();
+        clock.Advance(ToastPlanner.QuestionDelay);
+        TestUi.Read(() => { main.Tick(); main.OnScreen = false; return 0; });
+        lock (shown) { shown.Clear(); }
+        Assert.Null(TestUi.Read(() => main.NextDue));
+        var told = 0;
+        TestUi.Read(() => { main.DueChanged += () => told++; return 0; });
+
+        var needing = JsonSerializer.SerializeToNode(Make.Session("old", response: "Earlier.", updated: Make.T0.AddMinutes(2)), ProtocolJson.Options)!.AsObject();
+        needing["attention"] = new System.Text.Json.Nodes.JsonObject { ["kind"] = "signInNeeded", ["agent"] = "copilot", ["account"] = "octo" };
+        await host.SendAsync(Events.SessionUpsert, needing);
+        await Wait.UntilAsync(() => AuthState.Of(main.Sessions.Single(c => c.Id == "old").Session) is not null, "the sign-in");
+
+        Assert.True(TestUi.Read(() => told) > 0);
+        Assert.Equal(TimeSpan.Zero, TestUi.Read(() => main.NextDue));
+        TestUi.Read(() => { main.Tick(); return 0; });
+        lock (shown) { Assert.Contains(shown, t => t.Tag.StartsWith("signin:", StringComparison.Ordinal)); }
+    }
+
+    // A finished turn's toast, off screen, is raised on its due second, as the 1 s tick raised it.
+    [Fact]
+    public async Task Off_screen_a_finished_turn_is_toasted_no_later_than_the_tick_toasted_it()
+    {
+        await SnapshotAsync();
+        clock.Advance(ToastPlanner.QuestionDelay);
+        TestUi.Read(() => { main.Tick(); main.OnScreen = false; return 0; });
+        lock (shown) { shown.Clear(); }
+
+        await host.SendAsync(Events.SessionUpsert, Make.Session("old", status: SessionStatus.Working, updated: Make.T0.AddMinutes(2)));
+        await Wait.UntilAsync(() => main.Sessions.Single(c => c.Id == "old").Session.Status == SessionStatus.Working, "the turn");
+        await host.SendAsync(Events.SessionUpsert, Make.Session("old", response: "Done now.", turns: 2, updated: Make.T0.AddMinutes(3)));
+        await Wait.UntilAsync(() => main.Sessions.Single(c => c.Id == "old").Session.Activity.TurnCount == 2, "the finished turn");
+        Assert.Equal(ToastPlanner.FinishedDelay, TestUi.Read(() => main.NextDue));
+        clock.Advance(ToastPlanner.FinishedDelay);
+        TestUi.Read(() => { main.Tick(); return 0; });
+        lock (shown) { Assert.Single(shown); }
+    }
+
+    // However far off the next toast, the app off screen never sleeps more than 30 s: a wall clock
+    // set back, or a timer that missed, is put right by the next wake.
+    [Fact]
+    public async Task Off_screen_the_app_sleeps_no_longer_than_the_ceiling_however_far_off_the_next_toast()
+    {
+        await SnapshotAsync();
+        var needing = JsonSerializer.SerializeToNode(Make.Session("old", response: "Earlier.", updated: Make.T0.AddMinutes(2)), ProtocolJson.Options)!.AsObject();
+        needing["attention"] = new System.Text.Json.Nodes.JsonObject { ["kind"] = "signInNeeded", ["agent"] = "copilot", ["account"] = "octo" };
+        await host.SendAsync(Events.SessionUpsert, needing);
+        await Wait.UntilAsync(() => AuthState.Of(main.Sessions.Single(c => c.Id == "old").Session) is not null, "the sign-in");
+        clock.Advance(ToastPlanner.QuestionDelay);
+        TestUi.Read(() => { main.Tick(); main.OnScreen = false; return 0; });
+        lock (shown) { Assert.Contains(shown, t => t.Tag.StartsWith("signin:", StringComparison.Ordinal)); }
+
+        Assert.Equal(MainViewModel.LongestSleep, TestUi.Read(() => main.NextDue));
+    }
+
+    // Back on screen, what moved with the clock while it was away is drawn at once, not at the next tick.
+    [Fact]
+    public async Task Back_on_screen_the_cards_times_are_current_at_once()
+    {
+        await SnapshotAsync();
+        TestUi.Read(() => { main.OnScreen = false; return 0; });
+        clock.Advance(TimeSpan.FromMinutes(30));
+
+        TestUi.Read(() => { main.OnScreen = true; return 0; });
+        Assert.Equal($"updated {Words.Ago(Make.T0, clock.GetUtcNow())}", TestUi.Read(() => main.Sessions.Single(c => c.Id == "old").UpdatedText));
+        Assert.Equal(TimeSpan.FromSeconds(1), TestUi.Read(() => main.NextDue));
+    }
+
+    // Idle off screen the timer is stopped; a catch-up that throws on the way back must still re-arm it.
+    [Fact]
+    public async Task Back_on_screen_the_timer_is_rearmed_even_when_catching_up_throws()
+    {
+        await SnapshotAsync();
+        clock.Advance(ToastPlanner.QuestionDelay);
+        TestUi.Read(() => { main.Tick(); main.OnScreen = false; return 0; });
+        Assert.Null(TestUi.Read(() => main.NextDue));
+        var told = 0;
+        TestUi.Read(() =>
+        {
+            main.DueChanged += () => told++;
+            main.Sessions.Single(c => c.Id == "old").PropertyChanged += (_, _) => throw new InvalidOperationException("a binding failed");
+            return 0;
+        });
+        clock.Advance(TimeSpan.FromMinutes(30));
+
+        Assert.Throws<InvalidOperationException>(() => TestUi.Read(() => { main.OnScreen = true; return 0; }));
+        Assert.Equal(1, TestUi.Read(() => told));
+        Assert.Equal(TimeSpan.FromSeconds(1), TestUi.Read(() => main.NextDue));
     }
 
     [Fact]
