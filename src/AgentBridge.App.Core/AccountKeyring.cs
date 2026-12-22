@@ -170,6 +170,15 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
             if (!listed && await AskAsync(m, got.Version) is { } refused) return Unavailable(refused);
             return new(AccountKeyringState.Waiting);
         }
+        if (m.Pending.Any(p => p.Id == Me) && m.Holders.Count < MaxHolders)
+        {
+            // A wrap reached this device but the holder's manifest update did not (§6 Flow 3): its key
+            // checked out against the commitment, so it moves itself into holders. A conflict leaves it
+            // pending until a later pull retries.
+            var promoted = m with { Holders = [.. m.Holders, Me], Pending = [.. m.Pending.Where(p => p.Id != Me)], Dropped = 0 };
+            var put = await records.PutAsync(ManifestKind, ManifestId, got.Version, EncodeManifest(promoted));
+            if (put.Error is null) (m, got) = (promoted, got with { Version = put.Version });
+        }
         if (m.Holders.Contains(Me) && selfWrapped != m.Epoch && await EnsureSelfWrapAsync(m, hash, key.EpochKey)) selfWrapped = m.Epoch;
         if (m.Holders.Contains(Me) && (m.Pending.Count > 0 || m.Dropped > 0)) await ServeAsync(m, hash, got.Version, key.EpochKey);
         return new(AccountKeyringState.Ready, key);
