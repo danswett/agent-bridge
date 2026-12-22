@@ -327,8 +327,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 pending.TryRemove(new(start.Key, waiting));
                 return new(LaunchOutcome.Refused, "its spawn settings could not be kept, so it was not resumed");
             }
-            // #8257 review: its holders read again after the prompt hold and the kept spawn, for a replay too, last before the adopt commits.
-            if (start.Holder?.Invoke() is { } holderNow)
+            // #8257 review: its holders read again after the prompt hold and the kept spawn, for a replay too, last before the adopt commits;
+            // a fresh adoption's slot proof is checked here too, so a stale one leaves the source intact rather than refusing after the handover.
+            if ((start.Holder?.Invoke() ?? (Existing()?.Launch(start.Key) is null ? start.StillFresh?.Invoke() : null)) is { } holderNow)
             {
                 pending.TryRemove(new(start.Key, waiting));
                 if (Existing()?.Launch(start.Key) is null)
