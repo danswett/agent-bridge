@@ -134,7 +134,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         get;
         init
         {
-            ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(value, TimeSpan.Zero);
+            ArgumentOutOfRangeException.ThrowIfLessThan(value, TimeSpan.FromMilliseconds(1)); // Task.Delay waits nothing below 1 ms
             ArgumentOutOfRangeException.ThrowIfGreaterThan(value, MaxDelay);
             field = value;
         }
@@ -883,20 +883,27 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // write ahead of it cannot hold off the second bound (#8353).
     async Task CancelWhenFreeAsync(RuntimeTurn r)
     {
-        try { await responding.WaitAsync(r.Write.Token); }
-        catch (OperationCanceledException) { return; } // the second bound closed the turn first; nothing is held
-        string session;
-        lock (gate)
+        while (true)
         {
-            r.Pending = null; // the watch may try again, with a fresh bound
-            if (runtime != r) { responding.Release(); return; }
-            // Not while a steer is out: one paused at its mark would be written after the cancel, into the turn being aborted (#9273).
-            if (!Stuck(r) || steering) { responding.Release(); return; }
-            // holdPrompts keeps any next prompt back until the cancel is written, even if the turn's own idle ends it first.
-            // cancelling too, so urgent mail is not steered into the turn being aborted (#8353 HIAhr).
-            (r.Cancelled, r.Seen, session, holdPrompts, cancelling) = (true, Clock(), sessionId!, holdPrompts + 1, r.Id);
+            try { await responding.WaitAsync(r.Write.Token); }
+            catch (OperationCanceledException) { return; } // the second bound closed the turn first; nothing is held
+            string? session = null;
+            lock (gate)
+            {
+                var stuck = runtime == r && Stuck(r);
+                // Not while a steer is out: one paused at its mark would be written after the cancel, into the turn being aborted (#9273).
+                // Its Pending is kept, so the second bound still runs, and the cancel is tried again after the steer (#8353 HmCgc).
+                if (!stuck || !steering) { r.Pending = null; } // the watch may try again, with a fresh bound
+                // holdPrompts keeps any next prompt back until the cancel is written, even if the turn's own idle ends it first.
+                // cancelling too, so urgent mail is not steered into the turn being aborted (#8353 HIAhr).
+                if (stuck && !steering) { (r.Cancelled, r.Seen, session, holdPrompts, cancelling) = (true, Clock(), sessionId!, holdPrompts + 1, r.Id); }
+                else { responding.Release(); }
+                if (!stuck) { return; }
+            }
+            if (session is not null) { await CancelRuntimeAsync(r, session); return; }
+            try { await Task.Delay(StuckCheckEvery, r.Write.Token); }
+            catch (OperationCanceledException) { return; }
         }
-        await CancelRuntimeAsync(r, session);
     }
     // Under gate: no session/update for the stuck bound, and no open question (a turn waiting on a person is not stuck).
     bool Stuck(RuntimeTurn r)
