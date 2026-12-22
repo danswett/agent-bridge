@@ -1370,6 +1370,30 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.Equal($"@{LaptopId}/{Brought}", launch.Resume!.Value);
     }
 
+    // Copilot review (#8837): what the link is doing is read when the ask fails, not before it: a machine whose link drops and starts
+    // coming up again while it is asked over a short channel is pending, not missing.
+    [Fact]
+    public async Task A_link_that_starts_coming_up_while_its_machine_is_asked_is_pending_not_named()
+    {
+        await LaptopOnlineAsync();
+        link.Keyless.Add(LaptopId);
+        var drop = false;
+        link.Through = (id, ch) => id == LaptopId ? new DisposedOn(ch, Ops.Hello, () => drop, _ =>
+        {
+            if (drop) { return; }
+            drop = true;
+            lock (link.Failing) { link.Failing.Add(LaptopId); }
+            link.Drop(LaptopId);
+        }, until: () => Wait.UntilAsync(() => main.MachineOf(LaptopId)?.Host.State == LinkState.Connecting, "the laptop's link coming up again")) : ch;
+        var laptop = main.MachineOf(LaptopId)!;
+
+        var got = await Transfers.FromCachesAsync(main.Fleet!, [(LaptopId, laptop)], TimeSpan.FromSeconds(10), TimeProvider.System);
+
+        Assert.True(drop);
+        Assert.Empty(got.Missing);
+        Assert.Equal([(LaptopId, laptop.Name)], got.Pending);
+    }
+
     // Copilot review (#8837): a read that fails in a way the host never answered (its channel disposed under it) is a machine that failed too.
     [Fact]
     public async Task A_machine_whose_channel_is_disposed_under_the_read_is_named_as_missing()
@@ -1389,7 +1413,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.Equal("Sessions on Laptop are not listed: it did not answer. Reload choices to try again.", launch.SourcesIncompleteText);
     }
 
-    sealed class DisposedOn(IClientChannel inner, string op, Func<bool> fail, Action<CancellationToken>? asked = null) : IClientChannel
+    sealed class DisposedOn(IClientChannel inner, string op, Func<bool> fail, Action<CancellationToken>? asked = null, Func<Task>? until = null) : IClientChannel
     {
         public string PeerId => inner.PeerId;
         public string PeerName => inner.PeerName;
@@ -1401,10 +1425,11 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => inner.SendEventAsync(name, data, ct);
         public ValueTask DisposeAsync() => inner.DisposeAsync();
         public Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string name, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) =>
-            Asked(name, ct) && fail() ? Task.FromException<(JsonElement, long)>(new ObjectDisposedException("channel")) : inner.RequestOrderedAsync(name, data, timeout, ct, progress);
+            Asked(name, ct) && fail() ? Disposed<(JsonElement, long)>() : inner.RequestOrderedAsync(name, data, timeout, ct, progress);
         public Task<JsonElement> RequestAsync(string name, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) =>
-            Asked(name, ct) && fail() ? Task.FromException<JsonElement>(new ObjectDisposedException("channel")) : inner.RequestAsync(name, data, timeout, ct, progress);
+            Asked(name, ct) && fail() ? Disposed<JsonElement>() : inner.RequestAsync(name, data, timeout, ct, progress);
         bool Asked(string name, CancellationToken ct) { if (name != op) { return false; } asked?.Invoke(ct); return true; }
+        async Task<T> Disposed<T>() { if (until is not null) { await until(); } throw new ObjectDisposedException("channel"); }
     }
 
     // Eng R7b, #7708: a machine that does not answer in time counts as one that failed, so the page says so rather than waiting on it.

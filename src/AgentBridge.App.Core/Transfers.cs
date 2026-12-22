@@ -92,7 +92,7 @@ public static class Transfers
     // over that connection only when what it holds is not fresh, all at once; one not answering by the deadline (on that clock) counts as failed. Its key is the one its
     // link's handshake proved, which signing checks (SignTransfer). One whose link is not up, proved no key or does not say it serves is asked over a
     // short channel of its own under the same deadline (Fleet.AskTransferAsync), as the PWA does (transferSourcesOf); one that cannot answer there counts as failed too,
-    // unless its kept link was still coming up: that one is pending, not failed (Copilot review, #8837).
+    // unless its kept link is coming up when that ask fails, read then and not before, as it may drop meanwhile: that one is pending, not failed (Copilot review, #8837).
     // progress hears what has answered so far, each time one more machine with sessions answers before the last: a fresh cache at once,
     // so one slow machine never holds back what is already known (Copilot review, #8837).
     public static async Task<TransferSources> FromCachesAsync(Fleet fleet, IReadOnlyList<(string HostId, Machine Machine)> machines, TimeSpan deadline, TimeProvider time,
@@ -102,7 +102,6 @@ public static class Transfers
         var asks = machines.Select(async p =>
         {
             var h = p.Machine.Host;
-            var connecting = h.State == LinkState.Connecting;
             if (h.State != LinkState.Connected || h.Hello is null || !h.Can(TransferProtocol.ServeCapability) || fleet.TransferKey(p.HostId, h.PeerKey) is not { } key)
             {
                 using var cts = new CancellationTokenSource();
@@ -110,7 +109,7 @@ public static class Transfers
                 catch (Exception e) when (e is not OutOfMemoryException)
                 {
                     cts.Cancel();
-                    lock (missing) { (connecting ? pending : missing).Add((p.HostId, p.Machine.Name)); }
+                    lock (missing) { (h.State == LinkState.Connecting ? pending : missing).Add((p.HostId, p.Machine.Name)); }
                     return null;
                 }
             }
