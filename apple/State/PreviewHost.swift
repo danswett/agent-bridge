@@ -10,6 +10,41 @@
         /// of the agent's title, just as the host does across session updates.
         private var displayTitles: [String: JSONValue] = [:]
 
+        /// Live updates and history must identify the same turn and response.
+        private struct Turn {
+            let id: String
+            let at: String
+            let prompt: String
+            let response: String
+
+            var activity: [String: JSONValue] {
+                ["turn": .string(id), "userMessage": .string(prompt), "responseTurn": .string(id),
+                 "responseId": .string(id + "-reply"), "response": .string(response)]
+            }
+
+            var history: JSONValue {
+                .object(["id": .string(id), "at": .string(at), "kind": .string("user"),
+                         "prompt": .object(["text": .string(prompt)]),
+                         "parts": .array([.object(["id": .string(id + "-reply"), "at": .string(at),
+                                                   "kind": .string("response"), "text": .string(response)])])])
+            }
+        }
+
+        private var conversations: [String: [Turn]] = [
+            "preview-review": [
+                Turn(id: "review-1", at: "2026-11-02T21:00:00Z", prompt: "Which Apple clients are ready for review?",
+                     response: "## Ready for review\n\nThe native clients now share **encrypted connections**, session actions, and machine views.\n\n- macOS workbench\n- iPhone and iPad layouts\n- Capability-gated controls"),
+            ],
+            "preview-build": [
+                Turn(id: "build-1", at: "2026-11-02T20:49:00Z", prompt: "How can we test the Apple clients against the host without a live connection?",
+                     response: "The repository includes sample requests and responses in `docs/protocol/vectors`. We can replay them in memory on **Mac, iPhone, and iPad**."),
+                Turn(id: "build-2", at: "2026-11-02T20:53:00Z", prompt: "Start with replies. What happens if a connection drops right after I press Send?",
+                     response: "If the host received the message, sending a fresh request could deliver it twice. A retry needs to reuse the original request ID.\n\nI added a test that drops the first receipt and compares the two requests."),
+                Turn(id: "build-3", at: "2026-11-02T20:58:00Z", prompt: "Run the compatibility tests and check that my next draft survives a retry.",
+                     response: "The **reply tests passed**. I checked two cases.\n\n- Retrying sends the same request ID.\n- Text you add while waiting stays in the composer.\n\nI’m running the encrypted channel tests now."),
+            ],
+        ]
+
         private let delegates: [JSONValue] = {
             let json = #"""
             [
@@ -60,14 +95,37 @@
             return fields
         }
 
+        private func history(_ request: BridgeRequest) throws -> JSONValue {
+            guard let id = request.data["id"]?.string, let turns = conversations[id], let first = turns.first else {
+                return .object(["missing": .bool(true)])
+            }
+            var end = turns.count
+            if let cursor = request.data["before"] {
+                guard let index = turns.firstIndex(where: { $0.id == cursor.string }) else { return .object(["stale": .bool(true)]) }
+                end = index
+            }
+            guard let limit = Int(exactly: request.data["limit"]?.number ?? 20), (1 ... 50).contains(limit) else {
+                throw RelayError.hostRefused
+            }
+            let start = max(0, end - limit)
+            var page: [String: JSONValue] = ["turns": .array(turns[start ..< end].map(\.history))]
+            if start > 0 {
+                page["before"] = .string(turns[start].id)
+            } else {
+                page["start"] = .object(["at": .string(first.at)])
+            }
+            return .object(page)
+        }
+
         private func respond(_ request: BridgeRequest) throws -> BridgeEnvelope {
             let result: JSONValue
             var updatedSession: JSONValue?
             switch request.op {
             case "hello": result = .object(["protocol": .number(1), "machine": .object(["id": .string("preview"), "name": .string("Demo machine"), "instance": .string("preview-only")]),
-                                            "capabilities": .array(["sessions.read", "sessions.answer", "sessions.reply", "sessions.stop", "sessions.launch", "usage"].map(JSONValue.string))])
+                                            "capabilities": .array(["sessions.read", "sessions.history", "sessions.answer", "sessions.reply", "sessions.stop", "sessions.launch", "usage"].map(JSONValue.string))])
             case "sessions.subscribe": result = .object([:])
             case "usage.get", "usage.subscribe": result = .object(["agents": .array([])])
+            case "session.history": result = try history(request)
             case "session.title":
                 guard let id = request.data["id"]?.string, let text = request.data["title"]?.string,
                       let session = sessions.first(where: { $0["id"]?.string == id }) else { throw RelayError.hostRefused }
@@ -111,8 +169,14 @@
                     fields["activity"] = .object(activity)
                     sessions[index] = .object(fields)
                 }
-                for session in sessions {
-                    try emit("session.upsert", session)
+                for index in sessions.indices {
+                    if case var .object(fields) = sessions[index], let id = fields["id"]?.string, let latest = conversations[id]?.last {
+                        var activity = objectFields(fields["activity"])
+                        activity.merge(latest.activity) { _, new in new }
+                        fields["activity"] = .object(activity)
+                        sessions[index] = .object(fields)
+                    }
+                    try emit("session.upsert", sessions[index])
                 }
                 try emit("sessions.synced", .object([:]))
             }
@@ -123,16 +187,19 @@
                 try emit("session.upsert", sessions[index])
             }
             if request.op == "session.launch" {
+                let turn = Turn(id: UUID().uuidString, at: Date().ISO8601Format(), prompt: request.data["prompt"]?.string ?? "",
+                                response: "This is a **simulated session** for reviewing the client. No process was started.")
+                conversations["preview-new"] = [turn]
                 let session: JSONValue = .object(["id": .string("preview-new"), "title": .string("New demo session"),
                                                   "agent": .string("codex"), "status": .string("idle"),
                                                   "repository": .string("example/project"),
-                                                  "activity": .object(["userMessage": request.data["prompt"] ?? .string(""),
-                                                                       "response": .string("This is a **simulated session** for reviewing the client. No process was started.")])])
+                                                  "activity": .object(turn.activity)])
                 sessions.removeAll { $0["id"] == .string("preview-new") }
                 sessions.append(session)
                 try emit("session.upsert", session)
             }
             if request.op == "session.stop", request.data["confirm"] != nil, let id = request.data["id"]?.string {
+                conversations.removeValue(forKey: id)
                 sessions.removeAll { $0["id"]?.string == id }
                 try emit("session.remove", .object(["id": .string(id)]))
             }
