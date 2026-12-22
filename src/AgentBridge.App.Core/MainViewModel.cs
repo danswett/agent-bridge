@@ -364,6 +364,14 @@ public sealed partial class MainViewModel : Observable
         MachinesUpdated?.Invoke();
     }
 
+    // The relay's presence renamed a machine (#7700): shown at once wherever it names one whose host has not said hello.
+    internal void Renamed(Machine m)
+    {
+        if (!machines.Contains(m)) { return; }
+        RefreshLabels();
+        MachinesUpdated?.Invoke();
+    }
+
     // A machine the fleet no longer lists (forgotten, another account's, none to find it through, or
     // offline past Fleet.OfflineKeep): its cards and toasts go with it. One only offline for now is
     // kept, its rows marked (Restale).
