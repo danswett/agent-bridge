@@ -72,6 +72,21 @@ public sealed partial class InboxStore : IDisposable
         catch { store.Dispose(); throw; }
     }
 
+    // #8585: the host sweep of a store other than the signed-in account's. A store left by a sign-out or an account switch still charges the
+    // host-wide caps (Measure sums every store under root), so its settled rows are acknowledged and retention collects them here too. Only an
+    // existing store is opened (by its folder, since the account is not known from it); nothing is admitted through it. (0, 0) when no store is there.
+    public static (int Acked, int Collected) Maintain(string root, string folder, Func<DateTimeOffset> clock, StoreLimits? limits = null) => OperatingSystem.IsWindows()
+        ? Maintain(root, folder, clock, Dpapi, limits) : throw new PlatformNotSupportedException("The inbox store requires DPAPI.");
+
+    internal static (int Acked, int Collected) Maintain(string root, string folder, Func<DateTimeOffset> clock, Func<byte[], bool, byte[]> protect, StoreLimits? limits = null)
+    {
+        var file = Path.Combine(Path.GetFullPath(root), folder, "inbox.db");
+        if (!IsStoreFolder(folder) || !File.Exists(file)) { return (0, 0); }
+        using var store = new InboxStore(Path.GetFullPath(root), file, "", clock, limits ?? StoreLimits.Default);
+        using (new HostGate(store.host)) { store.db.Open(); store.Init(protect); }
+        return (store.AckAllSettled(), store.Collect());
+    }
+
     void Init(Func<byte[], bool, byte[]> protect)
     {
         Exec("PRAGMA page_size=4096; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA max_page_count=32768;" +
@@ -324,6 +339,20 @@ public sealed partial class InboxStore : IDisposable
         return settled.Count(s => AckOutcome(s.Id, s.Fingerprint, s.Revision));
     }
 
+    // §4 for a host whose every admitting sender is in its custody (the host routes deliver, answer and cancel on the sender's behalf and keep
+    // each final result here): every settled operation, of any session and verb, is acknowledged at its own fingerprint and final revision, so
+    // its session reserve is released and retention can collect it. Live operations are never touched.
+    public int AckAllSettled()
+    {
+        List<(Guid Id, string Fingerprint, long Revision)> settled;
+        lock (gate)
+        {
+            settled = Rows($"SELECT o.id, o.fingerprint, r.revision FROM operations o JOIN receipts r ON r.op = o.id WHERE r.acked = 0 AND r.state NOT IN ({Live})",
+                r => (r.GetGuid(0), r.GetString(1), r.GetInt64(2)));
+        }
+        return settled.Count(s => AckOutcome(s.Id, s.Fingerprint, s.Revision));
+    }
+
     // #8586, as ReferenceInbox.EndTarget: a proven end of the target settles its never-dispatched work (Queued or CancelRequested, not
     // reconciling) TargetEnded, so it no longer holds live metadata and its sender can acknowledge it. A null epoch is the logical session's
     // end and settles all of its work, successor-allowed included; an epoch settles only work addressed to that runtime. Dispatching work stays
@@ -338,6 +367,17 @@ public sealed partial class InboxStore : IDisposable
         }
         return queued.Count(q => (runtimeEpoch is null || Load(q.Id)?.Fields.Destination.RuntimeEpoch == runtimeEpoch)
             && Transition(q.Id, q.Revision, new Receipt(q.State).Move(TargetEnded, reason)) is null);
+    }
+
+    // #8600: a session's operations still Queued, in admission order, read off the plaintext columns only (no envelope or body is decrypted).
+    public IReadOnlyList<(Guid Op, Verb Verb, string? Reason, DateTimeOffset AcceptedAt)> Waiting(string session)
+    {
+        lock (gate)
+        {
+            return Rows("SELECT o.id, o.verb, r.reason, o.accepted_at FROM operations o JOIN receipts r ON r.op = o.id WHERE o.session = $0 AND r.state = $1" +
+                " ORDER BY o.rowid", r => (r.GetGuid(0), (Verb)r.GetInt32(1), r.IsDBNull(2) ? null : r.GetString(2), new DateTimeOffset(r.GetInt64(3), TimeSpan.Zero)),
+                session, (int)Queued);
+        }
     }
 
     public (Receipt Receipt, long Revision, bool Acked)? Outcome(Guid operationId) => Rows<(Receipt, long, bool)?>("SELECT state, reconciling, reason," +

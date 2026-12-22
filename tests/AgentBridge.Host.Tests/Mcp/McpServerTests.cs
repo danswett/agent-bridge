@@ -257,6 +257,21 @@ public sealed class McpServerTests
         if (result == "ambiguous") { Assert.Equal(2, answer["candidates"]!.AsArray().Count); }
     }
 
+    // #9108 (door parity with #7216): roleClass and subject take the CLI's --role-class/--subject spec and send fleet.find the typed subject.
+    [Theory]
+    [InlineData("pr:github:o/r:6865", null, """{"kind":"pr","provider":"github","repository":"o/r","number":6865}""")]
+    [InlineData("lane:roster:seats", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", """{"kind":"lane","namespace":"roster","key":"seats"}""")]
+    public async Task Find_by_role_class_and_subject_sends_fleet_find_the_typed_subject(string spec, string? machine, string subject)
+    {
+        var conn = new Conn("agent:m/s", "sessions.read", "fleet.list");
+        var pin = machine is null ? "" : $",\"machine\":\"{machine}\"";
+        await RunAsync(With(conn), Call(1, "find_fleet_session", $$"""{"roleClass":"builder","subject":"{{spec}}"{{pin}}}"""));
+        Assert.Equal(["fleet.find"], conn.Ops);
+        Assert.Equal("builder", (string?)conn.Data[0]!["roleClass"]);
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(subject), conn.Data[0]!["subject"]), conn.Data[0]!.ToJsonString());
+        Assert.Equal(machine, (string?)conn.Data[0]!["machine"]);
+    }
+
     // #6862 N8c: role names a catalog class whose launch settings fill the request; a conflict or unknown class reaches nothing.
     [Fact]
     public async Task A_role_takes_the_catalogs_launch_settings_and_a_conflict_is_refused_before_anything_is_sent()
@@ -328,6 +343,13 @@ public sealed class McpServerTests
             var broken = await RunInAsync(With(conn), folder, Call(3, "list_fleet_roles"));
             Assert.True((bool?)broken[0]["result"]!["isError"]);
             Assert.Contains("role catalog unavailable", (string?)broken[0]["result"]!["content"]![0]!["text"]);
+            // No profile folder (an explicit pipe with an invalid profile): refused as launch role is, never the working folder's config.json.
+            var none = await RunInAsync(With(conn), "", Call(4, "list_fleet_roles"));
+            Assert.Equal("role catalog unavailable: no host profile folder", (string?)none[0]["result"]!["content"]![0]!["text"]);
+            // fleet roles has no script door: a script principal neither lists nor calls it.
+            var script = await RunInAsync(With(new Conn("script:m/s", "sessions.read")), folder, List, Call(5, "list_fleet_roles"));
+            Assert.DoesNotContain("list_fleet_roles", Names(script[0]));
+            Assert.Contains("not available on this connection", (string?)script[1]["result"]!["content"]![0]!["text"]);
         }
         finally { Directory.Delete(folder, true); }
     }
@@ -369,6 +391,14 @@ public sealed class McpServerTests
     [InlineData("find_fleet_session", """{"name":"SG Lead","fresh":true}""")]
     [InlineData("find_fleet_session", """{"name":"SG Lead","machine":"HOST2"}""")]
     [InlineData("find_fleet_session", """{"name":""}""")]
+    [InlineData("find_fleet_session", """{"roleClass":"builder"}""")]
+    [InlineData("find_fleet_session", """{"subject":"lane:roster:seats"}""")]
+    [InlineData("find_fleet_session", """{"roleClass":"builder","subject":"pr:github:o/r:0"}""")]
+    [InlineData("find_fleet_session", """{"roleClass":"builder","subject":"lane:roster"}""")]
+    [InlineData("find_fleet_session", """{"roleClass":"-builder","subject":"lane:roster:seats"}""")]
+    [InlineData("find_fleet_session", """{"roleClass":"builder","subject":"lane:roster:seats","sessionId":"0123456789abcdef"}""")]
+    [InlineData("find_fleet_session", """{"roleClass":"builder","subject":"lane:roster:seats","displayRole":"builder"}""")]
+    [InlineData("find_fleet_session", """{"roleClass":"builder","subject":"lane:roster:seats","machine":"HOST2"}""")]
     public async Task Bad_arguments_are_refused_before_anything_is_sent_to_the_host(string tool, string args)
     {
         var conn = new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "usage", "fleet.list");
