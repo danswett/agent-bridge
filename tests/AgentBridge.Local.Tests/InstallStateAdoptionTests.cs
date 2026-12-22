@@ -134,7 +134,9 @@ public sealed class InstallStateAdoptionTests : IDisposable
         var install = Directory.CreateDirectory(Path.Combine(root, "install")).FullName;
         Link(Path.Combine(install, "slots"), elsewhere);
         Assert.Null(InstallStateFile.Adopt(install));
-        Assert.Equal([Path.Combine(install, "current")], InstallStateFile.NamedFolders(install));
+        // Nothing is named, not even current\: where the version folders are is not known (#8405's condition).
+        Assert.Empty(InstallStateFile.NamedFolders(install, out var why));
+        Assert.Equal(InstallStateFile.SlotsAreLinked, why);
 
         // The whole installation reached through a link (a redirected profile folder) reads and writes as any other.
         Folder(V1);

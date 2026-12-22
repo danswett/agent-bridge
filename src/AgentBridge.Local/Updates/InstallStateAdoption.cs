@@ -19,6 +19,7 @@ public static partial class InstallStateFile
     {
         try
         {
+            if (SlotsLinked(root)) { return null; }
             if (Pointer(root) is { } pointed) { return pointed; }
             var folders = VerifiedFolders(root);
             if (folders.Count == 0) { return null; }
@@ -76,12 +77,36 @@ public static partial class InstallStateFile
     // The folders this installation's programs may run from, as full paths: exactly the record's current, previous and
     // pending. Without a usable record, what Adopt would start from. current\ is named only when there is nothing else
     // to name, the installation not yet converted; once a record or a pointer exists, a program in current\ is the
-    // pre-slot copy an old shortcut starts (audit row 11) and is not one of ours. Never throws.
-    public static IReadOnlyList<string> NamedFolders(string root)
+    // pre-slot copy an old shortcut starts (audit row 11) and is not one of ours. Never throws. It fails closed: with
+    // slots\ a link nothing is named, a named folder that is itself a link is left out, and `why` says which.
+    //
+    // This says WHICH folders the record names, and nothing more. It does not verify a file in them and it gives no
+    // caller any authority: a caller check asks InNamedFolder, and still has its own question (is this an agent?) to ask.
+    public static IReadOnlyList<string> NamedFolders(string root) => NamedFolders(root, out _);
+
+    public static IReadOnlyList<string> NamedFolders(string root, out string? why) => [.. Named(root, out why).Select(n => n.Folder)];
+
+    // Each named folder with the version it holds; current\ holds none that is known.
+    internal static IReadOnlyList<(string Folder, VersionRef? Version)> Named(string root, out string? why)
     {
-        var state = Read(root).State ?? Adopt(root);
-        return state is null ? [Path.Combine(Path.GetFullPath(root), "current")]
-            : [.. new[] { state.Current, state.Previous, state.Pending }.OfType<VersionRef>()
-                .Select(v => Path.GetFullPath(Path.Combine(root, v.Folder))).Distinct(StringComparer.OrdinalIgnoreCase)];
+        why = null;
+        try
+        {
+            root = Path.GetFullPath(root);
+            if (SlotsLinked(root)) { why = SlotsAreLinked; return []; }
+            var state = Read(root).State ?? Adopt(root);
+            (string Folder, VersionRef? Version)[] named = state is null ? [(Path.Combine(root, "current"), null)]
+                : [.. new[] { state.Current, state.Previous, state.Pending }.OfType<VersionRef>().DistinctBy(v => v.Folder, StringComparer.OrdinalIgnoreCase)
+                    .Select(v => (Path.GetFullPath(Path.Combine(root, v.Folder)), (VersionRef?)v))];
+            (string, VersionRef?)[] real = [.. named.Where(n => !Linked(n.Folder))];
+            if (real.Length != named.Length) { why = "a named folder is a link and is not named"; }
+            return real;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException
+            or System.Security.SecurityException)
+        {
+            why = $"the named folders cannot be read ({e.GetType().Name})";
+            return [];
+        }
     }
 }
