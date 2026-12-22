@@ -619,6 +619,24 @@ test.describe('on a phone', () => {
     await expect(field(page, 'role')).toHaveValue('quality');
   });
 
+  test('a launch that starts after another machine was picked takes its Role and first message from the box', async ({ page }) => {
+    await openDemo(page, '&machines=2');
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, agentLaunch: true, headless: true }; });
+    await openPanel(page);
+    await field(page, 'role').fill('lead');
+    await field(page, 'prompt').fill('Lead the slice.');
+    await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
+    await launchButton(page).tap();
+    await expect.poll(async () => (await log(page)).length).toBe(1);
+    await field(page, 'machine').selectOption('demo-laptop');
+    await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
+    await expect(field(page, 'prompt')).toHaveValue('');
+    await expect(field(page, 'role')).toHaveValue('');
+    await field(page, 'machine').selectOption('demo');
+    await expect(field(page, 'role')).toHaveValue('');
+    await expect(field(page, 'prompt')).toHaveValue('');
+  });
+
   test('a refusal naming a model no longer offered says so and focuses Model, in More options opened for it (#7712)', async ({ page }) => {
     await openDemo(page);
     await openPanel(page);

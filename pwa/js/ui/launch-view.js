@@ -211,7 +211,7 @@ export class LaunchPanel {
     // Every machine's: one launched on and then left is still followed.
     service.onAny?.((entry) => {
       this.#follow.follow(entry?.hostId, entry, (id) => !!this.session(entry?.hostId, id), (id) => this.session(entry?.hostId, id));
-      this.#heldName(entry);
+      this.#startedElsewhere(entry);
     });
     this.#build();
   }
@@ -1206,11 +1206,22 @@ export class LaunchPanel {
     this.#suggestName();
   }
 
-  // A launch started on a machine not shown (picked away while it ran) holds its name too: the
-  // box, unless edited, is suggested past it; an edit is kept, its problem drawn again.
+  // A launch started on a machine not shown (picked away while it ran) took its first message and
+  // Role with it, as one started here does: each goes from the box once, if unchanged since.
+  #startedElsewhere(entry) {
+    if (entry?.state !== 'done' || entry.outcome !== 'started' || entry.hostId === this.#target?.hostId || this.#startedRequests.has(entry.request)) { return; }
+    this.#startedRequests.add(entry.request);
+    this.#clearPrompt(entry.answer?.prompt, entry.answer?.coordinatorRole);
+    this.#heldName(entry);
+  }
+
+  #startedRequests = new Set();
+
+  // It holds its name too: the box, unless edited, is suggested past it; an edit is kept, its
+  // problem drawn again.
   #heldName(entry) {
-    const sent = entry?.state === 'done' && entry.outcome === 'started' ? entry.answer?.fleetName : null;
-    if (sent == null || entry.hostId === this.#target?.hostId || this.#launchedNames.has(sent)) { return; }
+    const sent = entry.answer?.fleetName;
+    if (sent == null || this.#launchedNames.has(sent)) { return; }
     this.#launchedNames.add(sent);
     if (this.els.fleetName.value.trim() === sent) { this.#nameEdited = false; }
     this.#suggestName();
