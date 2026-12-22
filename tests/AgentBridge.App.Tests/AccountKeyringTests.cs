@@ -13,29 +13,41 @@ public sealed class AccountKeyringTests
     {
         public readonly Dictionary<string, (long Version, byte[] Body)> Rows = [];
         public Func<string, string, RecordResult?>? Intercept;
+        // (kind, commit): a test may lose the reply after committing, or refuse without committing.
+        public Func<string, Func<RecordResult>, RecordResult>? OnPut;
         // Put outcomes to report instead, in order; Committed: true writes the row first (a lost reply).
         public readonly Queue<(string Kind, bool Committed, string Error)> PutFails = [];
         public Task<RecordResult> GetAsync(string kind, string id) => Task.FromResult(Intercept?.Invoke(kind, id)
             ?? (Rows.TryGetValue($"{kind}/{id}", out var r) ? new RecordResult(null, r.Version, [.. r.Body]) : new("not-found", 0, null)));
-        public Task<RecordResult> PutAsync(string kind, string id, long expected, byte[] body)
+        public Task<RecordResult> PutAsync(string kind, string id, long expected, byte[] body) =>
+            Task.FromResult(PutFails.TryPeek(out var f) && f.Kind == kind ? Fail(kind, id, expected, body)
+                : OnPut is { } on ? on(kind, () => Put(kind, id, expected, body)) : Put(kind, id, expected, body));
+        RecordResult Fail(string kind, string id, long expected, byte[] body)
+        {
+            var f = PutFails.Dequeue();
+            if (f.Committed) Put(kind, id, expected, body);
+            return new RecordResult(f.Error, 0, null);
+        }
+        RecordResult Put(string kind, string id, long expected, byte[] body)
         {
             var version = Rows.TryGetValue($"{kind}/{id}", out var r) ? r.Version : 0;
-            if (PutFails.TryPeek(out var f) && f.Kind == kind)
-            {
-                PutFails.Dequeue();
-                if (f.Committed && version == expected) { Rows[$"{kind}/{id}"] = (version + 1, [.. body]); }
-                return Task.FromResult(new RecordResult(f.Error, 0, null));
-            }
-            if (version != expected) return Task.FromResult(new RecordResult("conflict", version, null));
+            if (version != expected) return new RecordResult("conflict", version, null);
             Rows[$"{kind}/{id}"] = (version + 1, [.. body]);
-            return Task.FromResult(new RecordResult(null, version + 1, null));
+            return new RecordResult(null, version + 1, null);
         }
     }
 
     sealed class Store : IKeyValueStore
     {
         public readonly Dictionary<string, byte[]> Values = [];
-        public Task<byte[]?> GetAsync(string key) => Task.FromResult(Values.GetValueOrDefault(key));
+        // Holds the next read's answer, as read, until the task completes.
+        public Func<Task>? HoldNextRead;
+        public async Task<byte[]?> GetAsync(string key)
+        {
+            var value = Values.GetValueOrDefault(key);
+            if (HoldNextRead is { } hold) { HoldNextRead = null; await hold(); }
+            return value;
+        }
         public Task PutAsync(string key, byte[] value) { Values[key] = value; return Task.CompletedTask; }
         public Task DeleteAsync(string key) { Values.Remove(key); return Task.CompletedTask; }
     }
@@ -228,6 +240,113 @@ public sealed class AccountKeyringTests
         Assert.Empty(b.Store.Values);
     }
 
+    static readonly RecordResult Lost = new("disconnected", 0, null);
+
+    [Fact]
+    public async Task A_creator_whose_manifest_write_committed_but_lost_its_reply_still_holds_and_wraps_the_key()
+    {
+        var records = new Records(); var lose = true;
+        records.OnPut = (kind, commit) => { var r = commit(); if (kind == "manifest" && lose) { lose = false; return Lost; } return r; };
+        var a = Make(records);
+        Assert.Equal(new AccountKeyringPull(AccountKeyringState.Unavailable, Reason: "disconnected"), await a.Ring.PullAsync());
+        var again = await a.Ring.PullAsync();
+        Assert.Equal(AccountKeyringState.Ready, again.State);
+        Assert.True(records.Rows.ContainsKey($"keywrap/{a.Id}"));
+        a.Store.Values.Clear();
+        Assert.Equal(again.Key!.EpochKey, (await a.Ring.PullAsync()).Key!.EpochKey);
+    }
+
+    // #9055 review: the retry reads no manifest, then the first write commits just before the retry's own (as
+    // account-keyring.test.mjs does), so only a reused staged candidate leaves the committed key held and recoverable.
+    [Fact]
+    public async Task A_creator_whose_manifest_write_commits_only_after_a_retry_found_none_reuses_its_staged_key()
+    {
+        var records = new Records(); Func<RecordResult>? held = null; var late = true;
+        records.OnPut = (kind, commit) =>
+        {
+            if (kind != "manifest") return commit();
+            if (held is null) { held = commit; return Lost; }
+            if (late) { late = false; held(); }
+            return commit();
+        };
+        var a = Make(records);
+        Assert.Equal(new AccountKeyringPull(AccountKeyringState.Unavailable, Reason: "disconnected"), await a.Ring.PullAsync());
+        var again = await a.Ring.PullAsync();
+        Assert.Equal(AccountKeyringState.Ready, again.State);
+        Assert.Equal(ManifestOf(records).Epoch, again.Key!.Epoch);
+        Assert.True(records.Rows.ContainsKey($"keywrap/{a.Id}"));
+        a.Store.Values.Clear();
+        Assert.Equal(again.Key.EpochKey, (await a.Ring.PullAsync()).Key!.EpochKey);
+    }
+
+    [Fact]
+    public async Task A_creator_whose_self_wrap_failed_retries_it_so_clearing_its_storage_later_still_recovers_the_key()
+    {
+        var records = new Records(); var fail = true;
+        records.OnPut = (kind, commit) => { if (kind == "keywrap" && fail) { fail = false; return Lost; } return commit(); };
+        var a = Make(records);
+        var key = (await a.Ring.PullAsync()).Key!;
+        Assert.False(records.Rows.ContainsKey($"keywrap/{a.Id}"));
+        Assert.Equal(AccountKeyringState.Ready, (await a.Ring.PullAsync()).State);
+        Assert.True(records.Rows.ContainsKey($"keywrap/{a.Id}"));
+        a.Store.Values.Clear();
+        Assert.Equal(key.EpochKey, (await a.Ring.PullAsync()).Key!.EpochKey);
+    }
+
+    // #9055 review: a self-wrap that decrypts but holds another key is replaced, not counted as repaired.
+    [Fact]
+    public async Task A_self_wrap_that_holds_a_different_key_is_replaced()
+    {
+        var records = new Records();
+        var a = Make(records);
+        await a.Ring.PullAsync();
+        var m = ManifestOf(records);
+        var before = records.Rows[$"keywrap/{a.Id}"].Version;
+        var other = RandomNumberGenerator.GetBytes(32);
+        Assert.True(await a.Ring.EnsureSelfWrapAsync(m, AccountKeyring.ManifestHash(m), other));
+        Assert.Equal(before + 1, records.Rows[$"keywrap/{a.Id}"].Version);
+    }
+
+    // #9055 review: a keyring that confirmed its own wrap for one epoch still repairs it for the next.
+    [Fact]
+    public async Task A_keyring_whose_own_wrap_was_confirmed_for_an_old_epoch_repairs_it_for_a_new_one()
+    {
+        var records = new Records();
+        var a = Make(records);
+        await a.Ring.PullAsync();
+        records.Rows.Clear();
+        var fail = true;
+        records.OnPut = (kind, commit) => { if (kind == "keywrap" && fail) { fail = false; return Lost; } return commit(); };
+        var tab = new AccountKeyring(records, new(a.Id, a.Key), Account, a.Store);
+        var key = (await tab.PullAsync()).Key!;
+        Assert.False(records.Rows.ContainsKey($"keywrap/{a.Id}"));
+        Assert.Equal(AccountKeyringState.Ready, (await a.Ring.PullAsync()).State);
+        Assert.True(records.Rows.ContainsKey($"keywrap/{a.Id}"));
+        a.Store.Values.Clear();
+        Assert.Equal(key.EpochKey, (await a.Ring.PullAsync()).Key!.EpochKey);
+    }
+
+    [Fact]
+    public async Task Two_first_pulls_sharing_one_store_whose_winning_manifest_write_lost_its_reply_keep_the_winning_key()
+    {
+        var records = new Records(); var lose = true;
+        records.OnPut = (kind, commit) => { var r = commit(); if (kind == "manifest" && lose && r.Error is null) { lose = false; return Lost; } return r; };
+        var a = Make(records);
+        var tab = new AccountKeyring(records, new(a.Id, a.Key), Account, a.Store);
+        // The first pull's first store read is held, so an unserialized second pull stages and commits its own
+        // candidate meanwhile, and the first then stages over it with the empty slot it read.
+        var gate = new TaskCompletionSource();
+        a.Store.HoldNextRead = () => gate.Task;
+        var first = a.Ring.PullAsync(); var second = tab.PullAsync();
+        gate.SetResult();
+        await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(10));
+        var again = await a.Ring.PullAsync();
+        Assert.Equal(AccountKeyringState.Ready, again.State);
+        Assert.True(records.Rows.ContainsKey($"keywrap/{a.Id}"));
+        a.Store.Values.Clear();
+        Assert.Equal(again.Key!.EpochKey, (await tab.PullAsync()).Key!.EpochKey);
+    }
+
     [Fact]
     public async Task A_manifest_that_is_not_canonical_or_names_another_account_is_refused()
     {
@@ -374,7 +493,8 @@ public sealed class AccountKeyringTests
         var one = new AccountKeyring(records, new(a.Id, a.Key), Account, store);
         var two = new AccountKeyring(records, new(a.Id, a.Key), Account, store);
         // The first manifest put commits, but its reply is lost.
-        records.PutFails.Enqueue(("manifest", true, "network"));
+        var lose = true;
+        records.OnPut = (kind, commit) => { var r = commit(); if (kind == "manifest" && lose) { lose = false; return Lost; } return r; };
         await Task.WhenAll(one.PullAsync(), two.PullAsync());
         var after = await one.PullAsync();
         Assert.Equal(AccountKeyringState.Ready, after.State);
@@ -399,7 +519,8 @@ public sealed class AccountKeyringTests
         var store = new Meeting(a.Store);
         var one = new AccountKeyring(records, new(a.Id, a.Key), Account, new Adapter(store));
         var two = new AccountKeyring(records, new(a.Id, a.Key), Account, new Adapter(store));
-        records.PutFails.Enqueue(("manifest", true, "network"));
+        var lose = true;
+        records.OnPut = (kind, commit) => { var r = commit(); if (kind == "manifest" && lose) { lose = false; return Lost; } return r; };
         await Task.WhenAll(one.PullAsync(), two.PullAsync());
         var after = await one.PullAsync();
         Assert.Equal(AccountKeyringState.Ready, after.State);

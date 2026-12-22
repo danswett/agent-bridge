@@ -43,8 +43,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
     public static readonly string Generation = new('0', 32);
     static byte[] Label(string name) => Framing.Label($"agent-bridge account p1 {name} v1");
 
-    // The kept value is the 16-byte epoch followed by the 32-byte epoch key; a create's candidate,
-    // stored before its manifest is published, has a trailing 0x01 until the manifest is seen.
+    // The kept value is the 16-byte epoch followed by the 32-byte epoch key.
     public static string StoreKey(string account) => $"account-key-p1:{account}";
 
     public static string AddHash(byte[] dh) => Codec.Hex(SHA256.HashData(Framing.F(Label("add"), dh)));
@@ -184,41 +183,22 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         return new(AccountKeyringState.Ready, key);
     }
 
-    // The epoch whose own wrap this instance has seen in place; a later pull repairs a missing one (§4).
-    string? selfWrapped;
-
-    Task Keep(string epoch, byte[] epochKey, bool staged = false) =>
-        store.PutAsync(StoreKey(account), [.. Convert.FromHexString(epoch), .. epochKey, .. (staged ? new byte[] { 1 } : [])]);
+    Task Keep(string epoch, byte[] epochKey) => store.PutAsync(StoreKey(account), [.. Convert.FromHexString(epoch), .. epochKey]);
+    // A create's candidate, kept before its manifest write with a trailing 1, so a write whose reply is lost keeps its key.
+    static bool Staged(byte[]? kept) => kept is { Length: 49 } && kept[48] == 1;
 
     // A kept key counts only for the manifest's epoch and commitment; any other is stale and goes.
-    // A staged candidate that matches is this device's own create that landed, so it is kept for good.
     async Task<AccountEpochKey?> KeptAsync(P1Manifest m)
     {
         if (await store.GetAsync(StoreKey(account)) is not { } kept) return null;
-        var staged = kept.Length == 49 && kept[48] == 1;
-        if ((kept.Length == 48 || staged) && Codec.Hex(kept.AsSpan(0, 16)) == m.Epoch
+        if ((kept.Length == 48 || Staged(kept)) && Codec.Hex(kept.AsSpan(0, 16)) == m.Epoch
             && Codec.Base64Url(AccountKey.KeyCommitment(kept[16..48], new(account, Generation, m.Epoch))) == m.Commitment)
         {
-            if (staged) await Keep(m.Epoch, kept[16..48]);
+            if (Staged(kept)) await Keep(m.Epoch, kept[16..48]);
             return new(kept[16..48], m.Epoch);
         }
         await store.DeleteAsync(StoreKey(account));
         return null;
-    }
-
-    async Task<bool> EnsureSelfWrapAsync(P1Manifest m, string hash, byte[] epochKey)
-    {
-        var wrap = await records.GetAsync(KeywrapKind, Me);
-        if (wrap.Error is null && wrap.Body?.Length == 163)
-        {
-            try
-            {
-                if (AccountKey.UnwrapEpochKey(identity.Key, Context(m, Me, AddHash(Point), hash),
-                    wrap.Body, Codec.FromBase64Url(m.Commitment, 32, "commitment")).AsSpan().SequenceEqual(epochKey)) return true;
-            }
-            catch (Exception e) when (e is AccountKeyException or CryptographicException) { }
-        }
-        return await WrapToAsync(m, hash, epochKey, new(Me, Codec.Base64Url(Point)));
     }
 
     async Task<AccountEpochKey?> UnwrapAsync(P1Manifest m, string hash)
@@ -237,18 +217,15 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
 
     async Task<AccountKeyringPull> CreateAsync()
     {
-        // A candidate staged by an earlier create whose put may not have landed is retried as is,
-        // so a manifest the relay committed without replying never names a key this device lost.
-        byte[] epochKey; string epoch;
-        if (await store.GetAsync(StoreKey(account)) is { Length: 49 } staged && staged[48] == 1)
-            (epoch, epochKey) = (Codec.Hex(staged.AsSpan(0, 16)), staged[16..48]);
-        else
-        {
-            (epoch, epochKey) = (Codec.Hex(RandomNumberGenerator.GetBytes(16)), RandomNumberGenerator.GetBytes(32));
-            await Keep(epoch, epochKey, staged: true);
-        }
+        // A candidate staged by an earlier attempt is reused: that attempt's write may still commit after this
+        // one found no manifest, and a fresh candidate would then replace the only copy of the committed key.
+        var staged = await store.GetAsync(StoreKey(account));
+        var reuse = Staged(staged);
+        var epochKey = reuse ? staged![16..48] : RandomNumberGenerator.GetBytes(32);
+        var epoch = Codec.Hex(reuse ? staged.AsSpan(0, 16) : RandomNumberGenerator.GetBytes(16));
         var commitment = Codec.Base64Url(AccountKey.KeyCommitment(epochKey, new(account, Generation, epoch)));
         var m = new P1Manifest(account, epoch, commitment, [Me], []);
+        if (!reuse) await store.PutAsync(StoreKey(account), [.. Convert.FromHexString(epoch), .. epochKey, 1]);
         var put = await records.PutAsync(ManifestKind, ManifestId, 0, EncodeManifest(m));
         // Another device created it, or this one's earlier put landed: the next pass keeps or drops the candidate.
         if (put.Error == "conflict") return await PassAsync();
@@ -257,6 +234,28 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         // Its own wrap (§4), so it can recover the key if this device's storage is cleared.
         if (await WrapToAsync(m, ManifestHash(m), epochKey, new(Me, Codec.Base64Url(Point)))) selfWrapped = epoch;
         return new(AccountKeyringState.Ready, new(epochKey, epoch));
+    }
+
+    // A holder's own wrap, checked once per epoch and repaired until it is in place, so a failed first
+    // wrap does not leave the only holder unable to recover after its kept key goes.
+    string? selfWrapped;
+    internal async Task<bool> EnsureSelfWrapAsync(P1Manifest m, string hash, byte[] epochKey)
+    {
+        var wrap = await records.GetAsync(KeywrapKind, Me);
+        if (wrap.Error is not null && wrap.Error != "not-found") return false;
+        if (wrap.Error is null && wrap.Body?.Length == 163)
+        {
+            try
+            {
+                // Decrypting proves only that the wrap is this device's; it must also hold this key.
+                var held = AccountKey.UnwrapEpochKey(identity.Key, Context(m, Me, AddHash(Point), hash), wrap.Body, Codec.FromBase64Url(m.Commitment, 32, "commitment"));
+                var same = CryptographicOperations.FixedTimeEquals(held, epochKey);
+                CryptographicOperations.ZeroMemory(held);
+                if (same) return true;
+            }
+            catch (Exception e) when (e is AccountKeyException or CryptographicException) { /* not this key's wrap: replace it */ }
+        }
+        return await WrapToAsync(m, hash, epochKey, new(Me, Codec.Base64Url(Point)));
     }
 
     // The relay's refusal, or null. A conflict means another device changed it; the next pass reads it again.
