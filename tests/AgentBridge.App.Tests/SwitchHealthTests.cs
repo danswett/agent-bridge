@@ -160,6 +160,8 @@ public sealed class SwitchHealthTests
     [Theory]
     [InlineData(0, 5000L)]
     [InlineData(500, 0L)]
+    // #7343 review (Hveye): no console starts past DateTime.MaxValue, so such a start is no real identity either.
+    [InlineData(500, long.MaxValue)]
     public void A_baseline_console_with_no_real_identity_is_malformed(int pid, long started)
     {
         var baseline = new SwitchHealthFiles.Baseline(Txn, 3, [new("s1", "i1", pid, started)]);
