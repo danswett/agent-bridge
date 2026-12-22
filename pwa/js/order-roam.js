@@ -54,8 +54,9 @@ const generation = (account) => stops.get(account) ?? 0;
 const refuseStopped = () => { throw Object.assign(new Error('stopped'), { code: 'stopped' }); };
 const inFlight = new Map();
 const stopping = new Map();
-// What a first create whose commit could not be reconciled settles with: its stop keeps the key.
-const KEEP = Symbol('keep');
+// Accounts whose first create may have committed a key this device holds the only copy of: every stop
+// keeps that key until a later start shows it is recoverable.
+const holds = new Set();
 function tracked(account, op) {
   const all = inFlight.get(account) ?? new Set();
   const settled = Promise.resolve(op).catch(() => {});
@@ -183,14 +184,18 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
   const store = fenced({ get: (...args) => kept.get(...args), put: write('put'), delete: write('delete') }, ['get', 'put', 'delete'], account, began, true, open);
   const stopped = { state: 'unavailable', reason: 'stopped', sync: null };
   const keyring = () => new Keyring({ records: relay, identity, account, store });
-  // A first create whose outcome is unknown pulls again, which keeps a committed key and wraps it to this
-  // device. A stop forgets the key only once nothing is staged here or this device's wrap holds it.
-  const reconcile = async () => {
-    const again = await keyring().pull().catch(() => null);
-    if (again?.state === 'ready') { committed = true; }
-    if (!await kept.get()) { return { got: again, safe: true }; }
+  // A stop forgets the key only once nothing is staged here or this device's wrap holds it. A first create
+  // whose outcome is unknown, or whose key that wrap does not hold yet, pulls again, which keeps a committed
+  // key and wraps it to this device.
+  const safe = async () => {
+    if (!await kept.get()) { return true; }
     const wrap = await records.get('keywrap', identity.deviceId);
-    return { got: again, safe: !wrap?.error && wrap?.body?.length === 163 };
+    return !wrap?.error && wrap?.body?.length === 163;
+  };
+  const reconcile = async () => {
+    const again = uncertain || !await safe() ? await keyring().pull().catch(() => null) : null;
+    if (again?.state === 'ready') { committed = true; }
+    return { got: again, safe: await safe() };
   };
   let got, failed = false;
   try {
@@ -198,10 +203,10 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
     got = await keyring().pull();
   } catch { failed = true; }
   try {
-    if (uncertain && bootstrap) {
+    if (bootstrap || holds.has(account)) {
       const r = await reconcile().catch(() => ({ got: null, safe: false }));
       if (r.got) { got = r.got; failed = false; }
-      booted(r.safe ? undefined : KEEP);
+      if (r.safe) { holds.delete(account); } else { holds.add(account); }
     }
   } finally { booted(); bootstrap = null; }
   if (failed) { return await overtaken().catch(() => true) ? stopped : { state: 'unavailable', reason: 'keyring', sync: null }; }
@@ -240,10 +245,10 @@ export function stopOrderRoam({ account, kept, floors }) {
   const prior = stopping.get(account);
   const run = (async () => {
     await prior;
-    const drained = await Promise.all(inFlight.get(account) ?? []);
+    await Promise.all(inFlight.get(account) ?? []);
     // A first create that may have committed with no wrap to show for it keeps its key; the stop still
     // marks the store, so every window's work is fenced, and reports that it kept the key.
-    const keep = drained.includes(KEEP);
+    const keep = holds.has(account);
     await exclusive(floors, account, async () => {
       if (!keep) { await kept.delete(); }
       const s = await floors.get();
