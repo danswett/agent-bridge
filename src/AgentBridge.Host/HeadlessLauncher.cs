@@ -390,22 +390,26 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             throw;
         }
         keepers[request] = keeper;
-        if (waiting.Resume is null) { KeepSpawn(start.Key, start.Directory, start.Model, start.AllowAll, start.Depth); }
+        if (waiting.Resume is null) { KeepSpawn(new(start.Key, "", start.Directory, start.Model, start.AllowAll, start.Depth, start.Effort, start.Context)); }
         try { start.Spawned?.Invoke(keeper.Pid, keeper.StartedAt); }
         catch (Exception e) { log($"launch {request.ToString("D")[..8]}: its launch could not be told the keeper started: {e.GetType().Name}"); }
         return waiting.Keeper = keeper;
     }
 
-    // What a keeper was spawned with, kept for a resume after an app update: the folder, permissions, model and depth only (the environment,
-    // the account's token and the agent credential are made again then, never written). Best effort: one not kept is not resumed.
+    // What a keeper was spawned with, kept for a resume after an app update: the folder, permissions, model, effort, context and depth only
+    // (the environment, the account's token and the agent credential are made again then, never written). Best effort: one not kept is not
+    // resumed. Effort and context are written only when set, so a file kept before them reads as none.
     string SpawnFile(Guid key) => Path.Combine(root, "launches", key.ToString("N") + ".json");
 
-    bool KeepSpawn(Guid key, string directory, string? model, bool allowAll, int depth)
+    bool KeepSpawn(HeadlessSuspended s)
     {
+        var key = s.Key;
         try
         {
             Directory.CreateDirectory(Path.Combine(root, "launches"));
-            var json = new JsonObject { ["cwd"] = directory, ["model"] = model, ["allowAll"] = allowAll, ["depth"] = depth };
+            var json = new JsonObject { ["cwd"] = s.Directory, ["model"] = s.Model, ["allowAll"] = s.AllowAll, ["depth"] = s.Depth };
+            if (s.Effort is not null) { json["effort"] = s.Effort; }
+            if (s.Context is not null) { json["context"] = s.Context; }
             File.WriteAllText(SpawnFile(key), json.ToJsonString());
             return true;
         }
@@ -424,7 +428,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         try
         {
             if (Compose() is null || Existing() is not { } current) { return "no inbox store is open"; }
-            refused = KeepSpawn(s.Key, s.Directory, s.Model, s.AllowAll, s.Depth)
+            refused = KeepSpawn(s)
                 ? current.Adopt(s.Key, Guid.NewGuid(), s.Session) : "its spawn settings could not be kept";
         }
         catch (Exception e) when (e is not OutOfMemoryException) { refused = $"the inbox store could not adopt it ({e.GetType().Name})"; }
@@ -440,11 +444,22 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         try
         {
             var json = JsonNode.Parse(File.ReadAllText(SpawnFile(key)));
+            // Effort and context are optional: one that is blank or not a string reads as none (logged) and the session resumes with the
+            // defaults. Giving it up would mark the resume given up for good, so only the required members make the file unreadable.
+            string? effort = Optional(json, "effort", key), context = Optional(json, "context", key);
             return json?["cwd"]?.GetValue<string>() is { } cwd && Path.IsPathFullyQualified(cwd) && json["allowAll"]?.GetValue<bool>() is { } allowAll
                 && json["depth"]?.GetValue<int>() is { } depth and (0 or 1)
-                ? new(key, session, cwd, json["model"]?.GetValue<string>() is { Length: > 0 } model ? model : null, allowAll, depth) : null;
+                ? new(key, session, cwd, json["model"]?.GetValue<string>() is { Length: > 0 } model ? model : null, allowAll, depth, effort, context) : null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException) { return null; }
+    }
+
+    string? Optional(JsonNode? json, string name, Guid key)
+    {
+        if (json?[name] is not { } node) { return null; }
+        if (node is JsonValue value && value.TryGetValue<string>(out var text) && !string.IsNullOrWhiteSpace(text)) { return text; }
+        log($"launch {key.ToString("D")[..8]}: its kept {name} could not be read; it resumes with the default");
+        return null;
     }
 
     // The launches an app update suspended, each with its spawn settings; one whose settings were not kept is given up here.

@@ -276,7 +276,7 @@ public sealed partial class LaunchViewModel : Observable
     // sends nothing). Ticked by default (owner decision, Dec 15) and ticked again after a launch starts; a failed send leaves it unticked, so
     // the next launch goes as a console session unless the person ticks it again.
     public bool Headless { get => headless; set { if (Set(ref headless, value)) { RaiseHeadless(); } } }
-    void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); Raise(nameof(ShowEffort)); Raise(nameof(ShowContext)); }
+    void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); }
     void RaiseShowHeadless() { Raise(nameof(ShowHeadless)); Raise(nameof(ShowHeadlessNeedsAllowAll)); RaiseHeadless(); }
     // #8558: a headless session cannot answer permission prompts, so the host refuses a headless Ask launch; the tick shows only with Allow all.
     bool HeadlessOffered => options?.Headless == true && Resumed is null && Brought is null && agent?.Value == "copilot"
@@ -301,12 +301,10 @@ public sealed partial class LaunchViewModel : Observable
     public bool ShowWorkspace { get; private set; }
     public bool ShowProfile { get; private set; }
     public bool ShowModel { get; private set; }
-    // Hidden, and not sent, while Headless is ticked: its runtime applies only the model (as fleet launch --headless refuses them), so the
-    // form shows what the session gets; unticking Headless shows them again with what was picked.
-    public bool ShowEffort => effortOffered && !HeadlessTicked;
-    public bool ShowContext => contextOffered && !HeadlessTicked;
+    // Shown, and sent, whether or not Headless is ticked: a headless start applies its effort and context as a console one does (#8288, #8424).
+    public bool ShowEffort => effortOffered;
+    public bool ShowContext => contextOffered;
     bool effortOffered, contextOffered;
-    bool HeadlessTicked => ShowHeadless && headless;
     // Kept for a machine shown only for its questions too: nothing else lists them again there, so
     // one answered at the machine, or a listing that failed, would stay until the page was left.
     public bool ShowReload => options is not null || error is not null;

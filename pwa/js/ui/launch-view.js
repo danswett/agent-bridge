@@ -606,10 +606,10 @@ export class LaunchPanel {
     e.fields.headless.hidden = !(shown && (!needs || e.permissions.value === needs));
     e.fields.headlessNeeds.hidden = !(shown && e.fields.headless.hidden);
     e.headless.checked = this.#headlessFor[agent?.id] === true;
-    // Effort and context hide, and are not sent, while Headless is ticked: its runtime applies only the model (fleet launch --headless
-    // refuses them), so the form shows what the session gets; unticking shows them again with what was picked.
+    // Effort and context stay shown, and are sent, with Copilot's Headless ticked: its headless start applies them as a console one does
+    // (#8288, #8424). A ticked headless Codex launch still hides them and sends neither: nothing applies them there yet.
     const ticked = !e.fields.headless.hidden && e.headless.checked;
-    for (const axis of ['effort', 'context']) { e.fields[axis].hidden = !e.fields[axis].dataset.offered || ticked; }
+    for (const axis of ['effort', 'context']) { e.fields[axis].hidden = !e.fields[axis].dataset.offered || (ticked && agent?.id !== 'copilot'); }
     // Plan mode only for a ticked headless Codex launch the host offers it for. Unticked whenever it hides, so it never goes with a launch
     // it was not picked in sight for.
     e.fields.plan.hidden = !(ticked && agent?.id === 'codex' && agent.plan);
