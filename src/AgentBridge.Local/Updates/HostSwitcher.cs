@@ -1,7 +1,8 @@
 namespace AgentBridge.Local.Updates;
 
 // Switched: the host from `to` proved itself, and the record says so. Returned: it did not; the version that worked was
-// started again and the failed proof counted. Unfinished: the sequence stopped where the next look goes on from.
+// started again and the failed proof counted. Unfinished: the sequence stopped where the next look goes on from,
+// including a failed proof whose previous host could not be started again or whose count could not be written.
 public enum SwitchResult { Switched, Returned, Unfinished }
 
 // State is the record as this run left it. HostAway is from the old host being gone to the new one proving itself
@@ -105,10 +106,17 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         // The version that worked comes back before anything is written: the host being away is what a person sees.
         var returned = hosts.Start(profile, back);
         TimeSpan? down = gone is { } at ? time.GetUtcNow() - at : null;
-        var counted = write(recorded, recorded.WithFailedProof(to.Version, time.GetUtcNow())) ?? recorded;
-        return Said(SwitchResult.Returned, counted, $"could not switch to {to.Version}: its host {why}. "
-            + (returned is not null ? $"Still on {back.Version}, which was started again"
-                : $"{back.Version} could not be started again either; the next look starts it")
+        // Returned only when both happened: the previous host runs and the count is on disk. A count that is not written
+        // would let every look try the release again without end, so that is said and left to the next look.
+        var counted = write(recorded, recorded.WithFailedProof(to.Version, time.GetUtcNow()));
+        var failed = $"could not switch to {to.Version}: its host {why}. ";
+        var running = returned is not null ? $"Still on {back.Version}, which was started again"
+            : $"{back.Version} could not be started again either; the next look starts it";
+        if (counted is null)
+        {
+            return Said(SwitchResult.Unfinished, recorded, failed + running + "; the failed proof could not be counted, so the next look tries again", down, forced, proof);
+        }
+        return Said(returned is not null ? SwitchResult.Returned : SwitchResult.Unfinished, counted, failed + running
             + $" (failed proof {counted.FailedProofsOf(to.Version, time.GetUtcNow())} of {InstallState.FailedProofLimit})", down, forced, proof);
     }
 

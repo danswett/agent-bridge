@@ -262,6 +262,6 @@ public sealed class SupervisorHandOverTests
         Machine = new("machine", "Fixture", "windows", "0.1.0"),
         SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => { },
         Stop = () => throw new InvalidOperationException("a hand-over stops through its own stop"), Restart = () => { },
-        PrepareStop = () => Task.FromResult<IDisposable?>(null), PrepareUpdateStop = _ => Task.FromResult<IDisposable?>(null),
+        PrepareStop = () => Task.FromResult<IDisposable?>(null), PrepareUpdateStop = (_, _) => Task.FromResult<IDisposable?>(null),
     };
 }
