@@ -93,10 +93,11 @@ public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts
     }
 
     // The root alias that started this launcher (its parent, by exact start), or none; not Known when that cannot be told
-    // (the launcher's own entry, its parent's image, or a root alias parent's start unreadable).
-    public (bool Known, PeerProcess? Alias) RootAliasAbove(int launcher) => chain(launcher) switch
+    // (the launcher's own entry, its parent's image, or a root alias parent's start unreadable). The launcher is that exact
+    // process: one whose id now names another (a different start) is not told, so no other launcher's alias is named.
+    public (bool Known, PeerProcess? Alias) RootAliasAbove(PeerProcess launcher) => chain(launcher.Id) switch
     {
-        [{ } self, ..] when self.Id != launcher => (false, null),
+        [{ } self, ..] when self.Id != launcher.Id || self.StartedAt is null || self.StartedAt != launcher.StartedAt => (false, null),
         [_] => (true, null),
         [_, { } parent, ..] when !Full(parent.Image) => (false, null),
         [_, { } parent, ..] when Is(parent.Image, root, Launcher) => parent.StartedAt is null ? (false, null) : (true, parent),
