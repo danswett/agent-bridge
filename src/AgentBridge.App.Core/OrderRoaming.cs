@@ -209,6 +209,8 @@ public sealed class OrderRoaming
     public bool Linked => where is not null;
     public DateTimeOffset? SyncedAt { get; private set; }
     public event Action? Changed;
+    // The latest start, so a test can wait for one that was ended meanwhile to finish.
+    internal Task Started { get; private set; } = Task.CompletedTask;
 
     // The account this roaming follows: the connected one, kept while reconnecting, none once signed out.
     public string? Account => last;
@@ -220,8 +222,14 @@ public sealed class OrderRoaming
         optedIn = [.. accounts];
         if (Consented() == Enabled) { return; }
         Enabled = !Enabled;
-        if (Enabled && where is not null) { _ = Begin(); }
-        else if (!Enabled) { End(); Report(OrderRoamState.Off); _ = Stop(); Draw(order.UseAccount(null)); }
+        if (Enabled)
+        {
+            // The opted-in account's own slot is drawn even without a device key or while reconnecting (as Connected does).
+            Draw(order.UseAccount(last));
+            if (where is { Account: not null, Identity: not null }) { Started = Begin(); }
+            else if (where is not null) { Report(OrderRoamState.Unavailable); }
+        }
+        else { End(); Report(OrderRoamState.Off); _ = Stop(); Draw(order.UseAccount(null)); }
         Timers();
         Changed?.Invoke();
     }
@@ -237,8 +245,13 @@ public sealed class OrderRoaming
         var on = Consented();
         if (!on) { if (Enabled) { Report(OrderRoamState.Off); } Draw(order.UseAccount(null)); }
         Enabled = on;
-        if (account is null || identity is null) { Report(Enabled ? OrderRoamState.Unavailable : OrderRoamState.Off); }
-        else if (Enabled) { _ = Begin(); }
+        if (account is null || identity is null)
+        {
+            // An opted-in account's own slot is drawn even before its key is available, never the previous account's.
+            if (Enabled && account is not null) { Draw(order.UseAccount(account)); }
+            Report(Enabled ? OrderRoamState.Unavailable : OrderRoamState.Off);
+        }
+        else if (Enabled) { Started = Begin(); }
         Timers();
         Changed?.Invoke();
     }
@@ -248,14 +261,15 @@ public sealed class OrderRoaming
     public void SignedOut()
     {
         End(); where = null; _ = Stop(); last = null;
-        if (Enabled) { Enabled = false; Report(OrderRoamState.Off); Draw(order.UseAccount(null)); }
+        // Signing out switches nothing: the account's order stays drawn and comes back with it; only turning sync off draws the local one.
+        if (Enabled) { Enabled = false; Report(OrderRoamState.Off); }
         Timers(); Changed?.Invoke();
     }
 
     public void Tick()
     {
         if (sync is { } s) { _ = Settle(s.Pull(), run); _ = Serve(run); }
-        else if (Enabled && where is { Account: not null, Identity: not null } && !starting) { _ = Begin(); }
+        else if (Enabled && where is { Account: not null, Identity: not null } && !starting) { Started = Begin(); }
     }
 
     // The list is quiet (MainViewModel's holds ended): what arrived is drawn now. A record staged
@@ -384,7 +398,13 @@ public sealed class OrderRoaming
             return Live ? r : Gone;
         }
 
-        public Task<byte[]?> GetAsync(string key) => owner.kept.GetAsync(key);
+        // An ended start reads no kept key and gets none back; a null would read as "no key" and start a create.
+        public async Task<byte[]?> GetAsync(string key)
+        {
+            if (!Live) { throw new InvalidOperationException("ended"); }
+            var kept = await owner.kept.GetAsync(key);
+            return Live ? kept : throw new InvalidOperationException("ended");
+        }
         public Task PutAsync(string key, byte[] value) => Live ? owner.kept.PutAsync(key, value) : Task.CompletedTask;
         public Task DeleteAsync(string key) => Live ? owner.kept.DeleteAsync(key) : Task.CompletedTask;
 
