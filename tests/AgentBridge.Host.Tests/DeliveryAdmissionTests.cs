@@ -101,7 +101,7 @@ public sealed class DeliveryAdmissionTests
         Assert.Contains("new LifecycleCoordinator(delivery,", File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "ManageComposition.cs")));
         foreach (var name in new[] { "AnswerService", "ReplyService", "StopService" }) { Assert.Contains($"new {name}(gate,", program); }
         Assert.Contains("new LaunchService(deliveryGate,", program);
-        // #7314 (L4) adds the keeper end beside the input ownership.
-        Assert.Matches(@"new StopOptions \{ CopilotHome = options\.CopilotHome,(\s*//[^\n]*)?\s*InputOwnership = owners, InboxEnd = headless\.Channels\.EndAsync \}", program);
+        // #7314 (L4) adds the keeper end beside the input ownership; #7756 the folder an end keeps an untyped draft in.
+        Assert.Matches(@"new StopOptions \{ CopilotHome = options\.CopilotHome,(\s*//[^\n]*)?\s*InputOwnership = owners, InboxEnd = headless\.Channels\.EndAsync,(\s*//[^\n]*)?\s*DraftsFolder = Path\.Combine\(Path\.GetDirectoryName\(staging\)!, ""ended-drafts""\) \}", program);
     }
 }

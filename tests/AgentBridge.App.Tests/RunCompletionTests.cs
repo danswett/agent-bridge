@@ -153,7 +153,7 @@ public sealed class RunCompletionTests : IDisposable
             class Fake : IDisposable, IAsyncDisposable {
                 public bool Queued, Fail; public string SelfTest => null;
                 public Fake AppWindow => this; public Fake DispatcherQueue => this; public Fake Order => this;
-                public void Stop() { } public void Flush() { } public void SavePlacement() { }
+                public void Stop() { } public void StopClock() { } public void Flush() { } public void SavePlacement() { }
                 public void Quit(TimeSpan wait, Action<string> log) { } public void Unregister(object state) { }
                 public void Dispose() { } public ValueTask DisposeAsync() => ValueTask.CompletedTask;
                 public void Hide() { } public void Close() { if (Fail) throw new InvalidOperationException(); }
@@ -164,7 +164,7 @@ public sealed class RunCompletionTests : IDisposable
             }
             class App {
                 bool quitting;
-                Fake timer, updateTimer, main, manager, showWait, connection, demo, fleet, updateQuit, updateQuitWait;
+                Fake timer, autoUpdater, main, manager, showWait, connection, demo, fleet, updateQuit, updateQuitWait;
                 Fake tray = new(), options = new(), window;
                 public static void Run(bool queued, bool fail) => new App { window = new Fake { Queued = queued, Fail = fail } }.Quit();
                 void Exit() => State.Exit();
@@ -185,13 +185,16 @@ public sealed class RunCompletionTests : IDisposable
             static class SlotInstall {
                 public static bool On(string root) => State.Slots;
                 public static PackageDigest Digest(DownloadMark mark, string version, string source) => new(PackageDigest.Sha256, "00");
-                public static (IDisposable, System.Diagnostics.ProcessStartInfo) Stage(CoordinatorHandoff handoff, UpdateCoordinatorRequest request,
+                public static (SlotCopy, System.Diagnostics.ProcessStartInfo) Stage(CoordinatorHandoff handoff, UpdateCoordinatorRequest request,
                     string installedHostw, Action<string, string, PackageDigest> prepareSlot) =>
-                    State.Fail ? throw new InvalidOperationException() : (null, new System.Diagnostics.ProcessStartInfo("coordinator", ["--apply"]));
+                    State.Fail ? throw new InvalidOperationException() : (new(), new System.Diagnostics.ProcessStartInfo("coordinator", ["--apply"]));
             }
+            // CoordinatorHandoff.Copy's shape: a deferred hand-over discards the copy rather than only releasing it.
+            class SlotCopy : IDisposable { public void Dispose() { } public void Discard() { } }
             class CoordinatorHandoff { public static string RuntimeTarget => ""; public CoordinatorHandoff(string folder, string runtimeTarget) { } }
             class SlotMigration { public SlotMigration(string root, string runtimeTarget) { } public void Prepare(string package, string version, PackageDigest digest) { } }
             class RunKey { public RunKey(string exe) { } public bool Enabled => false; public void Set(bool on) { } }
+            static class InstalledHostPath { public static void SetForUser(string root, bool installed, bool portable, Action<string> log) { } }
             class Process {
                 public void StartProcess(string exe, IReadOnlyList<string> args, string dir, bool wait) { State.Exe = exe; State.Args = [.. args]; }
                 public void Exit(int code) => State.Exit();
@@ -199,7 +202,7 @@ public sealed class RunCompletionTests : IDisposable
             class VelopackLocator {
                 public static bool IsCurrentSet => true; public static VelopackLocator Current => new();
                 public string UpdateExePath => Path.Combine(State.Folder, "Update.fake");
-                public string RootAppDir => State.Folder; public string PackagesDir => State.Folder;
+                public string RootAppDir => State.Folder; public string PackagesDir => State.Folder; public bool IsPortable => false;
                 public Process Process => new();
             }
             class Updater {
