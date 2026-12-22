@@ -59,8 +59,12 @@ how many characters fit now), so the person sees the refusal instead of a queued
 The host files its own notice for one session through `SystemNotices.Notify(session, key, text)`: `system` class, normal
 priority, mailbox only and never typed. Its UUID is the journal's keyed derivation of the session and key (no agent can
 predict and take it first), so a repeat is `Known`, not filed twice.
-It is `Ended` only when the session has no process, and otherwise `Unavailable` with a code (`notMailbox`, `storeFull`,
-`lowDisk`, `mailbox-damaged`, ...) that writes no journal record, so a later try may still file it.
+It is `Ended` only when the session has no process, and otherwise `Unavailable` with a code that writes no journal
+record, so a later try may still file it. The codes: `invalidNotice` (bad session, key or text), `sessionResolutionIncomplete`,
+`incarnationUnknown`, `signedOut`, `uncertain` (a write failed partway; a retry answers `Known` if it filed), `laneStopped`,
+`laneUnavailable`, `noAuthority` (this lane has no restart fence to file under), `deliveryHeld`, `requestReused` (the key
+was filed with other words), `notMailbox`, `journalUncertain`, `mailbox-damaged`, `authorityChanged`, the mailbox's own
+admission codes (`storeFull`, `lowDisk`, ...), and `mailboxUnavailable` (the mailbox neither took nor typed it, with no code).
 Not messages, and unchanged: words a person types at the machine (`console`), answers to an
 agent's question, approvals and trust prompts. Ingress limits do not change: the Lite path stays
 at 4096 characters per message. The mailbox removes only the composer-size bound at delivery.

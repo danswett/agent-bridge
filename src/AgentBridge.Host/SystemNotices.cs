@@ -9,7 +9,7 @@ namespace AgentBridge.Host;
 // Design Q1 (docs/design/doorbell-mailbox-delivery.md): the one host entry point that files a system-class notice for one
 // session. The notice's UUID is the lane journal's keyed derivation of its session and key, so a caller may retry until it learns
 // Filed or Known, and it is filed once. Ended: the session has no process here, so nothing will read it. Unavailable: not filed
-// now (its code says why: notMailbox, storeFull, lowDisk, mailbox-damaged, incarnationUnknown, ...); it may be retried.
+// now (its code says why; the full set is in the design doc); it may be retried.
 internal sealed class SystemNotices(LaneComposition lane, ISessionSource source, Func<string?> account, TimeProvider time)
 {
     internal static readonly DeliverySender Host = new("host");
