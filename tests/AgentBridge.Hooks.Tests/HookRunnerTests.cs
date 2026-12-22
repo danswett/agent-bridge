@@ -498,6 +498,32 @@ public sealed class HookRunnerTests : IDisposable
         Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
     }
 
+    // #8183: a linked failure folder is one the host never reads, so the hook neither prunes nor writes through it.
+    [Fact]
+    public void A_linked_failure_folder_is_left_alone()
+    {
+        var outside = Path.Combine(_root, "outside");
+        Directory.CreateDirectory(outside);
+        var stale = SpoolContract.FailureSlot(outside, 0);
+        File.WriteAllText(stale, "{}");
+        File.SetLastWriteTimeUtc(stale, (_now - SpoolContract.MaxFailureAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        var folder = SpoolContract.FailureDirectory(Runtime);
+        Directory.CreateDirectory(Runtime);
+        if (OperatingSystem.IsWindows())
+        {
+            using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", folder, outside]) { RedirectStandardOutput = true, UseShellExecute = false })!;
+            mklink.WaitForExit();
+            Assert.Equal(0, mklink.ExitCode);
+        }
+        else { Directory.CreateSymbolicLink(folder, outside); }
+
+        Assert.False(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 1, out var expired));
+        Assert.Equal(0, expired);
+        Assert.True(File.Exists(stale));
+        Assert.Equal([stale], Directory.GetFiles(outside));
+        Directory.Delete(folder);
+    }
+
     [Theory]
     [InlineData("""{"v":1,"version":"1.2.3","type":"System.Exception","message":"x"}""")]
     [InlineData("""{"v":2,"version":"1.2.3","type":"System.Exception"}""")]

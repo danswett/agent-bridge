@@ -313,6 +313,8 @@ public static class SpoolContract
             var directory = FailureDirectory(runtimeRoot);
             if (OperatingSystem.IsWindows()) { Directory.CreateDirectory(directory); }
             else { Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+            // A linked folder is one the host never reads (ConsumeHookFailures), and pruning through it would delete in its target.
+            if ((File.GetAttributes(directory) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != FileAttributes.Directory) { return false; }
             for (var slot = 0; slot < MaxFailures; slot++)
             {
                 // Per slot: one expired note held open or locked must not stop a free slot taking this failure.
