@@ -82,9 +82,6 @@ public sealed partial class SettingsViewModel : Observable
     bool busy;
     int busyActions;
     string updateStatus = "";
-    // The "nothing newer" line a check here said ("Up to date", or a pre-release skipped), as said:
-    // the skip can clear before Reconcile looks (#8788).
-    string? upToDateSaid;
     string? updateVersion;
     // The release Settings itself saw downloaded and ready (its check, or its Restart to update),
     // whatever its status line says since (a Not now or a refusal clears that).
@@ -825,6 +822,9 @@ public sealed partial class SettingsViewModel : Observable
     string UpToDate => updater.SkippedPrerelease is { } skipped
         ? AppUpdateViewModel.SkippedLine(updater.InstalledVersion, skipped)
         : $"Up to date ({updater.InstalledVersion}).";
+    // The no-update line a check here wrote, and the skipped pre-release it named: Reconcile follows background checks
+    // from it only while the line still says it, never over progress or an error.
+    string? noUpdateSaid, skippedSaid;
     // The app's Restart to update for the release downloaded (AutoUpdater.RestartToUpdateAsync),
     // given the confirmation to ask; unset, Settings stops the host and applies it itself. Null
     // from it: handed to Velopack; AutoUpdater.NotNow: the person chose not to; else why not.
@@ -897,11 +897,13 @@ public sealed partial class SettingsViewModel : Observable
                 updateVersion = null;
                 updateStatus = $"Version {found} is no longer the newest; check for updates again.";
             }
-            // "Up to date" from a check here, under a background download since gone: a newer
-            // release found since is said, never hidden behind it (Copilot, ac778916).
-            else if (updateVersion is null && Downloaded is null && updater is ObservedUpdater { Found: { } since } && upToDateSaid is { } nothingNewer && updateStatus == nothingNewer)
+            // "Up to date" (or a skipped pre-release) from a check here, under a background download since gone: a newer
+            // release found since is said, never hidden behind it (Copilot, ac778916); a background check that skipped a
+            // different pre-release since says that instead (#8409). Only while the line still says what the check here did.
+            else if (updateVersion is null && Downloaded is null && updater is ObservedUpdater observed && noUpdateSaid is { } wrote && updateStatus == wrote)
             {
-                updateStatus = $"Version {since} has been found since; check for updates again.";
+                if (observed.Found is { } since) { (updateStatus, noUpdateSaid) = ($"Version {since} has been found since; check for updates again.", null); }
+                else if (observed.SkippedPrerelease != skippedSaid) { (updateStatus, skippedSaid) = (UpToDate, observed.SkippedPrerelease); noUpdateSaid = updateStatus; }
             }
             return;
         }
@@ -1178,7 +1180,7 @@ public sealed partial class SettingsViewModel : Observable
         UpdateStatus = updateVersion is not { } v ? UpToDate
             : updater.Ready == v ? Ready(v)
             : $"Version {v} is available.";
-        upToDateSaid = updateVersion is null ? updateStatus : null;
+        (noUpdateSaid, skippedSaid) = updateVersion is null ? (updateStatus, updater.SkippedPrerelease) : (null, null);
         readyHere = updateVersion is { } found && updater.Ready == found ? found : null;
         foundAt = at;
         Raise(nameof(UpdateAvailable));

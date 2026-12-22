@@ -397,6 +397,41 @@ public sealed class HostUpdatesTests : IDisposable
         Assert.Equal(skipped, source.Skipped);
     }
 
+    // Copilot on 7d7c2e26: a list kept here that discovery reads and then refuses (stale, GitHub failing) is not what the
+    // source skipped; only an accepted list sets it. The stale copy is another process's, without the pre-release.
+    [Fact]
+    public async Task A_kept_list_discovery_refuses_does_not_replace_what_the_source_skipped()
+    {
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 20, 0, 0, 0, TimeSpan.Zero));
+        var packages = Directory.CreateDirectory(Path.Combine(root, "packages")).FullName;
+        var copy = new TestVelopackLocator("AgentBridgeApp", "0.1.600", packages, null, null, null, "win");
+        static string Download(string version) => $"https://github.com/danswett/agent-bridge/releases/download/v{version}/releases.win.json";
+        static string Release(string version, bool pre) => $$"""
+            {"name":"Slipgates {{version}}","tag_name":"v{{version}}","prerelease":{{(pre ? "true" : "false")}},"published_at":"2026-12-19T1{{version[^1]}}:00:00Z","assets":[
+              {"name":"releases.win.json","url":"https://api.github.com/repos/danswett/agent-bridge/releases/assets/1","browser_download_url":"{{Download(version)}}","content_type":"application/json"}]}
+            """;
+        static string Feed(string version) =>
+            $$"""{"Assets":[{"PackageId":"AgentBridgeApp","Version":"{{version}}","Type":"Full","FileName":"AgentBridgeApp-{{version}}-full.nupkg","SHA1":"0000000000000000000000000000000000000000","SHA256":"0000000000000000000000000000000000000000000000000000000000000000","Size":1}]}""";
+        HttpResponseMessage List(string releases) => new(HttpStatusCode.OK) { Content = new StringContent($"[{releases}]") };
+        var github = new FakeGitHub { Answer = () => List($"{Release("0.1.602", true)},{Release("0.1.601", false)}") };
+        using var discovery = new ReleaseDiscovery(Path.Combine(root, "app"), github, time, random: () => 0, cdn: false);
+        var feeds = new FakeDownloads(new() { [Download("0.1.602")] = Feed("0.1.602"), [Download("0.1.601")] = Feed("0.1.601") });
+        var source = new DiscoveredGithubSource(VelopackHostUpdates.Repository, false, discovery, feeds, installed: () => "0.1.600");
+        await new UpdateManager(source, null, copy).CheckForUpdatesAsync();
+        Assert.Equal("0.1.602", source.Skipped);
+
+        using (var other = new ReleaseDiscovery(Path.Combine(root, "app"), new FakeGitHub { Answer = () => List(Release("0.1.601", false)) }, time, random: () => 0, cdn: false))
+        {
+            time.Advance(TimeSpan.FromDays(1));
+            await other.ReleasesAsync(ReleaseDiscovery.ReleasesUrl(source.RepoUri.ToString()), CancellationToken.None);
+        }
+        time.Advance(ReleaseDiscovery.GithubRelayExtendedAtMost + TimeSpan.FromHours(1));
+        github.Answer = () => new HttpResponseMessage(HttpStatusCode.InternalServerError);
+
+        await Assert.ThrowsAnyAsync<Exception>(() => new UpdateManager(source, null, copy).CheckForUpdatesAsync());
+        Assert.Equal("0.1.602", source.Skipped);
+    }
+
     // A list whose releases have a field of the wrong type is GitHub's answer that couldn't be
     // read, backed off and never kept, rather than a JsonException from the cache at every check.
     [Theory]

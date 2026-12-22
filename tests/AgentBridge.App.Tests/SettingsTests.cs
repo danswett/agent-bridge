@@ -34,6 +34,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
         public string? Ready { get; set; }
         public string? InstalledVersion => "0.1.0";
         public string? SkippedPrerelease { get; set; }
+        public string Source { get; set; } = "";
         public Task<string?> CheckAsync() => CheckFails is { } e ? Task.FromException<string?>(e) : Task.FromResult(Found);
         // The percentages a download reports, as Velopack's do; by default only its end.
         public int[] Steps = [100];
@@ -3135,6 +3136,66 @@ public sealed partial class SettingsTests : IAsyncLifetime
         updater.SkippedPrerelease = "0.3.0";
         await settings.CheckForUpdatesAsync();
         Assert.Equal("Running 0.1.0; 0.3.0 is a pre-release, which this machine does not take while Include pre-releases is off.", settings.UpdateStatus);
+    }
+
+    // Copilot on 7d7c2e26: the no-update line a check here wrote follows a background check since, both ways, rather than
+    // comparing its text with one computed from the newer check's answer.
+    [Theory]
+    [InlineData(null, "0.3.0", null, "skipped 0.3.0")]
+    [InlineData("0.3.0", "0.4.0", null, "skipped 0.4.0")]
+    [InlineData("0.3.0", null, null, "Up to date (0.1.0).")]
+    [InlineData("0.3.0", null, "0.2.0", "Version 0.2.0 has been found since; check for updates again.")]
+    public async Task A_no_update_line_from_a_check_here_follows_what_a_background_check_finds_since(string? before, string? after, string? found, string expected)
+    {
+        await Connected();
+        var observed = new ObservedUpdater(updater);
+        var page = new SettingsViewModel(connection, manager, observed, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
+        (updater.Found, updater.SkippedPrerelease) = (null, before);
+        await page.CheckForUpdatesAsync();
+
+        (updater.Found, updater.SkippedPrerelease) = (found, after);
+        await observed.CheckAsync();
+        page.UpdatesChanged();
+
+        Assert.Equal(expected.StartsWith("skipped ") ? AppUpdateViewModel.SkippedLine("0.1.0", expected[8..]) : expected, page.UpdateStatus);
+    }
+
+    // Only while the line still says what the check here did: a later check here that failed keeps its own line.
+    [Fact]
+    public async Task A_failed_check_here_keeps_its_line_over_a_background_check_since()
+    {
+        await Connected();
+        var observed = new ObservedUpdater(updater);
+        var page = new SettingsViewModel(connection, manager, observed, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
+        updater.Found = null;
+        await page.CheckForUpdatesAsync();
+        updater.CheckFails = new AgentBridge.Host.Core.Updates.ReleaseDiscoveryException("GitHub could not be reached.", DateTimeOffset.UtcNow, limited: false);
+        await page.CheckForUpdatesAsync();
+
+        (updater.CheckFails, updater.SkippedPrerelease) = (null, "0.3.0");
+        await observed.CheckAsync();
+        page.UpdatesChanged();
+
+        Assert.StartsWith("GitHub could not be reached.", page.UpdateStatus);
+    }
+
+    // Copilot on 7d7c2e26: a check that fails after the release list was read keeps the last finished check's skipped
+    // pre-release, as it keeps Found; either change of source drops it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_failed_check_keeps_the_skipped_pre_release_the_last_finished_one_found_until_the_source_changes(bool feed)
+    {
+        var observed = new ObservedUpdater(updater);
+        (updater.Found, updater.SkippedPrerelease) = (null, "0.3.0");
+        await observed.CheckAsync();
+        (updater.SkippedPrerelease, updater.CheckFails) = ("0.4.0", new IOException("the feed could not be read"));
+        await Assert.ThrowsAsync<IOException>(() => observed.CheckAsync());
+        Assert.Equal("0.3.0", observed.SkippedPrerelease);
+
+        if (feed) { updater.Source = "elsewhere"; _ = observed.Source; } else { observed.SourceChanged(); }
+
+        Assert.Null(observed.SkippedPrerelease);
     }
 
     [Fact]
