@@ -573,6 +573,15 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     throw new TurnsBusyException(busy.Count,
                         $"{busy.Count} headless session{(busy.Count == 1 ? "" : "s")} began a turn while the update waited", resumed: true);
                 }
+                // 7HWbt-: a press gives back an idle keeper outside the installation, as it leaves one in a turn there running (it registers
+                // again with the new host); only one inside it (or unreadable) is suspended and asked to end.
+                if (held.OverTurns && InPackage is { } package && holds.Where(h => Process(h.Keeper) is { } p && !package(p)).ToList() is { Count: > 0 } outside)
+                {
+                    GiveBack(current, outside);
+                    holds.RemoveAll(outside.Contains);
+                    foreach (var h in outside) { keepers.Remove(h.Request); }
+                    log($"{outside.Count} idle headless session(s) running outside the installation left running (they register again with the new host)");
+                }
                 foreach (var h in holds) { keepers[h.Request] = h.Keeper; }
                 // Q2: a press suspends a registered keeper not connected but still running (not asked to end); an exited (ended) one, never.
                 foreach (var n in held.OverTurns ? current.NamedKeepers() : []) { if (alive is not null && Process(n.Keeper) is { } p && alive(p) && keepers.TryAdd(n.Request, n.Keeper)) { unlinked.Add(n.Request); } }
@@ -594,9 +603,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 .ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default)));
             var missed = sent.Count(s => !s);
             var ended = suspended.Select(request => Process(keepers[request])).OfType<KeeperProcess>().ToList();
+            // 7HWbua: a press never refuses for a missed end; each keeper suspended here runs from the installation (or is unreadable), so
+            // the install ends it, and its row stays suspended for the new host to resume. An unattended install still refuses.
+            var press = held?.OverTurns == true;
             log(missed == 0 ? $"suspended {ended.Count} headless keeper(s) for the update; the new host resumes their sessions"
+                : press ? $"stopping for the update: {missed} suspended headless keeper(s) could not be asked to end; the install ends them and the new host resumes their sessions"
                 : $"not stopping for the update yet: {missed} suspended headless keeper(s) could not be asked to end; all are resumed once they have exited");
-            return new(ended, missed == 0);
+            return new(ended, missed == 0 || press);
         }
         catch (Exception e) when (e is not OutOfMemoryException and not TurnsBusyException)
         {
@@ -754,7 +767,7 @@ public sealed class TurnsBusyException : Exception
     public int Busy { get; }
 }
 
-// HeadlessLauncher.SuspendForUpdateAsync: the suspended keepers' processes, and whether every one of them was asked to end.
+// HeadlessLauncher.SuspendForUpdateAsync: the suspended keepers' processes, and whether the stop goes ahead (every one asked to end, or a person's press).
 public sealed record KeeperSuspension(IReadOnlyList<KeeperProcess> Ended, bool Complete);
 
 // Where a keeper's program is: in a folder an update replaces, elsewhere (the runtime copy), or not readable.

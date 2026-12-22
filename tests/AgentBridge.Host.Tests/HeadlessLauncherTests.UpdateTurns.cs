@@ -78,7 +78,9 @@ public sealed partial class HeadlessLauncherTests
     }
 
     // A person's press (owner, Dec 18) never refuses for a turn: past its bound a keeper in a turn outside the installation is left running;
-    // one inside it or unreadable is suspended and asked to end over its turn for the new host to resume. The idle one is suspended either way.
+    // one inside it or unreadable is suspended and asked to end over its turn for the new host to resume. 7HWbt-/7HhjY8: so is an idle one; an
+    // idle one outside it is given back, still registered, and never asked to end. 7HWbua: a press goes on when a suspended keeper's link
+    // broke before it could be asked to end; it stays suspended, its keeper exits on its own, and the new host resumes it.
     [Theory]
     [InlineData(false, true)]
     [InlineData(true, true)]
@@ -96,12 +98,12 @@ public sealed partial class HeadlessLauncherTests
         var suspension = await headless.SuspendForUpdateAsync(held);
 
         Assert.NotNull(suspension);
-        Assert.Equal(reached, suspension.Complete);
-        Assert.Equal(inside ? [Keeper, Keeper] : [Keeper], suspension.Ended);
-        Assert.Equal(["keeper.end"], idle.Channel.Sent);
+        Assert.True(suspension.Complete);
+        Assert.Equal(inside ? [Keeper, Keeper] : [], suspension.Ended);
+        Assert.Equal(inside ? ["keeper.end"] : Array.Empty<string>(), idle.Channel.Sent);
         Assert.Equal(inside && reached ? ["keeper.end"] : Array.Empty<string>(), working.Channel.Sent);
         Assert.Equal((inside, !inside), (Store()!.Launch(working.Key)!.Suspended, Store()!.Launch(working.Key)!.Registered));
-        Assert.True(Store()!.Launch(idle.Key)!.Suspended);
+        Assert.Equal((inside, !inside), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(idle.Key)!.Registered));
         StillTheKeepersClaim(working.Op!.Value);
     }
 
