@@ -81,6 +81,8 @@ public sealed class AgentLiteSender(
     // How often a send asks the target host how far its files have got, and for how long (a whole 100 MiB fetch is seconds on a desktop's link).
     internal TimeSpan StagePoll { get; init; } = TimeSpan.FromSeconds(1);
     internal TimeSpan StageFor { get; init; } = TimeSpan.FromMinutes(20);
+    // #8433: how long a send waits for its blobs to be forgotten. StageFor plus this stays inside SendCommands.AttachTimeout (22 min).
+    internal TimeSpan ForgetFor { get; init; } = TimeSpan.FromMinutes(1);
     // e-s: the target supervisor's availability answer (inbox-contract §7.2); null (production today) asks nothing.
     public ILiteAvailability? Availability { get; init; }
     // The contract's code for a send held while its target host updates; not acceptance (InboxHost.Updating).
@@ -164,7 +166,7 @@ public sealed class AgentLiteSender(
         if (relayed)
         {
             var (staged, refused) = await StageAsync(caller, input, request, peerId, account, Open, ct).ConfigureAwait(false);
-            return staged is null ? refused! : await FlyAsync(caller, from, input, request, peerId, account, key, Open, send, ct, heldText, retryAfter, staged).ConfigureAwait(false);
+            return staged is null ? refused! : await FlyAsync(caller, from, input, request, peerId, account, key, Open, send, ct, heldText, retryAfter, staged).ConfigureAwait(false) with { Files = staged };
         }
         // Put in the store under the principal the receiver names this sender by, so only this agent's message can claim them.
         var store = Files!.Invoke() ?? throw new InvalidOperationException();
@@ -183,7 +185,7 @@ public sealed class AgentLiteSender(
         catch { LiteAttachments.Discard(store, peer, files); throw; }
         // Kept only where the receiver may have taken them: one it claimed is its own, and Discard leaves it.
         if (sent.Kind is not (LiteKind.Delivered or LiteKind.Queued or LiteKind.Unconfirmed)) { LiteAttachments.Discard(store, peer, files); }
-        return sent;
+        return sent with { Files = files };
     }
 
     // S2: seals each file into the relay's blob store for the target host, then asks that host (LiteAttachments.Op, on its own channel) to
@@ -194,10 +196,15 @@ public sealed class AgentLiteSender(
         LiteOutcome Refuse(LiteKind kind, string code) => new(kind, code, request) { NothingSent = true };
         var blobs = Blobs!;
         var sealedNow = new List<(LiteFile File, BlobRef Blob)>();
+        // #8433: this host's own deadline, from the start: hashing, sealing and the target's fetch all end by it, within the caller's wait.
+        var deadline = time.GetUtcNow() + StageFor;
+        using var expiry = new CancellationTokenSource(StageFor, time);
+        using var limited = CancellationTokenSource.CreateLinkedTokenSource(ct, expiry.Token);
+        var token = limited.Token;
         try
         {
-            var hashed = await LiteAttachments.HashAsync(LiteAttachments.Peer(link.Self, caller.Session), input.Files, blobs.MaxBytes, ct, request, fileKey).ConfigureAwait(false);
-            foreach (var (file, path) in hashed) { sealedNow.Add((file, await blobs.PutAsync(peerId, path, file.Sha256, ct).ConfigureAwait(false))); }
+            var hashed = await LiteAttachments.HashAsync(LiteAttachments.Peer(link.Self, caller.Session), input.Files, blobs.MaxBytes, token, request, fileKey).ConfigureAwait(false);
+            foreach (var (file, path) in hashed) { sealedNow.Add((file, await blobs.PutAsync(peerId, path, file.Sha256, token).ConfigureAwait(false))); }
         }
         catch (ArgumentException e) { await ForgetAll().ConfigureAwait(false); return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Unsupported}: {e.Message}")); }
         catch (Exception e) when (e is IOException or HttpRequestException or BlobRefusedException or InvalidOperationException
@@ -212,7 +219,6 @@ public sealed class AgentLiteSender(
         if (!credentialLive(caller)) { await ForgetAll().ConfigureAwait(false); return (null, Refuse(LiteKind.Refused, NoCredential)); }
 
         var body = JsonSerializer.SerializeToElement(LiteAttachments.Stage(caller.Session, sealedNow));
-        var deadline = time.GetUtcNow() + StageFor;
         // Once the target has taken the files it may be fetching these blobs: a later refusal (its mode turned off) forgets none of them.
         var taken = false;
         var whole = new HashSet<int>();
@@ -220,7 +226,7 @@ public sealed class AgentLiteSender(
         {
             while (true)
             {
-                var answer = await Requests!.RequestAsync(peerId, account, LiteAttachments.Op, body, ct).ConfigureAwait(false);
+                var answer = await Requests!.RequestAsync(peerId, account, LiteAttachments.Op, body, token).ConfigureAwait(false);
                 if (answer.ValueKind != JsonValueKind.Object) { throw new IOException("the target host's answer was not an object"); }
                 if (answer.TryGetProperty("refused", out var refused) && refused.ValueKind == JsonValueKind.String)
                 {
@@ -250,17 +256,21 @@ public sealed class AgentLiteSender(
                     return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Failed}: {sealedNow[dropped[0].Index].File.Name}: {Flat(dropped[0].Error)}; nothing was sent"));
                 }
                 if (complete == sealedNow.Count) { break; }
-                if (time.GetUtcNow() >= deadline)
-                { return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Failed}: the target host had not fetched every file after {StageFor.TotalMinutes:F0} minutes; nothing was sent")); }
+                if (time.GetUtcNow() >= deadline) { return (null, Late()); }
                 if (!open()) { return (null, Refuse(LiteKind.Off, "off")); }
-                await Task.Delay(StagePoll, time, ct).ConfigureAwait(false);
+                await Task.Delay(StagePoll, time, token).ConfigureAwait(false);
             }
         }
         // Neither sends anything: before the target took the files, no blob is any use to it.
         catch (LitePeerOfflineException) { if (!taken) { await ForgetAll().ConfigureAwait(false); } return (null, Refuse(LiteKind.Undeliverable, OfflineText)); }
         catch (LitePeerNotTrustedException e) { if (!taken) { await ForgetAll().ConfigureAwait(false); } return (null, Refuse(LiteKind.Refused, e.Code)); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { if (!taken) { await ForgetAll().ConfigureAwait(false); } return (null, Late()); }
+        catch (OperationCanceledException) { if (!taken) { await ForgetAll().ConfigureAwait(false); } throw; }
         catch (Exception e) when (e is IOException or JsonException or InvalidOperationException or TimeoutException)
-        { return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Unsupported}: that host did not take the files (an older version?); nothing was sent")); }
+        {
+            if (!taken) { await ForgetAll().ConfigureAwait(false); }
+            return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Unsupported}: that host did not take the files (an older version?); nothing was sent"));
+        }
         // The fetch took a while too: the message is signed only for a caller still live, with messaging still on.
         if (!open()) { return (null, Refuse(LiteKind.Off, "off")); }
         if (!credentialLive(caller)) { return (null, Refuse(LiteKind.Refused, NoCredential)); }
@@ -268,13 +278,22 @@ public sealed class AgentLiteSender(
 
         Task ForgetAll() => ForgetAsync([.. sealedNow.Select(f => f.Blob)]);
 
+        LiteOutcome Late() => Refuse(LiteKind.Refused, $"{LiteAttachments.Failed}: the target host had not fetched every file after {StageFor.TotalMinutes:F0} minutes; nothing was sent");
+
         static string Flat(string text) => new([.. text.Take(200).Select(c => char.IsControl(c) ? ' ' : c)]);
     }
 
-    // Best effort: a blob nobody fetches is deleted by the store within two days anyway.
+    // Best effort: a blob nobody fetches is deleted by the store within two days anyway. The deletes run together and the send waits
+    // for them at most ForgetFor (#8433); any still going finish on their own.
     async Task ForgetAsync(IReadOnlyList<BlobRef> blobsGone)
     {
-        foreach (var blob in blobsGone)
+        if (blobsGone.Count == 0) { return; }
+        var all = Task.WhenAll(blobsGone.Select(Forget));
+        using var stop = new CancellationTokenSource();
+        await Task.WhenAny(all, Task.Delay(ForgetFor, time, stop.Token)).ConfigureAwait(false);
+        stop.Cancel();
+
+        async Task Forget(BlobRef blob)
         {
             try { await Blobs!.ForgetAsync(blob).ConfigureAwait(false); }
             catch (Exception e) when (e is not OutOfMemoryException) { }
