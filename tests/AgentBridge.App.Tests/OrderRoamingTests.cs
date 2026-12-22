@@ -167,6 +167,25 @@ public sealed class OrderRoamingTests
         Assert.Equal((false, false, calls, puts), (a.HoldsKey, a.Roaming.Running, records.Calls, records.OrderPuts));
     }
 
+    // #8242 review: signing out turns roaming off but switches nothing; only turning sync off draws this device's own order.
+    [Fact]
+    public async Task Signing_out_keeps_the_accounts_order_drawn_and_turning_off_draws_the_local_one()
+    {
+        var a = new Device(time);
+        a.Roaming.SetOptedIn([Account]);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        var group = a.Order.Groups.Create("Private");
+        a.Order.Groups.SetGroup(K("b"), group);
+        a.Roaming.SignedOut();
+        Assert.Equal((false, OrderRoamState.Off, Account, group), (a.Roaming.Enabled, a.Roaming.State, a.Order.Account, a.Order.Groups.GroupOf(K("b"))));
+
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        a.Roaming.SetOptedIn([]);
+        Assert.Equal(((string?)null, (string?)null), (a.Order.Account, a.Order.Groups.GroupOf(K("b"))));
+    }
+
     // #759 W7: a switch to another opted-in account whose device key is not available yet still leaves the first one's order.
     [Fact]
     public async Task A_switch_to_an_opted_in_account_without_its_identity_still_hides_the_previous_accounts_order()
@@ -338,7 +357,7 @@ public sealed class OrderRoamingTests
         Assert.True(a.HoldsKey);
         Saw(FleetState.SignedOut);
         await Until(() => !a.HoldsKey);
-        Assert.Equal(((string?)null, false, OrderRoamState.Off, (string?)null, false), (a.Roaming.Account, a.Roaming.Enabled, a.Roaming.State, a.Order.Account, a.Roaming.Running));
+        Assert.Equal(((string?)null, false, OrderRoamState.Off, Account, false), (a.Roaming.Account, a.Roaming.Enabled, a.Roaming.State, a.Order.Account, a.Roaming.Running));
     }
 
     [Fact]

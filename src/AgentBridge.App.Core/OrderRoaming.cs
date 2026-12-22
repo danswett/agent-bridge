@@ -251,7 +251,8 @@ public sealed class OrderRoaming
     public void SignedOut()
     {
         End(); where = null; _ = Stop(); last = null;
-        if (Enabled) { Enabled = false; Report(OrderRoamState.Off); Draw(order.UseAccount(null)); }
+        // Signing out switches nothing: the account's order stays drawn and comes back with it; only turning sync off draws the local one.
+        if (Enabled) { Enabled = false; Report(OrderRoamState.Off); }
         Timers(); Changed?.Invoke();
     }
 
