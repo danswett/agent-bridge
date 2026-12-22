@@ -1540,19 +1540,20 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             foreach (var s in headless.Suspended())
             {
-                // #8257 review: an adoption left unfinished by a crash (its record still unbound) is a new launch, so its policy is checked
-                // again against its saved settings: approval or exclusions withdrawn while the host was down give it up.
-                if (ResumeUnsettled(s) is { } unsettled)
-                {
-                    log($"launch {Short(s.Key)}: its unfinished resume is no longer allowed ({unsettled}); it is given up");
-                    headless.GiveUpResume(s.Key, s.Session, unsettled);
-                    AbandonGivenUp(headless, s.Key);
-                    continue;
-                }
                 // #8257 review: its session's holders read again after the account check, as a launch's resume reads them: one resumed at a
                 // console since the update is given up rather than loaded beside it.
                 try
                 {
+                    // #8257 review: an adoption left unfinished by a crash (its record still unbound) is a new launch, so its policy is checked
+                    // again against its saved settings: approval or exclusions withdrawn while the host was down give it up. HwXlj: inside the
+                    // per-session guard, so a read that throws stops only this row's resume.
+                    if (ResumeUnsettled(s) is { } unsettled)
+                    {
+                        log($"launch {Short(s.Key)}: its unfinished resume is no longer allowed ({unsettled}); it is given up");
+                        headless.GiveUpResume(s.Key, s.Session, unsettled);
+                        AbandonGivenUp(headless, s.Key);
+                        continue;
+                    }
                     // #8257 review: a roster entry (possibly stale after the update) or unreadable holders are inconclusive: the row stays
                     // suspended and is read again, never given up for them; only another process seen holding it gives it up.
                     string? Holders() => source.OtherHolder(s.Session, new HashSet<SessionProcess>()) switch
