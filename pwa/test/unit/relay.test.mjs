@@ -186,6 +186,15 @@ test('a roster request still waiting when the socket closes ends at once as no a
   assert.equal(await waiting, null);
 });
 
+test('a roster request whose send throws (the socket closed after the open check) ends at once as no answer', async (t) => {
+  const { r, relay } = await connectTo(t, {});
+  relay.socket.send = () => { throw new Error('the socket is closed'); };
+
+  const late = new Promise((resolve) => { const timer = setTimeout(() => resolve('still waiting'), 200); t.after(() => clearTimeout(timer)); });
+
+  assert.equal(await Promise.race([r.rosterGet(600000), late]), null);
+});
+
 test('watching the registry subscribes first, then gets, and hands registry frames on in order', async (t) => {
   const { relay, FakeSocket } = fakeRelay({ early: true, capabilities: ['registryStreamV1'] });
   const real = globalThis.WebSocket;

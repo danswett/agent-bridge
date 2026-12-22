@@ -221,8 +221,10 @@ export class Relay {
     const id = ++this.#nextRoster;
     return new Promise((resolve) => {
       const timer = setTimeout(() => { if (this.#rosters.delete(id)) { resolve(null); } }, timeoutMs);
-      this.#rosters.set(id, (answer) => { clearTimeout(timer); resolve(answer); });
-      this.#ws.send(JSON.stringify({ t: 'roster-get', id }));
+      const settle = (answer) => { clearTimeout(timer); resolve(answer); };
+      this.#rosters.set(id, settle);
+      // The socket can close between the open check and here: that is no answer too, and nothing is left waiting.
+      try { this.#ws.send(JSON.stringify({ t: 'roster-get', id })); } catch { this.#rosters.delete(id); settle(null); }
     });
   }
 
