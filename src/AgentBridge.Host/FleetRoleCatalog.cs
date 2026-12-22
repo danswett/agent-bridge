@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Protocol;
@@ -13,7 +14,8 @@ public sealed record FleetRoleHandover(int? TranscriptMB, int? Compactions, int?
 public sealed record FleetRole(string Name, string Kind, string? Agent, IReadOnlyList<FleetRoleModel> Models,
     FleetRoleHandover? Handover, string? Brief);
 
-public sealed record FleetRoleLaunch(string Model, string? Effort, string? Context, string Kind, string? Brief = null);
+// Seat: the catalog role whose seat the launch takes (a lead role, LeadRoles), or null.
+public sealed record FleetRoleLaunch(string Model, string? Effort, string? Context, string Kind, string? Brief = null, string? Seat = null);
 
 // fleet.roles in config.json (#6862, docs/host-config.md "Role catalog"): what each role class launches with and the
 // brief it is given. Keys are role-class names, the same names launch `role` takes (LaunchProtocol.IsRole); seats,
@@ -23,6 +25,8 @@ public static class FleetRoleCatalog
 {
     public const int MaxRoles = 64, MaxModels = 4;
     public const string Usage = "agent-bridge-host fleet roles [--json] [--profile <name>]";
+    // Owner S54 (Dec 15): a launch of one of these catalog roles takes the role's seat automatically (RoleSeatLaunchHook).
+    public static readonly FrozenSet<string> LeadRoles = new[] { "quality", "engineering", "sre", "product", "chief" }.ToFrozenSet(StringComparer.Ordinal);
     static readonly string[] RoleFields = ["kind", "agent", "models", "handover", "brief"];
     static readonly string[] ModelFields = ["model", "effort", "context"];
     static readonly string[] HandoverFields = ["transcriptMB", "compactions", "tokens"];
@@ -139,7 +143,7 @@ public static class FleetRoleCatalog
 
     // #6862 N8c: the settings `fleet launch --role` and MCP launch `role` take from the catalog, read afresh. A stated value must
     // agree with the class's (a model must be one of its options, whose effort and context then apply) or fill one it leaves unset.
-    // Kind becomes the display role. The class records no role and grants nothing; an unreadable catalog refuses (fail closed).
+    // Kind becomes the display role. A lead role (LeadRoles) names its seat; the class grants nothing; an unreadable catalog refuses (fail closed).
     public static (FleetRoleLaunch? Launch, string? Problem) ForLaunch(string folder, string role, string? agent, string? model,
         string? effort, string? context, string? kind)
     {
@@ -152,7 +156,8 @@ public static class FleetRoleCatalog
             ?? (option is null ? $"model {string.Join(" or ", found.Models.Select(m => m.Model))}, not {model}" : null)
             ?? Differs("effort", effort, option!.Effort) ?? Differs("context", context, option.Context) ?? Differs("display role", kind, found.Kind);
         return conflict is not null ? (null, $"role {role} launches with {conflict}")
-            : (new(option!.Model, effort ?? option.Effort, context ?? option.Context, found.Kind, found.Brief), null);
+            : (new(option!.Model, effort ?? option.Effort, context ?? option.Context, found.Kind, found.Brief,
+                LeadRoles.Contains(found.Name) ? found.Name : null), null);
         static string? Differs(string field, string? given, string? set) =>
             given is not null && set is not null && given != set ? $"{field} {set}, not {given}" : null;
     }
