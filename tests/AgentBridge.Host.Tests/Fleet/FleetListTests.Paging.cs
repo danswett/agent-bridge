@@ -384,10 +384,9 @@ public sealed partial class FleetListTests
 
     // #9050 review: a later page recomputes lastKnown in its fence, gaining it when live health expires and losing it once the
     // signed health no longer verifies; and a stale field keeps its last-known value while the other field is still live.
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("paging snapshots use Windows credential custody")]
     public async Task Held_pages_recompute_last_known_and_each_field_falls_back_on_its_own()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started.AddSeconds(59));
         var verified = true;
         roster.Machines = BigFleet().Select((m, i) =>
