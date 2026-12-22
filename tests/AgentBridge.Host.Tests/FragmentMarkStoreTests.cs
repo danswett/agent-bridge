@@ -53,8 +53,12 @@ public sealed class FragmentMarkStoreTests : IDisposable
         File.WriteAllText(Assert.Single(Directory.GetFiles(folder)), $$"""{"Session":"s","ProcessId":1,"ProcessStarted":{{long.MaxValue}},"At":{{time.GetUtcNow().UtcTicks}}}""");
         var fresh = Mark();
         store.Save(fresh);
-        using (var big = File.Create(Path.Combine(folder, new string('c', 32) + ".json"))) { big.SetLength(int.MaxValue + 1L); }
+        File.WriteAllBytes(Path.Combine(folder, new string('c', 32) + ".json"), new byte[4 * 1024 + 1]);
         Assert.Equal(fresh, Assert.Single(store.All()));
+        // #9132 review: the read is capped one byte past the limit, however large the file says it is, without allocating it.
+        var huge = new CountingStream(long.MaxValue);
+        Assert.Equal(4 * 1024 + 1, FragmentMarkStore.ReadCapped(huge).Length);
+        Assert.Equal(4 * 1024 + 1, huge.Served);
         Assert.Single(Directory.GetFiles(folder, "*.json"));
         if (OperatingSystem.IsWindows())
         {
@@ -68,5 +72,26 @@ public sealed class FragmentMarkStoreTests : IDisposable
         File.WriteAllText(Path.Combine(file, "handoff-marks"), "");
         Assert.Null(FragmentMarkStore.Open(file, logs.Add));
         Assert.Contains(logs, l => l.StartsWith("stopped-handoff marks are kept in memory only", StringComparison.Ordinal));
+    }
+
+    sealed class CountingStream(long length) : Stream
+    {
+        public long Served { get; private set; }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var n = (int)Math.Min(count, length - Served);
+            Array.Clear(buffer, offset, n);
+            Served += n;
+            return n;
+        }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => length;
+        public override long Position { get => Served; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }

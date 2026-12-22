@@ -40,13 +40,18 @@ internal sealed class FragmentMarkStore : IFragmentMarks
     public void Save(FragmentMark mark)
     {
         var file = FileOf(mark.Session);
-        var temp = file + ".tmp";
-        using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+        // #9132 review: a fresh private staging file, never an existing path (one that is a reparse point would write through it).
+        var temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
         {
-            stream.Write(JsonSerializer.SerializeToUtf8Bytes(new Saved(mark.Session, mark.ProcessId, mark.ProcessStarted.UtcTicks, time.GetUtcNow().UtcTicks)));
-            stream.Flush(true);
+            using (var stream = PrivateFolder.CreateNew(temp))
+            {
+                stream.Write(JsonSerializer.SerializeToUtf8Bytes(new Saved(mark.Session, mark.ProcessId, mark.ProcessStarted.UtcTicks, time.GetUtcNow().UtcTicks)));
+                stream.Flush(true);
+            }
+            File.Move(temp, file, true);
         }
-        File.Move(temp, file, true);
+        catch { try { File.Delete(temp); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } throw; }
     }
 
     public void Drop(string session) => File.Delete(FileOf(session));
@@ -80,8 +85,7 @@ internal sealed class FragmentMarkStore : IFragmentMarks
             if ((File.GetAttributes(file) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) { return null; }
             // #9132 review: never more than one byte past the limit is read, so an oversized file is pruned, not loaded.
             using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
-            var buffer = new byte[MaxFileBytes + 1];
-            bytes = buffer[..stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false)];
+            bytes = ReadCapped(stream);
         }
         catch (FileNotFoundException) { return null; }
         if (bytes.Length is < 1 or > MaxFileBytes) { return null; }
@@ -91,6 +95,12 @@ internal sealed class FragmentMarkStore : IFragmentMarks
             return saved is { Session.Length: > 0, ProcessId: > 0 } && Ticks(saved.ProcessStarted) && Ticks(saved.At) ? saved : null;
         }
         catch (JsonException) { return null; }
+    }
+
+    internal static byte[] ReadCapped(Stream stream)
+    {
+        var buffer = new byte[MaxFileBytes + 1];
+        return buffer[..stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false)];
     }
 
     static bool Ticks(long ticks) => ticks >= DateTimeOffset.MinValue.UtcTicks && ticks <= DateTimeOffset.MaxValue.UtcTicks;

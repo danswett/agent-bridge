@@ -135,6 +135,59 @@ public sealed partial class AgentReplyFlowTests
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
+    // #9132 review: a Claude stopped handoff's mark also outlives a restart for the same process, and its fragment stays visible in the
+    // unlabeled box, which an ordinary Claude reply would otherwise append to: the restarted host refuses it as occupied, typing nothing.
+    [Fact]
+    public async Task A_restarted_host_refuses_a_Claude_reply_onto_a_stopped_handoffs_fragment()
+    {
+        var frame = await IdleClaudeLaneAsync();
+        var injects = 0;
+        console.OnInject = plan => console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : 106)]);
+        console.Result = plan => injects < 2 ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var marks = new MemoryMarks();
+        var before = Replier();
+        before.UseMarks(marks);
+        var stopped = await HandOffAsync(before, ClaudeId, frame);
+        Assert.Equal(AnswerOutcome.Unconfirmed, stopped.Outcome);
+        Assert.Equal("foreign-draft", await stopped.ResumeHandoff!());
+        Assert.Single(marks.Kept.Values);
+        (console.OnInject, console.Result) = (null, null);
+        var plans = console.Plans.Count;
+
+        var restarted = Replier();
+        restarted.UseMarks(marks);
+        var next = await restarted.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+
+        Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+        Assert.Equal(plans, console.Plans.Count);
+        Assert.Single(marks.Kept.Values);
+    }
+
+    // #9132 review: discovery rebinding the session while a reply reads the screen leaves the reply's process id stale; the reply is
+    // refused as stale, and the mark kept for the newly bound process is neither dropped nor judged by the old id.
+    [Fact]
+    public async Task A_reply_whose_process_was_rebound_meanwhile_keeps_the_new_processes_mark()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        var fenced = source.ProcessOf(CodexId)!;
+        var newer = fenced with { Id = 401, StartedAt = fenced.StartedAt!.Value.AddHours(1) };
+        var marks = new MemoryMarks();
+        marks.Save(new FragmentMark(CodexId, newer.Id, newer.StartedAt!.Value));
+        var rebound = new Rebound(source);
+        var service = Replier(over: rebound);
+        service.UseMarks(marks);
+        console.AfterRead = _ => { console.AfterRead = null; rebound.Process = _ => newer; };
+
+        var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+
+        Assert.Equal(AnswerOutcome.Stale, next.Outcome);
+        Assert.Empty(console.Plans);
+        Assert.Single(marks.Kept.Values);
+    }
+
     sealed class MemoryMarks : IFragmentMarks
     {
         public readonly System.Collections.Concurrent.ConcurrentDictionary<string, FragmentMark> Kept = new(StringComparer.Ordinal);

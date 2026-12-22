@@ -1095,6 +1095,9 @@ public sealed partial class ReplyService : ISessionReplier
             // claudeBusyQueue (#3828, slice C): Claude's suggestion cannot be told from typed words, so the box must be positively empty or show exactly the known hint.
             // #4791: a box under a labeled rule was refused outright before, so words in one are never typed after.
             // #8504: words a stopped handoff could not take back out are never sent on with the next text, whoever's it is.
+            // #9132 review: discovery may have rebound the session while this reply waited or read the screen; a stale id is refused
+            // before any mark is judged by it, so the newly bound process's mark is kept.
+            if (source.ProcessOf(session.Id) is { Id: var rebound } && rebound != pid) { return Done(Stale("the session's process changed while the reply waited")); }
             if (Marked(session.Id, pid))
             {
                 if (box.Empty) { Unmark(session.Id); }
