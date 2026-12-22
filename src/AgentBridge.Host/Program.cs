@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Reflection;
 using System.Text.Json;
 using AgentBridge.Hooks;
@@ -224,8 +224,6 @@ var defaults = readRoots ?? SessionSourceOptions.ForCurrentUser();
 // the profile a device key, as loading its identity would. serve also reads whether this profile
 // has taken over agent-ha-bridge's hooks (IntakeState, docs/host-hooks.md).
 var serveFolder = command == "serve" ? Identity.PrepareFolder(Option("--profile") ?? "default") : null;
-// This run's measured switch (#8398), once it holds the profile: only ever told when something happened, never asked anything.
-HostSwitch? hostSwitch = null;
 // A fresh install starts with lane delivery on: the default profile only, before its device key exists, so an upgrade or
 // an added profile is never written (#5883).
 if (command == "serve") { FreshInstallConfig.SeedForServe(Option("--profile"), serveFolder!, Log); }
@@ -404,9 +402,9 @@ switch (command)
             var checkStop = Environment.GetEnvironmentVariable(HostLauncherContract.CheckStopVariable) == "1";
             Environment.SetEnvironmentVariable(HostLauncherContract.Variable, null);
             Environment.SetEnvironmentVariable(HostLauncherContract.CheckStopVariable, null);
-            // The exit is marked after every disposal in ServeAsync and before a replacement is started, which reads the record.
+            // The exit is marked in ServeAsync, before the profile's lock is let go, so before a replacement starts and reads the record.
             Func<HostHandover, Task<int>> serve = ServeAsync;
-            return await HostHandover.RunAsync(async h => { try { return await serve(h); } finally { hostSwitch?.Exited(); } }, RestartSelf, supervised, checkStop);
+            return await HostHandover.RunAsync(serve, RestartSelf, supervised, checkStop);
         }
     case "shadow":
         return await AgentBridge.Host.Shadow.ShadowCommand.RunAsync(arguments, options, HostVersion(), IsDevBuild(), Console.Out, Console.Error);
@@ -543,7 +541,9 @@ async Task<int> ServeAsync(HostHandover handover)
     }
     // Started at logon there is no console; the app shows the end of this file.
     HostLog.OpenFile(Path.Combine(folder, "logs", "host.log"));
-    var switches = hostSwitch = new HostSwitch(folder, HostVersion(), Log);
+    var switches = new HostSwitch(folder, HostVersion(), Log);
+    // Disposed after everything declared below and before hostLock: the exit is marked while the profile is still this host's.
+    using var exited = new Released(switches.Exited);
     var pathHealth = PathHealth.Capture();
     if (pathHealth.Warning is { } pathWarning) { Log(pathWarning); }
     using var stop = new CancellationTokenSource();
@@ -580,18 +580,25 @@ async Task<int> ServeAsync(HostHandover handover)
     // An update's stop also suspends the headless keepers (HeadlessLauncher.SuspendForUpdate), composed once they exist: null while one is in a
     // turn, so the stop is refused busy and the updater tries again; given back (the update not stopping the host after all), they are resumed.
     Func<Task<IDisposable?>>? suspendKeepers = null;
-    async Task<IDisposable?> PrepareUpdateStop(CancellationToken cancellation)
+    // The measurement is told of a stop only once it is admitted (the fence held), and told again when its lease is given back.
+    async Task<IDisposable?> PrepareAppStop()
     {
-        var fence = await plannedStops.PrepareStopAsync(HostStopRequest.ReplacementFence, cancellation);
-        if (fence is not null) { switches.Held(); }
-        if (fence is null || suspendKeepers is not { } suspend) { return fence; }
-        if (await suspend() is not { } suspended) { fence.Dispose(); return null; }
-        return new Released(() => { suspended.Dispose(); fence.Dispose(); });
+        if (await PrepareStop() is not { } fence) { return null; }
+        switches.Asked("stop", "app");
+        return new Released(() => { switches.Released(); fence.Dispose(); });
+    }
+    async Task<IDisposable?> PrepareUpdateStop(CancellationToken cancellation, string by)
+    {
+        if (await plannedStops.PrepareStopAsync(HostStopRequest.ReplacementFence, cancellation) is not { } fence) { return null; }
+        switches.Asked("update", by);
+        switches.Held();
+        var suspended = suspendKeepers is { } suspend ? await suspend() : fence;
+        if (suspended is null) { switches.Released(); fence.Dispose(); return null; }
+        return new Released(() => { switches.Released(); if (suspended != fence) { suspended.Dispose(); } fence.Dispose(); });
     }
     async Task StopOnCancelAsync()
     {
-        switches.Asked("stop", "console");
-        try { if (await PrepareStop() is not null) { switches.Closed(); stop.Cancel(); } }
+        try { if (await PrepareStop() is not null) { switches.Asked("stop", "console"); switches.Closed(); stop.Cancel(); } }
         catch (Exception ex) { Log($"the host could not prepare to stop: {ex}"); }
     }
     Console.CancelKeyPress += (_, e) =>
@@ -874,10 +881,10 @@ async Task<int> ServeAsync(HostHandover handover)
     // serve as Ctrl+C would, once the release is handed to the updater. None on a read-only host
     // (delivery.readOnly), which acts on nothing from another device: the buttons are withdrawn.
     var hostUpdates = VelopackHostUpdates.For(ReadOnlyReason(), OperatingSystem.IsWindows(),
-        () => new VelopackHostUpdates(Path.GetDirectoryName(identity.Folder) ?? Identity.DefaultRoot, profile, VelopackHostUpdates.StopForUpdate(() => usageMonitor?.AbandonProbesForUpdate(), stop.Cancel), Log,
+        () => new VelopackHostUpdates(Path.GetDirectoryName(identity.Folder) ?? Identity.DefaultRoot, profile, VelopackHostUpdates.StopForUpdate(() => usageMonitor?.AbandonProbesForUpdate(), () => { switches.Closed(); stop.Cancel(); }), Log,
             ready: ct => HostUpdateGate.ReadyAsync(HostUpdateGate.OtherHosts, usageMonitor is null ? null : usageMonitor.SettleProbesAsync, ct,
                 ownsProbes: HostUpdateGate.OwnsProbes(Identity.DefaultRoot, identity.Folder, Log)),
-            prepareStop: () => PrepareUpdateStop(default)));
+            prepareStop: () => PrepareUpdateStop(default, "home-assistant")));
     // Home Assistant's refusals of this machine, counted with every other process of this user so a
     // rejected token is never repeated into a ban (#227); the app shows what it says.
     var haAuth = new AgentBridge.HomeAssistant.HaAuthGuard(AgentBridge.HomeAssistant.HaAuthGuard.FileFor(identity.Folder), log: Log);
@@ -920,7 +927,8 @@ async Task<int> ServeAsync(HostHandover handover)
     void RestartHost(DiagnosticsRestartCause? cause = null)
     {
         restartCause = cause;
-        // Unasked: the updater, migrate or rollback (HostControl). The watchdog restarts a departure that stuck.
+        // Unasked: the updater, migrate or rollback (HostControl). The watchdog restarts a departure that stuck. A restart
+        // waits for a stop's fence, so asked while an update's stop holds one it is not that update's cause (HostSwitch.Asked).
         switches.Asked(cause is null ? "update" : "restart", cause?.ToString().ToLowerInvariant() ?? "app-unasked");
         var interrupted = plannedStops.RestartToken();
         _ = Task.Run(() => restart.RunAsync(interrupted));
@@ -1283,10 +1291,11 @@ async Task<int> ServeAsync(HostHandover handover)
         }),
         Stop = () => { switches.Closed(); stop.Cancel(); },
         AbandonUsageProbes = () => usageMonitor?.AbandonProbesForUpdate(),
-        PrepareStop = () => { switches.Asked("stop", "app"); return PrepareStop(); },
-        PrepareUpdateStop = cancellation => { switches.Asked("update", "app"); return PrepareUpdateStop(cancellation); },
-        LastSwitch = () => switches.Last is { } last && SwitchRecord.Summarize(last) is var sum ? new SwitchStatus(sum.Line, last.Cause, last.From, last.To, last.Layout,
-            last.Marks[SwitchRecord.Stores].At, (long?)sum.Away?.TotalMilliseconds, (long?)sum.Relay?.TotalMilliseconds, last.Keepers, last.KeepersBefore, switches.Done) : null,
+        PrepareStop = PrepareAppStop,
+        PrepareUpdateStop = cancellation => PrepareUpdateStop(cancellation, "app"),
+        // One snapshot: the entry, its summary and whether it is final were published together.
+        LastSwitch = () => switches.View is { Entry: var last, Summary: var sum } view ? new SwitchStatus(sum.Line, last.Cause, last.From, last.To, last.Layout,
+            last.Marks[SwitchRecord.Stores].At, (long?)sum.Away?.TotalMilliseconds, (long?)sum.Relay?.TotalMilliseconds, last.Keepers, last.KeepersBefore, view.Done) : null,
         PrepareReplacement = () => runningIntake?.PrepareForReplacement(),
         Restart = () => RestartHost(),
         RestartAsked = () => RestartHost(DiagnosticsRestartCause.App),

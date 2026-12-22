@@ -1,4 +1,4 @@
-using AgentBridge.Host.Core.Switches;
+﻿using AgentBridge.Host.Core.Switches;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -291,6 +291,40 @@ public sealed class SwitchRecordTests : IDisposable
         await Task.Run(host.Exited).WaitAsync(Prompt);
         Assert.InRange(leaving.Elapsed, TimeSpan.FromMilliseconds(200), TimeSpan.FromSeconds(10));
         Assert.False(host.Flushed.IsCompleted);
+        // Exited, the profile is the next host's: the writes still queued behind the stuck read are not made over its record.
+        stuck.Dispose();
+        await host.Flushed.WaitAsync(Prompt);
+        Assert.Equal(1, Volatile.Read(ref stuck.Waiting));
+    }
+
+    [Fact]
+    public async Task An_ask_while_a_stop_holds_its_fence_is_not_its_cause_and_a_fence_given_back_takes_its_ask_with_it()
+    {
+        var old = Host("old", "0.1.1");
+        old.Mark(SwitchRecord.Pipe);
+        old.Mark(SwitchRecord.Stores, 1);
+        // An update's stop given back (the keepers were in a turn): neither it nor its ask is the leaving that follows.
+        old.Asked("update", "home-assistant");
+        old.Held();
+        old.Released();
+        After(1);
+        old.Closed();
+        await old.Flushed;
+        Assert.Equal(("unknown", null), (SwitchRecord.Read(File_)!.Cause, SwitchRecord.Read(File_)!.By));
+
+        var held = Host("held", "0.1.2");
+        held.Mark(SwitchRecord.Pipe);
+        held.Mark(SwitchRecord.Stores, 1);
+        held.Asked("update", "app");
+        held.Held();
+        After(1);
+        held.Asked("update", "app-unasked");   // the updater's restart, waiting behind the fence
+        After(1);
+        held.Closed();
+        await held.Flushed;
+        var left = SwitchRecord.Read(File_)!;
+        Assert.Equal(("update", "app"), (left.Cause, left.By));
+        Assert.Equal(TimeSpan.Zero, SwitchRecord.Between(left, SwitchRecord.Asked, SwitchRecord.Closed));
     }
 
     [Fact]
