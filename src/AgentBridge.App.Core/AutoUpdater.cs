@@ -989,8 +989,9 @@ public sealed class AutoUpdater
     // replacement from current\), and Restart to update is unchanged. Only this machine's host, over its
     // own pipe, is ever restarted: never one reached through the relay. The decision is
     // VersionSkewHeal.Decide with the installed files' release as the package it needs: a Heal, and the
-    // host the older, goes ahead once the usual quiet moment (no turn running, no question waiting, over
-    // a whole snapshot, settled for SettleFor) has come; once for a release, and a restart that fails
+    // host the older, goes ahead as an install between turns does: idle once settled for SettleFor, busy at once over
+    // running turns and waiting questions (owner, Dec 14 15:09: busy hosts still apply), never with the session snapshot
+    // not read in full; once for a release, and a restart that fails
     // backs off as Decide says (an hour at most), and one that answers is the one for that release.
     // The halt policy still holds it, as it holds an install between turns: a stale policy, or the
     // app's release halted; and "Download updates automatically" off, which is the person's word that nothing
@@ -1089,17 +1090,27 @@ public sealed class AutoUpdater
                 if (!healSaid) { healSaid = true; log($"auto-update: the host restart onto {app} failed {healFailures} times; giving up for this release (the banner still says it)"); }
                 return;
             }
+            // As an install between turns goes (GoAhead): an idle machine once its snapshot has settled for SettleFor, and
+            // a busy one at once (owner, Dec 14 15:09: busy hosts still apply; sessions re-attach after the restart). Only a
+            // snapshot not read in full holds it. A slot switch, which neither the switch nor the window holds, still waits
+            // for the quiet moment (#7962).
             if (!IdleSince(ref healIdleSince, now, SettleFor))
             {
-                if (!refusing) { return; }
-                // The host cannot be asked whether a delivery is under way (its stop is refused), and ending its task ends it
-                // hard. Its sessions are read, though, so their quiet moment is waited for, but not for ever: an update that
-                // never came was the fault. A list not whole, or not sure of a session, is when a turn may be under way
-                // unseen: it is waited on as long, and only a whole, sure, idle list moves the host sooner.
-                var sees = host.Sessions.Complete && !host.Sessions.Unsure;
-                if (now - (handoverSince ??= now) < HandoverQuietWithin) { return; }
-                log(sees ? $"auto-update: the older host's sessions were not quiet for {HandoverQuietWithin.TotalMinutes:0} min; moving it now"
-                    : "auto-update: could not see the old host's sessions; moving it now");
+                if (!refusing)
+                {
+                    if (slots || Idle || AutomaticSessionHold() is not null) { return; }
+                }
+                else
+                {
+                    // The host cannot be asked whether a delivery is under way (its stop is refused), and ending its task ends it
+                    // hard. Its sessions are read, though, so their quiet moment is waited for, but not for ever: an update that
+                    // never came was the fault. A list not whole, or not sure of a session, is when a turn may be under way
+                    // unseen: it is waited on as long, and only a whole, sure, idle list moves the host sooner.
+                    var sees = host.Sessions.Complete && !host.Sessions.Unsure;
+                    if (now - (handoverSince ??= now) < HandoverQuietWithin) { return; }
+                    log(sees ? $"auto-update: the older host's sessions were not quiet for {HandoverQuietWithin.TotalMinutes:0} min; moving it now"
+                        : "auto-update: could not see the old host's sessions; moving it now");
+                }
             }
             log(slots ? $"auto-update: this app runs {app} from its slot and its host {running}: switching the host onto the slot (stopped, then started through the stable entry)"
                 : $"auto-update: this app runs {app} and its host {running}, whose files for {app} are installed: restarting the host onto them (no install)");
