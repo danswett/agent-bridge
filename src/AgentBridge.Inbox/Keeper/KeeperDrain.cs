@@ -136,8 +136,11 @@ public sealed class KeeperDrain : IDisposable
                 {
                     ct.ThrowIfCancellationRequested();
                     // Urgent mail keeps the ordered pass's retry barrier among itself; each answer or cancel is fenced alone, so none waits.
+                    // Progress is a barrier lifted: mail the ordered pass stopped at (see Queued) that a dispatch left no longer waiting. Mail
+                    // already past it (handed off, reconciling) re-dispatches without progress, so a steered message never redrains forever.
+                    var blocked = Waiting(store.Outcome(id)?.Receipt);
                     var waiting = Waiting((await host.DispatchAsync(id, ct)).Receipt);
-                    progressed |= !waiting;
+                    progressed |= blocked && !waiting;
                     if (waiting && sweep.Kind == Kind.Urgent) { break; }
                 }
             }
