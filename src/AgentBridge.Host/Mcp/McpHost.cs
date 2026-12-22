@@ -25,21 +25,29 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
 
     readonly LocalChannel channel;
     readonly TimeSpan timeout;
-    readonly HashSet<string> capabilities;
+    // Replaced whole, never changed in place: a pending attribution (#7427) completes on the retry loop while tools are listed.
+    volatile HashSet<string> capabilities;
+    readonly TimeProvider? time;
     // The token this server sent, kept only to redact it from a later refusal (it is already this process's own AGENT_BRIDGE_TOKEN; nothing new is exposed).
     readonly string? sentToken;
     McpReaderRegistration? registration;
 
-    McpHost(LocalChannel channel, HelloResult hello, string? principal, string? scope, TimeSpan timeout, string? token)
+    McpHost(LocalChannel channel, HelloResult hello, string? principal, string? scope, TimeSpan timeout, string? token, TimeProvider? time)
     {
         sentToken = token;
         this.channel = channel;
         this.timeout = timeout;
+        this.time = time;
         Hello = hello;
         Principal = principal;
-        capabilities = new HashSet<string>(hello.Capabilities, StringComparer.Ordinal);
-        // Plain hello deliberately omits agent acting ops. Discovery uses the accepted session's scope;
-        // the host still checks the live credential, grants and policy on every call.
+        capabilities = Effective(hello, principal, scope);
+    }
+
+    // Plain hello deliberately omits agent acting ops. Discovery uses the accepted session's scope;
+    // the host still checks the live credential, grants and policy on every call.
+    static HashSet<string> Effective(HelloResult hello, string? principal, string? scope)
+    {
+        var capabilities = new HashSet<string>(hello.Capabilities, StringComparer.Ordinal);
         if (McpInbox.SessionOf(principal) is not null
             && scope is AgentProtocol.ScopeRead or AgentProtocol.ScopeReadReply or AgentProtocol.ScopeReadReplyLaunch)
         {
@@ -49,11 +57,15 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
             capabilities.Add(LaunchProtocol.Launch);
             if (scope == AgentProtocol.ScopeReadReplyLaunch) { capabilities.Add("sessions.launch"); }
         }
+        return capabilities;
     }
 
     public HelloResult Hello { get; }
     // The agent principal the host accepted, or null: an unattributed connection, for which the host decides what is allowed.
-    public string? Principal { get; }
+    public string? Principal { get => principal; private set => principal = value; }
+    volatile string? principal;
+    // Set while the host answered a tokenless hello "pending" (its session not discovered yet): when to ask again.
+    public TimeSpan? RetryAttributionAfter { get; private set; }
     public bool Has(string capability) => capabilities.Contains(capability);
     public bool IsOpen => channel.IsOpen;
 
@@ -74,18 +86,20 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
             var hello = await channel.HelloAsync(ct);
             string? principal = null;
             string? scope = null;
+            TimeSpan? retry = null;
             if (token is not null)
             {
-                var accepted = await Guard("agent.hello", wait, () => channel.CallAsync("agent.hello", new { token }, wait, ct), token);
-                principal = accepted.ValueKind == JsonValueKind.Object && accepted.TryGetProperty("principal", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
-                scope = accepted.ValueKind == JsonValueKind.Object && accepted.TryGetProperty("scope", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : null;
+                (principal, scope, _) = Answer(await Guard("agent.hello", wait, () => channel.CallAsync("agent.hello", new { token }, wait, ct), token));
             }
-            var host = new McpHost(channel, hello, principal, scope, wait, token);
-            if (McpInbox.SessionOf(principal) is { } session && host.Has(McpInbox.Capability))
+            else if (hello.Capabilities.Contains(AgentProtocol.AncestryHelloCapability))
             {
-                var registered = await McpInbox.RegisterAsync(host, session, ct);
-                host.registration = new(host, session, channel.Closed, registered, time);
+                // No token (a session the host did not launch, #7427): the host attributes this process by its ancestry, or says why not.
+                // A refusal leaves the connection unattributed, as it was before the host could attribute at all.
+                try { (principal, scope, retry) = Answer(await Guard("agent.hello", wait, () => channel.CallAsync("agent.hello", new { }, wait, ct), null)); }
+                catch (McpToolException e) when (e.Kind == McpFailure.Refused) { }
             }
+            var host = new McpHost(channel, hello, principal, scope, wait, token, time) { RetryAttributionAfter = retry };
+            await host.RegisterAsync(ct);
             return host;
         }
         catch (LocalRefusedException e)
@@ -103,6 +117,43 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
             await channel.DisposeAsync();
             throw;
         }
+    }
+
+    static (string? Principal, string? Scope, TimeSpan? Retry) Answer(JsonElement a)
+    {
+        if (a.ValueKind != JsonValueKind.Object) { return default; }
+        if (a.TryGetProperty("pending", out var pending) && pending.ValueKind == JsonValueKind.True)
+        {
+            var ms = a.TryGetProperty("retryAfterMs", out var r) && r.TryGetInt32(out var v) ? v : AgentCredentials.PendingRetryMs;
+            return (null, null, TimeSpan.FromMilliseconds(Math.Clamp(ms, 250, 30_000)));
+        }
+        return (a.TryGetProperty("principal", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null,
+            a.TryGetProperty("scope", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : null, null);
+    }
+
+    async Task RegisterAsync(CancellationToken ct)
+    {
+        if (McpInbox.SessionOf(Principal) is { } session && Has(McpInbox.Capability))
+        {
+            var registered = await McpInbox.RegisterAsync(this, session, ct);
+            registration = new(this, session, channel.Closed, registered, time);
+        }
+    }
+
+    // Asks a pending tokenless hello again on this connection. True once the host attributed it: the tools it may use have changed.
+    // A refusal ends the retries and the connection stays unattributed.
+    public async Task<bool> RetryAttributionAsync(CancellationToken ct = default)
+    {
+        if (RetryAttributionAfter is null || Principal is not null || !IsOpen) { return false; }
+        (string? Principal, string? Scope, TimeSpan? Retry) answer;
+        try { answer = Answer(await Guard("agent.hello", timeout, () => channel.CallAsync("agent.hello", new { }, timeout, ct), null)); }
+        catch (McpToolException e) when (e.Kind == McpFailure.Refused) { RetryAttributionAfter = null; return false; }
+        RetryAttributionAfter = answer.Retry;
+        if (answer.Principal is null) { return false; }
+        capabilities = Effective(Hello, answer.Principal, answer.Scope);
+        Principal = answer.Principal;
+        await RegisterAsync(ct);
+        return true;
     }
 
     // An explicit Unix socket path (AGENT_BRIDGE_PIPE; the derived one lives in the host's own 0700 folder) is talked to only when neither the socket nor its

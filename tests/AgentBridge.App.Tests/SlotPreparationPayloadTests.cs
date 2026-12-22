@@ -31,16 +31,17 @@ public sealed partial class SlotPreparationTests : IDisposable
         return image;
     }
 
-    void MakePackage(string? omit = null, string? extra = null, int attributes = 0, string manifestVersion = Version)
+    void MakePackage(string? omit = null, string? extra = null, int attributes = 0, string manifestVersion = Version, string native = "", string[]? also = null)
     {
         using var zip = ZipFile.Open(Package, ZipArchiveMode.Create);
-        foreach (var name in Required.Append("Assets/nested/resource.dat").Where(n => n != omit))
+        foreach (var name in Required.Append("Assets/nested/resource.dat").Concat(also ?? []).Where(n => n != omit))
         {
             using var output = zip.CreateEntry("lib/app/" + name).Open();
+            if (name == "createdump.exe") { continue; }
             if (name.EndsWith(".exe", StringComparison.Ordinal)) { output.Write(SidecarImage()); continue; }
             using var writer = new StreamWriter(output);
             writer.Write(name.EndsWith(".deps.json", StringComparison.Ordinal)
-                ? """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"runtime":{"dependency.dll":{}}}}}}"""
+                ? """{"runtimeTarget":{"name":"net10/win-x64"},"targets":{"net10/win-x64":{"app/1.0":{"runtime":{"dependency.dll":{}}NATIVE}}}}""".Replace("NATIVE", native)
                 : name.EndsWith(".runtimeconfig.json", StringComparison.Ordinal) ? """{"runtimeOptions":{"includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}],"additionalProbingPaths":["packages"]}}"""
                 : "verified " + name);
         }
@@ -120,6 +121,27 @@ public sealed partial class SlotPreparationTests : IDisposable
         Assert.False(Directory.Exists(Slot));
     }
     public static IEnumerable<object[]> MissingFiles => Required.Select(n => new object[] { n });
+
+    // Release packaging omits the crash dumper that the SDK's deps.json lists (first slot install of 0.1.14553).
+    [Fact]
+    public void An_absent_crash_dumper_listed_as_native_does_not_block_a_slot()
+    {
+        MakePackage(native: ""","native":{"createdump.exe":{}}""");
+        ReadPayload();
+        Prepare();
+        Assert.False(File.Exists(Path.Combine(Slot, "createdump.exe")));
+    }
+
+    [Fact]
+    public void An_empty_crash_dumper_or_another_missing_native_asset_is_still_incomplete()
+    {
+        MakePackage(native: ""","native":{"createdump.exe":{}}""", also: ["createdump.exe"]);
+        Assert.Contains("createdump.exe", Assert.Throws<InvalidDataException>(ReadPayload).Message);
+        MakePackageAgain(native: ""","native":{"clrgc.dll":{}}""");
+        Assert.Contains("clrgc.dll", Assert.Throws<InvalidDataException>(ReadPayload).Message);
+    }
+
+    void MakePackageAgain(string native) { File.Delete(Package); MakePackage(native: native); }
 
     [Theory]
     [InlineData("0.2.0")]

@@ -291,9 +291,9 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         conn.RegistryOffered = RegistryFitsReader(conn);
         await conn.SendJsonAsync(new { t = "ready", device = conn.DeviceId, account = conn.Account.Id, login = conn.Account.Login, blobs = blobs.Advertised, feedback = feedback.Advertised, registry = RosterFields.Advertised,
             capabilities = new[] { LaunchClaims.ReservationCapability, LaneErrors.RelayCapability, FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability, FleetLaunchOffers.SeatRolesCapability, MachineHealth.RelayCapability,
-                RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, RosterFieldObservedAt.WidenedCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, RosterScreenProof.RelayCapability, RegistryStreamProtocol.PagesCapability, RegistryStreamProtocol.DualViewCapability, RosterSessionHealth.RelayCapability, RosterDurableError.RelayCapability, RosterWait.RelayCapability, RegistryStreamProtocol.ShardsCapability, RoleSeatIngress.RelayCapability, RelayMessageIngress.RoleSendCapability, ReviewRecordIngress.RelayCapability }
+                RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, RosterFieldObservedAt.WidenedCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, MachineHealth.HostBuildCapability, MachineHealth.HostStateCapability, MachineHealth.LoadBandCapability, MachineHealth.RosterStatsCapability, RosterScreenProof.RelayCapability, RegistryStreamProtocol.PagesCapability, RegistryStreamProtocol.DualViewCapability, RosterSessionHealth.RelayCapability, RosterDurableError.RelayCapability, RosterWait.RelayCapability, RegistryStreamProtocol.ShardsCapability, RoleSeatIngress.RelayCapability, RoleSeatIngress.CustodyCapability, RelayMessageIngress.RoleSendCapability, RosterExecutionIdentity.RelayCapability, RosterLaneHold.RelayCapability, RosterLastTool.RelayCapability, RosterTurn.RelayCapability, ReviewRecordIngress.RelayCapability }
                 .Where(c => c != RegistryStreamProtocol.RelayCapability || conn.RegistryOffered)
-                .Where(c => c != RoleSeatIngress.RelayCapability || seatBackend.Store is not null)
+                .Where(c => c is not (RoleSeatIngress.RelayCapability or RoleSeatIngress.CustodyCapability) || seatBackend.Store is not null)
                 .Where(c => c != ReviewRecordIngress.RelayCapability || seatBackend.Reviews is not null)
                 .Where(c => c != RelayMessageIngress.RoleSendCapability || seatBackend.Store is not null && options.Messages.Enabled) });
         metrics.ConnectTime(conn.Kind, Stopwatch.GetElapsedTime(opened));
@@ -418,7 +418,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                     continue;
                 }
                 if (m.ValueKind == JsonValueKind.Object && m.TryGetProperty("t", out var messageType)
-                    && messageType.ValueKind == JsonValueKind.String && messageType.GetString() is "message-put" or "message-subscribe" or "message-ack")
+                    && messageType.ValueKind == JsonValueKind.String && messageType.GetString() is "message-put" or "message-subscribe" or "message-ack" or "message-outcome")
                 {
                     await messageSocket.HandleAsync(data, aborted);
                     continue;
@@ -430,7 +430,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                     continue;
                 }
                 // roleSeatsV1: answered for a pending device too, which is refused needs-device-approval before any read.
-                if (seatBackend.Store is { } seats && m.TryGetProperty("t", out var seatType) && seatType.GetString() is { } seatOp && seatOp.StartsWith("seat-", StringComparison.Ordinal))
+                if (seatBackend.Store is { } seats && m.TryGetProperty("t", out var seatType) && seatType.GetString() is { } seatOp
+                    && (seatOp.StartsWith("seat-", StringComparison.Ordinal) || seatOp.StartsWith("custody-", StringComparison.Ordinal)))
                 {
                     SeatMessage(conn, seats, m.Clone());
                     continue;
@@ -448,9 +449,11 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
                 {
                     var eid = m.TryGetProperty("id", out var eip) && eip.TryGetInt64(out var en) ? en : 0;
                     var done = PersonKinds.Contains(conn.Kind) && await deviceRoster.EnforceAsync(conn.Account.Id, conn.DeviceId);
-                    await conn.SendJsonAsync(done ? new { t = "roster-enforce-result", id = eid, mode = (string?)DeviceRoster.Enforce, error = (string?)null }
-                        : new { t = "roster-enforce-result", id = eid, mode = (string?)null, error = (string?)"not-approved" });
-                    if (done) { await ReclassifyAsync(conn.Account.Id); await RevokeSeatsAsync(conn.Account.Id); }
+                    // Not acknowledged until every removed host's revocation (and mirror) is confirmed; else unavailable, retry reconciles.
+                    var reconciled = false;
+                    if (done) { await ReclassifyAsync(conn.Account.Id); reconciled = await RevokeSeatsAsync(conn.Account.Id); }
+                    await conn.SendJsonAsync(reconciled ? new { t = "roster-enforce-result", id = eid, mode = (string?)DeviceRoster.Enforce, error = (string?)null }
+                        : new { t = "roster-enforce-result", id = eid, mode = (string?)null, error = (string?)(done ? "unavailable" : "not-approved") });
                     continue;
                 }
                 if (m.TryGetProperty("t", out var t) && t.GetString() == "push" && m.TryGetProperty("id", out var pid) && pid.TryGetInt64(out var id))
@@ -834,9 +837,8 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         var results = await deviceRoster.AppendAsync(c.Account.Id, [.. arr.EnumerateArray().Select(e => e.GetString()!)]);
         // An approval or a removal changes who is pending or removed (a no-op while the account is in observe).
         if (results is not null && results.Any(r => r.Verdict is "accepted" or "quarantined")) { await ReclassifyAsync(c.Account.Id); }
-        // Every persisted append (a retried duplicate too) reconciles seats with the roster's removed hosts.
-        if (results is not null) { await RevokeSeatsAsync(c.Account.Id); }
-        return results is null
+        // Every persisted append (a retried duplicate too) reconciles seats; unconfirmed revocations answer unavailable, retry reconciles.
+        return results is null || !await RevokeSeatsAsync(c.Account.Id)
             ? new { t = "roster-append-result", id, error = "unavailable" }
             : DeviceRoster.AppendReply(id, results);
     }
@@ -876,14 +878,17 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     // After a roster append (a retried duplicate too) or the switch to enforce is persisted: every removed host (connected here,
     // elsewhere or not at all) has its seats vacated and F advanced, so a claim racing the removal re-verifies and is refused
     // (roster-seats-phase1.md, "Host revoked"). Revoking every removed host each time also retries one that failed; a removed
-    // host cannot renew, so a binding a failed revocation leaves lapses by its lease meanwhile.
-    async Task RevokeSeatsAsync(string account)
+    // host cannot renew, so a binding a failed revocation leaves lapses by its lease meanwhile. False unless every revocation and mirror is confirmed.
+    async Task<bool> RevokeSeatsAsync(string account)
     {
-        if (seatBackend.Store is not { } seats || await deviceRoster.RemovedHostsAsync(account) is not { } removed) { return; }
+        if (seatBackend.Store is not { } seats) { return true; }
+        if (await deviceRoster.RemovedHostsAsync(account) is not { } removed) { log.LogWarning("seat revocation: removed hosts unreadable"); return false; }
+        var reconciled = true;
         foreach (var host in removed)
         {
-            if ((await seats.RevokeHostAsync(account, host)).Error is { } failed) { log.LogWarning("seat revocation for a removed host: {Outcome}", failed); }
+            if ((await seats.RevokeHostAsync(account, host)).Error is { } failed) { log.LogWarning("seat revocation for a removed host: {Outcome}", failed); reconciled = false; }
         }
+        return reconciled;
     }
 
     // A seat's active holder (open, unexpired, account not killed), for the review read-all check; null on any refusal.
@@ -923,7 +928,9 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     void SeatMessage(Connection c, TableRoleSeatStore store, JsonElement message)
     {
         var id = message.TryGetProperty("id", out var ip) && ip.ValueKind == JsonValueKind.Number && ip.TryGetInt64(out var n) && n > 0 ? n : 0;
-        object Unavailable() => new { t = "seat-result", id, error = "unavailable" };
+        var type = message.TryGetProperty("t", out var tp) && tp.ValueKind == JsonValueKind.String && tp.GetString()!.StartsWith("custody-", StringComparison.Ordinal)
+            ? "custody-result" : "seat-result";
+        object Unavailable() => new { t = type, id, error = "unavailable" };
         if (Interlocked.Increment(ref c.SeatsInFlight) > MaxRosterInFlight)
         {
             Interlocked.Decrement(ref c.SeatsInFlight);
