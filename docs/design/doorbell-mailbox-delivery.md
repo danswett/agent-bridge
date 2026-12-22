@@ -657,6 +657,9 @@ principal, so it has no chain or provenance to carry, and the op carries no text
   a cooldown, so a flag that is not offered is lost. B1 makes `FlagEvery` a retry: while the hold
   stands, the lane's first look at least `FlagEvery` after the last try flags it again, whether that try
   was offered, refused or failed. The lane looks at least every `Reprobe` or `Refile` while it holds.
+  When several holds are due, the one whose last offered flag is oldest goes first (one never offered
+  first of all), so a receiver's hourly cap rotates through them: with 21 continuously stuck sessions,
+  the one left `limited` this hour is first the next, and none waits more than two hours.
 - **The op.** `agent.mailbox.flag`, host role only (RemoteAuthorization), one hop, never forwarded.
   Its data is fixed: `{ "v": 1, "session", "reason", "held", "since", "chief", "roleId", "epoch" }`.
   `session` is the stuck session's full id, `reason` is one of `reader-unproven`, `probe-unfit`,
@@ -673,23 +676,33 @@ principal, so it has no chain or provenance to carry, and the op carries no text
   `chief` holding at `epoch`, and `chief` is live here, else `not-holder` (the sender resolves afresh
   next time). The caps are the receiver's own and come before the registry and seat reads, so a faulty
   sender can flood neither the Chief nor the seat client, whose reads share slots with seat renewals.
+  The caps bound the rate, not a burst, so flags also have their own concurrency: at most one flag's
+  registry and seat reads are in flight on the receiver at a time, across all senders, and a flag that
+  arrives meanwhile is refused `busy`, never queued. One of the seat client's two slots therefore always
+  stays free for a renewal, however slow a seat reply is.
 - **What the Chief sees.** The receiver writes the text itself from the checked fields and the sending
   host's authenticated machine id (the channel peer's, never its roster name, which that host
   chooses): today's line plus `on host <machine id>`. It offers it to the Chief as the local path does,
   as `agent-bridge-host` agent-class mail, filed or typed like any other. It answers
   `{ "applied", "code" }`; the sender logs a refusal and tries again at the next retry.
 - **Switches.** Neither sent nor applied while `FleetMode` is off (LiteKill or fleet messaging off) or
-  the receiver is read-only; the host log and `mailboxStuck` still show the hold. Own account only.
+  the receiver is read-only; the host log and `mailboxStuck` still show the hold. Own account only. A
+  flag to another host also needs the sender's `FleetMode.RelayOn`, as any remote send does
+  ([fleet-flags.md](fleet-flags.md), `AgentLiteSender`): with `messaging:on, relay:off` it is logged
+  `not offered (relay-off)`, and only a holder on this host is offered it.
 - **Threats.** Fleet flags already trust same-account hosts, and so does B1. A compromised one can
   claim a false stuck box for its own sessions only, at the capped rate, in text it does not write.
   Nothing it sends is typed as given, and nothing changes delivery state on the receiver.
 - **Slices.** B1a adds the receiver: the op, its checks, its text and its answer, documented in
   [v1-sessions.md](../protocol/v1-sessions.md) beside `agent.fleet.flags`. Its tests use a fake seat
-  client and registry. They cover each refusal code, the caps holding before any seat read, a Chief
+  client and registry. They cover each refusal code, the caps holding before any seat read, a burst
+  against a blocked seat client (one read in flight, the rest `busy`, a renewal still served), a Chief
   that moved seat between resolve and apply, and a text that never carries a roster name. B1b adds the
   sender: seat resolution, a local holder by seat, the retry, the peer send and its log lines. Its
   tests cover no `chiefRole`, no holder, a local holder found only through its claimed seat, and a
-  refused flag tried again after `FlagEvery` while the hold stands, but not before. Each slice stays
+  refused flag tried again after `FlagEvery` while the hold stands, but not before, 21 stuck sessions
+  each flagged within two hours under the receiver's cap, and relay off sending nothing to another host
+  while a local holder is still offered. Each slice stays
   under the size cap. Both need #7243 and the production role seats.
 
 **Activation (#5865, first slice).** The Lite host now opens the mailbox with the lane's journal: the
