@@ -89,7 +89,8 @@ public interface IReviewReadToken
 public sealed class ReviewNeedClaimer(Func<Func<long, object>, CancellationToken, Task<JsonElement?>> send, Func<string?> coordinator,
     IReadOnlyList<string> families, IReadOnlyDictionary<string, string> models, Action<string>? log = null)
 {
-    public sealed record Outcome(IReadOnlyList<string> Claimed, bool Settled);
+    // Coordinator: the chief seat holder session the claims were taken as (S4b hands them over from it).
+    public sealed record Outcome(IReadOnlyList<string> Claimed, bool Settled, string? Coordinator = null);
 
     public async Task<Outcome> ClaimAsync(string repository, int pr, string head, CancellationToken ct = default)
     {
@@ -116,9 +117,9 @@ public sealed class ReviewNeedClaimer(Func<Func<long, object>, CancellationToken
             else { claimed.Add(family); }
         }
         if (claimed.Count > 0) { log?.Invoke($"review hint: claimed {string.Join(", ", claimed)} for {repository}#{pr} as coordinator"); }
-        return new(claimed, settled);
+        return new(claimed, settled, session);
     }
 
-    static string? Error(JsonElement? reply) => reply is not { ValueKind: JsonValueKind.Object } r || !r.TryGetProperty("error", out var e) ? "unavailable"
+    internal static string? Error(JsonElement? reply) => reply is not { ValueKind: JsonValueKind.Object } r || !r.TryGetProperty("error", out var e) ? "unavailable"
         : e.ValueKind switch { JsonValueKind.Null => null, JsonValueKind.String => e.GetString() is { Length: <= 40 } code ? code : "unavailable", _ => "unavailable" };
 }
