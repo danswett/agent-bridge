@@ -27,6 +27,8 @@ public sealed class AcpClient(IAcpLines lines)
     public event Action? Closed;
     // A response this client could not decode, not an error the agent sent.
     public const string MalformedResponse = "acp:malformed-response";
+    // Each frame's shape, both ways (AcpTrace): never its params or text.
+    public AcpTrace? Trace { get; init; }
     public Task RunAsync() => Task.Run(async () =>
     {
         try
@@ -38,33 +40,79 @@ public sealed class AcpClient(IAcpLines lines)
                 // reading it. Such a line is passed over; a message that is JSON but wrongly shaped still ends the read as before.
                 JsonDocument doc;
                 try { doc = JsonDocument.Parse(line); }
-                catch (JsonException) { continue; }
+                catch (JsonException) { Trace?.Add($"in: not a message ({line.Length} chars)"); continue; }
                 using var parsed = doc;
-                if (doc.RootElement.ValueKind != JsonValueKind.Object) { continue; }
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) { Trace?.Add($"in: not a message ({line.Length} chars)"); continue; }
                 var (m, hasId) = (doc.RootElement, doc.RootElement.TryGetProperty("id", out var id));
                 if (m.TryGetProperty("method", out var method))
                 {
                     var p = m.TryGetProperty("params", out var ps) ? ps.Clone() : default;
+                    Trace?.Add($"in: {Label(method, Methods)}{(hasId ? " id " + Shape(id) : "")}{Kind(p)}");
                     if (!hasId) { Notified?.Invoke(method.GetString()!, p); }
                     else if (id.ValueKind is JsonValueKind.Number or JsonValueKind.String) { Requested?.Invoke(id.Clone(), method.GetString()!, p); }
                 }
                 else if (hasId && id.ValueKind == JsonValueKind.Number && pending.TryRemove(id.GetInt64(), out var call))
                 {
                     // Removed from pending, so any decoding failure must fault the call rather than strand it.
-                    try { _ = m.TryGetProperty("error", out var e) == m.TryGetProperty("result", out var r) ? throw new FormatException() : e.ValueKind != JsonValueKind.Undefined ? call.TrySetException(new AcpException(e.GetProperty("code").GetInt32(), e.GetProperty("message").GetString() ?? ""))
-                        : call.TrySetResult(r.Clone()); }
-                    catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException or FormatException) { call.TrySetException(new AcpException(-32603, MalformedResponse)); }
+                    try
+                    {
+                        var hasError = m.TryGetProperty("error", out var e);
+                        if (hasError == m.TryGetProperty("result", out var result)) { throw new FormatException(); }
+                        if (hasError)
+                        {
+                            var code = e.GetProperty("code").GetInt32();
+                            Trace?.Add($"in: error id {Shape(id)} code {code}");
+                            call.TrySetException(new AcpException(code, e.GetProperty("message").GetString() ?? ""));
+                        }
+                        else
+                        {
+                            Trace?.Add($"in: result id {Shape(id)}" + (result.ValueKind == JsonValueKind.Object && result.TryGetProperty("stopReason", out var stop) ? " stopReason " + Label(stop, StopReasons) : ""));
+                            call.TrySetResult(result.Clone());
+                        }
+                    }
+                    catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException or FormatException)
+                    {
+                        Trace?.Add($"in: malformed response id {Shape(id)}");
+                        call.TrySetException(new AcpException(-32603, MalformedResponse));
+                    }
                 }
+                else { Trace?.Add($"in: unmatched response{(hasId ? " id " + Shape(id) : "")}"); }
             }
         }
-        catch (Exception e) when (e is IOException or JsonException or ObjectDisposedException or InvalidOperationException or KeyNotFoundException or FormatException) { }
+        catch (Exception e) when (e is IOException or JsonException or ObjectDisposedException or InvalidOperationException or KeyNotFoundException or FormatException)
+        {
+            Trace?.Add($"read failed: {e.GetType().Name}");
+        }
         finally
         {
             closed = true; // set before draining so a racing request sees it after registering
+            Trace?.Add($"closed with {pending.Count} pending");
             foreach (var id in pending.Keys) { if (pending.TryRemove(id, out var call)) { call.TrySetException(new IOException("acp transport closed")); } }
             Closed?.Invoke();
         }
     });
+    // Names the trace may show. Q8's read of #8549: an agent-chosen string is shown only when it is one of these known values, else as
+    // "other", so no agent word (however short or identifier-like) reaches the log.
+    static readonly HashSet<string> Methods = ["initialize", "authenticate", "session/new", "session/load", "session/prompt", "session/cancel",
+        "session/update", "session/request_permission", "session/set_mode", "fs/read_text_file", "fs/write_text_file", "terminal/create",
+        "terminal/output", "terminal/release", "terminal/wait_for_exit", "terminal/kill", "elicitation/create", "github.com/copilot/sessionEvent"];
+    static readonly HashSet<string> Kinds = ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan",
+        "available_commands_update", "current_mode_update", "assistant.turn_start", "assistant.idle"];
+    static readonly HashSet<string> StopReasons = ["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"];
+    static string Label(JsonElement v, HashSet<string> known) =>
+        v.ValueKind == JsonValueKind.String ? v.GetString() is { } s && known.Contains(s) ? s : "other" : v.ValueKind.ToString().ToLowerInvariant();
+    // An id: an integer, a string's length, or its JSON kind; never the agent's text.
+    static string Shape(JsonElement v) => v.ValueKind switch
+    {
+        JsonValueKind.String => $"string({v.GetString()?.Length ?? 0})",
+        JsonValueKind.Number => v.TryGetInt64(out var n) ? n.ToString(System.Globalization.CultureInfo.InvariantCulture) : "number",
+        var k => k.ToString().ToLowerInvariant(),
+    };
+    // A session/update's kind (agent_message_chunk, tool_call...) or a session event's type, as a known label, never its content.
+    static string Kind(JsonElement p) =>
+        p.ValueKind != JsonValueKind.Object ? ""
+        : p.TryGetProperty("update", out var u) && u.ValueKind == JsonValueKind.Object && u.TryGetProperty("sessionUpdate", out var k) ? " " + Label(k, Kinds)
+        : p.TryGetProperty("type", out var t) ? " " + Label(t, Kinds) : "";
     // Completes once the request is written; the returned task completes with its response.
     public async Task<Task<JsonElement>> SendRequestAsync<T>(string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct)
     {
@@ -78,13 +126,20 @@ public sealed class AcpClient(IAcpLines lines)
     public Task NotifyAsync<T>(string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct) => WriteAsync(null, method, parameters, info, ct);
     // Answers an agent-to-client request; result is source-generated JSON for its result shape.
     public Task RespondAsync<T>(JsonElement id, T result, JsonTypeInfo<T> info, CancellationToken ct) =>
-        WriteLineAsync("{\"jsonrpc\":\"2.0\",\"id\":" + id.GetRawText() + ",\"result\":" + JsonSerializer.Serialize(result, info) + "}", ct);
+        Out($"out: result id {Shape(id)}", "{\"jsonrpc\":\"2.0\",\"id\":" + id.GetRawText() + ",\"result\":" + JsonSerializer.Serialize(result, info) + "}", ct);
     // Refuses an agent-to-client request with a JSON-RPC error; the message is escaped, so the line has no embedded newline.
     public Task RespondErrorAsync(JsonElement id, int code, string message, CancellationToken ct) =>
-        WriteLineAsync("{\"jsonrpc\":\"2.0\",\"id\":" + id.GetRawText() + ",\"error\":{\"code\":" + code + ",\"message\":\"" + JsonEncodedText.Encode(message) + "\"}}", ct);
+        Out($"out: error id {Shape(id)} code {code}", "{\"jsonrpc\":\"2.0\",\"id\":" + id.GetRawText() + ",\"error\":{\"code\":" + code + ",\"message\":\"" + JsonEncodedText.Encode(message) + "\"}}", ct);
     Task WriteAsync<T>(long? id, string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct) =>
         // Method names are fixed ASCII literals and the source-generated params JSON is unindented, so the line has no embedded newline.
-        WriteLineAsync("{\"jsonrpc\":\"2.0\"," + (id is { } n ? $"\"id\":{n}," : "") + $"\"method\":\"{method}\",\"params\":" + JsonSerializer.Serialize(parameters, info) + "}", ct);
+        Out($"out: {method}{(id is { } i ? $" id {i}" : "")}", "{\"jsonrpc\":\"2.0\"," + (id is { } n ? $"\"id\":{n}," : "") + $"\"method\":\"{method}\",\"params\":" + JsonSerializer.Serialize(parameters, info) + "}", ct);
+    // Traced before the write, so it precedes the answer it may draw.
+    async Task Out(string shape, string line, CancellationToken ct)
+    {
+        Trace?.Add(shape);
+        try { await WriteLineAsync(line, ct); }
+        catch (Exception e) when (e is not OperationCanceledException) { Trace?.Add($"{shape}: write failed: {e.GetType().Name}"); throw; }
+    }
     async Task WriteLineAsync(string line, CancellationToken ct)
     {
         await writes.WaitAsync(ct);
