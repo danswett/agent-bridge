@@ -137,14 +137,18 @@ public static class CodexQuestionRollout
     static readonly long[] Windows = [4L << 20, 64L << 20, long.MaxValue];
     public const string Tool = "request_user_input";
 
-    public static CodexCallState Find(string path, string callId)
+    public static CodexCallState Find(string path, string callId) => Find(path, callId, null);
+
+    // With a mark, taken of the same open file each window was read in: a later read through it reads on only in the file the
+    // call was found in, never one put in its place between the find and a mark taken by opening the path again (#8041 review).
+    internal static CodexCallState Find(string path, string callId, JsonlMark? mark)
     {
         var length = Jsonl.Length(path);
         CodexCallState? state = null;
         foreach (var window in Windows)
         {
             var from = window >= length ? 0 : length - window;
-            state = Scan(path, callId, from, requireStart: true);
+            state = Scan(path, callId, from, requireStart: true, mark);
             if (state.Arguments is not null || from == 0) { break; }
         }
         return state!;

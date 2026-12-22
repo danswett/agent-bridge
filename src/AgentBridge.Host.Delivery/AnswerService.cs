@@ -2012,13 +2012,15 @@ public sealed class AnswerService : ISessionAnswerer
         {
             if (probe.Active() is { } active) { return Refused(active); }
             if (source.Get(session.Id)?.Question?.Id != question.Id) { return Stale("the session is no longer asking that question"); }
-            var call = CodexQuestionRollout.Find(rollout, question.Id);
+            watch = new JsonlMark();
+            var call = CodexQuestionRollout.Find(rollout, question.Id, watch);
             if (!call.Readable) { return Refused("the session's transcript could not be read, so nothing is typed; answer at the machine"); }
             if (call.Arguments is not { } arguments) { return Stale("the session's transcript no longer shows that question"); }
             if (call.Answers is not null || call.Ended) { return Stale("the question has already been answered"); }
             from = call.ScannedTo;
-            // Every later read is of the file the call was found in: another file at that path is not read as this one (#8041 review).
-            (watch, late) = (JsonlMark.Of(rollout, from), JsonlMark.Of(rollout, from));
+            // Every later read is of the file the call was found in, marked as it was read, not opened again: another file at
+            // that path, even with the same length and question under another call id, is not read as this one (#8041 review).
+            late = watch.Copy();
             // The call still open, read again from the rollout after the screen and as each key goes: a call answered at the
             // machine and asked again under another id draws the same screen, which cannot tell them apart.
             string? StillAsked()

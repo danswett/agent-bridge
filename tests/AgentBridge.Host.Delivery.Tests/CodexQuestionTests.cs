@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Codex;
+using AgentBridge.Host.Delivery.Copilot;
 using Xunit;
 
 // #7947: Codex's blocking question. The screens and the rollout lines are as read from a live codex-cli 0.172.0 session in
@@ -203,6 +204,28 @@ public class CodexQuestionTests
             Assert.False(CodexQuestionRollout.Find(Path.Combine(Path.GetTempPath(), "ab-no-such-rollout.jsonl"), "call_size").Readable);
         }
         finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void The_call_is_marked_in_the_file_it_was_found_in_so_one_put_in_its_place_before_any_later_read_is_not_read_as_it()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "ab-codex-q-" + Guid.NewGuid().ToString("N") + ".jsonl");
+        var other = path + ".b";
+        try
+        {
+            File.WriteAllLines(path, [Line(new { type = "function_call", name = "request_user_input", arguments = Arguments, call_id = "call_A" })]);
+            var mark = new JsonlMark();
+            var asked = CodexQuestionRollout.Find(path, "call_A", mark);
+            Assert.NotNull(asked.Arguments);
+            // Another rollout, the same length and question under another call id, put in its place before anything else reads it.
+            File.WriteAllLines(other, [Line(new { type = "function_call", name = "request_user_input", arguments = Arguments, call_id = "call_B" })]);
+            File.Move(other, path, overwrite: true);
+            var late = mark.Copy();
+            Assert.False(CodexQuestionRollout.Since(path, "call_A", asked.ScannedTo, mark).Readable);
+            Assert.True(mark.Replaced);
+            Assert.False(CodexQuestionRollout.Since(path, "call_A", asked.ScannedTo, late).Readable);
+        }
+        finally { File.Delete(path); File.Delete(other); }
     }
 
     [Fact]
