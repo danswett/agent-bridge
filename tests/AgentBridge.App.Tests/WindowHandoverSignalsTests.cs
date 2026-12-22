@@ -12,6 +12,8 @@ public sealed class WindowHandoverSignalsTests : IDisposable
     [Fact]
     public void Only_one_take_over_claims_the_next_window_at_a_time()
     {
+        // Named synchronization primitives exist only on Windows, as does the app.
+        if (!OperatingSystem.IsWindows()) { return; }
         using var main = new Mutex(false, $@"Local\{name}");
         using (var first = new NamedHandoverSignals(name, main))
         {
@@ -27,6 +29,7 @@ public sealed class WindowHandoverSignalsTests : IDisposable
     [Fact]
     public void Ready_is_seen_by_the_old_window_under_the_profiles_name()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         using var main = new Mutex(false, $@"Local\{name}");
         using var old = new EventWaitHandle(false, EventResetMode.AutoReset, NamedHandoverSignals.ReadyName(name));
         using var signals = new NamedHandoverSignals(name, main);
@@ -39,6 +42,7 @@ public sealed class WindowHandoverSignalsTests : IDisposable
     [Fact]
     public void The_main_lock_is_taken_only_once_the_old_window_lets_go()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         using var held = new ManualResetEventSlim();
         using var letGo = new ManualResetEventSlim();
         var old = new Thread(() =>
@@ -64,6 +68,7 @@ public sealed class WindowHandoverSignalsTests : IDisposable
     [Fact]
     public void A_lock_abandoned_by_an_old_window_that_died_is_taken()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         var old = new Thread(() => new Mutex(true, $@"Local\{name}").WaitOne());
         using var main = new Mutex(false, $@"Local\{name}");
         old.Start();
@@ -78,6 +83,7 @@ public sealed class WindowHandoverSignalsTests : IDisposable
     [Fact]
     public void A_take_over_is_waiting_only_while_it_holds_the_next_lock()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         using var main = new Mutex(false, $@"Local\{name}");
         Assert.False(NamedHandoverSignals.Waiting(name));
         using (var signals = new NamedHandoverSignals(name, main))
@@ -92,6 +98,7 @@ public sealed class WindowHandoverSignalsTests : IDisposable
     [Fact]
     public void An_offer_is_either_accepted_by_the_old_window_or_withdrawn_never_both()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         using var main = new Mutex(false, $@"Local\{name}");
         using var signals = new NamedHandoverSignals(name, main);
         Assert.True(signals.ClaimNext());
@@ -109,6 +116,7 @@ public sealed class WindowHandoverSignalsTests : IDisposable
     [Fact]
     public void An_offer_left_by_a_take_over_that_is_gone_is_not_accepted()
     {
+        if (!OperatingSystem.IsWindows()) { return; }
         using var main = new Mutex(false, $@"Local\{name}");
         using (var gone = new NamedHandoverSignals(name, main))
         {

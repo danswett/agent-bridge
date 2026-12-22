@@ -674,16 +674,19 @@ public partial class App : Application
         takeOverReady = new EventWaitHandle(false, EventResetMode.AutoReset, NamedHandoverSignals.ReadyName(single.Name));
         var queue = window!.DispatcherQueue;
         // Unguarded on purpose, as the update quit: a hand-over that fails midway must end this process, never strand two.
-        takeOverWait = ThreadPool.RegisterWaitForSingleObject(takeOverReady, (_, _) => queue.TryEnqueue(() =>
+        takeOverWait = ThreadPool.RegisterWaitForSingleObject(takeOverReady,
+            (_, _) => queue.TryEnqueue(() => AnswerTakeOver(appData)), null, Timeout.Infinite, executeOnlyOnce: false);
+    }
+
+    void AnswerTakeOver(string appData)
+    {
+        if (quitting || !NamedHandoverSignals.Accept(single.Name)) { return; }
+        AppLog.Write("window hand-over: a take-over is ready; letting go");
+        WindowHandover.HandOver(() =>
         {
-            if (quitting || !NamedHandoverSignals.Accept(single.Name)) { return; }
-            AppLog.Write("window hand-over: a take-over is ready; letting go");
-            WindowHandover.HandOver(() =>
-            {
-                window?.SavePlacement();
-                new WindowView(window?.IsShown == true).Save(ViewFile(appData));
-            }, single.ReleaseMain, Quit, AppLog.Write);
-        }), null, Timeout.Infinite, executeOnlyOnce: false);
+            window?.SavePlacement();
+            new WindowView(window?.IsShown == true).Save(ViewFile(appData));
+        }, single.ReleaseMain, Quit, AppLog.Write);
     }
 
     string ViewFile(string appData) => Path.Combine(appData, $"{options.Profile}-view.json");
