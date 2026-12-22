@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AgentBridge.Host.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -95,7 +96,7 @@ public static class SessionCommands
                         Events.SessionsSynced => Received.Read<SessionsSynced>(ev.Data),
                         _ => ev.Data,
                     };
-                    output.WriteLine(options.ContainsKey("--json") ? JsonSerializer.Serialize(new { ev = ev.Name, data = ev.Data }, ProtocolJson.Options)
+                    output.WriteLine(options.ContainsKey("--json") ? CliJson(new { ev = ev.Name, data = ev.Data }, ProtocolJson.Options)
                         : Describe(new SessionEvent(ev.Name, shown)));
                 }
                 ct.ThrowIfCancellationRequested();
@@ -104,7 +105,7 @@ public static class SessionCommands
             submitted = verb == "reply";
             var result = await channel.CallAsync(op, data, timeout: TimeSpan.FromSeconds(60), ct: ct);
             if (result.ValueKind != JsonValueKind.Object) { throw new JsonException(); }
-            output.WriteLine(JsonSerializer.Serialize(result, new JsonSerializerOptions(ProtocolJson.Options) { WriteIndented = !options.ContainsKey("--compact") }));
+            output.WriteLine(CliJson(result, new JsonSerializerOptions(ProtocolJson.Options) { WriteIndented = !options.ContainsKey("--compact") }));
             if (verb == "reply")
             {
                 var outcome = result.TryGetProperty("outcome", out var state) && state.ValueKind == JsonValueKind.String ? state.GetString() : null;
@@ -124,9 +125,30 @@ public static class SessionCommands
         { return Fail(submitted ? 3 : 1, submitted ? "unconfirmed; do not retry with a new request UUID" : "local host unavailable"); }
     }
 
-    // Offline `watch --json` (no host: this reads the CLIs' files itself) strips Question.Input, as offline `get` and `sessions` do.
-    internal static string OfflineWatchJson(SessionEvent ev) =>
-        JsonSerializer.Serialize(new { ev = ev.Name, data = ev.Data is Session s ? SensitiveFields.ForOthers(s) : ev.Data }, ProtocolJson.Options);
+    // Offline `watch --json` (no host: this reads the CLIs' files itself).
+    internal static string OfflineWatchJson(SessionEvent ev) => CliJson(new { ev = ev.Name, data = ev.Data }, ProtocolJson.Options);
+
+    // All of this command line's JSON (sessions, get, history and watch --json, from the host or offline) leaves out an
+    // approval's Input (Eng R6 on #8481): each question's input becomes inputLength, its length in UTF-16 code units, so a
+    // script, its log or a file it writes learns only that there is one. `approve` shows the text to the person.
+    internal static string CliJson(object? value, JsonSerializerOptions options)
+    {
+        var node = JsonSerializer.SerializeToNode(value, options);
+        WithoutInput(node, false);
+        return node?.ToJsonString(options) ?? "null";
+    }
+
+    static void WithoutInput(JsonNode? node, bool question)
+    {
+        if (node is JsonArray array) { foreach (var item in array) { WithoutInput(item, false); } return; }
+        if (node is not JsonObject o) { return; }
+        if (question && o.TryGetPropertyValue("input", out var input))
+        {
+            o.Remove("input");
+            o["inputLength"] = input is JsonValue v && v.TryGetValue<string>(out var text) ? text.Length : 0;
+        }
+        foreach (var (name, child) in o.ToList()) { WithoutInput(child, name == "question"); }
+    }
 
     internal static string Describe(SessionEvent ev) => ev.Data switch
     {

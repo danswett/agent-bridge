@@ -49,6 +49,39 @@ public sealed class SessionCommandsTests
         Assert.Empty(error.ToString());
     }
 
+    // Eng R6 on #8481: this command line's JSON carries an approval's Input as its length only, wherever a question sits.
+    [Theory]
+    [InlineData("sessions")]
+    [InlineData("get")]
+    [InlineData("history")]
+    [InlineData("watch")]
+    public async Task Json_output_carries_a_questions_input_as_its_length_only(string verb)
+    {
+        const string Secret = "git push https://sk-FAKE-SECRET-cli@example.test";
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var session = FleetPublisherTests.NewSession(1) with
+        {
+            Status = SessionStatus.Waiting,
+            Question = FleetPublisherTests.Ask(QuestionKind.Approval) with { Input = Secret },
+        };
+        var host = new FakeChannel { EventsBefore = 0 };
+        if (verb == "watch")
+        {
+            host.Result = Json(new { revision = 1 });
+            host.Feed.Writer.TryWrite(new(Events.SessionUpsert, 1, Json(session)));
+            host.Feed.Writer.TryComplete();
+        }
+        else { host.Result = Json(new { sessions = new[] { session }, turns = new[] { new { parts = new[] { new { question = session.Question } } } } }); }
+        string[] args = verb switch { "get" or "history" => [verb, "s1"], "watch" => [verb, "--json"], _ => [verb] };
+        await SessionCommands.TryRunAsync(args, "fixture", output, error, connect: (_, _) => Task.FromResult<IClientChannel>(host));
+        var text = output.ToString();
+        Assert.DoesNotContain("FAKE-SECRET", text);
+        var lengths = System.Text.RegularExpressions.Regex.Matches(text, "\"inputLength\":\\s*(\\d+)").Select(m => int.Parse(m.Groups[1].Value));
+        Assert.Equal(Enumerable.Repeat(Secret.Length, verb == "watch" ? 1 : 2), lengths);
+        Assert.Contains(session.Question!.Message, text);
+    }
+
     [Fact]
     public async Task Watch_streams_only_post_subscribe_session_events_and_reports_a_disconnection()
     {
