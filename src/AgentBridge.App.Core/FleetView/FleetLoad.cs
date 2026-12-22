@@ -12,9 +12,14 @@ namespace AgentBridge.App.Core.FleetView
         public const string Subscribe = "load.subscribe", Unsubscribe = "load.unsubscribe", UpdateEvent = "load.update";
 
         readonly HostConnection host;
-        // The connection subscribed on (ConnectionNumber), 0 for none; updates heard on it, so an older answer never replaces one.
+        // The connection subscribed on (ConnectionNumber), 0 for none.
         long on;
-        long heard;
+        // Where what is held stands among that connection's events: the seq of the update taken, or the last one before the answer
+        // taken (-1 when none had come: RequestOrderedAsync). An answer or update older on the wire is not taken, whichever the UI
+        // thread runs first (#7768). Below any of them until something is taken.
+        long at = long.MinValue;
+        // Each subscribe asked, so only the latest one's answer is taken (one asked before a gap is not).
+        long asked;
         bool disposed;
 
         public FleetLoadWatch(HostConnection host)
@@ -22,6 +27,7 @@ namespace AgentBridge.App.Core.FleetView
             this.host = host;
             host.Changed += Sync;
             host.LoadUpdated += Updated;
+            host.Gapped += Gap;
             Sync();
         }
 
@@ -41,22 +47,47 @@ namespace AgentBridge.App.Core.FleetView
             var number = host.ConnectionNumber;
             if (on == number) { return; }
             on = number;
+            at = long.MinValue;
             _ = SubscribeAsync(number);
+        }
+
+        // Events were dropped on this connection, a load.update perhaps among them: what is held may be old, so it goes and the
+        // record is asked for again.
+        void Gap()
+        {
+            if (disposed || on == 0 || on != host.ConnectionNumber) { return; }
+            Set(null);
+            _ = SubscribeAsync(on);
         }
 
         async Task SubscribeAsync(long number)
         {
-            var before = heard;
+            var mine = ++asked;
+            var from = at;
             MachineLoad? read = null;
-            try { read = Received.Read<MachineLoad>(await host.CallAsync(Subscribe)); }
+            long? before = null;
+            try
+            {
+                var (result, eventsBefore) = await host.CallOrderedAsync(Subscribe);
+                read = Received.Read<MachineLoad>(result);
+                before = eventsBefore;
+            }
             catch (Exception e) when (e is HostErrorException or IOException or TimeoutException or JsonException or InvalidOperationException or OperationCanceledException) { }
-            host.Ui.Post(() => { if (!disposed && on == number && heard == before) { Set(read); } });
+            host.Ui.Post(() =>
+            {
+                if (disposed || on != number || asked != mine) { return; }
+                // No answer: what is held goes, unless an update came since, which is newer than anything held when this was asked.
+                if (before is not { } b) { if (at == from) { Set(null); } return; }
+                if (b < at) { return; }
+                at = b;
+                Set(read);
+            });
         }
 
-        void Updated(MachineLoad load)
+        void Updated(MachineLoad load, long seq)
         {
-            if (disposed || on == 0 || on != host.ConnectionNumber) { return; }
-            heard++;
+            if (disposed || on == 0 || on != host.ConnectionNumber || seq <= at) { return; }
+            at = seq;
             Set(load);
         }
 
@@ -73,6 +104,7 @@ namespace AgentBridge.App.Core.FleetView
             disposed = true;
             host.Changed -= Sync;
             host.LoadUpdated -= Updated;
+            host.Gapped -= Gap;
             if (on != 0 && host.State == LinkState.Connected) { _ = UnsubscribeAsync(); }
         }
 
