@@ -292,7 +292,8 @@ suites:
 
   # Required and never skipped, retried or quarantined (owner Q1, Dec 6, #4791): untagged, so ring 0 and every product
   # shard run it; native product-test-retry never retries it; its guard test fails the build on any Skip, Category trait or
-  # CI exclusion. The host suite runs it with its project; these triggers name the delivery files it guards.
+  # CI exclusion. The host suite runs it with its project; these triggers name the delivery files it guards. The filter
+  # names every test class in TypedDelivery/, since most are partials not named for it (CatalogTests guards the list).
   - id: typed-delivery-contract
     validation_plan: native
     kind: component
@@ -302,7 +303,7 @@ suites:
     platforms: [win-x64, win-arm64, linux-x64]
     runner: local
     triggers: [src/AgentBridge.Host/DeliveryLaneScheduler*.cs, src/AgentBridge.Host/DeliveryDispatchPump.cs, src/AgentBridge.Host/Lite/Lane*.cs, src/AgentBridge.Host/Lite/LiteDeliver.cs, src/AgentBridge.Host.Delivery/**, tests/AgentBridge.Host.Tests/TypedDelivery/**]
-    command: dotnet test tests/AgentBridge.Host.Tests -c Release --filter "FullyQualifiedName~TypedDelivery"
+    command: dotnet test tests/AgentBridge.Host.Tests -c Release --filter "FullyQualifiedName~TypedDelivery|FullyQualifiedName~AgentBridge.Host.Tests.AgentLiteDeliveryTests.|FullyQualifiedName~AgentBridge.Host.Tests.AuditStorageBoundTests.|FullyQualifiedName~AgentReplyFlowTests.|FullyQualifiedName~DeliveryLaneSchedulerTests.|FullyQualifiedName~LiteDurableQueuedContractTests.|FullyQualifiedName~MailboxActivationTests.|FullyQualifiedName~MailboxDeliveryTests.|FullyQualifiedName~OrphanPayloadCollisionTests.|FullyQualifiedName~OwnerPriorityTests.|FullyQualifiedName~PersonReplyMailboxTests.|FullyQualifiedName~ReplyPatienceTests.|FullyQualifiedName~ResumedReplyTargetTests."
     where: ci.yml product
     status: exists
 
@@ -392,6 +393,36 @@ suites:
     where: quality-tool.yml build, sign, no-build
     status: exists
 
+  # The headless-child repository guard's backstop (#1528; the guard is tools/AgentBridge.Quality/RepoGuards/HeadlessChild.cs, run by
+  # ci.yml's plan job as repo-guards): it reads every src/**/*.cs on disk, which the project graph cannot see.
+  - id: headless-child-guard
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [src/**, tools/AgentBridge.Quality/RepoGuards/HeadlessChild.cs, tests/AgentBridge.Quality.Tests/HeadlessChildTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~HeadlessChildTests"
+    where: ci.yml product
+    baseline: { tests: 2, seconds: 3 }
+    status: exists
+  # The app-brand repository guard's backstop (#537; the guard is tools/AgentBridge.Quality/RepoGuards/AppBrand.cs, run by ci.yml's
+  # plan job as repo-guards): it reads the copy of the seven app and host projects below on disk.
+  - id: app-brand-guard
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [src/AgentBridge.App/**, src/AgentBridge.App.Core/**, src/AgentBridge.Host/**, src/AgentBridge.Host.Core/**, src/AgentBridge.Host.Delivery/**, src/AgentBridge.HostLauncher/**, src/AgentBridge.Local/**, tools/AgentBridge.Quality/RepoGuards/AppBrand.cs, tests/AgentBridge.Quality.Tests/AppBrandTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~AgentBridge.Quality.Tests.AppBrandTests"
+    where: ci.yml product
+    baseline: { tests: 2, seconds: 3 }
+    status: exists
   # The no-new-HA-call-sites guard (Part of #1396; slipgates-fleet #726's design). It scans every tracked text file outside the top-level
   # tests/, docs/, design/, spikes/ and backlog/ (any bin, obj and node_modules folder, and binary types, are skipped), so the triggers
   # name every other top-level folder, and '*' the root-level files; .github/** and quality/** already run the whole ring
@@ -408,6 +439,21 @@ suites:
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~HaCallSiteGuardTests|FullyQualifiedName~HomeAssistantIndependenceTests"
     where: ci.yml product
     baseline: { tests: 51, seconds: 3 }
+    status: exists
+
+  # #8419: docs/design/update-holds.md is under no_test_paths, and the update-hold tags it checks live in any source file
+  # it scans, so neither selects quality-tool. This focused suite runs only its check on those changes (#8720's review).
+  - id: update-holds
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [docs/design/update-holds.md, 'src/**/*.cs', 'src/**/*.xaml', 'build/**/*.ps1', 'build/**/*.psm1', 'tools/**/*.cs', 'tools/**/*.ps1', 'tools/**/*.psm1', tests/AgentBridge.Quality.Tests/UpdateHoldsListTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~UpdateHoldsListTests"
+    where: ci.yml product
     status: exists
 
   - id: product-crash-diagnostics
@@ -538,11 +584,13 @@ suites:
     # listed open-PR workflows finishing only (#6326), CI's push run on main finishing only, statuses on any
     # failure, error or pending and on success only for the contexts read by name; one run per key
     # (MergeRuleTests: the event table, the status table, the cancel proof). auto-arm.yml arms on
-    # main's arm-check, dormant until AUTO_ARM_ENABLED (AutoArmWorkflowTests).
+    # main's arm-check, dormant until AUTO_ARM_ENABLED (AutoArmWorkflowTests); with MERGE_STEP on, merge-rule.yml's merge job
+    # merges instead (agent-bridge-quality merge-step; MergeStepTests, MergeJobWorkflowTests). ci-after-review.yml reruns a
+    # fast-ring CI run in full once both review receipts land (AB_CI_TEST_AFTER_REVIEW, §4.1).
     platforms: [linux-x64]
     runner: hosted
     command: see merge-rule.yml (a dry run of the same verdict, posting nothing - dotnet run --project tools/AgentBridge.Quality -c Release -- merge-rule --pr N)
-    where: merge-rule.yml backstop, evaluate; merge-rule-review.yml relay; auto-arm.yml arm
+    where: merge-rule.yml backstop, evaluate, merge, carry; merge-rule-review.yml relay; auto-arm.yml arm; ci-after-review.yml rerun
     status: exists
 
   - id: mac-host
@@ -651,7 +699,7 @@ suites:
     platforms: [win-x64, linux-x64]
     runner: local
     project: tests/AgentBridge.Quality.Tests
-    triggers: [tools/AgentBridge.Quality/ReceiptCommand.cs, tests/AgentBridge.Quality.Tests/ReceiptCommandTests.cs, tests/AgentBridge.Quality.Tests/ReceiptWorkflowTests.cs]
+    triggers: [tools/AgentBridge.Quality/ReceiptCommand.cs, tools/AgentBridge.Quality/ReceiptCarry.cs, tests/AgentBridge.Quality.Tests/ReceiptCommandTests.cs, tests/AgentBridge.Quality.Tests/ReceiptWorkflowTests.cs]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~ReceiptCommandTests|FullyQualifiedName~ReceiptWorkflowTests"
     where: ci.yml light-dotnet
     status: exists
@@ -665,7 +713,7 @@ suites:
     # the cancelled-run rule, on a fixed run list. Nothing reaches GitHub.
     platforms: [win-x64, linux-x64]
     runner: local
-    triggers: [tools/AgentBridge.Quality/RedMinutesCommand.cs, tests/AgentBridge.Quality.Tests/RedMinutesCommandTests.cs, tests/fixtures/red-minutes/**, quality/red-minutes.ps1]
+    triggers: [tools/AgentBridge.Quality/RedMinutesCommand.cs, tests/AgentBridge.Quality.Tests/RedMinutesCommandTests.cs, tests/fixtures/red-minutes/**]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~RedMinutesCommandTests"
     where: ci.yml light-dotnet
     status: exists
@@ -1172,7 +1220,7 @@ suites:
     platforms: [linux-x64]
     runner: hosted
     triggers: [infra/**, ops/alerts.md, ops/queries/**, tools/AgentBridge.Quality/LogcapAlerts.cs]
-    command: az bicep build -f infra/main.bicep; bash infra/test-rollback-target.sh; bash infra/test-appinsights-wiring.sh; dotnet run --project tools/AgentBridge.Quality -c Release -- logcap-alerts
+    command: az bicep build -f infra/main.bicep; bash infra/test-rollback-target.sh; bash infra/test-ci-apply.sh; bash infra/test-appinsights-wiring.sh; dotnet run --project tools/AgentBridge.Quality -c Release -- logcap-alerts
     where: relay.yml infra
     status: exists
 
@@ -1269,6 +1317,20 @@ suites:
     runner: staging
     command: see release-feed-deploy.yml deploy and purge-check
     where: release-feed-deploy.yml deploy, purge-check
+    status: exists
+
+  - id: infra-deploy
+    validation_plan: native
+    kind: e2e
+    ring: 4
+    select: always
+    # Applies infra/ to the relay stamp (owner ruling Dec 13): staging on merge, production by hand after the owner's
+    # approval, each behind infra/ci-apply.sh's what-if gate (the target's own resources only, no deletes). Its logic is
+    # tested by infra-bicep (infra/test-ci-apply.sh).
+    platforms: [linux-x64]
+    runner: staging
+    command: see infra-deploy.yml staging, production-preview and production
+    where: infra-deploy.yml staging, production-preview, production
     status: exists
 
   - id: epic-dashboard-unit
@@ -1435,8 +1497,8 @@ suites:
     # Blocking only if the analysis breaks, or (code scanning's own check) on new high or
     # critical alerts. Swift joins once apple/ lands on main. The workflow runs on every pull
     # request that isn't a draft (ready for review runs it), but analyses only the languages the
-    # pull request changes (its `languages` job, #459); main pushes and the weekly run analyse all
-    # three.
+    # pull request changes (its `languages` job, #459), all in one job with a SARIF upload per
+    # language; main pushes and the weekly run analyse all three, a job each.
     command: see codeql.yml (csharp build-mode none, javascript-typescript, actions)
     where: codeql.yml languages, analyze
     status: exists
@@ -1547,7 +1609,7 @@ suites:
     # CycloneDX SBOMs on every build; provenance and SBOM attestations on main (#433). Still to do:
     # a check that an installed copy's binaries match them.
     command: see ci.yml app-pack (trivy fs --format cyclonedx), ci.yml attest and relay.yml scan, attest (actions/attest)
-    where: ci.yml app-pack, attest; relay.yml scan, attest; pr-result-attest.yml attest-result
+    where: ci.yml app-pack, attest; attest-train.yml attest; relay.yml scan, attest; pr-result-attest.yml attest-result
     status: partial
 
   # ---------------------------------------------------------------- accessibility

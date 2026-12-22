@@ -114,10 +114,10 @@ public sealed class McpServerTests
         var unattributed = await RunAsync(With(new Conn(null, "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
         Assert.Equal(["list_agent_sessions", "read_agent_session"], Names(unattributed[0]));
         var agent = await RunAsync(With(new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "end_agent_session", "resume_agent_session", "wait_for_launch"], Names(agent[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "read_machine_load", "end_agent_session", "resume_agent_session", "wait_for_launch"], Names(agent[0]));
         // agent.send needs no capability, only the accepted principal: a real agent's hello offers sessions.read and usage alone.
         var readOnly = await RunAsync(With(new Conn("agent:m/s", "sessions.read")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session"], Names(readOnly[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "read_machine_load"], Names(readOnly[0]));
     }
 
     // #6401 (F05): agents message through one path, send_to_agent_session (agent.send). The legacy reply tool typed straight into a
@@ -217,10 +217,13 @@ public sealed class McpServerTests
             Call(1, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"permissions":"Allow all","prompt":"Say PILOT UP."}"""),
             Call(2, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":"yes"}"""),
             Call(3, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"effort":"high"}"""),
-            Call(4, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":false}"""));
-        Assert.Equal(["session.launch", "session.launch"], conn.Ops);
+            Call(4, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":false,"effort":"high"}"""),
+            Call(5, "launch_agent_session", """{"agent":"copilot","workspace":"repos"}"""));
+        Assert.Equal(["session.launch", "session.launch", "session.launch"], conn.Ops);
         Assert.True((bool?)conn.Data[0]!["headless"]);
-        Assert.Null(conn.Data[1]!["headless"]);
+        // Owner (Dec 15): false is typed (as --typed, effort kept); left out, the host decides (headless by default where it can take it).
+        Assert.False((bool?)conn.Data[1]!["headless"]);
+        Assert.Null(conn.Data[2]!["headless"]);
         Assert.Equal("started", (string?)replies[0]["result"]!["structuredContent"]!["outcome"]);
         Assert.Contains("headless must be a boolean", replies[1].ToJsonString());
         Assert.Contains("takes no effort or context", replies[2].ToJsonString());
@@ -317,6 +320,9 @@ public sealed class McpServerTests
     [InlineData("read_agent_usage", """{"x":1}""")]
     [InlineData("launch_agent_session", """{"agent":"claude"}""")]
     [InlineData("end_agent_session", "{}")]
+    [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","force":"yes"}""")]
+    [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","machine":"EXAMPLE-HOST-2"}""")]
+    [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","grant":"x"}""")]
     [InlineData("end_agent_session", """{"session_id":"0123456789abcdef"}""")]
     [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","request":"not-a-uuid"}""")]
     [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111 "}""")]
@@ -563,7 +569,7 @@ public sealed class McpServerTests
             return Names(JsonNode.Parse((await receive.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!);
         }
         Assert.Empty(await Listed());
-        await using (Serve()) { Assert.Equal(["send_to_agent_session"], await Listed()); }
+        await using (Serve()) { Assert.Equal(["send_to_agent_session", "read_machine_load"], await Listed()); }
         await using (Serve())
         {
             for (var i = 0; i < 100 && tokens.Count < 2; i++) { await Task.Delay(50); await Listed(); }

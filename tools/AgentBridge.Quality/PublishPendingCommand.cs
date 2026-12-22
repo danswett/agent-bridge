@@ -10,8 +10,10 @@ static class PublishPendingCommand
     const string Usage = "  publish-pending --repository OWNER/REPO [--workflow ci.yml] [--version-prefix 0.1.] [--wait-minutes 0] [--release-train true|false]\n";
     // The longest a run woken by CI may stay to see the 15-minute window open (the spacing itself, plus a minute).
     const int MaxWaitMinutes = 16;
-    // The release train's cadence (validation-rings design §3.10): the release dispatch of main's head once the newest release is this old.
+    // The release train's cadence (validation-rings design §3.10): the release dispatch of main's newest green commit once the newest release is this old.
     internal static readonly TimeSpan TrainInterval = TimeSpan.FromHours(4);
+    // How far behind main's head the train may reach for a green commit (Eng R3, Dec 17).
+    static readonly TimeSpan MaxBehind = TimeSpan.FromHours(8);
     [QualityCommand("publish-pending", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) =>
         Run(args, output, Execute, () => DateTimeOffset.Now, Thread.Sleep);
@@ -151,12 +153,15 @@ static class PublishPendingCommand
         return $"re-ran run {number}'s publish job for v{version}";
     }
 
-    // With AB_CI_RELEASE_TRAIN on, the release dispatch of main's head (release=train, use_ab_ci: on the release pool) once the newest release is TrainInterval
-    // old, when that head would pass the plan job's guard: its R0 (the workflow's push run) and R1 (Full <sha>) green, the latest
-    // finished daily ring not red, the head not the latest release, and no release run going. The guard checks all of it again,
-    // so this only spares a refused run. One train per head: one whose plan passed the guard and then failed waits for main's next
-    // head, or Quality. One the guard refused (main moved between this check and the dispatch, which can only name main) may go
-    // again, at most once an hour, so a head is never shut out by another head's refusal.
+    // With AB_CI_RELEASE_TRAIN on, the release dispatch (release=train, use_ab_ci: on the release pool) of the newest commit on main's
+    // first-parent line whose R0 (the workflow's push run) and R1 (Full <sha>) passed, once the newest release is TrainInterval old
+    // (validation-rings design §3.10, Fable plan 6.1; Eng R3's Dec 17 conditions). Main's head itself was green 12% of the time, so a
+    // head-only train rarely left. The walk goes back from the head and stops at the latest release (nothing newer is green), past a
+    // revert (a commit older than a revert may carry what it reverted), or 8 hours behind the head. It also needs the latest finished
+    // daily ring not red, the commit to follow the latest release, and no release run going. The plan job's guard checks the commit's
+    // rings, its place on main and the release again, and publish checks it is still on main's first-parent line with no revert after
+    // it, so this only spares a refused run. One train per commit: one whose plan passed the guard and then failed waits for a newer
+    // green commit, or Quality; one the guard refused may go again, at most once an hour.
     static string Train(string repository, string workflow, Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset now)
     {
         string Call(string[] args, string failure)
@@ -192,39 +197,105 @@ static class PublishPendingCommand
                 return $"release run {Number(run, "id")} ({Text(run, "display_title")}) is still going";
         var head = Call(["api", $"{root}/commits/main", "--jq", ".sha"], "couldn't read main's head").Trim();
         if (!Regex.IsMatch(head, @"\A[0-9a-f]{40}\z")) throw new InvalidOperationException($"main's head is '{head}', not a commit");
-        foreach (var run in dispatched.Where(r => Text(r, "display_title") == $"Release train {head}"))
+        var latest = releases.Select(r => Text(r, "tag_name")).Where(tag => Regex.IsMatch(tag, @"\Av\d+\.\d+\.\d+\z"))
+            .OrderByDescending(tag => Version.Parse(tag[1..])).FirstOrDefault();
+        var released = latest is null ? null : Call(["api", $"{root}/commits/{latest}", "--jq", ".sha"], $"couldn't read {latest}'s commit").Trim();
+        if (released == head) return $"{head} is released already as {latest}";
+        // One page each: 100 commits and 100 push runs cover 8 hours of main many times over.
+        var commits = Read($"{root}/commits?sha={head}&per_page=100",
+            ".[] | {sha, parents: [.parents[].sha], date: .commit.committer.date, subject: (.commit.message | split(\"\\n\")[0])}", "main's commits")
+            .ToDictionary(c => Text(c, "sha"), StringComparer.Ordinal);
+        var r0 = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var run in Read($"{root}/actions/workflows/{workflow}/runs?branch=main&event=push&per_page=100",
+            ".workflow_runs[] | {head_sha, status, conclusion}", "main's R0 runs"))
+            r0.TryAdd(Text(run, "head_sha"), State(run));
+        // R1 is main's pushed FULL run for the commit, or the one this dispatched on train/<sha> for a commit whose pushed run stood down (#9170).
+        var r1 = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var run in Read($"{root}/actions/workflows/full.yml/runs?per_page=100", ".workflow_runs[] | {display_title, head_branch, status, conclusion}", "the Full runs"))
+            if (Text(run, "display_title") is var title && title.StartsWith("Full ", StringComparison.Ordinal) &&
+                Text(run, "head_branch") is var branch && (branch == "main" || branch == "train/" + title[5..]) &&
+                !Equal(Text(run, "conclusion"), "skipped") && !Equal(Text(run, "conclusion"), "cancelled"))
+                r1.TryAdd(title[5..], State(run));
+        var trains = Read($"{root}/git/matching-refs/heads/train/", ".[] | {ref}", "the train refs")
+            .Select(r => Text(r, "ref")["refs/heads/train/".Length..]).ToHashSet(StringComparer.Ordinal);
+        var walked = new HashSet<string>(StringComparer.Ordinal);
+        string? untested = null;
+        string? candidate = null;
+        var behind = 0;
+        var stop = "past the 100 commits read";
+        DateTimeOffset? headAt = null;
+        for (var sha = head; ; behind++)
+        {
+            if (!commits.TryGetValue(sha, out var commit)) break;
+            var at = DateTimeOffset.Parse(Text(commit, "date"), CultureInfo.InvariantCulture);
+            headAt ??= at;
+            if (sha == released) { stop = $"back to {latest}"; break; }
+            if (headAt.Value - at > MaxBehind) { stop = $"back {MaxBehind.TotalHours:N0} hours"; break; }
+            walked.Add(sha);
+            if (Equal(r0.GetValueOrDefault(sha, "none"), "success") && Equal(r1.GetValueOrDefault(sha, "none"), "success")) { candidate = sha; break; }
+            // The newest FAST-green commit with no FULL verdict yet: the train starts FULL for it if nothing qualifies.
+            if (untested is null && Equal(r0.GetValueOrDefault(sha, "none"), "success") && !Equal(r1.GetValueOrDefault(sha, "none"), "failure")
+                && !Equal(r1.GetValueOrDefault(sha, "none"), "timed_out")) untested = sha;
+            if (Text(commit, "subject").StartsWith("Revert ", StringComparison.Ordinal)) { stop = $"back to the revert {sha}"; break; }
+            if (commit.GetProperty("parents").EnumerateArray().FirstOrDefault() is not { ValueKind: JsonValueKind.String } parent) break;
+            sha = parent.GetString()!;
+        }
+        // A train/<sha> ref goes once its FULL run failed, its commit fell off the walk (released, past a revert or 8 hours), or its train
+        // ran; one with FULL still going or green and no train yet stays (Eng R7b's conditions for #9170).
+        foreach (var sha in trains)
+        {
+            var full = r1.GetValueOrDefault(sha, "none");
+            if (walked.Contains(sha) && !Equal(full, "failure") && !Equal(full, "timed_out") &&
+                !dispatched.Any(r => Text(r, "display_title") == $"Release train {sha}" && Equal(Text(r, "status"), "completed")))
+                continue;
+            Call(["api", "-X", "DELETE", $"{root}/git/refs/heads/train/{sha}"], $"deleting train/{sha} failed");
+        }
+        if (candidate is null)
+        {
+            var waits = $"no commit on main's line from its head {head} (R0 {r0.GetValueOrDefault(head, "none")}, R1 {r1.GetValueOrDefault(head, "none")}) {stop} ({behind} commits) has R0 and R1 green; the train waits";
+            // Main's pushed FULL runs stand down for main's newer head, so a busy main gives no commit both rings (no train Dec 19-21).
+            // Start FULL by hand on train/<sha> for the newest FAST-green commit and return; a later check dispatches it once green.
+            if (untested is null) return waits;
+            if (trains.Contains(untested) || r1.ContainsKey(untested))
+                return $"{waits} for FULL on {untested} (R1 {r1.GetValueOrDefault(untested, "requested")})";
+            Call(["api", "-X", "POST", $"{root}/git/refs", "-f", $"ref=refs/heads/train/{untested}", "-f", $"sha={untested}"], $"creating train/{untested} failed");
+            Call(["api", "-X", "POST", $"{root}/actions/workflows/full.yml/dispatches", "-f", $"ref=train/{untested}"], $"dispatching FULL for {untested} failed");
+            return $"{waits}; started FULL (R1) for {untested} on train/{untested}";
+        }
+        foreach (var run in dispatched.Where(r => Text(r, "display_title") == $"Release train {candidate}"))
         {
             var id = Number(run, "id");
             if (now - DateTimeOffset.Parse(Text(run, "created_at"), CultureInfo.InvariantCulture) < TimeSpan.FromHours(1))
-                return $"the train ran for {head} less than an hour ago (run {id}, {Text(run, "conclusion")})";
+                return $"the train ran for {candidate} less than an hour ago (run {id}, {Text(run, "conclusion")})";
             var plan = Read($"{root}/actions/runs/{id}/jobs?filter=latest&per_page=100", ".jobs[] | {name, conclusion}", $"run {id}'s jobs")
                 .FirstOrDefault(j => Text(j, "name") == "plan");
             if (plan.ValueKind != JsonValueKind.Undefined && Equal(Text(plan, "conclusion"), "success"))
-                return $"the train ran for {head} already (run {id}, {Text(run, "conclusion")}); it waits for main's next head";
+                return $"the train ran for {candidate} already (run {id}, {Text(run, "conclusion")}); it waits for a newer green commit";
         }
-        var r0 = Read($"{root}/actions/workflows/{workflow}/runs?head_sha={head}&branch=main&event=push&per_page=1",
-            ".workflow_runs[] | {status, conclusion}", $"{head}'s R0");
-        var r0State = r0.Length == 0 ? "none" : Equal(Text(r0[0], "status"), "completed") ? Text(r0[0], "conclusion") : Text(r0[0], "status");
-        if (!Equal(r0State, "success")) return $"main's head {head}: R0 is {r0State}; the train waits for a head R0 and R1 passed";
-        var r1 = Read($"{root}/actions/workflows/full.yml/runs?branch=main&per_page=100", ".workflow_runs[] | {display_title, status, conclusion}", "the Full runs")
-            .FirstOrDefault(r => Text(r, "display_title") == $"Full {head}" && !Equal(Text(r, "conclusion"), "skipped") && !Equal(Text(r, "conclusion"), "cancelled"));
-        var r1State = r1.ValueKind == JsonValueKind.Undefined ? "none" : Equal(Text(r1, "status"), "completed") ? Text(r1, "conclusion") : Text(r1, "status");
-        if (!Equal(r1State, "success")) return $"main's head {head}: R1 (Full {head}) is {r1State}; the train waits for a head R0 and R1 passed";
         var daily = Read($"{root}/actions/workflows/{workflow}/runs?branch=main&event=schedule&status=completed&per_page=1",
-            ".workflow_runs[] | {conclusion}", "the daily ring");
+            ".workflow_runs[] | {id, conclusion}", "the daily ring");
         if (daily.Length > 0 && Text(daily[0], "conclusion") is var ring && (Equal(ring, "failure") || Equal(ring, "timed_out")))
-            return $"the latest daily whole ring is {ring}; the train waits for it to pass";
-        var latest = releases.Select(r => Text(r, "tag_name")).Where(tag => Regex.IsMatch(tag, @"\Av\d+\.\d+\.\d+\z"))
-            .OrderByDescending(tag => Version.Parse(tag[1..])).FirstOrDefault();
-        if (latest is not null)
         {
-            var released = Call(["api", $"{root}/commits/{latest}", "--jq", ".sha"], $"couldn't read {latest}'s commit").Trim();
-            if (released == head) return $"{head} is released already as {latest}";
+            // The permanent win-arm64 waiver (#2454): a daily ring red only on those legs isn't red (Dec 15: one
+            // app-installer (win-arm64) failure held the train 20 hours). The plan guard reads it the same way.
+            var failed = Equal(ring, "failure")
+                ? Read($"{root}/actions/runs/{Number(daily[0], "id")}/jobs?filter=latest&per_page=100", ".jobs[] | {name, conclusion}", "the daily ring's jobs", true)
+                    .Where(j => Equal(Text(j, "conclusion"), "failure") || Equal(Text(j, "conclusion"), "timed_out")).Select(j => Text(j, "name")).ToList()
+                : [];
+            if (failed.Count == 0 || failed.Any(name => !Arm64Waiver.Waivable.Contains(name, StringComparer.Ordinal)))
+                return $"the latest daily whole ring is {ring}; the train waits for it to pass";
         }
-        Call(["api", "-X", "POST", $"{root}/actions/workflows/{workflow}/dispatches", "-f", "ref=main", "-f", "inputs[release]=train", "-f", "inputs[use_ab_ci]=true"],
-            "dispatching the release train failed");
-        return $"dispatched the release train for main's head {head} (R0 and R1 green; newest release {newest?.Tag ?? "none"})";
+        if (released is not null)
+        {
+            var ancestry = Call(["api", $"{root}/compare/{released}...{candidate}", "--jq", ".status"], $"couldn't compare {candidate} with {latest}'s commit").Trim();
+            if (ancestry != "ahead") return $"{candidate} doesn't follow {latest}'s commit ({ancestry})";
+        }
+        Call(["api", "-X", "POST", $"{root}/actions/workflows/{workflow}/dispatches", "-f", "ref=main", "-f", "inputs[release]=train", "-f", "inputs[use_ab_ci]=true",
+            "-f", $"inputs[commit]={candidate}"], "dispatching the release train failed");
+        return $"dispatched the release train for {candidate}, {behind} commits behind main's head {head} (R0 and R1 green; newest release {newest?.Tag ?? "none"})";
     }
+
+    static string State(JsonElement run) => Equal(Text(run, "status"), "completed") ? Text(run, "conclusion") : Text(run, "status");
 
     static bool Equal(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
     static string Text(JsonElement item, string name) => item.GetProperty(name).GetString() ?? "";

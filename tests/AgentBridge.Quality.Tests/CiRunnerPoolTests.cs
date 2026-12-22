@@ -133,6 +133,60 @@ public class CiRunnerPoolTests
         Assert.EndsWith($"hosted fallback reason: {reason}", result.Summary);
     }
 
+    // Plan's release-in-flight step (product's PR max-parallel, product-complete's pool on a main push) applies the same test as the hold, with the run token: a failed or
+    // unparsable read writes nothing, so product's parallelism is unchanged.
+    [Theory]
+    [InlineData("Release dev a;in_progress;10;10", 0, "true")]
+    [InlineData("Release train a;queued;5", 0, "true")]
+    [InlineData("Release critical a;in_progress;300;20", 0, "true")]
+    [InlineData("21*Release dev a;waiting;30;30", 0, "true")]
+    [InlineData("Release none a;in_progress;2;2", 0, "false")]
+    [InlineData("Release dev a;completed;10;10", 0, "false")]
+    [InlineData("Release dev a;in_progress;240;240", 0, "false")]
+    [InlineData("", 0, "false")]
+    [InlineData("Release dev a;in_progress;10;10", 1, null)]
+    [InlineData("{not json", 0, null)]
+    public async Task Plan_reports_a_release_in_flight_for_a_pull_requests_parallelism(string runs, int fail, string? expected)
+    {
+        var plan = ((YamlSequenceNode)((YamlMappingNode)Jobs()["plan"])["steps"]).Children.Cast<YamlMappingNode>().Single(s => Text(s, "id") == "release-in-flight");
+        Assert.Equal("github.event_name == 'pull_request' || github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_COMPLETE_ON_RELEASE == 'true'", Text(plan, "if"));
+        Assert.Equal("true", Text(plan, "continue-on-error"));
+        Assert.Equal("${{ github.token }}", Text((YamlMappingNode)plan["env"], "GH_TOKEN"));
+        Assert.Equal("${{ steps.release-in-flight.outputs.release }}", Text((YamlMappingNode)((YamlMappingNode)Jobs()["plan"])["outputs"], "release"));
+        var folder = Fixture.ScratchFolder();
+        try
+        {
+            var start = new ProcessStartInfo("pwsh") { RedirectStandardOutput = true, RedirectStandardError = true };
+            start.Environment["GH_TOKEN"] = "run-token";
+            start.Environment["REPO"] = "owner/repo";
+            start.Environment["RELEASES"] = DispatchRuns(runs);
+            start.Environment["RELEASES_FAIL"] = $"{fail}";
+            start.Environment["STEP_SCRIPT"] = Text(plan, "run");
+            start.Environment["GITHUB_OUTPUT"] = Path.Combine(folder, "output");
+            foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command",
+                """
+                $ErrorActionPreference = 'Stop'
+                function gh {
+                  if ("$args" -notmatch '^api repos/owner/repo/actions/workflows/ci\.yml/runs\?event=workflow_dispatch&branch=main&per_page=(\d+)$') { throw "unexpected gh $args" }
+                  $perPage = [int]$Matches[1]
+                  $global:LASTEXITCODE = [int]$env:RELEASES_FAIL
+                  if ($env:RELEASES -and -not $env:RELEASES.StartsWith('{"total_count"')) { $env:RELEASES }
+                  elseif ($env:RELEASES) { $page = $env:RELEASES | ConvertFrom-Json; $page.workflow_runs = @($page.workflow_runs | Select-Object -First $perPage); $page | ConvertTo-Json -Depth 5 }
+                }
+                try { & ([scriptblock]::Create($env:STEP_SCRIPT)) } catch { exit 1 }
+                """ })
+                start.ArgumentList.Add(arg);
+            using var process = Process.Start(start) ?? throw new InvalidOperationException("pwsh did not start.");
+            var output = process.StandardOutput.ReadToEndAsync();
+            var error = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(30000)) { process.Kill(entireProcessTree: true); throw new TimeoutException("Release step test timed out."); }
+            Assert.True((process.ExitCode == 0) == (expected is not null), await output + await error);
+            var written = Path.Combine(folder, "output");
+            Assert.Equal(expected is null ? [] : [$"release={expected}"], File.Exists(written) ? File.ReadAllLines(written) : []);
+        }
+        finally { Fixture.Delete(folder); }
+    }
+
     // The release pool (ab-ci-rel-vmN-*, ab-ci-rel-linux-vmN-*) shares the VMs: its busy runners count against their VM's cap,
     // and its idle ones, with none of the pools' labels, are never admitted. A plan on a release runner is excluded like any.
     [Theory]
@@ -214,11 +268,15 @@ public class CiRunnerPoolTests
     public void Missing_credentials_and_failed_or_skipped_pool_steps_keep_every_shard_hosted()
     {
         var outputs = (YamlMappingNode)Pool()["outputs"];
-        Assert.Equal("${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.shards || '[]' }}", Text(outputs, "shards"));
+        Assert.Equal("${{ steps.runner-pool.outcome == 'success' && !contains(github.event.pull_request.labels.*.name, 'fixes-main') && steps.runner-pool.outputs.shards || '[]' }}", Text(outputs, "shards"));
         var credentials = Step("pool-credentials");
         Assert.StartsWith("vars.AB_CI_SELF_HOSTED == 'true' && ", Text(credentials, "if"), StringComparison.Ordinal);
         Assert.Equal("${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.ubuntu-product || '[]' }}", Text(outputs, "ubuntu-product"));
-        Assert.Equal("${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY != '' }}", Text((YamlMappingNode)credentials["env"], "HAS_POOL_KEY"));
+        Assert.Equal("${{ steps.runner-pool.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_BORROW_PR == 'true' && steps.runner-pool.outputs.borrow || '[]' }}", Text(outputs, "borrow"));
+        Assert.Equal("${{ (secrets.AB_CI_RUNNER_POOL_APP_KEY || secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY) != '' }}", Text((YamlMappingNode)credentials["env"], "HAS_POOL_KEY"));
+        // The pool's own read-only App once the owner sets its key; until then the automation App, as before.
+        Assert.Equal("${{ secrets.AB_CI_RUNNER_POOL_APP_KEY != '' && vars.AB_CI_RUNNER_POOL_APP_ID || '6005029' }}", Text((YamlMappingNode)Step("pool-token")["with"], "app-id"));
+        Assert.Equal("${{ secrets.AB_CI_RUNNER_POOL_APP_KEY || secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}", Text((YamlMappingNode)Step("pool-token")["with"], "private-key"));
         Assert.Equal("steps.pool-credentials.outputs.available == 'true'", Text(Step("pool-token"), "if"));
         Assert.Equal("read", Text((YamlMappingNode)Step("pool-token")["with"], "permission-administration"));
         Assert.Equal("steps.pool-token.outcome == 'success'", Text(Step("runner-pool"), "if"));
@@ -238,11 +296,38 @@ public class CiRunnerPoolTests
     [InlineData("push", "refs/heads/other", "7", true)]
     [InlineData("pull_request", "refs/pull/1/merge", "7", true)]
     [InlineData("schedule", "refs/heads/main", "7", true)]
-    public void Only_a_main_push_with_static_shards_skips_the_hosted_pool_check(string eventName, string gitRef, string shards, bool runs)
+    [InlineData("push", "refs/heads/main", "7,5", true, "true")]
+    [InlineData("push", "refs/heads/main", "7,5", false, "false")]
+    public void Only_a_main_push_with_static_shards_skips_the_hosted_pool_check(string eventName, string gitRef, string shards, bool runs, string? borrow = null)
         => Assert.Equal(runs, MergeRuleTests.IfExpression.Evaluate(Text(Pool(), "if"), new Dictionary<string, string?>
         {
-            ["github.event_name"] = eventName, ["github.ref"] = gitRef, ["vars.AB_CI_MAIN_PUSH_SHARDS"] = shards,
+            ["github.event_name"] = eventName, ["github.ref"] = gitRef, ["vars.AB_CI_MAIN_PUSH_SHARDS"] = shards, ["vars.AB_CI_MAIN_BORROW_PR"] = borrow,
         }));
+
+    // AB_CI_MAIN_BORROW_PR (SRE's C1-C4): a main push borrows idle ab-ci-pr runners, within the per-VM cap, only while no
+    // ab-ci-main runner is idle and only for its static list, never shard 7 (main's cache writer). It admits nothing else,
+    // names what it borrowed in the summary, and a failed read, a pull request or the variable unset borrows nothing.
+    [Theory]
+    [InlineData("push", "true", "1,2,3,4,5,6,7,8,9", false, false, "[5,6,8]")]
+    [InlineData("push", "true", "7,5,1", false, false, "[5,1]")]
+    [InlineData("push", "true", "1,2,3,4,5,6,7,8,9", true, false, "[]")]
+    [InlineData("push", "", "1,2,3,4,5,6,7,8,9", false, false, "[]")]
+    [InlineData("push", "true", "1,2,3,4,5,6,7,8,9", false, true, "[]")]
+    [InlineData("pull_request", "true", "1,2,3,4,5,6,7,8,9", false, false, "[]")]
+    public void A_main_push_borrows_idle_pr_runners_only_while_main_has_none(string eventName, string borrow, string pushShards, bool idleMain, bool fail, string expected)
+    {
+        // vm01: 4 idle ab-ci-pr, 1 busy ab-ci-pr (cap 3 lends 2), plus an unnamed idle ab-ci-pr runner = 3. Main's one runner is busy
+        // (this run's plan) unless idleMain. An idle Linux runner would otherwise admit Ubuntu shards.
+        var runners = Enumerable.Range(1, 4).Select(i => Runner("ab-ci-pr", name: $"ab-ci-vm01-{i}"))
+            .Concat([Runner("ab-ci-pr", busy: true, name: "ab-ci-vm01-5"), Runner("ab-ci-pr", name: "spare"),
+                Runner("ab-ci-main", busy: !idleMain, name: "ab-ci-vm02-1"), Runner("ab-ci-linux", name: "ab-ci-linux-vm03-1")]).ToArray();
+        var pages = JsonSerializer.Serialize(new[] { new { total_count = runners.Length, runners } });
+        var result = RunPool(eventName, pages, fail, new Dictionary<string, string> { ["BORROW"] = borrow, ["PUSH_SHARDS"] = pushShards });
+        Assert.Equal(expected, result.Borrow);
+        if (eventName == "push") { Assert.Equal("[]", result.Shards); Assert.Equal("[]", result.UbuntuProduct); }
+        if (expected == "[]") Assert.Null(result.BorrowSummary);
+        else Assert.Equal($"Borrowed PR runners: main's Windows shards {expected} queue for ab-ci-pr (AB_CI_MAIN_BORROW_PR; no ab-ci-main runner idle)", result.BorrowSummary);
+    }
 
     [Theory]
     [InlineData("success", "success", "true", true)]
@@ -258,6 +343,28 @@ public class CiRunnerPoolTests
             ["needs.plan.outputs.whole-ring"] = "false", ["cancelled"] = pool == "cancelled" ? "true" : "false",
         }));
 
+    // SRE read of #8456: on a main push with static lists runner-pool only decides borrowing, so a failed or timed-out pool
+    // job (borrow '[]') must not skip main's shards; anywhere it routes the shards, its failure still stops product.
+    [Theory]
+    [InlineData("push", "refs/heads/main", "7,5", "failure", true)]
+    [InlineData("push", "refs/heads/main", "7,5", "cancelled", false)]
+    [InlineData("push", "refs/heads/main", "", "failure", false)]
+    [InlineData("push", "refs/heads/other", "7,5", "failure", false)]
+    [InlineData("pull_request", "refs/pull/1/merge", "7,5", "failure", false)]
+    [InlineData("workflow_dispatch", "refs/heads/main", "7,5", "failure", false)]
+    public void A_failed_borrow_check_on_a_static_main_push_still_runs_every_shard(string eventName, string gitRef, string shards, string pool, bool runs)
+    {
+        var product = (YamlMappingNode)Jobs()["product"];
+        Assert.Equal(runs, MergeRuleTests.IfExpression.Evaluate(Text(product, "if"), new Dictionary<string, string?>
+        {
+            ["github.event_name"] = eventName, ["github.ref"] = gitRef, ["vars.AB_CI_MAIN_PUSH_SHARDS"] = shards,
+            ["needs.plan.result"] = "success", ["needs.runner-pool.result"] = pool, ["needs.plan.outputs.product"] = "true",
+            ["needs.plan.outputs.whole-ring"] = "false", ["cancelled"] = pool == "cancelled" ? "true" : "false",
+        }));
+        // A failed pool job's borrow output is '[]', so product routes every shard as with the variable unset.
+        Assert.EndsWith("|| '[]' }}", Text((YamlMappingNode)Pool()["outputs"], "borrow"), StringComparison.Ordinal);
+    }
+
     // #5038 review: the token action keeps the App token in its job for the post-job revoke, so the key and token stay
     // in a job that runs no repository code, holds no GITHUB_TOKEN permission but actions: read (this run's own jobs,
     // already public) and hands on only the shard list.
@@ -266,7 +373,7 @@ public class CiRunnerPoolTests
     {
         var permissions = (YamlMappingNode)Pool()["permissions"];
         Assert.Equal(["actions=read"], permissions.Children.Select(p => $"{p.Key}={p.Value}"));
-        Assert.Equal(["shards", "ubuntu-product"], ((YamlMappingNode)Pool()["outputs"]).Children.Keys.Select(k => k.ToString()));
+        Assert.Equal(["shards", "ubuntu-product", "borrow"], ((YamlMappingNode)Pool()["outputs"]).Children.Keys.Select(k => k.ToString()));
         Assert.All(Steps(), s => Assert.Matches(@"^(actions/create-github-app-token@[0-9a-f]{40})?$", Text(s, "uses")));
         Assert.All(Steps(), s => Assert.DoesNotMatch(@"\./|tools[/\\]|\.ps1|dotnet", Text(s, "run")));
         foreach (var job in Jobs().Children.Where(p => p.Key.ToString() != "runner-pool"))
@@ -274,6 +381,7 @@ public class CiRunnerPoolTests
             var yaml = new StringWriter();
             new YamlStream(new YamlDocument(job.Value)).Save(yaml, assignAnchors: false);
             Assert.DoesNotContain("AB_CI_AUTOMATION_APP_PRIVATE_KEY", yaml.ToString(), StringComparison.Ordinal);
+            Assert.DoesNotContain("AB_CI_RUNNER_POOL_APP_KEY", yaml.ToString(), StringComparison.Ordinal);
             Assert.DoesNotContain("create-github-app-token", yaml.ToString(), StringComparison.Ordinal);
         }
     }
@@ -311,6 +419,25 @@ public class CiRunnerPoolTests
         var save = ((YamlSequenceNode)((YamlMappingNode)Jobs()["product"])["steps"]).Children.Cast<YamlMappingNode>()
             .Single(s => Text(s, "name") == "Save NuGet packages to main's cache");
         Assert.Contains($"\"self-hosted-{first}\"", Text(save, "if"), StringComparison.Ordinal);
+    }
+
+    // SRE's C1: a self-hosted shard on the borrow list never saves, even the writer; hosted, or off the list, it still does.
+    [Theory]
+    [InlineData("self-hosted", "[7]", false)]
+    [InlineData("self-hosted", "[5,6,8]", true)]
+    [InlineData("self-hosted", "", true)]
+    [InlineData("github-hosted", "", true)]
+    [InlineData("github-hosted", "[1]", true)]
+    public void A_borrowed_shard_never_saves_main_cache(string environment, string borrow, bool saves)
+    {
+        var save = ((YamlSequenceNode)((YamlMappingNode)Jobs()["product"])["steps"]).Children.Cast<YamlMappingNode>()
+            .Single(s => Text(s, "name") == "Save NuGet packages to main's cache");
+        Assert.Equal(saves, MergeRuleTests.IfExpression.Evaluate(Text(save, "if").Replace("fromJSON(", "(", StringComparison.Ordinal), new Dictionary<string, string?>
+        {
+            ["github.event_name"] = "push", ["github.ref"] = "refs/heads/main", ["steps.nuget.outputs.cache-hit"] = "",
+            ["runner.environment"] = environment, ["matrix.shard"] = environment == "self-hosted" ? "7" : "1",
+            ["needs.runner-pool.outputs.borrow"] = borrow,
+        }));
     }
 
     // #5532: GitHub lists at most 100 runners per page, so idle capacity past the 100th runner is only on a later
@@ -398,7 +525,7 @@ public class CiRunnerPoolTests
         => Assert.Equal("Runner pool: ab-ci-main=unknown; ab-ci-pr=unknown; hosted fallback reason: runner inventory unavailable",
             RunPool("push", pages, fail).Summary);
 
-    static (string Shards, string Summary, string UbuntuProduct, string LinuxSummary) RunPool(string eventName, string pages, bool fail = false,
+    static (string Shards, string Summary, string UbuntuProduct, string LinuxSummary, string Borrow, string? BorrowSummary) RunPool(string eventName, string pages, bool fail = false,
         IReadOnlyDictionary<string, string>? scenario = null)
     {
         var folder = Fixture.ScratchFolder();
@@ -444,7 +571,7 @@ public class CiRunnerPoolTests
                 & ([scriptblock]::Create($env:POOL_SCRIPT))
                 $values = ConvertFrom-StringData (Get-Content $env:GITHUB_OUTPUT -Raw)
                 $env:MAIN_COUNT = $values.main; $env:PR_COUNT = $values.pr; $env:REASON = $values.reason
-                $env:LINUX_COUNT = $values.linux; $env:UBUNTU_SHARDS = $values.'ubuntu-product'
+                $env:LINUX_COUNT = $values.linux; $env:UBUNTU_SHARDS = $values.'ubuntu-product'; $env:BORROWED = $values.borrow
                 & ([scriptblock]::Create($env:SUMMARY_SCRIPT))
                 """ })
                 start.ArgumentList.Add(arg);
@@ -455,9 +582,11 @@ public class CiRunnerPoolTests
             Assert.True(process.ExitCode == 0, output.Result + error.Result);
             var values = File.ReadAllLines(Path.Combine(folder, "output"))
                 .Select(line => line.Split('=', 2)).ToDictionary(pair => pair[0], pair => pair[1]);
-            var summary = File.ReadAllLines(Path.Combine(folder, "summary"));
+            var lines = File.ReadAllLines(Path.Combine(folder, "summary"));
+            var borrowed = lines.SingleOrDefault(line => line.StartsWith("Borrowed PR runners: ", StringComparison.Ordinal));
+            var summary = lines.Where(line => line != borrowed).ToArray();
             Assert.Equal(2, summary.Length);
-            return (values["shards"], summary[0], values["ubuntu-product"], summary[1]);
+            return (values["shards"], summary[0], values["ubuntu-product"], summary[1], values["borrow"], borrowed);
         }
         finally { Fixture.Delete(folder); }
     }

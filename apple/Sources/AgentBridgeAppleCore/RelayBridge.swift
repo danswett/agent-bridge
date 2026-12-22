@@ -107,6 +107,7 @@ public actor RelayBridge {
         var opening: CheckedContinuation<RelayChannel, any Error>?
         var pending: [Int: CheckedContinuation<BridgeEnvelope, any Error>] = [:]
         var timeouts: [Int: Task<Void, Never>] = [:]
+        var expired = ExpiredRequests()
         var usedIDs = Set<Int>()
         var deadline: Task<Void, Never>?
 
@@ -232,9 +233,12 @@ public actor RelayBridge {
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 channel.pending[request.id] = continuation
-                channel.timeouts[request.id] = Task {
+                channel.timeouts[request.id] = Task { [id = request.id] in
                     do { try await Task.sleep(for: timeout) } catch { return }
-                    closeChannel(key, error: RelayError.timeout)
+                    guard let channel = channels[key], let request = channel.pending.removeValue(forKey: id) else { return }
+                    channel.timeouts.removeValue(forKey: id)
+                    channel.expired.record(id)
+                    request.resume(throwing: RelayError.timeout)
                 }
                 enqueueFrame(channel, kind: .transport, body: encrypted)
                 if Task.isCancelled {
@@ -438,7 +442,8 @@ public actor RelayBridge {
                 let event = envelope.ev != nil && envelope.seq != nil && envelope.re == nil
                 guard response || event else { throw RelayError.invalidMessage }
                 if let id = envelope.re, channel.pending[id] == nil {
-                    throw RelayError.invalidMessage
+                    guard channel.expired.consume(id) else { throw RelayError.invalidMessage }
+                    return
                 }
                 if case .dropped = channel.stream.continuation.yield(envelope) {
                     throw RelayError.overflow

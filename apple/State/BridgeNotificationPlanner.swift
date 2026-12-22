@@ -32,6 +32,15 @@ public enum BridgeNotificationPlanner {
 
         private var waits: [String: [String: DelegateWait]] = [:]
         private(set) var sessions: [String: [String: BridgeSession]] = [:]
+        /// Only the identity of a successfully posted question survives a transient
+        /// disconnect. Live snapshots, action tokens and turn provenance must expire.
+        fileprivate var announced: [String: [String: String]] = [:]
+
+        mutating func didPost(_ notice: BridgeSessionNotice) {
+            guard notice.kind == .question, let question = notice.questionID,
+                  pendingQuestion(sessions[notice.machineID]?[notice.sessionID]) == question else { return }
+            announced[notice.machineID, default: [:]][notice.sessionID] = question
+        }
 
         mutating func plan(machineID: String, machineName: String, after: [BridgeSession], showPreviews: Bool = false,
                            initialSnapshot: Bool = false, capabilities: Set<String> = []) -> BridgeNotificationPlan
@@ -39,21 +48,36 @@ public enum BridgeNotificationPlanner {
             // HostStore retains its old snapshot across a disconnect. Only this
             // cleared-with-history snapshot may establish a wait's provenance.
             let before = Array((sessions[machineID] ?? [:]).values)
-            sessions[machineID] = Dictionary(after.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+            let current = Dictionary(after.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+            sessions[machineID] = current
+            if let posted = announced[machineID] {
+                let remaining = posted.filter { pendingQuestion(current[$0.key]) == $0.value }
+                announced[machineID] = remaining.isEmpty ? nil : remaining
+            }
             return BridgeNotificationPlanner.plan(machineID: machineID, machineName: machineName, before: before, after: after,
                                                   showPreviews: showPreviews, initialSnapshot: initialSnapshot, capabilities: capabilities, history: &self)
         }
 
+        mutating func retainMachines(_ ids: Set<String>) {
+            announced = announced.filter { ids.contains($0.key) }
+        }
+
+        mutating func disconnect(machineID: String) {
+            sessions.removeValue(forKey: machineID)
+            waits.removeValue(forKey: machineID)
+        }
+
         mutating func clear(machineID: String, sessionID: String? = nil) {
             if let sessionID {
+                announced[machineID]?.removeValue(forKey: sessionID)
                 sessions[machineID]?.removeValue(forKey: sessionID)
                 waits[machineID]?.removeValue(forKey: sessionID)
                 if waits[machineID]?.isEmpty == true {
                     waits.removeValue(forKey: machineID)
                 }
             } else {
-                sessions.removeValue(forKey: machineID)
-                waits.removeValue(forKey: machineID)
+                announced.removeValue(forKey: machineID)
+                disconnect(machineID: machineID)
             }
         }
 
@@ -117,7 +141,9 @@ public enum BridgeNotificationPlanner {
                 let question = pendingQuestion(session)
                 let kind: BridgeSessionNotice.Kind
                 let version: String
-                if let question, initialSnapshot || question != pendingQuestion(old) {
+                if let question, initialSnapshot || question != pendingQuestion(old),
+                   history.announced[machineID]?[session.id] != question
+                {
                     kind = .question
                     version = question
                 } else if !initialSnapshot, endings.contains(session.id), isFinished(session), session.response?.isEmpty == false {

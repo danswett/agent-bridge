@@ -51,6 +51,9 @@ public sealed class SecureChannel : IProtocolChannel
     EarlyAnswer? early;
     internal TaskCompletionSource Ready { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal long CreatedAt { get; } = Environment.TickCount64;
+    // The peer's relay connection this channel is with, as presence said when it was made (ChannelHub.Register); a newer one
+    // replaced it in its slot, and an open channel cannot carry anything to the new one (#7826).
+    internal DateTimeOffset? PeerSince { get; set; }
 
     public string PeerId { get; }
     public ulong Id { get; }
