@@ -24,6 +24,7 @@ offered. The relay sees none of it.
 | `sessions.launch` | `launch.options`, `session.launch`. Left out while the machine cannot start sessions: agent-ha-bridge running for the user (as for `sessions.answer`), launching turned off in its config, a host that is elevated or not on the person's desktop, or a platform without it yet. A client then offers no Launch |
 | `launch.trust` | `launch.trust.answer` ([Folder trust](#folder-trust)). Offered with `sessions.launch`, on a channel through the relay only. Whether a question can be answered is its own `answerable` |
 | `launch.options.notice` | The host announces each change to what `launch.options` answers ([Change notice](#change-notice)) |
+| `launch.brief` | `brief.preview` and `session.launch`'s `launchBrief` ([Launch brief](#launch-brief)). Offered with `sessions.launch` |
 
 A host with `sessions.launch` and no approved workspace still offers it, so a client can say
 how to approve one.
@@ -129,6 +130,7 @@ Request `data`:
 | `prompt` | The opening prompt, at most **16 KiB** of UTF-8. Optional, except for an agent with `needsPrompt` |
 | `oneShot` | Optional boolean, default off. `true` requires explicit `agent: "copilot"`, a non-empty flattened prompt and a new session (no `resume` or `transfer`); `fleetName` and configured `extraArgs` are refused before starting a process. A completed turn may never be listed for naming. Runs `-p` with `--no-ask-user` instead of `-i`, so the CLI exits after its turn. Send only when that agent advertises `oneShot: true`. This launch mode is separate from the roster's `sessionRole` and grants no ending authority |
 | `displayRole` | Optional explicit launcher claim: `lead`, `builder`, `reviewer` or `helper`, only on a new session (not resume/transfer). Also accepted by native `fleet.launch` grant input. Required whenever `claim` is present; without a `claim` it stays optional. This opts into relay-visible display metadata when fleet sharing is on. Same-session resume/restore keeps agreeing host-recorded metadata; no successor inherits it. Unknown/legacy sessions stay unknown. Separate from `sessionRole`, `role` and `coordinatorRole`: never grants lifecycle, routing, holder or launch authority |
+| `launchBrief` | Optional, a PERSON's new session only (not `resume`, `transfer` or `oneShot`): `{ role, provider, shownDigest }`, all three required ([Launch brief](#launch-brief)). The host composes the opening prompt itself; anything else that takes a launch refuses it |
 | `attachments` | Optional, for an agent with `attachments`: files the same device sent with `attachment.start` and `attachment.chunk` first, at most 10, as for a reply ([Attachments](v1-sessions.md#attachments)) |
 | `claim` | Optional opaque string, 1-200 characters without control characters, and only with a known `displayRole`: a `claim` without one is `refused` (`claim requires displayRole`; native grant input refuses it as `bad-argument`) before anything starts. Accepted by local agent and native grant launches (`--claim` with `--display-role`) and stored on the principal-scoped request record. Records stored before this rule keep their claim without a role. No claim reservation, uniqueness or authority is implemented yet |
 | `headless` | Optional boolean (headless launch, [inbox-contract.md](inbox-contract.md) §6 and [session-adoption.md](../design/session-adoption.md) section 4). Unset on an agent's ungranted fleet launch, the host starts it headless whenever it could take `true` and its headless launch store has room, and typed otherwise, logging why (owner, Dec 15; [fleet-grants-cli.md](../design/fleet-grants-cli.md)). An `effort` or `context` the request names keeps it typed; the host's own defaults are not applied to a headless start, and a fixed log line says so. Another launch can still fill the store between that check and the start, so the start can then be refused; unset on any other launch, and `false`, is typed. `true` starts the session under a keeper over ACP, its input inbox-owned from the start and its first prompt sent through the inbox, never typed. Only for an explicit new `copilot` session: refused with `resume`, `transfer`, `oneShot` or attachments. Refused unless its permissions are `allowAll` (#8539): a headless session cannot answer a permission prompt yet (only its forms are answered), so an `ask` session would wait on its first prompt for good; an agent's launch that leaves `headless` unset and asks starts typed instead. A headless request never starts a console; the host admits it only while the person-set `agents.headless.copilot` is on, and refuses it naming that setting while it is off. `launch.options` says `headless` while a launch would be admitted, including room in the headless launch store; without it the Windows app and phone hide their Headless box. Like a console session, the session gets its own agent credential (`read` scope, in the keeper's environment only, which Copilot and its MCP server inherit): issued before the keeper starts under a provisional id with 120 s to commit, bound to the keeper's process, answering nothing until the keeper names its session, then named once (only once bound to the keeper); revoked if the keeper names another session or exits (its process gone, named or not), or if its session is named but never seen registering, and an unnamed one is dropped when the host restarts. None is issued unless `agents.enabled` is on. |
@@ -249,6 +251,22 @@ one under it. Only when that cannot be told is a session started after the launc
 then only if no other Codex launch could claim it; no session is ever bound to two launches.
 While a launch's agent runs, the session it was started on is not resumable: it is left out of
 `resumable`, and a resume of it is `refused`, even after its launch has answered.
+
+## Launch brief
+
+With `launch.brief`, a launch form can start a fleet session with this host's shared launch brief
+([shared-launch-brief.md](../design/shared-launch-brief.md)). The client holds no brief text of its own.
+
+`brief.preview` request `data` is `{ "role": "builder", "provider": "github" }`, both required (no
+provider default); the result is `{ "text", "digest" }`, the standing text the form shows and its
+`sha256:` digest. A role or provider the host's pack does not have fails the request.
+
+The form then sends `session.launch` with `prompt` as the assignment and `launchBrief`
+`{ role, provider, shownDigest }`, `shownDigest` being the preview's `digest`. The host composes the
+brief and assignment from its own pack, as a fleet launch does, and records `{role, provider, digest}`
+on the ledger row. A `shownDigest` that is no longer this host's digest is `refused` with
+`brief preview is stale; reopen the form`, and nothing starts. The client's digest is never authority:
+it only proves the person saw the text that is sent.
 
 ## Folder trust
 

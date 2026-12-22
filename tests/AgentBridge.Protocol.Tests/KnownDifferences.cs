@@ -54,5 +54,9 @@ public static class KnownDifferences
         .. Constraints.Select(v => new KnownDifference($"AnswerRequest/{v}", 766, "pwa", "check",
             "Answers.Check refuses it: outside the field's constraints",
             "checkAnswer takes it: it does not check constraints yet")),
+        // #8476 (T5c): the PWA's Launch form does not carry a launch brief yet.
+        .. new[] { "without-its-shown-digest", "without-a-provider", "on-a-resume", "on-a-one-shot" }.Select(v => new KnownDifference($"LaunchRequest/a-launch-brief-{v}", 8476, "pwa", "check",
+            "LaunchProtocol.Check refuses the brief", "checkLaunch ignores launchBrief until T5c")),
+        new("LaunchRequest/a-form-launch-with-a-previewed-brief", 8476, "pwa", "build", "sends the brief", "drops launchBrief until T5c"),
     ];
 }
