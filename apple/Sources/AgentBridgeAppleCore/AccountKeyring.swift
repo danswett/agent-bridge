@@ -338,7 +338,8 @@ public actor AccountKeyring {
         if let error = wrap.error, error != "not-found" { return false }
         if wrap.error == nil, let body = wrap.body, body.count == AccountKey.wrapSize,
            let commitment = BridgeBase64URL.decode(manifest.commitment),
-           (try? AccountKey.unwrap(device: device, context: wrapContext(manifest, id: me, point: device.publicKey, hash: hash), sealed: body, expectedCommitment: commitment)) != nil {
+           (try? AccountKey.unwrap(device: device, context: wrapContext(manifest, id: me, point: device.publicKey, hash: hash), sealed: body, expectedCommitment: commitment)) != nil
+        {
             return true
         }
         do {
