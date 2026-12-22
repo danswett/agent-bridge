@@ -249,6 +249,52 @@ test('turned off during its first manifest read, a start publishes nothing and k
   assert.deepEqual([...kv.keys()], ['order-roam.floors.12345'], 'no key is kept');
   assert.deepEqual(Object.keys(kv.get('order-roam.floors.12345')), ['stop'], 'only the stop mark stays');
 });
+// #8195 review (r5021618507): a first create's manifest may commit once sent, so turning it off
+// while that PUT awaits its reply still lets the create keep its key and publish its own wrap
+// before the stop forgets the key; switched on again, it reads the key back through that wrap.
+test('turned off during its first manifest write, a start still wraps the key to this device', async () => {
+  if (!globalThis.navigator?.locks) {
+    const tails = new Map();
+    const request = (name, fn) => { const run = (tails.get(name) ?? Promise.resolve()).then(() => fn()); tails.set(name, run.catch(() => {})); return run; };
+    Object.defineProperty(globalThis.navigator, 'locks', { value: { request }, configurable: true });
+  }
+  const rows = new Map();
+  let reached, open;
+  const arrived = new Promise((r) => { reached = r; }), held = new Promise((r) => { open = r; });
+  const records = {
+    async get(kind, id) {
+      const r = rows.get(`${kind}/${id}`);
+      return r ? { error: null, version: r.version, body: r.body.slice() } : { error: 'not-found', version: 0, body: null };
+    },
+    async put(kind, id, expected, body) {
+      if (kind === 'manifest' && expected === 0) { reached(); await held; }
+      const version = rows.get(`${kind}/${id}`)?.version ?? 0;
+      if (version !== expected) { return { error: 'conflict', version, body: null }; }
+      rows.set(`${kind}/${id}`, { version: version + 1, body: body.slice() });
+      return { error: null, version: version + 1, body: null };
+    },
+  };
+  const kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+  const pub = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey));
+  const deviceId = [...new Uint8Array(await crypto.subtle.digest('SHA-256', pub)).subarray(0, 16)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const kv = new Map();
+  const storage = new MemoryStorage();
+  storage.setItem('agent-bridge.order-roam:"alice"', 'on');
+  const roaming = new OrderRoaming({
+    order: new SessionOrder({ storage: new MemoryStorage(), account: 'alice' }), storage, timers: timers(),
+    kv: { get: async (k) => kv.get(k), put: async (k, v) => { kv.set(k, v); }, delete: async (k) => { kv.delete(k); } },
+  });
+  const started = roaming.connected({ records, identity: { deviceId, key: { privateKey: kp.privateKey, public: pub } }, account: '12345' });
+  await arrived;
+  const off = roaming.setEnabled(false);
+  open();
+  await Promise.all([started, off]);
+  assert.ok(rows.has(`keywrap/${deviceId}`), 'its own wrap is published');
+  assert.equal(kv.get('order-roam.keyring.12345'), undefined, 'the stop still forgets the key');
+  await roaming.setEnabled(true);
+  assert.equal(roaming.state, 'synced', 'switched on again, it reads the key through its own wrap');
+});
+
 // #8195 review: the relay's account for this local one outlives a reload, so offline it is still forgotten.
 test('after a reload while disconnected, turning it off or signing out forgets the relay account\'s key and floors', async () => {
   const storage = new MemoryStorage();
