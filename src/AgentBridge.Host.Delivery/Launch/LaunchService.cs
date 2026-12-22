@@ -1164,8 +1164,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (request.Headless is null && worker && !fleet && peer.StartsWith("agent:", StringComparison.Ordinal))
             {
                 if (TypedByDefault(plan, request) is { } why) { log($"launch {Short(key)}: typed, not headless by default: {why}"); }
-                // Owner P1 (#8288 headless parity): the keeper's runtime applies the settled effort and context, asked for or the host's
-                // defaults, as a console launch does; neither keeps the launch typed any more.
+                // Owner P1 (#8288 headless parity): an effort or context the request asks for no longer keeps the launch typed; the
+                // keeper's runtime applies it (HeadlessAsync forwards only fields the request set, never the host's defaults).
                 else { request = request with { Headless = true }; }
             }
             // An agent's resume (owner, Dec 15) is still held to an approved workspace the person has not excluded, now and at dispatch.
