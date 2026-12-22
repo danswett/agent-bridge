@@ -11,7 +11,7 @@ namespace AgentBridge.Inbox.Keeper;
 // choice (owner-approved Dec 16) because Codex asks its blocking questions only there and works differently in it. On a Copilot
 // keeper `--mode` is Mode, the ACP mode it sets like effort and context; on a Codex keeper it is Plan, and only `plan` is taken.
 public sealed record KeeperArguments(Guid RequestId, Guid Nonce, string WorkingDirectory, string Permissions, string? Model, string? Resume = null,
-    string? Effort = null, string? Mode = null, string? Context = null, string Agent = KeeperArguments.Copilot, bool Plan = false)
+    string Agent = KeeperArguments.Copilot, bool Plan = false, string? Effort = null, string? Mode = null, string? Context = null)
 {
     public const string Copilot = "copilot", Codex = "codex";
     const string Bad = "keeper:bad-arguments";
@@ -61,7 +61,7 @@ public sealed record KeeperArguments(Guid RequestId, Guid Nonce, string WorkingD
         }
         if (agent == Codex && permissions != AcpPermissions.AllowAll) { throw new ArgumentException(CodexNeedsAllowAll, nameof(args)); }
         if (agent == Codex && resume is not null) { throw new ArgumentException(CodexResumeUnsupported, nameof(args)); }
-        return new(requestId, nonceId, cwd, permissions, model, resume, effort, agent == Codex ? null : mode, context, agent ?? Copilot, agent == Codex && mode is not null);
+        return new(requestId, nonceId, cwd, permissions, model, resume, agent ?? Copilot, agent == Codex && mode is not null, effort, agent == Codex ? null : mode, context);
     }
 }
 
