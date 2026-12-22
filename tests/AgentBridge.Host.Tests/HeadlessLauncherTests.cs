@@ -786,6 +786,33 @@ public sealed class HeadlessLauncherTests : IDisposable
         await given;
     }
 
+    // #8697 thread: a pending refresh of a keeper with no process identity has no process to wait for, so an update is not taken while its
+    // channel is open (the given-back bulk resume would start its session beside the old keeper); it is taken once that channel has closed.
+    [Fact]
+    public async Task An_update_waits_while_a_pending_refreshs_keeper_without_an_identity_is_connected()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open(alive: _ => true);
+        var key = Guid.NewGuid();
+        var launching = headless.LaunchAsync(Start(key), CancellationToken.None);
+        var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
+        Assert.Null(headless.Launch()!.Register(key, nonce, "legacy"));
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, "legacy", session));
+        headless.Committed(key, session);
+        await launching;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel, "1.0.0");
+        Assert.Null(await headless.RefreshAsync("1.0.1", (_, _) => Task.CompletedTask, CancellationToken.None));
+        Assert.True(Store()!.Launch(key)!.Suspended);
+
+        Assert.Null(await headless.SuspendForUpdateAsync());
+        channel.Closing.SetResult();
+        var suspension = (await headless.SuspendForUpdateAsync())!;
+        Assert.True(suspension.Complete);
+        Assert.Empty(suspension.Ended);
+    }
+
     // Convert to headless: a typed session whose console exited is adopted as a launch born suspended, inbox-owned, with its spawn settings
     // kept, and resumed as an update's is. A second adoption of the session is refused and keeps nothing.
     [Fact]
