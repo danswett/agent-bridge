@@ -153,13 +153,29 @@ public static class SendCommands
     {
         // Past the host's own bound on a send (AgentLiteSender.StageFor + ForgetFor, within AttachTimeout), no operation can still read one.
         internal static readonly TimeSpan ReapAfter = TimeSpan.FromHours(1);
+        const string Prefix = "agent-bridge-send-";
+
+        // Bounded: a few leftovers per send, never a link (whose target is not this send's), and never one a host may still read.
+        static void Reap(string parent, DateTime now)
+        {
+            try
+            {
+                foreach (var old in new DirectoryInfo(parent).EnumerateDirectories(Prefix + "*")
+                    .Where(d => (d.Attributes & FileAttributes.ReparsePoint) == 0 && now - d.LastWriteTimeUtc > ReapAfter).Take(16).ToList())
+                {
+                    try { old.Delete(true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
         readonly byte[] bytes = new UTF8Encoding(false).GetBytes(whole);
         public long Bytes => bytes.Length;
         public string? Folder { get; private set; }
 
         public string Stage()
         {
-            Folder = Path.Combine(parent, "agent-bridge-send-" + Guid.NewGuid().ToString("N"));
+            Reap(parent, DateTime.UtcNow);
+            Folder = Path.Combine(parent, Prefix + Guid.NewGuid().ToString("N"));
             var path = Path.Combine(PrivateFolder.Ensure(Folder, $"the folder for {LongMessage.Name}", "nothing is sent"), LongMessage.Name);
             PrivateFolder.WriteNew(path, bytes);
             return path;
@@ -204,15 +220,13 @@ public static class SendCommands
             error.WriteLine($"send: refused; textTooLong: text is over {AttachmentLimits.DirectBytes} bytes as UTF-8, the most {LongMessage.Name} can carry");
             return (new("refused", "textTooLong", "", NothingSent: true), 1);
         }
-        // The host reads the file while it sends (put in its store, or sealed and fetched by the target host), so it can go once the send returns.
-        // A retry of the same request writes the same bytes, so the host names the same attachment again.
+        // The host reads the file while it sends (put in its store, or sealed and fetched by the target host), so it can go once the host answers;
+        // an unconfirmed send keeps it (HjPmq). A retry of the same request writes the same bytes, so the host names the same attachment again.
         var spill = new Spill(whole, spillParent ?? Path.GetTempPath());
-        try
-        {
-            return await SendTextAsync(input, root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay, ct, retryBusy,
-                longMessages, spill);
-        }
-        finally { await spill.RemoveAsync(error); }
+        var result = await SendTextAsync(input, root, profile, token, exchange, error, lookupRetryDelay, busyRetryDelay, ct, retryBusy,
+            longMessages, spill);
+        if (result.Reply.Outcome != "unconfirmed") { await spill.RemoveAsync(error); }
+        return result;
     }
 
     static async Task<(LiteSendReply Reply, int Exit)> SendTextAsync(Input input, string root, string profile,
