@@ -206,13 +206,13 @@ public static class AccountsCommands
         // AgentBridge/agent-token/<name> is this Windows user's, shared by every profile: each profile's config is locked, in one order
         // so two removes never wait on each other, and the value is deleted only when no other profile lists or uses the name.
         var self = Path.GetFullPath(Path.GetDirectoryName(path)!);
-        var others = profileRoot is null || !Directory.Exists(profileRoot) ? [] : Directory.EnumerateDirectories(profileRoot)
+        var locked = profileRoot is null || !Directory.Exists(profileRoot) ? [] : Directory.EnumerateDirectories(profileRoot)
             .Where(d => AgentBridge.Transport.ProfileFolders.IsValidProfile(Path.GetFileName(d)) && File.Exists(Path.Combine(d, HostSettings.FileName))
                 && !string.Equals(Path.GetFullPath(d), self, StringComparison.OrdinalIgnoreCase)).ToList();
         var held = new List<FileStream>();
         try
         {
-            foreach (var f in others.Append(self).Order(StringComparer.OrdinalIgnoreCase)) { held.Add(HostConfigFile.Lock(f)); }
+            foreach (var f in locked.Append(self).Order(StringComparer.OrdinalIgnoreCase)) { held.Add(HostConfigFile.Lock(f)); }
             var root = ConfigCommands.Read(path);
             var launch = root["launch"] as JsonObject;
             var users = (launch?["agents"] as JsonObject)?.Where(a => Same(Text((a.Value as JsonObject)?["account"], "name"), name)).Select(a => a.Key).ToList() ?? [];
@@ -221,6 +221,7 @@ public static class AccountsCommands
                 error.WriteLine($"Token '{name}' is in use by {string.Join(", ", users)}; first run agent-bridge-host accounts use <agent> login|default. Nothing changed.");
                 return 1;
             }
+            var others = OtherProfiles(profileRoot, self, name, Same);
             var listed = 0;
             if (launch?["tokens"] is JsonArray tokens)
             {
@@ -230,10 +231,10 @@ public static class AccountsCommands
                 }
             }
             if (listed > 0 && !ConfigCommands.Save(path, root, error)) { return 1; }
-            if (others.Where(f => Names(f, name)).Select(Path.GetFileName).ToList() is { Count: > 0 } keptFor)
+            if (others.Count > 0)
             {
-                if (listed == 0) { error.WriteLine($"No token is named '{name}' in this profile."); return 1; }
-                output.WriteLine($"Removed token '{name}' from this profile; its value stays in Credential Manager for profile {string.Join(", ", keptFor)}. Restart agent-bridge-host serve to apply it.");
+                if (listed == 0) { error.WriteLine($"Token '{name}' is not listed in this profile; still used by profile {string.Join(", ", others)}."); return 1; }
+                output.WriteLine($"Removed token '{name}' from this profile; its saved value stays, still used by profile {string.Join(", ", others)}. Restart agent-bridge-host serve to apply it.");
                 return 0;
             }
             bool deleted;
@@ -250,16 +251,53 @@ public static class AccountsCommands
         return 0;
     }
 
-    // Whether a profile's config lists or uses this name; one that cannot be read is taken to, so its token is kept.
-    static bool Names(string folder, string name)
+    // The profiles beside this one that list or launch with the token; one whose settings cannot be read is counted as using it.
+    static List<string> OtherProfiles(string? root, string folder, string name, Func<string?, string, bool> same)
     {
-        try
+        if (root is null || !Directory.Exists(root)) { return []; }
+        var found = new List<string>();
+        foreach (var other in Directory.EnumerateDirectories(root).Order(StringComparer.OrdinalIgnoreCase))
         {
-            var launch = ConfigCommands.Read(Path.Combine(folder, HostSettings.FileName))["launch"] as JsonObject;
-            return (launch?["tokens"] as JsonArray)?.Any(t => Same(Text(t, "name"), name)) == true
-                || (launch?["agents"] as JsonObject)?.Any(a => Same(Text((a.Value as JsonObject)?["account"], "name"), name)) == true;
+            var profile = Path.GetFileName(other);
+            var config = Path.Combine(other, HostSettings.FileName);
+            if (!AgentBridge.Transport.ProfileFolders.IsValidProfile(profile) || string.Equals(Path.GetFullPath(other), folder, StringComparison.OrdinalIgnoreCase)) { continue; }
+            bool? uses;
+            // Only a config.json the folder plainly lacks is no use. Any failure, not only a JsonException (a duplicate name is an
+            // ArgumentException, thrown when its object is first read), or a shape serve does not read, leaves its use unknown.
+            // A link (symlink or other reparse point) is not the plain file serve reads, so its use is unknown too.
+            try { uses = !Directory.EnumerateFileSystemEntries(other, HostSettings.FileName).Any() ? false
+                    : File.Exists(config) && !File.GetAttributes(config).HasFlag(FileAttributes.ReparsePoint) ? Uses(ConfigCommands.Read(config)["launch"], name, same) : null; }
+            catch (Exception e) when (e is not OperationCanceledException) { uses = null; }
+            if (uses is null) { found.Add($"'{profile}' (its config.json could not be read)"); }
+            else if (uses == true) { found.Add($"'{profile}'"); }
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { return true; }
+        return found;
+    }
+
+    // Whether these launch settings list or launch with the token; null when their shape is not the one serve reads.
+    static bool? Uses(JsonNode? node, string name, Func<string?, string, bool> same)
+    {
+        static bool Name(JsonNode? node, out string? text)
+        {
+            text = node is JsonValue v && v.TryGetValue<string>(out var s) ? s.Trim() : null;
+            return text is not null;
+        }
+        if (node is null) { return false; }
+        // A section serve does not read (it turns launching off) is unknown, whichever names it carries (Q2: fail closed).
+        using (var section = System.Text.Json.JsonDocument.Parse(node.ToJsonString())) { if (LaunchConfig.SectionUnread(LaunchConfig.Read(section.RootElement).Problems)) { return null; } }
+        if (node is not JsonObject launch || launch["tokens"] is not (null or JsonArray) || launch["agents"] is not (null or JsonObject)) { return null; }
+        var uses = false;
+        foreach (var token in launch["tokens"] as JsonArray ?? [])
+        {
+            if (token is not JsonObject t || !Name(t["name"], out var listed)) { return null; }
+            uses |= same(listed, name);
+        }
+        foreach (var (_, agent) in launch["agents"] as JsonObject ?? [])
+        {
+            if (agent is not (null or JsonObject) || agent?["account"] is not (null or JsonObject)) { return null; }
+            if (agent?["account"]?["name"] is { } account) { if (!Name(account, out var named)) { return null; } uses |= same(named, name); }
+        }
+        return uses;
     }
 
     static int Use(string path, ICredentialVault? vault, string agent, string choice, TextWriter output, TextWriter error)

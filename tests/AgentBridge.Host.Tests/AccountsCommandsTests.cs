@@ -12,7 +12,8 @@ public sealed class AccountsCommandsTests : IDisposable
 {
     const string Value = "fake-named-pat-not-a-secret";
     const string EnvValue = "fake-env-pat-not-a-secret";
-    readonly string folder = Directory.CreateTempSubdirectory("ab-accounts-").FullName;
+    // A profile folder under a root of its own: a token is the user's, so remove reads the other profiles beside it.
+    readonly string folder = Directory.CreateDirectory(Path.Combine(Directory.CreateTempSubdirectory("ab-accounts-").FullName, "default")).FullName;
     readonly FakeVault vault = new();
     readonly StringWriter output = new();
     readonly StringWriter error = new();
@@ -24,7 +25,7 @@ public sealed class AccountsCommandsTests : IDisposable
     string? profileRoot;
     string profile = "default";
 
-    public void Dispose() => Directory.Delete(folder, true);
+    public void Dispose() => Directory.Delete(Path.GetDirectoryName(folder)!, true);
 
     sealed class FakeVault : ICredentialVault
     {
@@ -44,7 +45,7 @@ public sealed class AccountsCommandsTests : IDisposable
             during?.Invoke();
             return Task.FromResult(expected is { } e && !string.Equals(e, login, StringComparison.OrdinalIgnoreCase)
                 ? LaunchAccount.Refuse($"token '{name}' belongs to {login}, not {e}") : LaunchAccount.Allowed(token));
-        }, output, error, profileRoot, profile);
+        }, output, error, profileRoot ?? Path.GetDirectoryName(folder), profile);
 
     LaunchConfig Launch()
     {
@@ -218,6 +219,86 @@ public sealed class AccountsCommandsTests : IDisposable
         Assert.Equal(1, await Run("remove", "work"));
     }
 
+    // #8449 (#7203 CCR): AgentBridge/agent-token/<name> is one credential for every profile of the user. Removing it
+    // unlinks this profile only, and deletes the value once no other profile lists or launches with it.
+    [Fact]
+    public async Task Remove_keeps_the_value_another_profile_still_uses()
+    {
+        Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
+        var other = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(folder)!, "fleet")).FullName;
+        File.WriteAllText(Path.Combine(other, HostSettings.FileName), """{"launch":{"agents":{"agency":{"account":{"source":"token","name":"Work"}}}}}""");
+
+        Assert.Equal(0, await Run("remove", "work"));
+
+        Assert.Contains("still used by profile 'fleet'", output.ToString());
+        Assert.Empty(Launch().Tokens);
+        Assert.True(vault.Exists("AgentBridge/agent-token/work"));
+        Assert.Equal(1, await Run("remove", "work"));
+        Assert.Contains("not listed in this profile; still used by profile 'fleet'", error.ToString());
+    }
+
+    [Fact]
+    public async Task Remove_deletes_the_value_no_other_profile_uses_and_counts_an_unreadable_one_as_using_it()
+    {
+        Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
+        Assert.Equal(0, await Run("set", "spare", "--agent", "copilot"));
+        var other = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(folder)!, "fleet")).FullName;
+        File.WriteAllText(Path.Combine(other, HostSettings.FileName), """{"launch":{"tokens":[{"name":"spare","agent":"copilot"}]}}""");
+        Assert.Equal(0, await Run("remove", "work"));
+        Assert.False(vault.Exists("AgentBridge/agent-token/work"));
+
+        // A duplicate name is not a JsonException: JsonNode throws ArgumentException for it.
+        File.WriteAllText(Path.Combine(other, HostSettings.FileName), """{"launch":{},"launch":{}}""");
+        Assert.Equal(0, await Run("remove", "spare"));
+        Assert.Contains("'fleet' (its config.json could not be read)", output.ToString());
+        Assert.True(vault.Exists("AgentBridge/agent-token/spare"));
+    }
+
+    // A sibling whose use cannot be known keeps the value: a folder where its config.json would be, a shape serve does not read,
+    // or a duplicate name inside launch (JsonNode throws for it only when that object is read).
+    [Theory]
+    [InlineData(null)]
+    [InlineData("""{"launch":[]}""")]
+    [InlineData("""{"launch":{"tokens":{"name":"work"}}}""")]
+    [InlineData("""{"launch":{"tokens":["work"]}}""")]
+    [InlineData("""{"launch":{"tokens":[{"name":1}]}}""")]
+    [InlineData("""{"launch":{"agents":["agency"]}}""")]
+    [InlineData("""{"launch":{"agents":{"agency":"work"}}}""")]
+    [InlineData("""{"launch":{"agents":{"agency":{"account":"work"}}}}""")]
+    [InlineData("""{"launch":{"tokens":[],"tokens":[]}}""")]
+    // Q2: shapes serve rejects (it turns launching off) are unknown even when the names they carry are another token's.
+    [InlineData("""{"launch":{"tokens":[{"name":"spare","agent":42}]}}""")]
+    [InlineData("""{"launch":{"agents":{"agency":{"account":{"source":"token"}}}}}""")]
+    public async Task Remove_keeps_the_value_while_a_sibling_profile_use_cannot_be_known(string? json)
+    {
+        Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
+        var other = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(folder)!, "fleet")).FullName;
+        if (json is null) { Directory.CreateDirectory(Path.Combine(other, HostSettings.FileName)); }
+        else { File.WriteAllText(Path.Combine(other, HostSettings.FileName), json); }
+
+        Assert.Equal(0, await Run("remove", "work"));
+
+        Assert.Contains("'fleet' (its config.json could not be read)", output.ToString());
+        Assert.True(vault.Exists("AgentBridge/agent-token/work"));
+    }
+
+    // Q2: a config.json that is a link is not the plain file serve reads, so its use is unknown.
+    [Fact]
+    public async Task Remove_keeps_the_value_while_a_sibling_config_is_a_link()
+    {
+        Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
+        var other = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(folder)!, "fleet")).FullName;
+        var target = Path.Combine(other, "elsewhere.json");
+        File.WriteAllText(target, """{"launch":{}}""");
+        try { File.CreateSymbolicLink(Path.Combine(other, HostSettings.FileName), target); }
+        catch (Exception e) when (e is UnauthorizedAccessException or IOException) { return; } // links need a privilege this machine may lack
+
+        Assert.Equal(0, await Run("remove", "work"));
+
+        Assert.Contains("'fleet' (its config.json could not be read)", output.ToString());
+        Assert.True(vault.Exists("AgentBridge/agent-token/work"));
+    }
+
     [Fact]
     public async Task List_shows_names_saved_state_and_sources_and_offers_the_user_level_token_only_while_Copilot_still_reads_it()
     {
@@ -290,7 +371,7 @@ public sealed class AccountsCommandsTests : IDisposable
                 File.WriteAllText(other, config);
                 Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
                 Assert.Equal(0, await Run("remove", "work"));
-                Assert.Contains("stays in Credential Manager for profile scratch", output.ToString());
+                Assert.Contains("still used by profile 'scratch'", output.ToString());
                 Assert.True(vault.Exists("AgentBridge/agent-token/work"));
                 Assert.Empty(Launch().Tokens);
                 Assert.Equal(config, File.ReadAllText(other));
