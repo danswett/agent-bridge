@@ -51,6 +51,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     string? haRefused;
     Func<Uri, Action<string, string>, CancellationToken, Task<SignInResult>> signIn = (_, _, _) => Task.FromException<SignInResult>(new InvalidOperationException("no relay in these tests"));
     (SignInResult Account, Uri Relay)? saved;
+    Func<Uri, Uri> relayFor = relay => relay;
     object? rosterStats;
     RelayAccount? credential;
     string? probesFinishing;
@@ -111,6 +112,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             HomeAssistant = () => Volatile.Read(ref haRefused),
             Relay = () => new Uri("https://relay.example/"),
             Credential = () => credential,
+            RelayFor = relay => relayFor(relay),
             RosterStats = () => rosterStats,
             SignIn = (relay, show, ct) => signIn(relay, show, ct),
             SignedIn = (account, relay) => saved = (account, relay),
@@ -160,6 +162,36 @@ public sealed class LocalApiTests : IAsyncLifetime
         typeof(LocalChannel).GetProperty(nameof(LocalChannel.Peer))!.SetValue(local,
             new PipePeer(int.MaxValue, "fixture", false, "host") { Ancestry = ancestry });
         return local;
+    }
+
+    [Theory]
+    [InlineData("app", true)]
+    [InlineData("hostCli", true)]
+    [InlineData("agent", false)]
+    [InlineData("other", false)]
+    [InlineData("credential", false)]
+    [InlineData("remote", false)]
+    public async Task Question_input_reaches_only_the_uncredentialed_person_on_this_machine(string reason, bool shown)
+    {
+        const string secret = "rm -rf C:\\secret-token-6c1";
+        var fixture = new FleetPublisherTests.Source();
+        fixture.Sessions = [fixture.Sessions[0] with { Status = SessionStatus.Waiting,
+            Question = FleetPublisherTests.Ask(QuestionKind.Approval) with { Input = secret } }];
+        var kind = reason switch { "agent" => CallerKind.Agent, "other" => CallerKind.Other, "hostCli" => CallerKind.HostCli, _ => CallerKind.App };
+        var credentials = new AgentCredentials(profile, "machine");
+        var handler = LocalApi.Handler(new SessionService(fixture, new MachineInfo("host-id", "Test host", "windows", "0.1.0")), control,
+            new FixedCallerGuard(new Caller(kind, "fixture")), credentials: credentials);
+        var ancestry = new ProcessAncestry([new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!)], true);
+        await using var local = PriorityChannel(ancestry);
+        if (reason == "credential") { credentials.Accept(local, credentials.Check(credentials.Mint("fixture", "launch", int.MaxValue, Fixture.T0, AgentProtocol.ScopeRead), ancestry).Accepted!); }
+        IProtocolChannel channel = reason == "remote" ? new OtherPriorityChannel() : local;
+        var id = fixture.Sessions[0].Id;
+        foreach (var (op, body) in new (string, object)[] { (Ops.SessionGet, new { id }), (Ops.SessionsList, new { }) })
+        {
+            var sent = JsonSerializer.Serialize(await handler(channel, op, JsonSerializer.SerializeToElement(body)), ProtocolJson.Options);
+            Assert.Contains("private question text", sent);
+            Assert.Equal(shown, sent.Contains("secret-token-6c1", StringComparison.Ordinal));
+        }
     }
 
     [Theory]
@@ -1131,6 +1163,25 @@ public sealed class LocalApiTests : IAsyncLifetime
         while (status.SignIn.State != SignInState.Idle);
         Assert.Equal(RelayState.Connecting, status.Relay.State);
         Assert.Equal(("octo", new Uri("https://relay.example")), (saved!.Value.Account.Login, saved.Value.Relay));
+    }
+
+    [Fact]
+    public async Task A_release_host_signs_in_to_the_one_relay_whatever_the_sign_in_names()
+    {
+        relayFor = relay => HostRelayChoice.ForBuild(relay, release: true)!;
+        Uri? asked = null;
+        signIn = (relay, show, _) => { asked = relay; show("ABCD-1234", "https://github.com/login/device"); return Task.FromResult(new SignInResult("token", "acct-1", "octo")); };
+        var ch = await ConnectAsync();
+        await ch.CallAsync<HostStatus>(HostOps.Subscribe);
+
+        await ch.CallAsync<SignInStatus>(HostOps.SignIn, new { relay = "https://staging.slipgates.example" });
+        HostStatus status;
+        do { status = (await NextAsync(ch)).Data.Deserialize<HostStatus>(ProtocolJson.Options)!; }
+        while (status.SignIn.State != SignInState.Idle);
+        Assert.Equal(HostRelayChoice.Production, asked);
+        Assert.Equal(HostRelayChoice.Production, saved!.Value.Relay);
+        Assert.Equal(HostRelayChoice.Production.ToString(), status.Relay.Url);
+        lock (logged) { Assert.Contains("signed in as octo through relay.slipgates.com", logged); }
     }
 
     [Fact]

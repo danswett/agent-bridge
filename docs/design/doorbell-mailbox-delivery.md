@@ -371,7 +371,9 @@ Two doors, one host operation:
 - MCP: tool `read_inbox` `{ "through": "m122", "page": "<token>", "session": "<id>" }`, listed
   only for an attributed agent principal with the host capability `inbox.read` (same rule as
   `reply_to_agent_session`). The server's attributed session is the named id; `session` is
-  optional and, if given, must equal it.
+  optional and, if given, must equal it. The result carries the page text in both `content` and
+  `structuredContent` (with `page`, `through`, `more`), so a client that shows only one of them
+  never sees a cursor without the messages it is about to commit.
 
 **Who may read (Q2).** Two independent bindings must agree. The named session id (from the
 doorbell or the MCP attribution) says which mailbox. The host then classifies the caller by
@@ -612,7 +614,8 @@ The mailbox retains the offer's sticky revocation fence through reads and replay
 pages until their payload is trimmed; a failed trim retains the fence too.
 
 **Probe before typed delivery (mailbox-default PR2; owner GO Dec 12, 2026, via Chief S52: option A,
-T = 2 minutes, owner words never delayed).** When the setting covers a Copilot session, the mailbox
+T = 2 minutes, owner words never delayed; Claude Code too since #8536).** When the setting covers a
+Copilot or Claude Code session, the mailbox
 is healthy and the session's live incarnation is not a proven reader, an agent or system item at
 the head of its typed lane does not type at once. The host first types one probe line,
 `[ab:inbox n=0 run: agent-bridge-host inbox read --session-id <id>]`, once per incarnation, at a

@@ -35,7 +35,9 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         sent.Writer.TryWrite(record.Clone());
         return Task.CompletedTask;
     }
-    Task<JsonElement> Read() => sent.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    // A hang bound only, never a cadence: the clock is fake, so a loaded runner's thread pool sets the real wait (#8325).
+    static readonly TimeSpan Hang = TimeSpan.FromSeconds(30);
+    Task<JsonElement> Read() => sent.Reader.ReadAsync().AsTask().WaitAsync(Hang);
 
     [Fact]
     public async Task A_state_change_has_its_own_observation_at_the_fixed_publication_deadline()
@@ -527,7 +529,7 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         {
             var next = new Expectation(TimeSpan.FromMilliseconds(milliseconds), new(TaskCreationOptions.RunContinuationsAsynchronously));
             Volatile.Write(ref expected, next);
-            return next.Ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            return next.Ready.Task.WaitAsync(Hang);
         }
         public override DateTimeOffset GetUtcNow() => Time.GetUtcNow();
         public override long GetTimestamp() => Time.GetTimestamp();
