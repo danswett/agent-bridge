@@ -2574,6 +2574,17 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal(0, store.ApnsCount);
     }
 
+    // #2981 review: a fresh credential for the same account is no account change; a request in flight goes through.
+    [Fact]
+    public void Signing_in_again_to_the_same_account_keeps_a_native_request_in_flight()
+    {
+        Start();
+        notifier.BeforeNativeRequest = () => notifier.AccountChanged(Account);
+        Assert.Equal(new PushSubscribeResult(true, 1), SubscribeApns(Phone, "prod", "0102"));
+        notifier.BeforeNativeRequest = () => { notifier.AccountChanged(Account); notifier.AccountChanged(Account); };
+        Assert.Equal(new PushSubscribeResult(true, 2), SubscribeApns(Phone, "dev", "0304"));
+    }
+
     [Fact]
     public async Task Native_registrations_are_replaced_persisted_listed_without_secrets_and_removed_per_target()
     {
