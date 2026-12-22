@@ -18,7 +18,7 @@ public sealed partial class ReviewReaders(Func<Func<long, object>, CancellationT
     public sealed record Reading(string Repository, int Pr, string Head, string Family);
     // Retry: until the new reader is published, a handover to it is not-allowed.
     public static readonly TimeSpan Retry = TimeSpan.FromSeconds(15), HandoverWindow = TimeSpan.FromMinutes(10),
-        Renewal = TimeSpan.FromMinutes(5), Longest = TimeSpan.FromHours(3);
+        Renewal = TimeSpan.FromMinutes(5), Longest = TimeSpan.FromHours(3), Lease = TimeSpan.FromMinutes(15);
     // Readers this host runs at once; a hint beyond it releases its claim and launches nothing.
     public const int MaxReaders = 8;
     readonly TimeProvider clock = time ?? TimeProvider.System;
@@ -85,6 +85,15 @@ public sealed partial class ReviewReaders(Func<Func<long, object>, CancellationT
         }
         // Whether the claim may still be the coordinator's: if so, every way out releases it, cancellation included.
         var held = true;
+        // The coordinator claimed just before this; a handover keeps that lease. The reader's three hours run from here too.
+        var leaseEnd = clock.GetUtcNow() + Lease;
+        var end = clock.GetUtcNow() + Longest;
+        void Hand(string reader)
+        {
+            held = false;
+            readings[reader] = new(repository, pr, head, family);
+            log?.Invoke($"review readers: {what} handed to session {reader[..Math.Min(8, reader.Length)]}");
+        }
         try
         {
             string? reader = null;
@@ -98,37 +107,61 @@ public sealed partial class ReviewReaders(Func<Func<long, object>, CancellationT
             }
             if (reader is null) { return; }
             var until = clock.GetUtcNow() + HandoverWindow;
-            // A handover is taken once, so after an unanswered attempt `stale` may mean it landed; the first renewal decides.
+            // A handover is taken once, so after an unanswered attempt `stale` or `not-allowed` may mean it landed; the reader settles it.
             var unanswered = false;
+            var owned = false;
             string? error;
             while ((error = await Send("review-handover", coordinator, reader)) is not null && !(error == "stale" && unanswered))
             {
-                if (error is not ("not-allowed" or "unavailable") || clock.GetUtcNow() + Retry >= until || !running(reader))
+                if (unanswered && error == "not-allowed" && await Send("review-claim", reader) is null) { owned = true; break; }
+                unanswered |= error is "unavailable" or "unknown";
+                if (error is not ("not-allowed" or "unavailable" or "busy" or "unknown") || clock.GetUtcNow() + Retry >= until || !running(reader))
                 {
+                    // Out of retries with a handover that may have landed unanswered: the reader's own claim settles it before any release.
+                    // A probe that is itself unanswered is retried within the coordinator's lease; only a definite answer releases.
+                    if (unanswered && running(reader))
+                    {
+                        var probe = await Send("review-claim", reader);
+                        while (probe is "unavailable" or "busy" or "unknown" && clock.GetUtcNow() + Retry < leaseEnd && running(reader))
+                        {
+                            await Task.Delay(Retry, clock, ct);
+                            probe = await Send("review-claim", reader);
+                        }
+                        if (probe is null) { owned = true; break; }
+                        error = probe;
+                    }
                     log?.Invoke($"review readers: {what} not handed over ({error}); its claim is released");
                     return;
                 }
-                unanswered |= error == "unavailable";
                 await Task.Delay(Retry, clock, ct);
             }
-            // Handover keeps the coordinator's lease, so the reader renews at once rather than five minutes on.
-            var renewal = await Send("review-claim", reader);
-            while (error is not null && renewal == "unavailable" && clock.GetUtcNow() + Retry < until && running(reader))
-            {
-                await Task.Delay(Retry, clock, ct);
-                renewal = await Send("review-claim", reader);
-            }
-            if (error is not null && renewal is not null)
-            {
-                log?.Invoke($"review readers: {what} not handed over ({renewal}); its claim is released");
-                return;
-            }
-            held = false;
-            readings[reader] = new(repository, pr, head, family);
-            log?.Invoke($"review readers: {what} handed to session {reader[..Math.Min(8, reader.Length)]}");
+            var landed = error is null || owned;
             try
             {
-                for (var end = clock.GetUtcNow() + Longest; renewal is null or "unavailable";)
+                if (landed) { Hand(reader); }
+                // Handover keeps the coordinator's lease, so the reader renews at once rather than five minutes on, and retries promptly
+                // within that lease (or, while the handover is unsettled, within the handover window).
+                string? renewal = null;
+                if (!owned)
+                {
+                    var bound = landed ? leaseEnd : until;
+                    renewal = await Send("review-claim", reader);
+                    while (Recoverable(renewal) && clock.GetUtcNow() + Retry < bound && running(reader))
+                    {
+                        await Task.Delay(Retry, clock, ct);
+                        renewal = await Send("review-claim", reader);
+                    }
+                    if (!landed)
+                    {
+                        if (renewal is not null)
+                        {
+                            log?.Invoke($"review readers: {what} not handed over ({renewal}); its claim is released");
+                            return;
+                        }
+                        Hand(reader);
+                    }
+                }
+                for (; renewal is null || Recoverable(renewal);)
                 {
                     await Task.Delay(Renewal, clock, ct);
                     if (clock.GetUtcNow() >= end || !running(reader)) { break; }
@@ -153,6 +186,9 @@ public sealed partial class ReviewReaders(Func<Func<long, object>, CancellationT
             }
         }
     }
+
+    // Passing refusals: unanswered, contended, possibly committed, or a reader briefly unpublished. final, held and the rest end it.
+    static bool Recoverable(string? error) => error is "unavailable" or "busy" or "unknown" or "not-allowed";
 
     bool Reserve()
     {
@@ -182,8 +218,7 @@ public sealed partial class ReviewReaders(Func<Func<long, object>, CancellationT
         + "(or --verdict \"NOT CLEAN\") --summary-file <file>, where the file holds at most 4 KB of findings with no source text and no "
         + "secrets. Then end your turn; this session ends once it is idle.";
 
-    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$")]
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}\z")]
     internal static partial Regex Repository();
-    [GeneratedRegex("^[0-9a-f]{40}$")]
-    internal static partial Regex Head();
-}
+    [GeneratedRegex(@"^[0-9a-f]{40}\z")]
+    internal static partial Regex Head();}

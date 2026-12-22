@@ -16,18 +16,16 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
 {
     internal const string FenceRow = "F";
 
-    // Refuse any decision that writes rows while this fence's own F says killed: set for the review-record table, whose kill state is
-    // the seat fence's, mirrored onto F (MirrorKillAsync). The seat store leaves it off and decides kills itself.
+    // Review records only: refuse row writes while this F (the seat fence's kill, mirrored by MirrorAuthorityAsync) says killed.
     internal bool RefuseKilled { get; init; }
 
     // F at the time of the read: its generation, kill state, the highest kill epoch applied from each host device (kill epochs
     // are host-local, so they are compared only within one host), ETag (null before the first write) and SeenAt, the latest store
     // time any committed transaction decided at. Time never runs backwards past it, so a lease seen expired by a committed
     // decision stays expired even if a later store response carries an earlier time.
-    // KillVersion counts every kill and unkill (seat fence), so a mirror of the kill state on another table (review records) takes only
-    // newer states and never goes back to an older one.
+    // AuthorityVersion counts every kill, unkill and host revocation, so a mirror of it only moves forward and fails older writes' CAS.
     internal sealed record Fence(long Generation, bool Killed, ImmutableSortedDictionary<string, long> KillEpochs, ETag? ETag, DateTimeOffset SeenAt = default,
-        long KillVersion = 0);
+        long AuthorityVersion = 0);
 
     // What a decision reads: the fence, the store's time for leases, and the rows under the prefixes it asked for.
     internal sealed record Snapshot(Fence Fence, DateTimeOffset Now, IReadOnlyDictionary<string, TableEntity> Rows);
@@ -55,8 +53,7 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
             catch (Exception e) when (Outage(e, ct)) { return (Status.Unavailable, default); }
             if (admitted is not null && !await admitted(ct)) { return (Status.NotAllowed, default); }
             var decision = decide(snapshot);
-            // This table's own kill state, read with F in this very attempt (RefuseKilled, review records): a kill mirrored here
-            // commits on F, so a write that read F before it loses its CAS, re-reads and is refused. Reads and F-only commits stand.
+            // F read in this attempt: a write that read F before a mirrored kill loses its CAS, re-reads and is refused here.
             if (RefuseKilled && snapshot.Fence.Killed && decision.Writes.Count > 0) { return (Status.NotAllowed, default); }
             if (decision.Writes.Count == 0 && decision.NextFence is null)
             {
@@ -91,23 +88,22 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
         catch (Exception e) when (Outage(e, ct)) { return true; }
     }
 
-    // This table's kill state and version as F holds them; null when F cannot be read (the caller fails closed).
-    internal async Task<(bool Killed, long Version)?> KillStateAsync(string account, CancellationToken ct)
+    // This table's kill state and authority version as F holds them; null when F cannot be read (the caller fails closed).
+    internal async Task<(bool Killed, long Version)?> AuthorityStateAsync(string account, CancellationToken ct)
     {
         try
         {
             var f = (await table.GetAsync(Partition(account), FenceRow, ct)).Row;
-            return f is null ? (false, 0) : (f.GetBoolean("killed") ?? false, f.GetInt64("killVersion") ?? 0);
+            return f is null ? (false, 0) : (f.GetBoolean("killed") ?? false, f.GetInt64("authorityVersion") ?? 0);
         }
         catch (Exception e) when (Outage(e, ct)) { return null; }
     }
 
-    // Mirrors another fence's kill state onto this one, on F: only a newer version is taken, so mirrors that cross in flight
-    // settle on the latest state. Committed or ReadOnly (already as new) is success.
-    internal async Task<bool> MirrorKillAsync(string account, bool killed, long version, CancellationToken ct)
+    // Mirrors another fence's kill state and authority version onto F, taking only a newer version; ReadOnly (already as new) succeeds.
+    internal async Task<bool> MirrorAuthorityAsync(string account, bool killed, long version, CancellationToken ct)
     {
-        var (status, _) = await RunAsync(account, [], s => version > s.Fence.KillVersion
-            ? new Decision<bool>(true, [], s.Fence with { Generation = s.Fence.Generation + 1, Killed = killed, KillVersion = version })
+        var (status, _) = await RunAsync(account, [], s => version > s.Fence.AuthorityVersion
+            ? new Decision<bool>(true, [], s.Fence with { Generation = s.Fence.Generation + 1, Killed = killed, AuthorityVersion = version })
             : new Decision<bool>(true, []), ct);
         return status is Status.Committed or Status.ReadOnly;
     }
@@ -124,7 +120,7 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
         var (f, now) = await table.GetAsync(partition, FenceRow, ct);
         var fence = f is null ? new Fence(0, false, NoKills, null)
             : new Fence(f.GetInt64("generation") ?? 0, f.GetBoolean("killed") ?? false, KillEpochs(f), f.ETag,
-                f.GetDateTimeOffset("seenAt") ?? default, f.GetInt64("killVersion") ?? 0);
+                f.GetDateTimeOffset("seenAt") ?? default, f.GetInt64("authorityVersion") ?? 0);
         var rows = new Dictionary<string, TableEntity>(StringComparer.Ordinal);
         foreach (var prefix in prefixes)
         {
@@ -136,7 +132,7 @@ internal sealed class RoleSeatFence(ISessionLogTable table, byte[] partitionKey)
     static TableEntity FenceEntity(string partition, Fence fence) => new(partition, FenceRow)
     {
         ["generation"] = fence.Generation, ["killed"] = fence.Killed, ["killEpochs"] = JsonSerializer.Serialize(fence.KillEpochs),
-        ["seenAt"] = fence.SeenAt, ["killVersion"] = fence.KillVersion,
+        ["seenAt"] = fence.SeenAt, ["authorityVersion"] = fence.AuthorityVersion,
     };
 
     static readonly ImmutableSortedDictionary<string, long> NoKills = ImmutableSortedDictionary.Create<string, long>(StringComparer.Ordinal);

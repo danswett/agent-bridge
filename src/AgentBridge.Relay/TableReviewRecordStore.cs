@@ -15,8 +15,8 @@ namespace AgentBridge.Relay;
 internal sealed class TableReviewRecordStore(RoleSeatFence fence)
 {
     // The account kill, mirrored from the seat fence (RoleSeatBackend); this fence refuses row writes while it says killed.
-    internal Task<bool> MirrorKillAsync(string account, bool killed, long version, CancellationToken ct = default) =>
-        Bad(account) ? Task.FromResult(false) : fence.MirrorKillAsync(account, killed, version, ct);
+    internal Task<bool> MirrorAuthorityAsync(string account, bool killed, long version, CancellationToken ct = default) =>
+        Bad(account) ? Task.FromResult(false) : fence.MirrorAuthorityAsync(account, killed, version, ct);
 
     internal static readonly TimeSpan Lease = TimeSpan.FromMinutes(15);
     // A write reads only its own head's records: at most MaxFamilies of them. Retention (pruning old heads) is a later slice.
