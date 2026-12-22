@@ -560,6 +560,12 @@ export class SessionsPage {
         if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
         return route.client.request('session.input.clear', confirm ? { id, confirm } : { id }, { timeoutMs: 15000 });
       },
+      // The machine waits up to 30 s for the console to exit and up to 2 minutes for the keeper to load the session.
+      toHeadless: (id) => {
+        const route = this.hosts.route(hostId);
+        if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
+        return route.client.request('session.to-headless', { id }, { timeoutMs: 180000 });
+      },
       // #5868's person verbs for one session's inbox (#5891), offered with inbox.person.
       inbox: (verb, session) => {
         const route = this.hosts.route(hostId);
@@ -1145,6 +1151,7 @@ export class SessionsPage {
     const base = {
       hostId: id,
       machineName: name,
+      os: link?.machine?.os ?? null,
       held,
       // Through the cache: one ask at a time per machine, and its answer is kept for the next time the page shows.
       load: ({ fresh = false } = {}) => this.launchOptions.ask(id, () => this.#askMachine(id), { fresh }),
