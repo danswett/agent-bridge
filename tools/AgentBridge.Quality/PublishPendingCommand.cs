@@ -209,11 +209,17 @@ static class PublishPendingCommand
         foreach (var run in Read($"{root}/actions/workflows/{workflow}/runs?branch=main&event=push&per_page=100",
             ".workflow_runs[] | {head_sha, status, conclusion}", "main's R0 runs"))
             r0.TryAdd(Text(run, "head_sha"), State(run));
+        // R1 is main's pushed FULL run for the commit, or the one this dispatched on train/<sha> for a commit whose pushed run stood down (#9170).
         var r1 = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var run in Read($"{root}/actions/workflows/full.yml/runs?branch=main&per_page=100", ".workflow_runs[] | {display_title, status, conclusion}", "the Full runs"))
+        foreach (var run in Read($"{root}/actions/workflows/full.yml/runs?per_page=100", ".workflow_runs[] | {display_title, head_branch, status, conclusion}", "the Full runs"))
             if (Text(run, "display_title") is var title && title.StartsWith("Full ", StringComparison.Ordinal) &&
+                Text(run, "head_branch") is var branch && (branch == "main" || branch == "train/" + title[5..]) &&
                 !Equal(Text(run, "conclusion"), "skipped") && !Equal(Text(run, "conclusion"), "cancelled"))
                 r1.TryAdd(title[5..], State(run));
+        var trains = Read($"{root}/git/matching-refs/heads/train/", ".[] | {ref}", "the train refs")
+            .Select(r => Text(r, "ref")["refs/heads/train/".Length..]).ToHashSet(StringComparer.Ordinal);
+        var walked = new HashSet<string>(StringComparer.Ordinal);
+        string? untested = null;
         string? candidate = null;
         var behind = 0;
         var stop = "past the 100 commits read";
@@ -225,13 +231,37 @@ static class PublishPendingCommand
             headAt ??= at;
             if (sha == released) { stop = $"back to {latest}"; break; }
             if (headAt.Value - at > MaxBehind) { stop = $"back {MaxBehind.TotalHours:N0} hours"; break; }
+            walked.Add(sha);
             if (Equal(r0.GetValueOrDefault(sha, "none"), "success") && Equal(r1.GetValueOrDefault(sha, "none"), "success")) { candidate = sha; break; }
+            // The newest FAST-green commit with no FULL verdict yet: the train starts FULL for it if nothing qualifies.
+            if (untested is null && Equal(r0.GetValueOrDefault(sha, "none"), "success") && !Equal(r1.GetValueOrDefault(sha, "none"), "failure")
+                && !Equal(r1.GetValueOrDefault(sha, "none"), "timed_out")) untested = sha;
             if (Text(commit, "subject").StartsWith("Revert ", StringComparison.Ordinal)) { stop = $"back to the revert {sha}"; break; }
             if (commit.GetProperty("parents").EnumerateArray().FirstOrDefault() is not { ValueKind: JsonValueKind.String } parent) break;
             sha = parent.GetString()!;
         }
+        // A train/<sha> ref goes once its FULL run failed, its commit fell off the walk (released, past a revert or 8 hours), or its train
+        // ran; one with FULL still going or green and no train yet stays (Eng R7b's conditions for #9170).
+        foreach (var sha in trains)
+        {
+            var full = r1.GetValueOrDefault(sha, "none");
+            if (walked.Contains(sha) && !Equal(full, "failure") && !Equal(full, "timed_out") &&
+                !dispatched.Any(r => Text(r, "display_title") == $"Release train {sha}" && Equal(Text(r, "status"), "completed")))
+                continue;
+            Call(["api", "-X", "DELETE", $"{root}/git/refs/heads/train/{sha}"], $"deleting train/{sha} failed");
+        }
         if (candidate is null)
-            return $"no commit on main's line from its head {head} (R0 {r0.GetValueOrDefault(head, "none")}, R1 {r1.GetValueOrDefault(head, "none")}) {stop} ({behind} commits) has R0 and R1 green; the train waits";
+        {
+            var waits = $"no commit on main's line from its head {head} (R0 {r0.GetValueOrDefault(head, "none")}, R1 {r1.GetValueOrDefault(head, "none")}) {stop} ({behind} commits) has R0 and R1 green; the train waits";
+            // Main's pushed FULL runs stand down for main's newer head, so a busy main gives no commit both rings (no train Dec 19-21).
+            // Start FULL by hand on train/<sha> for the newest FAST-green commit and return; a later check dispatches it once green.
+            if (untested is null) return waits;
+            if (trains.Contains(untested) || r1.ContainsKey(untested))
+                return $"{waits} for FULL on {untested} (R1 {r1.GetValueOrDefault(untested, "requested")})";
+            Call(["api", "-X", "POST", $"{root}/git/refs", "-f", $"ref=refs/heads/train/{untested}", "-f", $"sha={untested}"], $"creating train/{untested} failed");
+            Call(["api", "-X", "POST", $"{root}/actions/workflows/full.yml/dispatches", "-f", $"ref=train/{untested}"], $"dispatching FULL for {untested} failed");
+            return $"{waits}; started FULL (R1) for {untested} on train/{untested}";
+        }
         foreach (var run in dispatched.Where(r => Text(r, "display_title") == $"Release train {candidate}"))
         {
             var id = Number(run, "id");
