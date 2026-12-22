@@ -19,6 +19,8 @@ public sealed class QuestionInputFeedTests
     sealed class Capture : IProtocolChannel
     {
         public readonly List<string> Sent = [];
+        public readonly List<string> Names = [];
+        public int Count { get { lock (Sent) { return Sent.Count; } } }
         public string PeerId => "fixture";
         public string PeerName => "fixture";
         public string PeerKind => "local";
@@ -26,8 +28,12 @@ public sealed class QuestionInputFeedTests
         public Task Closed => Task.Delay(Timeout.Infinite);
         public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default)
         {
-            Sent.Add(JsonSerializer.Serialize(data, ProtocolJson.Options));
-            return Task.FromResult((long)Sent.Count);
+            lock (Sent)
+            {
+                Names.Add(name);
+                Sent.Add(JsonSerializer.Serialize(data, ProtocolJson.Options));
+                return Task.FromResult((long)Sent.Count);
+            }
         }
     }
 
@@ -68,6 +74,88 @@ public sealed class QuestionInputFeedTests
         await feed.RunAsync(channel, _ => { });
         Assert.Contains(channel.Sent, s => s.Contains("private question text", StringComparison.Ordinal));
         Assert.DoesNotContain(channel.Sent, s => s.Contains(Secret, StringComparison.Ordinal));
+    }
+
+    static readonly TimeSpan Patience = TimeSpan.FromSeconds(30);
+
+    // The session as a patch client holds it after every session.patch it was sent, applied in order.
+    static string ClientView(Capture channel)
+    {
+        System.Text.Json.Nodes.JsonObject? held = null;
+        long? seq = null;
+        for (var i = 0; i < channel.Names.Count; i++)
+        {
+            if (channel.Names[i] != Events.SessionPatch) { continue; }
+            held = SessionPatches.Apply(held, seq, JsonSerializer.Deserialize<SessionPatch>(channel.Sent[i], ProtocolJson.Options)!);
+            seq = i + 1;
+        }
+        return held!.ToJsonString();
+    }
+
+    // Past sessions.synced, with the person's input already sent: once the reader is an agent's, the live patch on that
+    // baseline carries none of it (#8481 GPT review P2).
+    [Fact]
+    public async Task A_live_patch_after_the_input_went_to_the_person_carries_none_once_the_reader_is_not()
+    {
+        var source = new FleetPublisherTests.Source { Sessions = [] };
+        var subscription = source.Subscribe();
+        var person = true;
+        var feed = new SessionService.Feed(subscription, true, new SessionService.Subscriber(), TimeProvider.System, TimeSpan.Zero, person: () => person);
+        var channel = new Capture();
+        var run = feed.RunAsync(channel, _ => { });
+        // The fixture's subscription starts with sessions.synced, so this upsert is live: the baseline, with the input.
+        subscription.Channel.Writer.TryWrite(new(Events.SessionUpsert, Waiting(), 1));
+        await HostWait.UntilAsync(() => channel.Count == 2, "sessions.synced and the baseline", Patience);
+        Assert.Contains(Secret, channel.Sent[1], StringComparison.Ordinal);
+
+        person = false;
+        subscription.Channel.Writer.TryWrite(new(Events.SessionUpsert, Waiting() with { Title = "changed" }, 2));
+        subscription.Channel.Writer.TryComplete();
+        await run;
+
+        Assert.Equal([Events.SessionsSynced, Events.SessionPatch, Events.SessionPatch], channel.Names);
+        Assert.Contains("changed", channel.Sent[2], StringComparison.Ordinal);
+        Assert.DoesNotContain(Secret, channel.Sent[2], StringComparison.Ordinal);
+        // The patch takes the input out of what the client holds, not only leaves it out of the patch.
+        Assert.Contains("private question text", ClientView(channel), StringComparison.Ordinal);
+        Assert.DoesNotContain(Secret, ClientView(channel), StringComparison.Ordinal);
+    }
+
+    // A live change held for the quiet interval while the reader was the person, released after it is an agent's: the
+    // release is stripped at the send, not only when it arrived (#8481 GPT review P2).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_change_held_while_the_reader_was_the_person_goes_without_input_once_it_is_not(bool patch)
+    {
+        var source = new FleetPublisherTests.Source { Sessions = [] };
+        var subscription = source.Subscribe();
+        var person = true;
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var quiet = TimeSpan.FromSeconds(10);
+        var state = new SessionService.Subscriber { Focus = new FocusRequest { Visible = true, Open = "another-session" } };
+        var feed = new SessionService.Feed(subscription, patch, state, time, quiet, person: () => person);
+        var channel = new Capture();
+        var run = feed.RunAsync(channel, _ => { });
+        // After the fixture's sessions.synced: the baseline goes at once (new to this subscription), the first change
+        // after a quiet spell goes at once, and the next waits for the interval.
+        subscription.Channel.Writer.TryWrite(new(Events.SessionUpsert, Waiting(), 1));
+        subscription.Channel.Writer.TryWrite(new(Events.SessionUpsert, Waiting() with { Title = "first" }, 2));
+        subscription.Channel.Writer.TryWrite(new(Events.SessionUpsert, Waiting() with { Title = "second" }, 3));
+        await HostWait.UntilAsync(() => feed.Held == 1, "the second change held", Patience);
+        Assert.Equal(3, channel.Count);
+        Assert.Contains(Secret, channel.Sent[1], StringComparison.Ordinal);
+
+        person = false;
+        time.Advance(quiet);
+        await HostWait.UntilAsync(() => channel.Count == 4, "the held change released", Patience);
+        subscription.Channel.Writer.TryComplete();
+        await run;
+
+        Assert.Equal(patch ? Events.SessionPatch : Events.SessionUpsert, channel.Names[3]);
+        Assert.Contains("second", channel.Sent[3], StringComparison.Ordinal);
+        Assert.DoesNotContain(Secret, channel.Sent[3], StringComparison.Ordinal);
+        if (patch) { Assert.DoesNotContain(Secret, ClientView(channel), StringComparison.Ordinal); }
     }
 
     sealed class HistorySource(HistoryTurn turn, Action? reading = null) : ISessionSource
