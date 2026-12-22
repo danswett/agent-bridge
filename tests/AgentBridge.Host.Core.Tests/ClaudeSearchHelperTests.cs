@@ -9,7 +9,7 @@ using Xunit;
 public class ClaudeSearchHelperTests
 {
     const string A = "11111111-1111-4111-8111-111111111111";
-    const int Session = 500, Search = 900;
+    const int Session = 500, Stranger = 600, Search = 900;
     const string Rg = @"rg --no-config --hidden --no-follow --glob !.git --max-columns 500 -l --null needle C:\work\repo";
     const string Claude1 = @"C:\Users\u\.local\bin\claude.exe";
     static readonly DateTimeOffset ParentStart = Fixture.T0.AddSeconds(-1);
@@ -67,7 +67,42 @@ public class ClaudeSearchHelperTests
     [InlineData(@"C:\tools\rg --no-config needle")]
     [InlineData("claude --no-config needle")]
     [InlineData("claude rg --no-config needle")]
-    public async Task A_command_line_short_of_the_search_shape_holds(string? commandLine)
+    public async Task A_command_line_short_of_the_search_shape_holds_under_a_claude_that_is_no_session(string? commandLine)
+    {
+        using var f = new Fixture();
+        var (processes, source) = WithSession(f);
+        await using var _ = source;
+        processes.Run(Stranger, Claude1, ParentStart);
+        processes.Run(Search, commandLine, SearchStart, Stranger);
+
+        await source.RefreshAsync();
+
+        Assert.Equal(Unrecognised(Stranger, Search), source.Held?.Reason);
+    }
+
+    // #9142: Claude Code 2.x also runs `rg --ant-search-server` as its own image under the session's process, each child held for the
+    // grace. The Chief's ruling: a direct child of a listed Claude session's own process is that session's helper, whatever it runs.
+    [Theory]
+    [InlineData("rg --ant-search-server")]
+    [InlineData("rg --hidden --no-config needle")]
+    [InlineData(Claude1 + " --resume 22222222-2222-4222-8222-222222222222")]
+    public async Task A_direct_child_of_a_session_process_holds_nothing(string commandLine)
+    {
+        using var f = new Fixture();
+        var (processes, source) = WithSession(f);
+        await using var _ = source;
+        processes.Run(Search, commandLine, SearchStart, Session);
+
+        await source.RefreshAsync();
+
+        Assert.Null(source.Held);
+        Assert.Equal(A, Assert.Single(source.Snapshot()).Id);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    public async Task A_child_of_a_session_process_whose_command_line_cannot_be_read_holds(string? commandLine)
     {
         using var f = new Fixture();
         var (processes, source) = WithSession(f);
@@ -77,6 +112,21 @@ public class ClaudeSearchHelperTests
         await source.RefreshAsync();
 
         Assert.Equal(Unrecognised(Search), source.Held?.Reason);
+    }
+
+    [Fact]
+    public async Task A_grandchild_of_a_session_process_holds_unless_of_the_search_shape()
+    {
+        using var f = new Fixture();
+        var (processes, source) = WithSession(f);
+        await using var _ = source;
+        processes.Run(Search, "rg --ant-search-server", SearchStart, Session);
+        processes.Run(901, "rg --ant-search-server", SearchStart, Search);
+        processes.Run(902, Rg, SearchStart, Search);
+
+        await source.RefreshAsync();
+
+        Assert.Equal(Unrecognised(901), source.Held?.Reason);
     }
 
     [Theory]
@@ -172,7 +222,7 @@ public class ClaudeSearchHelperTests
         await source.RefreshAsync();
         Assert.Null(source.Held);
 
-        processes.Run(Search, Claude1 + " --resume 22222222-2222-4222-8222-222222222222", SearchStart.AddMinutes(1), Session);
+        processes.Run(Search, Claude1 + " --resume 22222222-2222-4222-8222-222222222222", SearchStart.AddMinutes(1), 4444);
         await source.RefreshAsync();
 
         Assert.Equal(Unrecognised(Search), source.Held?.Reason);
