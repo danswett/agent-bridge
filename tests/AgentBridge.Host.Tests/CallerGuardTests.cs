@@ -203,7 +203,8 @@ public sealed class CallerGuardTests
     [Fact]
     public void The_update_observer_is_trusted_only_by_a_complete_ancestry_with_no_agent()
     {
-        const string Observer = @"C:\Users\me\AppData\Local\AgentBridge\current\AgentBridge.UpdateObserver.exe";
+        // Native and fully qualified wherever the suite runs (a Windows-style path is relative on Linux).
+        var Observer = Path.Combine(Path.GetTempPath(), "AgentBridge", "current", "AgentBridge.UpdateObserver.exe");
         var guard = new CallerGuard(() => [], App, observerImage: Observer);
 
         Assert.Equal(CallerKind.UpdateObserver, guard.Classify(new ProcessAncestry([P(40, Observer, 5), P(4, App)], Complete: true)).Kind);

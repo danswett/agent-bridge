@@ -155,7 +155,13 @@ public sealed class SwitchBaselineTests : IDisposable
         else
         {
             var refused = await Assert.ThrowsAsync<HostErrorException>(() => call);
-            Assert.Contains(refusal is null ? "needs its transaction and generation" : "switch-baseline-refused", refused.Message);
+            // Malformed, refused or failed, the category and its reason are one shape.
+            Assert.Contains("switch-baseline-refused: " + (refusal switch
+            {
+                null => $"{HostOps.Restart} for a switch needs its transaction and generation",
+                "io" => "the disk is full",
+                _ => refusal,
+            }), refused.Message);
         }
         await Task.Delay(200);
 
@@ -258,6 +264,18 @@ public sealed class SwitchBaselineTests : IDisposable
         Assert.Contains("pending switch", SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
     }
 
+    // Recovery replacing or clearing the record while the host reads it: the read shares delete, so neither fails.
+    [Fact]
+    public void The_pending_switch_is_read_while_recovery_holds_it_open_to_replace_it()
+    {
+        var record = Path.Combine(root, "update-txn.json");
+        using (new FileStream(record, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.DeleteOnClose))
+        {
+            Assert.Null(SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
+        }
+        Assert.False(File.Exists(record));
+    }
+
     // The observer asks with the installation's root launcher image: through the real guard and pipe, it reaches the switch's
     // restart and nothing else; the same image inside an agent, another image, or a restart without a switch is refused.
     [Theory]
@@ -293,12 +311,16 @@ public sealed class SwitchBaselineTests : IDisposable
         Assert.Equal(reaches, restarted);
     }
 
-    // Nothing else: the observer cannot launch a session, stop the host or read its settings.
+    // Nothing else: the observer cannot launch a session, stop the host, read its settings, status or roster, or list sessions.
     [Theory]
     [Trait("Category", "Network")]
     [InlineData(LaunchProtocol.Launch)]
     [InlineData(HostOps.Stop)]
     [InlineData(HostOps.Settings)]
+    [InlineData(HostOps.Status)]
+    [InlineData(HostOps.Subscribe)]
+    [InlineData(HostOps.RosterStats)]
+    [InlineData(Ops.SessionsList)]
     public async Task The_update_observer_may_do_nothing_else(string op)
     {
         var folder = Directory.CreateDirectory(Path.Combine(root, "profile")).FullName;
