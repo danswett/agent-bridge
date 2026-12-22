@@ -452,6 +452,7 @@ public sealed class LiteDeliver(
         { return Refused(LiteCodes.NotReplyTarget); }
         // Contract §2: an agent's urgent is decided as the typed lane decides it (Offer), before the append; a retry gets the first decision.
         var urgent = false;
+        string? demoted = null;
         if (envelope.RequestedPriority == "urgent")
         {
             if ((Lane ?? (Composition?.Resolve() is { Status: LaneStatus.Ready, Scheduler: { } ready } ? ready : null)) is not { } lane)
@@ -461,6 +462,7 @@ public sealed class LiteDeliver(
             catch (InvalidOperationException) { return Refused(LiteCodes.Busy); }
             if (!decision.Accepted) { return Refused("priorityRefused"); }
             urgent = decision.Priority == "urgent";
+            if (!urgent && decision.Reason is { } why) { demoted = $"Priority demoted to normal: {why}."; }
         }
         // Files go by reference: the inbox claims them from the store under the sender's principal, as it claims an owner's uploads.
         var mail = new ReplyRequest { Id = id, Request = body.Request, Text = Frame(body.Principal, body.Request, text), Sender = sender, Urgent = urgent,
@@ -475,7 +477,10 @@ public sealed class LiteDeliver(
         catch { if (added == true) { driver!.WithdrawAgentPrompt(mail.Request); } throw; }
         if (added == true && result.Outcome is not (AnswerOutcome.Queued or AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed))
         { driver!.WithdrawAgentPrompt(mail.Request); }
-        return FromInbox(result);
+        // #8104 review: a demotion reports why, as the typed lane's does (beside, never instead of, the inbox's own reason), once the inbox took it.
+        var delivery = FromInbox(result);
+        return demoted is null || delivery.Outcome is not (LiteKind.Delivered or LiteKind.Queued or LiteKind.Unconfirmed) ? delivery
+            : delivery with { Code = delivery.Code is { Length: > 0 } code ? $"{demoted} {code}" : demoted };
     }
 
     // An inbox outcome as the sender hears it: custody is queued (durable), no custody yet is pending, and only the runtime taking it is delivered.

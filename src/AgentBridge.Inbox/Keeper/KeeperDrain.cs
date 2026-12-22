@@ -122,8 +122,10 @@ public sealed class KeeperDrain : IDisposable
     // question. Urgent appends sweep the same way, in their own order, so a steering adapter delivers them while the pass waits on a held
     // prompt (contract: urgent grants priority, not an abort). One sweep of each at a time; a call meanwhile marks it, so work admitted
     // mid-sweep is still taken.
-    async Task SweepAsync(Sweep sweep, CancellationToken ct)
+    // True when a dispatch left its mail no longer waiting, so an ordered pass it held back can go on.
+    async Task<bool> SweepAsync(Sweep sweep, CancellationToken ct)
     {
+        var progressed = false;
         Volatile.Write(ref sweep.Again, 1);
         while (Volatile.Read(ref sweep.Again) == 1 && await sweep.Gate.WaitAsync(0, ct))
         {
@@ -134,11 +136,14 @@ public sealed class KeeperDrain : IDisposable
                 {
                     ct.ThrowIfCancellationRequested();
                     // Urgent mail keeps the ordered pass's retry barrier among itself; each answer or cancel is fenced alone, so none waits.
-                    if (Waiting((await host.DispatchAsync(id, ct)).Receipt) && sweep.Kind == Kind.Urgent) { break; }
+                    var waiting = Waiting((await host.DispatchAsync(id, ct)).Receipt);
+                    progressed |= !waiting;
+                    if (waiting && sweep.Kind == Kind.Urgent) { break; }
                 }
             }
             finally { sweep.Gate.Release(); }
         }
+        return progressed;
     }
 
     // Mail still queued for a retry (a failed negotiation, a no-effect refusal, a sequence gap) holds back everything after it, so nothing
@@ -172,7 +177,9 @@ public sealed class KeeperDrain : IDisposable
     }
 
     // Not awaited: an urgent message held until the turn ends (no steering) never holds back the caller or the ordered pass.
-    void Urge(CancellationToken ct) => _ = SweepAsync(urging, ct).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+    // #8104 review: urgent mail that leaves the barrier (see Queued) lets the ordered pass it held back run again.
+    void Urge(CancellationToken ct) => _ = UrgeAsync(ct).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+    async Task UrgeAsync(CancellationToken ct) { if (await SweepAsync(urging, ct)) { await DrainAsync(ct); } }
 
     // §4 GC rides the timer, at most once an hour per drain. It is store maintenance, not delivery: it sweeps every session's acknowledged,
     // retention-expired results (an ended session has no keeper left to sweep its own), under the host gate, never touching live work.
@@ -188,6 +195,8 @@ public sealed class KeeperDrain : IDisposable
     }
 
     // Controls are answers at queued and turn cancels at cancel-requested (FABLE step 7): both must reach a turn the ordered pass waits behind.
+    // #8104 review: the ordered pass stops at earlier urgent mail still waiting to be sent (not yet swept, or queued for a retry), as it stops
+    // at its own: normal mail never overtakes it, as a reply sent right after a launch never overtakes the launch's urgent first prompt.
     IEnumerable<Guid> Queued(Kind kind)
     {
         var latest = new Dictionary<Guid, ReceiptState>();
@@ -197,7 +206,15 @@ public sealed class KeeperDrain : IDisposable
             if (!latest.ContainsKey(op)) { order.Add(op); }
             latest[op] = state;
         }
-        return order.Where(op => latest[op] is ReceiptState.Queued or ReceiptState.CancelRequested && store.Load(op) is { } env && env.Fields.Destination.LogicalSessionId == session && Of(env.Fields, latest[op]) == kind).ToList();
+        var queued = new List<Guid>();
+        foreach (var op in order)
+        {
+            if (latest[op] is not (ReceiptState.Queued or ReceiptState.CancelRequested) || store.Load(op) is not { } env || env.Fields.Destination.LogicalSessionId != session) { continue; }
+            var of = Of(env.Fields, latest[op]);
+            if (kind == Kind.Ordered && of == Kind.Urgent && Waiting(store.Outcome(op)?.Receipt)) { break; }
+            if (of == kind) { queued.Add(op); }
+        }
+        return queued;
     }
     static Kind? Of(EnvelopeFields f, ReceiptState state) => state switch
     {

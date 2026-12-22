@@ -288,6 +288,9 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.Equal(2, routed.Count);
         Assert.All(routed, r => Assert.Equal(urgent, r.Mail.Urgent));
         Assert.Empty(f.Typed);
+        // #8104 review: a demotion reports why, as the typed lane's does; nothing else says demoted.
+        if (how == "no-capability") { Assert.StartsWith("Priority demoted to normal: no-capability.", result.Code); }
+        else { Assert.DoesNotContain("demoted", result.Code ?? ""); }
     }
 
     // A retry reuses the first decision only while its grant is current: revoked since, the retry is a recorded demotion to normal mail.
@@ -303,11 +306,13 @@ public sealed partial class AgentLiteDeliveryTests
         var deliver = InboxDeliver(f, routed, lane: lane);
         var envelope = Envelope("hi") with { RequestedPriority = "urgent", PriorityReason = "stop stale work" };
 
-        await deliver.DeliverAsync(envelope, "hi", default);
+        var granted = await deliver.DeliverAsync(envelope, "hi", default);
         lane.ChangePriority("priority.revoke", System.Text.Json.JsonSerializer.SerializeToElement(new { id = cap.Id }), () => "acct", receiver, () => true);
-        await deliver.DeliverAsync(envelope, "hi", default);
+        var lapsed = await deliver.DeliverAsync(envelope, "hi", default);
         await deliver.DeliverAsync(envelope, "hi", default);
 
         Assert.Equal([true, false, false], routed.Select(r => r.Mail.Urgent));
+        Assert.DoesNotContain("demoted", granted.Code ?? "");
+        Assert.StartsWith("Priority demoted to normal: grant-lapsed.", lapsed.Code);
     }
 }

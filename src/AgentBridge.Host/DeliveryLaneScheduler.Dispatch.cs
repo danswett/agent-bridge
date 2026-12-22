@@ -67,11 +67,18 @@ internal sealed partial class DeliveryLaneScheduler
             try
             {
                 var now = time.GetUtcNow();
-                if (priorities.PriorityDecided(request, target, sender, body, receiver) is not { } decided)
-                { return priorities.DecidePriority(request, target, sender, body, priority, receiver, now, _ => true); }
-                if (decided.Priority != "urgent" || priorities.PriorityCurrent(request, target, sender, receiver, now)) { return decided; }
-                priorities.RecordDemotion(request, target, sender, "grant-lapsed", now);
-                return new(true, "normal", "grant-lapsed");
+                var decision = Decide();
+                if (decision.Accepted) { priorities.RecordInboxCustody(request, target, sender, now); }
+                return decision;
+
+                PriorityDecision Decide()
+                {
+                    if (priorities.PriorityDecided(request, target, sender, body, receiver) is not { } decided)
+                    { return priorities.DecidePriority(request, target, sender, body, priority, receiver, now, _ => true); }
+                    if (decided.Priority != "urgent" || priorities.PriorityCurrent(request, target, sender, receiver, now)) { return decided; }
+                    priorities.RecordDemotion(request, target, sender, "grant-lapsed", now);
+                    return new(true, "normal", "grant-lapsed");
+                }
             }
             finally { LatchJournalUncertainty(); }
         }

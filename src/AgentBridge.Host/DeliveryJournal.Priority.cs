@@ -44,7 +44,8 @@ public sealed partial class DeliveryJournal
     string priorityTail = "";
     internal bool RetiredPrioritySettled(DeliveryJournal delivery) => !Uncertain && !priorityQuarantined && !mailboxDamaged && !scratchDamaged && latest.Count == 0 &&
         priorityRecords.Where(r => r.Reason == "requested").All(r =>
-            priorityRecords.Last(p => p.Header.Id == r.Header.Id).Reason is "lane-full" or "missing-reason" or "invalid-priority" ||
+            LastDecision(r.Header.Id)?.Reason is "lane-full" or "missing-reason" or "invalid-priority" ||
+            priorityRecords.Any(p => p.Reason == "inbox" && p.Header.Id == r.Header.Id) ||
             delivery.PriorityDependencySettled(r));
 
     bool PriorityDependencySettled(DeliveryJournalRecord request)
@@ -104,7 +105,7 @@ public sealed partial class DeliveryJournal
         lock (gate)
         {
             NoReentry();
-            var previous = priorityRecords.LastOrDefault(r => r.Header.Id == request.ToString("D"));
+            var previous = LastDecision(request.ToString("D"));
             var binding = Binding(target, sender, receiver, body);
             if (previous is not null && (previous.Reason is not ("lane-full" or "missing-reason" or "invalid-priority") ||
                 previous.Session != target || previous.Header.From.Split(" (")[0] != new DeliverySender(sender.Id, Owner: sender.Owner).From ||
@@ -163,7 +164,7 @@ public sealed partial class DeliveryJournal
             if (priorityRecords.LastOrDefault(r => r.Reason == "requested" && r.Header.Id == id) is not { } asked) { return null; }
             if (asked.Session != target || asked.PriorityBinding != Binding(target, sender, receiver, body))
             { return new(false, "normal", "priority request already considered; no renewed authority"); }
-            return priorityRecords.Last(r => r.Header.Id == id) switch
+            return LastDecision(id) switch
             {
                 { Reason: "granted" or "consumed" or "checked" } => new(true, "urgent"),
                 { Reason: "demoted" } last => new(true, "normal", last.PriorityReason),
@@ -171,6 +172,22 @@ public sealed partial class DeliveryJournal
             };
         }
     }
+
+    // #8104 review: inbox mail never reaches the delivery journal or the lane mailbox, so its decision marks the request handed to the inbox,
+    // once, and a retired run holding it is settled. A restart's run decides any retry afresh, as it would without the mark.
+    internal void RecordInboxCustody(Guid request, string target, DeliverySender sender, DateTimeOffset now)
+    {
+        lock (gate)
+        {
+            NoReentry();
+            var id = request.ToString("D");
+            if (!priorityRecords.Any(r => r.Reason == "requested" && r.Header.Id == id) || priorityRecords.Any(r => r.Reason == "inbox" && r.Header.Id == id)) { return; }
+            PriorityRecord(request, target, sender, "inbox", now);
+        }
+    }
+
+    // The request's last decision record; the inbox custody mark is not one.
+    DeliveryJournalRecord? LastDecision(string id) => priorityRecords.LastOrDefault(r => r.Header.Id == id && r.Reason != "inbox");
 
     // A runtime demotion (revoked, expired, displaced) must outlive the latest delivery record so Query keeps its reason.
     internal void RecordDemotion(Guid request, string target, DeliverySender sender, string reason, DateTimeOffset now)
@@ -213,7 +230,7 @@ public sealed partial class DeliveryJournal
     {
         lock (gate)
         {
-            var record = priorityRecords.LastOrDefault(r => r.Header.Id == request.ToString("D"));
+            var record = LastDecision(request.ToString("D"));
             return record?.Reason == "demoted" ? record.PriorityReason :
                 record?.Reason is "no-capability" or "quota" or "missing-reason" or "invalid-priority" or "lane-full" ? record.Reason : null;
         }
@@ -240,7 +257,7 @@ public sealed partial class DeliveryJournal
     }
 
     static bool PriorityAction(string? action) => action is "issued" or "revoked" or "expired" or "requested" or
-        "granted" or "consumed" or "checked" or "no-capability" or "quota" or "demoted" or "missing-reason" or "invalid-priority" or "lane-full";
+        "granted" or "consumed" or "checked" or "no-capability" or "quota" or "demoted" or "missing-reason" or "invalid-priority" or "lane-full" or "inbox";
 
     // Keyed so the journal never stores a guessable digest of a payload.
     string Binding(string target, DeliverySender sender, GrantAudience? receiver, string body) =>

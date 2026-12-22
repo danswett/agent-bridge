@@ -165,6 +165,25 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal([a, a, b], runtime.Order);
     }
 
+    // #8104 review: a launch's first prompt is urgent, so it leaves the ordered pass; normal mail admitted after it (a reply sent right after
+    // the launch) must still not overtake it while it waits for a retry.
+    [Fact]
+    public async Task Normal_mail_does_not_overtake_earlier_urgent_mail_waiting_for_a_retry()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var (a, b) = (Admit(host, E(cls: MessageClass.Urgent)), Admit(host, E()));
+        runtime.RefuseOnce.Add(a);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Order.Count >= 1);
+        await Task.Delay(100);
+        Assert.Equal([a], runtime.Order);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Order.Count >= 3);
+        Assert.Equal([a, a, b], runtime.Order);
+    }
+
     [Fact]
     public async Task A_keeper_drains_only_its_own_session_and_never_marks_another_keepers_live_claim()
     {
