@@ -583,6 +583,9 @@ public sealed class RelayFleetLink : IFleetLink
     // The connected relay client, or null while there is none (Send feedback's sender).
     public RelayClient? Relay => current?.Relay;
 
+    // The relay and its account from one read, so neither is another connection's.
+    public (RelayClient Relay, string AccountId)? Connection => current is { } c ? (c.Relay, c.AccountId) : null;
+
     public Task ReportTimingsAsync(Func<IReadOnlyList<TurnTiming>> drain)
     {
         var c = current;
