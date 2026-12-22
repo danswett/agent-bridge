@@ -240,8 +240,9 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             var urgent = waiting.TryGetProperty("urgent", out var u) && u.TryGetInt32(out var n) ? n : 0;
             if (urgent <= 0) { return null; }
             var minutes = waiting.TryGetProperty("minutes", out var m) && m.TryGetInt32(out var mm) ? mm : 0;
-            return $"Slipgates: {urgent} urgent message{(urgent == 1 ? " is" : "s are")} held for you behind your open turn (running {minutes} min). "
-                + "read_inbox cannot show them; they arrive as your next prompt when this turn ends. Finish or stop any background agents you no longer need, and end the turn.";
+            var one = urgent == 1;
+            return $"Slipgates: {urgent} urgent message{(one ? " is" : "s are")} held for you behind your open turn (running {minutes} min). "
+                + $"read_inbox cannot show {(one ? "it; it arrives" : "them; they arrive")} as your next prompt when this turn ends. Finish or stop any background agents you no longer need, and end the turn.";
         }
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { return null; }
     }

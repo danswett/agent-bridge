@@ -608,6 +608,10 @@ public sealed class McpServerTests
         Assert.Equal(["sessions.list", "inbox.waiting"], conn.Ops.Where(o => o is "sessions.list" or "inbox.waiting"));
         Assert.Equal(TimeSpan.FromSeconds(2), conn.Timeouts[conn.Ops.IndexOf("inbox.waiting")]);
 
+        conn.Answer = op => op == "inbox.waiting" ? new JsonObject { ["held"] = 1, ["urgent"] = 1, ["minutes"] = 7 } : inner(op);
+        Assert.Equal("Slipgates: 1 urgent message is held for you behind your open turn (running 7 min). read_inbox cannot show it; it arrives as your next prompt when this turn ends. Finish or stop any background agents you no longer need, and end the turn.",
+            (string?)(await RunAsync(With(conn), Call(6, "list_agent_sessions")))[0]["result"]!["content"]![1]!["text"]);
+
         conn.Answer = op => op == "inbox.waiting" ? new JsonObject { ["held"] = 1, ["urgent"] = 0, ["minutes"] = 41 } : inner(op);
         Assert.Single((await RunAsync(With(conn), Call(3, "list_agent_sessions")))[0]["result"]!["content"]!.AsArray());
         conn.Answer = op => op == "inbox.waiting" ? throw new InvalidOperationException("refused: unknown op") : inner(op);
