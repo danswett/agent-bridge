@@ -263,6 +263,9 @@ internal sealed partial class DeliveryLaneScheduler
                 state == DeliveryOfferState.Unconfirmed && record.Reason is { } typed && (typed == TypedUnconfirmed || typed.StartsWith(TypedUnconfirmed + "; ", StringComparison.Ordinal))
                     ? $"unconfirmed: {TypedUnconfirmed} since {record.RecordedAt:O}{typed[TypedUnconfirmed.Length..]}" : record.Reason;
             var refusal = state == DeliveryOfferState.Queued ? TargetRefusal?.Invoke(target) : null;
+            // A query may see the refusal before dispatch does: the first sighting starts it, and a queued query that sees input accepted ends it.
+            if (refusal is not null) { refusedSince.TryAdd(target, time.GetUtcNow()); }
+            else if (state == DeliveryOfferState.Queued && TargetRefusal is not null) { refusedSince.Remove(target); }
             var text = (demoted + (latest ?? (state == DeliveryOfferState.Pending ? "Memory only; not durable acceptance." :
                 refusal is not null ? "held: " + refusal :
                 state == DeliveryOfferState.Queued ? DraftHeld(target) ? HeldText : QueuedText :
@@ -273,7 +276,7 @@ internal sealed partial class DeliveryLaneScheduler
                     state == DeliveryOfferState.Dropped && record.Reason == "targetEnded" ? "targetEnded" : null), terminal?.At)
             {
                 Overdue = overdue,
-                Deferral = !overdue ? null : refusal is not null ? new("targetRefusesInput", refusedSince.GetValueOrDefault(target, record.Header.At)) : LaneDeferral(target),
+                Deferral = !overdue ? null : refusal is not null ? new("targetRefusesInput", refusedSince[target]) : LaneDeferral(target),
             };
         }
     }

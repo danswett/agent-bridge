@@ -108,6 +108,30 @@ public sealed partial class DeliveryLaneSchedulerTests
             Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(saved.Request, saved.Target, saved.Sender).State);
         });
 
+    // A refusal that begins after enqueueing dates from when status first saw it, not the enqueue time, and a later dispatch pass does not
+    // move it; once a query sees the target accept again, the next refusal starts afresh.
+    [Fact]
+    public Task A_refusal_first_seen_by_a_query_dates_from_that_query() =>
+        !OperatingSystem.IsWindows() ? Task.CompletedTask : InQueueFolder("queued-refusal-start", async store =>
+        {
+            using var f = new Fake(dispatch: true, store: store);
+            var saved = Saved(Guid.NewGuid(), "hello", new("agent"));
+            Assert.Equal(DeliveryOfferState.Queued, f.Scheduler.Offer(saved.Request, saved.Target, saved.Sender, saved.Body, () => true, durable: saved).State);
+            f.Clock.Advance(TimeSpan.FromSeconds(10));
+            f.Refusal = "elevated";
+            var seen = f.Clock.GetUtcNow();
+            Assert.Equal("held: elevated", f.Scheduler.Query(saved.Request, saved.Target, saved.Sender).Reason);
+            f.Clock.Advance(TimeSpan.FromSeconds(25));
+            Assert.Equal(LaneResult.Waiting, await f.Next());
+            Assert.Equal(new DeliveryDeferral("targetRefusesInput", seen), f.Scheduler.Query(saved.Request, saved.Target, saved.Sender).Deferral);
+            f.Refusal = null;
+            Assert.Equal(DeliveryLaneScheduler.QueuedText, f.Scheduler.Query(saved.Request, saved.Target, saved.Sender).Reason);
+            f.Clock.Advance(TimeSpan.FromSeconds(5));
+            f.Refusal = "elevated";
+            var again = f.Clock.GetUtcNow();
+            Assert.Equal(new DeliveryDeferral("targetRefusesInput", again), f.Scheduler.Query(saved.Request, saved.Target, saved.Sender).Deferral);
+        });
+
     [Fact]
     public void An_overdue_memory_only_item_with_no_observed_cause_carries_no_deferral()
     {
