@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Core.Processes;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Inbox.Keeper;
 using AgentBridge.Inbox.Launch;
@@ -73,6 +74,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     internal Func<Task>? SweepDelay { get; init; }
     // How long a resumed keeper has to load and name its session again (Chief, Dec 15: two minutes each, one at a time).
     public TimeSpan ResumeWait { get; init; } = TimeSpan.FromMinutes(2);
+    // The folder holding every profile (Identity.DefaultRoot): profiles share the user's Copilot home by default, so retention keeps the
+    // sessions any profile's keepers would resume, not only this one's. Unset: only this profile's inbox is read.
+    public string? Profiles { get; init; }
     // A suspended session that was not resumed (session, why): the host pushes it, in its own words.
     public Action<string, string>? ResumeFailed { get; set; }
 
@@ -198,14 +202,42 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     // The registered process runs under this launch's keeper: the keeper this host started, or, after a restart, the one its launch row
     // holds. Start times are compared within a second (discovery and the process table read them separately); anything unread is no.
-    public bool Owns(Guid key, SessionProcess process)
-    {
-        if ((keepers.GetValueOrDefault(key) ?? Stored(key)) is not { } keeper || process.StartedAt is not { } at) { return false; }
-        static bool Near(DateTimeOffset a, DateTimeOffset b) => (a - b).Duration() <= TimeSpan.FromSeconds(1);
-        var chain = ancestry(process.Id).Processes;
-        return chain is [var self, ..] && self.Id == process.Id && self.StartedAt is { } own && Near(own, at)
+    public bool Owns(Guid key, SessionProcess process) =>
+        (keepers.GetValueOrDefault(key) ?? Stored(key)) is { } keeper && process.StartedAt is { } at && Under(ancestry(process.Id).Processes, process.Id, at, keeper);
+
+    static bool Near(DateTimeOffset a, DateTimeOffset b) => (a - b).Duration() <= TimeSpan.FromSeconds(1);
+
+    static bool Under(IReadOnlyList<PeerProcess> chain, int pid, DateTimeOffset at, KeeperProcess keeper) =>
+        chain is [var self, ..] && self.Id == pid && self.StartedAt is { } own && Near(own, at)
             && chain.Skip(1).Any(p => p.Id == keeper.Pid && p.StartedAt is { } started && Near(started, keeper.StartedAt));
+
+    // #8665: each `copilot --acp` runtime discovery lists that runs under a registered keeper (as Owns reads it), with the session that keeper
+    // named. A resumed keeper's runtime takes no lock and names no session, so without this its session left the registry and the runtime
+    // was logged unaccounted. A store that cannot be read names none (said once until it reads again).
+    public IReadOnlyDictionary<int, string> SessionsOf(IReadOnlyList<AgentProcess> runtimes)
+    {
+        var found = new Dictionary<int, string>();
+        try
+        {
+            if (Existing()?.NamedKeepers() is not { Count: > 0 } named) { sessionsUnread = false; return found; }
+            var kept = named.Select(n => (Keeper: Process(n.Keeper), n.Session)).Where(n => n.Keeper is not null).ToList();
+            foreach (var runtime in runtimes)
+            {
+                if (runtime.StartedAt is not { } at) { continue; }
+                var chain = ancestry(runtime.Id).Processes;
+                if (kept.FirstOrDefault(n => Under(chain, runtime.Id, at, n.Keeper!)) is { Session: { } session }) { found[runtime.Id] = session; }
+            }
+            sessionsUnread = false;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            if (!sessionsUnread) { log($"headless: the keepers' sessions could not be read for discovery ({e.GetType().Name})"); }
+            sessionsUnread = true;
+        }
+        return found;
     }
+
+    volatile bool sessionsUnread;
 
     public bool KeeperAlive(Guid key) => alive is not null && Stored(key) is { } keeper && alive(keeper);
 
@@ -425,6 +457,37 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             if (ReadSpawn(key, session) is { } kept) { found.Add(kept); } else { GiveUpResume(key, session, "its spawn settings were not kept"); }
         }
         return found;
+    }
+
+    // Every account's store, read-only (the signed-in one too, never opened as a store here): the sessions retention must not archive.
+    public IReadOnlySet<string>? SuspendedSessions()
+    {
+        var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            // Listed, not probed with Exists: Exists answers false for a folder or file it cannot read, which would read as none suspended.
+            // Another profile's folder without an inbox has none; one that cannot be listed throws, and the pass decides nothing.
+            var others = Profiles is null ? [] : Directory.GetDirectories(Profiles)
+                .Where(p => AgentBridge.Transport.Identity.IsValidProfile(Path.GetFileName(p)))
+                .SelectMany(p => Directory.GetDirectories(p, "inbox"))
+                .Where(i => !string.Equals(Path.GetFullPath(i), Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase)).ToList();
+            foreach (var inbox in (string[])[root, .. others])
+            {
+                string[] stores;
+                try { stores = Directory.GetDirectories(inbox); }
+                catch (DirectoryNotFoundException) when (!Directory.Exists(inbox)) { continue; }
+                foreach (var store in stores.Where(d => InboxStore.IsStoreFolder(Path.GetFileName(d))))
+                {
+                    foreach (var file in Directory.EnumerateFiles(store, "inbox.db")) { found.UnionWith(InboxStore.SuspendedSessions(file)); }
+                }
+            }
+            return found;
+        }
+        catch (Exception e)
+        {
+            log($"headless: suspended sessions unreadable ({e.GetType().Name})");
+            return null;
+        }
     }
 
     // One suspended launch: a keeper spawned at a fresh nonce loads the session (--resume), registers and names it again within ResumeWait.

@@ -45,6 +45,9 @@ public sealed partial class FleetFindTests
         Assert.Equal("notFound", Text(await Follow(Op(On(Row(X, "ended")), untrusted), X), "result"));
         var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(On()), new { role = "chief", followSuccessor = true }));
         Assert.StartsWith("refused: fleet.find followSuccessor", refusal.Message);
+        // A custody holder is held, never routed elsewhere (#6865), so it is never followed to a successor either.
+        refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(On()), new { roleClass = "builder", subject = Pr, followSuccessor = true }));
+        Assert.StartsWith("refused: fleet.find followSuccessor", refusal.Message);
     }
 
     // Slice D (Eng R7b ruling on #8236): a row's replacesChain names every older id it stands for, so X reaches Z once Y is gone.

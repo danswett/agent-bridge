@@ -30,8 +30,12 @@ With `AB_CI_RUNNER_POOLS` on ([the reservation issue](https://github.com/danswet
 product also checks idle capacity before admission. Never put both pool labels on one runner.
 Before enabling self-hosted routing, the owner/SRE must label the
 reserved runners `ab-ci-main` and the rest `ab-ci-pr`. Inventory admission additionally requires repository secret
-`AB_CI_AUTOMATION_APP_PRIVATE_KEY` with automation App 6005029's private key (its installation
-must grant administration read). This change does not alter runners, secrets or variables.
+`AB_CI_RUNNER_POOL_APP_KEY` with the private key of an App whose installation grants administration
+read and nothing else, and variable `AB_CI_RUNNER_POOL_APP_ID` with its id. Until that secret is set,
+the job falls back to `AB_CI_AUTOMATION_APP_PRIVATE_KEY` (automation App 6005029, whose installation
+must then grant administration read). The merge step needs that merge-capable key only in its `merge-step`
+environment, so the pool's own key is what lets the owner delete it as a repository secret. This change does
+not alter runners, secrets or variables.
 
 The `runner-pool` job mints a repository-scoped, administration-read installation token from that
 secret and reads the runner inventory. It is its own hosted job with no checkout, no repository code
@@ -144,7 +148,10 @@ hosted jobs (Pro's cap is 40) from about eight overlapping pull-request runs hel
 While a release of main is in flight (the release hold's test, read by the `plan` job's `Release of main in flight` step
 with the run token), `AB_CI_PR_RELEASE_MAX_PARALLEL` (1-13; unset, 3) replaces it, so the release's hosted jobs aren't
 queued behind a pull-request burst (Dec 16: release 49731133829's hosted Ubuntu shards waited 35+ minutes). A failed read
-changes nothing.
+changes nothing. The cap admits legs in matrix order, and a leg queued for a hosted runner still holds its slot, so the product
+matrix lists `shard` before `os` and starts at shard 5 (`[5, 6, 7, 8, 9, 1, 2, 3, 4]`). Ubuntu 5-9 don't exist, so Windows 5-9
+come first. Before Dec 17 the order was `os` then shards 1-9: each pull request's 3 slots went to hosted Ubuntu 1-3, which waited
+about two hours in a full hosted queue, while 179 `ab-ci-pr` jobs queued behind them and all seven online runners sat idle.
 
 **Main fixes (`fixes-main`).** A pull request that carries the `fixes-main` label when its run starts skips the queue: the
 `runner-pool` job's `shards` output is empty for it (release hold included), so every Windows shard runs hosted at once, and it has no
@@ -182,7 +189,8 @@ without spaces (for example `5,6,7,8,9`), every pull request skips `runner-pool`
 releases and dispatches are unchanged. The cost is the idle snapshot: a listed shard queues for `ab-ci-pr` when the pool is busy
 instead of going hosted. Size the list from the online `ab-ci-pr` runners and `AB_CI_PR_MAX_PARALLEL` (3): with seven runners,
 two or three concurrent pull requests fill the pool, so list the shards that gain most from the warm cache and leave the rest
-hosted. Unset or empty is the kill switch: `runner-pool` runs and admits from inventory as above. `quality-gate` accepts the
+hosted. List shards from the front of the matrix order (5 onward); a listed shard behind hosted legs waits for them under the
+cap. Unset or empty is the kill switch: `runner-pool` runs and admits from inventory as above. `quality-gate` accepts the
 skipped `runner-pool`, as on a static main push.
 
 **Light lane for pull requests (`AB_CI_PR_LIGHT`, Dec 17).** Every pull request's `plan`, `product-complete` and
