@@ -83,6 +83,29 @@ public sealed class FleetCardsTests : IAsyncLifetime
         Assert.Equal("Last seen 2m ago", main.FleetCards[2].Line2);
     }
 
+    // Showing the page starts a read; a read asked for while it runs ends with it, never at once with no roster (the self-test's
+    // "a card for every machine" waited on the read the page started, and on a slow runner got the old list beside the cards).
+    [Fact]
+    public async Task A_read_asked_for_while_one_runs_ends_when_that_read_does()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        localHost.OnAsync("fleet.list", async d =>
+        {
+            if (d.TryGetProperty("canRun", out _)) { throw new HostErrorException("refused: unknown field canRun"); }
+            asked.Add(d.Clone());
+            await gate.Task;
+            return Page(0, 1, 1, null, [S(There, 1)]);
+        });
+        main.FleetShown = true;
+        await Wait.UntilAsync(() => asked.Count == 1, "the page's read");
+        var second = main.ReadRosterAsync();
+        Assert.False(second.IsCompleted, "a read asked for while one runs ended before the roster came");
+        gate.SetResult();
+        await second;
+        Assert.Equal(["Lab", "Studio", "Laptop"], main.FleetCards.Select(c => c.Name));
+        Assert.Single(asked);
+    }
+
     [Fact]
     public async Task Running_is_a_disclosure_closed_when_narrow_and_its_state_outlasts_a_refresh()
     {

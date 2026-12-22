@@ -141,7 +141,8 @@ namespace AgentBridge.App.Core
         FleetRoster? fleetRoster;
         IReadOnlyDictionary<string, FleetCanRun>? fleetCanRun;
         bool rosterCurrent;
-        int rosterReading;
+        Task? rosterReading;
+        readonly Lock rosterLock = new();
         bool fleetShown;
 
         // Set by the window while the Fleet page is on screen: the roster is read now, then every RosterEvery ticks.
@@ -157,9 +158,18 @@ namespace AgentBridge.App.Core
         internal const int MaxRosterPages = 64;
 
         // The page's only source (owner rule, Dec 15): fleet.list from this machine's host, every page of one snapshot.
-        public async Task ReadRosterAsync(CancellationToken ct = default)
+        // Asked for while a read runs, it is that read: it ends when the roster has come, not at once with none.
+        public Task ReadRosterAsync(CancellationToken ct = default)
         {
-            if (Interlocked.Exchange(ref rosterReading, 1) == 1) { return; }
+            lock (rosterLock)
+            {
+                if (rosterReading is not { IsCompleted: false }) { rosterReading = ReadRosterOnceAsync(ct); }
+                return rosterReading;
+            }
+        }
+
+        async Task ReadRosterOnceAsync(CancellationToken ct)
+        {
             FleetRoster? read = null;
             try
             {
@@ -177,7 +187,6 @@ namespace AgentBridge.App.Core
                 fleetCanRun = await ReadCanRunAsync(ct) ?? fleetCanRun;
             }
             catch (Exception e) when (e is HostErrorException or IOException or TimeoutException or InvalidOperationException or JsonException or OperationCanceledException) { }
-            finally { Volatile.Write(ref rosterReading, 0); }
             if (read is not null) { fleetRoster = read; }
             rosterCurrent = read is not null;
             SyncFleetCards();
