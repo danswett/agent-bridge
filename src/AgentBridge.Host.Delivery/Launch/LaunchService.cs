@@ -908,9 +908,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // never offered (found by the shadow comparison, #40). A workspace's start folder is the
     // workspace's own: a session launched into a folder of repositories ran there.
     // An agent's resume names no workspace, so Unsettled cannot hold it: its folder must still be in an approved workspace, one not excluded for agents.
-    string? AgentResumeUnsettled(Plan plan) => plan.Resume is null ? null
+    // A folder named by path (#9067) has no workspace either, so its exclusions are asked again here too.
+    string? AgentResumeUnsettled(Plan plan) => plan.Resume is null ? (plan.Workspace is null && InExcluded(plan.Directory) ? "scope" : null)
         : Approved(plan.Directory) is not { } workspace ? "workspace"
-        : options.AgentExcludedWorkspace?.Invoke(workspace.Label) == true ? "scope" : null;
+        : options.AgentExcludedWorkspace?.Invoke(workspace.Label) == true || InExcluded(plan.Directory) ? "scope" : null;
+
+    // Any workspace holding the folder that the person excluded for agents, not only the first listed.
+    bool InExcluded(string folder) => options.AgentExcludedWorkspace is { } excluded && Folders.AllContaining(Config.Workspaces, folder).Any(w => excluded(w.Label));
 
     WorkspaceConfig? Approved(string folder, CancellationToken ct = default)
     {
@@ -1211,8 +1215,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 }
                 if (restoring) { request = StillOffered(request, resolved); }
             }
-            var (plan, problem) = Settle(request, resolved);
-            if (plan is null) { return Refused(problem!); }
+            var (plan, problem) = Settle(request, resolved, worker, out var problemCode);
+            if (plan is null) { return problemCode is null ? Refused(problem!) : Refused(problem!, problemCode); }
             // Owner decision (Dec 15, headless by default): an agent's ungranted fleet launch that leaves headless unset is headless whenever this
             // host would take it as one, and otherwise typed, said in the log, never refused for it. false (--typed) is typed; true is asked for,
             // and refused when it cannot be. A person's, a script's and a granted launch are as before.
@@ -1386,7 +1390,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
         if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
-        if (dispatch is not null && Unsettled(plan) is { } unsettled) { return Refused(unsettled); }
+        // #9075 review: the whole dispatch check once more after the awaits (Excluded with it), and again at the keeper's spawn below.
+        if (dispatch?.Invoke() is { } unsettled) { return Refused(unsettled); }
         if (ct.IsCancellationRequested) { return Refused(Withdrawn); }
         Action<string>? auditRegistered = null;
         if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
@@ -1430,7 +1435,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         try
         {
             result = await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
-                plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = proofFresh,
+                plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = dispatch is null ? proofFresh : () => dispatch() ?? proofFresh?.Invoke(),
                 Depth = agentPrincipal is not null ? 1 : 0 }, ct);
         }
         catch { GiveUp(failed: false); throw; }
@@ -1757,8 +1762,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // agent-ha-bridge's Resolve-DaemonRequestedLaunch: what the request names, against what this
     // machine offers, with its defaults filling what the request leaves out.
-    (Plan?, string?) Settle(LaunchRequest r, Resolved resolved)
+    // worker: an ungranted fleet launch (restrictions off), whose workspace may also be an existing folder by full path (#9067, owner u74 C1).
+    (Plan?, string?) Settle(LaunchRequest r, Resolved resolved, bool worker, out string? code)
     {
+        code = null;
         var o = resolved.Options;
         Launcher? launcher;
         ResumeEntry? resume = null;
@@ -1826,16 +1833,32 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 return (null, NotOffered("agent", agentId, [.. o.Agents.Select(a => a.Id)]));
             }
-            if (o.Workspaces.Count == 0)
-            {
-                return (null, "no workspace is approved on this machine yet; approve one at the machine (agent-bridge-host workspace add <folder>)");
-            }
             var label = r.Workspace ?? o.Defaults.Workspace;
             workspace = Config.Workspaces.FirstOrDefault(w => w.Label == label && o.Workspaces.Any(x => x.Label == w.Label));
-            if (workspace is null) { return (null, NotOffered("workspace", label, [.. o.Workspaces.Select(w => w.Label)])); }
-            if (Folders.Physical(workspace.Path) is not { } physical) { return (null, "Launch refused: select a currently configured workspace."); }
-            directory = physical;
-            where = workspace.Label;
+            if (workspace is null && worker)
+            {
+                // Not a listed label: an existing folder by full path starts there, not as a workspace; anything else is an unknown name.
+                if (!Folders.IsExistingPath(label) || Folders.Physical(label!) is not { } folder || options.IsSystemDirectory(folder))
+                {
+                    code = WorkspaceUnknownCode;
+                    return (null, $"Unknown workspace '{Limits.KeepStart(label, 64)}': name a workspace this machine lists or the full path of a folder that exists");
+                }
+                // Exclusions stay (#9067): a folder inside a workspace the person excluded for agents is out of scope.
+                if (InExcluded(folder)) { return (null, "scope"); }
+                directory = folder;
+                where = folder;
+            }
+            else
+            {
+                if (o.Workspaces.Count == 0)
+                {
+                    return (null, "no workspace is approved on this machine yet; approve one at the machine (agent-bridge-host workspace add <folder>)");
+                }
+                if (workspace is null) { return (null, NotOffered("workspace", label, [.. o.Workspaces.Select(w => w.Label)])); }
+                if (Folders.Physical(workspace.Path) is not { } physical) { return (null, "Launch refused: select a currently configured workspace."); }
+                directory = physical;
+                where = workspace.Label;
+            }
             if (launcher.NeedsPrompt && LaunchProtocol.Flatten(r.Prompt).Length == 0 && (r.Attachments?.Count ?? 0) == 0)
             {
                 return (null, $"{launcher.Label} starts its session only on a first message; give it a prompt");
@@ -3437,6 +3460,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public const string CredentialCode = "credential";
     public const string KillSwitchCode = "kill-switch";
     public const string WorkspaceCode = "workspace";
+    // An ungranted launch naming a workspace that is neither a listed label nor an existing folder by full path (#9067).
+    public const string WorkspaceUnknownCode = "workspace-unknown";
     public const string BadArgumentCode = "bad-argument";
 
     // Needs-you text: Set up registers the hook; Codex then asks once for its hooks to be trusted, which
