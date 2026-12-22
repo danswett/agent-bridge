@@ -294,7 +294,12 @@ public sealed partial class InboxStore
                 if (Scalar<long>("SELECT count(*) FROM launches WHERE keeper LIKE '% ' || $0", session) > 0) { return "session-named-elsewhere"; }
                 if (OwnerOf(session) == InputOwner.Inbox) { return "session-owned"; }
             }
-            if (Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches) { return "backpressure: launches"; }
+            // At the cap, like BeginLaunch: the oldest finished row makes room (never from's, whose session is still inbox-owned).
+            if (Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches)
+            {
+                if (Finished() is not { } old) { return "backpressure: launches"; }
+                Exec("DELETE FROM launches WHERE request = $0", old);
+            }
             if (from is null && Scalar<long>("SELECT count(*) FROM sessions") >= MaxOwnedSessions) { return "backpressure: sessions"; }
             if (Measure().Wal + LaunchWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
             if (from is { } given && Exec("UPDATE launches SET keeper = '' WHERE request = $0 AND keeper = $1", given.Request, given.Keeper) != 1) { return "stale-source"; }

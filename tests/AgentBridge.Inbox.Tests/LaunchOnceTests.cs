@@ -338,6 +338,27 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.NotNull(store.Launch(ids[0]));
     }
 
+    // A headless resume at the cap prunes the oldest finished row like a launch does, never its own live source row.
+    [Fact]
+    public async Task A_resume_at_the_cap_prunes_a_finished_row_and_keeps_its_source()
+    {
+        Restart();
+        var session = await Named();
+        var ids = new List<Guid>();
+        for (var i = 1; i < InboxStore.MaxLaunches; i++)
+        {
+            now += TimeSpan.FromSeconds(1);
+            ids.Add(Guid.NewGuid());
+            Assert.Equal(LaunchStatus.Starting, (await host.LaunchAsync(ids[^1])).Status);
+        }
+        var source = new AdoptSource(request, $"keeper-1 {session}");
+        Assert.Equal("backpressure: launches", store!.Adopt(Guid.NewGuid(), Guid.NewGuid(), session, source));
+        Assert.True(store.GiveUpStarting(ids[0], spawner.Spawned[1].Nonce));
+        var resume = Guid.NewGuid();
+        Assert.Null(store.Adopt(resume, Guid.NewGuid(), session, source));
+        Assert.Equal((false, true, true), (store.Launch(ids[0]) is not null, store.Launch(request)!.GivenUp, store.Launch(resume)!.Suspended));
+    }
+
     // A sweep that fails after a give-up commits resumes on the next call, and gives each row up once.
     [Fact]
     public async Task A_sweep_failing_after_a_give_up_resumes_and_gives_each_row_up_once()
