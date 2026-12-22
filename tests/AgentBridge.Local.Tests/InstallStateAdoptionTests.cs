@@ -137,6 +137,33 @@ public sealed class InstallStateAdoptionTests : IDisposable
     }
 
     [Fact]
+    public void A_pointer_its_writer_would_refuse_is_salvaged_by_adoption_and_never_counts_as_aligned()
+    {
+        Folder(V1);
+        // No generation, or a previous that names no slot: adoption keeps what it names, the planner sees no pointer.
+        Pointer(V2, null, generation: 0);
+        Assert.Equal(new InstallState(V2, null, null, 0, []), InstallStateFile.Adopt(root));
+        Assert.Null(InstallStateFile.PointerNames(root));
+        var text = System.IO.File.ReadAllText(File("active-slot.json"));
+        System.IO.File.WriteAllText(File("active-slot.json"), text.Replace("\"Generation\":0", "\"Generation\":7").Replace("\"Previous\":null", "\"Previous\":{}"));
+        Assert.Equal(new InstallState(V2, null, null, 7, []), InstallStateFile.Adopt(root));
+        Assert.Null(InstallStateFile.PointerNames(root));
+        // A member twice is damage, as SlotLayout.ActiveEntry and SlotPointer read it: the folders are looked at instead.
+        System.IO.File.WriteAllText(File("active-slot.json"), text.Replace("\"Generation\":0", "\"Generation\":7,\"Generation\":8"));
+        Assert.Equal(new InstallState(V1), InstallStateFile.Adopt(root));
+        Assert.Null(InstallStateFile.PointerNames(root));
+    }
+
+    [Fact]
+    public void A_folder_scan_that_fails_keeps_what_the_pointer_names_and_says_so()
+    {
+        Folder(V1);
+        Pointer(V2, V1, generation: 7);
+        Assert.Equal(new InstallState(V2, V1, null, 7, []), InstallStateFile.Adopt(root, "slots/bad\0name", out var why));
+        Assert.Equal("the version folders cannot be read (ArgumentException); the pointer's answer is kept", why);
+    }
+
+    [Fact]
     public void More_folders_than_are_looked_at_never_costs_the_running_one_or_the_newest()
     {
         // 300 folders; the one a host runs from and the newest both come last by name.
@@ -147,11 +174,53 @@ public sealed class InstallStateAdoptionTests : IDisposable
         Folder(newest);
         var adopted = InstallStateFile.Adopt(root, running.Folder, out var why);
         Assert.Equal(new InstallState(running, Ref("0.0.298", 'a'), newest), adopted);
-        Assert.Equal("more than 256 version folders; the 44 oldest are ignored", why);
+        Assert.Equal("more than 256 verified version folders; the oldest are ignored", why);
         // With no host seen the newest is current; and a host on a folder older than every one kept is still found.
         Assert.Equal(new InstallState(newest, running), InstallStateFile.Adopt(root));
         Assert.Equal(Ref("0.0.1", 'a'), InstallStateFile.Adopt(root, Ref("0.0.1", 'a').Folder)!.Current);
         Assert.Equal([Full(newest), Full(running)], InstallStateFile.NamedFolders(root));
+    }
+
+    [Fact]
+    public void A_full_cap_of_newer_releases_never_costs_the_release_to_go_back_to()
+    {
+        // #8514 review: the host runs 1.0.0, 0.9.0 is the only older release, and 256 newer ones fill the cap.
+        var running = Ref("1.0.0", 'b');
+        var older = Ref("0.9.0", 'a');
+        Folder(running);
+        Folder(older);
+        for (var i = 1; i <= 256; i++) { Folder(Ref($"2.0.{i}", 'c')); }
+        var adopted = InstallStateFile.Adopt(root, running.Folder, out var why);
+        Assert.Equal(running, adopted!.Current);
+        Assert.Equal(older, adopted.Previous);
+        Assert.Equal(Ref("2.0.256", 'c'), adopted.Pending);
+        Assert.Equal("more than 256 verified version folders; the oldest are ignored", why);
+    }
+
+    [Fact]
+    public void A_listing_cut_short_still_finds_the_running_folder_and_says_it_was_cut()
+    {
+        // #8514 review: names past the listing's bound are never read, so the running folder is looked at by name.
+        for (var i = 1; i <= 12; i++) { Folder(Ref($"0.0.{i}", 'a'), verified: false); }
+        var running = Ref("8.0.0", 'b');
+        Folder(running);
+        var adopted = InstallStateFile.Adopt(root, running.Folder, out var why, listed: 4);
+        Assert.Equal(running, adopted?.Current);
+        Assert.Equal("more than 4 names in slots; the rest were not looked at", why);
+        // With no host seen, nothing verified was read: no answer, and the reason is given.
+        Assert.Null(InstallStateFile.Adopt(root, null, out why, listed: 4));
+        Assert.Equal("more than 4 names in slots; the rest were not looked at", why);
+    }
+
+    [Fact]
+    public void Newer_folders_that_never_verified_do_not_push_the_verified_releases_out()
+    {
+        // A stuck download or a half-finished Prepare can leave any number of well-named folders above the real ones.
+        Folder(V1); Folder(V2);
+        for (var i = 1; i <= 300; i++) { Folder(Ref($"1.0.{i}", 'e'), verified: false); }
+        Assert.Equal(new InstallState(V2, V1), InstallStateFile.Adopt(root, null, out var why));
+        Assert.Null(why);
+        Assert.Equal([Full(V2), Full(V1)], InstallStateFile.NamedFolders(root));
     }
 
     // A junction where a link cannot be made without rights (Windows without developer mode).
