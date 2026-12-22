@@ -16,6 +16,11 @@ public static class Ui
     public static double Opaque(bool on) => on ? 1.0 : 0.55;
     // A glyph that cross-fades with another in the same place (Send's arrow, ring and check, ui.md §6.5).
     public static double Fade(bool on) => on ? 1.0 : 0.0;
+    // A disclosure's chevron: right while shut, down while open.
+    public static double Turn(bool open) => open ? 90 : 0;
+    // Words drawn over a control that already says them (a Fleet Needs you row): left out of the tree, so they are heard once.
+    public static Microsoft.UI.Xaml.Automation.Peers.AccessibilityView Heard(bool elsewhere) =>
+        elsewhere ? Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw : Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Content;
 
     public static Brush Brush(string key) => (Brush)Application.Current.Resources[key];
 
@@ -32,6 +37,14 @@ public static class Ui
     // and the plain one while the restart it started is under way.
     public static Microsoft.UI.Xaml.Controls.InfoBarSeverity UpdateSeverity(bool failed) =>
         failed ? Microsoft.UI.Xaml.Controls.InfoBarSeverity.Warning : Microsoft.UI.Xaml.Controls.InfoBarSeverity.Informational;
+    // A session's notice (MainViewModel.Notice) in the bar's severities.
+    public static Microsoft.UI.Xaml.Controls.InfoBarSeverity NoticeSeverity(Tone tone) => tone switch
+    {
+        Tone.Ok => Microsoft.UI.Xaml.Controls.InfoBarSeverity.Success,
+        Tone.Warn => Microsoft.UI.Xaml.Controls.InfoBarSeverity.Warning,
+        Tone.Bad => Microsoft.UI.Xaml.Controls.InfoBarSeverity.Error,
+        _ => Microsoft.UI.Xaml.Controls.InfoBarSeverity.Informational,
+    };
     public static Style ActionStyle(bool busy) => (Style)Application.Current.Resources[busy ? "DefaultButtonStyle" : "AccentButtonStyle"];
 
     public static Brush ToneBrush(Tone tone) => Brush(ToneKey(tone));

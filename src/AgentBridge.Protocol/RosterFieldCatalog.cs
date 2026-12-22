@@ -37,6 +37,7 @@ public static class RosterFieldCatalog
     public static readonly RosterFieldGroup LaneHold = new("laneHold", RosterLaneHold.RelayCapability);
     public static readonly RosterFieldGroup LastTool = new("lastTool", RosterLastTool.RelayCapability);
     public static readonly RosterFieldGroup Turn = new("turn", RosterTurn.RelayCapability);
+    public static readonly RosterFieldGroup TurnHold = new("turnHold", RosterTurnHold.RelayCapability);
     public static readonly RosterFieldGroup Replaces = new("replaces", RosterReplaces.RelayCapability);
 
     // Whole-row readers check cross-member rules, so every member of a group shares one instance and runs it once.
@@ -63,6 +64,7 @@ public static class RosterFieldCatalog
         new(RosterLaneHold.Member, LaneHold, 'E', Host, Guard(RosterLaneHold.ValidRow)),
         new(RosterLastTool.Member, LastTool, 'S', Host, Guard(RosterLastTool.ValidRow)),
         new(RosterTurn.Member, Turn, 'S', Host, Guard(RosterTurn.ValidRow)),
+        new(RosterTurnHold.Member, TurnHold, 'S', Host, Guard(RosterTurnHold.ValidRow)),
         new(RosterReplaces.Member, Replaces, 'V', Host, Guard(RosterReplaces.ValidRow)),
         new("model", ModelContext, 'E', Host, ModelContextValid),
         new("contextUse", ModelContext, 'E', Host, ModelContextValid),
@@ -76,7 +78,7 @@ public static class RosterFieldCatalog
         new("fieldObservedAt", ObservedAt, 'E', Host, ObservedAtValid),
         .. RosterScreenProof.Members.Select(m => new RosterField(m, ScreenProof, 'S', Host, ScreenProofValid)),
         .. RosterExecutionIdentity.Members.Select(m => new RosterField(m, ExecutionIdentity, 'E', Host, ExecutionIdentityValid)),
-        new("metadata", Metadata, 'V', Host, Guard(row => !row.TryGetProperty("metadata", out var m) || RosterRoleMetadata.Read(m) is var _)),
+        new("metadata", Metadata, 'V', Host, Guard(row => !row.TryGetProperty("metadata", out var m) || RosterRoleMetadata.Read(m, row.TryGetProperty("name", out _)) is var _)),
         // GetString throws on a lone surrogate, which must refuse the record, not drop the socket.
         new("claim", Claim, 'V', Host, Guard(row => !row.TryGetProperty("claim", out var c) || c.ValueKind == JsonValueKind.String && LaunchClaims.Valid(c.GetString()))),
         // Printable ASCII only: a name is display text from an untrusted source.

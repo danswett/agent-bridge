@@ -257,6 +257,19 @@ the same head, and so does every later push while it stays ready. A draft's gate
 ring 1's on the same head: nothing merges on the fast ring alone.
 A docs-only draft runs just `plan` and the gate.
 
+**Test after review** (owner order; off unless the repository variable `AB_CI_TEST_AFTER_REVIEW` is `true`, so it is
+switched without a PR). A ready same-repo PR also runs only the fast ring until both review receipts, the
+`independent-review` and `independent-review-2` statuses at `success`, are on its head. The plan's
+`Review receipts on the head` step reads them and sets the `fast-ring` output, and its gate reports as
+`quality-gate (fast ring)`, as a draft's does. If the step can't read the statuses, it fails open to the full ring.
+When the second receipt lands, `ci-after-review.yml` (main's copy, on that `status`) re-runs the head's fast-ring
+CI run in full. If the run is still going, it cancels it first. The re-run plans again, sees both receipts and runs
+ring 1, so the required `quality-gate` still only ever comes from a full run. The run's own finish (`workflow_run`
+of CI) is a second wakeup making the same check, so a run whose plan or cancel outlasts the status wakeup's 3-minute
+wait is promoted when it finishes. Both act only on the run's current attempt, and only while the PR is still open
+and ready with this commit as its head, checked again just before the cancel and the re-run: a push in between
+leaves the old run alone.
+
 Escalations within ring 1:
 
 - **Security-sensitive paths** (`security_sensitive: true` in the catalog: Transport, Local,
@@ -781,7 +794,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - CodeQL on a pull request analyses only the languages the change reaches (`codeql.yml`
      `languages`, #464): C# for `.cs`, `.csproj`, `Directory.*` and the like; JavaScript for
      scripts, pages, npm manifests and `pwa/`; Actions for `.github/`. `main` and the weekly
-     run analyse every language. C# uses the pinned init action's dependency cache: only a
+     run analyse every language, one job per language. A pull request analyses its languages
+     in one job (one multi-language init, P0 Dec 21: one hosted runner, not three) and uploads
+     each language's SARIF under the same `/language:X` category main's jobs use. C# uses the pinned init action's dependency cache: only a
      push to `main` restores and saves (`full`); every other C# context, including fork PRs
      and the weekly run, only restores (`restore`). Other languages disable that cache.
      This caches dependencies, not a scan: every selected language still analyses the
@@ -823,7 +838,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    an owner or Chief call, may dispatch `critical-release` with a reason. A `release=dev` or `release=train` dispatch
    of `ci.yml` on main is the release dispatch (validation-rings design §3.10): before any build, the plan job's
    guard refuses it unless that commit's `ci.yml` push run and its `Full <sha>` run (not skipped or cancelled) are
-   green, the latest finished daily `schedule` run isn't red (one red only on the waived win-arm64 legs, #2454, isn't), and the commit isn't already the latest release; `dev`
+   green, the newest finished daily ring isn't red (one red only on the waived win-arm64 legs, #2454, isn't; the daily ring is the newest completed `schedule` run or `Ring <sha>` dispatch on main, red or green, and one over 36 hours old means wait), and the commit isn't already the latest release; `dev`
    is also refused once 4 `dev` or `critical` releases are running, succeeded or published (a red run whose `publish`
    job succeeded) in the last 24 hours (`critical` counts but is never refused; `train` doesn't count). Under the
    publish lock, `publish` checks again: main's head must be the commit or one whose R0 and R1 passed, and the commit
@@ -839,6 +854,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    `queue` yet: workflow-lint.yml allows only its exact publish/evaluate locations (#951, #1922). CodeQL,
    perf and the relay
    workflow run apart and don't hold a release.
+   A **Ring** is a dispatch of main with `release=none` (titled `Ring <sha>`): the whole ring, which never publishes
+   and stands in for the daily `schedule` run. The CI lane dispatches one when the 04:17 PT cron is late or the newest
+   daily ring is over 36 hours old (owner P0, Dec 22).
 8. **Keeping the selector honest:** a whole-ring run (ring 2, every gated job) also says in its
    summary which jobs ring 1 chose for the same change. For every ring-2
    failure, a nightly job asks whether ring 1's selection for that PR would have included
@@ -1570,7 +1588,7 @@ same-repository PR's idle `ab-ci-pr` runners admit (lightest first, as on main; 
 so the owner can switch that back without a workflow change. On Dec 2 (20 main and 40 same-repo PR runs), PR shards 3-4 on
 `ab-ci` waited a median 13 minutes (90th percentile 37, max 52) against hosted shards 1-2's 5 (11, 13), and main's
 shards queued behind them (#5034). Pool labels are now required even without inventory admission; no runner may have both.
-With `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and `AB_CI_RUNNER_POOLS=true`, each takes
+With a runner pool key (`AB_CI_RUNNER_POOL_APP_KEY`, else `AB_CI_AUTOMATION_APP_PRIVATE_KEY`) and `AB_CI_RUNNER_POOLS=true`, each takes
 only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
 ([ci-runners.md](../docs/design/ci-runners.md)). A main push with `AB_CI_MAIN_PUSH_SHARDS` (and `AB_CI_MAIN_PUSH_LINUX_SHARDS`)
 set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. `AB_CI_PR_STATIC_SHARDS` does the same for
@@ -1578,6 +1596,7 @@ every pull request (same-repository, not `fixes-main`: listed Windows shards to 
 a main push that finds that many earlier main-push runs unfinished runs those shards and `product-complete` hosted instead. With `AB_CI_MAIN_LANES` set to `2` or `3`, first-attempt main pushes share that many concurrency groups by the last digit of the run number, so GitHub keeps one run going and the newest waiting in each and drops superseded waiting runs without any runner; `main-spill` is off while it is set ([ci-runners.md](../docs/design/ci-runners.md), "Main's lanes"). Fork PRs use hosted runners for all shards.
 With `AB_CI_MAIN_LINUX=true`, a push to main (and nothing else) runs its light jobs and its listed Ubuntu shards (never `coalesce`, whose token can write) on
 `ab-ci-linux` whatever `AB_CI_LINUX_PRODUCT` says ([ci-runners.md](../docs/design/ci-runners.md#mains-linux-jobs-on-ab-ci-linux-ab_ci_main_linux)).
+With `AB_CI_LINUX_LIGHT_LABEL=true` those light jobs (not the shards) ask for `ab-ci-linux-light` instead, a label SRE also gives Linux runners that take no product shard.
 Only with `AB_CI_LINUX_PRODUCT=true` do Ubuntu product shards use idle `[self-hosted, linux, x64, ab-ci-linux]` capacity from that
 same isolated inventory, up to three shards (2-4), independently of the Windows pool switches.
 Shard 1 stays hosted so its named relay Docker container and port binding cannot leak across jobs.
@@ -1759,7 +1778,10 @@ one compiled in that shard. Each of the six steps tolerates its own failure (a w
 cut short by its timeout or a cancel is removed, file by file from the tar's own list, before the build; what they cost in
 time and disk still counts against the job. `CiPlan` fails if another `ci.yml` job could download the artifact: a
 `download-artifact` step with no name, or a name or pattern (`*`, `?`, sets; expressions by the strings they quote) that
-could match either system's, or a `gh run download`. It does not see other ways of calling the artifacts API. Main
+could match either system's (a negated or escaped selector counts as a match), or a `gh run download`, a run naming an artifact's zip
+or `archive_download_url`, a reusable workflow, or a local action outside the two it has checked for artifact access. The
+product job's token reads only contents and actions, and a taker runs `dotnet restore` in place of the build, so packages
+a maker's build put in its own NuGet folder, which the tar does not carry, are there for `--no-build` tests and `publish`. Main
 pushes, dispatches, the daily ring, self-hosted and Arm64 legs never look for one.
 
 #### Cache-key preparation; T2 wiring pending
@@ -2036,9 +2058,24 @@ A green run says nothing about a main it never saw.
   `arm: no reason=stale head=<40 hex> base=<40 hex|unknown> age-hours=<n.n> run=<id>`. `base` is the newest commit of main at or
   before the run's creation, when it is among main's last 100. Beside any other refusal, and when the age is unreadable, the
   ordinary `arm: no reason=...` lines are printed, with `freshness stale: ...` among them.
-- **Refreshing a stale pull request by hand**, until the automatic refresh lands: close and reopen it (one at a time, at most two
-  in flight) so CI runs on a new merge with current main, then re-arm with `gh pr merge --auto --squash --match-head-commit <head>`.
-  A re-run does not help: it tests the old merge commit again. Never close and reopen a pull request another open one is based on.
+- **The refresh** (merge-step, so only with `MERGE_STEP` on). A ready pull request into main that arm-check refuses only as stale
+  (its stale line, above) is closed and reopened so CI runs on a new merge with current main, with one comment saying why, when
+  `FRESHNESS_REFRESH` is `on`; otherwise merge-step logs `#<n> would refresh at <head>: ...`. It never refreshes a draft, one from
+  another repository, one another open pull request is based on, one that conflicts with main (`DIRTY`: GitHub runs no CI on it, so
+  a refresh would only repeat), one whose CI is queued or running, one it refreshed at the same head less than
+  `FRESHNESS_MAX_AGE_HOURS` ago (its comment's head marker: a reopen that starts no CI run is not closed again each run), or one
+  whose suites it can't all read; anything it can't read is no refresh, logged `#<n> not refreshed at <head>: <why>`. At most `FRESHNESS_REFRESH_MAX`
+  (default 2; a value that isn't a count refreshes none) a run, oldest first. Just before the close it reads the pull request again and
+  judges it again: arm-check must still refuse it only as stale at the same head, and the guards and the stack-base read must
+  still pass, so a push, CI run, hold or failed receipt since the snapshot is not closed; GitHub's close takes no expected head, so a push
+  in the moment between that read and the close is the residual. It reopens it at once and then posts its comment; a run whose
+  reopen fails (an `::error::` and a summary line) closes nothing more. A close that reports failure may still have been applied,
+  so the reopen is sent then too and the run fails. The step execs merge-step, so a cancelled run's signal
+  reaches it: it then judges no further pull request and starts no close, and reopens one it has closed. A runner lost between
+  the close and the reopen is the residual.
+  Turn it on after `FRESHNESS_RULE=on` and `MERGE_STEP=on`; to stop, set it to `off`.
+  By hand, as before: close and reopen it (never one another open pull request is based on), then re-arm with
+  `gh pr merge --auto --squash --match-head-commit <head>`. A re-run does not help: it tests the old merge commit again.
 Neither freshness nor CI/review carry-over releases a held phase or admits a PR.
 Changes to `merge-rule.yml` are themselves ENTIRE-review changes. The existing
 merge rule and its other gates remain in force; this table does not change the
@@ -2215,9 +2252,10 @@ any version, then ` CLEAN FULL exact head`, and no `NOT CLEAN` or Opus in any ca
 A sensitive change over 400 still arms, with a warning. The
 native-clients lint red is merge-rule's checks' concern, not this command's. It arms nothing itself.
 
-`.github/workflows/auto-arm.yml` ("Auto arm") arms on that verdict. On a pull request's event
-(opened, reopened, ready, pushed, labelled, unlabelled, back to draft) it judges that pull request;
-after each Merge rule run, every 30 minutes and on a dispatch without a number it sweeps the open
+`.github/workflows/auto-arm.yml` ("Auto arm") arms on that verdict. On an armed pull request's event
+(opened, reopened, ready, pushed, labelled, unlabelled, back to draft) it judges that pull request; an unarmed
+one's event starts no job (CI congestion, Dec 18), since each such event starts a Merge rule run whose completion
+sweeps. After each Merge rule run that passed or failed (a skipped or cancelled one posted no verdict), every 30 minutes and on a dispatch without a number it sweeps the open
 same-repository pull requests into main (every page) that are armed or ready with merge-rule green. Per pull
 request it reads one GraphQL snapshot (`quality/auto-arm-snapshot.graphql`, plus REST's
 `previous_filename` for a rename or copy), runs main's arm-check on it, and acts only on `arm: yes`
@@ -2238,6 +2276,16 @@ head and its `merge-rule-generation` checkpoint, read again in one query just be
 generation the snapshot judged (`repository.main`) and still posted by the `status_poster` (another writer's
 checkpoint under that name merges nothing and is named in the summary). Its runs share one group (`merge-step`), so
 its merges never race each other. Anything else merges nothing until the next Merge rule run or sweep; an unreadable main fails the step.
+`agent-bridge-quality landing-plan` (docs/design/landing-train.md, slice T2) prints the batch a landing train would take:
+the merge step's candidates, judged through the merge step's own snapshot and `arm-check`, oldest first, up to `--max`
+(8), all read on one main commit and generation. It only reads: it never disarms, merges, comments or writes a ref, and no
+workflow runs it yet (`LandingPlanTests`).
+`agent-bridge-quality landing-candidate` (slice T3) builds that batch's candidate through GitHub's API only: for each member
+it has GitHub merge the exact head into a scratch branch (`landing-scratch/NAME`), then writes one single-parent commit with
+the merge's tree on the candidate's tip, which is the parent and tree GitHub's squash of that member onto main will have. A
+member that conflicts or adds nothing is left out; any other failure stops the build with nothing published. The scratch
+branch is deleted at the end, and only `--publish on` with main unmoved creates `landing/NAME`. It never merges a pull
+request or touches main, it needs a token that may write contents, and no workflow runs it yet (`LandingCandidateTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
@@ -2251,7 +2299,8 @@ commits went green. Unset or anything else keeps the
 arming above, which is the kill switch. Only with `MERGE_STEP` on do merge-rule's scoped writers take head locks (with
 `MERGE_RULE_HEAD_LOCK` not off and `FLEET_MERGERULE` not off). While it is on, an armer outside this workflow (the Chief
 watcher) has its arms removed on the next run; turn off the repository's "Allow auto-merge" so none is made.
-It checks out and builds main only, never the pull request, refuses a fork's event before
+It checks out and builds main only, never the pull request (it restores the evaluator merge-rule.yml caches per main
+commit, under the same key, and publishes main only on a miss), refuses a fork's event before
 anything runs, and mints the automation App's (6005029) token after the build with contents and pull
 requests write and nothing else. merge-rule leaves out its runs by file, not name
 (`ignore_workflow_paths`), and only under pull_request_target, workflow_run or schedule, which run
@@ -2491,7 +2540,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   waiting or pending, means waiting; that judge in progress with a start means running (the `backstop` job never
   counts). A re-read costs 2 of 20 reads a sweep, so at most 10 runs are checked (the script acts on 15); the rest
   wait for the next sweep. A run with neither a pull request nor a head_sha is skipped; a listing missing workflow_runs
-  or total_count, or short of its total_count, refuses before any write; an unwritable ghost file refuses before any
+  or total_count refuses before any write. One short of its total_count (run 51066043747: GitHub counted pending runs
+  it never listed) or past the page cap warns and sweeps what it listed, keeping the ghost and holder files whole: a run
+  is not newest only beside a newer listed run, so a missing one can only keep a run. An unwritable ghost file refuses before any
   read, and a failed ghost save still prints every action and exits 1. Pull-request state comes from the sweep's single
   GraphQL snapshot, so a pull request that changes after it is a bounded race: the only write it can lead to is a plain
   cancel of a run the fresh re-read confirms still queued, waiting or pending (2 reads, as above), with that run's
@@ -2626,7 +2677,10 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   that upload is not evidence the tests passed. Publishing still requires the existing gates,
   both architectures' artifacts and the Arm64 SBOM. But one self-test flake (#2026) should not
   hold a release: the smallest safe change, proposed to Quality in the B3b PR, retries only that step,
-  once, on win-arm64, with a warning naming #2026. `publish-gate` is unchanged; two failures still block.
+  once, on win-arm64, with a warning naming #2026. `publish-gate` is unchanged. Two failures do not block: the job
+  (`app (win-arm64)` or `app-installer (win-arm64)`) ends red, the permanent waiver above has `app-gate` count that as
+  success, and the Arm64 package, which `app-pack` uploaded before the self-test ran, is published with its self-test failed
+  twice whenever `publish-gate`'s other requirements hold.
   A crash can leave high contrast on, so the retry would skip the contrast transition: on CI,
   `build/app-self-test.ps1` records the setting before the first attempt, and a later attempt stops
   what is left of the app, puts the setting back and refuses to run if it cannot

@@ -128,8 +128,11 @@ public sealed class RelayMessageCompositionTests : IDisposable
         Directory.CreateDirectory(folder);
         await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true }, Parts());
         Assert.NotNull(composed);
-        var lite = RelayMessageComposition.LiteSender(composed, folder, mode, new Link(Self), null, key.Public);
+        var raw = new Link(Self);
+        var lite = RelayMessageComposition.LiteSender(composed, folder, mode, raw, null, key.Public);
         Assert.Same(composed.Sender, lite.Relay);
+        // A receipt lookup goes straight over the raw link, as ForHost's does, never through custody.
+        Assert.Same(raw, lite.Probes);
         Assert.True(Directory.Exists(Path.Combine(folder, "relay-message-outbox")));
 
         var socket = new Socket(Self);

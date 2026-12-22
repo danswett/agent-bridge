@@ -449,7 +449,7 @@ public sealed partial class ReplyService
                     string? Fence() => !Current(true) ? "recovery authority changed" : !unrecorded() ? "the reply was recorded meanwhile" : null;
                     var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = Fence, Final = Fence };
                     owned = null;
-                    if ((await injector.InjectAsync(session.ProcessId!.Value, plan)).Status != InjectionStatus.Typed) { return reason; }
+                    if ((await ResumeKeysAsync(session.ProcessId!.Value, plan)).Status != InjectionStatus.Typed) { return reason; }
                     log($"lane recovered {requestId}");
                 }
                 finally { gate.DoneTyping(); }

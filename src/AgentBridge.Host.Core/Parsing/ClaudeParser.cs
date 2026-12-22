@@ -51,8 +51,8 @@ namespace AgentBridge.Host.Core.Parsing;
 //     background command without a task-notification (2.1.318, #4152).
 // A nested agent's start and parent are written only beside it (ClaudeSubagents, Nested).
 // What any sub-agent says is in its own transcript, never in the session's response.
-// Sign-in and turn-ending errors (session.attention): TODO(#800), once a real redacted sample of
-// Claude Code's is captured (AgentErrors). None was in #800's sample, and no string is guessed meanwhile.
+// Sign-in and turn-ending errors (session.attention): Claude Code's own API-error entries (#867,
+// AgentErrors.Claude), read from their structured fields; their words are never shown.
 internal sealed class ClaudeParser(SessionState state, TimeProvider time) : TranscriptParser(state, time)
 {
     static readonly IReadOnlyList<byte[]> Markers =
@@ -202,13 +202,13 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                 S.Compactions++;
                 break;
             case "custom-title":
-                if (Json.Str(e, "customTitle") is { } set && !Invisible.Blank(set)) { S.CustomTitle = set; }
+                if (ClaudeTitle.Clean(Json.Str(e, "customTitle")) is { } set) { S.CustomTitle = set; }
                 break;
             case "ai-title":
-                S.AgentTitle = Text.NonBlank(Json.Str(e, "aiTitle")) ?? S.AgentTitle;
+                S.AgentTitle = ClaudeTitle.Clean(Json.Str(e, "aiTitle")) ?? S.AgentTitle;
                 break;
             case "summary":
-                S.AgentTitle ??= Text.NonBlank(Json.Str(e, "summary"));
+                S.AgentTitle ??= ClaudeTitle.Clean(Json.Str(e, "summary"));
                 break;
         }
     }
@@ -238,6 +238,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                 return true;
             case "attachment" when QueuedPrompt(e) is { } queuedText:
                 ResetReplyIdentity(known: true);
+                NewTurn();
                 UserPrompt(queuedText, at);
                 return true;
             case "system":
@@ -490,6 +491,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             // the person's message nor a prompt counted, and the text in it is the delegate's.
             S.UncountedTurn = true;
             S.ForgetReasoning();
+            NewTurn();
             S.SetStatus(SessionStatus.Working);
             S.Activity(at);
             return;
@@ -501,6 +503,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             return;
         }
         ResetReplyIdentity(known: true);
+        NewTurn();
         UserPrompt(text, at);
     }
 
@@ -510,6 +513,10 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
         // "<synthetic>" marks a message Claude wrote itself (an API error, say); it says
         // nothing about which model the session runs.
         if (Text.NonBlank(Json.Str(message, "model")) is { } model && !model.StartsWith('<')) { S.Model = model; }
+        var synthetic = Json.Str(message, "model")?.StartsWith('<') == true;
+        // An API error's words quote the API's reply: it is shown as the host's sentence (#867).
+        var apiError = AgentErrors.Claude(e, Now(at));
+        var said = false;
         var askedForTools = false;
         var record = RecordId;
         if (record is null || _replyRecords.Count >= MaxReplyRecords || !_replyRecords.Add(record))
@@ -538,7 +545,9 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                     part++;
                     _responseContiguous = false;
                     break;
-                case "text" when Text.NonBlank(Json.Str(block, "text")) is { } text:
+                case "text" when Text.NonBlank(Json.Str(block, "text")) is { } written:
+                    var text = apiError?.Message ?? written;
+                    said |= !synthetic;
                     // One reply can hold several text blocks, in one entry or (as Claude
                     // streams them) in several entries sharing the message id: they are
                     // one response, not each other's replacements.
@@ -565,7 +574,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                         part++;
                     }
                     S.Response = append ? S.Response + "\n\n" + text : text;
-                    if (Json.Str(message, "model")?.StartsWith('<') != true) { PublishMainText(S.Response); }
+                    if (!synthetic) { PublishMainText(S.Response); }
                     S.ResponseTurn = S.TurnId;
                     _responseMessage = key;
                     _responseContiguous = messageId is not null;
@@ -599,7 +608,32 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
         var stop = Json.Str(message, "stop_reason");
         var finished = stop is "end_turn" or "stop_sequence" && !askedForTools && !S.Tools.AnyRunning;
         S.SetStatus(finished ? SessionStatus.Idle : SessionStatus.Working);
+        if (apiError is not null)
+        {
+            S.FailTurn(at);
+            Failed(apiError);
+        }
+        else if (!synthetic && (said || askedForTools))
+        {
+            // As Copilot's Answered: the fleet's durable error clears only on an answer dated after it.
+            if (at is { } t && (S.AnsweredAt is null || t > S.AnsweredAt)) { S.AnsweredAt = t; }
+            if (S.Attention is { Kind: AttentionKind.SignInNeeded } signIn && at > signIn.Since) { S.Attention = null; }
+        }
         S.Activity(at);
+    }
+
+    // As Copilot's (CopilotParser.NewTurn, Answered, Failed): a turn starting leaves another error
+    // behind, never a sign-in; only the model's own text or tool call after it clears that, and
+    // another error while it needs sign-in leaves it needing sign-in.
+    void NewTurn()
+    {
+        if (S.Attention is { Kind: not AttentionKind.SignInNeeded }) { S.Attention = null; }
+    }
+
+    void Failed(Attention attention)
+    {
+        if (!(S.FailedAt >= attention.Since)) { S.FailedAt = attention.Since; }
+        if (attention.Kind == AttentionKind.SignInNeeded || S.Attention is not { Kind: AttentionKind.SignInNeeded }) { S.Attention = attention; }
     }
 
     internal static bool IsInterrupt(string text) => text.StartsWith("[Request interrupted by user", StringComparison.Ordinal);

@@ -1,4 +1,5 @@
 import { defineConfig, devices } from '@playwright/test';
+import { playwrightIgnores } from './test/playwright-ignores.mjs';
 
 // The PWA in Chromium and WebKit (Safari's engine), served as GitHub Pages serves it:
 // built by tools/build-site.mjs, at the site's root, with the CSP in the page.
@@ -9,10 +10,8 @@ const PORT = Number(process.env.PWA_TEST_PORT) || 8790;
 export default defineConfig({
   testDir: 'test',
   testMatch: /.*\.spec\.mjs$/,
-  // CI runs test/e2e in a job of its own, the one that builds the dev stack those specs need
-  // (ci.yml pwa-e2e). Its other Playwright jobs set PWA_SKIP_E2E to leave them out, rather than
-  // have them skip themselves there.
-  testIgnore: process.env.PWA_SKIP_E2E ? '**/e2e/**' : undefined,
+  // test/e2e only in its own CI job; the typing-latency runs only with PWA_TYPING_PERF=1.
+  testIgnore: playwrightIgnores(process.env),
   timeout: 60000,
   fullyParallel: false,
   // Two workers on CI. A trial (#2454) gives Chromium three; WebKit stays at two (a third made it slower
