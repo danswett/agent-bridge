@@ -165,6 +165,32 @@ public class TranscriptFileSizeTests
         Assert.Equal((SessionStatus.Idle, new FileInfo(path).Length), (tracker.Update(discovered).Status, tracker.TranscriptConsumed));
     }
 
+    // #8458 HmNUq: a reset with dated turns whose anchor read fails publishes, on the next unchanged pass, the new transcript's anchor, never
+    // the bytes the old transcript ended with.
+    [Fact]
+    public void A_reset_whose_anchor_read_failed_publishes_the_new_transcripts_anchor()
+    {
+        using var f = new Fixture();
+        const string id = "68686868-6868-4686-8686-686868686868";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        tracker.Update(discovered);
+        Assert.NotNull(tracker.TranscriptAnchor);
+        File.WriteAllText(path, "");
+        Fixture.Append(path, Copilot.User("again, longer", 7), Copilot.TurnStart(8), Copilot.TurnEnd(9));
+        tracker.Tail!.AfterParse = () => throw new IOException("anchor read failed");
+        tracker.Update(discovered);
+        tracker.Tail.AfterParse = null;
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        tracker.Update(discovered);
+        var bytes = File.ReadAllBytes(path);
+        Assert.Equal(bytes.Length, tracker.TranscriptConsumed);
+        Assert.Equal(bytes[^tracker.TranscriptAnchor!.Length..], tracker.TranscriptAnchor);
+        Assert.NotEmpty(tracker.TranscriptAnchor);
+    }
+
     // Q8's P1 at dfb20a52, again on #8458's threads: a metadata event (session.start, session.resume) changes no status, so the default Idle it
     // dates is not the runtime's own idle. A cold start or a reset transcript that holds only metadata gives no consumed length.
     [Theory]
