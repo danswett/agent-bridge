@@ -702,6 +702,33 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal(1, live.Sends);
     }
 
+    // #8442: a turn its own idle settled without the prompt response stays runtime-ingested (never claimed processed) but is final: the
+    // durable receipt says idle-settled, its body is released and it no longer counts as live.
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task An_idle_settled_turn_is_final_and_releases_its_body(bool ingestedFirst)
+    {
+        using var drain = Drain(Store(), runtime: live)!;
+        await drain.StartAsync();
+        using var replies = Store();
+        var reply = new InboxReplies("acct", () => replies, _ => { }, () => now);
+        var request = new AgentBridge.Protocol.ReplyRequest { Id = "ls", Request = Guid.NewGuid().ToString(), Text = "hello" };
+        Assert.Equal(AgentBridge.Protocol.AnswerOutcome.Queued, (await reply.ReplyAsync(request, null, default)).Outcome);
+        var id = Guid.Parse(request.Request);
+        await drain.DrainAsync();
+        if (ingestedFirst)
+        {
+            live.Progress[id] = S.RuntimeIngested;
+            await drain.DrainAsync();
+            Assert.Equal(new Receipt(S.RuntimeIngested), replies.Outcome(id)!.Value.Receipt);
+        }
+        (live.Progress[id], live.Reasons[id]) = (S.RuntimeIngested, Receipt.IdleSettled);
+        await drain.DrainAsync();
+        Assert.Equal(new Receipt(S.RuntimeIngested, false, Receipt.IdleSettled), replies.Outcome(id)!.Value.Receipt);
+        Assert.True(replies.Outcome(id)!.Value.Receipt.IsTerminal);
+        Assert.Null(replies.Load(id));
+        Assert.Equal(1, live.Sends);
+    }
+
     // Evidence counts only from the runtime that admitted the operation, for that turn: a replacement runtime (another keeper incarnation) or a
     // different turn proves nothing, and the receipt stays admitted.
     [Theory]
@@ -857,6 +884,7 @@ public sealed class KeeperDrainTests : IDisposable
     sealed class LiveRuntime : IInboxAdapter
     {
         public readonly Dictionary<Guid, S> Progress = [];
+        public readonly Dictionary<Guid, string> Reasons = [];
         readonly HashSet<Guid> took = [];
         public string Turn = "turn-1";
         public int Sends;
@@ -870,7 +898,7 @@ public sealed class KeeperDrainTests : IDisposable
             return Sends > 1 && Hold is { } hold ? hold.Task : Task.FromResult(new AdapterResult(Outcome.Admitted, Turn, State: S.ProviderAdmitted));
         }
         public Task<AdapterResult> QueryOutcomeAsync(Guid id, CancellationToken ct) => Task.FromResult(!took.Contains(id) && !Progress.ContainsKey(id)
-            ? new AdapterResult(Outcome.Unknown, Reason: "unknown-operation") : new AdapterResult(Outcome.Evidence, Turn, State: Progress.GetValueOrDefault(id, S.ProviderAdmitted)));
+            ? new AdapterResult(Outcome.Unknown, Reason: "unknown-operation") : new AdapterResult(Outcome.Evidence, Turn, Reasons.GetValueOrDefault(id), State: Progress.GetValueOrDefault(id, S.ProviderAdmitted)));
         public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => throw new NotSupportedException();
         public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct) => throw new NotSupportedException();
         public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct) => throw new NotSupportedException();

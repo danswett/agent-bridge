@@ -59,7 +59,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // Turn-content session/update variants (prompt-turn#session-updates); command, mode, config, info and usage updates may come outside any turn.
     static readonly HashSet<string> TurnContent = ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"];
     // The session events a runtime turn is read from: assistant.turn_start opens one (a run has several model turns) and assistant.idle settles it.
-    static readonly AcpClientMeta Subscribed = new(new(["assistant.turn_start", "assistant.idle"], Interactive: false));
+    // session.idle and the subagent events are its background work (#8288 row 9).
+    static readonly AcpClientMeta Subscribed = new(new(["assistant.turn_start", "assistant.idle", "session.idle", "subagent.started", "subagent.completed",
+        "subagent.failed"], Interactive: false));
     // Only identity, progress and result outlive submission: the payload is dropped once its prompt write was attempted or it was withdrawn.
     sealed class Op(Guid id, string fingerprint, InboxPromptBody prompt)
     {
@@ -71,7 +73,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         // session is idle, never as steering (a steer always skips it) and never counted as urgent mail a steer could take.
         public bool Command;
         // Marked: the keeper's written mark was taken before a steer, so its prompt fallback is not asked again. Steered: injected into a turn.
-        public bool Marked, Steered;
+        // IdleSettled: its turn was ended by its own idle (SettleAsync), not by the prompt response, so its runtime-ingested receipt is final.
+        public bool Marked, Steered, IdleSettled;
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
         // For steering held mail: its class and sender, when it was held, and whether a steer was already tried (never twice).
@@ -131,6 +134,15 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     sealed record RuntimeTurn(string Id, DateTimeOffset Since) { public readonly List<Op> Steered = []; }
     RuntimeTurn? runtime;
     long runs;
+    // #8288 row 9 (N9): background work the session still runs. `settling`: the main loop went idle (assistant.idle) but the session has not
+    // (session.idle defers while background agents or attached shells are in flight, CLI 1.0.129); `agents`: subagents started and not yet
+    // ended, by their parent tool call. session.idle clears both, so an end never seen is not waited on. It never holds a prompt.
+    bool settling;
+    readonly HashSet<string> agents = [];
+    int Background => Math.Max(agents.Count, settling ? 1 : 0);
+    // How much background work is running: nonzero from the loop's idle until the session's, or while a subagent runs. A "background" event
+    // says each change.
+    public int BackgroundWork { get { lock (gate) { return Background; } } }
     string? Live => (current ?? writing)?.Id ?? runtime?.Id; // under gate: the turn a question or tool call now belongs to
     bool early, quiesced, lost, retrying; // early: turn content arrived for `writing` before its write completed
     bool? earlyIdle; // under gate: `writing`'s top-level assistant.idle after its early content (its aborted flag), applied once the write completes
@@ -759,7 +771,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // An answer operation is known by its one written attempt: admitted, then answer-resolved once its correlated evidence is seen; its NativeId is
     // the answered one, so the keeper journal matches it to the admission it recorded.
     public Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct) { lock (gate) { return Task.FromResult(ops.TryGetValue(operationId, out var op)
-        ? new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Now.Turn, op.Now.Reconciling ? "reconciling" : op.Steered && op.Now.Settled ? Host.InboxHost.SteerSettled : null, State: op.Now.State)
+        ? new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Now.Turn, op.Now.Reconciling ? "reconciling" : op.Steered && op.Now.Settled ? Host.InboxHost.SteerSettled
+            : op.IdleSettled && op.Now is { Settled: true, State: RuntimeIngested } ? Receipt.IdleSettled : null, State: op.Now.State)
         : answers.TryGetValue(operationId, out var a) && a.Result is { IsCompletedSuccessfully: true, Result: { Outcome: Outcome.Answered } answered }
             ? new AdapterResult(Outcome.Evidence, answered.NativeId, State: answerResolved.Contains(operationId) ? AnswerResolved : ProviderAdmitted)
         : new AdapterResult(Outcome.Unknown, Reason: "unknown-operation")); } }
@@ -819,8 +832,21 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     {
         if (p.ValueKind != JsonValueKind.Object) { return; }
         // A subagent's events are activity for our turn (Heard), never its end.
-        var sub = p.TryGetProperty("agentId", out _);
         var data = p.TryGetProperty("data", out var d) ? d : default;
+        var sub = p.TryGetProperty("agentId", out _);
+        lock (gate)
+        {
+            if (sessionId is null || Text(p, "sessionId") != sessionId || lost) { return; }
+            var before = Background;
+            switch (Text(p, "type"))
+            {
+                case "subagent.started" when Text(data, "toolCallId") is { } call && agents.Count < capacity: agents.Add(call); break;
+                case "subagent.completed" or "subagent.failed" when Text(data, "toolCallId") is { } call: agents.Remove(call); break;
+                case "assistant.idle" when !sub: settling = true; break;
+                case "session.idle" when !sub: settling = false; agents.Clear(); break;
+            }
+            if (Background != before) { Emit("background", null, null); }
+        }
         Asked[] orphaned;
         lock (gate)
         {
@@ -880,7 +906,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         lock (gate)
         {
             if (current != turn || turn.Idles != idle || turn.Claimed || lost) { return; }
-            turn.Claimed = true;
+            turn.Claimed = turn.Op.IdleSettled = true;
         }
         await End(turn, aborted ? "cancelled" : IdleUnanswered);
         _ = PumpAsync();
@@ -1023,6 +1049,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             foreach (var op in held.Where(o => o.Admission.Task.IsCompleted)) { op.Now.Reconciling = true; }
             Emit("unknown", current, null, turnId: runtime?.Id); // a runtime turn's end can no longer be seen either
             runtime = null;
+            settling = false; agents.Clear(); // nor can the end of its background work
             foreach (var q in questions.Values) { Retire(q.Question.Id, q.Turn); Emit("question-closed", null, null, q.Question.Id); } // no response can reach the agent any more
             questions.Clear();
             resolving.Clear(); // nor can its evidence: answered questions stay admitted, never resolved

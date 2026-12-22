@@ -16,7 +16,7 @@ namespace AgentBridge.Inbox.Adapters.Codex;
 // answered by AnswerAsync with the request's own response.
 // #8493: a turn whose turn/completed is lost would stay open for ever; one with no runtime activity faults turn-silent (TurnSettle), report-only.
 public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string version = "1", int capacity = CodexAppServerAdapter.Capacity, string? model = null, bool plan = false,
-    Func<TimeSpan, CancellationToken, Task>? wait = null) : IInboxAdapter
+    string? approvalPolicy = null, Func<TimeSpan, CancellationToken, Task>? wait = null) : IInboxAdapter
 {
     readonly Func<TimeSpan, CancellationToken, Task> after = wait ?? Task.Delay;
     public Func<DateTimeOffset> Clock { get; init; } = () => DateTimeOffset.UtcNow;
@@ -174,7 +174,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         using var bound = new CancellationTokenSource(NegotiateWithin);
         await rpc.RequestAsync("initialize", new CodexInitialize(new("agent_bridge", "Agent Bridge", version), plan ? new(true) : null), CodexJson.Default.CodexInitialize, bound.Token);
         await rpc.NotifyAsync("initialized", bound.Token);
-        var thread = await rpc.RequestAsync("thread/start", new CodexThreadStart(cwd, model), CodexJson.Default.CodexThreadStart, bound.Token);
+        var thread = await rpc.RequestAsync("thread/start", new CodexThreadStart(cwd, model, approvalPolicy), CodexJson.Default.CodexThreadStart, bound.Token);
         var id = thread.GetProperty("thread").GetProperty("id").GetString();
         // Without a model to name, Plan mode cannot be asked for, and a session launched to plan must not quietly run without it.
         if (plan && (model ?? Text(thread, "model")) is not { Length: > 0 }) { throw new InvalidDataException("codex:plan-mode-needs-a-model"); }
