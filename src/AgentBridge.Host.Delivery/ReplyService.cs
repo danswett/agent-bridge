@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.Processes;
@@ -365,13 +364,15 @@ public sealed partial class ReplyService : ISessionReplier
             if (!options.PlatformSupported) { return Refused("replying is not supported on this platform yet; reply at the machine"); }
             if (probe.Active() is { } active) { return Refused(active); }
             if (Replies.Check(request) is { } invalid) { return Refused(invalid); }
-            if (request.HandoffText is not null && (request.StillCurrent is null || request.ClearConfirmation is not null ||
-                request.Attachments is { Count: > 0 }))
+            if (request.HandoffText is not null && (request.StillCurrent is null || request.ClearConfirmation is not null))
             { return Refused("delivery handoff requires a fenced text-only reply and current queue capability"); }
             var refs = request.Attachments ?? [];
             if (refs.Count > 0 && attachments is null) { return Refused("this host does not take attachments; send the text alone, or attach at the machine"); }
             var session = source.GetForDelivery(request.Id);
             if (session is null) { return Stale("the session has ended"); }
+            // Only Claude's handoff types attachments: their @path mentions are part of the fenced text (#7670 review).
+            if (request.HandoffText is not null && refs.Count > 0 && session.Agent != AgentKind.Claude)
+            { return Refused("delivery handoff requires a fenced text-only reply and current queue capability"); }
             if (request.QueueSubmit && !QueueSubmitPolicy.CanEnqueue(session.Agent, DeliveryTerminalKind.Unknown))
             { return Refused("native queue submission is unverified for this adapter and terminal"); }
             if (request.ClearConfirmation is not null && (request.Intent != ReplyIntent.Steer || session.Agent != AgentKind.Copilot))
@@ -1021,11 +1022,8 @@ public sealed partial class ReplyService : ISessionReplier
         // (bounded per session); words it could not take out are marked.
         async Task<Attempt> StoppedAsync(string words, string check, int? typed, int bound, IReadOnlyList<ScreenRow> was)
         {
-            bool Moved() => Unchanged(hook: false);
-            // #8504 (c): the host's own press is remembered across the stop and every resume, so a read that fails after
-            // it does not leave a later empty box looking emptied by someone else.
-            var pressed = new StrongBox<bool>();
-            var left = await WithdrawAsync(agent, pid, words, bound, Fence, Moved, revoked: false, requireIdle, was, pressed);
+            var taking = new Taking(agent, pid, words, bound, Fence, () => Unchanged(hook: false), requireIdle, was);
+            var left = await WithdrawAsync(taking);
             log($"stopped typing a lane handoff into {name} {Short(session.Id)}: check={check}; {(typed is { } count ? $"{count} characters typed" : "typed part way")}; withdraw {left ?? "cleared"}");
             // P1: the box emptied without a press from the host, so its words may have been sent: never offered again.
             if (left == EmptiedUnpressed)
@@ -1043,7 +1041,7 @@ public sealed partial class ReplyService : ISessionReplier
                 ? "the input box no longer proves the reserved text; what was typed was taken back out"
                 : "the input box no longer proves the reserved text; no further keys will be sent, and what was typed may still be in the box");
             var again = withdrawals.AddOrUpdate(session.Id, 1, (_, c) => c + 1) <= MaxWithdrawals;
-            if (requestId is not null && again) { stopped = stopped with { ResumeHandoff = AgentWithdraw(session, requestId, pid, words, bound, left is null, left == ForeignDraft, Fence, Moved, requireIdle, was, pressed) }; }
+            if (requestId is not null && again) { stopped = stopped with { ResumeHandoff = AgentWithdraw(session, requestId, taking, left is null) }; }
             return new Attempt(stopped, null, KeysWent: true);
         }
 
@@ -1121,6 +1119,10 @@ public sealed partial class ReplyService : ISessionReplier
             {
                 return Done(Refused($"{name}'s input box at the machine holds a command that a reply would run; send or clear it there first"));
             }
+            // A person's idle-only send with files types no fenced handoff, so the handoff's screen check is made here: a stale Idle while the
+            // screen still shows a turn or a dialog never takes them (#7670 review; an agent's files to Claude take the handoff itself).
+            if (handoff is null && requireIdle && claim is not null && box.ForHandoff(agent, rows, requireIdle).Checks!.Any(c => !c.Passes(rows, screen.Cursor)))
+            { return Done(Refused($"{name}'s screen still shows a turn or a dialog, so nothing was typed") with { Refusal = ReplyRefusal.Busy }); }
             // m125: words already in Claude's unlabeled box (a draft, or a delivery's leftover) go with the reply as one prompt.
             before = agent == AgentKind.Claude && handoff is null && !box.Empty && box.Content.Length > 0 ? box.Content : null;
             // The agent only appends, and a line still being written at this point is not a

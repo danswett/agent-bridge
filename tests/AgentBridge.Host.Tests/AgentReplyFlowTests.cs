@@ -729,6 +729,96 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(AnswerOutcome.Delivered, (await ReplyAsync(ClaudeId, "look", Upload(Png(300)))).Outcome);
     }
 
+    // #7670 review: with the cursor reported, an empty Claude box's handoff checks include its caret, which the idle check holds to
+    // the cursor read with the rows rather than failing for want of one.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_idle_only_send_with_files_types_nothing_while_a_stale_idle_screen_still_shows_a_turn(bool cursor)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        Assert.Equal(SessionStatus.Idle, source.Get(ClaudeId)!.Status);
+        if (cursor) { console.Cursor = new ScreenCell(2, 5); }
+        console.Rows = ClaudeIdle();
+        console.Rows[^1] += " · esc to interrupt";
+        var shot = Upload(Png(100));
+        ReplyRequest Send() => new() { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "look", RequireIdle = true,
+            Attachments = [new AttachmentRef { Id = shot }] };
+
+        var result = await Replier().ReplyAsync(Send(), Peer);
+
+        Assert.Equal((AnswerOutcome.Refused, ReplyRefusal.Busy, ReplyKeyDisposition.NoKeysSent), (result.Outcome, result.Refusal, result.KeyDisposition));
+        Assert.Empty(console.Plans);
+        // The file stays for a retry once the turn has ended.
+        console.Rows = ClaudeIdle();
+        await Replier().ReplyAsync(Send(), Peer);
+        Assert.NotEmpty(console.Plans);
+    }
+
+    // #7670 review: an agent's files to Claude go in the fenced handoff, so a draft, dialog or turn drawn before any key, between chunks
+    // or before Enter stops it, and the @path mentions are part of the proven text.
+    [Theory]
+    [InlineData("none")]
+    [InlineData("before")]
+    [InlineData("between")]
+    [InlineData("enter")]
+    public async Task Files_to_Claude_in_a_handoff_are_mentioned_and_a_dialog_stops_it_before_keys_between_chunks_or_before_Enter(string at)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = ClaudeIdle();
+        var words = "look " + new string('x', 120) + " end";
+        void Dialog() => console.Rows[^1] = "eNtEr To CoNfIrM · eSc To CaNcEl";
+        if (at == "before") { console.BeforeInject = Dialog; }
+        var typed = ""; var first = true;
+        console.OnInject = plan =>
+        {
+            typed += Typed(plan);
+            console.Rows = ClaudeIdle(typed);
+            if (plan.Sends.Any(s => s.Submit != SubmitKey.None))
+            {
+                var id = "toolu_" + Guid.NewGuid().ToString("N");
+                Fixture.Append(claude, ClaudePrompt(typed),
+                    Claude.Assistant(second++, "tool_use", Claude.ToolUse(id, "Read", new JsonObject { ["file_path"] = typed.Split(' ')[0][1..] })),
+                    Claude.ToolResult(id, second++));
+                return;
+            }
+            if (at == "between" && first || at == "enter" && typed.EndsWith(" end", StringComparison.Ordinal)) { console.BeforeInject = Dialog; }
+            first = false;
+        };
+        var shot = Upload(Png(100));
+
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = words,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => words,
+            Attachments = [new AttachmentRef { Id = shot }] }, Peer);
+
+        var outcome = at switch { "none" => AnswerOutcome.Delivered, "before" => AnswerOutcome.Refused, _ => AnswerOutcome.Unconfirmed };
+        Assert.Equal(outcome, result.Outcome);
+        Assert.Equal(at == "before" ? ReplyKeyDisposition.NoKeysSent : ReplyKeyDisposition.MayHaveBeenSent, result.KeyDisposition);
+        Assert.Equal(at == "none" ? 1 : 0, console.Plans.SelectMany(p => p.Plan.Sends).Count(s => s.Submit != SubmitKey.None));
+        if (at != "before") { Assert.StartsWith("@", typed); }
+        if (at is "none" or "enter") { Assert.EndsWith(" end", typed); }
+        if (at == "between") { Assert.DoesNotContain(" end", typed); }
+        // Refused before any key, the file stays for a retry.
+        if (at == "before") { Assert.Equal(1, store.Count); }
+    }
+
+    [Fact]
+    public async Task A_Codex_handoff_with_files_is_refused_before_anything_is_claimed_or_typed()
+    {
+        console.Rows = CodexIdle();
+        var shot = Upload(Png(100));
+
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "look",
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => "look",
+            Attachments = [new AttachmentRef { Id = shot }] }, Peer);
+
+        Assert.Equal((AnswerOutcome.Refused, ReplyKeyDisposition.NoKeysSent), (result.Outcome, result.KeyDisposition));
+        Assert.Empty(console.Plans);
+        Assert.Equal(1, store.Count);
+    }
+
     [Fact]
     public async Task A_Claude_reply_whose_file_is_never_read_is_unconfirmed()
     {
@@ -954,6 +1044,18 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             (source.Get(id)!.Status, source.Get(id)!.Attention, source.Get(id)!.QueueDeferral?.LaneError));
         Assert.StartsWith("unconfirmed: typed-unconfirmed since ", scheduler.Query(queued, id, sender).Reason);
     }
+    // The lane handoff tests below start from an idle Claude box and hand off a frame longer than one send.
+    async Task<string> IdleClaudeLaneAsync()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = ClaudeIdle();
+        return "journal envelope q1 " + new string('x', 110);
+    }
+
+    static Task<ReplyResult> HandOffAsync(ReplyService service, string id, string frame) => service.ReplyAsync(new ReplyRequest { Id = id,
+        Request = Guid.NewGuid().ToString(), Text = frame, RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+
     // #8504: a handoff whose reserved text stops being proven part way takes its own words back out, says which check
     // failed, and hands the lane a resume that offers it again; past MaxWithdrawals in a row the send just stays unconfirmed.
     // Codex is never pressed (it ignores control characters sent as characters), so only Claude's are taken out.
@@ -978,8 +1080,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
                 typed += Typed(plan);
                 console.Rows = Shows(typed[..^10]);
             };
-            var result = await service.ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = frame,
-                RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+            var result = await HandOffAsync(service, id, frame);
             Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
             Assert.Equal(ReplyKeyDisposition.MayHaveBeenSent, result.KeyDisposition);
             Assert.Equal(2, console.Plans.Count);
@@ -1005,8 +1106,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var typed = "";
         console.OnInject = plan => { typed += Typed(plan); console.Rows = CodexIdle(typed[..^10]); };
         var service = Replier();
-        var result = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = frame,
-            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        var result = await HandOffAsync(service, CodexId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.Single(console.Plans);
         Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("withdraw composer-unverified", StringComparison.Ordinal));
@@ -1029,8 +1129,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var marks = new Marks();
         var service = Replier();
         service.Marks = marks;
-        var result = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = frame,
-            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        var result = await HandOffAsync(service, CodexId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         var mark = Assert.Single(marks.Kept.Values);
         Assert.Equal((CodexId, 400), (mark.Session, mark.ProcessId));
@@ -1083,8 +1182,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var marks = new Marks();
         var service = Replier();
         service.Marks = marks;
-        var result = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = frame,
-            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        var result = await HandOffAsync(service, CodexId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.Null(source.ProcessOf(CodexId)?.StartedAt);
         var mark = Assert.Single(marks.Kept.Values);
@@ -1135,19 +1233,18 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     [Fact]
     public async Task A_stopped_lane_handoff_leaves_a_foreign_draft_alone_and_no_later_reply_joins_it()
     {
-        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
-        await source.RefreshAsync();
-        console.Rows = ClaudeIdle();
-        var frame = "journal envelope q1 " + new string('x', 110);
+        var frame = await IdleClaudeLaneAsync();
         console.OnInject = plan => console.Rows = ClaudeIdle(Typed(plan) + " why aren't you working?");
         var service = Replier();
-        var result = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
-            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        var result = await HandOffAsync(service, ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.Single(console.Plans);
         Assert.Contains(logged, l => l.Contains("check=holds", StringComparison.Ordinal) && l.Contains("withdraw foreign-draft", StringComparison.Ordinal));
         // #8504 (a): the stop names the box rows it judged, by length only (never their words).
         Assert.Contains(logged, l => l.Contains($"check=holds rows=[{Rule.Length},126,{Rule.Length}];", StringComparison.Ordinal) && !l.Contains("why aren't", StringComparison.Ordinal));
+        Assert.Equal("foreign-draft", await result.ResumeHandoff!());
+        // #8504 review: the box then shows exactly the handoff's typed words again; its ownership stays lost, so nothing is pressed.
+        console.Rows = ClaudeIdle(Typed(console.Plans[0].Plan));
         Assert.Equal("foreign-draft", await result.ResumeHandoff!());
         Assert.Single(console.Plans);
         var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
@@ -1180,8 +1277,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         };
         var typed = "";
         console.OnInject = plan => { typed += Typed(plan); console.Rows = ClaudeIdle(Changed(typed)); };
-        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
-            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        var result = await HandOffAsync(Replier(), ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
         Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("withdraw foreign-draft", StringComparison.Ordinal));
@@ -1194,14 +1290,10 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     [Fact]
     public async Task A_lane_handoff_that_once_met_a_foreign_draft_never_presses_on_a_later_resume()
     {
-        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
-        await source.RefreshAsync();
-        console.Rows = ClaudeIdle();
-        var frame = "journal envelope q1 " + new string('x', 110);
+        var frame = await IdleClaudeLaneAsync();
         var typed = "";
         console.OnInject = plan => { typed += Typed(plan); console.Rows = ClaudeIdle(typed + " why aren't you working?"); };
-        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
-            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        var result = await HandOffAsync(Replier(), ClaudeId, frame);
         Assert.Contains(logged, l => l.Contains("withdraw foreign-draft", StringComparison.Ordinal));
         console.Rows = ClaudeIdle(typed[..^10]);
         Assert.Equal("foreign-draft", await result.ResumeHandoff!());
@@ -1216,10 +1308,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     [Fact]
     public async Task A_lane_handoff_whose_Enter_typed_nothing_is_taken_back_out_and_offered_again()
     {
-        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
-        await source.RefreshAsync();
-        console.Rows = ClaudeIdle();
-        var frame = "journal envelope q1 " + new string('x', 110);
+        var frame = await IdleClaudeLaneAsync();
         var typed = "";
         console.OnInject = plan =>
         {
@@ -1228,38 +1317,11 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             console.Rows = ClaudeIdle(typed);
         };
         console.Result = plan => plan.Sends.Any(s => s.Submit != SubmitKey.None) ? new InjectionResult(InjectionStatus.NothingTyped, "stopped before typing") : null;
-        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
-            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        var result = await HandOffAsync(Replier(), ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
         Assert.Equal("", typed);
         Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
-    }
-
-    // #8504 (c), CCR r4987534345: the host's own press emptied the box but the read after it failed; the resume that then
-    // finds the box empty credits that press, so the send is taken back and offered again, not let go unconfirmed.
-    [Fact]
-    public async Task A_lane_handoff_the_host_pressed_out_before_a_failed_read_is_offered_again()
-    {
-        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
-        await source.RefreshAsync();
-        console.Rows = ClaudeIdle();
-        var frame = "journal envelope q1 " + new string('x', 110);
-        var typed = "";
-        console.OnInject = plan =>
-        {
-            if (Typed(plan) == "\u0005\u0015") { typed = ""; console.Rows = ClaudeIdle(); console.FailReads = true; return; }
-            typed += Typed(plan);
-            console.Rows = ClaudeIdle(typed);
-        };
-        console.Result = plan => plan.Sends.Any(s => s.Submit != SubmitKey.None) ? new InjectionResult(InjectionStatus.NothingTyped, "stopped before typing") : null;
-        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
-            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
-        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.Contains(logged, l => l.Contains("withdraw composer-unverified", StringComparison.Ordinal));
-        console.FailReads = false;
-        Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
-        Assert.Single(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
     }
 
     // #8527 review (CCR r4987168378): the bound the box is read back against counts only what the stopped send provably wrote.
@@ -1275,18 +1337,14 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     [InlineData("unknown", null, 30)]
     public async Task A_stopped_lane_handoff_never_claims_text_its_last_send_did_not_write(string stop, int? written, int shown)
     {
-        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
-        await source.RefreshAsync();
-        console.Rows = ClaudeIdle();
-        var frame = "journal envelope q1 " + new string('x', 110);
+        var frame = await IdleClaudeLaneAsync();
         var injects = 0;
         console.OnInject = plan => console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : 100 + shown)]);
         console.Result = _ => injects < 2 ? null : stop == "nothing"
             ? new InjectionResult(InjectionStatus.NothingTyped, WorkerInjector.ScreenChanged)
             : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = written, SubmitWritten = false, EnterWritten = false };
         var service = Replier();
-        var result = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
-            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        var result = await HandOffAsync(service, ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("withdraw foreign-draft", StringComparison.Ordinal));
         Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
@@ -1301,10 +1359,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     [Fact]
     public async Task A_stopped_lane_handoff_takes_out_what_its_interrupted_send_wrote()
     {
-        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
-        await source.RefreshAsync();
-        console.Rows = ClaudeIdle();
-        var frame = "journal envelope q1 " + new string('x', 110);
+        var frame = await IdleClaudeLaneAsync();
         var injects = 0;
         console.OnInject = plan =>
         {
@@ -1313,8 +1368,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         };
         console.Result = plan => injects < 2 || Typed(plan) == "\u0005\u0015" ? null
             : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
-        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
-            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        var result = await HandOffAsync(Replier(), ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
         Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
@@ -1327,10 +1381,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     [InlineData(true)]
     public async Task A_stopped_lane_handoff_is_not_offered_again_once_the_transcript_moved(bool afterPress)
     {
-        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
-        await source.RefreshAsync();
-        console.Rows = ClaudeIdle();
-        var frame = "journal envelope q1 " + new string('x', 110);
+        var frame = await IdleClaudeLaneAsync();
         var typed = "";
         console.OnInject = plan =>
         {
@@ -1339,8 +1390,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             console.Rows = ClaudeIdle(typed[..^10]);
             if (!afterPress) { Fixture.Append(claude, ClaudePrompt("something else")); }
         };
-        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
-            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        var result = await HandOffAsync(Replier(), ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         if (!afterPress) { Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015"); }
         Assert.DoesNotContain(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
@@ -1351,16 +1401,12 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     [Fact]
     public async Task A_lane_handoff_whose_injector_threw_part_way_marks_its_words()
     {
-        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
-        await source.RefreshAsync();
-        console.Rows = ClaudeIdle();
-        var frame = "journal envelope q1 " + new string('x', 110);
+        var frame = await IdleClaudeLaneAsync();
         var typed = "";
         console.OnInject = plan => { typed += Typed(plan); console.Rows = ClaudeIdle(typed); };
         console.Result = plan => plan.Sends.Any(s => s.Submit != SubmitKey.None) ? throw new IOException("the worker went away") : null;
         var service = Replier();
-        var result = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
-            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        var result = await HandOffAsync(service, ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         console.Result = null;
         var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
@@ -1374,10 +1420,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     [InlineData(null)]
     public async Task A_lane_handoff_whose_Enter_may_have_gone_is_never_withdrawn_or_offered_again(bool? submitted)
     {
-        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
-        await source.RefreshAsync();
-        console.Rows = ClaudeIdle();
-        var frame = "journal envelope q1 " + new string('x', 110);
+        var frame = await IdleClaudeLaneAsync();
         var typed = "";
         console.OnInject = plan =>
         {
@@ -1388,8 +1431,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         console.Result = plan => plan.Sends.Any(s => s.Submit != SubmitKey.None)
             ? new InjectionResult(InjectionStatus.Interrupted, "the Enter attempt ended") { SubmitWritten = submitted, EnterWritten = submitted }
             : null;
-        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
-            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        var result = await HandOffAsync(Replier(), ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
         Assert.DoesNotContain(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
@@ -1401,13 +1443,9 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     [Fact]
     public async Task A_stopped_lane_handoff_whose_fragment_a_person_sent_is_not_offered_again()
     {
-        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
-        await source.RefreshAsync();
-        console.Rows = ClaudeIdle();
-        var frame = "journal envelope q1 " + new string('x', 110);
+        var frame = await IdleClaudeLaneAsync();
         console.OnInject = plan => { console.Rows = ClaudeIdle(); Fixture.Append(claude, ClaudePrompt(Typed(plan))); };
-        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
-            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        var result = await HandOffAsync(Replier(), ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.Single(console.Plans);
         Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("withdraw emptied-unpressed", StringComparison.Ordinal));
@@ -1457,6 +1495,103 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             HandoffText = () => { reserved = true; return "journal envelope q1 short"; } }, Peer);
         Assert.True(reserved, $"{result.Outcome}: {result.Reason}");
         Assert.NotEmpty(console.Plans);
+    }
+
+    // #8504 review: a stopped Claude handoff as a lane sends it.
+    async Task<ReplyRequest> HandoffAsync()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = ClaudeIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        return new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame, RequireIdle = true, RequireEmptyBox = true,
+            StillCurrent = () => true, HandoffText = () => frame };
+    }
+
+    // #8504 review: only what the host proved it typed is its own, read back exactly: a person's continuation matching words
+    // not yet typed, or a space put inside the typed ones, is a foreign draft and is never cleared.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_stopped_lane_handoff_clears_only_the_words_it_typed_read_back_exactly(bool append)
+    {
+        var request = await HandoffAsync();
+        console.OnInject = plan => console.Rows = ClaudeIdle(append ? Typed(plan) + "xxxxx" : Typed(plan).Replace("journal ", "journal  "));
+        Assert.Equal(AnswerOutcome.Unconfirmed, (await Replier().ReplyAsync(request, Peer)).Outcome);
+        Assert.Single(console.Plans);
+        Assert.Contains(logged, l => l.Contains("withdraw foreign-draft", StringComparison.Ordinal));
+    }
+
+    // #8504 review: a clear the host pressed counts however its readback went: after a failed look, and after the last of
+    // its rounds, the emptied box is still its own clear, so the send is offered again, not taken for a person's.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stopped_lane_handoff_keeps_the_proof_of_its_own_clear(bool lastRound)
+    {
+        var request = await HandoffAsync();
+        var clears = 0;
+        console.OnInject = plan =>
+        {
+            if (Typed(plan) != "\u0005\u0015") { console.Rows = ClaudeIdle(Typed(plan)[..^10]); return; }
+            if (++clears == (lastRound ? 16 : 1)) { console.Rows = ClaudeIdle(); console.FailReads = !lastRound; }
+        };
+        var result = await Replier().ReplyAsync(request, Peer);
+        console.FailReads = false;
+        Assert.Equal(lastRound ? 16 : 1, clears);
+        Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+    }
+
+    // #8504 review: an Enter attempt that typed nothing sent no key, so the words typed before it are taken back out.
+    [Fact]
+    public async Task A_lane_handoff_whose_Enter_typed_nothing_takes_its_words_back_out()
+    {
+        var request = await HandoffAsync();
+        var typed = "";
+        console.OnInject = plan => { typed = Typed(plan) == "\u0005\u0015" ? "" : typed + Typed(plan); console.Rows = ClaudeIdle(typed); };
+        console.Result = plan => plan.Sends.Any(s => s.Submit != SubmitKey.None) ? new InjectionResult(InjectionStatus.NothingTyped, "the worker did not start") : null;
+        await Replier().ReplyAsync(request, Peer);
+        Assert.Contains(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
+        Assert.Equal("", typed);
+    }
+
+    // #8504 review: a person sent the fragment and called it back into the box: the transcript moved past where the handoff
+    // began, so nothing is cleared and the send is never offered again.
+    [Fact]
+    public async Task A_stopped_lane_handoff_whose_transcript_moved_is_never_cleared_or_offered_again()
+    {
+        var request = await HandoffAsync();
+        console.OnInject = plan => { Fixture.Append(claude, ClaudePrompt(Typed(plan))); console.Rows = ClaudeIdle(Typed(plan)[..^10]); };
+        var result = await Replier().ReplyAsync(request, Peer);
+        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.True(result.ResumeHandoff is null || await result.ResumeHandoff() != ReplyResult.ResumeCleared);
+    }
+
+    // #8527 review (GsvUR): a box still holding the typed words that the host may not press on (Codex, or a Claude whose
+    // fence moved) is read against the transcript first: once that moved past the boundary, the words may have been sent,
+    // so the send is never offered again, rather than parked as unverified.
+    [Theory]
+    [InlineData(CodexId, false)]
+    [InlineData(ClaudeId, true)]
+    public async Task A_stopped_lane_handoff_it_may_not_press_whose_transcript_moved_is_never_offered_again(string id, bool fenced)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        var current = true;
+        console.OnInject = plan =>
+        {
+            Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(Typed(plan)) : CodexPrompt(Typed(plan)));
+            console.Rows = id == ClaudeId ? ClaudeIdle(Typed(plan)[..^10]) : CodexIdle(Typed(plan)[..^10]);
+            current = !fenced;
+        };
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => current, HandoffText = () => frame }, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.Contains(logged, l => l.Contains("withdraw transcript-advanced", StringComparison.Ordinal));
+        Assert.Null(result.ResumeHandoff);
     }
 
     // #6158 F1: a Claude or Codex lane handoff reads the box's geometry too, so the batch trims to it and a summary can ride.
@@ -1843,7 +1978,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             if (plan.Final?.Invoke() is { } why) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {why}")); }
             var rows = Rows;
             if (plan.Sends[0].Expect is { } expect && expect.Any(e => e.Row >= rows.Count || Worker.Read(rows[e.Row]) != Worker.Read(e.Text)) ||
-                plan.Sends[0].Checks?.Any(check => !check.Passes(rows)) == true)
+                plan.Sends[0].Checks?.Any(check => !check.Passes(rows, Cursor)) == true)
             {
                 return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, WorkerInjector.ScreenChanged));
             }
@@ -1860,8 +1995,11 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             if (FailReads) { throw new IOException("the console went away"); }
             var rows = Rows;
             AfterRead?.Invoke(rows);
-            return Task.FromResult(new ConsoleScreen([.. rows.Select(Worker.Read)], null));
+            return Task.FromResult(new ConsoleScreen([.. rows.Select(Worker.Read)], null) { Cursor = Cursor });
         }
+
+        // The console cursor the worker reports with the rows; none by default, as a host before #8003.
+        public ScreenCell? Cursor;
 
         // What the agent does once it has been looked at, with what was seen.
         public Action<List<string>>? AfterRead;
