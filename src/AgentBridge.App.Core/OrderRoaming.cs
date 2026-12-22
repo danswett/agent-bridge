@@ -209,6 +209,8 @@ public sealed class OrderRoaming
     public bool Linked => where is not null;
     public DateTimeOffset? SyncedAt { get; private set; }
     public event Action? Changed;
+    // The latest start, so a test can wait for one that was ended meanwhile to finish.
+    internal Task Started { get; private set; } = Task.CompletedTask;
 
     // The account this roaming follows: the connected one, kept while reconnecting, none once signed out.
     public string? Account => last;
@@ -220,7 +222,7 @@ public sealed class OrderRoaming
         optedIn = [.. accounts];
         if (Consented() == Enabled) { return; }
         Enabled = !Enabled;
-        if (Enabled && where is not null) { _ = Begin(); }
+        if (Enabled && where is not null) { Started = Begin(); }
         else if (!Enabled) { End(); Report(OrderRoamState.Off); _ = Stop(); Draw(order.UseAccount(null)); }
         Timers();
         Changed?.Invoke();
@@ -238,7 +240,7 @@ public sealed class OrderRoaming
         if (!on) { if (Enabled) { Report(OrderRoamState.Off); } Draw(order.UseAccount(null)); }
         Enabled = on;
         if (account is null || identity is null) { Report(Enabled ? OrderRoamState.Unavailable : OrderRoamState.Off); }
-        else if (Enabled) { _ = Begin(); }
+        else if (Enabled) { Started = Begin(); }
         Timers();
         Changed?.Invoke();
     }
@@ -255,7 +257,7 @@ public sealed class OrderRoaming
     public void Tick()
     {
         if (sync is { } s) { _ = Settle(s.Pull(), run); _ = Serve(run); }
-        else if (Enabled && where is { Account: not null, Identity: not null } && !starting) { _ = Begin(); }
+        else if (Enabled && where is { Account: not null, Identity: not null } && !starting) { Started = Begin(); }
     }
 
     // The list is quiet (MainViewModel's holds ended): what arrived is drawn now. A record staged

@@ -247,10 +247,11 @@ public sealed class OrderRoamingTests
         a.Roaming.SetOptedIn([Account]);
         var hold = records.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
         a.Connect(records);
+        var started = a.Roaming.Started;
         Assert.Equal(1, records.Calls);
         if (signOut) { a.Roaming.SignedOut(); } else { a.Roaming.Connected(records, a.Identity, "67890"); }
         hold.SetResult();
-        await Task.Delay(100);
+        await started;
         Assert.Equal((1, 0, false), (records.Calls, records.Rows.Count, a.HoldsKey));
     }
 
