@@ -42,6 +42,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     readonly ConcurrentDictionary<Guid, byte> holding = new();
     // Launches given up (one byte each, for the host's life): a late keeper.session is refused (GivenUp), never committed after the give-up.
     readonly ConcurrentDictionary<Guid, byte> abandoned = new();
+    // #8458 HmNTu: a resume's keeper given up past ResumeWait that could not be ended; no resume of its launch starts until it is gone.
+    readonly ConcurrentDictionary<Guid, KeeperProcess> unended = new();
     // #8458's threads: launches suspended for a stuck turn whose keeper may still be running; no other resume takes them until it has exited.
     readonly ConcurrentDictionary<Guid, byte> recovering = new();
     (InboxStore Store, HeadlessLaunch Launch, KeeperRegistration Registration)? composed;
@@ -310,6 +312,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     bool Gone(Pending waiting) => waiting.Keeper is { } keeper && alive is not null && !alive(keeper);
 
+    bool Unended(Guid key) => unended.TryGetValue(key, out var stray) && (alive is null || alive(stray) || !unended.TryRemove(new(key, stray)));
+
     void Tell(Guid request, Pending waiting)
     {
         try { waiting.Start.Ended?.Invoke(); }
@@ -459,7 +463,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         var found = new List<HeadlessSuspended>();
         foreach (var (key, session) in current.SuspendedLaunches())
         {
-            if (holding.ContainsKey(key) || recovering.ContainsKey(key)) { continue; }
+            if (holding.ContainsKey(key) || recovering.ContainsKey(key) || Unended(key)) { continue; }
             if (ReadSpawn(key, session) is { } kept) { found.Add(kept); } else { GiveUpResume(key, session, "its spawn settings were not kept"); }
         }
         return found;
@@ -500,6 +504,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public async Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
     {
         if (Launch() is not { } headless) { return Failed("no inbox store is open"); }
+        if (Unended(start.Key)) { return Failed("its last keeper is still loading it"); }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = session };
         if (!pending.TryAdd(start.Key, waiting)) { return Failed("its launch is already starting"); }
         var nonce = Guid.NewGuid();
@@ -527,7 +532,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             if (why is not null && Abandon(start.Key, waiting) && pending.TryRemove(new(start.Key, waiting)))
             {
                 // Still loading past ResumeWait: its keeper is ended too, so it never names the session it gave up.
-                if (!Gone(waiting) && waiting.Keeper is { } slow) { End(start.Key, slow, "loaded no session in time"); }
+                if (!Gone(waiting) && waiting.Keeper is { } slow && !End(start.Key, slow, "loaded no session in time")) { unended[start.Key] = slow; }
                 return Failed(why, nonce);
             }
         }
