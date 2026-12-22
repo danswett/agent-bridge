@@ -71,7 +71,7 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
     internal bool BeginsExactly(AgentKind agent, string words, int typed, ScreenCell? cursor)
     {
         var mine = words[..Math.Clamp(typed, 0, words.Length)];
-        if (Consumed(agent, mine) is not (var at and > 0)) { return false; }
+        if (Consumed(agent, mine, takeback: true) is not (var at and > 0)) { return false; }
         if (agent != AgentKind.Claude) { return true; }
         var last = Rows[^2];
         var drawn = Cells(last.Text[Math.Min(2, last.Text.Length)..]);
@@ -80,16 +80,19 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
     }
 
     // How many characters of `words` the box's rows read back as, from the start; -1 when any row does not.
-    int Consumed(AgentKind agent, string words)
+    int Consumed(AgentKind agent, string words, bool takeback = false)
     {
         var at = 0;
         var previous = "";
         foreach (var (row, i) in (agent == AgentKind.Claude ? Rows.Skip(1).SkipLast(1) : Rows).Select((r, i) => (r.Text, i)))
         {
             if (agent == AgentKind.Claude && (row.Length < 2 || (i == 0 ? row[1] is not (' ' or '\u00A0') : !row.StartsWith("  ", StringComparison.Ordinal)))) { return -1; }
-            var line = i == 0 || agent == AgentKind.Claude ? row[Math.Min(2, row.Length)..] : row;
-            line = agent == AgentKind.Claude ? line.TrimEnd(' ') : i == 0 ? line.TrimEnd() : line.Trim();
-            if (i > 0 && agent == AgentKind.Claude)
+            // #8808: Codex's rows carry no width to prove a wrap by, and a person's Enter looks the same; a takeback refuses any
+            // second row, and a handoff's readback steps over only ASCII spaces and newlines at one.
+            if (i > 0 && agent == AgentKind.Codex && takeback) { return -1; }
+            var line = agent == AgentKind.Codex && i > 0 ? row.Trim(' ') : row[Math.Min(2, row.Length)..].TrimEnd(' ');
+            if (i > 0 && agent == AgentKind.Codex) { while (at < words.Length && words[at] is ' ' or '\n') { at++; } }
+            else if (i > 0)
             {
                 var rest = words[at..];
                 var gap = rest.StartsWith(' ') ? 1 : 0;
@@ -99,7 +102,6 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
                 if (columns <= 0 || used < 0 || next < 0 || used > columns || used + gap + next <= columns || Cells(words) < 0) { return -1; }
                 at += gap;
             }
-            else { while (i > 0 && at < words.Length && char.IsWhiteSpace(words[at])) { at++; } }
             if (!words.AsSpan(at).StartsWith(line, StringComparison.Ordinal)) { return -1; }
             at += line.Length;
             previous = line;
