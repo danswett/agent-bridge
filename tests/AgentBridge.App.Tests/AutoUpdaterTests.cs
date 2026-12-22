@@ -354,6 +354,28 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await update;
     }
 
+    // #8992: the minute tick is the updater's own clock (a TimeProvider timer posted to the UI), not a XAML DispatcherTimer, which
+    // stopped for hours after a layout cycle the app survived. Each minute ticks, a due check runs, and once stopped nothing more does.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task The_minute_tick_is_the_updaters_own_clock_and_stops_when_asked()
+    {
+        await StartOldHostAsync();
+        await QuietTicksAsync(1);
+        var checks = updater.Checks;
+        auto.StartClock();
+        auto.StartClock();
+        time.Advance(AutoUpdater.CheckEvery);
+        await Wait.UntilAsync(() => updater.Checks > checks, "the clock's tick to check");
+
+        auto.StopClock();
+        await Task.Delay(200);
+        checks = updater.Checks;
+        time.Advance(AutoUpdater.CheckEvery + AutoUpdater.TickEvery);
+        await Task.Delay(200);
+        Assert.Equal(checks, updater.Checks);
+    }
+
     // A press of Restart to update claims the install while the tick is still looking: the tick's host restart, which
     // follows its look, does not go ahead over that claim (and goes ahead once the claim is gone).
     [Fact]
@@ -4218,7 +4240,13 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         var press = boundary >= 2 ? NowAsync(life: TimeSpan.FromMinutes(1)) : PressAsync();
         try
         {
-            if (boundary != 0) { await entered.Task.WaitAsync(FakeHost.Patience); }
+            if (boundary != 0)
+            {
+                // Reached, or the press ended without reaching it: never a wall-clock bound, which a stalled runner ran out
+                // before the install got to its file check (#8317). A press that hangs before it ends at --blame-hang.
+                await Task.WhenAny(entered.Task, press);
+                if (!entered.Task.IsCompleted) { Assert.Fail($"the press ended before the boundary was reached: {string.Join(" | ", log)}"); }
+            }
             else { await press; }
             refusal = permanent && boundary != 0 ? permanentRefusal : DeviceKeyNotReadyException.StatusDetail
                 + (pathWarning ? "; PATH overflow: process length 33000" : "");
@@ -6308,23 +6336,32 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     [InlineData("now")]
     [InlineData("press")]
     [InlineData("local")]
+    [InlineData("auto")]
     public async Task Only_a_departed_Update_now_stops_without_a_turn_wait(string kind)
     {
-        prefs = prefs with { AutoUpdate = false };
+        // #2866: an unattended install between turns holds each session as it goes idle too, for a shorter wait.
+        if (kind == "auto") { InstallBetweenTurns(); }
+        else { prefs = prefs with { AutoUpdate = false }; }
         // Restart to update installs what was downloaded; Update now and the press fetch it themselves.
         if (kind == "local") { updater.Ready = "0.2.0"; }
         await StartAsync();
-        Departs(Committed);
+        if (kind != "auto") { Departs(Committed); }
 
         if (kind == "now") { await NowAsync(); }
         else if (kind == "press") { await PressAsync(); }
+        else if (kind == "auto") { await TwoIdleTicksAsync(); }
         else { Assert.Null(await auto.RestartToUpdateAsync(_ => Task.FromResult(true))); }
         await Wait.UntilAsync(() => updater.Applied, "the install", FakeHost.Patience);
 
         var stop = Assert.Single(host.Sent(HostOps.Stop));
         var wait = stop.TryGetProperty("turnWait", out var w) && w.ValueKind == System.Text.Json.JsonValueKind.String ? w.GetString() : null;
         if (kind == "now") { Assert.Null(wait); }
-        else { Assert.Equal(HostStopRequest.PersonTurnWait, TimeSpan.Parse(wait!, System.Globalization.CultureInfo.InvariantCulture)); }
+        else
+        {
+            Assert.NotNull(wait);
+            Assert.Equal(kind == "auto" ? HostStopRequest.AutoTurnWait : HostStopRequest.PersonTurnWait,
+                TimeSpan.Parse(wait, System.Globalization.CultureInfo.InvariantCulture));
+        }
         if (kind == "now") { Assert.Equal([Press], Departed()); }
         else { Assert.Empty(Departed()); }
     }

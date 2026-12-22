@@ -257,6 +257,19 @@ the same head, and so does every later push while it stays ready. A draft's gate
 ring 1's on the same head: nothing merges on the fast ring alone.
 A docs-only draft runs just `plan` and the gate.
 
+**Test after review** (owner order; off unless the repository variable `AB_CI_TEST_AFTER_REVIEW` is `true`, so it is
+switched without a PR). A ready same-repo PR also runs only the fast ring until both review receipts, the
+`independent-review` and `independent-review-2` statuses at `success`, are on its head. The plan's
+`Review receipts on the head` step reads them and sets the `fast-ring` output, and its gate reports as
+`quality-gate (fast ring)`, as a draft's does. If the step can't read the statuses, it fails open to the full ring.
+When the second receipt lands, `ci-after-review.yml` (main's copy, on that `status`) re-runs the head's fast-ring
+CI run in full. If the run is still going, it cancels it first. The re-run plans again, sees both receipts and runs
+ring 1, so the required `quality-gate` still only ever comes from a full run. The run's own finish (`workflow_run`
+of CI) is a second wakeup making the same check, so a run whose plan or cancel outlasts the status wakeup's 3-minute
+wait is promoted when it finishes. Both act only on the run's current attempt, and only while the PR is still open
+and ready with this commit as its head, checked again just before the cancel and the re-run: a push in between
+leaves the old run alone.
+
 Escalations within ring 1:
 
 - **Security-sensitive paths** (`security_sensitive: true` in the catalog: Transport, Local,
@@ -1570,7 +1583,7 @@ same-repository PR's idle `ab-ci-pr` runners admit (lightest first, as on main; 
 so the owner can switch that back without a workflow change. On Dec 2 (20 main and 40 same-repo PR runs), PR shards 3-4 on
 `ab-ci` waited a median 13 minutes (90th percentile 37, max 52) against hosted shards 1-2's 5 (11, 13), and main's
 shards queued behind them (#5034). Pool labels are now required even without inventory admission; no runner may have both.
-With `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and `AB_CI_RUNNER_POOLS=true`, each takes
+With a runner pool key (`AB_CI_RUNNER_POOL_APP_KEY`, else `AB_CI_AUTOMATION_APP_PRIVATE_KEY`) and `AB_CI_RUNNER_POOLS=true`, each takes
 only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
 ([ci-runners.md](../docs/design/ci-runners.md)). A main push with `AB_CI_MAIN_PUSH_SHARDS` (and `AB_CI_MAIN_PUSH_LINUX_SHARDS`)
 set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. `AB_CI_PR_STATIC_SHARDS` does the same for
@@ -1759,7 +1772,10 @@ one compiled in that shard. Each of the six steps tolerates its own failure (a w
 cut short by its timeout or a cancel is removed, file by file from the tar's own list, before the build; what they cost in
 time and disk still counts against the job. `CiPlan` fails if another `ci.yml` job could download the artifact: a
 `download-artifact` step with no name, or a name or pattern (`*`, `?`, sets; expressions by the strings they quote) that
-could match either system's, or a `gh run download`. It does not see other ways of calling the artifacts API. Main
+could match either system's (a negated or escaped selector counts as a match), or a `gh run download`, a run naming an artifact's zip
+or `archive_download_url`, a reusable workflow, or a local action outside the two it has checked for artifact access. The
+product job's token reads only contents and actions, and a taker runs `dotnet restore` in place of the build, so packages
+a maker's build put in its own NuGet folder, which the tar does not carry, are there for `--no-build` tests and `publish`. Main
 pushes, dispatches, the daily ring, self-hosted and Arm64 legs never look for one.
 
 #### Cache-key preparation; T2 wiring pending
@@ -2215,9 +2231,10 @@ any version, then ` CLEAN FULL exact head`, and no `NOT CLEAN` or Opus in any ca
 A sensitive change over 400 still arms, with a warning. The
 native-clients lint red is merge-rule's checks' concern, not this command's. It arms nothing itself.
 
-`.github/workflows/auto-arm.yml` ("Auto arm") arms on that verdict. On a pull request's event
-(opened, reopened, ready, pushed, labelled, unlabelled, back to draft) it judges that pull request;
-after each Merge rule run, every 30 minutes and on a dispatch without a number it sweeps the open
+`.github/workflows/auto-arm.yml` ("Auto arm") arms on that verdict. On an armed pull request's event
+(opened, reopened, ready, pushed, labelled, unlabelled, back to draft) it judges that pull request; an unarmed
+one's event starts no job (CI congestion, Dec 18), since each such event starts a Merge rule run whose completion
+sweeps. After each Merge rule run that passed or failed (a skipped or cancelled one posted no verdict), every 30 minutes and on a dispatch without a number it sweeps the open
 same-repository pull requests into main (every page) that are armed or ready with merge-rule green. Per pull
 request it reads one GraphQL snapshot (`quality/auto-arm-snapshot.graphql`, plus REST's
 `previous_filename` for a rename or copy), runs main's arm-check on it, and acts only on `arm: yes`
@@ -2251,7 +2268,8 @@ commits went green. Unset or anything else keeps the
 arming above, which is the kill switch. Only with `MERGE_STEP` on do merge-rule's scoped writers take head locks (with
 `MERGE_RULE_HEAD_LOCK` not off and `FLEET_MERGERULE` not off). While it is on, an armer outside this workflow (the Chief
 watcher) has its arms removed on the next run; turn off the repository's "Allow auto-merge" so none is made.
-It checks out and builds main only, never the pull request, refuses a fork's event before
+It checks out and builds main only, never the pull request (it restores the evaluator merge-rule.yml caches per main
+commit, under the same key, and publishes main only on a miss), refuses a fork's event before
 anything runs, and mints the automation App's (6005029) token after the build with contents and pull
 requests write and nothing else. merge-rule leaves out its runs by file, not name
 (`ignore_workflow_paths`), and only under pull_request_target, workflow_run or schedule, which run

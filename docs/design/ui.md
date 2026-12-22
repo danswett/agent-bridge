@@ -1825,8 +1825,10 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   In the Windows app a new reply that arrives whole and does not fit the view, from its first
   block to the end of the conversation, is shown from its start, and the end is let go there:
   following it to its end showed it from somewhere inside (owner, Dec 16, #1756). The reader
-  reads down, and scrolling to the end follows again. A reply that fits, and one growing as it
-  streams, are followed to the end as before.
+  reads down, and scrolling to the end follows again. A reply that fits is followed to the end
+  as before. One growing as it streams is followed until following would push its start above
+  the view; the end is let go there, its start held at the top (Eng, Dec 18, #7937). A reader
+  who scrolls back to the end follows it again, and is not taken back to its start.
   Returning within 8 px of the Windows conversation's measured end re-engages following
   on the next reply or history update, including after a screen-reader retreat.
   This end-entry tolerance is separate from the 1 px movement tolerance; it does not
@@ -3957,6 +3959,9 @@ only, the same fields and rules; the native form is that track's decision.
    - **More options** is a button with its expanded or collapsed state (`aria-expanded`;
      ExpandCollapse on Windows), and rule 1's summary line as its description; opening and closing
      it keeps focus on it. **Resume a session** moves focus to Resume.
+   - **More options** looks clickable on both clients: a bordered row with a chevron at its
+     trailing edge that turns when it opens, and a hover and a focus state (WinUI's Expander on
+     Windows; the PWA draws the same on its disclosure). Never bare text.
    - A disabled machine says its reason in its accessible name; Account entries say their credits;
      the chosen machine is named with one machine too.
    - Errors (fleet name, a fallback note) are tied to their control. A refusal or failure line is
