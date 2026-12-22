@@ -555,6 +555,74 @@ public sealed class CardTests : IAsyncLifetime
         finally { release.TrySetResult(); card.Detach(); }
     }
 
+    // #8489: a move while an earlier re-ask is still out is kept, and asked once that re-ask settles still queued.
+    [Fact]
+    public async Task A_session_move_during_an_outstanding_re_ask_asks_again_once_it_settles()
+    {
+        var calls = 0;
+        var asking = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(Ops.SessionAnswer, async _ =>
+        {
+            var n = ++calls;
+            if (n == 2) { asking.SetResult(); await release.Task.WaitAsync(FakeHost.Patience); }
+            return n <= 2 ? new AnswerResult(AnswerOutcome.Queued, "inbox:queued") : new AnswerResult(AnswerOutcome.Delivered);
+        });
+        var waiting = Make.Session(question: Make.Choice()) with { Status = SessionStatus.Waiting };
+        var card = new SessionCardViewModel(waiting, Context());
+        try
+        {
+            card.Question!.Choose(card.Question.Fields[0].Options.Single(o => o.Value == "sqlite"));
+            await Wait.UntilAsync(() => card.Question?.StatusText == QuestionViewModel.QueuedText, "queued");
+            card.Update(waiting);
+            await asking.Task.WaitAsync(FakeHost.Patience);
+            card.Update(Make.Session() with { Status = SessionStatus.Idle });
+            release.SetResult();
+            await Wait.UntilAsync(() => card.ReceiptText == "You answered · \u2068sqlite\u2069", "delivered without another update");
+            Assert.Equal(3, host.Sent(Ops.SessionAnswer).Count);
+        }
+        finally { release.TrySetResult(); card.Detach(); }
+    }
+
+    // #8489: the session went straight from question A to question B; A's queued answer is still asked after, with A's request.
+    [Fact]
+    public async Task A_queued_answer_is_asked_after_when_the_session_moves_straight_to_another_question()
+    {
+        var calls = 0;
+        host.On(Ops.SessionAnswer, _ => ++calls == 1 ? new AnswerResult(AnswerOutcome.Queued, "inbox:queued") : new AnswerResult(AnswerOutcome.Delivered));
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice("qa")) with { Status = SessionStatus.Waiting }, Context());
+        try
+        {
+            card.Question!.Choose(card.Question.Fields[0].Options.Single(o => o.Value == "sqlite"));
+            await Wait.UntilAsync(() => card.Question?.StatusText == QuestionViewModel.QueuedText, "queued");
+            card.Update(Make.Session(question: Make.Choice("qb")) with { Status = SessionStatus.Waiting });
+            await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 2, "A asked after");
+            var sent = host.Sent(Ops.SessionAnswer).Select(d => d.Deserialize<AnswerRequest>(ProtocolJson.Options)!).ToList();
+            Assert.Equal(["qa", "qa"], sent.Select(s => s.Question));
+            Assert.Single(sent.Select(s => s.Request).Distinct());
+        }
+        finally { card.Detach(); }
+    }
+
+    // #8489: only an inbox's queued is asked after; another queued outcome is not.
+    [Fact]
+    public async Task A_queued_answer_that_is_not_an_inbox_is_not_asked_after()
+    {
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Queued, "later"));
+        var waiting = Make.Session(question: Make.Choice()) with { Status = SessionStatus.Waiting };
+        var card = new SessionCardViewModel(waiting, Context());
+        try
+        {
+            card.Question!.Choose(card.Question.Fields[0].Options.Single(o => o.Value == "sqlite"));
+            await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1 && card.Question?.StatusText.Length > 0, "answered");
+            await Task.Delay(50);
+            card.Update(Make.Session() with { Status = SessionStatus.Working });
+            await Task.Delay(100);
+            Assert.Single(host.Sent(Ops.SessionAnswer));
+        }
+        finally { card.Detach(); }
+    }
+
     [Fact]
     public async Task Other_text_is_sent_as_other_and_a_refusal_lets_the_person_answer_again()
     {

@@ -509,6 +509,27 @@ test('an answer an inbox queued is asked after when its session moves, until it 
   assert.equal(late.conn.client.calls.length, 1, 'after the hour it is not asked after');
 });
 
+// #8489: a move while an ask is still out is not lost: once that ask settles still queued, the latest move asks once more.
+test('a session move while a queued answer is being asked after asks again once that ask settles', async () => {
+  const { conn, service, submit } = setup();
+  submit();
+  conn.client.last().resolve({ outcome: 'queued', reason: 'inbox:queued' });
+  await flush();
+  const seen = (status) => service.sessionSeen('h1', { id: 's1', status, question: { id: 'q1' } });
+  seen('waiting');
+  assert.equal(conn.client.calls.length, 2);
+  seen('working');
+  seen('idle');
+  assert.equal(conn.client.calls.length, 2, 'one ask at a time');
+  conn.client.last().resolve({ outcome: 'queued', reason: 'inbox:queued' });
+  await flush();
+  assert.equal(conn.client.calls.length, 3, 'the moves meanwhile ask once more');
+  conn.client.last().resolve({ outcome: 'delivered', reason: null });
+  await flush();
+  assert.equal(service.get('h1', 's1', 'q1').outcome, 'delivered');
+  assert.equal(conn.client.calls.length, 3);
+});
+
 // ---- An answer on its way across a reload (#7843 G20) ----
 
 function kept() {
