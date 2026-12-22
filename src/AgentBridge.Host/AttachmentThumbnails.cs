@@ -88,9 +88,11 @@ public sealed class AttachmentThumbnails(string stagingRoot, IThumbnailCodec cod
             {
                 if (!string.Equals(Path.GetFullPath(path), path, StringComparison.Ordinal)) { return null; }
             }
-            // GetFullPath expands a short name, so a short ref must come out as the file in the root.
+            // GetFullPath expands a short name, so a short ref must be spelled exactly as the
+            // short root plus the file name, and come out as the file in the root.
             else if (AgentBridge.Host.Delivery.Staging.AttachmentStore.ShortName(root) is not { } shortRoot
                 || !string.Equals(folder, Path.TrimEndingDirectorySeparator(shortRoot), PathCase)
+                || !string.Equals(path, Path.Combine(Path.TrimEndingDirectorySeparator(shortRoot), Path.GetFileName(path)), PathCase)
                 || !string.Equals(Path.GetFullPath(path), Path.Combine(root, Path.GetFileName(path)), PathCase)) { return null; }
         }
         catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { return null; }

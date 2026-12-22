@@ -56,9 +56,15 @@ public sealed class AttachmentThumbnailsTests : IDisposable
         var file = Path.GetFileName(Stage(folder: spaced));
         if (AgentBridge.Host.Delivery.Staging.AttachmentStore.ShortName(spaced) is not { } shortName || shortName.Any(char.IsWhiteSpace)) { return; }
         var reference = "@" + Path.Combine(shortName, file);
-        var result = await new AttachmentThumbnails(spaced, codec).GetAsync(new ThumbnailRequest { Session = "s", Ref = reference }, Prompts($"look at {reference} please"));
+        var spacedThumbnails = new AttachmentThumbnails(spaced, codec);
+        Task<ThumbnailResult> Short(string r) => spacedThumbnails.GetAsync(new ThumbnailRequest { Session = "s", Ref = r }, Prompts($"look at {r} please"));
+        var result = await Short(reference);
         Assert.Null(result.Outcome);
         Assert.Equal(codec.Bytes, Convert.FromBase64String(result.Data!));
+        // Not in its normal form, as with the long name: refused.
+        var doubled = "@" + shortName + Path.DirectorySeparatorChar + Path.DirectorySeparatorChar + file;
+        Assert.Equal(ThumbnailProtocol.NotFound, (await Short(doubled)).Outcome);
+        Assert.Equal(1, codec.Calls);
     }
 
     [Fact]
