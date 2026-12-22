@@ -16,15 +16,30 @@ public sealed class CodexApprovalQuestionTests
     sealed class FakeServer : IAcpLines
     {
         readonly Channel<string> toClient = Channel.CreateUnbounded<string>(), fromClient = Channel.CreateUnbounded<string>();
-        public async ValueTask<string?> ReadLineAsync(CancellationToken ct) => await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
+        int said, asked;
+        public async ValueTask<string?> ReadLineAsync(CancellationToken ct)
+        {
+            Interlocked.Increment(ref asked);
+            return await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
+        }
+        // The client reads a line, handles it where it stands, then asks for the next: one more ask than lines said means every
+        // line said so far has been handled (as in CodexUserInputQuestionTests; a fixed pause loses to a loaded runner).
+        public async Task Handled()
+        {
+            for (var until = DateTime.UtcNow + Within; Volatile.Read(ref asked) <= Volatile.Read(ref said); await Task.Delay(5))
+            {
+                if (DateTime.UtcNow > until) { throw new TimeoutException($"the client handled {Volatile.Read(ref asked) - 1} of the {Volatile.Read(ref said)} lines said within {Within}"); }
+            }
+        }
         public async ValueTask WriteLineAsync(string line, CancellationToken ct)
         {
             while (toClient.Reader.Count > 0) { await Task.Delay(5, ct); }
             await fromClient.Writer.WriteAsync(line, ct);
         }
         public async Task<JsonElement> Next() => JsonDocument.Parse(await fromClient.Reader.ReadAsync().AsTask().WaitAsync(Within)).RootElement;
-        public async Task<bool> Silent() { await Task.Delay(50); return !fromClient.Reader.TryPeek(out _); }
-        public void Say(string json) => toClient.Writer.TryWrite(json);
+        public async Task<bool> Silent() { await Handled(); await Task.Delay(50); return !fromClient.Reader.TryPeek(out _); }
+        // A line said to a closed stream is never read, so it is not counted.
+        public void Say(string json) { Interlocked.Increment(ref said); if (!toClient.Writer.TryWrite(json)) { Interlocked.Decrement(ref said); } }
         public void Reply(JsonElement request, string result) => Say($$"""{"id":{{request.GetProperty("id").GetInt64()}},"result":""" + result + "}");
         public void Close() => toClient.Writer.Complete();
     }
@@ -66,7 +81,17 @@ public sealed class CodexApprovalQuestionTests
         """{"method":"item/started","params":{"threadId":"thr_1","turnId":"TURN","startedAtMs":1,"item":{"type":"TYPE","id":"patch_1","status":"inProgress","changes":CHANGES}}}""".Replace("TURN", turn).Replace("TYPE", type).Replace("CHANGES", changes));
     void Updated(string changes) => server.Say("""{"method":"item/fileChange/patchUpdated","params":{"threadId":"thr_1","turnId":"turn_1","itemId":"patch_1","changes":CHANGES}}""".Replace("CHANGES", changes));
     void AskInput(string id = "9", string item = "item_9") => Request(id, "item/tool/requestUserInput", """{"threadId":"thr_1","turnId":"turn_1","itemId":"ITEM","questions":[""".Replace("ITEM", item) + Size + "]}");
-    async Task<IReadOnlySet<Guid>> Open() { await Task.Delay(60); return (await adapter.NegotiateAsync(default).WaitAsync(Within)).Snapshot.OpenQuestions; }
+    // What is open once the client has handled everything the server has said.
+    async Task<IReadOnlySet<Guid>> Open() { await server.Handled(); return (await adapter.NegotiateAsync(default).WaitAsync(Within)).Snapshot.OpenQuestions; }
+    // A closed stream says no line, so there is nothing to count: wait for the count itself, and return what is there at the end.
+    async Task<IReadOnlySet<Guid>> OpenWhen(int count)
+    {
+        for (var until = DateTime.UtcNow + Within; ; await Task.Delay(5))
+        {
+            var open = (await adapter.NegotiateAsync(default).WaitAsync(Within)).Snapshot.OpenQuestions;
+            if (open.Count == count || DateTime.UtcNow > until) { return open; }
+        }
+    }
     Task<List<RuntimeEvent>> Events(int count) => adapter.SubscribeAsync(0, default).Take(count).ToListAsync().AsTask().WaitAsync(Within);
 
     [Fact]
@@ -131,6 +156,8 @@ public sealed class CodexApprovalQuestionTests
         { "a command for another thread", "item/commandExecution/requestApproval", Command.Replace("thr_1", "thr_other") },
         { "a command for a turn this adapter did not start", "item/commandExecution/requestApproval", Command.Replace("turn_1", "turn_other") },
         { "a command approval with no command", "item/commandExecution/requestApproval", Command.Replace("\"command\":\"git  push --force\",", "\"command\":null,") },
+        { "a command approval with no folder", "item/commandExecution/requestApproval", Command.Replace("\"cwd\":\"C:\\\\work\\\\repo\",", "") },
+        { "a command approval with an empty folder", "item/commandExecution/requestApproval", Command.Replace("\"cwd\":\"C:\\\\work\\\\repo\"", "\"cwd\":\"\"") },
         { "input for a running terminal", "item/commandExecution/requestApproval", Command.Replace("\"reason\"", "\"kind\":\"writeStdin\",\"reason\"") },
         { "a managed checkpoint", "item/commandExecution/requestApproval", Command.Replace("\"reason\"", "\"kind\":\"humanCommand\",\"reason\"") },
         { "a kind that is not text", "item/commandExecution/requestApproval", Command.Replace("\"reason\"", "\"kind\":null,\"reason\"") },
@@ -196,7 +223,7 @@ public sealed class CodexApprovalQuestionTests
 
         if (streamCloses) { server.Close(); } else { server.Say("""{"method":"turn/completed","params":{"threadId":"thr_1","turn":{"id":"turn_1","status":"interrupted"}}}"""); }
 
-        Assert.Empty(await Open());
+        Assert.Empty(streamCloses ? await OpenWhen(0) : await Open());
         Assert.Null(adapter.Question(id));
         Assert.Contains(await Events(5), e => e.Kind == "question-closed" && e.QuestionId == id);
         AskCommand();
@@ -251,6 +278,21 @@ public sealed class CodexApprovalQuestionTests
         var input = adapter.Question(open.Single(q => adapter.Question(q)!.ItemId == "item_9"))!;
         Assert.Null(input.Input);
         Assert.Equal(("size", "Size", "Which size?"), (input.Questions[0].Id, input.Questions[0].Header, input.Questions[0].Text));
+    }
+
+    [Fact]
+    public async Task Past_the_cap_the_changes_an_open_approval_shows_are_kept_so_the_same_changes_written_again_leave_it_open()
+    {
+        adapter = new(new CodexClient(server), @"C:\work", capacity: 1);
+        await InTurn();
+        Started();
+        AskPatch();
+        var id = Assert.Single(await Open());
+
+        server.Say("""{"method":"item/started","params":{"threadId":"thr_1","turnId":"turn_1","startedAtMs":1,"item":{"type":"fileChange","id":"patch_2","status":"inProgress","changes":CHANGES}}}""".Replace("CHANGES", Changes));
+        Updated(Changes);
+
+        Assert.Equal(id, Assert.Single(await Open()));
     }
 
     // Until the next slice an approval has no answer at all. It must not be answered as user input is: that would write a response

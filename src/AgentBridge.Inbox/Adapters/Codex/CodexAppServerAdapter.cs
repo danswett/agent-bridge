@@ -140,7 +140,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     // not show, which stays unanswered. The text says only what kind of call it is, and the server's own reason when it gives one:
     // nothing of the input is rendered into it. Shown only when "accept" would mean this one call and nothing more, and the whole of
     // what would run is here to show:
-    // a command: kind "command" (or none, the schema's default), its command there, and no managed-network prompt. writeStdin
+    // a command: kind "command" (or none, the schema's default), its command and its folder (cwd) there, and no managed-network prompt. writeStdin
     // carries no input to show, and humanCommand is sent only to a client that declared requiredHumanApproval (this one does not).
     // a file change: the item's changes read earlier in this turn (item/started, item/fileChange/patchUpdated), and no grantRoot,
     // which asks for writes under a root "for the remainder of the session": a grant for the session is never given from here.
@@ -150,7 +150,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         if (method == "item/commandExecution/requestApproval")
         {
             var plain = Prop(p, "kind") is { ValueKind: JsonValueKind.Undefined } or { ValueKind: JsonValueKind.String } && (Text(p, "kind") ?? "command") == "command";
-            return plain && Text(p, "command") is { Length: > 0 } && None(p, "networkApprovalContext") ? ("Run a command" + why, p.GetRawText()) : null;
+            return plain && Text(p, "command") is { Length: > 0 } && Text(p, "cwd") is { Length: > 0 } && None(p, "networkApprovalContext") ? ("Run a command" + why, p.GetRawText()) : null;
         }
         if (method != "item/fileChange/requestApproval" || !None(p, "grantRoot")) { return null; }
         lock (gate)
@@ -170,7 +170,14 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             questions.Remove(q.Question.Id); retired.Add(q.Question.Id);
             Emit("question-closed", null, null, q.Question.Id);
         }
-        if (fileChanges.Count >= capacity) { fileChanges.Clear(); }
+        // Full: drop only the changes no open question shows. Changes an open question shows are what its Allow would approve, and
+        // without them a later write of other changes could not close it. If every entry backs one, this item is not kept.
+        if (!fileChanges.ContainsKey(item) && fileChanges.Count >= capacity)
+        {
+            var shown = questions.Values.Where(q => q.Question.Input is not null).Select(q => q.Question.ItemId).ToHashSet();
+            foreach (var key in fileChanges.Keys.Where(k => !shown.Contains(k)).ToArray()) { fileChanges.Remove(key); }
+            if (fileChanges.Count >= capacity) { return; }
+        }
         fileChanges[item] = (turn, changes);
     }
     void Open(JsonElement id, JsonElement p, string turn, string item, List<CodexAsked> asked, string? input)
