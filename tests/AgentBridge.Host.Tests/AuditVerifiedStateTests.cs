@@ -212,6 +212,27 @@ public sealed class AuditVerifiedStateTests(ITestOutputHelper output) : IDisposa
         Assert.False(audit.ActionVerified());
     }
 
+    // A full verify that fails while an action's warm check runs on an older snapshot stays failed: the action's pass lands
+    // after it and must not publish over it.
+    [Fact]
+    public void A_warm_check_that_passes_after_a_failed_full_verify_does_not_clear_it()
+    {
+        Seed();
+        var audit = Log();
+        audit.VerifyInBackground();
+        Assert.True(audit.Append(Reply() with { Reason = "tail-marker" }));
+        Assert.True(audit.ActionVerified());
+        audit.BeforeActionRecord = () =>
+        {
+            audit.BeforeActionRecord = null;
+            FlipByte(Days("agents")[^1], "tail-marker", "tail-markes");
+            Assert.Equal(false, audit.VerifyFull(false)?.Intact);
+        };
+        Assert.False(audit.VerifyForAction(false).Intact);
+        Assert.Equal(false, audit.Verdict(false)?.Intact);
+        Assert.False(audit.ActionVerified());
+    }
+
     [Fact]
     public async Task A_refused_launch_check_refuses_exactly_as_before()
     {
