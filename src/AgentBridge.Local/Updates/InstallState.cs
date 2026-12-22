@@ -42,7 +42,17 @@ public sealed record VersionRef(string Version, string Folder, string PackageSha
         var (coreB, preB) = Parts(b);
         var core = coreA.CompareTo(coreB);
         if (core != 0) { return core; }
-        return preA.Length == 0 || preB.Length == 0 ? (preA.Length == 0 ? 1 : 0) - (preB.Length == 0 ? 1 : 0) : Math.Sign(string.CompareOrdinal(preA, preB));
+        if (preA.Length == 0 || preB.Length == 0) { return (preA.Length == 0 ? 1 : 0) - (preB.Length == 0 ? 1 : 0); }
+        // SemVer: identifier by identifier, numbers by value and below words, fewer identifiers first (beta.10 > beta.2).
+        string[] idsA = preA.Split('.'), idsB = preB.Split('.');
+        for (var i = 0; i < Math.Min(idsA.Length, idsB.Length); i++)
+        {
+            var numA = ulong.TryParse(idsA[i], out var x);
+            var numB = ulong.TryParse(idsB[i], out var y);
+            var id = numA && numB ? x.CompareTo(y) : numA != numB ? (numA ? -1 : 1) : string.CompareOrdinal(idsA[i], idsB[i]);
+            if (id != 0) { return Math.Sign(id); }
+        }
+        return idsA.Length.CompareTo(idsB.Length);
     }
 
     static (Version Core, string Pre) Parts(string version)
@@ -76,11 +86,13 @@ public sealed record InstallState(VersionRef Current, VersionRef? Previous, Vers
     FailedProof? Live(string version, DateTimeOffset now) =>
         FailedProofs.FirstOrDefault(p => p.Version == version && p.LastAt <= now && now - p.LastAt < FailedProofExpiry);
 
-    // One more failed proof of the release. Expired counts are dropped here, so the list cannot grow with history.
+    // One more failed proof of the release. Expired counts are dropped here, and only the newest the record can hold
+    // are kept, so what is written is what is read back.
     public InstallState WithFailedProof(string version, DateTimeOffset now) => this with
     {
-        FailedProofs = [.. FailedProofs.Where(p => p.Version != version && Live(p.Version, now) is not null),
-            new(version, FailedProofsOf(version, now) + 1, now)],
+        FailedProofs = (FailedProof[])[.. FailedProofs.Where(p => p.Version != version && Live(p.Version, now) is not null),
+            new(version, FailedProofsOf(version, now) + 1, now)] is var all && all.Length > InstallStateFile.MostFailedProofs
+            ? all[^InstallStateFile.MostFailedProofs..] : all,
     };
 
     // The release goes on trial. This is the other way a hold ends: counts against older releases leave the
@@ -106,7 +118,7 @@ public static partial class InstallStateFile
     public const string FileName = "state.json";
     // Far above any real record (three references and a few counts), and small enough to read on every look.
     public const int Limit = 64 * 1024;
-    const int MostFailedProofs = 32;
+    internal const int MostFailedProofs = 32;
 
     // Never throws. Members this release does not know are ignored; a record that cannot be used says why.
     public static StateResult Read(string root)
@@ -195,7 +207,7 @@ public static partial class InstallStateFile
 
     // Writes the next record over the one the caller read: `expected` is that record, or null when the caller found
     // none it could use. Written is null, with the reason, when the record on disk is no longer that one or the write
-    // failed; nothing is thrown and the old record is whole, so the caller looks again. The generation rises by one.
+    // failed; nothing is thrown and the old record is whole, so the caller looks again. The generation rises by one; one that cannot is refused.
     // Members this release does not know are kept. beforeReplace runs with the new bytes durable and the old record
     // still in place (tests stop there).
     public static (InstallState? Written, string? Why) Write(string root, InstallState? expected, InstallState next, Action? beforeReplace = null)
@@ -210,7 +222,9 @@ public static partial class InstallStateFile
             if (writer is null) { return (null, "another writer holds the record"); }
             var disk = Read(root);
             if (expected is null ? disk.Read == StateRead.Ok : disk.State != expected) { return (null, "the record changed since it was read"); }
-            var written = next with { Generation = Math.Max(disk.State?.Generation ?? 0, next.Generation - 1) + 1 };
+            var floor = Math.Max(disk.State?.Generation ?? 0, next.Generation > 0 ? next.Generation - 1 : 0);
+            if (floor == long.MaxValue) { return (null, "the generation cannot rise further"); }
+            var written = next with { Generation = floor + 1 };
             var json = Kept(path);
             json["Current"] = Node(written.Current);
             json["Previous"] = Node(written.Previous);
@@ -252,8 +266,9 @@ public static partial class InstallStateFile
     // What is on disk now, to carry the members this release does not know into the next record.
     static JsonObject Kept(string path)
     {
-        try { return Bytes(path, Limit, out _) is { } bytes && JsonNode.Parse(bytes) is JsonObject kept ? kept : []; }
-        catch (JsonException) { return []; }
+        // Read's own depth limit, and the members built here (Count does): a repeated name throws now, not in Write.
+        try { return Bytes(path, Limit, out _) is { } bytes && JsonNode.Parse(bytes, documentOptions: new() { MaxDepth = 16 }) is JsonObject { Count: >= 0 } kept ? kept : []; }
+        catch (Exception e) when (e is JsonException or ArgumentException) { return []; }
     }
 
     static JsonNode? Node(VersionRef? reference) => reference is null ? null
