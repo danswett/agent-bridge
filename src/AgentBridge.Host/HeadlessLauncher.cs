@@ -300,6 +300,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
         // A new launch's first prompt would be dropped while the inbox side is unbound: refused before anything is held or started.
         if (!Composed) { return new(LaunchOutcome.Refused, NotComposed); }
+        // #8257 review: a replayed resume whose request already has a row spawns with the settings that row was adopted with, never the replay's.
+        if (start.Request.Resume is { } resuming && Existing()?.Launch(start.Key) is not null && ReadSpawn(start.Key, resuming) is { } kept)
+        {
+            start = start with { Directory = kept.Directory, Model = kept.Model, AllowAll = kept.AllowAll, Depth = kept.Depth };
+        }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = start.Request.Resume, Reopens = start.Request.Resume is not null };
         if (!pending.TryAdd(start.Key, waiting)) { return new(LaunchOutcome.Refused, "this launch request is already starting"); }
         abandoned.TryRemove(start.Key, out _);
@@ -315,7 +320,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         {
             // Kept before the adopt commits, so a host that stops after it resumes the row at its next start as an update's (ResumeSuspended):
             // a crash anywhere leaves the session ended-and-resumable under its old launch, or adopted and resumable under this one.
-            if (!KeepSpawn(start.Key, start.Directory, start.Model, start.AllowAll, start.Depth))
+            // #8257 review: only a fresh adoption writes them; a replay of a request already adopted keeps the settings its row was adopted
+            // with, and the adopt below answers it (stale-source for another session) without touching them.
+            if (Existing()?.Launch(start.Key) is null && !KeepSpawn(start.Key, start.Directory, start.Model, start.AllowAll, start.Depth))
             {
                 pending.TryRemove(new(start.Key, waiting));
                 return new(LaunchOutcome.Refused, "its spawn settings could not be kept, so it was not resumed");

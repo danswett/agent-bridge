@@ -999,6 +999,34 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(before, spawned.Count);
     }
 
+    // #8257 review: a replay of a resume whose row already exists never rewrites the spawn settings it was adopted with; a replay naming
+    // another session is refused stale-source and the row is still recovered with its own settings.
+    [Fact]
+    public async Task A_replayed_resume_keeps_the_spawn_settings_its_row_was_adopted_with()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Ended();
+        var key = Guid.NewGuid();
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await Open(TimeSpan.FromMilliseconds(50), exited: _ => true).LaunchAsync(Reopen(key, session), CancellationToken.None)).Outcome);
+        var file = Path.Combine(root, "launches", key.ToString("N") + ".json");
+        var kept = File.ReadAllText(file);
+        store!.Dispose();
+        store = null; // the host stops before the resumed keeper registered
+
+        var other = Path.Combine(root, "elsewhere");
+        var replay = Reopen(key, Guid.NewGuid().ToString("D")) with { Directory = other, Model = "another-model", AllowAll = !Start(key).AllowAll };
+        var refused = await Open(exited: _ => true).LaunchAsync(replay, CancellationToken.None);
+        Assert.Equal(LaunchOutcome.Refused, refused.Outcome);
+        Assert.Equal(kept, File.ReadAllText(file));
+        Assert.Equal((true, key), (Store()!.Launch(key)!.Suspended, Store()!.LaunchOf(session)));
+        // The same session replayed with other settings resumes the row as it was adopted.
+        var before = spawned.Count;
+        _ = Open(TimeSpan.FromMilliseconds(50), exited: _ => true).LaunchAsync(Reopen(key, session) with { Directory = other, Model = "another-model" }, CancellationToken.None);
+        Assert.Equal(before + 1, spawned.Count);
+        Assert.Equal((Start(key).Directory, Start(key).Model), (spawned[^1].Start.Directory, spawned[^1].Start.Model));
+        Assert.Equal(kept, File.ReadAllText(file));
+    }
+
     // Crash safety (m827 condition 3): a host that stops after the adopt committed but before the new keeper registered finds the new row
     // suspended with its spawn settings, kept before the commit, and resumes it as an update's; the session is never left unowned.
     [Fact]
