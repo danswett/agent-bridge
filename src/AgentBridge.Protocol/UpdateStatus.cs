@@ -58,7 +58,9 @@ public static class UpdateStatus
                 return new(UpdateStatusKind.CouldNotSwitch, $"The update could not switch: {Reason(last.Reason)}. Still on {running}, which works. {then}");
             }
         }
-        if (s.Back is { } back && back.To == running || s.Last is { Outcome: UpdateOutcome.Updated } u && u.To == running)
+        // A finished update is history once a newer release is found (Copilot on #8730): Available/Downloaded below win.
+        if ((s.Available is null || s.Available == running)
+            && (s.Back is { } back && back.To == running || s.Last is { Outcome: UpdateOutcome.Updated } u && u.To == running))
         {
             var away = s is { Back: { } b, Leaving: { } left } && left.To == b.To && b.At >= left.At
                 ? $", host was away {(b.At - left.At).TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture)} s" : "";

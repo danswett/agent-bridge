@@ -47,6 +47,22 @@ public sealed class UpdateStatusTests
         Assert.Equal("Updated to 0.1.6.", Of(s with { Leaving = null })!.Text);
     }
 
+    // A finished update is history once a newer release is found (Copilot on #8730): the newer one is what to act on.
+    [Fact]
+    public void A_newer_release_found_after_an_update_is_shown_instead_of_it()
+    {
+        var s = new UpdateState
+        {
+            Current = "0.1.200", Available = "0.1.201",
+            Last = new() { Outcome = UpdateOutcome.Updated, From = "0.1.199", To = "0.1.200", At = Now.AddHours(-2) },
+            Leaving = new("0.1.200", Now.AddHours(-2).AddSeconds(-3), Now.AddHours(-2).AddMinutes(3)),
+            Back = new("0.1.199", "0.1.200", null, Now.AddHours(-2)),
+        };
+        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.Current, "Running 0.1.200; 0.1.201 is available."), Of(s));
+        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.Ready, "Ready: 0.1.201 is downloaded and switches when the app restarts. Still on 0.1.200."),
+            Of(s with { Downloaded = true }));
+        Assert.Equal("Updated to 0.1.200, host was away 3.0 s.", Of(s with { Available = "0.1.200" })!.Text);
+    }
     // A phase never hides a failed or refused switch (Copilot on #8730): only a later press (another Request) is newer.
     [Theory]
     [InlineData(UpdatePhase.Downloading)]
