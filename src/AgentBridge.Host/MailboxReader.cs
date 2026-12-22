@@ -226,10 +226,13 @@ internal sealed class MailboxReader
     Page? Durable(InboxSession bound, string? token)
     {
         if (journal.Uncertain) { return null; }
-        var own = journal.Mailbox(bound.Id).Where(e => e.Page is not null && Owns(bound, e.Accepted.Mailbox!)).ToArray();
-        token ??= own.Where(e => e.State == "read").MaxBy(e => e.Order)?.Page!.Split(' ')[0];
+        var paged = journal.Mailbox(bound.Id).Where(e => e.Page is not null).ToArray();
+        var own = paged.Where(e => Owns(bound, e.Accepted.Mailbox!)).ToArray();
+        // #8824 Q19 P2: `last` counts inherited messages too; a page that read one never rebuilds, so it is refused, never an older page.
+        token ??= paged.Where(e => e.State == "read" && (Owns(bound, e.Accepted.Mailbox!) || Inherits(bound, e))).MaxBy(e => e.Order)?.Page!.Split(' ')[0];
         // Only when no committed page read a message may a cached empty page stand in for `last`.
         if (token is null) { return pages.LastOrDefault(p => p.Bound == bound); }
+        if (paged.Any(e => e.Page!.Split(' ')[0] == token && !Owns(bound, e.Accepted.Mailbox!))) { return null; }
         var members = own.Where(e => e.Page!.Split(' ')[0] == token).ToArray();
         if (members.Length == 0 || members.Any(e => e.Page != members[0].Page) || members[0].Page!.Split(' ') is not [_, var through, var more, var hash])
         { return null; }

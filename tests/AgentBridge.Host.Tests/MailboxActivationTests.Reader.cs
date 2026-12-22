@@ -247,6 +247,23 @@ public sealed partial class MailboxActivationTests
         Assert.False(opened.Authorized(item));
     }
 
+    // #8824 Q19 P1: a person reply a resumed incarnation inherits keeps the lane's live switch, as its offer's authority did.
+    [WindowsFact("mailbox reader composition uses Windows process attribution")]
+    public async Task An_inherited_person_reply_is_unreadable_while_the_lane_is_off()
+    {
+        var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
+        var person = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("person", Owner: true), "person words", "account", source.Process!, time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, lane.Offer(person.Request, S, person.Sender, person.Body, () => true, durable: person, trust: () => true).State);
+        await pump.WhenIdleAsync();
+        Assert.Equal("mailboxed", Assert.Single(journal!.Mailbox(S)).State);
+        source.Process = new(43, Started.AddSeconds(1)); source.Change();
+        Assert.True(opened!.Authorized(person));
+        laneOn = false;
+        Assert.False(opened.Authorized(person));
+        laneOn = true;
+        Assert.True(opened.Authorized(person));
+    }
+
     sealed class WindowsTheoryAttribute : TheoryAttribute
     {
         public WindowsTheoryAttribute(string why)

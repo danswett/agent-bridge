@@ -536,6 +536,23 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Contains("kept words", reader.Read("s1", InS1).Text);
     }
 
+    // #8824 Q19 P2: `last` after a restart is the newest page that read a message, an inherited one included; that page never
+    // rebuilds, so it is refused rather than an older page of the binding's own replayed in its place.
+    [Fact]
+    public void After_a_restart_the_last_page_that_read_an_inherited_message_is_refused_not_replaced_by_an_older_one()
+    {
+        Offer("agent", "own words");
+        var first = reader.Read("s1", InS1);
+        Assert.Null(reader.Commit("s1", InS1, first.Page!).Refused);
+        Offer("agent", "inherited words", pid: 41);
+        var second = reader.Read("s1", InS1);
+        Assert.Contains("inherited words", second.Text);
+        Assert.Null(reader.Commit("s1", InS1, second.Page!).Refused);
+        var after = Restart();
+        Assert.Equal(first, after.Replay("s1", InS1, first.Page!));
+        Assert.Equal("page", after.Replay("s1", InS1, "last").Refused);
+    }
+
     [Fact]
     public void A_message_accepted_with_an_unknown_start_is_held_never_dropped_as_a_changed_binding()
     {

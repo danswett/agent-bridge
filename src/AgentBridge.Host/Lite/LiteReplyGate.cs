@@ -165,8 +165,8 @@ public static class LiteComposition
                     live != item.Process && was <= at
                     // #8824: a person reply filed this run keeps its session authority (PersonReplyMailbox), never a Lite grant.
                     && (retained && item.Sender.Owner && item.Owner is null && item.Relay != true ? RecoveryFence(source, _ => () => true, account) : recovery)(item with { Process = live }) is var r
-                    // #8824: the rebuilt fence's revocations latch, except a later relaunch, which Current judges anew.
-                    ? (r.Current, () => r.Revoked() && (source.ProcessOf(item.Target) is not { Id: > 0, StartedAt: not null } now || now == live)) : null,
+                    // #8824: the rebuilt fence's revocations latch, except a later relaunch, which Current judges anew. Q19 P1: behind the lane's live switch, as the offer was.
+                    ? (() => on() && r.Current(), () => r.Revoked() && (source.ProcessOf(item.Target) is not { Id: > 0, StartedAt: not null } now || now == live)) : null,
             };
             opened(new MailboxReader(store, journal, queue, item => Writable() && delivery.Readable(item, () => recovery(item).Current()), () => source.Snapshot()
                 .Select(s => source.ProcessOf(s.Id) is { } p ? new InboxSession(s.Id, p, account() ?? "") : null).OfType<InboxSession>().ToArray(), log));
