@@ -15,6 +15,8 @@ public sealed record LiteOutcome(LiteKind Kind, string? Code, string Request, st
     public int? RetryAfter { get; init; }
     // #8536: LiteDoorbell's code when the receiver says the target gets no doorbell; null otherwise or from an older receiver.
     public string? Doorbell { get; init; }
+    // The files the sending host read and hashed for this send, for its audit row only; never on the wire.
+    [System.Text.Json.Serialization.JsonIgnore] public IReadOnlyList<LiteFile>? Files { get; init; }
 }
 public sealed record LiteSendInput(string Machine, string Session, string Text, long? SentAt = null, string Priority = "normal", string? Reason = null, string? Request = null, string? Topic = null, Guid? ReplyTo = null) // Text max 4096 chars
 {
