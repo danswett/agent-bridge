@@ -1935,6 +1935,70 @@ public sealed class CopilotAcpAdapterTests
         finally { Directory.Delete(folder, true); }
     }
 
+    // #8316 review: after compaction, a replayed turn whose answer only contains the saved one ("NOT OK" holding "OK") is a different turn:
+    // the saved turn stays as it was and the replayed one is never shown as the person's words.
+    [Fact]
+    public void A_replayed_answer_containing_a_saved_one_is_a_different_turn()
+    {
+        var folder = Folder();
+        try
+        {
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            var kept = new KeeperTranscript(folder);
+            foreach (var (prompt, answer) in new[] { ("p0", "a"), ("p1", "b"), ("x", "OK") })
+            {
+                kept.Begin(AgentBridge.Protocol.TurnKind.User, prompt);
+                kept.Apply(Update("agent_message_chunk", answer));
+                kept.End("sess_1");
+            }
+            kept.Flush();
+            var before = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            var resumed = new KeeperTranscript(folder);
+            resumed.BeginReplay();
+            resumed.ApplyReplay(Update("user_message_chunk", "x"));
+            resumed.ApplyReplay(Update("agent_message_chunk", "NOT OK"));
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            var after = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.Equal<string>(["p0:a", "p1:b", "x:OK", "x:NOT OK"], after.Select(t => t.Prompt!.Text + ":" + t.Parts[0].Text));
+            Assert.Equal(before.Select(t => t.Id), after.Take(3).Select(t => t.Id));
+            Assert.Equal(AgentBridge.Protocol.UserMessageFrom.Other, after[^1].Prompt!.From);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // #8316 review: a tool-only turn says nothing, so its prompt alone never identifies it: a replayed one calling another tool is a different turn.
+    [Fact]
+    public void A_replayed_tool_only_turn_with_other_tools_is_a_different_turn()
+    {
+        var folder = Folder();
+        try
+        {
+            JsonElement Text(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            JsonElement Tool(string id) => JsonSerializer.SerializeToElement(new { sessionUpdate = "tool_call", toolCallId = id, title = "t", status = "completed" });
+            var kept = new KeeperTranscript(folder);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "x");
+            kept.Apply(Tool("t1"));
+            kept.End("sess_1");
+            kept.Flush();
+            var before = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            var resumed = new KeeperTranscript(folder);
+            resumed.BeginReplay();
+            resumed.ApplyReplay(Text("user_message_chunk", "x"));
+            resumed.ApplyReplay(Tool("t2"));
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            var after = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.Equal(2, after.Count);
+            Assert.Equal(before[0].Id, after[0].Id);
+            Assert.Equal("t1", after[0].Parts.Single().Tool!.Id);
+            Assert.Null(after[0].Prompt!.From);
+            Assert.Equal("t2", after[1].Parts.Single().Tool!.Id);
+            Assert.Equal(AgentBridge.Protocol.UserMessageFrom.Other, after[1].Prompt!.From);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     // #8316 review: the running turn's snapshot keeps the newest Kept turns too, so a page never serves one outside them.
     [Fact]
     public void A_running_turn_never_serves_more_than_the_kept_turns()
