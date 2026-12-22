@@ -482,6 +482,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             // Q2 GPT on #8626: a refresh still waiting for its keeper (its row suspended, so not among these) is waited for too when the stop
             // is given back; otherwise the bulk resume would start its session while the old keeper still holds the drain.
             KeeperProcess[] refreshing = ending is { Process: { } p } ? [p] : [];
+            // #8697: a refreshed keeper with no process identity has nothing to wait for by process; the update waits until its channel closes.
+            if (ending is { Process: null } e && Channels.Connected().Contains(e.Request))
+            {
+                log($"not stopping for the update yet: refreshed headless keeper {e.Request:D} has no process identity and is still connected");
+                return null;
+            }
             if (Existing() is not { } current) { return new(refreshing, true); }
             var keepers = Channels.Connected().Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: not null } ? (r, k) : default)
                 .Where(k => k.k is not null).ToDictionary(k => k.r, k => k.k);
