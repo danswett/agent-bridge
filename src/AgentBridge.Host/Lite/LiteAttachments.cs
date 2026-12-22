@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+﻿using System.Collections.Concurrent;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -109,13 +109,13 @@ public static partial class LiteAttachments
     // Why a full local path is still not one to open, on Windows (null when it may be): a DOS device name (CON, NUL, COM1.txt...), which
     // opens the device whatever folder it is in; a drive letter mapped to a share; or a link on the way that leads to a share. Each would
     // have the host open a device, or reach out over the network as the person, for a file an agent only names (#8435). `networkDrive`
-    // says whether a drive root ("Z:\") is a mapped network drive; tests stand in for DriveInfo with it.
-    public static string? Refusal(string path, Func<string, bool>? networkDrive = null)
+    // says whether a drive root ("Z:\") is a mapped network drive, and `attributes` reads a path's attributes; tests stand in with them.
+    public static string? Refusal(string path, Func<string, bool>? networkDrive = null, Func<string, FileAttributes>? attributes = null)
     {
         if (!OperatingSystem.IsWindows()) { return null; }
         var stem = Path.GetFileName(path).Split('.')[0].TrimEnd(' ');
         if (DeviceName().IsMatch(stem)) { return $"{Path.GetFileName(path)} names a Windows device, not a file"; }
-        return Remote(Path.GetFullPath(path), networkDrive ?? NetworkDrive, 0);
+        return Remote(Path.GetFullPath(path), networkDrive ?? NetworkDrive, attributes ?? File.GetAttributes, 0);
     }
 
     [GeneratedRegex(@"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(COM|LPT)[0-9¹²³])$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
@@ -131,7 +131,7 @@ public static partial class LiteAttachments
 
     // Walks `path` from its root, following each link (at most 32), and says why it reaches a share; null when it stays on local disks.
     // A link to a local volume (\\?\Volume{...}\, \\?\C:\) is walked like a drive: a link beneath it can still lead to a share (#8737).
-    static string? Remote(string path, Func<string, bool> networkDrive, int hops)
+    static string? Remote(string path, Func<string, bool> networkDrive, Func<string, FileAttributes> attributes, int hops)
     {
         if (hops > 32) { return "an attachment's path has too many links"; }
         var volume = path.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase);
@@ -144,13 +144,15 @@ public static partial class LiteAttachments
         for (var i = 0; i < parts.Length; i++)
         {
             var next = Path.Combine(at, parts[i]);
-            try { if ((File.GetAttributes(next) & FileAttributes.ReparsePoint) == 0) { at = next; continue; } }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; } // not there: opening it fails
+            try { if ((attributes(next) & FileAttributes.ReparsePoint) == 0) { at = next; continue; } }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return null; } // not there: opening it fails
+            // Any other failure (denied, in use) hides whether this part is a link to a share: refuse rather than let the open follow it.
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return "cannot tell whether the attachment's path stays on this machine's own disks"; }
             if (!LinkTarget(next, out var target)) { return "cannot tell where a link on the attachment's path leads"; }
             if (target is not null)
             {
                 var to = Path.IsPathFullyQualified(target) ? target : Path.GetFullPath(target, at);
-                return Remote(Path.Combine([to, .. parts[(i + 1)..]]), networkDrive, hops + 1);
+                return Remote(Path.Combine([to, .. parts[(i + 1)..]]), networkDrive, attributes, hops + 1);
             }
             at = next;
         }
