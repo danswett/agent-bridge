@@ -211,6 +211,29 @@ public sealed class KeeperScheduleTests : IDisposable
         Assert.Equal<string>(["/every 1h report"], rig.Armed);
     }
 
+    // #8312 Hoew4: the reads a reload makes share the store's one connection with its checkpoint timer, so they wait for its lock too.
+    [Fact]
+    public async Task Reading_the_reload_mark_and_the_schedules_waits_for_the_store_lock()
+    {
+        var (_, tidy) = TwoSchedules();
+        using var s = Open();
+        Assert.Null(s.CancelSchedule("sess", tidy));
+        var gate = typeof(InboxStore).GetField("gate", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(s)!;
+        var held = new ManualResetEventSlim();
+        var release = new ManualResetEventSlim();
+        var holder = Task.Run(() => { lock (gate) { held.Set(); release.Wait(); } });
+        held.Wait();
+        var mark = Task.Run(() => s.ReloadMark("sess"));
+        var schedules = Task.Run(() => s.Schedules("sess"));
+        await Task.Delay(200);
+        var waited = (mark: !mark.IsCompleted, schedules: !schedules.IsCompleted);
+        release.Set();
+        await holder;
+        Assert.NotNull(await mark.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Single(await schedules.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal((true, true), waited);
+    }
+
     [Fact]
     public async Task A_keeper_killed_between_the_cancel_and_the_reload_rearms_only_the_rest_on_restart()
     {

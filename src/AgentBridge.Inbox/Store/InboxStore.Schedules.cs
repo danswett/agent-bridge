@@ -97,7 +97,8 @@ public sealed partial class InboxStore
         return (string?)null;
     });
 
-    public byte[]? ReloadMark(string session) => Scalar<byte[]>("SELECT value FROM meta WHERE name = $0", ReloadName(session));
+    // Under the gate like Watermark: Scalar shares the one connection with the checkpoint timer (#8312 Hoew4).
+    public byte[]? ReloadMark(string session) { lock (gate) { return Scalar<byte[]>("SELECT value FROM meta WHERE name = $0", ReloadName(session)); } }
 
     public void Reloaded(string session, byte[] mark) => Progress(() =>
     {
