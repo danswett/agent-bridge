@@ -9,7 +9,7 @@
 //   * Pinned rows sit above the rest, in the order they were pinned or moved to.
 //   * Most recent: latest activity first (a prompt, a finished turn, a question or an answer, a status change; #628). Machine: by machine name, then your order.
 //   * A session the host removed is kept in memory as ended, for the Ended group, until the page
-//     goes; nothing else about it is kept.
+//     goes; only its key is kept beyond that, so a synced record does not draw its row back.
 //   * Unread: a new main-agent response turn since the row was last open on screen. A
 //     session seen for the first time is not news: what it did before then was never shown.
 //
@@ -20,6 +20,9 @@ import { byActivity } from './sessions-store.js';
 import { groupOf, mergeOrder, nextCounter } from './order-merge.js';
 import { sessionStatus } from './status.js';
 import { validateGroupName } from './groups.js';
+import { arrangeRows, keyBetween, spread } from './order-rows.js';
+import { OrderRecordError, parseOrder, toMergeForm } from './order-record.js';
+import { fitOrder } from './order-writer.js';
 
 const KEY = 'agent-bridge.app.order';
 export const SORTS = Object.freeze(['yours', 'recent', 'machine']);
@@ -34,6 +37,8 @@ const GROUP_RETENTION = 30 * 86400000;
 
 export const orderKey = (hostId, id) => `${hostId ?? ''}\n${id}`;
 const keyOf = (e) => orderKey(e.hostId, e.session.id);
+// Whether a list or register entry is a session's order key. An empty or omitted host still makes one.
+const isOrderKey = (k) => typeof k === 'string' && k.includes('\n');
 
 const newer = byActivity;
 
@@ -63,6 +68,10 @@ function read(raw) {
     groupListed: Object.assign(Object.create(null), v?.groupListed),
     groupDeviceTag: typeof v?.groupDeviceTag === 'string' && /^[0-9a-f]{32}$/.test(v.groupDeviceTag) ? v.groupDeviceTag : null,
     collapsedGroups: strings(v?.collapsedGroups).filter((id) => groupRecords.groups[id] && !groupRecords.groups[id].tombstone),
+    // A synced record written but not yet drawn (order-sync.js write, before releaseBatch).
+    staged: v?.staged && typeof v.staged === 'object' ? mergeOrder(v.staged) : null,
+    // Rows this device saw end: their registers stay shared, but a batch does not list them again.
+    endedRows: [...new Set(strings(v?.endedRows))],
   };
 }
 
@@ -154,9 +163,48 @@ export class SessionOrder {
     s.groupDeviceTag ??= globalThis.crypto.randomUUID().replaceAll('-', '');
     s.groupRecords[map][key] = {
       ...(tombstone ? { tombstone: true, day: Math.floor(this.now() / 86400000) } : { value }),
-      counter: nextCounter(s.groupRecords),
+      counter: nextCounter(this.#all()),
       deviceTag: s.groupDeviceTag,
     };
+  }
+
+  // Every register this device holds, drawn or staged.
+  #all() {
+    const s = this.#state;
+    return s.staged ? mergeOrder(s.groupRecords, s.staged) : s.groupRecords;
+  }
+
+  // A person's move or pin is a row register, so it can roam (§5). The moved row, and any row in
+  // its list without one yet, get fractional keys between their neighbours in the drawn order; a
+  // list whose keys disagree with that order, or have no room left, is re-keyed whole.
+  #project(key) {
+    const s = this.#state;
+    const list = (s.pinned.includes(key) ? s.pinned : s.order).filter(isOrderKey);
+    if (!list.includes(key)) { return; }
+    // The person placed it again, so it is theirs to draw, not a row this device saw end.
+    s.endedRows = s.endedRows.filter((k) => k !== key);
+    const all = this.#all();
+    const pinned = s.pinned.includes(key);
+    const keys = list.map((k) => {
+      const r = all.rows[k];
+      return k !== key && r && !r.tombstone && (r.value?.pinned === true) === pinned ? String(r.value?.key) : null;
+    });
+    const write = (k, f) => this.#writeGroup('rows', k, { key: f, pinned });
+    const fresh = [];
+    let lo = '';
+    for (let i = 0; i < list.length; i += 1) {
+      if (keys[i] !== null) {
+        if (keys[i] <= lo) { fresh.length = 0; break; }
+        lo = keys[i];
+        continue;
+      }
+      const f = keyBetween(lo, keys.slice(i + 1).find((x) => x !== null) ?? null);
+      if (f === null) { fresh.length = 0; break; }
+      fresh.push([list[i], f]);
+      lo = f;
+    }
+    if (fresh.length) { for (const [k, f] of fresh) { write(k, f); } return; }
+    spread(list.length).forEach((f, i) => write(list[i], f));
   }
 
   createGroup(name) {
@@ -177,11 +225,11 @@ export class SessionOrder {
   setGroup(key, id) {
     if (typeof key !== 'string' || !key) { throw new RangeError('A session key is required.'); }
     if (id !== null) { this.#requireGroup(id); }
-    if (this.groupFor(key) === id) { return; }
+    if (this.#isIn(key, id)) { return; }
     this.#writeGroup('membership', key, id);
     if (id === null) { delete this.#state.groupListed[key]; }
     else { this.#state.groupListed[key] = this.now(); }
-    if (!this.isPinned(key)) { this.#drop(key); this.#state.order.unshift(key); }
+    if (!this.isPinned(key)) { this.#drop(key); this.#state.order.unshift(key); this.#project(key); }
     this.#save();
   }
 
@@ -348,8 +396,11 @@ export class SessionOrder {
     return true;
   }
 
+  // In the group both as drawn and as staged: a staged move would otherwise land over this placement.
+  #isIn(key, id) { return this.groupFor(key) === id && groupOf(this.#all(), key) === id; }
+
   #join(key, id) {
-    if (id === this.groupFor(key)) { return; }
+    if (this.#isIn(key, id)) { return; }
     this.#writeGroup('membership', key, id);
     if (id === null) { delete this.#state.groupListed[key]; } else { this.#state.groupListed[key] = this.now(); }
   }
@@ -372,6 +423,7 @@ export class SessionOrder {
     const list = s.pinned.includes(target) ? s.pinned : s.order;
     const at = list.indexOf(target);
     list.splice(at < 0 ? list.length : after ? at + 1 : at, 0, key);
+    this.#project(key);
     this.#save();
   }
 
@@ -387,6 +439,7 @@ export class SessionOrder {
     if (this.isPinned(key) === pinned) { return; }
     this.#drop(key);
     if (pinned) { this.#state.pinned.push(key); } else { this.#state.order.unshift(key); }
+    this.#project(key);
     this.#save();
   }
 
@@ -422,6 +475,7 @@ export class SessionOrder {
     s.pinned = s.pinned.filter((k) => !gone(k));
     let changed = s.order.length + s.pinned.length !== before;
     for (const k of Object.keys(s.seenTurns)) { if (gone(k)) { delete s.seenTurns[k]; changed = true; } }
+    for (const k of Object.keys(this.#all().rows)) { if (gone(k) && !s.endedRows.includes(k)) { this.#endRow(k); changed = true; } }
     if (changed) { this.#save(); }
   }
 
@@ -429,12 +483,73 @@ export class SessionOrder {
     const key = orderKey(hostId, session.id);
     this.#drop(key);
     delete this.#state.seenTurns[key];
+    this.#endRow(key);
     this.#save();
     this.#ended = [{ hostId, session, endedAt: new Date(this.now()).toISOString() }, ...this.#ended.filter((e) => keyOf(e) !== key)].slice(0, MAX_ENDED);
   }
 
+  // Not capped: a shared register for an ended row can arrive for as long as it is kept
+  // anywhere, and only a signed end from its machine removes it (session-order-roaming.md §4).
+  #endRow(key) {
+    const s = this.#state;
+    s.endedRows = [...s.endedRows.filter((k) => k !== key), key];
+  }
+
   // The account went: its ended sessions go with it.
   clearEnded() { this.#ended = []; }
+
+  // The order store order-sync.js reconciles (session-order-roaming.md §7). read() is this
+  // device's registers, drawn and staged, as a canonical S2 record; write() stages a merged
+  // record without changing the list; applyBatch() draws it. Registers only grow by merge, so
+  // a local edit made while a record is staged survives the batch.
+  syncStore({ nowDay = () => Math.floor(this.now() / 86400000) } = {}) {
+    const s = this.#state;
+    const kept = () => { if (!this.#usable) { throw new OrderRecordError('unavailable'); } };
+    return Object.freeze({
+      read: () => {
+        kept();
+        const all = this.#all();
+        const pick = (map) => Object.fromEntries(Object.entries(map).filter(([k]) => isOrderKey(k)));
+        const fit = fitOrder({ rows: pick(all.rows), membership: pick(all.membership), groups: all.groups }, { nowDay: nowDay() });
+        if (fit.text === null) { throw new OrderRecordError(fit.reason); }
+        // A record that left registered rows out is not this device's whole order: not synced.
+        if (!fit.fullySynced) { throw new OrderRecordError('limit'); }
+        return fit.text;
+      },
+      write: (text) => {
+        kept();
+        s.staged = mergeOrder(s.staged, toMergeForm(parseOrder(text)));
+        this.#save();
+        kept();
+      },
+      applyBatch: (text) => {
+        kept();
+        const remote = toMergeForm(parseOrder(text));
+        const was = {
+          groupRecords: s.groupRecords, groupListed: Object.assign(Object.create(null), s.groupListed),
+          staged: s.staged, pinned: s.pinned, order: s.order, collapsedGroups: s.collapsedGroups,
+        };
+        const before = s.groupRecords.membership;
+        s.groupRecords = mergeOrder(mergeOrder(s.groupRecords, s.staged), remote);
+        // A membership another device wrote is kept from now, not from when the one it replaced was listed.
+        for (const [k, r] of Object.entries(s.groupRecords.membership)) {
+          if (before[k]?.counter === r.counter && before[k]?.deviceTag === r.deviceTag) { continue; }
+          if (this.groupFor(k) === null) { delete s.groupListed[k]; } else { s.groupListed[k] = this.now(); }
+        }
+        s.staged = null;
+        const lists = arrangeRows(s.groupRecords, { pinned: s.pinned, order: s.order });
+        const shown = (k) => !s.endedRows.includes(k);
+        s.pinned = lists.pinned.filter(shown);
+        s.order = lists.order.filter(shown);
+        const live = (id) => s.groupRecords.groups[id] && !s.groupRecords.groups[id].tombstone;
+        s.collapsedGroups = s.collapsedGroups.filter(live);
+        // A batch a reload would lose is not drawn: the list stays as it was, staged included.
+        if (!this.#write()) { Object.assign(s, was); }
+        this.#tellPins();
+        kept();
+      },
+    });
+  }
 
   #tellPins() {
     const now = JSON.stringify(this.#state.pinned);
@@ -447,7 +562,11 @@ export class SessionOrder {
 
   #save() {
     this.#tellPins();
-    if (!this.#usable) { return; }
+    this.#write();
+  }
+
+  #write() {
+    if (!this.#usable) { return false; }
     try {
       this.storage.setItem(KEY, JSON.stringify(this.#state));
     } catch {
@@ -455,5 +574,6 @@ export class SessionOrder {
       // list says Most recent rather than pretend.
       this.#usable = false;
     }
+    return this.#usable;
   }
 }
