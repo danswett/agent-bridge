@@ -118,11 +118,15 @@ public sealed record AgentPolicy
                     break;
                 case "roster":
                     if (!Object(p.Value, "agents.roster", problems, out var roster)) { return Denied(problems); }
+                    // Consent holds only when the whole section is well formed: any problem in it shares nothing.
+                    var rosterProblems = problems.Count;
+                    var shareMetadata = false;
                     foreach (var r in roster.EnumerateObject())
                     {
-                        if (r.Name == "shareMetadata") { policy = policy with { RosterShareMetadata = Bool(r.Value, "agents.roster.shareMetadata", problems) }; }
+                        if (r.Name == "shareMetadata") { shareMetadata = Bool(r.Value, "agents.roster.shareMetadata", problems); }
                         else { Unknown($"agents.roster.{r.Name}", problems); }
                     }
+                    policy = policy with { RosterShareMetadata = shareMetadata && problems.Count == rosterProblems };
                     break;
                 case "endWhenIdle":
                     if (!Object(p.Value, "agents.endWhenIdle", problems, out var endWhenIdle)) { return Denied(problems); }

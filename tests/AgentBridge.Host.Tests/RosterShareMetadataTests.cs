@@ -29,11 +29,12 @@ public sealed class RosterShareMetadataTests : IDisposable
     [InlineData("""{"agents":{"roster":{"shareMetadata":1}}}""")]
     [InlineData("""{"agents":{"roster":true}}""")]
     [InlineData("""{"agents":{"roster":{"shareMetadata":true,"share":true}}}""")]
+    [InlineData("""{"agents":{"roster":{"share":true,"shareMetadata":true}}}""")]
     [InlineData("""{"agents":null}""")]
     public void A_malformed_or_null_setting_never_shares(string config)
     {
         File.WriteAllText(Path.Combine(root, HostSettings.FileName), config);
-        Assert.False(HostSettings.CurrentAgents(root) is { Problem: null, Policy.RosterShareMetadata: true });
+        Assert.False(HostSettings.CurrentAgents(root).Policy.RosterShareMetadata);
     }
 
     [Fact]
