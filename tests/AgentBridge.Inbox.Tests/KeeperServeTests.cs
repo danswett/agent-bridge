@@ -34,13 +34,14 @@ public sealed class KeeperServeTests
     bool endExits = true;
 
     Func<int, int>? runtimeExited;
+    Func<KeeperDrainHandle, KeeperDrainHandle> wrap = h => h;
 
     Task<int> Serve(string? session = Session, string? refused = null, bool drainable = true, CancellationToken ct = default) => KeeperServe.RunAsync(
         ct => { lock (steps) { steps.Add("negotiate"); } return negotiation(ct); },
         () => session,
         exited.Task,
         (s, _) => { steps.Add($"name {s}"); return Task.FromResult(refused); },
-        s => { steps.Add($"drain {s}"); return drainable ? Drain() : null; },
+        s => { steps.Add($"drain {s}"); return drainable ? wrap(Drain()) : null; },
         events.Reader,
         () => { lock (steps) { steps.Add("end"); } if (endExits) { exited.TrySetResult(0); } return Task.CompletedTask; },
         ct, e => { lock (failures) { failures.Add(e); } }, runtimeExited);
@@ -231,6 +232,25 @@ public sealed class KeeperServeTests
         Assert.Equal("end", steps[^1]);
         Assert.DoesNotContain("start", steps);
         Assert.Equal(0, drains);
+    }
+
+    // #9337: a loaded session's rearm may send, so it runs only once the name is committed and the drain is owned, and before the start.
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("session-owned", true)]
+    [InlineData(null, false)]
+    public async Task Rearm_runs_only_after_the_name_and_the_drain_are_taken(string? refused, bool drainable)
+    {
+        wrap = h => h.Before(_ => { lock (steps) { steps.Add("rearm"); } return Task.CompletedTask; });
+        var serving = Serve(refused: refused, drainable: drainable);
+        if (refused is null && drainable)
+        {
+            await WaitFor(() => { lock (steps) { return steps.Contains("start"); } });
+            lock (steps) { Assert.Equal(["negotiate", $"name {Session}", $"drain {Session}", "rearm", "start"], steps.Take(5)); }
+            exited.SetResult(0);
+        }
+        await serving.WaitAsync(TimeSpan.FromSeconds(10));
+        if (refused is not null || !drainable) { Assert.DoesNotContain("rearm", steps); }
     }
 
     // Self-review (R5): cancelling a serving keeper ends its runtime and disposes the drain; it never waits on the runtime forever.
