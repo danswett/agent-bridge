@@ -73,7 +73,7 @@ public enum AccountKey {
 
     /// Two key commitments match only as exactly 32 bytes each, compared in fixed time.
     static func sameCommitment(_ a: Data, _ b: Data) -> Bool {
-        a.count == 32 && b.count == 32 && zip(a, b).reduce(UInt8(0), { (sum: UInt8, pair: (UInt8, UInt8)) in sum | (pair.0 ^ pair.1) }) == 0
+        a.count == 32 && b.count == 32 && zip(a, b).reduce(UInt8(0)) { (sum: UInt8, pair: (UInt8, UInt8)) in sum | (pair.0 ^ pair.1) } == 0
     }
 
     /// `expectedCommitment` must come from the current manifest, never the wrap.
