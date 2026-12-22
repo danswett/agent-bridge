@@ -105,12 +105,12 @@ public sealed partial class HeadlessLauncherTests
     }
 
     // Eng, #9043: the keeper a person's press stops over its turn (it runs from the installation) is resumed by the new host after the restart.
-    // Q2: so is one whose link is gone (the install ends it too); it is suspended but not asked to end.
-    [Fact]
-    public async Task A_keeper_a_persons_update_stopped_over_its_turn_is_resumed_by_the_next_host()
+    // Q2: so is one whose link is gone but whose keeper runs (the install ends it too), not asked to end; one exited (ended) is never resumed.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_keeper_a_persons_update_stopped_over_its_turn_is_resumed_by_the_next_host(bool goneRuns)
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var old = Open();
+        var old = Open(alive: _ => goneRuns);
         old.InPackage = _ => true;
         var (working, gone) = (await Connected(old, "t7"), await Connected(old, null));
         gone.Channel.Closing.SetResult();
@@ -118,7 +118,7 @@ public sealed partial class HeadlessLauncherTests
         Assert.Equal(["keeper.end"], working.Channel.Sent);
         Assert.Empty(gone.Channel.Sent);
         var next = Open();
-        Assert.Equal(new[] { working.Key, gone.Key }.Order(), next.Suspended().Select(s => s.Key).Order());
+        Assert.Equal((goneRuns ? new[] { working.Key, gone.Key } : [working.Key]).Order(), next.Suspended().Select(s => s.Key).Order());
         var kept = next.Suspended().Single(s => s.Key == working.Key);
         Assert.Equal((working.Key, working.Session), (kept.Key, kept.Session));
         var resuming = next.ResumeAsync(Start(working.Key), working.Session, CancellationToken.None);
@@ -129,7 +129,7 @@ public sealed partial class HeadlessLauncherTests
         next.Committed(working.Key, working.Session);
         Assert.Null(await resuming);
         Assert.True(Store()!.Launch(working.Key)!.Registered);
-        Assert.Equal(gone.Key, Assert.Single(next.Suspended()).Key);
+        Assert.Equal(goneRuns ? [gone.Key] : Array.Empty<Guid>(), next.Suspended().Select(s => s.Key));
     }
     // Review of #8396: what an update replaces is every payload of the installation (<root>\current and all of <root>\slots), not the rest
     // of <root>, where the runtime copy may sit. With no such layout, the host's own folder alone.

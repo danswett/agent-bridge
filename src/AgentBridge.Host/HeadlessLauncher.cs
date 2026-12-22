@@ -567,8 +567,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     return null;
                 }
                 foreach (var h in holds) { keepers[h.Request] = h.Keeper; }
-                // Q2: a press goes on past keepers not exited, so a registered one not connected is suspended too (not asked to end).
-                foreach (var n in held.OverTurns ? current.NamedKeepers() : []) { if (keepers.TryAdd(n.Request, n.Keeper)) { unlinked.Add(n.Request); } }
+                // Q2: a press suspends a registered keeper not connected but still running (not asked to end); an exited (ended) one, never.
+                foreach (var n in held.OverTurns ? current.NamedKeepers() : []) { if (alive is not null && Process(n.Keeper) is { } p && alive(p) && keepers.TryAdd(n.Request, n.Keeper)) { unlinked.Add(n.Request); } }
                 suspended = [.. holds.Select(h => h.Request)];
                 var inTurn = keepers.Where(k => !suspended.Contains(k.Key)).ToList();
                 var inside = inTurn.Where(k => InPackage is not { } package || Process(k.Value) is not { } p || package(p)).ToList();
