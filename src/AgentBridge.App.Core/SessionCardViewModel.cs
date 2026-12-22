@@ -567,7 +567,9 @@ public sealed partial class SessionCardViewModel : Observable
             wholeDigest = wholeWhy = null;
             return (listed, null, null);
         }
-        if (wholeListed is null || wholeListed.Id != listed.Id || !QuestionViewModel.SaysTheSame(listed, wholeListed))
+        if (wholeListed is null || wholeListed.Id != listed.Id || !QuestionViewModel.SaysTheSame(listed, wholeListed)
+            // The digest covers Waiting, so a change there makes the whole asked for again.
+            || listed.Waiting != wholeListed.Waiting)
         {
             wholeListed = listed;
             wholeQuestion = null;
@@ -591,7 +593,7 @@ public sealed partial class SessionCardViewModel : Observable
     async Task FetchWholeAsync(HostConnection host, Question listed, long askedOn)
     {
         QuestionResult? result;
-        try { result = await host.CallAsync<QuestionResult?>(QuestionProtocol.Op, new QuestionRequest { Id = session.Id, Question = listed.Id }, TimeSpan.FromSeconds(15)); }
+        try { result = await host.ReadAsync<QuestionResult>(QuestionProtocol.Op, new QuestionRequest { Id = session.Id, Question = listed.Id }, TimeSpan.FromSeconds(15)); }
         catch (Exception e) when (e is not OutOfMemoryException) { return; }
         (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>
         {

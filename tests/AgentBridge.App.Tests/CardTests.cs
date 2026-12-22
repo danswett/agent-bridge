@@ -2676,6 +2676,53 @@ public sealed class CardTests : IAsyncLifetime
         finally { card.Detach(); }
     }
 
+    // The digest covers Waiting (QuestionProtocol.Digest): another prompt queuing behind this one
+    // changes it, so the whole is asked for again rather than answered with the old digest.
+    [Fact]
+    public async Task A_whole_question_is_asked_for_again_when_its_waiting_count_changes()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        var asked = 0;
+        host.On(QuestionProtocol.Op, _ => { asked++; return new QuestionResult { Question = Make.Choice() with { Waiting = asked }, Digest = $"d{asked}" }; });
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true, Waiting = 1 }), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question");
+            card.Update(Make.Session(question: Make.Choice() with { Truncated = true, Waiting = 2 }));
+            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count == 2, "asked again");
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question again");
+            card.Question!.Choose(card.Question.Fields[0].Options[1]);
+            await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "sent");
+            Assert.Equal("d2", host.Sent(Ops.SessionAnswer)[0].GetProperty("whole").GetString());
+        }
+        finally { card.Detach(); }
+    }
+
+    // A whole question is read as a session's is (Received): one it can't read is never shown.
+    [Fact]
+    public async Task A_malformed_whole_question_is_dropped_and_the_cut_one_stays()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        var bad = JsonSerializer.SerializeToNode(new QuestionResult { Question = Make.Choice(), Digest = "abc" }, ProtocolJson.Options)!;
+        bad["question"]!["fields"] = new System.Text.Json.Nodes.JsonArray((System.Text.Json.Nodes.JsonNode?)null);
+        host.On(QuestionProtocol.Op, _ => bad);
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count == 1, "asked");
+            await Task.Delay(300);
+            card.Update(Make.Session(question: Make.Choice() with { Truncated = true }));
+            Assert.NotNull(card.Question);
+            Assert.False(card.Question!.Answerable);
+        }
+        finally { card.Detach(); }
+    }
+
     [Fact]
     public async Task A_truncated_question_too_large_to_fetch_says_how_large()
     {
