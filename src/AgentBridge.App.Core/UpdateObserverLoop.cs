@@ -27,7 +27,7 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
     // The halt gate for a requested release (AdmissionGates.Halt): null admits; otherwise why not. Unset refuses everything.
     public Func<string, string?> Halt { get; init; } = _ => "halt-policy-unavailable";
     // The trigger's eligibility (AdmissionGates.Window): null admits. Unset, only an explicit trigger is.
-    public Func<string, string?> Trigger { get; init; } = trigger => trigger == UpdateRequest.Explicit ? null : "install-window-unknown";
+    public Func<string, string, string?> Trigger { get; init; } = (trigger, _) => trigger == UpdateRequest.Explicit ? null : "install-window-unknown";
 
     // HostsFor: how one switch's processes are asked, found and started (ObserverHosts); Alive: whether that exact
     // process may still run (unreadable is running); LauncherPassesSwitch: the recorded old launcher is a slot hostw the

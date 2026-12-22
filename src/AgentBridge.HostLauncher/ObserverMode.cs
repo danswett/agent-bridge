@@ -171,7 +171,7 @@ internal static class ObserverMode
         try
         {
             new UpdateObserverLoop(root, profileFolder, TimeProvider.System, log) { Self = self, Halt = release => HaltOf(profileFolder, release),
-                Trigger = trigger => AdmissionGates.Window(trigger, SettingsOf(profileFolder, profile), DateTimeOffset.UtcNow) }
+                Trigger = (trigger, requester) => AdmissionGates.Window(trigger, SettingsOf(profileFolder, requester), TimeProvider.System) }
                 .RunAsync(adapters?.Invoke() ?? new(hosts.For, WriterIntent.Alive, recovery.Actions, install.LauncherPassesSwitch, WriterIntent.Alive), ct)
                 .GetAwaiter().GetResult();
         }

@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.Local;
 using Microsoft.Extensions.Time.Testing;
@@ -87,11 +87,11 @@ public sealed class UpdateObserverLoopTests : IDisposable
 
     UpdateObserver.Identity? self;
     Func<string, string?> halt = _ => null;
-    Func<string, string?>? trigger;
+    Func<string, string, string?>? trigger;
 
     async Task<string> Step(TimeSpan? lockWait = null, Action? looked = null, Func<bool>? idleMayAdvance = null)
     {
-        var run = Task.Run(() => new UpdateObserverLoop(root, profile, time, _ => { }) { SwitchPoll = Poll, LockWait = lockWait ?? TimeSpan.FromMilliseconds(50), RollbackReserve = Reserve, Looked = looked, Self = self, Halt = halt, Trigger = trigger ?? (t => t == UpdateRequest.Explicit ? null : "install-window-unknown") }
+        var run = Task.Run(() => new UpdateObserverLoop(root, profile, time, _ => { }) { SwitchPoll = Poll, LockWait = lockWait ?? TimeSpan.FromMilliseconds(50), RollbackReserve = Reserve, Looked = looked, Self = self, Halt = halt, Trigger = trigger ?? ((t, _) => t == UpdateRequest.Explicit ? null : "install-window-unknown") }
             .StepAsync(Adapters(), CancellationToken.None));
         var (stepped, watchdog, idle) = (0, System.Diagnostics.Stopwatch.StartNew(), System.Diagnostics.Stopwatch.StartNew());
         while (!run.IsCompleted && watchdog.Elapsed < TimeSpan.FromSeconds(60))
@@ -360,10 +360,10 @@ public sealed class UpdateObserverLoopTests : IDisposable
         return new(me.Id, me.StartTime.ToUniversalTime().Ticks);
     }
 
-    UpdateRequest.Request Asked(long generation = 3, long? oldGeneration = null, UpdateObserver.Identity? helper = null, string trigger = UpdateRequest.Explicit)
+    UpdateRequest.Request Asked(long generation = 3, long? oldGeneration = null, UpdateObserver.Identity? helper = null, string trigger = UpdateRequest.Explicit, string requester = "work")
     {
         var who = helper ?? Me();
-        return new("fedcba9876543210fedcba9876543210", generation, oldGeneration, Next, who.Pid, who.Started, trigger);
+        return new("fedcba9876543210fedcba9876543210", generation, oldGeneration, Next, who.Pid, who.Started, trigger, requester);
     }
 
     // A requested helper, its gates passing under the lock, is admitted: its intent is registered, the request consumed.
@@ -559,16 +559,43 @@ public sealed class UpdateObserverLoopTests : IDisposable
         new UpdateObserver(root).Ready(Me(), Me());
         Directory.CreateDirectory(Path.Combine(root, Next.Slot.RelativePath));
         new UpdateRequest(root).Write(Asked(trigger: kind));
-        if (closed is not null) { trigger = t => t == UpdateRequest.Explicit ? null : closed; }
+        if (closed is not null) { trigger = (t, _) => t == UpdateRequest.Explicit ? null : closed; }
 
         Assert.Equal(outcome, await Step());
         Assert.False(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
     }
 
+    // The trigger is judged under the package lock, never before it: a look that cannot take the lock asks nothing and
+    // leaves the request, and a hold set while it waited refuses it on the next look, with no intent registered.
+    [Fact]
+    public async Task The_trigger_is_judged_only_under_the_package_lock()
+    {
+        new UpdateObserver(root).Ready(Me(), Me());
+        Directory.CreateDirectory(Path.Combine(root, Next.Slot.RelativePath));
+        new UpdateRequest(root).Write(Asked(trigger: UpdateRequest.Window));
+        var asked = new List<string>();
+        string? held = null;
+        trigger = (t, requester) => { asked.Add(requester); return held; };
+
+        using (var holder = new LockHolderThread(root, time))
+        {
+            Assert.Equal("lock-held", await Step());
+            Assert.Empty(asked);
+            Assert.True(File.Exists(Path.Combine(root, UpdateRequest.FileName)));
+            held = "updates-held";
+        }
+
+        Assert.Equal("request-refused: updates-held", await Step());
+        Assert.Equal(["work"], asked);
+        Assert.Null(new WriterIntent(root, time).Read());
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData(",\"Trigger\":\"\"")]
-    public void A_request_with_no_trigger_is_consumed_as_damage(string trigger)
+    [InlineData(",\"Trigger\":\"window\"")]
+    [InlineData(",\"Trigger\":\"window\",\"Profile\":\"..\\\\work\"")]
+    public void A_request_with_no_trigger_or_profile_is_consumed_as_damage(string trigger)
     {
         File.WriteAllText(Path.Combine(root, UpdateRequest.FileName),
             $$"""{"Transaction":"fedcba9876543210fedcba9876543210","Generation":3,"OldGeneration":null,"Next":{{JsonSerializer.Serialize(Next)}},"HelperPid":1,"HelperStarted":1{{trigger}}}""");
@@ -649,21 +676,51 @@ public sealed class UpdateObserverLoopTests : IDisposable
         Healthy();
         var handoff = Path.Combine(root, "baseline-handoff.json");
         var open = new FileStream(handoff, FileMode.Open, FileAccess.Read, FileShare.Read);
-        // Released only after several polls of the commit's retry, all inside the health cutoff.
+        // Released only after several polls of the commit's retry, all inside the health cutoff; never waited on unbounded,
+        // and released whatever happens, so a commit that does not retry fails here instead of hanging the run.
         var timers = Volatile.Read(ref time.Timers);
         var release = Task.Run(async () =>
         {
-            while (Volatile.Read(ref time.Timers) < timers + 3) { await Task.Delay(1); }
-            Assert.True(File.Exists(handoff));
-            Assert.NotNull(TransactionNow);
-            open.Dispose();
+            try
+            {
+                var waited = System.Diagnostics.Stopwatch.StartNew();
+                while (Volatile.Read(ref time.Timers) < timers + 3)
+                {
+                    if (waited.Elapsed > TimeSpan.FromSeconds(30)) { throw new TimeoutException("the commit did not retry"); }
+                    await Task.Delay(1);
+                }
+                Assert.True(File.Exists(handoff));
+                Assert.NotNull(TransactionNow);
+            }
+            finally { open.Dispose(); }
         });
-        Assert.Equal("committed", await Step());
+        try { Assert.Equal("committed", await Step()); }
+        finally { open.Dispose(); }
         await release;
 
         Assert.False(File.Exists(handoff));
         Assert.Null(TransactionNow);
         Assert.Equal("idle", await Step());
+    }
+
+    // One that cannot be finished yet (its marker's lock is held a while) is tried again, never skipped to the health gate:
+    // its own marker still stands, so the root alias has not started.
+    [Fact]
+    public async Task A_legacy_start_that_cannot_take_its_lock_yet_is_tried_again()
+    {
+        Pending();
+        Healthy();
+        running.Remove((OldPair.HostPid, OldPair.HostStarted));
+        running.Remove((OldPair.LauncherPid, OldPair.LauncherStarted));
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, LegacySwitch.MarkerText(3));
+        var held = HostLauncherContract.LockStopMarker(profile, TimeSpan.FromSeconds(5)) ?? throw new TimeoutException();
+        var release = Task.Delay(TimeSpan.FromSeconds(2.5)).ContinueWith(_ => held.Dispose());
+        try { Assert.Equal("committed", await Step()); }
+        finally { await release; }
+
+        Assert.Equal(["root-alias"], acts);
+        Assert.False(File.Exists(marker));
     }
 }
 

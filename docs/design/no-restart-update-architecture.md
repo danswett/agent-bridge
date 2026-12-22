@@ -260,9 +260,10 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    It acts only on its own transaction: a newer generation is never recovered or cleared from it. No caller yet. A
    commit or finished recovery closes the switch under the lock (#7824): the baseline handoff first (while its record
    still stands as the takeover), then the record, then the writer intent once its helper provably exited (otherwise
-   no-handoff reconciliation clears it later). Still to come: recovery clears its transaction before any rollback
-   health gate (U5). U4 queues no registrations; once the registry-writer queue comes, its replay acknowledgment must
-   precede the handoff's clearing.
+   no-handoff reconciliation clears it later). A handoff that cannot be deleted yet blocks the commit: the commit is
+   retried under the lock until it goes, and past the health cutoff the switch recovers. Still to come: recovery clears
+   its transaction before any rollback health gate (U5). U4 queues no registrations; once the registry-writer queue
+   comes, its replay acknowledgment must precede the handoff's clearing.
    `UpdateObserverLoop` (U4) is the root observer's loop around it: each look carries on a recovery already
    begun, leaves terminal failed recovery, and otherwise reconciles under the lock, completing a published switch
    pending health. A relaunched observer finds the old pair gone and does not exit it again; a legacy start its

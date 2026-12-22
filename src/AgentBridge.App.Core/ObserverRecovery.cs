@@ -184,6 +184,7 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
 
     // How many failed activations of this release the journal records, and whether its history was lost (damaged, incomplete,
     // or missing beside a damaged copy), read only: nothing is moved aside here (Account does that when it next writes).
+    // One that cannot be read yet (IO, access) throws: unread is not lost.
     public static (int Failed, bool Lost) FailuresOf(string root, string release)
     {
         var path = Path.Combine(root, FailuresFile);
@@ -196,7 +197,7 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
                 return (failures.Count(f => f.Release == release), read.HistoryLost);
             }
         }
-        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { }
+        catch (JsonException) { }
         return (0, true);
     }
 
