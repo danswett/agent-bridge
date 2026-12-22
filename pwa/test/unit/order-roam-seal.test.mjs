@@ -300,3 +300,36 @@ test('a keyring pull that a stop overtook keeps no key once the stop resolves (#
   assert.notEqual((await starting).state, 'ready');
   assert.equal(await a.kept.get(), null);
 });
+
+test('a body sealed before another window\'s stop is not published after it (#8193 review)', async () => {
+  const other = await import('../../js/order-roam.js?ctx2');
+  const records = relayRecords(), a = await device(records), shared = a.floors;
+  let sealing = false;
+  a.floors = { get: async () => {
+    const v = await shared.get();
+    // The seal's last stop check has read the old mark; the other window's stop commits now.
+    if (sealing && v?.next) { sealing = false; await other.stopOrderRoam({ account: ACCOUNT, kept: memory(), floors: shared }); }
+    return v;
+  }, put: (x) => shared.put(x), delete: () => shared.delete() };
+  const started = await a.start();
+  assert.equal(started.state, 'ready');
+  sealing = true;
+  assert.notEqual((await started.sync.push()).state, 'synced');
+  assert.equal(records.rows.has('order/p1'), false, 'nothing reached the relay after the stop');
+});
+
+test('a start begun while a stop drains either keeps its key and comes up, or keeps nothing (#8193 review)', async () => {
+  const records = relayRecords(), a = await device(records), wrote = gate(), deleted = gate();
+  const keep = a.kept.put, forget = a.kept.delete;
+  a.kept.put = async (x) => { wrote.reached(); await wrote.held; return keep(x); };
+  a.kept.delete = async () => { deleted.reached(); await deleted.held; return forget(); };
+  const stopping = stopOrderRoam(a);
+  const starting = a.start();
+  await deleted.arrived;
+  await Promise.race([wrote.arrived, new Promise((r) => setTimeout(r, 300))]);
+  deleted.open();
+  await stopping;
+  wrote.open();
+  const started = await starting;
+  assert.equal(await a.kept.get() !== null, started.state === 'ready', `state ${started.state} with a key ${await a.kept.get() ? '' : 'not '}kept`);
+});
