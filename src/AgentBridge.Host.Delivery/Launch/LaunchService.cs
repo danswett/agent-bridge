@@ -361,10 +361,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result)
     {
         if (Guid.TryParseExact(request, "D", out var id))
-        { statusLedger.Publish(new(id.ToString("D"), result.Outcome.ToString().ToLowerInvariant(), result.Session, result.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, SourceRequest = source.Request, Profile = result.Launched?.Profile, McpProfiles = result.Launched?.McpProfiles }); }
+        { statusLedger.Publish(new(id.ToString("D"), result.Outcome.ToString().ToLowerInvariant(), Registered(result), result.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, SourceRequest = source.Request, Profile = result.Launched?.Profile, McpProfiles = result.Launched?.McpProfiles }); }
     }
     void PublishStatus(string principal, Guid request, string outcome, LaunchResult? result = null) =>
-        statusLedger.Publish(new(request.ToString("D"), outcome, result?.Session, result?.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, Profile = result?.Launched?.Profile, McpProfiles = result?.Launched?.McpProfiles });
+        statusLedger.Publish(new(request.ToString("D"), outcome, result is null ? null : Registered(result), result?.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, Profile = result?.Launched?.Profile, McpProfiles = result?.Launched?.McpProfiles });
+    // Copilot review (#8484): a still-headless refusal names a session to open, not one the launch registered; launch.status must not say it did.
+    static string? Registered(LaunchResult result) => result is { Outcome: LaunchOutcome.Refused, Code: IInputOwnership.ConsoleRetired } ? null : result.Session;
 
     public IReadOnlyList<Started> LaunchedProcesses()
     {
