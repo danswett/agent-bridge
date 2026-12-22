@@ -217,6 +217,12 @@ function Read-LabSample {
     if ($line) { try { $line | ConvertFrom-Json } catch { $null } }
 }
 
+# Whether the probe has a complete reading taken at $At or later.
+function Test-LabReadingSince([DateTimeOffset]$At) {
+    $s = Read-LabSample
+    [bool]($s -and $s.utc -and [DateTimeOffset]$s.utc -ge $At)
+}
+
 # What a case stages for an offer, from outside the product, by the fixed name its plan uses
 # (UpdateLabCases). Staging that cannot be done is the harness's failure: the run is invalid.
 function Invoke-LabStaging([string]$Action, [string]$Target) {
@@ -428,7 +434,10 @@ try {
             Start-Sleep -Seconds 30
         }
         if ($run.notes.relayOnline -and $went) {
-            Phase after 'relay-return' { if (-not (Wait-Lab 60 { (Read-BetaHealth $state.Relay).online -eq 1 })) { throw 'lab:host-not-back-on-relay' } } 'invalid'
+            Phase after 'relay-return' { if (-not (Wait-Lab 60 { (Read-BetaHealth $state.Relay).online -eq 1 })) { throw 'lab:host-not-back-on-relay' } }
+            # A healthy relay with no host on it is the updated host not coming back; only a relay that is not healthy itself is the lab's fault.
+            $back = $run.after[-1]
+            if ($back.outcome -eq 'fail' -and -not (Wait-Lab 10 { (Read-BetaHealth $state.Relay).ok })) { $back.outcome = 'invalid'; $back.detail = 'relay-down'; Save-Run }
         }
         if ($went -and $Case -in $slotCases) {
             # #8485's checks: the host never refused the app it was installed with, and its slot notes are the ones the case allows.
@@ -461,8 +470,14 @@ try {
             }
         }
 
-        # The probe watched to the end only if it is still reading now, past the settle time after the last arrival.
-        Phase after 'probe-alive' { if (-not $state.Probe -or $state.Probe.HasExited) { throw 'lab:probe-exited' } } 'invalid'
+        # The probe watched to the end only with a complete reading past the settle time after the last arrival, and still reading now.
+        $arrived = @($run.updates | Where-Object { $_.reachedUtc } | ForEach-Object { [DateTimeOffset]$_.reachedUtc } | Sort-Object) | Select-Object -Last 1
+        Phase after 'probe-alive' {
+            if (-not $state.Probe) { throw 'lab:probe-exited' }
+            if ($arrived) { $null = Wait-Lab 30 { $state.Probe.HasExited -or (Test-LabReadingSince $arrived.AddSeconds(30)) } }
+            if ($state.Probe.HasExited) { throw 'lab:probe-exited' }
+            if ($arrived -and -not (Test-LabReadingSince $arrived.AddSeconds(30))) { throw 'lab:probe-not-settled' }
+        } 'invalid'
         # The product's own measurement (#8398), when a version that writes it is installed: numbers only.
         $said = @(Get-ChildItem (Join-Path $dataRoot 'app'), (Join-Path $dataRoot 'default/logs') -Filter '*.log' -ErrorAction SilentlyContinue |
             Select-String -Pattern '(host|window) was (?:away|gone) ([0-9]+(?:\.[0-9]+)?) s' -AllMatches | ForEach-Object { $_.Matches } |

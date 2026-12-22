@@ -181,6 +181,16 @@ public sealed class UpdateLabVerdictTests
         Assert.Equal(UpdateLabVerdict.Invalid, UpdateLabVerdict.Judge(died, Readings("..hhh"), limitMs: 300).Verdict);
     }
 
+    // #8521: a stall splits an outage; what the probe watched after it resumed still proves a length.
+    [Fact]
+    public void An_outage_watched_past_the_limit_after_a_stall_still_fails()
+    {
+        UpdateLabSample[] resumed = [.. Readings("..hhh"), .. Enumerable.Range(0, 62).Select(i => new UpdateLabSample(2900 + i * 100, Start.AddMilliseconds(2900 + i * 100), false, false, true))];
+        var result = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 150, 200)), resumed, limitMs: 5000);
+        Assert.Equal(UpdateLabVerdict.Fail, result.Verdict);
+        Assert.Equal(["n: the host was away at least 6100 ms (limit 5000 ms)", "the outside probe went 2500 ms without a reading (at most 2000 ms)"], result.Reasons);
+    }
+
     // #8454 P2a: the lab's own machinery failing after the first offer (its relay, the harness) is not the candidate's failure.
     [Fact]
     public void A_lab_fault_after_the_first_offer_is_invalid_and_not_a_fail()
