@@ -24,6 +24,7 @@ public sealed class MergeRuleFreezeCommandTests
         };
         public readonly Dictionary<long, JsonArray> Jobs = new() { [1] = [Job("merge-rule-sweep-v1", "completed", 12, "success", 10)] };
         public readonly Dictionary<string, int> Failing = [];
+        public readonly Dictionary<string, int> Garbled = [];
         public readonly List<string> Called = [];
 
         public (int, string, string) Gh(IReadOnlyList<string> args, string? token)
@@ -31,15 +32,18 @@ public sealed class MergeRuleFreezeCommandTests
             var path = args[1];
             Called.Add(path);
             if (Failing.TryGetValue(path, out var left) && left > 0) { Failing[path] = left - 1; return (1, "", "HTTP 503"); }
+            if (Garbled.TryGetValue(path, out var cut) && cut > 0) { Garbled[path] = cut - 1; return (0, "{\"workflow_runs\": [", ""); }
             if (Lists.TryGetValue(path, out var runs)) return (0, new JsonObject { ["workflow_runs"] = runs.DeepClone() }.ToJsonString(), "");
             var id = long.Parse(path.Split('/')[5], CultureInfo.InvariantCulture);
             return (0, new JsonObject { ["jobs"] = (Jobs.GetValueOrDefault(id) ?? []).DeepClone() }.ToJsonString(), "");
         }
 
-        public (int Code, string Text) Run(string? summary = null)
+        public (int Code, string Text) Run(string? summary = null, string? now = null)
         {
             var output = new StringWriter();
-            var code = MergeRuleFreezeCommand.Run(["--repository", "o/r"], output, Gh, Now, summary);
+            var code = now is null
+                ? MergeRuleFreezeCommand.Run(["--repository", "o/r"], output, Gh, Now, summary)
+                : MergeRuleFreezeCommand.Run(["--repository", "o/r", "--now", now], output, Gh, null, summary);
             return (code, output.ToString());
         }
     }
@@ -166,6 +170,26 @@ public sealed class MergeRuleFreezeCommandTests
             Assert.Contains("merge-rule freeze alarm: **FROZEN**, run 8 did not start", File.ReadAllText(summary));
         }
         finally { File.Delete(summary); }
+    }
+
+    [Fact]
+    public void A_truncated_reply_is_retried_once_and_a_second_fails_closed()
+    {
+        var f = new Fake();
+        f.Garbled[Success] = 1;
+        Assert.Equal(0, f.Run().Code);
+        f.Garbled[Success] = 2;
+        var (code, text) = f.Run();
+        Assert.Equal(1, code);
+        Assert.Contains("could not be read", text);
+    }
+
+    [Fact]
+    public void An_offset_now_queries_the_same_utc_window()
+    {
+        var f = new Fake();
+        Assert.Equal(0, f.Run(now: "2026-12-19T01:00:00+02:00").Code);
+        Assert.Contains(Success, f.Called);
     }
 
     [Theory]

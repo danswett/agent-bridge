@@ -67,9 +67,14 @@ static class MergeRuleFreezeCommand
     {
         JsonElement[] Read(string path, string key)
         {
+            // The API answers 503 or a cut-off body now and then; one retry of the whole read keeps a single blip from reading as a
+            // freeze, and a second failure still throws, so the alarm fails closed.
+            try { return Once(path, key); }
+            catch (Exception e) when (e is InvalidOperationException or JsonException or KeyNotFoundException) { return Once(path, key); }
+        }
+        JsonElement[] Once(string path, string key)
+        {
             var result = execute(["api", path], null);
-            // The API answers 503 now and then; one retry keeps a single blip from reading as a freeze.
-            if (result.Exit != 0 || string.IsNullOrWhiteSpace(result.Out)) result = execute(["api", path], null);
             if (result.Exit != 0 || string.IsNullOrWhiteSpace(result.Out)) throw new InvalidOperationException($"{path} failed ({result.Exit}) or was empty");
             using var doc = JsonDocument.Parse(result.Out);
             return doc.RootElement.GetProperty(key).EnumerateArray().Select(item => item.Clone()).ToArray();
@@ -89,7 +94,9 @@ static class MergeRuleFreezeCommand
         // A green run is no heartbeat: a cron run whose backstop yields skips the judge and still succeeds, and merge-rule fires on
         // every status, so many such runs can follow one judge. Read every green run updated inside the window, freshest first, and
         // stop at the first judge success there; a judge completes before its run's last update, so older runs cannot hold one.
-        var since = now.AddMinutes(-(successMinutes + GhostMinutes)).ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+        // The query filters on created_at, so a re-run of a run created before the window is not read: such a re-run never counts
+        // as a heartbeat. That errs toward FROZEN, never toward a false ok. The window is in UTC whatever offset --now carried.
+        var since = now.ToUniversalTime().AddMinutes(-(successMinutes + GhostMinutes)).ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
         var green = Read(Runs($"status=success&per_page=100&created=>={since}"), "workflow_runs");
         double Updated(JsonElement run) => Text(run, "updated_at") == "" ? 0 : Age(run, "updated_at");
         var quiet = double.NaN;
