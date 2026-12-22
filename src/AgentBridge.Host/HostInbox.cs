@@ -153,9 +153,10 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
         return new { sessions = list, ops, cleared };
     }
 
+    // The digest hashes a structured value, so no session name can make one ended set encode as another.
     internal static string ClearDigest(string? who, IEnumerable<(string Session, IReadOnlyList<Guid> Ops)> ended) =>
-        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
-            string.Join("\n", ended.Select(s => s.Session + "\t" + string.Join(",", s.Ops)).Prepend(who)))));
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+            new { account = who, sessions = ended.Select(s => new { session = s.Session, ops = s.Ops }).ToArray() })));
 
     void Restuck(InboxStore? store)
     {
