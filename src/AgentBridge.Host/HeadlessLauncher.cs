@@ -314,6 +314,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (start.Request.Resume is { } resuming && Existing()?.Launch(start.Key) is { Suspended: true })
         {
             if (ReadSpawn(start.Key, resuming) is not { } kept) { return new(LaunchOutcome.Refused, "its spawn settings were not kept, so it was not resumed"); }
+            // #8257 review: the folder and depth LaunchService checked and issued the credential at must be the kept ones; never swapped after.
+            if (!string.Equals(Path.TrimEndingDirectorySeparator(kept.Directory), Path.TrimEndingDirectorySeparator(start.Directory), StringComparison.OrdinalIgnoreCase)
+                || kept.Depth != start.Depth)
+            { return new(LaunchOutcome.Refused, "its kept folder or depth differs from the checked one, so it was not resumed"); }
             start = start with { Directory = kept.Directory, Model = kept.Model, AllowAll = kept.AllowAll, Depth = kept.Depth };
         }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = start.Request.Resume, Reopens = start.Request.Resume is not null };
@@ -330,43 +334,44 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         string? heldLate = null;
         if (start.Request.Resume is { } session)
         {
-            // Kept before the adopt commits, so a host that stops after it resumes the row at its next start as an update's (ResumeSuspended):
-            // a crash anywhere leaves the session ended-and-resumable under its old launch, or adopted and resumable under this one.
-            // #8257 review: only a fresh adoption writes them; a replay of a request already adopted keeps the settings its row was adopted
-            // with, and the adopt below answers it (stale-source for another session) without touching them.
-            if (Existing()?.Launch(start.Key) is null && !KeepSpawn(start.Key, start.Directory, start.Model, start.AllowAll, start.Depth))
-            {
-                pending.TryRemove(new(start.Key, waiting));
-                ReleaseFirstPrompt?.Invoke(start.Key);
-                return new(LaunchOutcome.Refused, "its spawn settings could not be kept, so it was not resumed");
-            }
-            // #8257 review: its holders read again after the prompt hold and the kept spawn, for a replay too, last before the adopt commits;
-            // a fresh adoption's slot proof is checked here too, so a stale one leaves the source intact rather than refusing after the handover.
-            if ((start.Holder?.Invoke() ?? (Existing()?.Launch(start.Key) is null ? start.StillFresh?.Invoke() : null)) is { } holderNow)
+            // #8257 review: one guard from the claim to the adopt, so a store or holder failure anywhere before the keeper starts leaves no claim
+            // behind, and an adoption that did not commit leaves no prompt or settings.
+            void Unclaim()
             {
                 pending.TryRemove(new(start.Key, waiting));
                 if (Existing()?.Launch(start.Key) is null)
                 {
-                    // #8257 review: a fresh adoption's prompt hold goes with it; a replay's row may still owe the original its prompt.
                     ReleaseFirstPrompt?.Invoke(start.Key);
                     try { File.Delete(SpawnFile(start.Key)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
                 }
-                return new(LaunchOutcome.Refused, holderNow);
             }
             Guid? nonce;
-            // #8257 review: the same holder and freshness reads run again inside the store's transaction, after any store wait.
-            var fresh = Existing()?.Launch(start.Key) is null;
-            string? Recheck() => heldLate = start.Holder?.Invoke() ?? (fresh ? start.StillFresh?.Invoke() : null);
-            try { (reply, nonce) = await headless.ResumeEndedAsync(start.Key, session, source, ct, Recheck); }
+            try
+            {
+                // Kept before the adopt commits, so a host that stops after it resumes the row at its next start as an update's (ResumeSuspended):
+                // a crash anywhere leaves the session ended-and-resumable under its old launch, or adopted and resumable under this one.
+                // #8257 review: only a fresh adoption writes them; a replay of a request already adopted keeps the settings its row was adopted
+                // with, and the adopt below answers it (stale-source for another session) without touching them.
+                if (Existing()?.Launch(start.Key) is null && !KeepSpawn(start.Key, start.Directory, start.Model, start.AllowAll, start.Depth))
+                {
+                    Unclaim();
+                    return new(LaunchOutcome.Refused, "its spawn settings could not be kept, so it was not resumed");
+                }
+                // #8257 review: its holders and slot proof read again after the prompt hold and the kept spawn, for a replay too, last before
+                // the adopt commits, so a stale one leaves the source (or the suspended row) intact rather than refusing after the handover.
+                if ((start.Holder?.Invoke() ?? start.StillFresh?.Invoke()) is { } holderNow)
+                {
+                    // A replay's row may still owe the original its prompt; Unclaim releases only a fresh adoption's.
+                    Unclaim();
+                    return new(LaunchOutcome.Refused, holderNow);
+                }
+                // #8257 review: the same holder and freshness reads run again inside the store's transaction, after any store wait.
+                string? Recheck() => heldLate = start.Holder?.Invoke() ?? start.StillFresh?.Invoke();
+                (reply, nonce) = await headless.ResumeEndedAsync(start.Key, session, source, ct, Recheck);
+            }
             catch
             {
-                // #8257 review: a store failure before the keeper starts leaves no claim behind; an adoption that did not commit leaves no prompt or settings.
-                pending.TryRemove(new(start.Key, waiting));
-                if (Existing()?.Launch(start.Key) is null)
-                {
-                    ReleaseFirstPrompt?.Invoke(start.Key);
-                    try { File.Delete(SpawnFile(start.Key)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-                }
+                Unclaim();
                 throw;
             }
             waiting.ResumeNonce = nonce;
@@ -422,6 +427,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {request.ToString("D")[..8]}: its row could not be marked resume-failed: {e.GetType().Name}"); return false; }
         var resumed = waiting.Resume ?? "";
         log($"launch {request.ToString("D")[..8]}: session {resumed[..Math.Min(8, resumed.Length)]} could not be loaded, so it is marked {LaunchRow.ResumeFailedCode}");
+        // #8257 review: the prompt held for it is never delivered, so it is released, not left held.
+        ReleaseFirstPrompt?.Invoke(request);
         return true;
     }
 
@@ -529,8 +536,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         var start = waiting.Start;
         var arguments = new KeeperArguments(request, nonce, start.Directory, start.AllowAll ? AcpPermissions.AllowAll : AcpPermissions.Ask, start.Model, waiting.Resume);
         // The source's slot proof, checked again last thing: stale now, no keeper is started and the launch is refused (it answers that itself,
-        // so it is not told Ended, which means a keeper that was started) (#7338 follow-up).
-        if (start.StillFresh?.Invoke() is { } stale && pending.TryRemove(new(request, waiting)))
+        // so it is not told Ended, which means a keeper that was started) (#7338 follow-up). #8257 review: a resume's proof was checked inside
+        // the adopt's transaction, its commit fence; once committed its keeper is owed, so a refusal here would leave its row unrecoverable.
+        if (waiting.Resume is null && start.StillFresh?.Invoke() is { } stale && pending.TryRemove(new(request, waiting)))
         {
             waiting.Refusal = stale;
             log($"launch {request.ToString("D")[..8]}: its slot proof is no longer fresh; no headless keeper was started");
@@ -607,6 +615,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException) { return null; }
     }
 
+    public bool Adopting(Guid key) => Existing()?.Launch(key) is { Suspended: true };
+    public bool HasLaunch(Guid key) => Existing()?.Launch(key) is not null;
+
     // The launches an app update suspended, each with its spawn settings; one whose settings were not kept is given up here.
     public IReadOnlyList<HeadlessSuspended> Suspended()
     {
@@ -661,12 +672,20 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (!pending.TryAdd(start.Key, waiting)) { return "its launch is already starting"; }
         var nonce = Guid.NewGuid();
         bool started;
-        try { started = await headless.ResumeAsync(start.Key, nonce, ct); }
+        string? held = null;
+        // #8257 review: the session's holders are read inside the nonce update, so one that took it after the caller's check refuses here.
+        try { started = await headless.ResumeAsync(start.Key, nonce, ct, start.Holder, said => held = said); }
         catch
         {
             // The row was not changed (or only its nonce): it stays suspended, for the next host start.
             pending.TryRemove(new(start.Key, waiting));
             throw;
+        }
+        if (held is not null)
+        {
+            // Its row is left suspended, untouched: the caller decides whether a holder gives it up.
+            pending.TryRemove(new(start.Key, waiting));
+            return held;
         }
         if (!started)
         {

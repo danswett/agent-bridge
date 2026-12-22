@@ -283,6 +283,24 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
+    // #8257 review: a headless resume is never started in the own folder of a workspace made isolated (here during the account check).
+    [Fact]
+    public async Task A_headless_resume_in_a_workspace_made_isolated_during_the_account_check_is_refused()
+    {
+        const string Ended = "8b9c0d1e-2f3a-4b4c-8d5e-6f7a8b9c0d1e";
+        Resumable(Ended, app, "ended headless");
+        var taken = new Taken();
+        var isolated = false;
+        var workspaces = Config().Workspaces;
+        var launcher = Launcher(Config(), headless: taken, account: new AccountWhile(() => isolated = true),
+            currentWorkspaces: () => isolated ? [workspaces[0] with { Isolate = true }, .. workspaces.Skip(1)] : workspaces);
+
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Ended, Headless = true, Permissions = LaunchProtocol.AllowAll }, "phone");
+
+        Assert.Equal((LaunchOutcome.Refused, "workspace"), (result.Outcome, result.Reason));
+        Assert.Empty(taken.Seen);
+    }
+
     // #8257 review: a person reopening a fleet-started headless session keeps its recorded depth and roles (DepthKept, SessionRoleKept,
     // DisplayRoleKept), as a typed resume does, not depth 0 and the request's empty roles.
     [Fact]
@@ -332,8 +350,72 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public readonly System.Collections.Concurrent.ConcurrentQueue<string> GivenUp = new();
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
         public IReadOnlyList<HeadlessSuspended> Suspended() => [suspended];
-        public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) { Resumed.Add(session); return Task.FromResult<string?>(null); }
+        // Runs inside the nonce update, before its holder read (a console taking the session during the store wait).
+        public Action? DuringUpdate;
+        public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
+        {
+            DuringUpdate?.Invoke();
+            if (start.Holder?.Invoke() is { } held) { return Task.FromResult<string?>(held); }
+            Resumed.Add(session);
+            return Task.FromResult<string?>(null);
+        }
         public void GiveUpResume(Guid key, string session, string reason) => GivenUp.Enqueue(reason);
+        public bool Adopting(Guid key) => key == suspended.Key;
+    }
+
+    // #8257 review: the holder check is passed into the nonce update: a console that takes the session after the startup check, during the
+    // store wait, gives the resume up rather than loading it beside that console.
+    [Fact]
+    public async Task A_suspended_resume_reads_its_sessions_holders_inside_the_nonce_update()
+    {
+        const string Suspended = "6f7a8b9c-0d1e-4f2a-8b3c-4d5e6f7a8b9c";
+        Resumable(Suspended, app, "suspended headless");
+        var suspending = new Suspending(new HeadlessSuspended(Guid.NewGuid(), Suspended, app, null, true, 0));
+        suspending.DuringUpdate = () => Live(Suspended, 7400);
+        var launcher = Launcher(Config(), headless: suspending);
+
+        launcher.ResumeSuspended(CancellationToken.None);
+        for (var i = 0; i < 200 && suspending.GivenUp.IsEmpty && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+
+        Assert.Empty(suspending.Resumed);
+        Assert.StartsWith("another process may hold that session (", Assert.Single(suspending.GivenUp));
+    }
+
+    // #8257 review: an adoption a crash left unfinished (its launch record still unbound) is checked against its saved folder again: one
+    // whose workspace was unapproved while the host was down is given up, and its record with it, never started in that folder.
+    [Fact]
+    public async Task An_unfinished_adoption_whose_workspace_was_unapproved_while_the_host_was_down_is_given_up()
+    {
+        const string Suspended = "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
+        Resumable(Suspended, app, "suspended headless");
+        var key = Guid.NewGuid();
+        var path = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        new LaunchProvenance(path, _ => { }).Preparing(key, "", null, headless: true, resumes: Suspended);
+        var suspending = new Suspending(new HeadlessSuspended(key, Suspended, app, null, true, 0));
+        var launcher = Launcher(Config(), headless: suspending, currentWorkspaces: () => []);
+
+        launcher.ResumeSuspended(CancellationToken.None);
+        for (var i = 0; i < 200 && suspending.GivenUp.IsEmpty && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+
+        Assert.Empty(suspending.Resumed);
+        Assert.Equal("workspace", Assert.Single(suspending.GivenUp));
+        Assert.False(new LaunchProvenance(path, _ => { }).Unfinished(key));
+    }
+
+    // #8257 review: at host start an adoption whose keeper never registered keeps its launch record (ResumeSuspended resumes and binds it),
+    // rather than losing the roles it was prepared with.
+    [Fact]
+    public void At_host_start_an_unfinished_adoption_keeps_its_launch_record()
+    {
+        var key = Guid.NewGuid();
+        var path = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        new LaunchProvenance(path, _ => { }).Preparing(key, "", "fleet", headless: true, resumes: Session);
+        var launcher = Launcher(Config(), headless: new Suspending(new HeadlessSuspended(key, Session, app, null, true, 1)));
+
+        launcher.RecoverHeadless();
+
+        Assert.True(new LaunchProvenance(path, _ => { }).Unfinished(key));
+        Assert.DoesNotContain(logged, l => l.Contains("named no session"));
     }
 
     // P1 (#8257): a session an app update suspended that is resumed at a console while its resume's account check is awaited is given up,

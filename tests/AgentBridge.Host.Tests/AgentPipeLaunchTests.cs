@@ -857,6 +857,36 @@ public sealed class AgentPipeLaunchTests : IDisposable
         finally { Directory.Delete(empty, true); }
     }
 
+    // #8257 review: a repeat after a restart that finds only the audit's intent row (its request record lost) is reconciled with the headless
+    // launch its request already holds, not answered Unconfirmed: started, no second launch or intent, and the lost terminal row written.
+    [Fact]
+    public async Task A_repeat_replayed_from_the_audit_without_a_terminal_row_is_reconciled_with_its_headless_launch()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var caller = Guid.NewGuid().ToString();
+        var pipe = Open(session: caller, depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        launcher.SkipTerminal = true;
+        var body = JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder 7524", "App", "claude", Permissions: "ask"), ProtocolJson.Options);
+        var first = await GrantedLaunch(pipe, body);
+        launcher.Reconciled = first.Result;
+        var empty = Directory.CreateTempSubdirectory("ab-pipe-launch-store-").FullName;
+        try
+        {
+            var again = Open(session: caller, depth: 1, grantKey: key, source: source, credentials: pipe.Credentials,
+                store: LaunchRequestStore.Open(empty, TimeProvider.System));
+            var replayed = await GrantedLaunch(again, body);
+            Assert.Equal((LaunchOutcome.Started, first.Result.Session), (replayed.Result.Outcome, replayed.Result.Session));
+            Assert.Equal(1, launcher.Launches);
+            var (rows, _) = GateAuditProjection.Load(folder);
+            Assert.Single(rows, row => row.Action == "session.launch" && row.Gate?.Phase == "intent");
+            Assert.Equal(first.Result.Session, Assert.Single(rows, row => row.Action == "session.launch" && row.Gate?.Phase == "terminal").Target);
+        }
+        finally { Directory.Delete(empty, true); }
+    }
+
     // Owner (Dec 14, superseding #7524's refusal): an ungranted launch whose audit cannot be read or written is never refused for it. It starts
     // through the same audited launcher call and reports started with the audit-pending note.
     [Fact]
@@ -2920,6 +2950,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
             throw new NotSupportedException("only the audited path launches");
         public LaunchResult? Remembered;
         public Task<LaunchResult>? ReplayAuditedAsync(LaunchRequest request, string peer) => Remembered is { } r ? Task.FromResult(r) : null;
+        public LaunchResult? Reconciled;
+        public Task<LaunchResult>? ReconcileHeadlessAsync(LaunchRequest request, string peer) => Reconciled is { } r ? Task.FromResult(r) : null;
 
         public Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
             CancellationToken cancellationToken = default)

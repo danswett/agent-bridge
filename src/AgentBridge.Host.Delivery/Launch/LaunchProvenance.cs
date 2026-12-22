@@ -146,6 +146,13 @@ internal sealed class LaunchProvenance
         lock (gate) { Check(); return origins.TryGetValue(request, out var origin) && origin.Process is null; }
     }
 
+    // An unfinished launch record an agent or a fleet worker prepared (null when there is none unfinished): its resume after a restart is
+    // held to the agents' workspace exclusions again (#8257 review).
+    public bool? UnfinishedAgentOrigin(Guid request)
+    {
+        lock (gate) { Check(); return origins.TryGetValue(request, out var origin) && origin.Process is null ? origin.AgentOrigin : null; }
+    }
+
     // Every headless launch record not yet bound to a process (LaunchService.RecoverHeadless, at host start).
     public IReadOnlyList<Guid> UnfinishedHeadless()
     {

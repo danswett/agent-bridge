@@ -37,9 +37,16 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
     }
 
     // After an app update: a suspended row takes a fresh nonce and its keeper is spawned at it (InboxStore.Resume). False when the row is not
-    // suspended or the spawn failed.
-    public async Task<bool> ResumeAsync(Guid requestId, Guid nonce, CancellationToken ct = default) =>
-        store.Resume(requestId, nonce) && await Spawn(requestId, nonce, ct);
+    // suspended or the spawn failed. holder (#8257 review): read inside the nonce update; its refusal is reported to refused and the row is
+    // left suspended at its nonce.
+    public async Task<bool> ResumeAsync(Guid requestId, Guid nonce, CancellationToken ct = default, Func<string?>? holder = null, Action<string>? refused = null)
+    {
+        if (holder is null) { return store.Resume(requestId, nonce) && await Spawn(requestId, nonce, ct); }
+        string? held = null;
+        var said = store.Resume(requestId, nonce, () => held = holder());
+        if (said is not null && said == held) { refused?.Invoke(said); }
+        return said is null && await Spawn(requestId, nonce, ct);
+    }
 
     // Headless resume of an ended headless session (ruling A): the new request is born suspended with the session as the source launch is given
     // up (InboxStore.Adopt with from, one transaction), and its keeper is spawned at the nonce. A replay of the same request while its row is

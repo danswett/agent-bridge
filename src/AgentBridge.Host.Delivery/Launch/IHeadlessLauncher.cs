@@ -33,8 +33,13 @@ public interface IHeadlessLauncher
     // protects them). Null when a store could not be read.
     IReadOnlySet<string>? SuspendedSessions() => Suspended().Select(s => s.Session).ToHashSet(StringComparer.OrdinalIgnoreCase);
     // Spawns a keeper that loads the suspended session (start: its settled spawn, the account and credential made again, never persisted).
-    // Null once the keeper named the session again; otherwise why not, and the launch was given up (GiveUpResume).
+    // Null once the keeper named the session again; otherwise why not, and the launch was given up (GiveUpResume). start.Holder (#8257 review)
+    // is read inside the nonce update: its refusal is returned as it is and the row is left suspended, for the caller to decide.
     Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) => Task.FromResult<string?>("unsupported");
+    // Whether this request's row is a suspended one (an adoption, or an update's keeper, not yet resumed): RecoverHeadless keeps its record.
+    bool Adopting(Guid key) => false;
+    // Whether this request already has a launch row (any state): an audited retry after a restart is reconciled with it, never launched anew.
+    bool HasLaunch(Guid key) => false;
     // A suspended launch that is not resumed: marked resume-failed, logged with a fixed code, and the session raises an error.
     void GiveUpResume(Guid key, string session, string reason) { }
     // Convert to headless: a typed session whose console has exited, made a launch born suspended with these spawn settings, its input the

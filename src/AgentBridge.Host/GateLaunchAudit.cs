@@ -68,6 +68,18 @@ internal static class GateLaunchAudit
                 { return new(LaunchOutcome.Unconfirmed, "audit-unavailable"); }
                 if (terminal is null || result.Outcome == LaunchOutcome.Started && result.Session == terminal.Target) { return result; }
             }
+            // #8257 review: a headless resume whose intent a host restart left without its result is reconciled with the launch its request
+            // already holds (no second intent), and a start it proves gets the terminal row the restart lost.
+            else if (terminal is null && launcher.ReconcileHeadlessAsync(request, peer) is { } reconciling)
+            {
+                var result = await reconciling;
+                if (result.Outcome != LaunchOutcome.Started || result.Session is not { } session) { return result; }
+                var process = registeredTarget?.Invoke(session) is { } target && target.Session == session ? target.ProcessInstance : null;
+                var written = audit.Append(new AgentAuditEntry(first.Direction ?? "local", id.ToString(), first.Principal, first.Chain ?? [],
+                    "session.launch", session, "started", Gate: gate with { Phase = "terminal", LaunchProcess = process }) { Grant = first.Grant });
+                if (written) { confirmed?.Invoke(session); }
+                return ingress.Grant is not null && ingress.Grant != Ungranted && !written ? new(LaunchOutcome.Unconfirmed, "audit-unavailable") : result;
+            }
             return terminal is null
                 ? new(LaunchOutcome.Unconfirmed, "the launch was already admitted; its registration is not proven")
                 : new(LaunchOutcome.Started) { Session = terminal.Target };

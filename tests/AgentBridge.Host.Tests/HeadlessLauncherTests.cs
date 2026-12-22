@@ -967,6 +967,9 @@ public sealed class HeadlessLauncherTests : IDisposable
         var (_, session) = await Ended();
         var running = true;
         var headless = Open(TimeSpan.FromMinutes(5), alive: _ => Volatile.Read(ref running), exited: _ => true);
+        // #8257 review: the prompt held for it is released once the failure is recorded.
+        var released = new List<Guid>();
+        headless.ReleaseFirstPrompt = released.Add;
         var key = Guid.NewGuid();
         var resuming = headless.LaunchAsync(Reopen(key, session), CancellationToken.None);
         await Task.Delay(50);
@@ -975,6 +978,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(LaunchOutcome.Failed, result.Outcome);
         Assert.StartsWith(LaunchRow.ResumeFailedCode + ":", result.Reason);
         Assert.Equal((true, key), (Store()!.Launch(key)!.ResumeFailed, Store()!.LaunchOf(session)));
+        Assert.Equal(key, Assert.Single(released));
     }
 
     // #8257 review: an adopted row is suspended until its keeper registers; recovery neither lists it nor, losing the pending claim, fails
@@ -1043,12 +1047,70 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(LaunchOutcome.Refused, refused.Outcome);
         Assert.Equal(kept, File.ReadAllText(file));
         Assert.Equal((true, key), (Store()!.Launch(key)!.Suspended, Store()!.LaunchOf(session)));
-        // The same session replayed with other settings resumes the row as it was adopted.
+        // #8257 review: one whose checked folder differs from the kept one is refused, never started in a folder LaunchService did not check.
         var before = spawned.Count;
-        _ = Open(TimeSpan.FromMilliseconds(50), exited: _ => true).LaunchAsync(Reopen(key, session) with { Directory = other, Model = "another-model" }, CancellationToken.None);
+        var moved = await Open(exited: _ => true).LaunchAsync(Reopen(key, session) with { Directory = other }, CancellationToken.None);
+        Assert.Equal(LaunchOutcome.Refused, moved.Outcome);
+        Assert.Equal(before, spawned.Count);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        // The same session replayed with another model resumes the row as it was adopted.
+        _ = Open(TimeSpan.FromMilliseconds(50), exited: _ => true).LaunchAsync(Reopen(key, session) with { Model = "another-model" }, CancellationToken.None);
         Assert.Equal(before + 1, spawned.Count);
         Assert.Equal((Start(key).Directory, Start(key).Model), (spawned[^1].Start.Directory, spawned[^1].Start.Model));
         Assert.Equal(kept, File.ReadAllText(file));
+    }
+
+    // #8257 review: a suspended replay's slot proof is read before its nonce turns over: a stale one refuses it with no keeper, and the row
+    // keeps its nonce, so the earlier attempt is left as it was.
+    [Fact]
+    public async Task A_suspended_replay_whose_slot_proof_went_stale_is_refused_and_keeps_its_row()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Ended();
+        var key = Guid.NewGuid();
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await Open(TimeSpan.FromMilliseconds(50), exited: _ => true).LaunchAsync(Reopen(key, session), CancellationToken.None)).Outcome);
+        store!.Dispose();
+        store = null; // the host stops before the resumed keeper registered
+
+        var nonce = Store()!.Launch(key)!.Nonce;
+        var before = spawned.Count;
+        var refused = await Open(exited: _ => true).LaunchAsync(Reopen(key, session) with { StillFresh = () => "refused: the source's slot went stale" }, CancellationToken.None);
+        Assert.Equal((LaunchOutcome.Refused, "refused: the source's slot went stale"), (refused.Outcome, refused.Reason));
+        Assert.Equal(before, spawned.Count);
+        Assert.Equal((true, nonce), (Store()!.Launch(key)!.Suspended, Store()!.Launch(key)!.Nonce));
+    }
+
+    // #8257 review: a holder read that throws after the claim is taken leaves no claim behind, so a retry is not refused as already starting.
+    [Fact]
+    public async Task A_resume_whose_holder_check_throws_leaves_no_claim_behind()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Ended();
+        var headless = Open(TimeSpan.FromMilliseconds(50), exited: _ => true);
+        var key = Guid.NewGuid();
+        var calls = 0;
+        await Assert.ThrowsAsync<IOException>(() => headless.LaunchAsync(Reopen(key, session) with { Holder = () => ++calls < 2 ? null : throw new IOException("unreadable") }, CancellationToken.None));
+        Assert.Equal(2, calls);
+        var retried = await headless.LaunchAsync(Reopen(key, session), CancellationToken.None);
+        Assert.NotEqual("this launch request is already starting", retried.Reason);
+    }
+
+    // #8257 review: startup's holder check runs inside the nonce update; a holder seen there leaves the row suspended and spawns nothing.
+    [Fact]
+    public async Task A_suspended_resume_whose_holder_appears_in_the_nonce_update_stays_suspended()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Ended();
+        var key = Guid.NewGuid();
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await Open(TimeSpan.FromMilliseconds(50), exited: _ => true).LaunchAsync(Reopen(key, session), CancellationToken.None)).Outcome);
+        store!.Dispose();
+        store = null; // the host stops before the resumed keeper registered
+
+        var nonce = Store()!.Launch(key)!.Nonce;
+        var before = spawned.Count;
+        Assert.Equal("taken", await Open(exited: _ => true).ResumeAsync(Start(key) with { Holder = () => "taken" }, session, CancellationToken.None));
+        Assert.Equal(before, spawned.Count);
+        Assert.Equal((true, false, nonce), (Store()!.Launch(key)!.Suspended, Store()!.Launch(key)!.ResumeFailed, Store()!.Launch(key)!.Nonce));
     }
 
     // #8257 review: a replay naming another session than its confirmed row is refused stale-source, never answered with the row's session.
