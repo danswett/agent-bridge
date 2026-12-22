@@ -66,6 +66,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         // Marked: the keeper's written mark was taken before a steer, so its prompt fallback is not asked again. Steered: injected into a turn.
         public bool Marked, Steered;
         public bool Keeper; // the keeper's own prompt (a schedule re-armed), never a receipt's: never steered, marked or withdrawn
+        public Func<string>? Late; // a keeper prompt's text, made when it is sent (#9337)
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
         // For steering held mail: its class and sender, when it was held, and whether a steer was already tried (never twice).
@@ -256,14 +257,15 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     // #8288 row 1 (N1c): the keeper's own prompt, a schedule re-armed after a load (KeeperSchedules.RearmAsync). It is queued ahead of any held
     // mail, behind earlier keeper prompts, and is no receipt's: nothing queries or withdraws it. Null once queued, or why it was not.
-    public string? Arm(string text)
+    public string? Arm(string text) => Arm(() => text);
+    public string? Arm(Func<string> text)
     {
         lock (gate)
         {
             if (lost || sessionId is null) { return lost ? "acp:transport-closed" : "acp:not-negotiated"; }
             if (held.Count(o => o.Keeper) >= capacity) { return "backpressure:adapter-capacity"; }
             var at = held.FindIndex(o => !o.Keeper && o.Now.Turn is null);
-            held.Insert(at < 0 ? held.Count : at, new(Guid.NewGuid(), "keeper-arm", new InboxPromptBody(text, [])) { Keeper = true });
+            held.Insert(at < 0 ? held.Count : at, new(Guid.NewGuid(), "keeper-arm", new InboxPromptBody("", [])) { Keeper = true, Late = text });
         }
         _ = PumpAsync();
         return null;
@@ -539,7 +541,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             (writing, early) = (turn = new(held[0].Now.Turn ?? $"acp-turn-{++turns}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously)), false);
             held[0].Withdrawal.Unregister(); held[0].Cancel = default;
             held.RemoveAt(0);
-            (turn.Op.Now.Turn, body, session, turn.Op.Prompt) = (turn.Id, turn.Op.Prompt!, sessionId!, null);
+            (turn.Op.Now.Turn, body, session, turn.Op.Prompt) = (turn.Id, turn.Op.Late is { } late ? new(late(), []) : turn.Op.Prompt!, sessionId!, null);
             var old = $"acp-turn-{turns - capacity}"; // bounded per-turn history
             ended.Remove(old); cancels.Remove(old);
         }

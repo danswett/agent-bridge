@@ -122,11 +122,17 @@ public sealed class KeeperScheduleTests : IDisposable
     {
         public readonly KeeperSchedules Schedules = new();
         public readonly List<string> Armed = [], Log = [];
+        public readonly List<Func<string>> Texts = [];
         public string? Refuse;
+        public DateTimeOffset At; // the clock a one-off's time left is read from
         readonly CancellationTokenSource stop = new();
         readonly Task run;
-        public Rig(Func<InboxStore> open) => run = Schedules.RunAsync(open, line => { lock (Log) { Log.Add(line); } }, stop.Token);
-        public Task Rearm(Guid epoch, DateTimeOffset at) => Schedules.RearmAsync("sess", epoch, at, text => { if (Refuse is null) { Armed.Add(text); } return Refuse; }).WaitAsync(TimeSpan.FromSeconds(10));
+        public Rig(Func<InboxStore> open) => (Schedules.Clock, run) = (() => At, Schedules.RunAsync(open, line => { lock (Log) { Log.Add(line); } }, stop.Token));
+        public Task Rearm(Guid epoch, DateTimeOffset at)
+        {
+            At = at;
+            return Schedules.RearmAsync("sess", epoch, at, text => { if (Refuse is null) { Armed.Add(text()); Texts.Add(text); } return Refuse; }).WaitAsync(TimeSpan.FromSeconds(10));
+        }
         // A sentinel notice the store refuses: once it is logged, every earlier item was handled.
         public async Task Settle()
         {
@@ -135,6 +141,19 @@ public sealed class KeeperScheduleTests : IDisposable
             throw new TimeoutException();
         }
         public void Dispose() { stop.Cancel(); run.Wait(TimeSpan.FromSeconds(10)); }
+    }
+
+    // #9337 (r5013162786): a one-off's time left is measured when its prompt is sent, not when it is queued; once past, it goes in a minute.
+    [Fact]
+    public async Task A_one_offs_time_left_is_measured_when_it_is_sent()
+    {
+        using (var s = Open()) { Assert.Null(s.RecordSchedule("sess", epoch, 3, "later", 3_600_000, false, now.AddMinutes(-30))); }
+        using var rig = new Rig(Open);
+        await rig.Rearm(Guid.NewGuid(), now);
+        rig.At = now.AddMinutes(20);
+        Assert.Equal("/after 10m later", rig.Texts.Single()());
+        rig.At = now.AddMinutes(45);
+        Assert.Equal("/after 1m later", rig.Texts.Single()());
     }
 
     [Fact]

@@ -16,7 +16,7 @@ public sealed record ScheduleNotice(string Session, Guid Epoch, long RuntimeId, 
 // its row to the new incarnation instead of adding a second row, and one the user makes meanwhile with another shape is a row of its own.
 public sealed class KeeperSchedules
 {
-    sealed record Rearm(string Session, Guid Epoch, DateTimeOffset Now, Func<string, string?> Arm, TaskCompletionSource Done);
+    sealed record Rearm(string Session, Guid Epoch, DateTimeOffset Now, Func<Func<string>, string?> Arm, TaskCompletionSource Done);
     readonly Channel<object> pending = Channel.CreateUnbounded<object>(new() { SingleReader = true });
     readonly Dictionary<(string Session, string Prompt, long Shape), Queue<Guid>> expected = []; // the loop's own
     readonly HashSet<(Guid Row, Guid Epoch)> planned = []; // #8305: rows already armed for an incarnation, so a reconnect skips them
@@ -27,9 +27,12 @@ public sealed class KeeperSchedules
     // After CompleteAsync a notice is dropped: the runtime that raised it has already stopped.
     public void Post(ScheduleNotice notice) => pending.Writer.TryWrite(notice);
 
+    // #9337 (r5013162786): when a one-off's time left is measured, at dispatch.
+    public Func<DateTimeOffset> Clock { get; set; } = () => DateTimeOffset.UtcNow;
+
     // Re-arms the session's schedules from another incarnation: arm queues one keeper prompt ahead of any held mail (null, or why it could
-    // not). Completes once every prompt is queued (not written), or when the loop ends.
-    public Task RearmAsync(string session, Guid epoch, DateTimeOffset now, Func<string, string?> arm)
+    // not), its text made when it is sent. Completes once every prompt is queued (not written), or when the loop ends.
+    public Task RearmAsync(string session, Guid epoch, DateTimeOffset now, Func<Func<string>, string?> arm)
     {
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!pending.Writer.TryWrite(new Rearm(session, epoch, now, arm, done))) { done.TrySetResult(); }
@@ -81,11 +84,12 @@ public sealed class KeeperSchedules
             var due = s.IntervalMs is { } every ? Later(s.LastFiredAt ?? s.CreatedAt, every) : (DateTimeOffset?)null;
             var overdue = due <= r.Now;
             if (overdue && !(s.Recurring ? store.ScheduleStamped(s.Id, r.Now) : store.DeleteSchedule(s.Id))) { continue; }
-            if (overdue && !Arm(r, s.Prompt, log)) { return; }
+            if (overdue && !Arm(r, () => s.Prompt, log)) { return; }
             if (overdue && !s.Recurring) { continue; }
-            var text = s.SelfPaced ? $"/every {s.Prompt}" : s.Recurring ? $"/every {Span(s.IntervalMs!.Value)} {s.Prompt}"
-                : $"/after {Span((long)(due!.Value - r.Now).TotalMilliseconds)} {s.Prompt}";
-            if (!Arm(r, text, log)) { return; }
+            // A one-off's time left is measured when its prompt is sent, after any catch-up ahead of it; once past, it goes in a minute.
+            var text = s.SelfPaced ? $"/every {s.Prompt}" : s.Recurring ? $"/every {Span(s.IntervalMs!.Value)} {s.Prompt}" : null;
+            var left = due.GetValueOrDefault();
+            if (!Arm(r, text is null ? () => $"/after {Span(Math.Max(0, (long)(left - Clock()).TotalMilliseconds))} {s.Prompt}" : () => text, log)) { return; }
             // Expected only once armed, so a refused one leaves nothing behind; its created notice still cannot come first, as notices are
             // handled on this same loop after Plan returns.
             var key = (r.Session, s.Prompt, Shape(s.SelfPaced ? null : Minutes(s.IntervalMs!.Value) * 60_000, s.Recurring));
@@ -105,7 +109,7 @@ public sealed class KeeperSchedules
     static DateTimeOffset Later(DateTimeOffset from, long ms) =>
         ms >= (DateTimeOffset.MaxValue - from).TotalMilliseconds ? DateTimeOffset.MaxValue : from.AddMilliseconds(ms);
 
-    static bool Arm(Rearm r, string text, Action<string> log)
+    static bool Arm(Rearm r, Func<string> text, Action<string> log)
     {
         if (r.Arm(text) is not { } refused) { return true; }
         log($"keeper: schedules were not re-armed ({refused})");
