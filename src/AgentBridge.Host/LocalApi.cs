@@ -552,7 +552,10 @@ public static class LocalApi
             _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability))] },
         }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop or Pauses.Op)
             && callers.Classify(channel).Kind is (CallerKind.App or CallerKind.HostCli) ? audit : null,
-            replyIntent: op == Ops.SessionReply ? ReplyIntentNow : null);
+            replyIntent: op == Ops.SessionReply ? ReplyIntentNow : null,
+            // question.input: the person in the app or host command line only, never an agent, a credential or an untraced caller.
+            // IsCredentialed, not Of: a credential that expired or was revoked never makes its pipe the person's (#8481 review).
+            personNow: () => channel is LocalChannel && credentials?.IsCredentialed(channel) != true && callers.Classify(channel).Kind is CallerKind.App or CallerKind.HostCli);
     };
 
     internal sealed class RefusalAudits(TimeProvider time)
