@@ -301,4 +301,56 @@ public sealed class AccountKeyringTests
         Assert.Equal(b.Id, ManifestOf(records).Holders[^1]);
         Assert.Equal(T(V["epochKey"]), Codec.Hex((await b.Ring.PullAsync()).Key!.EpochKey));
     }
+
+    [Fact]
+    public async Task An_identity_whose_device_id_is_not_its_keys_publishes_nothing()
+    {
+        var records = new Records();
+        var a = Make(records);
+        var ring = new AccountKeyring(records, new(new string('0', 32), a.Key), Account, a.Store);
+        var pull = await ring.PullAsync();
+        Assert.Equal(AccountKeyringState.Unavailable, pull.State);
+        Assert.Equal("identity", pull.Reason);
+        Assert.Empty(records.Rows);
+        Assert.Empty(a.Store.Values);
+    }
+
+    // Each get waits for the other caller's, so two unserialized pulls both read an empty store,
+    // and the second put lags, so one pull's candidate is overwritten after its manifest committed.
+    sealed class Meeting(IKeyValueStore inner) : IKeyValueStore
+    {
+        int arrived, puts;
+        readonly TaskCompletionSource both = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async Task<byte[]?> GetAsync(string key)
+        {
+            var value = await inner.GetAsync(key);
+            if (Interlocked.Increment(ref arrived) >= 2) { both.TrySetResult(); }
+            await Task.WhenAny(both.Task, Task.Delay(300));
+            return value;
+        }
+        public async Task PutAsync(string key, byte[] value)
+        {
+            if (Interlocked.Increment(ref puts) == 2) await Task.Delay(300);
+            await inner.PutAsync(key, value);
+        }
+        public Task DeleteAsync(string key) => inner.DeleteAsync(key);
+    }
+
+    [Fact]
+    public async Task Overlapping_creates_on_one_device_stage_one_key_so_a_lost_reply_never_loses_it()
+    {
+        var records = new Records();
+        var a = Make(records);
+        var store = new Meeting(a.Store);
+        var one = new AccountKeyring(records, new(a.Id, a.Key), Account, store);
+        var two = new AccountKeyring(records, new(a.Id, a.Key), Account, store);
+        // The first manifest put commits, but its reply is lost.
+        var lose = true;
+        records.OnPut = (kind, commit) => { var r = commit(); if (kind == "manifest" && lose) { lose = false; return Lost; } return r; };
+        await Task.WhenAll(one.PullAsync(), two.PullAsync());
+        var after = await one.PullAsync();
+        Assert.Equal(AccountKeyringState.Ready, after.State);
+        Assert.Equal(ManifestOf(records).Commitment, Codec.Base64Url(AccountKey.KeyCommitment(after.Key!.EpochKey,
+            new(Account, AccountKeyring.Generation, after.Key.Epoch))));
+    }
 }
