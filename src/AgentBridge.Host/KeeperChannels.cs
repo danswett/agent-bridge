@@ -130,10 +130,11 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
 
     public Task<bool> EndAsync(Guid request, CancellationToken ct) => SendAsync(request, KeeperServe.End, ct);
 
-    // Q2 (#8622): the launch's connected keeper was already asked to end (by a person's end or a refresh), so a refresh must not resume it.
-    public bool Ending(Guid request)
+    // Q2 (#8622): the launch's keeper is still connected and was never asked to end (by a person's end or a refresh), so a refresh may end and
+    // resume it. One that closed since, which forgets its ending mark, or that was asked to end, is not.
+    public bool Live(Guid request)
     {
-        lock (gate) { return channels.TryGetValue(request, out var channel) && ending.TryGetValue(request, out var asked) && ReferenceEquals(channel, asked); }
+        lock (gate) { return channels.TryGetValue(request, out var channel) && channel.IsOpen && !(ending.TryGetValue(request, out var asked) && ReferenceEquals(channel, asked)); }
     }
 
     Task<bool> SendAsync(string session, string name, CancellationToken ct) =>
