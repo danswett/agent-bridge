@@ -40,6 +40,7 @@ import { ReplyBox } from './reply-view.js';
 import { EndSession } from './stop-view.js';
 import { SessionWindow } from './session-window.js';
 import { ClearInput, confirmClear } from './clear-input.js';
+import { ToHeadless, confirmHeadless } from './to-headless.js';
 import { SessionInbox, confirmInbox } from './inbox-view.js';
 import { INBOX } from '../inbox.js';
 import { lastSegment, pathView, setFacts } from './meta.js';
@@ -493,6 +494,7 @@ export class SessionCard {
   #stopHost = null;
   #window = null;
   #clear = null;
+  #headless = null;
   #inbox = null;
   #selected = false;
   #pinned = false;
@@ -773,13 +775,18 @@ export class SessionCard {
       if (!this.#s || !ctx?.capabilities?.includes('sessions.input.clear')) { throw new Error('clearing the input box is no longer available'); }
       return ctx.clearInput(this.#s.id, confirm);
     } });
+    this.#headless = new ToHeadless({ machineName: this.machineName, key: () => (this.#s ? `${this.hostId ?? ''}\n${this.#s.id}` : null), confirm: (signal) => confirmHeadless(this.machineName ?? 'the machine', signal), convert: () => {
+      const ctx = this.answering();
+      if (!this.#s || !ctx?.capabilities?.includes('sessions.to-headless')) { throw new Error('converting to headless is no longer available'); }
+      return ctx.toHeadless(this.#s.id);
+    } });
     this.#inbox = new SessionInbox({ machineName: this.machineName, confirm: (verb, signal) => confirmInbox(verb, this.machineName ?? 'the machine', signal), ask: (verb) => {
       const ctx = this.answering();
       if (!this.#s || !ctx?.capabilities?.includes(INBOX.capability)) { throw new Error('the inbox is no longer available'); }
       return ctx.inbox(verb, this.#s.id);
     } });
     e.details = h('section', { class: 'details', id: this.ids.details, 'aria-labelledby': `${this.ids.details}-h` },
-      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, this.#window.element, this.#clear.element, this.#inbox.element, e.stop);
+      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, this.#window.element, this.#clear.element, this.#headless.element, this.#inbox.element, e.stop);
     e.historyBody = h('div', { class: 'history-body' });
     e.tools = h('section', { class: 'tools-panel', id: this.ids.tools, role: 'tabpanel', 'aria-labelledby': this.ids.tabT },
       h('h3', { class: 'section-head' }, 'Tools'), e.historyBody);
@@ -1589,6 +1596,7 @@ export class SessionCard {
     this.#stop?.destroy();
     this.#window?.destroy();
     this.#clear?.destroy();
+    this.#headless?.destroy();
     this.#inbox?.destroy();
     this.#stop = null;
     this.#menu.close(false);
@@ -1846,6 +1854,8 @@ export class SessionCard {
       held: staleNote(ctx?.stale, this.machineName, 'shown') });
     this.#clear.update({ offered: s.agent === 'copilot' && ctx?.capabilities?.includes('sessions.input.clear') && typeof ctx.clearInput === 'function',
       held: staleNote(ctx?.stale, this.machineName, 'cleared') });
+    this.#headless.update({ offered: s.agent === 'copilot' && ctx?.capabilities?.includes('sessions.to-headless') && typeof ctx.toHeadless === 'function',
+      held: staleNote(ctx?.stale, this.machineName, 'converted') });
     this.#inbox.update({ offered: ctx?.capabilities?.includes(INBOX.capability) && typeof ctx.inbox === 'function',
       held: staleNote(ctx?.stale, this.machineName, 'read') });
     const hostId = ctx?.stops && ctx.capabilities?.includes('sessions.stop') ? ctx.hostId : null;
