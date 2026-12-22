@@ -41,7 +41,7 @@ public static class KeptVerification
             foreach (var item in list.EnumerateArray())
             {
                 if (item.ValueKind != JsonValueKind.Object || InstallStateFile.Text(item, "Name") is not { Length: > 0 } name
-                    || InstallStateFile.Number(item, "Length") is not { } length || length < 0 || InstallStateFile.Text(item, "Sha256") is not { Length: 64 } sha
+                    || InstallStateFile.Number(item, "Length") is not { } length || length < 0 || InstallStateFile.Text(item, "Sha256") is not { Length: 64 } sha || !sha.All(char.IsAsciiHexDigit)
                     || name.Contains('\\') || name.Split('/').Any(part => part is "" or "." or ".." || part.Contains(':')) || !names.Add(name))
                 { why = "its kept verification lists a file that cannot be used"; return null; }
                 files.Add(new(name, length, sha));
