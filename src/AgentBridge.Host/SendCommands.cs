@@ -190,9 +190,15 @@ public static class SendCommands
         if (string.IsNullOrWhiteSpace(whole) || whole.Any(c => char.IsControl(c) && c is not ('\n' or '\r' or '\t')))
         { error.WriteLine("send: refused; invalidArgument"); return (new("refused", "invalidArgument", ""), byId ? 1 : 2); }
         // A CLI send to a session on this machine saves it instead (LongMessages), taking no attachment slot; that is known only once the target resolves.
-        if (longMessages is null && input.Attachments is { Count: >= AttachmentLimits.PerReply })
+        if (longMessages is null && input.Attachments is { Count: AttachmentLimits.PerReply })
         {
             error.WriteLine(LongMessage.NoRoom);
+            return (new("refused", "textTooLong", "", NothingSent: true), 1);
+        }
+        // Str bounds characters; one character can take four UTF-8 bytes, and message.md is bounded as an attachment.
+        if (System.Text.Encoding.UTF8.GetByteCount(whole) > AttachmentLimits.DirectBytes)
+        {
+            error.WriteLine($"send: refused; textTooLong: text is over {AttachmentLimits.DirectBytes} bytes as UTF-8, the most {LongMessage.Name} can carry");
             return (new("refused", "textTooLong", "", NothingSent: true), 1);
         }
         // The host reads the file while it sends (put in its store, or sealed and fetched by the target host), so it can go once the send returns.

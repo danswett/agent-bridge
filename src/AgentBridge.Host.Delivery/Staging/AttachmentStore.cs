@@ -687,9 +687,10 @@ public static partial class AttachmentFiles
     // Strict UTF-8 with no control character but tab and line breaks; a file's head may end inside a character.
     static bool IsText(ReadOnlySpan<byte> bytes, bool head = false)
     {
-        var status = System.Text.Unicode.Utf8.ToUtf16(bytes, new char[bytes.Length], out _, out _, replaceInvalidSequences: false, isFinalBlock: !head);
+        var chars = new char[bytes.Length];
+        var status = System.Text.Unicode.Utf8.ToUtf16(bytes, chars, out _, out var written, replaceInvalidSequences: false, isFinalBlock: !head);
         if (status != System.Buffers.OperationStatus.Done && !(head && status == System.Buffers.OperationStatus.NeedMoreData)) { return false; }
-        foreach (var b in bytes) { if (b < 0x20 && b is not (byte)'\t' and not (byte)'\r' and not (byte)'\n' || b == 0x7F) { return false; } }
+        foreach (var c in chars.AsSpan(0, written)) { if (char.IsControl(c) && c is not ('\t' or '\r' or '\n')) { return false; } }
         return true;
     }
 
