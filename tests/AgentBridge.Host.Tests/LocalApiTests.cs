@@ -233,6 +233,30 @@ public sealed class LocalApiTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("live")]
+    [InlineData("revoked")]
+    [InlineData("expired")]
+    public async Task A_pipe_that_ever_held_a_session_credential_never_answers_folder_trust_as_the_person(string state)
+    {
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Fixture.T0);
+        var ancestry = new ProcessAncestry([new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!)], true);
+        var credentials = new AgentCredentials(profile, "machine", time, rootAlive: (_, _) => true);
+        var handler = LocalApi.Handler(service, control, new FixedCallerGuard(new Caller(CallerKind.App, "fixture")), credentials: credentials);
+        await using var local = PriorityChannel(ancestry);
+        var token = credentials.Mint("fixture", "launch", int.MaxValue, Fixture.T0, AgentProtocol.ScopeRead, lifetime: TimeSpan.FromMinutes(5));
+        credentials.Accept(local, credentials.Check(token, ancestry).Accepted!);
+        if (state == "revoked") { Assert.True(credentials.Revoke("fixture", "fixture")); }
+        if (state == "expired") { time.Advance(TimeSpan.FromMinutes(10)); }
+        Assert.Equal(state == "live", credentials.Of(local) is not null);
+
+        var answer = Assert.IsType<TrustAnswerResult>(await handler(local, TrustProtocol.Answer,
+            JsonSerializer.SerializeToElement(new { request = Guid.NewGuid().ToString(), question = "q", choice = "trust" })));
+
+        Assert.Equal(TrustAnswerOutcome.Refused, answer.Outcome);
+        Assert.Equal("only the person in the local app may answer folder trust", answer.Reason);
+    }
+
+    [Theory]
     [InlineData("agent", false)]
     [InlineData("credential", false)]
     [InlineData("remote", false)]
