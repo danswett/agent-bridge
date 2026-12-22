@@ -23,7 +23,7 @@ public sealed partial class LaunchFlowTests
     }
 
     // newest first: App (checked), API (the stuck one when hold), App (older).
-    async Task<(LaunchService Service, FakeTimeProvider Time, Held Held)> BudgetedAsync(bool hold, Action? onHeld = null, Func<Held, IInputOwnership>? ownership = null, int? resumeCount = null)
+    async Task<(LaunchService Service, FakeTimeProvider Time, Held Held)> BudgetedAsync(bool hold, Action? onHeld = null, Func<Held, IInputOwnership>? ownership = null, int? resumeCount = null, Func<Held, IHeadlessLauncher>? headless = null)
     {
         var now = DateTimeOffset.UtcNow;
         Resumable(Newest, app, "Newest", now.AddHours(-1));
@@ -43,6 +43,8 @@ public sealed partial class LaunchFlowTests
             IsSystemDirectory = _ => false,
             PassEnded = () => held.Ended.TrySetResult(),
             InputOwnership = ownership?.Invoke(held),
+            Headless = headless?.Invoke(held),
+            HeadlessOn = headless is null ? null : () => true,
             BeforeFolderCheck = (folder, _) =>
             {
                 held.Checked.Enqueue(folder);
@@ -210,6 +212,58 @@ public sealed partial class LaunchFlowTests
             Assert.Null(problem);
             Assert.Equal(Newest, entry!.Id);
             Assert.Equal([Newest], owners!.Asked);
+        }
+        finally { held.Release.Set(); }
+    }
+
+    // #8584 review: the headless admission reads the launch store under the same lock a stuck ownership read waits on.
+    sealed class StuckAdmission(Held held) : IHeadlessLauncher
+    {
+        public readonly TaskCompletionSource Asked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Composed => true;
+        public string? Admits()
+        {
+            Asked.TrySetResult();
+            held.Release.Wait();
+            return null;
+        }
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("not launched here");
+    }
+
+    [Fact]
+    public async Task A_headless_admission_behind_the_same_held_lock_does_not_hold_launch_options_past_its_budget()
+    {
+        var (service, time, held) = await BudgetedAsync(hold: false, ownership: h => new StuckOwnership(h, watchToken: false), headless: h => new StuckAdmission(h));
+        try
+        {
+            var call = service.OptionsResolvedAsync();
+            await held.Reached.Task.WaitAsync(Patience);
+            time.Advance(TimeSpan.FromSeconds(60));
+            var resolved = await call.WaitAsync(Patience);
+
+            Assert.Null(resolved.Options.Headless);
+            Assert.Null(resolved.Options.HeadlessPermissions);
+            Assert.Equal([Newest], resolved.Options.Resumable.Select(r => r.Id));
+        }
+        finally { held.Release.Set(); }
+    }
+
+    [Fact]
+    public async Task A_stuck_headless_admission_alone_returns_at_the_budget_with_the_headless_option_hidden()
+    {
+        StuckAdmission? admission = null;
+        var (service, time, held) = await BudgetedAsync(hold: false, headless: h => admission = new StuckAdmission(h));
+        try
+        {
+            var call = service.OptionsResolvedAsync();
+            await admission!.Asked.Task.WaitAsync(Patience);
+            Assert.False(call.IsCompleted);
+
+            time.Advance(TimeSpan.FromSeconds(60));
+            var resolved = await call.WaitAsync(Patience);
+
+            Assert.Null(resolved.Options.Headless);
+            Assert.Equal([Newest, Stuck, Oldest], resolved.Options.Resumable.Select(r => r.Id));
         }
         finally { held.Release.Set(); }
     }
