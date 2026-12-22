@@ -78,6 +78,33 @@ public sealed class AccountKeyringTests
         Assert.Equal(first.Key.Epoch, second.Key.Epoch);
     }
 
+    // The holder wrapped to the pending device but its manifest update conflicted and it went away:
+    // the recipient promotes itself once its key checks out, and then serves the next device.
+    [Fact]
+    public async Task An_interrupted_handoff_promotes_the_wrapped_device_which_then_serves_others()
+    {
+        var records = new Records();
+        var a = Make(records); var b = Make(records); var c = Make(records);
+        var first = await a.Ring.PullAsync();
+        Assert.Equal(AccountKeyringState.Waiting, (await b.Ring.PullAsync()).State);
+        records.PutFails.Enqueue(("manifest", false, "conflict"));
+        Assert.Equal(AccountKeyringState.Ready, (await a.Ring.PullAsync()).State);
+        Assert.True(records.Rows.ContainsKey($"keywrap/{b.Id}"));
+        Assert.Equal([b.Id], ManifestOf(records).Pending.Select(p => p.Id));
+
+        records.PutFails.Enqueue(("manifest", false, "conflict"));
+        Assert.Equal(AccountKeyringState.Ready, (await b.Ring.PullAsync()).State);
+        Assert.Equal([a.Id], ManifestOf(records).Holders);
+        var second = await b.Ring.PullAsync();
+        Assert.Equal(first.Key!.EpochKey, second.Key!.EpochKey);
+        Assert.Equal([a.Id, b.Id], ManifestOf(records).Holders);
+        Assert.Empty(ManifestOf(records).Pending);
+
+        Assert.Equal(AccountKeyringState.Waiting, (await c.Ring.PullAsync()).State);
+        Assert.Equal(AccountKeyringState.Ready, (await b.Ring.PullAsync()).State);
+        Assert.Equal(first.Key.EpochKey, (await c.Ring.PullAsync()).Key!.EpochKey);
+    }
+
     [Fact]
     public async Task A_device_whose_storage_was_cleared_recovers_the_key_from_its_own_wrap()
     {
