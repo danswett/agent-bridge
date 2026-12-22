@@ -104,6 +104,15 @@ public sealed class LaunchIndexPublisherTests
     }
 
     [Fact]
+    public async Task An_open_that_fails_unexpectedly_is_logged_by_code_and_the_launch_goes_on()
+    {
+        var logged = new List<string>();
+        using var publisher = new LaunchIndexPublisher(() => rows, () => Me, time, logged.Add, (_, _) => throw new InvalidOperationException("secret detail"));
+        await publisher.OpenAsync(Me, Request, "caller-session");
+        Assert.Equal(["launch index: open failed: InvalidOperationException"], logged);
+    }
+
+    [Fact]
     public async Task The_callers_open_names_the_target_request_and_session()
     {
         using var publisher = Publisher();

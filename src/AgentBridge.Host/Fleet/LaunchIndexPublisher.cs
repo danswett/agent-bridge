@@ -51,9 +51,10 @@ public sealed class LaunchIndexPublisher : IDisposable
         using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
         wait.CancelAfter(OpenWait);
         string? error;
-        // The open's own wait ending is a timeout, logged; the caller's cancel is the caller's and goes on to it.
+        // The open's own wait ending is a timeout, logged; the caller's cancel is the caller's and goes on to it; anything else is logged by type only.
         try { error = Error(await RequestAsync(id => new { t = "launch-index-open", id, machine = targetDevice, requestId, principal = session }, wait.Token)); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { error = "timeout"; }
+        catch (Exception e) when (e is not OperationCanceledException) { error = $"failed: {e.GetType().Name}"; }
         if (error is not null) { log?.Invoke($"launch index: open {error}"); }
     }
 
