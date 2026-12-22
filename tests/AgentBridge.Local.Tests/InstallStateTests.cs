@@ -137,6 +137,17 @@ public sealed class InstallStateTests : IDisposable
         var two = Written(one, one with { Pending = V2, Generation = -50 });
         var three = Written(two, two with { Pending = null, Generation = 2 });
         Assert.Equal((1L, 2L, 3L), (one.Generation, two.Generation, three.Generation));
+        Assert.Equal(4L, Written(three, three with { Generation = long.MinValue }).Generation);
+    }
+
+    [Fact]
+    public void A_generation_that_cannot_rise_is_not_written_and_the_record_stays()
+    {
+        Written(null, new(V1));
+        Record(System.Text.RegularExpressions.Regex.Replace(System.IO.File.ReadAllText(File("state.json")), "\"Generation\":\\s*1", $"\"Generation\": {long.MaxValue}"));
+        var top = InstallStateFile.Read(root).State!;
+        Assert.Equal((null, "the generation cannot rise further"), InstallStateFile.Write(root, top, top with { Pending = V2 }));
+        Assert.Equal(top, InstallStateFile.Read(root).State);
     }
 
     [Fact]
@@ -185,6 +196,27 @@ public sealed class InstallStateTests : IDisposable
     }
 
     [Fact]
+    public void A_long_history_keeps_its_newest_failures_and_what_is_written_is_what_is_read()
+    {
+        var state = new InstallState(V1);
+        for (var i = 0; i < 40; i++) { state = state.WithFailedProof($"0.2.{i}", Now); }
+        var (written, why) = InstallStateFile.Write(root, null, state);
+        Assert.Null(why);
+        Assert.Equal(written, InstallStateFile.Read(root).State);
+        Assert.Equal(1, written!.FailedProofsOf("0.2.39", Now));
+        Assert.Null(InstallStateFile.Write(root, written, written with { Pending = V2 }).Why);
+    }
+
+    [Fact]
+    public void A_repeated_or_too_deep_unknown_member_still_leaves_a_record_that_reads()
+    {
+        var deep = string.Concat(Enumerable.Repeat("[", 20)) + string.Concat(Enumerable.Repeat("]", 20));
+        Record($"{{\"X\":1,\"X\":2,\"Deep\":{deep}}}");
+        var (written, why) = InstallStateFile.Write(root, null, new InstallState(V1));
+        Assert.Null(why);
+        Assert.Equal(written, InstallStateFile.Read(root).State);
+    }
+    [Fact]
     public void A_newer_release_going_on_trial_ends_the_hold_on_older_ones_and_no_other()
     {
         var state = new InstallState(V1);
@@ -201,6 +233,8 @@ public sealed class InstallStateTests : IDisposable
     [InlineData("0.2.0", "0.10.0", -1)]
     [InlineData("0.1.5", "0.1.5-beta.1", 1)]
     [InlineData("0.1.5-alpha", "0.1.5-beta", -1)]
+    [InlineData("0.1.5-beta.10", "0.1.5-beta.2", 1)]
+    [InlineData("0.1.5-beta.2", "0.1.5-beta.2.1", -1)]
     public void Releases_are_ordered_by_number_and_a_release_is_above_its_pre_releases(string a, string b, int order)
     {
         Assert.Equal(order, VersionRef.Order(a, b));
