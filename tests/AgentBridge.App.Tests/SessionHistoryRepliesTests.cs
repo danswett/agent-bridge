@@ -237,6 +237,32 @@ public sealed class SessionHistoryRepliesTests
         finally { card.Detach(); }
     }
 
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData("r2")]
+    [InlineData(null)]
+    public async Task The_card_shows_identified_replies_only_up_to_the_current_one_when_history_stores_a_later_one(string? reference)
+    {
+        await using var host = Serving(() => 0);
+        host.Start();
+        await using var connection = host.Connect();
+        await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+        var card = Card(connection, SaidRef("a", "First", reference is null ? null : "r1"));
+        try
+        {
+            _ = card.Stored;
+            card.Update(SaidRef("b", "Second", reference));
+            host.On(HistoryProtocol.Op, _ => new HistoryResult { Turns = [new HistoryTurn { Id = "t1", At = T0, Parts = [
+                new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "First", At = T0 },
+                new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, Text = "Second", At = T0.AddSeconds(1) },
+                new HistoryPart { Id = "c", Kind = HistoryPartKind.Response, Text = "Deferred", At = T0.AddSeconds(2) }] }] });
+            await card.Stored!.LoadNewestAsync();
+            card.Update(SaidRef("b", "Second", reference));
+            Assert.Equal("First\n\nSecond", card.Response);
+        }
+        finally { card.Detach(); }
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_current_ref_the_adopted_page_does_not_hold_shows_the_live_reply_not_later_stored_ones()
