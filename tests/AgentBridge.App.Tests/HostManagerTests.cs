@@ -1604,6 +1604,7 @@ public sealed partial class HostManagerTests : IAsyncLifetime
     // the app had given up at 20 s, logged "the host did not start", and the update tick then refused it NotRunning.
     // The default start timeout covers a host that slow, as AutoUpdater.HostStartWait already does.
     [Fact]
+    [Trait("Category", "Network")]
     public async Task A_host_that_answers_30_s_after_its_start_has_started()
     {
         var clock = new FakeTimeProvider(Make.T0) { AutoAdvanceAmount = TimeSpan.FromSeconds(1) };

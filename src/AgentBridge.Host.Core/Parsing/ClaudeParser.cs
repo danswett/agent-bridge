@@ -67,11 +67,22 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
         Marker("\"queue-operation\""),
         Marker("\"queued_command\""),
         Marker("\"SendMessage\""),
+        // An API error (#867): a sign-in or another error before the window still needs the person.
+        Marker("\"isApiErrorMessage\""),
     ];
 
     const string NoticeStart = "<task-notification>";
 
     protected override IReadOnlyList<byte[]> SkimMarkers => Markers;
+
+    static readonly byte[] AssistantEntry = Marker("\"type\":\"assistant\"");
+    static readonly byte[] Sidechain = Marker("\"isSidechain\":true");
+
+    // As Copilot's: while the session needs sign-in or an error is still unanswered, the main
+    // agent's replies too, since the model answering after it is what clears it (#7291 review).
+    protected override bool SkimWants(ReadOnlySpan<byte> line) =>
+        base.SkimWants(line) || (line.IndexOf(AssistantEntry) >= 0 && line.IndexOf(Sidechain) < 0
+            && (S.Attention is { Kind: AttentionKind.SignInNeeded } || S.FailedAt is { } failed && !(S.AnsweredAt > failed)));
 
     protected override Conversation.TurnMarks Turns => Conversation.TurnMarks.Claude;
 
@@ -179,11 +190,12 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                 if (Prompt(e) is not { } text || IsInterrupt(text)) { break; }
                 // Which turn the last is, a prompt's or a notice's, holds past the skim: the
                 // window may begin inside it.
-                if (IsNotice(e, text)) { S.UncountedTurn = true; break; }
+                if (IsNotice(e, text)) { S.UncountedTurn = true; NewTurn(); break; }
                 S.FirstUserMessage ??= text;
                 S.UserMessage = text;
                 TurnStarts();
                 ResetReplyIdentity(known: true, gap: true);
+                NewTurn();
                 S.Prompt(Json.Time(e, "timestamp"));
 
                 S.UncountedTurn = false;
@@ -195,8 +207,12 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                 S.UserMessage = queuedText;
                 TurnStarts();
                 ResetReplyIdentity(known: true, gap: true);
+                NewTurn();
                 S.Prompt(Json.Time(e, "timestamp"));
                 S.UncountedTurn = false;
+                break;
+            case "assistant":
+                Skimmed(e);
                 break;
             case "system" when Json.Str(e, "subtype") == "compact_boundary":
                 S.Compactions++;
@@ -620,6 +636,22 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             if (S.Attention is { Kind: AttentionKind.SignInNeeded } signIn && at > signIn.Since) { S.Attention = null; }
         }
         S.Activity(at);
+    }
+
+    // An API error or the model's answer skimmed before the window, as Assistant reads them.
+    void Skimmed(JsonElement e)
+    {
+        var at = Json.Time(e, "timestamp");
+        if (AgentErrors.Claude(e, Now(at)) is { } apiError)
+        {
+            S.FailTurn(at);
+            Failed(apiError);
+            return;
+        }
+        if (Json.Obj(e, "message") is not { } message || Json.Str(message, "model")?.StartsWith('<') == true) { return; }
+        if (!Blocks(message).Any(b => (Json.Str(b, "type") == "text" && Text.NonBlank(Json.Str(b, "text")) is not null) || Json.Str(b, "type") == "tool_use")) { return; }
+        if (at is { } t && (S.AnsweredAt is null || t > S.AnsweredAt)) { S.AnsweredAt = t; }
+        if (S.Attention is { Kind: AttentionKind.SignInNeeded } signIn && at > signIn.Since) { S.Attention = null; }
     }
 
     // As Copilot's (CopilotParser.NewTurn, Answered, Failed): a turn starting leaves another error

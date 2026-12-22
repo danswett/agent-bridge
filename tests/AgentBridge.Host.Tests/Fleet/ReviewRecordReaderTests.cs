@@ -122,6 +122,7 @@ public sealed class ReviewRecordReaderTests : IDisposable
 
     // Through the real pipe (whose JSON drops nulls): records are exit 0, an error code is exit 1, and the hello comes first.
     [Theory]
+    [Trait("Category", "Network")]
     [InlineData(false)]
     [InlineData(true)]
     public async Task The_command_line_prints_the_hosts_answer_and_fails_on_an_error(bool refused)

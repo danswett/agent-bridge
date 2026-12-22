@@ -29,12 +29,12 @@ public sealed class ClaudeApiErrorTests
         readonly string _path;
         public readonly AgentBridge.Host.Core.SessionSource Source;
 
-        public Watched()
+        public Watched(long tailBytes = 4 * 1024 * 1024)
         {
             _path = F.ClaudeTranscript(Id);
             F.ClaudeRegistration(Id, 900, _path);
             F.Processes.Run(AgentKind.Claude, 900);
-            Source = F.Source();
+            Source = F.Source(tailBytes: tailBytes);
         }
 
         public async Task<Session> After(params string[] lines)
@@ -109,6 +109,42 @@ public sealed class ClaudeApiErrorTests
 
         var again = await w.After(ApiError(8, "authentication_failed", 401), Claude.Assistant(5, "end_turn", Claude.Text("Late.")));
         Assert.Equal(Fixture.T0.AddSeconds(6), again.AnsweredAt);
+    }
+
+    // #7291 review: a host restarting reads only the transcript's tail. Delegates writing on past it hid the
+    // API error, and would hide a prompt or a model answer that cleared it; the skim keeps all three.
+    [Theory]
+    [InlineData("authentication_failed", 401, false, AttentionKind.SignInNeeded)]
+    [InlineData("authentication_failed", 401, true, null)]
+    [InlineData("rate_limit", 429, false, AttentionKind.Error)]
+    public async Task An_api_error_before_the_parsed_tail_is_still_read_with_whatever_cleared_it(string error, int status, bool answered, AttentionKind? expected)
+    {
+        await using var w = new Watched(tailBytes: 4096);
+        var lines = new List<string> { Claude.User("Go", 1), ApiError(2, error, status) };
+        if (answered) { lines.Add(Claude.Assistant(3, "end_turn", Claude.Text("Done."))); }
+        lines.AddRange(Enumerable.Range(0, 40).Select(i => Delegate(10 + i)));
+
+        var session = await w.After([.. lines]);
+
+        Assert.Equal(expected, session.Attention?.Kind);
+        Assert.Equal(answered ? Fixture.T0.AddSeconds(3) : null, session.AnsweredAt);
+    }
+
+    [Fact]
+    public async Task Another_error_before_the_parsed_tail_is_cleared_by_a_prompt_there_too()
+    {
+        await using var w = new Watched(tailBytes: 4096);
+        var lines = new List<string> { Claude.User("Go", 1), ApiError(2, "rate_limit", 429), Claude.User("Again", 3) };
+        lines.AddRange(Enumerable.Range(0, 40).Select(i => Delegate(10 + i)));
+
+        Assert.Null((await w.After([.. lines])).Attention);
+    }
+
+    static string Delegate(int s)
+    {
+        var e = JsonNode.Parse(Claude.Assistant(s, "end_turn", Claude.Text("Still bisecting " + new string('x', 200))))!.AsObject();
+        e["isSidechain"] = true;
+        return e.ToJsonString();
     }
 
     [Fact]

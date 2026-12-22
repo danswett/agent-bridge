@@ -26,7 +26,9 @@ public static class ReviewReadCommands
         {
             await using var channel = await (connect ?? (e => LocalClient.ConnectAsync(e)))(LocalEndpoint.For(Path.Combine(root, o.Profile)));
             await channel.CallAsync(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
-            var reply = await channel.CallAsync(Fleet.ReviewRecordReader.Op, new { repository = o.Repo, pr = o.Pr, head = o.Head });
+            // The host waits up to the relay's seat budget; outwait it so a late answer still reaches the caller.
+            var reply = await channel.CallAsync(Fleet.ReviewRecordReader.Op, new { repository = o.Repo, pr = o.Pr, head = o.Head },
+                RelayClient.SeatRequestBudget + TimeSpan.FromSeconds(15));
             output.WriteLine(JsonSerializer.Serialize(reply, ProtocolJson.Options));
             return reply.TryGetProperty("error", out _) || !reply.TryGetProperty("records", out _) ? 1 : 0;
         }
