@@ -37,6 +37,10 @@ public sealed record AgentPolicy
     // Copilot launches and adoptions on this host. On unless stated false (owner, Dec 15: headless is the default); turning it
     // off never strands an inbox-owned or adopting session.
     public bool HeadlessCopilot { get; init; }
+    // agents.headless.cancelStuckTurns (FABLE-TURNS-REVIEW step 9; owner decision 3, Dec 16: on by default): the host cancels a headless
+    // turn left open with mail held behind it and nothing running (StuckTurnCancelService). Unstated is on; stated false or null is off.
+    public bool? CancelStuckTurns { get; init; }
+    public bool StuckTurnCancelOn => CancelStuckTurns != false;
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -105,6 +109,7 @@ public sealed record AgentPolicy
                     foreach (var h in headless.EnumerateObject())
                     {
                         if (h.Name == "copilot") { policy = policy with { HeadlessCopilot = Bool(h.Value, "agents.headless.copilot", problems) }; headlessStated = true; }
+                        else if (h.Name == "cancelStuckTurns") { policy = policy with { CancelStuckTurns = Bool(h.Value, "agents.headless.cancelStuckTurns", problems) }; }
                         else { Unknown($"agents.headless.{h.Name}", problems); }
                     }
                     break;

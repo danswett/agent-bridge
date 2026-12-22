@@ -16,11 +16,14 @@ namespace AgentBridge.Inbox.Keeper;
 public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>? clock = null)
 {
     public const string Folder = "transcripts";
-    sealed class Building(TurnKind kind, DateTimeOffset at, string? prompt)
+    // Bounded as it is built, so a long turn never holds more than its limits keep: the prompt keeps its start, each text part its end,
+    // and each kind of part its newest. PromptCut and Dropped remember what went.
+    sealed class Building(TurnKind kind, DateTimeOffset at, string? prompt, UserMessageFrom? from = null)
     {
-        public readonly TurnKind Kind = kind; public readonly DateTimeOffset At = at;
+        public readonly TurnKind Kind = kind; public readonly DateTimeOffset At = at; public readonly UserMessageFrom? From = from;
         public string? Prompt = prompt; public readonly bool Known = prompt is not null;
         public readonly List<HistoryPart> Parts = [];
+        public bool PromptCut; public int Dropped, Added;
     }
     readonly Func<DateTimeOffset> clock = clock ?? (() => DateTimeOffset.UtcNow);
     readonly Lock writes = new();
@@ -35,8 +38,10 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
     Snapshot? pending; // the latest state, not yet written
     sealed record Snapshot(string Session, List<HistoryTurn> Turns, bool Limited, int First);
 
-    // A live turn: ours (its prompt known) or one the runtime started (Scheduled, its prompt read from user_message_chunk).
-    public void Begin(TurnKind kind, string? prompt = null) => (running, shown) = (new(kind, clock(), prompt), DateTimeOffset.MinValue);
+    // A live turn: ours (its prompt known) or one the runtime started (Scheduled, its prompt read from user_message_chunk). From: the prompt's
+    // sender, from the envelope's authenticated origin; absent only for the person (a scheduled turn's is the schedule).
+    public void Begin(TurnKind kind, string? prompt = null, UserMessageFrom? from = null) =>
+        (running, shown) = (new(kind, clock(), prompt, from ?? (kind == TurnKind.Scheduled ? UserMessageFrom.Schedule : null)), DateTimeOffset.MinValue);
     public bool Running => running is not null;
     // The running turn is served as it goes (marked running), at most once a second; Flush writes it.
     public void Apply(JsonElement update, string? session = null)
@@ -86,12 +91,17 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         if (replaying is not null) { Keep(replayed, Finish(replaying, replayed.Count)); }
         Own(session);
         var lowest = Math.Max(0, kept.Count - replayed.Count);
-        var at = Enumerable.Range(lowest, kept.Count - lowest).Cast<int?>().FirstOrDefault(i => kept.Skip(i!.Value).Zip(replayed).All(z => z.First.Prompt?.Text == z.Second.Prompt?.Text)) ?? lowest;
+        var at = Enumerable.Range(lowest, kept.Count - lowest).Cast<int?>().FirstOrDefault(i => kept.Skip(i!.Value).Zip(replayed).All(z => z.First.Prompt?.Text == z.Second.Prompt?.Text)) ?? kept.Count;
+        // With no overlap established the replay follows every saved turn: it never replaces one it was not shown to cover.
         var merged = kept[..at];
         foreach (var turn in replayed)
         {
             var same = merged.Count < kept.Count && kept[merged.Count].Prompt?.Text == turn.Prompt?.Text ? kept[merged.Count] : null;
-            merged.Add(turn with { Id = IdOf(first + merged.Count, turn.Prompt?.Text), Kind = same?.Kind ?? turn.Kind, At = same?.At ?? turn.At });
+            // A replay carries no sender: a matching saved turn keeps its prompt's provenance (none for the person's own); one never saved
+            // (a crash before its turn was written) is unknown, so it is never shown as the person's words.
+            var prompt = turn.Prompt is not { } words ? null
+                : same?.Prompt is { } saved ? words with { From = saved.From, Label = saved.Label } : words with { From = UserMessageFrom.Other };
+            merged.Add(turn with { Id = IdOf(first + merged.Count, turn.Prompt?.Text), Kind = same?.Kind ?? turn.Kind, At = same?.At ?? turn.At, Prompt = prompt });
         }
         var over = Math.Max(0, merged.Count - HistoryLimits.Kept);
         merged.RemoveRange(0, over);
@@ -123,7 +133,12 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         var content = update.ValueKind == JsonValueKind.Object && update.TryGetProperty("content", out var c) ? Text(c, "text") : null;
         switch (Text(update, "sessionUpdate"))
         {
-            case "user_message_chunk" when content is not null && (replay || !turn.Known): turn.Prompt += content; break;
+            case "user_message_chunk" when content is not null && (replay || !turn.Known):
+                // Finish keeps at most Prompt bytes from the start, never more chars than that, so more is never held.
+                if (turn.PromptCut) { break; }
+                turn.Prompt += content;
+                if (turn.Prompt.Length > HistoryLimits.Prompt) { (turn.Prompt, turn.PromptCut) = (turn.Prompt[..HistoryLimits.Prompt], true); }
+                break;
             case "agent_message_chunk" when content is not null: Append(turn, HistoryPartKind.Response, content); break;
             case "agent_thought_chunk" when content is not null: Append(turn, HistoryPartKind.Reasoning, content); break;
             case "tool_call" or "tool_call_update" when Text(update, "toolCallId") is { } id:
@@ -137,7 +152,7 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
                     EndedAt = status == ToolStatus.Running ? null : old?.EndedAt ?? now,
                 };
                 var part = new HistoryPart { Id = id, Kind = HistoryPartKind.Tool, At = old?.StartedAt ?? now, Tool = tool };
-                if (at >= 0) { turn.Parts[at] = part; } else { turn.Parts.Add(part); }
+                if (at >= 0) { turn.Parts[at] = part; } else { Add(turn, part); }
                 break;
             case "plan" when update.TryGetProperty("entries", out var entries) && entries.ValueKind == JsonValueKind.Array:
                 var plan = new List<PlanEntry>();
@@ -161,11 +176,31 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
                 break;
         }
     }
-    // Consecutive chunks of one kind are one part.
+    // Consecutive chunks of one kind are one part. Finish keeps at most max bytes from its end, never more chars than that, so a part holds
+    // at most twice that and each chunk copies a bounded string.
     void Append(Building turn, HistoryPartKind kind, string text)
     {
-        if (turn.Parts.Count > 0 && turn.Parts[^1] is { } last && last.Kind == kind) { turn.Parts[^1] = last with { Text = last.Text + text }; return; }
-        turn.Parts.Add(new() { Id = $"r{turn.Parts.Count}", Kind = kind, At = clock(), Text = text });
+        if (turn.Parts.Count > 0 && turn.Parts[^1] is { } last && last.Kind == kind)
+        {
+            var max = kind == HistoryPartKind.Response ? HistoryLimits.Response : HistoryLimits.Reasoning;
+            var whole = last.Text + text;
+            if (whole.Length <= 2 * max) { turn.Parts[^1] = last with { Text = whole }; return; }
+            var start = whole.Length - max;
+            if (char.IsLowSurrogate(whole[start])) { start++; }
+            turn.Parts[^1] = last with { Text = whole[start..], Truncated = true };
+            return;
+        }
+        Add(turn, new() { Id = $"r{turn.Added}", Kind = kind, At = clock(), Text = text });
+    }
+    // A new part. Past its kind's cap the oldest of that kind goes, counted.
+    static void Add(Building turn, HistoryPart part)
+    {
+        turn.Parts.Add(part);
+        turn.Added++;
+        var cap = part.Kind == HistoryPartKind.Tool ? HistoryLimits.ToolsPerTurn : HistoryLimits.TextsPerTurn;
+        if (turn.Parts.Count(p => p.Kind == part.Kind) <= cap) { return; }
+        turn.Parts.RemoveAt(turn.Parts.FindIndex(p => p.Kind == part.Kind));
+        turn.Dropped++;
     }
     // The per-field and per-turn limits of session.history, then the turn's byte budget.
     static HistoryTurn Finish(Building turn, int ordinal)
@@ -177,7 +212,7 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
             var (text, cut) = p.Kind is HistoryPartKind.Tool or HistoryPartKind.Plan ? (p.Text, false) : Limits.KeepEnd(p.Text, max);
             parts.Add(cut ? p with { Text = text, Truncated = true } : p);
         }
-        var dropped = 0;
+        var dropped = turn.Dropped;
         foreach (var (kind, cap) in new[] { (HistoryPartKind.Tool, HistoryLimits.ToolsPerTurn), (HistoryPartKind.Response, HistoryLimits.TextsPerTurn), (HistoryPartKind.Reasoning, HistoryLimits.TextsPerTurn) })
         {
             while (parts.Count(p => p.Kind == kind) > cap) { parts.RemoveAt(parts.FindIndex(p => p.Kind == kind)); dropped++; }
@@ -186,7 +221,7 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         return HistoryBudget.Fit(new HistoryTurn
         {
             Kind = turn.Kind, Id = IdOf(ordinal, prompt), At = turn.At, Parts = parts, PartsMore = dropped > 0 ? dropped : null, Truncated = dropped > 0 ? true : null,
-            Prompt = prompt is null ? null : new() { Text = prompt, Truncated = prompt.Length < turn.Prompt!.Length ? true : null },
+            Prompt = prompt is null ? null : new() { Text = prompt, Truncated = turn.PromptCut || prompt.Length < turn.Prompt!.Length ? true : null, From = turn.From },
         });
     }
     void Keep(List<HistoryTurn> turns, HistoryTurn turn)

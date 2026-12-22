@@ -185,6 +185,7 @@ public static class ProtocolVectors
             .Valid("partial", session with { State = SessionLoadState.Partial, CpuPercent = null })
             .Valid("no-figure", new SessionLoad { Session = SessionId })
             .Valid("descriptors", session with { Agent = LoadAgentKind.Direct, HandleKind = LoadHandleKind.Fds })
+            .Valid("pausable", session with { Pausable = true })
             .Reads("unknown-enums", """{"session":"s-1","agent":"future","state":"future","handleKind":"future"}""");
         // The local pipe's reply (#2982): only the four figures launch admission reads, never a session list or machine totals.
         f.Record<MachineLoadFigures>(Host)
@@ -757,6 +758,11 @@ public static class ProtocolVectors
             .Valid("confirm", new StopResult(StopOutcome.Confirm, "this session is still working; the confirmation lapses in 10 s") { Confirm = "q2vU3dJ7n0x-AbC_9zYw1A", ConfirmSeconds = 10 })
             .Valid("refused", new StopResult(StopOutcome.Refused, "the session is elevated"))
             .Reads("an-unknown-outcome-reads-as-failed", """{"outcome":"paused","reason":"later"}""");
+        f.Record<PausedList>(Host)
+            .Valid("one", new PausedList([new PausedSession { Id = SessionId, Agent = AgentKind.Copilot, Title = "Fix the build", Cwd = "C:\\src\\app", PausedAt = T0 }]))
+            .Valid("none", new PausedList([]));
+        f.Record<PausedSession>(Host)
+            .Valid("minimal", new PausedSession { Id = SessionId, Agent = AgentKind.Claude, PausedAt = T0 });
         f.Record<ShowWindowRequest>(Client)
             .Valid("a-session", new ShowWindowRequest(SessionId))
             .Refused("not-an-object", "[]");
@@ -777,6 +783,14 @@ public static class ProtocolVectors
             .Valid("refused", new ClearInputResult(ClearInputOutcome.Refused, "the session is busy or asking; nothing was typed"))
             .Valid("failed", new ClearInputResult(ClearInputOutcome.Failed, "the input box did not read empty afterward"))
             .Reads("an-unknown-outcome-reads-as-failed", """{"outcome":"future","reason":"later"}""")
+            .Refused("not-an-object", "[]");
+        f.Record<ToHeadlessRequest>(Client)
+            .Valid("a-session", new ToHeadlessRequest(SessionId))
+            .Refused("not-an-object", "[]");
+        f.Record<ToHeadlessResult>(Host)
+            .Valid("converted", new ToHeadlessResult(ToHeadlessOutcome.Converted))
+            .Valid("refused", new ToHeadlessResult(ToHeadlessOutcome.Refused, "in-turn"))
+            .Reads("an-unknown-outcome-reads-as-refused", """{"outcome":"future","reason":"later"}""")
             .Refused("not-an-object", "[]");
     }
 
@@ -1000,7 +1014,10 @@ public static class ProtocolVectors
             .Valid("full", new LaunchOptions { Agents = [copilot, codex], Workspaces = [workspace], Resumable = [resumable], Defaults = defaults, Busy = "a launch is starting", Trust = [Trust] })
             .Valid("nothing-offered", new LaunchOptions { Defaults = new LaunchDefaults { Permissions = LaunchProtocol.Ask } })
             .Valid("some-resumable-sessions-left-out", new LaunchOptions { Agents = [copilot], Workspaces = [workspace], Resumable = [resumable], Defaults = defaults, ResumableIncomplete = new ResumableIncomplete(2, "deadline") })
+            .Valid("versioned", new LaunchOptions { Agents = [copilot], Workspaces = [workspace], Defaults = defaults, Version = 7 })
             .Reads("a-count-left-out-of-zero-reads-as-absent", """{"defaults":{"permissions":"ask"},"resumableIncomplete":{"omitted":0,"reason":"deadline"}}""");
+        // B2/B3 (#7697, #7698): what launch.options answers changed, with its version now.
+        f.Record<LaunchOptionsChanged>(Host).Valid("changed", new LaunchOptionsChanged { Version = 7 });
         f.Record<ResumableIncomplete>(Host)
             .Valid("deadline", new ResumableIncomplete(2, "deadline"))
             .Refused("none-left-out", """{"omitted":0,"reason":"deadline"}""")

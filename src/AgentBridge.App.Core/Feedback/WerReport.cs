@@ -57,7 +57,7 @@ public static partial class WerReport
     // Slipgates' own assemblies and types.
     static readonly string[] OwnPrefixes = ["AgentBridge.", "agent-bridge"];
 
-    static bool KnownName(string value) => SystemNames.Contains(value) || OwnPrograms.Contains(value) || StackHash().IsMatch(value)
+    internal static bool KnownName(string value) => SystemNames.Contains(value) || OwnPrograms.Contains(value) || StackHash().IsMatch(value)
         || OwnPrefixes.Any(p => value.StartsWith(p, StringComparison.OrdinalIgnoreCase));
 
     const int MaxSignatures = 32;
@@ -97,12 +97,15 @@ public static partial class WerReport
         {
             if (!pairs.TryGetValue($"Sig[{i}].Name", out var name) || !SignatureNames.Contains(name)) { continue; }
             var value = pairs.TryGetValue($"Sig[{i}].Value", out var v) ? v : "";
-            var plain = PlainToken().IsMatch(value) && !FeedbackRedactor.MentionsSensitiveField(value) && !FeedbackRedactor.ContainsSecret(value)
-                && (!NamedFields.Contains(name) || KnownName(value));
+            var plain = Plain(value) && (!NamedFields.Contains(name) || KnownName(value));
             lines.Add($"  {name}: {(plain ? value : "<value masked>")}");
         }
         return string.Join('\n', lines);
     }
+
+    // A short token with no sensitive word or secret in it.
+    internal static bool Plain(string value) =>
+        PlainToken().IsMatch(value) && !FeedbackRedactor.MentionsSensitiveField(value) && !FeedbackRedactor.ContainsSecret(value);
 
     [GeneratedRegex(@"^StackHash_[0-9a-fA-F]{4}$")]
     private static partial Regex StackHash();

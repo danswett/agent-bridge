@@ -68,6 +68,9 @@ does not see it sends no `session.history`, and says "Earlier messages aren't av
 machine" above the oldest message it has (ui.md §6.4 H5). Older clients never send the op and see
 nothing new but `activity.turn` and `activity.responseTurn` ([below](#live-turns-and-history)), which they ignore.
 
+A host that also keeps a journal of the main agent's replies lists `sessions.history.replies`
+([Replies](#replies)).
+
 ## `session.history`
 
 Request `data`, read as every request a client sends is read today (below, and #897):
@@ -81,6 +84,7 @@ Request `data`, read as every request a client sends is read today (below, and #
 | `id` | The session, as in `session.get` |
 | `before` | Absent for the newest page. Otherwise the `before` of the page the client last received for this session: the page holds the turns before it. At most 256 bytes |
 | `limit` | Turns wanted, 1 to 50. Absent means 20 (H3). A host may send fewer, never more |
+| `replies` | `true` asks for `replyCount` and `lastReplyTurn` on the newest page ([Replies](#replies)). Sent only to a host that lists `sessions.history.replies` |
 
 The result is one of:
 
@@ -444,16 +448,20 @@ turn was the latest, with the same `from`.
 | `delegate` `reported` | `subagent.completed` (`done`), `subagent.failed` (`failed`), or an `agent_idle` notification (`done`) | a task notification Claude marked as one | a `subagent_notification` that says it completed (`done`), errored or was interrupted (`failed`), or the session's own multi-agent call (a wait) returning that state |
 | The start | the first record's time | the first record's time | `session_meta`'s time |
 
-**A headless session** (one a keeper runs over ACP, inbox-contract §11.4a, #8288 row 16) is read from its keeper's transcript, `inbox/transcripts/<id>.json` beside the store, not the table above: `user_message_chunk` starts a turn (`scheduled` when the keeper itself started it), `agent_message_chunk` is `response`, `agent_thought_chunk` is `reasoning`, and a `tool_call` with its `tool_call_update`s is one `tool` part by `toolCallId`, and a `plan` is the turn's one `plan` part, which each later `plan` replaces. The running turn is served as it goes, marked `running`; the keeper writes it whole at each turn's end, keeping the newest turns these limits allow. A turn's id comes from its position in the session and its prompt, so it is the same after a resume. A load's replay rebuilds the turns it covers rather than adding to them, and never drops saved turns older than its first (a compacted session replays less). A headless session with no transcript yet reads as above.
+**A headless session** (one a keeper runs over ACP, inbox-contract §11.4a, #8288 row 16) is read from its keeper's transcript, `inbox/transcripts/<id>.json` beside the store, not the table above: `user_message_chunk` starts a turn (`scheduled` when the keeper itself started it), `agent_message_chunk` is `response`, `agent_thought_chunk` is `reasoning`, and a `tool_call` with its `tool_call_update`s is one `tool` part by `toolCallId`, and a `plan` is the turn's one `plan` part, which each later `plan` replaces. The running turn is served as it goes, marked `running`; the keeper writes it whole at each turn's end, keeping the newest turns these limits allow. A turn's id comes from its position in the session and its prompt, so it is the same after a resume. A load's replay rebuilds the turns it covers rather than adding to them, and never drops saved turns older than its first (a compacted session replays less). A replay carries no sender: a replayed prompt keeps the `from` saved for it, and one never saved is `other`, never the person's. A headless session with no transcript yet reads as above.
 
 A delegate is reported **once per run within a turn**, as the live list counts runs: a message to
 it (Copilot's stamped `user.message`, Codex's `send_input`, `resume_agent`, `send_message` or
 `followup_task`) starts another run. Claude says a run's end only by its notice, so a turn reports
-one notice for each run it can hold: one for a run that began before it, one for the run its own
-start began, and one more for each `SendMessage` to the delegate, even while a run is going or its
-notice is still to come (a message can wake it after one run stopped and before that run's notice
-is delivered, and the next notice then ends the run it started). Further notices are not reported:
-Claude fires a run's notice again, sometimes hours later, and live takes it once. A run's end
+each different notice once (its `<usage>` aside, since Claude fires a run's notice again,
+sometimes hours later, and live takes it once), and for a delegate whose start is in the turn no
+more than one for each run the turn can hold: one for the run its start began, and one more for
+each `SendMessage` to the delegate, even while a run is going or its notice is still to come (a
+message can wake it after one run stopped and before that run's notice is delivered, and the next
+notice then ends the run it started). A turn cannot see how many runs began before it (a message
+in an earlier turn can leave two notices to land in this one), so for a delegate started earlier
+it drops only repeated notices (#830). A notice fired again in a later turn is reported again
+there: a turn cannot tell it from one in an earlier turn, so here history does not match live. A run's end
 said by the run itself (a completion, a failure, a Codex wait) and then by a notice in the same turn is one report: the
 notice is spent on that run, never on one a message has started since. Each turn decides its
 reports from its own records alone, so **a turn reads the same whatever page it is on**: a run's end
@@ -522,12 +530,31 @@ from the bytes as written.
   questions it carries are never answerable from it: `session.answer` still answers only
   `session.question`, by its id.
 
+### Replies
+
+So a reader can tell that it holds the agent's newest reply (#9100), a host listing
+`sessions.history.replies` adds these fields to a page when the request has `"replies": true` and
+no `before`. It adds none to any other page, so a client that does not ask never sees them.
+
+| Field | Notes |
+|---|---|
+| `replyCount` | The main agent's messages with words in the session, each one a `response` part. A message that only calls tools is not counted |
+| `lastReply` | The id of the newest such message's transcript record. Each of its `response` parts has an `id` starting with this value followed by `.`, whatever page the reader holds |
+| `lastReplyTurn` | The `id` of the turn on this page holding that message. Absent when none does, because the message is older than the page |
+
+All three are absent until the host has read the session's whole transcript once since it
+started. A later read that cannot get through the whole transcript leaves the last whole read's
+values in place. The host keeps no reply text for this. Today only Copilot sessions report replies.
+
 ## Versioning
 
 * New: the `sessions.history` capability, the `session.history` op, `activity.turn` and `activity.responseTurn`, and the
   records above. Hosts never remove or rename a field within v1.
 * An older client never sends the op, and ignores `activity.turn` and `responseTurn`.
 * An older host does not list the capability; a client sending the op anyway gets `unknown op`.
+* Later: `sessions.history.replies`, the request's `replies` and the page's `replyCount`, `lastReply` and
+  `lastReplyTurn` (#9100). An older host ignores `replies`; a client that does not send it gets
+  pages as before.
 * New part kinds, delegate events or outcomes may be added; a client skips a part or event it
   doesn't know and reads an unknown outcome as `unknown`.
 
