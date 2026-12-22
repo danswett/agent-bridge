@@ -382,7 +382,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             // interrupted, and none may be answered after this line.
             // cancel-requested is recorded here, before the line is handed to the writer, so it precedes whatever the runtime says in
             // answer (CI, Dec 18: recorded after the answer was awaited, off the read, the turn's end overtook it).
-            bool Still() { lock (gate) { if (given || open != opener || down is not null) { return false; } CloseQuestions(turn); Emit("cancel-requested", opener, CancelRequested); return began = true; } }
+            bool Still() { lock (gate) { if (given || open != opener || down is not null || ct.IsCancellationRequested) { return false; } CloseQuestions(turn); Emit("cancel-requested", opener, CancelRequested); return began = true; } }
             async Task Accepted()
             {
                 var answer = await client.RequestAsync(new("interrupt"), ClaudeJson.Default.ClaudeInterrupt, ct, Still);
@@ -726,7 +726,9 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     (Op[] Dropped, Op[] Unsettled) Fall(string why, bool ends = true)
     {
         down ??= "claude:" + why;
-        Op[] dropped = [.. held], unsettled = [.. ops.Values.Where(o => !o.Now.Settled && !held.Contains(o) && (o != sending || o.Begun))];
+        // The pump's send still waiting for the line can no longer begin (down is set): never written, so refused with the held ones,
+        // or its admission waits on a line that may never come (#8377 review: behind an interrupt write that never finishes).
+        Op[] dropped = [.. held, .. sending is { Begun: false } waiting ? [waiting] : Array.Empty<Op>()], unsettled = [.. ops.Values.Where(o => !o.Now.Settled && !held.Contains(o) && (o != sending || o.Begun))];
         foreach (var op in unsettled) { op.Now.Reconciling = true; }
         // Once: the stream closing after the adapter already went down this way (no msg_lifecycle_v1) says nothing new.
         if (!wentDown) { wentDown = true; Emit("unknown", open, null); }
@@ -739,9 +741,10 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         foreach (var op in fell.Unsettled) { op.Admission.TrySetResult(new(Outcome.Unknown, Reason: "outcome-unknown:" + why)); }
         foreach (var op in fell.Dropped) { Withdraw(op, "claude:" + why); }
     }
+    // Not the pump's send while the adapter is up: a caller's stop then cannot keep it from being written.
     void Withdraw(Op op, string reason)
     {
-        lock (gate) { if (!held.Remove(op)) { return; } ops.Remove(op.Key.Id); op.Payload = null; }
+        lock (gate) { if (!held.Remove(op) && (op != sending || op.Begun || down is null)) { return; } ops.Remove(op.Key.Id); op.Payload = null; }
         op.Admission.TrySetResult(new(Outcome.Refused, Reason: reason, ProvenNoEffect: true));
     }
     // turn: for an event about a question, whose turn is not an operation's: every question event names the turn it was asked in.
