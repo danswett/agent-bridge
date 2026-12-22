@@ -777,6 +777,23 @@ public sealed class FleetTests : IAsyncLifetime
         Assert.Equal(["All", "Test PC", "Build server"], TestUi.Read(() => main.Machines.Select(m => m.Short).ToList()));
     }
 
+    // #7700 (Battery B5): a machine whose host has not said hello is named by the relay's presence, and a rename there alone is shown
+    // at once (the tabs, and through MachinesUpdated the Fleet flags rows), with no timer to redraw it.
+    [Fact]
+    public async Task A_presence_rename_of_a_machine_that_has_not_said_hello_is_shown_at_once()
+    {
+        await Wait.UntilAsync(() => local.State == LinkState.Connected, "this machine's host");
+        link.Set(FleetState.Connected, ("host-id", "Test PC"), ("lab-id", "Lab"));
+        await Wait.UntilAsync(() => TestUi.Read(() => main.Machines.Any(m => m.Short == "Lab")), "the unreached machine listed");
+        var updated = 0;
+        ui.Post(() => main.MachinesUpdated += () => updated++);
+
+        link.Set(FleetState.Connected, ("host-id", "Test PC"), ("lab-id", "Lab 2"));
+
+        Assert.Equal(["All", "Test PC", "Lab 2"], TestUi.Read(() => main.Machines.Select(m => m.Short).ToList()));
+        Assert.True(TestUi.Read(() => updated) > 0, "told of the rename");
+    }
+
     [Fact]
     public async Task A_machine_tab_that_hides_the_open_session_closes_it_and_one_that_still_lists_it_keeps_it_open()
     {
