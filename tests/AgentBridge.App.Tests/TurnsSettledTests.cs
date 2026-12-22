@@ -113,7 +113,7 @@ public sealed class TurnsSettledTests : IAsyncLifetime
         Assert.Empty(waiting);
     }
 
-    // One the gate holds is woken for when it opens, and the wake is dropped once nothing waits.
+    // A turn the gate holds is woken when it opens, and the wake is dropped once nothing waits.
     [Fact]
     public void A_report_the_gate_holds_arms_one_wake_for_when_it_opens()
     {

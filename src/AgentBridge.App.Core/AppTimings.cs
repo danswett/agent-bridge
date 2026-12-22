@@ -10,8 +10,9 @@ public sealed class AppTimings(HttpClient? http = null, TimeProvider? time = nul
     long? last;
     volatile bool busy;
 
-    // How long until the once-a-minute gate opens again; zero when a post may go now.
-    public TimeSpan DueIn => last is { } from && clock.GetElapsedTime(from) is var gone && gone < Gate ? Gate - gone : TimeSpan.Zero;
+    // How long until the once-a-minute gate opens again; zero when a post may go now. A request still running past the gate
+    // keeps it shut another minute, so a settled batch is not woken again and again while PostAsync keeps returning early.
+    public TimeSpan DueIn => busy ? Gate : last is { } from && clock.GetElapsedTime(from) is var gone && gone < Gate ? Gate - gone : TimeSpan.Zero;
     static readonly TimeSpan Gate = TimeSpan.FromMinutes(1);
 
     // Called when turns settle: a failure drops this batch, never delays or retries a reply.
