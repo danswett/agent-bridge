@@ -193,7 +193,157 @@ public sealed class SwitchRecordTests : IDisposable
         Assert.Equal(["switch-host-history.json"], Directory.GetFiles(folder).Select(Path.GetFileName));
     }
 
+    [Fact]
+    public async Task A_host_that_never_served_leaves_the_departure_it_found_and_the_next_one_measures_from_the_first_stop()
+    {
+        await LeftAsync("restart");
+        After(2);
+        var never = Host("stopped-while-starting");
+        never.Mark(SwitchRecord.Pipe);
+        After(1);
+        never.Exited();
+        await never.Flushed;
+        // And one the launcher saw crash before it served: the same departure, with the crash beside who asked.
+        After(1);
+        var crashed = Host("crashed");
+        crashed.Mark(SwitchRecord.Pipe);
+        await crashed.Flushed;
+        SwitchRecord.HostExited(folder, unchecked((int)0xE0434352), crash: true, clock);
+        SwitchRecord.HostExited(folder, unchecked((int)0xE0434352), crash: true, clock);
+        After(3);
+        var back = Host("new");
+        back.Mark(SwitchRecord.Pipe);
+        back.Mark(SwitchRecord.Stores, 5);
+
+        await back.Flushed;
+        Assert.Equal(TimeSpan.FromSeconds(7.8), SwitchRecord.Summarize(back.Last!).Away);
+        Assert.DoesNotContain(logged, l => l.Contains("not measured", StringComparison.Ordinal));
+        Assert.Equal(("restart", "app", "0xE0434352", "0.1.1"), (back.Last!.Cause, back.Last.By, back.Last.Crash, back.Last.From));
+        Assert.EndsWith($"cause=restart by=app layout=slot arch={Arch} crash=0xE0434352", back.View!.Summary.Line);
+    }
+
+    [Fact]
+    public async Task The_launcher_times_a_crash_as_a_departure_of_its_own_and_leaves_any_other_exit_alone()
+    {
+        await LeftAsync();
+        var planned = File.ReadAllText(File_);
+        SwitchRecord.HostExited(folder, 0, crash: false, clock);
+        Assert.Equal(planned, File.ReadAllText(File_));   // the host had already marked its own exit
+
+        var served = Host("new");
+        served.Mark(SwitchRecord.Pipe);
+        served.Mark(SwitchRecord.Stores, 5);
+        await served.Flushed;
+        var running = File.ReadAllText(File_);
+        SwitchRecord.HostExited(folder, 3, crash: false, clock);   // a second host that found the profile taken, say
+        Assert.Equal(running, File.ReadAllText(File_));
+
+        After(60);
+        SwitchRecord.HostExited(folder, unchecked((int)0xE0434352), crash: true, clock);
+        After(3);
+        var again = Host("after-crash", "0.1.2");
+        After(1);
+        again.Mark(SwitchRecord.Pipe);
+        again.Mark(SwitchRecord.Stores, 5);
+        Assert.Equal(TimeSpan.FromSeconds(4), SwitchRecord.Summarize(again.Last!).Away);
+        Assert.Equal(("crash", null, "0xE0434352"), (again.Last!.Cause, again.Last.By, again.Last.Crash));
+    }
+
+    // A store that never answers: every read, write and append waits for ever, on the pool.
+    sealed class Stuck : ISwitchStore, IDisposable
+    {
+        readonly ManualResetEventSlim release = new();
+        public int Waiting;
+        T Wait<T>(T value) { Interlocked.Increment(ref Waiting); release.Wait(); return value; }
+        public SwitchEntry? Read() => Wait<SwitchEntry?>(null);
+        public void Write(SwitchEntry entry) => Wait(0);
+        public void Append(SwitchEntry entry) => Wait(0);
+        public void Dispose() => release.Set();
+    }
+
     static readonly TimeSpan Prompt = TimeSpan.FromSeconds(20);
+
+    [Fact]
+    public async Task A_store_that_never_answers_delays_no_start_no_stop_and_no_log_line_only_the_last_quarter_second()
+    {
+        using var stuck = new Stuck();
+        var said = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        HostSwitch? host = null;
+        // Start to serving, then asked, the fence and the commit: each returns with the store still not answering.
+        await Task.Run(() =>
+        {
+            host = Host("new", store: stuck, log: said.Enqueue);
+            host.Mark(SwitchRecord.Pipe);
+            host.Mark(SwitchRecord.Stores, 2);
+            host.Mark(SwitchRecord.Relay);
+            host.Asked("update", "app");
+            host.Held();
+            host.Closed();
+        }).WaitAsync(Prompt);
+
+        Assert.True(host!.View is { Done: true, Entry.Sessions: 2 });
+        // The log does not wait for the record either; and the record's queue is one call deep, still at the read.
+        using var patience = new CancellationTokenSource(Prompt);
+        while (!said.Any(l => l.StartsWith("switch: phase closed", StringComparison.Ordinal)) || Volatile.Read(ref stuck.Waiting) == 0) { await Task.Delay(5, patience.Token); }
+        Assert.Equal(1, Volatile.Read(ref stuck.Waiting));
+        Assert.Contains(said, l => l.StartsWith("switch: host away ? s (ask->stop ?; stop->exit ?, exit->start ?, start->pipe 0.0, pipe->stores 0.0; relay +0.0;", StringComparison.Ordinal));
+        var leaving = System.Diagnostics.Stopwatch.StartNew();
+        await Task.Run(host.Exited).WaitAsync(Prompt);
+        Assert.InRange(leaving.Elapsed, TimeSpan.FromMilliseconds(200), TimeSpan.FromSeconds(10));
+        Assert.False(host.Flushed.IsCompleted);
+    }
+
+    [Fact]
+    public async Task A_log_that_never_returns_and_a_count_that_never_comes_hold_up_no_mark_and_no_read_of_the_view()
+    {
+        using var never = new ManualResetEventSlim();
+        HostSwitch host = null!;
+        await Task.Run(() =>
+        {
+            host = Host("new", log: _ => never.Wait());
+            host.Mark(SwitchRecord.Pipe);
+            host.Mark(SwitchRecord.Stores, 2);
+            host.Keeper(Guid.NewGuid());
+        }).WaitAsync(Prompt);
+        Assert.Equal(1, host.View!.Entry.Keepers);
+
+        // The stop path reading its counts holds this object's lock: whoever shows the view still reads it at once.
+        var counting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.Counts = () => { counting.SetResult(); never.Wait(); return (1, 2); };
+        var held = Task.Run(host.Held);
+        await counting.Task.WaitAsync(Prompt);
+        var read = await Task.Run(() => (host.View, host.Last, host.Done)).WaitAsync(Prompt);
+        Assert.Equal((true, false), (ReferenceEquals(read.View!.Entry, read.Last), read.Done));
+        Assert.False(held.IsCompleted);
+        never.Set();
+        await held.WaitAsync(Prompt);
+    }
+
+    [Fact]
+    public async Task The_launcher_never_replaces_a_record_that_a_running_host_is_completing()
+    {
+        await LeftAsync();
+        var serving = Host("serving");
+        await serving.Flushed;
+        var starting = File.ReadAllText(File_);
+        Assert.Equal(Environment.ProcessId, SwitchRecord.Read(File_)!.Pid);
+        (int Pid, DateTimeOffset At)? asked = null;
+        // Another host has the profile, still starting; the launcher's own could not take it and crashed, or left.
+        SwitchRecord.HostExited(folder, unchecked((int)0xE0434352), crash: true, clock, (pid, at) => { asked = (pid, at); return true; });
+        SwitchRecord.HostExited(folder, 3, crash: false, clock, (_, _) => true);
+        Assert.Equal(starting, File.ReadAllText(File_));
+        Assert.Equal((Environment.ProcessId, clock.GetUtcNow()), asked);
+
+        serving.Mark(SwitchRecord.Pipe);
+        serving.Mark(SwitchRecord.Stores, 5);
+        await serving.Flushed;
+        var served = File.ReadAllText(File_);
+        SwitchRecord.HostExited(folder, unchecked((int)0xE0434352), crash: true, clock, (_, _) => true);
+        Assert.Equal(served, File.ReadAllText(File_));
+        // Its own host, gone: the crash is a departure, and the record's pid (this test process, started at another time) is not it.
+        SwitchRecord.HostExited(folder, unchecked((int)0xE0434352), crash: true, clock);
+        Assert.Equal(("crash", "0xE0434352", null), (SwitchRecord.Read(File_)!.Cause, SwitchRecord.Read(File_)!.Crash, SwitchRecord.Read(File_)!.Pid));
+    }
 
     [Fact]
     public void The_window_has_its_own_number_from_the_old_one_closed_to_the_new_one_usable()
