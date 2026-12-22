@@ -163,6 +163,36 @@ public sealed class LocalApiTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData("app", true)]
+    [InlineData("hostCli", true)]
+    [InlineData("agent", false)]
+    [InlineData("other", false)]
+    [InlineData("credential", false)]
+    [InlineData("remote", false)]
+    public async Task Question_input_reaches_only_the_uncredentialed_person_on_this_machine(string reason, bool shown)
+    {
+        const string secret = "rm -rf C:\\secret-token-6c1";
+        var fixture = new FleetPublisherTests.Source();
+        fixture.Sessions = [fixture.Sessions[0] with { Status = SessionStatus.Waiting,
+            Question = FleetPublisherTests.Ask(QuestionKind.Approval) with { Input = secret } }];
+        var kind = reason switch { "agent" => CallerKind.Agent, "other" => CallerKind.Other, "hostCli" => CallerKind.HostCli, _ => CallerKind.App };
+        var credentials = new AgentCredentials(profile, "machine");
+        var handler = LocalApi.Handler(new SessionService(fixture, new MachineInfo("host-id", "Test host", "windows", "0.1.0")), control,
+            new FixedCallerGuard(new Caller(kind, "fixture")), credentials: credentials);
+        var ancestry = new ProcessAncestry([new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!)], true);
+        await using var local = PriorityChannel(ancestry);
+        if (reason == "credential") { credentials.Accept(local, credentials.Check(credentials.Mint("fixture", "launch", int.MaxValue, Fixture.T0, AgentProtocol.ScopeRead), ancestry).Accepted!); }
+        IProtocolChannel channel = reason == "remote" ? new OtherPriorityChannel() : local;
+        var id = fixture.Sessions[0].Id;
+        foreach (var (op, body) in new (string, object)[] { (Ops.SessionGet, new { id }), (Ops.SessionsList, new { }) })
+        {
+            var sent = JsonSerializer.Serialize(await handler(channel, op, JsonSerializer.SerializeToElement(body)), ProtocolJson.Options);
+            Assert.Contains("private question text", sent);
+            Assert.Equal(shown, sent.Contains("secret-token-6c1", StringComparison.Ordinal));
+        }
+    }
+
+    [Theory]
     [InlineData("agent")]
     [InlineData("app")]
     [InlineData("credential")]
@@ -1468,7 +1498,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Equal("refused: this connection is from pid 4242, inside the copilot session 77777777; reading a session's history is for the person, from the app or a phone", refused.Message);
         lock (logged) { Assert.Contains("local pipe: refused session.history from pid 4242, inside the copilot session 77777777", logged); }
         var question = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(QuestionProtocol.Op, new { id = Id, question = "q1" }));
-        Assert.StartsWith("refused: this connection is from pid 4242", question.Message);
+        Assert.Equal("refused: this connection is from pid 4242, inside the copilot session 77777777; reading a session's whole question is for the person, from the app or a phone", question.Message);
         // A sent image is part of the history, for the same readers.
         var thumbnail = await Assert.ThrowsAsync<HostErrorException>(() => agent.CallAsync(ThumbnailProtocol.Op, new { session = Id, @ref = "@x" }));
         Assert.EndsWith("reading a session's history is for the person, from the app or a phone", thumbnail.Message);

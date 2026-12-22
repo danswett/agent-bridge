@@ -292,7 +292,7 @@ public sealed class AnswerService : ISessionAnswerer
             if (options.InboxAnswered?.Invoke(request, sender) is { } known) { return known; }
             if (source.GetForDelivery(request.Id) is not { } session) { return Stale("the session has ended"); }
             if (session.Question is not { } listed || listed.Id != request.Question) { return Stale("the session is no longer asking that question"); }
-            var question = Whole(session, listed, request);
+            if (Whole(session, listed, request) is not { } question) { return Refused(WholeChanged); }
             if (session.Agent != AgentKind.Copilot || question.Kind != QuestionKind.Form) { return Refused("inbox:answer-unsupported: only a form is answered for a headless session"); }
             if (Answers.Check(question, request) is { } invalid) { return Refused(invalid); }
             Action<AnswerOutcome>? terminal = null;
@@ -631,7 +631,7 @@ public sealed class AnswerService : ISessionAnswerer
             trace.Observe(session, request.Question);
             if (session is null) { return Stale("the session has ended"); }
             if (session.Question is not { } listed || listed.Id != request.Question) { return Stale("the session is no longer asking that question"); }
-            var question = Whole(session, listed, request);
+            if (Whole(session, listed, request) is not { } question) { return Refused(WholeChanged); }
             var permission = session.Agent == AgentKind.Copilot && question.Kind == QuestionKind.Approval;
             if (permission && !options.CopilotRemoteApproval)
             {
@@ -673,9 +673,16 @@ public sealed class AnswerService : ISessionAnswerer
     // A question the listing's budget cut (SessionBudget.Fit) is answered as the whole one the person
     // fetched (session.question, #1010) when the answer names that whole question's digest; whether
     // it is answered at the machine stays as listed. One the machine itself cut stays truncated.
-    Question Whole(Session session, Question listed, AnswerRequest request) =>
-        listed.Truncated == true && request.Whole is { } digest && source.GetUnbudgeted(session.Id)?.Question is { Truncated: not true } whole
-            && whole.Id == listed.Id && QuestionProtocol.Digest(whole) == digest ? whole with { AnswerAtMachine = listed.AnswerAtMachine } : listed;
+    // A digest is checked against the whole question as asked now whether or not the listing is
+    // still cut, so one that names another question is refused (null), never ignored.
+    Question? Whole(Session session, Question listed, AnswerRequest request)
+    {
+        if (request.Whole is not { } digest) { return listed; }
+        if (source.GetUnbudgeted(session.Id)?.Question is not { Truncated: not true } whole || whole.Id != listed.Id || QuestionProtocol.Digest(whole) != digest) { return null; }
+        return listed.Truncated == true ? whole with { AnswerAtMachine = listed.AnswerAtMachine } : listed;
+    }
+
+    const string WholeChanged = "the question no longer reads as the whole one fetched; fetch it again";
 
     // Why a Copilot form held to be answered at the machine is held there, from its own schema:
     // the field, and what about it the keys cannot drive (CopilotFieldSchema), as typing it would
@@ -1754,11 +1761,11 @@ public sealed class AnswerService : ISessionAnswerer
         try
         {
             if (probe.Active() is { } active) { return Refused(active); }
-            if (source.Get(session.Id)?.Question is not { } listed || listed.Id != question.Id) { return Stale("the session is no longer asking for that permission"); }
+            if (source.Get(session.Id) is not { Question: { } listed } now || listed.Id != question.Id) { return Stale("the session is no longer asking for that permission"); }
             // The confirmation again, as things are now: a device approved no longer, or a policy
-            // changed, stops it here, before any key. A budget cut the answer fetched whole is checked
-            // whole, as when the answer was taken (#1010).
-            if (EscapedRefusal(Whole(session, listed, request), request, confirmed) is { } unconfirmed) { return Refused(unconfirmed); }
+            // changed, stops it here, before any key. Of the whole question when it was answered as one.
+            if (Whole(now, listed, request) is not { } asked) { return Refused(WholeChanged); }
+            if (EscapedRefusal(asked, request, confirmed) is { } unconfirmed) { return Refused(unconfirmed); }
             var state = CopilotPermissionTranscript.Before(transcript, requestId);
             if (!state.Readable) { return Refused("the session's transcript could not be read, so nothing is typed; answer at the machine"); }
             if (state.Request is not { } pending) { return Stale("Copilot is no longer asking for that permission"); }

@@ -9664,6 +9664,250 @@
       ],
       "refused": []
     },
+    "QuestionRequest": {
+      "direction": "client",
+      "valid": [
+        {
+          "name": "the-whole-of-a-cut-question",
+          "json": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
+            "question": "call_q1"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "missing-id",
+          "json": {
+            "question": "call_q1"
+          },
+          "refusedBy": "parse"
+        },
+        {
+          "name": "missing-question",
+          "json": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+          },
+          "refusedBy": "parse"
+        },
+        {
+          "name": "wrong-type-id",
+          "json": {
+            "id": 42,
+            "question": "call_q1"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "QuestionResult": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "the-whole-question",
+          "json": {
+            "question": {
+              "id": "call_q1",
+              "kind": "form",
+              "message": "Which spike next, and **why**?",
+              "fields": [
+                {
+                  "name": "spike",
+                  "title": "Spike",
+                  "description": "Which spike to run next",
+                  "type": "choice",
+                  "options": [
+                    {
+                      "value": "s6",
+                      "label": "S6: TPM-backed device keys (Recommended)"
+                    },
+                    {
+                      "value": "s7"
+                    }
+                  ],
+                  "allowOther": true,
+                  "default": "s6",
+                  "required": true
+                },
+                {
+                  "name": "parts",
+                  "title": "Parts",
+                  "type": "multi",
+                  "options": [
+                    {
+                      "value": "host"
+                    },
+                    {
+                      "value": "relay"
+                    },
+                    {
+                      "value": "pwa"
+                    }
+                  ],
+                  "allowOther": true
+                },
+                {
+                  "name": "confirm",
+                  "type": "boolean"
+                },
+                {
+                  "name": "notes",
+                  "type": "text"
+                },
+                {
+                  "name": "count",
+                  "type": "number",
+                  "default": 3
+                }
+              ],
+              "askedAt": "2026-10-28T04:22:43.182Z"
+            },
+            "digest": "9ad79e87ebc1431a843223022f16db202af80607309894457412ef9504f517b4"
+          }
+        },
+        {
+          "name": "not-asking",
+          "json": {
+            "outcome": "not-asking"
+          }
+        },
+        {
+          "name": "cut-at-the-machine",
+          "json": {
+            "outcome": "cut"
+          }
+        },
+        {
+          "name": "too-large",
+          "json": {
+            "outcome": "too-large",
+            "bytes": 48129,
+            "maxBytes": 48128
+          }
+        },
+        {
+          "name": "wrong-type-digest",
+          "json": {
+            "question": {
+              "id": "call_q1",
+              "kind": "form",
+              "message": "Which spike next, and **why**?",
+              "fields": [
+                {
+                  "name": "spike",
+                  "title": "Spike",
+                  "description": "Which spike to run next",
+                  "type": "choice",
+                  "options": [
+                    {
+                      "value": "s6",
+                      "label": "S6: TPM-backed device keys (Recommended)"
+                    },
+                    {
+                      "value": "s7"
+                    }
+                  ],
+                  "allowOther": true,
+                  "default": "s6",
+                  "required": true
+                },
+                {
+                  "name": "parts",
+                  "title": "Parts",
+                  "type": "multi",
+                  "options": [
+                    {
+                      "value": "host"
+                    },
+                    {
+                      "value": "relay"
+                    },
+                    {
+                      "value": "pwa"
+                    }
+                  ],
+                  "allowOther": true
+                },
+                {
+                  "name": "confirm",
+                  "type": "boolean"
+                },
+                {
+                  "name": "notes",
+                  "type": "text"
+                },
+                {
+                  "name": "count",
+                  "type": "number",
+                  "default": 3
+                }
+              ],
+              "askedAt": "2026-10-28T04:22:43.182Z"
+            },
+            "digest": 42
+          },
+          "reads": {
+            "question": {
+              "id": "call_q1",
+              "kind": "form",
+              "message": "Which spike next, and **why**?",
+              "fields": [
+                {
+                  "name": "spike",
+                  "title": "Spike",
+                  "description": "Which spike to run next",
+                  "type": "choice",
+                  "options": [
+                    {
+                      "value": "s6",
+                      "label": "S6: TPM-backed device keys (Recommended)"
+                    },
+                    {
+                      "value": "s7"
+                    }
+                  ],
+                  "allowOther": true,
+                  "default": "s6",
+                  "required": true
+                },
+                {
+                  "name": "parts",
+                  "title": "Parts",
+                  "type": "multi",
+                  "options": [
+                    {
+                      "value": "host"
+                    },
+                    {
+                      "value": "relay"
+                    },
+                    {
+                      "value": "pwa"
+                    }
+                  ],
+                  "allowOther": true
+                },
+                {
+                  "name": "confirm",
+                  "type": "boolean"
+                },
+                {
+                  "name": "notes",
+                  "type": "text"
+                },
+                {
+                  "name": "count",
+                  "type": "number",
+                  "default": 3
+                }
+              ],
+              "askedAt": "2026-10-28T04:22:43.182Z"
+            }
+          }
+        }
+      ],
+      "refused": []
+    },
     "ReplyRequest": {
       "direction": "client",
       "check": "Replies.Check",

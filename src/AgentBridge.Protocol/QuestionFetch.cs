@@ -43,7 +43,7 @@ public sealed record QuestionRequest
     public required string Question { get; init; }
 }
 
-// Either Outcome (not-found, cut or too-large; Bytes and MaxBytes with too-large), or the whole
+// Either Outcome (not-asking, cut or too-large; Bytes and MaxBytes with too-large), or the whole
 // Question with its Digest, which an answer to it names as AnswerRequest.Whole.
 public sealed record QuestionResult
 {
