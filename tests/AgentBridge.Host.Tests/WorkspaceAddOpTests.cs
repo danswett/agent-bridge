@@ -157,7 +157,7 @@ public sealed class WorkspaceAddOpTests : IAsyncLifetime
     }
 
     // #5156 review: a consent whose save fails removes a folder it created, and keeps one that was already there.
-    [Theory, InlineData(false), InlineData(true)]
+    [WindowsTheory("only Windows refuses a rename over a read-only config.json"), InlineData(false), InlineData(true)]
     public async Task Fixed_launch_folder_consent_whose_save_fails_removes_only_a_folder_it_created(bool existed)
     {
         var root = existed ? Dir("launch") : Path.Combine(dirs, "launch");
@@ -438,6 +438,8 @@ public sealed class WorkspaceAddOpTests : IAsyncLifetime
         Assert.Contains("person-only", error.Message);
         Assert.Equal(before, File.ReadAllText(ConfigPath));
     }
+
+    sealed class WindowsTheoryAttribute : TheoryAttribute { public WindowsTheoryAttribute(string why) { if (!OperatingSystem.IsWindows()) { Skip = why; } } }
 
     sealed class Callers : ICallerGuard
     {
