@@ -676,6 +676,9 @@ public sealed partial class DemoHost : IAsyncDisposable
             // Composed as a host does: from its own text, refusing a form that showed other text.
             if (r.LaunchBrief is { Role: { } briefRole, Provider: { } briefProvider } chosen)
             {
+                // As the host's pack does (Blueprint's LaunchBrief): only a role and provider brief.preview offers.
+                if (!LaunchProtocol.BriefRoles.Contains(briefRole)) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, $"role '{briefRole}' is not one of {string.Join(", ", LaunchProtocol.BriefRoles)}"); }
+                if (!LaunchProtocol.BriefProviders.Contains(briefProvider)) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, $"provider '{briefProvider}' is not one of {string.Join(", ", LaunchProtocol.BriefProviders)}"); }
                 var brief = DemoBrief(briefRole, briefProvider);
                 if (BriefDigest(brief) != chosen.ShownDigest) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, LaunchProtocol.BriefStale); }
                 prompt = $"{brief}\n\n{prompt}";
