@@ -1503,14 +1503,44 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
     }
 
+    // #9273 on #8353: a steer paused at its mark when the turn goes stuck is never written after session/cancel: the cancel waits for it.
+    [Fact]
+    public async Task A_stuck_cancel_waits_for_a_steer_being_marked()
+    {
+        var held = await StuckRuntimeTurn(Steering);
+        var (marking, release) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        adapter.BeforeWrite = _ => { marking.TrySetResult(); release.Task.Wait(HangGuard); return true; };
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        await marking.Task.WaitAsync(HangGuard);
+        Advance(31);
+        Assert.True(await agent.Silent()); // no session/cancel while the steer is being marked
+        release.SetResult();
+        var steer = await agent.Next();
+        Assert.Equal("_session/steering", steer.GetProperty("method").GetString());
+        agent.Reply(steer, """{"outcome":"injected"}""");
+        Assert.Equal(Outcome.Admitted, (await urgent.WaitAsync(HangGuard)).Outcome);
+        await Cancelled();
+        Runtime("assistant.idle");
+        await Prompted("after");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+    }
+
+    // A request the client must answer: its answer is written only after every earlier line was handled, so the updates before it were seen.
+    async Task Handled()
+    {
+        agent.Say("""{"jsonrpc":"2.0","id":900,"method":"elicitation/create","params":{"sessionId":"sess_1","mode":"form"}}""");
+        Assert.Equal(900, (await agent.Next()).GetProperty("id").GetInt64());
+    }
+
     [Fact]
     public async Task A_runtime_turn_that_keeps_streaming_is_never_cancelled()
     {
         var held = await StuckRuntimeTurn();
         for (var i = 0; i < 5; i++)
         {
-            Advance(20);
             agent.Update("agent_message_chunk");
+            await Handled(); // seen before the clock moves, so the bound counts from it
+            Advance(20);
             Assert.True(await agent.Silent());
         }
         Assert.False(held.IsCompleted);

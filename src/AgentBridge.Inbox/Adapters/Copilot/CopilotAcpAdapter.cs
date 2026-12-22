@@ -822,7 +822,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             lock (gate)
             {
                 if (runtime != r) { responding.Release(); return; }
-                if (r.Cancelled || !Stuck(r)) { responding.Release(); continue; }
+                // Not while a steer is out: one paused at its mark would be written after the cancel, into the turn being aborted (#9273).
+                if (r.Cancelled || !Stuck(r) || steering) { responding.Release(); continue; }
                 // holdPrompts keeps any next prompt back until the cancel is written, even if the turn's own idle ends it first.
                 // cancelling too, so urgent mail is not steered into the turn being aborted (#8353 HIAhr).
                 (r.Cancelled, r.Seen, session, holdPrompts, cancelling) = (true, Clock(), sessionId!, holdPrompts + 1, r.Id);
