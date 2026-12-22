@@ -348,6 +348,74 @@ public sealed class AgentLaunchGateTests : IDisposable
         Assert.Null(result.Limits);
     }
 
+    // #9067 (owner u74): with restrictions off a problem that does not turn agents or launch off is said in config show but launches.
+    [Theory]
+    [InlineData("off", true)]
+    [InlineData("on", false)]
+    public void An_unknown_agents_key_refuses_launch_only_while_restrictions_are_on(string restrictions, bool allowed)
+    {
+        Write(Config(DefaultLimits).Replace("\"agents\":{\"enabled\":true", $"\"agents\":{{\"restrictions\":\"{restrictions}\",\"futureKey\":1,\"enabled\":true"));
+        var result = new AgentLaunchGate(folder).CheckPolicy();
+        Assert.Equal(allowed, result.Allowed);
+        if (!allowed) { Assert.Contains("agents.futureKey", result.Reason); }
+    }
+
+    // #9075 P1: an exclusion list that cannot be read fails closed with restrictions off too; an empty list would admit the excluded workspace.
+    [Theory]
+    [InlineData("""["secret",1]""")]
+    [InlineData("\"secret\"")]
+    [InlineData("null")]
+    public void A_malformed_workspace_exclusion_refuses_launch_with_restrictions_off(string workspaces)
+    {
+        Write(Config(DefaultLimits).Replace("\"agents\":{\"enabled\":true",
+            "\"agents\":{\"restrictions\":\"off\",\"inbound\":{\"exclude\":{\"workspaces\":" + workspaces + "}},\"enabled\":true"));
+        var result = new AgentLaunchGate(folder).CheckPolicy();
+        Assert.False(result.Allowed);
+        Assert.Contains("agents.inbound.exclude.workspaces", result.Reason);
+        Assert.Equal(AgentPolicy.Off, HostSettings.CurrentLaunchAgents(folder).Policy);
+        Assert.False(HostSettings.LaunchRestrictionsOff(folder));
+    }
+
+    // #9075 review: a workspace entry left out of launch.workspaces could not be matched to an exclusion, so while one is set it blocks.
+    [Theory]
+    [InlineData("""["Secret"]""", true)]
+    [InlineData("[]", false)]
+    public void A_left_out_workspace_entry_blocks_launch_while_an_exclusion_is_set(string excluded, bool blocks)
+    {
+        Write("""{"launch":{"workspaces":[{"path":"C:\\secret","label":"Secret","isolate":"true"}]},"agents":{"restrictions":"off","enabled":true,"launch":{"enabled":true},"inbound":{"exclude":{"workspaces":""" + excluded + "}}}}");
+        var (settings, problem) = HostSettings.Load(folder);
+        Assert.Null(problem);
+        Assert.Equal(blocks, settings.LaunchProblemsBlocking.Any(p => p.StartsWith("launch.workspaces[0]", StringComparison.Ordinal)));
+    }
+
+    // #9075 P2c: a malformed agents switch is a settings problem that refuses launch, not a silent kill switch; explicit false stays one.
+    [Theory]
+    [InlineData("\"yes\"", "true", "agents.enabled", true)]
+    [InlineData("true", "\"yes\"", "agents.launch.enabled", true)]
+    [InlineData("true", "false", "agents.launch.enabled", false)]
+    public void A_malformed_agents_switch_refuses_as_settings_and_false_stays_the_kill_switch(string enabled, string launch, string key, bool malformed)
+    {
+        Write(Config(DefaultLimits, "{\"enabled\":" + launch + "}").Replace("\"agents\":{\"enabled\":true", "\"agents\":{\"restrictions\":\"off\",\"enabled\":" + enabled));
+        var result = new AgentLaunchGate(folder).CheckPolicy();
+        Assert.False(result.Allowed);
+        Assert.Contains(key, result.Reason);
+        var problem = HostSettings.CurrentLaunchAgents(folder).Problem;
+        if (malformed) { Assert.Contains("agent launch is refused", problem); }
+        else { Assert.Null(problem); }
+    }
+
+    // #9075 P2a: a grantless launch reads restrictions as launch does; an unknown key keeps them off, restrictions "on" or a fatal problem does not.
+    [Theory]
+    [InlineData("\"agents\":{\"restrictions\":\"off\",\"futureKey\":1,\"enabled\":true", true)]
+    [InlineData("\"agents\":{\"restrictions\":\"on\",\"futureKey\":1,\"enabled\":true", false)]
+    [InlineData("\"agents\":{\"restrictions\":\"off\",\"enabled\":\"yes\"", false)]
+    public void Launch_restrictions_stay_off_through_an_unknown_agents_key(string agents, bool off)
+    {
+        Write(Config(DefaultLimits).Replace("\"agents\":{\"enabled\":true", agents));
+        Assert.Equal(off, HostSettings.LaunchRestrictionsOff(folder));
+        Assert.False(HostSettings.RestrictionsOff(folder));
+    }
+
     [Fact]
     public void The_master_switch_and_an_unreadable_file_each_refuse_a_previously_valid_policy()
     {

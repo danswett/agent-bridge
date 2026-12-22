@@ -78,7 +78,8 @@ public sealed partial class AgentLiteDeliveryTests
         public SessionDrivers? Drivers;
         public bool Watch, KeepArm;
         public string? Transcript;
-        public SessionFiles? Files(string id) => Transcript is null ? null : new SessionFiles(Agent, Transcript, null);
+        public Exception? FilesThrows;
+        public SessionFiles? Files(string id) => FilesThrows is { } e ? throw e : Transcript is null ? null : new SessionFiles(Agent, Transcript, null);
         BusyQueueStore? busyStore;
         public BusyQueueStore Store => busyStore ??= new(Clock);
         public Fixture(string? folder = null, AgentBridge.Transport.P256KeyPair? key = null, bool processKnown = true)
