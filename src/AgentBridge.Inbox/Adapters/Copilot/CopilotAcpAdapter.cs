@@ -56,6 +56,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public InboxPromptBody? Prompt = prompt;
         // The caller's withdrawal while held; released (never waited on, as its callback takes the gate) once the op leaves the FIFO.
         public CancellationTokenRegistration Withdrawal;
+        // #8288 row 2: its first token is one of the session's listed slash commands. It goes only as its own session/prompt once the
+        // session is idle, never as steering (a steer always skips it) and never counted as urgent mail a steer could take.
+        public bool Command;
         // Marked: the keeper's written mark was taken before a steer, so its prompt fallback is not asked again. Steered: injected into a turn.
         public bool Marked, Steered;
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -121,8 +124,21 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public (string Turn, DateTimeOffset Since, int Held)? Running { get { lock (gate) { return current is { } t ? (t.Id, since, held.Count)
         : runtime is { } r ? (r.Id, r.Since, held.Count) : null; } } }
     // The same, with how many held prompts are urgent: what the keeper reports to its host (KeeperTurnReport).
-    public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, since, held.Count, held.Count(o => o.Urgent), RuntimeEpoch)
-        : runtime is { } r ? new(r.Id, r.Since, held.Count, held.Count(o => o.Urgent), RuntimeEpoch) : null; } } }
+    public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, since, held.Count, held.Count(o => o.Urgent && !o.Command), RuntimeEpoch)
+        : runtime is { } r ? new(r.Id, r.Since, held.Count, held.Count(o => o.Urgent && !o.Command), RuntimeEpoch) : null; } } }
+    // #8288 row 2: the session's commands[], the slash command names (no '/') from the agent's latest available_commands_update, each
+    // update replacing the last ("commands" event when it changes). Empty until the agent lists any.
+    IReadOnlyList<string> commands = [];
+    public IReadOnlyList<string> Commands { get { lock (gate) { return commands; } } }
+    // Whether text's first token is a listed slash command ("/compact now"): such a message is never steered (SteerAsync, Op.Command).
+    public bool IsCommand(string text)
+    {
+        var token = text.AsSpan().TrimStart();
+        if (token is not ['/', ..]) { return false; }
+        var end = token.IndexOfAny(" \t\r\n");
+        var name = (end < 0 ? token[1..] : token[1..end]).ToString();
+        lock (gate) { return commands.Contains(name, StringComparer.Ordinal); }
+    }
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public bool CanLoadSession { get; private set; }
     // promptCapabilities.image from initialize: whether an attached image may go inline rather than as a link to its staged copy.
@@ -202,8 +218,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 catch (Exception e) when (e is not OutOfMemoryException) { failure = $"acp:load-failed: {e.GetType().Name}: {e.Message}"; }
                 if (failure is null) { await ConfigureAsync(resume, loaded); }
             }
-            // A failed load leaves no session, so the runtime is never reported up.
-            lock (gate) { if (failure is null) { sessionId = resume; Emit("negotiated", null, null); } else { resumeFailure = failure; } }
+            // A failed load leaves no session, so the runtime is never reported up, and no commands the replay listed are kept.
+            lock (gate) { if (failure is null) { sessionId = resume; Emit("negotiated", null, null); } else { resumeFailure = failure; commands = []; } }
             return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
         }
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
@@ -288,6 +304,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         var body = f.ContentType != InboxPrompt.ContentType ? new InboxPromptBody(Encoding.UTF8.GetString(f.Payload.Span), [])
             : InboxPrompt.Decode(f.Payload.Span);
         if (body is null) { return Done(Outcome.Unsupported, "unsupported:prompt-body"); }
+        var command = IsCommand(body.Text);
         Op op;
         lock (gate)
         {
@@ -298,7 +315,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
             // A person's (the owner's) mail is never limited (steering contract V2-5) and does not use up an agent's minute.
             ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, body)
-            { Urgent = f.Class == MessageClass.Urgent, Person = envelope.Origin.Kind == OriginKind.Person, HeldAt = clock.GetTimestamp(), Cancel = ct };
+            { Urgent = f.Class == MessageClass.Urgent, Person = envelope.Origin.Kind == OriginKind.Person, HeldAt = clock.GetTimestamp(), Cancel = ct, Command = command };
             if (op.Urgent && Steerable(op) && CanSteer(out var running) && Due(op) <= TimeSpan.Zero)
             {
                 Steer(op, running);
@@ -414,7 +431,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
-    public Task<AdapterResult> SteerAsync(Envelope envelope, CancellationToken ct) => Done(Outcome.Unsupported, Capabilities.Unsupported(Cap.Steer));
+    // #8288 row 2: a listed slash command is never steered into a running turn; it waits (SendAsync) and goes as the next turn's prompt.
+    public Task<AdapterResult> SteerAsync(Envelope envelope, CancellationToken ct) =>
+        envelope.Fields.ContentType != InboxPrompt.ContentType && IsCommand(Encoding.UTF8.GetString(envelope.Fields.Payload.Span))
+            ? Done(Outcome.Unsupported, "acp:command-next-turn") : Done(Outcome.Unsupported, Capabilities.Unsupported(Cap.Steer));
     // Urgent mail during a running turn: _session/steering adds it to that turn without cancelling it (a background agent keeps running, a
     // foreground tool is moved to the background). "injected" is provider admission on that turn. The CLI never echoes steered text, so no turn
     // content is correlated to it: it stays provider-admitted, never claimed ingested or processed (§ Copilot steer), and reads steer-settled
@@ -802,6 +822,15 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             {
                 if (of == (sessionId ?? configuring)) { config = options.Clone(); updates++; return; }
                 if (sessionId is null && configuring is null) { pendingConfig = (of, options.Clone()); return; }
+            }
+            // A load replays the session's commands before sessionId is set, so the session being loaded counts too.
+            if (method == "session/update" && Text(p, "sessionId") is { } listing && listing == (sessionId ?? (resumeFailure is null ? resume : null))
+                && Text(update, "sessionUpdate") == "available_commands_update")
+            {
+                IReadOnlyList<string> now = update.TryGetProperty("availableCommands", out var listed) && listed.ValueKind == JsonValueKind.Array
+                    ? [.. listed.EnumerateArray().Select(c => Text(c, "name")?.TrimStart('/')).OfType<string>().Where(n => n.Length > 0).Distinct().Take(capacity)] : [];
+                if (!now.SequenceEqual(commands)) { commands = now; Emit("commands", null, null); }
+                return;
             }
             if (method == "session/update" && Text(p, "sessionId") == sessionId && Text(update, "sessionUpdate") is "tool_call" or "tool_call_update"
                 && Text(update, "toolCallId") is { } tool && Live is { } toolTurn)
