@@ -1726,6 +1726,9 @@ public sealed class LaunchPieceTests : IDisposable
     [InlineData("""{"agents":{"copilot":{"account":{"source":"login","name":"x"}}}}""", "account")]
     [InlineData("""{"agents":{"copilot":{"account":{"source":"env"}}}}""", "account")]
     [InlineData("""{"agents":{"copilot":{"account":"work"}}}""", "account")]
+    // Copilot review (#7183): a name is read as written, never trimmed into a different one.
+    [InlineData("""{"tokens":[{"name":" work ","agent":"copilot"}]}""", "launch.tokens[0].name")]
+    [InlineData("""{"agents":{"copilot":{"account":{"source":"token","name":" work "}}}}""", "account")]
     public void A_token_list_or_account_that_is_not_exactly_names_turns_launching_off_and_says_where(string json, string where)
     {
         var (config, problems) = Config(json);
