@@ -50,6 +50,7 @@ public static class ReviewReadCommands
         var profile = values.GetValueOrDefault("--profile") ?? "default";
         if (values.GetValueOrDefault("--repo") is not { } repo || values.GetValueOrDefault("--head") is not { } head
             || !int.TryParse(values.GetValueOrDefault("--pr"), NumberStyles.None, CultureInfo.InvariantCulture, out var pr) || pr < 1
+            || !Fleet.ReviewRecordReader.RepoPattern().IsMatch(repo) || !Fleet.ReviewRecordReader.HeadPattern().IsMatch(head)
             || !Identity.IsValidProfile(profile)) { return null; }
         return new(repo, pr, head, profile);
     }

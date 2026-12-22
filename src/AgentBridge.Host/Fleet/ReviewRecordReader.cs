@@ -65,7 +65,7 @@ public sealed partial class ReviewRecordReader
     static string? Text(JsonElement e, string name) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
     [GeneratedRegex(@"\A[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\z", RegexOptions.CultureInvariant)]
-    private static partial Regex RepoPattern();
+    internal static partial Regex RepoPattern();
     [GeneratedRegex(@"\A[0-9a-f]{40}\z", RegexOptions.CultureInvariant)]
-    private static partial Regex HeadPattern();
+    internal static partial Regex HeadPattern();
 }

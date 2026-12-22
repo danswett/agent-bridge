@@ -115,6 +115,9 @@ public sealed class ReviewRecordReaderTests : IDisposable
         Assert.Null(ReviewReadCommands.Parse(["review", "read", "--repo", "o/r", "--pr", "0", "--head", Head]));
         Assert.Null(ReviewReadCommands.Parse(["review", "read", "--repo", "o/r", "--head", Head]));
         Assert.Null(ReviewReadCommands.Parse(["review", "read", "--repo", "o/r", "--pr", "5", "--head", Head, "--pr", "6"]));
+        Assert.Null(ReviewReadCommands.Parse(["review", "read", "--repo", "o", "--pr", "5", "--head", Head]));
+        Assert.Null(ReviewReadCommands.Parse(["review", "read", "--repo", "o/r", "--pr", "5", "--head", Head.ToUpperInvariant()]));
+        Assert.Null(ReviewReadCommands.Parse(["review", "read", "--repo", "o/r", "--pr", "5", "--head", "abc"]));
     }
 
     // Through the real pipe (whose JSON drops nulls): records are exit 0, an error code is exit 1, and the hello comes first.
