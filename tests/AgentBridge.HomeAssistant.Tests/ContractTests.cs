@@ -34,6 +34,20 @@ public class ContractTests
         Assert.True(JsonNode.DeepEquals(observation, status["transcript_observation"]));
     }
 
+    // #8439 part 4: a headless session's keeper release on its row, and the words for one older than its host's, waiting to be refreshed.
+    [Fact]
+    public void A_keepers_release_and_its_wait_for_idle_are_on_the_status_row()
+    {
+        var session = FakeSessions.Copilot(SessionId);
+        Assert.False(HaPayloads.StatusAttributes(session, "Fixture", Machine, DateTimeOffset.UtcNow).ContainsKey("keeper_release"));
+
+        var older = HaPayloads.StatusAttributes(session with { Keeper = new("1.0.0", true) }, "Fixture", Machine, DateTimeOffset.UtcNow);
+        Assert.Equal(("1.0.0", "older release, waiting for idle"), (older["keeper_release"]?.GetValue<string>(), older["keeper_refresh"]?.GetValue<string>()));
+        var unknown = HaPayloads.StatusAttributes(session with { Keeper = new(null, false) }, "Fixture", Machine, DateTimeOffset.UtcNow);
+        Assert.Equal("unknown", unknown["keeper_release"]?.GetValue<string>());
+        Assert.False(unknown.ContainsKey("keeper_refresh"));
+    }
+
     [Fact]
     public void Machine_slugs_are_derived_as_agent_ha_bridge_derives_them()
     {

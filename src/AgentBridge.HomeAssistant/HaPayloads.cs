@@ -142,6 +142,12 @@ public static class HaPayloads
         if (s.Activity.Background is { Shells: > 0 } sh) { a["background_shells"] = sh.Shells; }
         if (s.Activity.Compactions is > 0 and var c) { a["compactions"] = c; }
         if (Attention(s.Attention) is { } attention) { a["attention"] = attention; }
+        // #8439 part 4: a headless session's keeper release (validated at registration), and why an older one is still running.
+        if (s.Keeper is { } keeper)
+        {
+            a["keeper_release"] = keeper.Release ?? "unknown";
+            if (keeper.WaitingForIdle) { a["keeper_refresh"] = "older release, waiting for idle"; }
+        }
         return a;
     }
 

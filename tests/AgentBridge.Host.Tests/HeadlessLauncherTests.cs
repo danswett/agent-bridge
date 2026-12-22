@@ -546,6 +546,33 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(key, Store()!.LaunchOf(session));
     }
 
+    // Q2 on #8626: an update's given-back bulk resume and a refresh can both resume one suspended key. The second steps aside: exactly one
+    // keeper is spawned, and the row, its nonce and its spawn settings are left to the first, which loads the session.
+    [Fact]
+    public async Task A_second_resume_of_a_key_already_resuming_steps_aside_and_spawns_nothing()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<string>();
+        var headless = Open();
+        headless.ResumeFailed = (s, _) => failed.Add(s);
+        var before = spawned.Count;
+
+        var first = headless.ResumeAsync(Start(key), session, CancellationToken.None);
+        var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
+        Assert.NotNull(await headless.ResumeAsync(Start(key), session, CancellationToken.None));
+
+        Assert.Equal(before + 1, spawned.Count);
+        Assert.Empty(failed);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, nonce, Keeper));
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Null(await first);
+        Assert.Equal(key, Store()!.LaunchOf(session));
+    }
+
     // A resumed keeper that ends without loading its session (the CLI could not load it): the row is marked resume-failed, never loaded
     // again, its spawn settings dropped, and the host raises the session's error.
     [Fact]
@@ -881,6 +908,198 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.NotNull(await headless.SuspendForUpdateAsync());
     }
 
+    // Q6 on #8622: an end that throws leaves the session suspended no longer; it is resumed once its keeper has exited, as one that was sent.
+    [Fact]
+    public async Task A_refresh_whose_end_throws_still_resumes_its_session()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var key = (await Named(headless)).Key;
+        headless.Channels.Registered(key, new KeeperChannelsTests.Chan { Fails = new InvalidOperationException("send") }, "1.0.0");
+        var resumed = new List<Guid>();
+
+        Assert.Equal(key, await headless.RefreshAsync("1.0.1", (k, _) => { resumed.Add(k); return Task.CompletedTask; }, CancellationToken.None));
+        Assert.Equal([key], resumed);
+    }
+
+    // Q6 on #8622: the refresh does not hold the update's gate while its keeper exits; a later tick resumes it, and none other starts meanwhile.
+    [Fact]
+    public async Task A_refresh_waits_for_its_keeper_across_ticks_without_holding_the_gate()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var running = true;
+        var headless = Open(alive: _ => Volatile.Read(ref running));
+        var (first, second) = ((await Named(headless)).Key, (await Named(headless)).Key);
+        var (firstChannel, secondChannel) = (new KeeperChannelsTests.Chan(), new KeeperChannelsTests.Chan());
+        headless.Channels.Registered(first, firstChannel, "1.0.0");
+        headless.Channels.Registered(second, secondChannel, "1.0.0");
+        var resumed = new List<Guid>();
+        Task<Guid?> Tick() => headless.RefreshAsync("1.0.1", (k, _) => { resumed.Add(k); return Task.CompletedTask; }, CancellationToken.None);
+
+        var refresh = Tick();
+        Assert.True(refresh.IsCompleted);
+        var refreshed = await refresh;
+        Assert.Null(await Tick());
+        Assert.Empty(resumed);
+        Assert.Equal(1, firstChannel.Sent.Count + secondChannel.Sent.Count);
+        var ended = firstChannel.Sent.Count == 1 ? first : second;
+        Assert.Null(refreshed);
+        Assert.NotNull(await headless.SuspendForUpdateAsync());
+        Volatile.Write(ref running, false);
+        // Copilot on #8626: the update's suspension took the pending refresh over, so no tick resumes it under a stopping host.
+        Assert.Null(await Tick());
+        Assert.Empty(resumed);
+    }
+
+    // #8638 (1): a resume that keeps throwing is tried ResumeTries times, one per tick, then logged once and left for the next host start;
+    // the refresh is free again and does not try it a further time.
+    [Fact]
+    public async Task A_refresh_whose_resume_keeps_failing_gives_up_after_its_tries()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var lines = new List<string>();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Add)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        var key = (await Named(headless)).Key;
+        headless.Channels.Registered(key, new KeeperChannelsTests.Chan(), "1.0.0");
+        var tries = 0;
+        Task<Guid?> Tick() => headless.RefreshAsync("1.0.1", (_, _) => { tries++; throw new IOException("resume"); }, CancellationToken.None);
+
+        for (var i = 1; i < headless.ResumeTries; i++) { await Assert.ThrowsAsync<IOException>(Tick); }
+        Assert.Null(await Tick());
+        Assert.Null(await Tick());
+        Assert.Equal(headless.ResumeTries, tries);
+        Assert.Single(lines, l => l.Contains($"launch {key:D}: its session could not be resumed", StringComparison.Ordinal));
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.NotNull(await headless.SuspendForUpdateAsync());
+    }
+
+    // #8638 (2): a keeper with no process identity is waited for by its channel: the session resumes only once that channel has closed.
+    [Fact]
+    public async Task A_refresh_of_a_keeper_without_an_identity_waits_for_its_channel_to_close()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open(alive: _ => true);
+        var key = Guid.NewGuid();
+        var launching = headless.LaunchAsync(Start(key), CancellationToken.None);
+        var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
+        Assert.Null(headless.Launch()!.Register(key, nonce, "legacy"));
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, "legacy", session));
+        headless.Committed(key, session);
+        await launching;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel, "1.0.0");
+        var resumed = new List<Guid>();
+        Task<Guid?> Tick() => headless.RefreshAsync("1.0.1", (k, _) => { resumed.Add(k); return Task.CompletedTask; }, CancellationToken.None);
+
+        Assert.Null(await Tick());
+        Assert.Null(await Tick());
+        Assert.Equal(["keeper.end"], channel.Sent);
+        Assert.Empty(resumed);
+        channel.Closing.SetResult();
+        Assert.Equal(key, await Tick());
+        Assert.Equal([key], resumed);
+    }
+
+    // #8439 part 4: each connected keeper's release as its session's row shows it; a refresh tick returns the sessions whose keeper changed.
+    [Fact]
+    public async Task A_keepers_release_and_wait_for_idle_are_shown_by_session_and_changes_are_returned()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (older, current) = ((await Named(headless)).Key, (await Named(headless)).Key);
+        var (olderSession, currentSession) = (Store()!.Launch(older)!.Session!, Store()!.Launch(current)!.Session!);
+        var olderChannel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(older, olderChannel, "1.0.0");
+        headless.Channels.Registered(current, new KeeperChannelsTests.Chan(), "1.0.1");
+
+        Assert.Equal(new[] { olderSession, currentSession }.Order(), headless.KeepersChanged("1.0.1").Order());
+        Assert.Equal(new SessionKeeper("1.0.0", true), headless.KeeperOf(olderSession));
+        Assert.Equal(new SessionKeeper("1.0.1", false), headless.KeeperOf(currentSession));
+        Assert.Empty(headless.KeepersChanged("1.0.1"));
+        olderChannel.Closing.SetResult();
+        Assert.Equal([olderSession], headless.KeepersChanged("1.0.1"));
+        Assert.Null(headless.KeeperOf(olderSession));
+    }
+
+    // Copilot on #8626: a keeper suspended and asked to end stays connected until it exits; its row keeps its release meanwhile.
+    [Fact]
+    public async Task A_suspended_keeper_still_connected_keeps_its_release_shown()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var older = (await Named(headless)).Key;
+        var session = Store()!.Launch(older)!.Session!;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(older, channel, "1.0.0");
+        Assert.Equal([session], headless.KeepersChanged("1.0.1"));
+
+        Assert.True((await headless.SuspendForUpdateAsync())!.Complete);
+        Assert.True(Store()!.Launch(older)!.Suspended);
+        Assert.Empty(headless.KeepersChanged("1.0.1"));
+        Assert.Equal(new SessionKeeper("1.0.0", true), headless.KeeperOf(session));
+        channel.Closing.SetResult();
+        Assert.Equal([session], headless.KeepersChanged("1.0.1"));
+    }
+
+    // Q2 GPT on #8626: an update's suspension taken while a refresh still waits for its keeper names that keeper among those to end, so its
+    // stop given back (complete, or abandoned because a keeper was not reached) resumes the refreshed session only once its keeper has exited.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_update_given_back_waits_for_a_pending_refreshs_keeper_before_resuming(bool abandoned)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var running = true;
+        var headless = Open(alive: _ => Volatile.Read(ref running));
+        var refreshing = (await Named(headless)).Key;
+        headless.Channels.Registered(refreshing, new KeeperChannelsTests.Chan(), "1.0.0");
+        Assert.Null(await headless.RefreshAsync("1.0.1", (_, _) => Task.CompletedTask, CancellationToken.None));
+        Assert.True(Store()!.Launch(refreshing)!.Suspended);
+        if (abandoned) { headless.Channels.Registered((await Named(headless)).Key, new KeeperChannelsTests.Chan { Fails = new IOException("pipe broken") }, "1.0.1"); }
+
+        var suspension = (await headless.SuspendForUpdateAsync())!;
+        Assert.Equal(!abandoned, suspension.Complete);
+        Assert.Equal(abandoned ? 2 : 1, suspension.Ended.Count);
+        var given = headless.KeepersEndedAsync(suspension.Ended, CancellationToken.None);
+        await Task.Delay(100);
+        Assert.False(given.IsCompleted);
+        Volatile.Write(ref running, false);
+        await given;
+        var resumed = new List<Guid>();
+        Assert.Null(await headless.RefreshAsync("1.0.1", (k, _) => { resumed.Add(k); return Task.CompletedTask; }, CancellationToken.None));
+        Assert.Empty(resumed);
+    }
+
+    // #8697 thread: a pending refresh of a keeper with no process identity has no process to wait for, so an update is not taken while its
+    // channel is open (the given-back bulk resume would start its session beside the old keeper); it is taken once that channel has closed.
+    [Fact]
+    public async Task An_update_waits_while_a_pending_refreshs_keeper_without_an_identity_is_connected()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open(alive: _ => true);
+        var key = Guid.NewGuid();
+        var launching = headless.LaunchAsync(Start(key), CancellationToken.None);
+        var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
+        Assert.Null(headless.Launch()!.Register(key, nonce, "legacy"));
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, "legacy", session));
+        headless.Committed(key, session);
+        await launching;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel, "1.0.0");
+        Assert.Null(await headless.RefreshAsync("1.0.1", (_, _) => Task.CompletedTask, CancellationToken.None));
+        Assert.True(Store()!.Launch(key)!.Suspended);
+
+        Assert.Null(await headless.SuspendForUpdateAsync());
+        channel.Closing.SetResult();
+        var suspension = (await headless.SuspendForUpdateAsync())!;
+        Assert.True(suspension.Complete);
+        Assert.Empty(suspension.Ended);
+    }
+
     // Ha3GQ: a keeper whose spawn settings were never kept could not be resumed, so a refresh leaves it running rather than ending it.
     [Fact]
     public async Task A_refresh_leaves_a_keeper_whose_spawn_settings_were_not_kept()
@@ -924,6 +1143,39 @@ public sealed class HeadlessLauncherTests : IDisposable
         }, CancellationToken.None));
         Assert.False(endable);
         Assert.True(gate.TryClaim(session, person));
+    }
+
+    // Ha3Ek with #8626's later-tick resume: the claim is held on every tick the refreshed keeper takes to exit and released once the
+    // session resumes; an update that takes the pending refresh over releases it too.
+    [Fact]
+    public async Task A_refresh_holds_the_sessions_claim_across_ticks_until_it_resumes_or_an_update_takes_it()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var running = true;
+        var gate = new DeliveryGate();
+        var headless = Open(alive: _ => Volatile.Read(ref running), gate: gate);
+        var (key, session, _) = await Named(headless);
+        headless.Channels.Registered(key, new KeeperChannelsTests.Chan(), "1.0.0");
+        var person = Guid.NewGuid();
+        Task<Guid?> Tick() => headless.RefreshAsync("1.0.1", (_, _) => Task.CompletedTask, CancellationToken.None);
+
+        Assert.Null(await Tick());
+        Assert.False(gate.TryClaim(session, person));
+        Assert.Null(await Tick());
+        Assert.False(gate.TryClaim(session, person));
+        Volatile.Write(ref running, false);
+        Assert.Equal(key, await Tick());
+        Assert.True(gate.TryClaim(session, person));
+        gate.Release(session, person);
+        headless.Channels.Registered(key, new KeeperChannelsTests.Chan(), "1.0.1");
+
+        Volatile.Write(ref running, true);
+        var (other, otherSession, _) = await Named(headless);
+        headless.Channels.Registered(other, new KeeperChannelsTests.Chan(), "1.0.0");
+        Assert.Null(await Tick());
+        Assert.False(gate.TryClaim(otherSession, person));
+        Assert.NotNull(await headless.SuspendForUpdateAsync());
+        Assert.True(gate.TryClaim(otherSession, person));
     }
 
     // Q2 (#8622): a person's end that came first asked the keeper to end under the claim and let it go; the keeper, still connected while it
@@ -990,16 +1242,20 @@ public sealed class HeadlessLauncherTests : IDisposable
     // #9368: a refresh that throws while ending (here cancelled while its keeper is still up) gives up its ownership, so the suspended launch
     // is resumed as any other rather than held until the host restarts.
     [Fact]
-    public async Task A_refresh_that_throws_while_ending_leaves_its_launch_to_the_next_resume()
+    public async Task A_cancelled_resume_of_an_ended_keeper_leaves_its_launch_to_the_next_resume()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var headless = Open(alive: _ => true);
+        var headless = Open(alive: _ => false);
         var key = (await Named(headless)).Key;
         headless.Channels.Registered(key, new KeeperChannelsTests.Chan(), "1.0.0");
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => headless.RefreshAsync("1.0.1", (_, _) => throw new InvalidOperationException("resumed"), new CancellationToken(true)));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => headless.RefreshAsync("1.0.1", (_, ct) => throw new OperationCanceledException(ct), new CancellationToken(true)));
         Assert.True(Store()!.Launch(key)!.Suspended);
         Assert.Contains(headless.Suspended(), s => s.Key == key);
+        // 7HfKJS: the cancelled resume gave the launch up, so no later tick resumes it behind a bulk resume's back.
+        var resumed = 0;
+        Assert.Null(await headless.RefreshAsync("1.0.1", (_, _) => { resumed++; return Task.CompletedTask; }, CancellationToken.None));
+        Assert.Equal(0, resumed);
     }
 
     // #9368: a refreshed keeper that never exits is not reported refreshed; the launch stays the refresh's until the next host start.

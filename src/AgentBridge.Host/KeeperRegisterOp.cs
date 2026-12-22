@@ -70,10 +70,20 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
     internal static string? PipeRelease(PipePeer? peer)
     {
         if (peer is not { ProcessId: > 0 } || peer.Ancestry.Processes is not [{ Image: { } image } self, ..] || self.Id != peer.ProcessId) { return null; }
-        // Only a fully qualified image: ProcessChain falls back to the bare name, which must never be read against this host's directory (#8649).
-        try { return Path.IsPathFullyQualified(image) && File.Exists(image) && System.Diagnostics.FileVersionInfo.GetVersionInfo(image).ProductVersion is { Length: > 0 } v ? v.Split('+')[0] : null; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
+        // Read once, with no existence check before it (the image can go between the two); any failure to read it is unknown. Only a fully
+        // qualified image: ProcessChain falls back to the bare name, which must never be read against this host's directory (#8649).
+        if (!Path.IsPathFullyQualified(image)) { return null; }
+        try
+        {
+            return ReleaseOf(System.Diagnostics.FileVersionInfo.GetVersionInfo(image).ProductVersion);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
     }
+
+    // 7HfyAp: build metadata is stripped only when the whole value is valid: a version, then at most one bounded [A-Za-z0-9.-] suffix after '+'.
+    internal static string? ReleaseOf(string? productVersion) =>
+        productVersion?.Split('+') is [var release, .. var build] && (build is [] || build is [{ Length: > 0 and <= 64 } b] && b.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-'))
+            && AgentBridge.Protocol.MachineHealth.IsVersion(release) ? release : null;
 
     static string Served => $"this host serves keeper versions {MinAccepted} to {Version}";
 
