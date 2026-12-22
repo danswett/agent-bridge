@@ -447,13 +447,16 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     }
 
     // The launches an app update suspended, each with its spawn settings; one whose settings were not kept is given up here.
-    public IReadOnlyList<HeadlessSuspended> Suspended()
+    public IReadOnlyList<HeadlessSuspended> Suspended() => SuspendedWhere(key => !refreshOwned.ContainsKey(key));
+    public HeadlessSuspended? Refreshed(Guid key) => SuspendedWhere(k => k == key).FirstOrDefault();
+
+    IReadOnlyList<HeadlessSuspended> SuspendedWhere(Func<Guid, bool> take)
     {
         if (Existing() is not { } current) { return []; }
         var found = new List<HeadlessSuspended>();
         foreach (var (key, session) in current.SuspendedLaunches())
         {
-            if (holding.ContainsKey(key)) { continue; }
+            if (holding.ContainsKey(key) || !take(key)) { continue; }
             if (ReadSpawn(key, session) is { } kept) { found.Add(kept); } else { GiveUpResume(key, session, "its spawn settings were not kept"); }
         }
         return found;
@@ -539,7 +542,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // update waits for it (Chief, Dec 15: no turn is interrupted). A keeper not connected now is not suspended, and the update waits for it.
     // The end is sent before the stop is accepted (the host's stop closes the pipes). A keeper it does not reach stays suspended (its link
     // broken, it reconnects, is refused stale-nonce and exits) and the stop is refused (Complete false): all of them are then resumed as after
-    // an abandoned stop. Null if busy.
+    // an abandoned stop. Busy throws TurnsBusyException naming the turn (#9039); null if the keepers could not be suspended.
     public async Task<KeeperSuspension?> SuspendForUpdateAsync(TurnHold? held = null, CancellationToken ct = default)
     {
         if (!suspending.Wait(0)) { held?.Dispose(); log("not stopping for the update yet: a headless keeper is being refreshed"); return null; }
@@ -549,14 +552,19 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             // Q2 GPT on #8626: a refresh still waiting for its keeper (its row suspended, so not among these) is waited for too when the stop
             // is given back; otherwise the bulk resume would start its session while the old keeper still holds the drain.
             KeeperProcess[] refreshing = ending is { Process: { } p } ? [p] : [];
-            if (Existing() is not { } current) { return new(refreshing, true); }
+            if (Existing() is not { } current) { return Took(new(refreshing, true)); }
             var keepers = Connected(current);
             IReadOnlyList<Guid> suspended;
             if (held is null)
             {
-                if (keepers.Count == 0) { return new(refreshing, true); }
+                if (keepers.Count == 0) { return Took(new(refreshing, true)); }
                 var (busy, all) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
-                if (busy is not null) { log($"not stopping for the update yet: headless session {busy[..Math.Min(8, busy.Length)]} is in a turn"); return null; }
+                if (busy is not null)
+                {
+                    var why = $"headless session {busy[..Math.Min(8, busy.Length)]} is in a turn";
+                    log($"not stopping for the update yet: {why}");
+                    throw new TurnsBusyException(1, why);
+                }
                 suspended = all;
             }
             else
@@ -570,13 +578,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 {
                     log($"not stopping for the update yet: {busy.Count} headless session(s) began a turn while it waited");
                     GiveBack(current, holds);
-                    return null;
+                    throw new TurnsBusyException(busy.Count,
+                        $"{busy.Count} headless session{(busy.Count == 1 ? "" : "s")} began a turn while the update waited", resumed: true);
                 }
                 foreach (var h in holds) { keepers[h.Request] = h.Keeper; }
                 suspended = [.. holds.Select(h => h.Request)];
                 foreach (var h in holds) { holding.TryRemove(h.Request, out _); }
                 holds = [];
-                if (suspended.Count == 0) { return new(refreshing, true); }
+                if (suspended.Count == 0) { return Took(new(refreshing, true)); }
             }
             using var bound = new CancellationTokenSource(EndSend);
             var sent = await Task.WhenAll(suspended.Select(request => Channels.EndAsync(request, bound.Token)
@@ -585,15 +594,24 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             var ended = suspended.Select(request => Process(keepers[request])).OfType<KeeperProcess>().Concat(refreshing).ToList();
             log(missed == 0 ? $"suspended {ended.Count} headless keeper(s) for the update; the new host resumes their sessions"
                 : $"not stopping for the update yet: {missed} suspended headless keeper(s) could not be asked to end; all are resumed once they have exited");
-            return new(ended, missed == 0);
+            return Took(new(ended, missed == 0));
         }
-        catch (Exception e) when (e is not OutOfMemoryException)
+        catch (Exception e) when (e is not OutOfMemoryException and not TurnsBusyException)
         {
             if (holds.Count > 0 && Existing() is { } current) { GiveBack(current, holds); }
             log($"not stopping for the update yet: headless keepers could not be suspended ({e.GetType().Name})");
             return null;
         }
         finally { suspending.Release(); }
+
+        // Copilot on #8626: the update now owns the pending refresh's keeper (it is among those ended), so no later tick resumes it under a
+        // stopping host; a stop given back resumes it with the other suspended sessions once its keeper has exited, so Suspended lists it again.
+        KeeperSuspension Took(KeeperSuspension suspension)
+        {
+            if (ending is { } taken) { refreshOwned.TryRemove(taken.Request, out _); }
+            ending = null;
+            return suspension;
+        }
     }
 
     // #8439 part 2: taken by an update's suspension and by a refresh, held only while either sends its end or resumes, never while a keeper exits.
@@ -601,6 +619,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // Older keepers seen in a turn, from when; one past NeverIdleAfter is reported once (reported), never ended (#8600 open).
     readonly ConcurrentDictionary<Guid, DateTimeOffset> notIdle = new();
     readonly ConcurrentDictionary<Guid, byte> reported = new();
+    // Launches a refresh suspended; Suspended leaves them out until their own keeper exited and the refresh resumed them (or the host restarts).
+    readonly ConcurrentDictionary<Guid, byte> refreshOwned = new();
     public static readonly TimeSpan NeverIdleAfter = TimeSpan.FromMinutes(30);
     // The refresh whose keeper was asked to end and has not yet exited: later ticks resume it once it has, and start no other meanwhile.
     // Suspension replaced its nonce, so it cannot be undone; the session resumes once the keeper is gone, here or at the next host start.
@@ -626,6 +646,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 if (store.Launch(request) is not { Registered: true, Keeper: { } keeper, Session: { } session }) { continue; }
                 if (Channels.TurnOf(session, now) is null)
                 {
+                    // Owned by this refresh before it is suspended: a bulk resume (the ending keeper's LinkLost) never starts it too.
+                    refreshOwned[request] = 0;
                     var (busy, suspended) = store.SuspendAll([(request, keeper)]);
                     if (busy is null && suspended.Count == 1)
                     {
@@ -635,6 +657,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                         await AskToEndAsync(request, release);
                         return await ResumeEndedAsync(ending.Value);
                     }
+                    refreshOwned.TryRemove(request, out _);
                 }
                 var since = notIdle.GetOrAdd(request, now);
                 if (now - since >= NeverIdleAfter && reported.TryAdd(request, 0))
@@ -672,7 +695,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     return null;
                 }
                 log($"[keeper-release] launch {e.Request:D}: its keeper on release {e.Release} ended between turns; resuming it on {current}");
-                await resume(e.Request, ct);
+                try { await resume(e.Request, ct); } finally { refreshOwned.TryRemove(e.Request, out _); }
                 ending = null;
                 return e.Request;
             }
@@ -701,7 +724,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             var newlyDeaf = false;
             foreach (var request in Channels.Connected())
             {
-                if (store.Launch(request) is not { Registered: true, Session: { } session }) { continue; }
+                // Copilot on #8626: a keeper suspended and asked to end is still shown until it disconnects.
+                if (store.Launch(request) is not { Session: { } session } row || !(row.Registered || row.Suspended)) { continue; }
                 // Silence counts only from when the turn opened; a failed transcript read keeps what was shown.
                 var seen = Channels.TurnOf(session, at) is { } turn && at - turn.Turn.Since >= DeafAfter ? observed?.Invoke(session) : null;
                 var wasDeaf = shownKeepers.TryGetValue(session, out var was) && was.Deaf;
@@ -859,7 +883,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 public sealed record KeeperSuspension(IReadOnlyList<KeeperProcess> Ended, bool Complete);
 
 // HeadlessLauncher.HoldTurnsAsync past its bound (#8864): how many headless sessions were still in a turn; every hold was given back.
-public sealed class TurnsBusyException(int busy, TimeSpan wait) : Exception(HostStopRequest.TurnsBusy(busy, wait))
+// SuspendForUpdateAsync (#9039): the turn that refused the stop, named, rather than the plain DeliveryBusy.
+public sealed class TurnsBusyException : Exception
 {
-    public int Busy => busy;
+    public TurnsBusyException(int busy, TimeSpan wait) : base(HostStopRequest.TurnsBusy(busy, wait)) { Busy = busy; }
+    public TurnsBusyException(int busy, string why, bool resumed = false) : base(HostStopRequest.TurnBusyNow(why, resumed)) { Busy = busy; }
+    public int Busy { get; }
 }

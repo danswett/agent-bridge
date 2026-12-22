@@ -208,6 +208,11 @@ public sealed class RoleSeatIngressTests
         Assert.Null(Error(await Send("host", Custody("custody-assign", subject: lane))));
         Assert.Null(Error(await Send("host", Custody("custody-release", revision: 1, subject: lane))));
 
+        // The seat read carries S.load: the seat's one assigned subject (the lane one was released); queued messages are not counted.
+        var load = (await Send("pwa", Message("seat-read", new { roleId = Seat }), device: "phone-1")).GetProperty("seat").GetProperty("load");
+        Assert.Equal(1, load.GetProperty("assignedSubjects").GetInt32());
+        Assert.False(load.TryGetProperty("queuedMessages", out _));
+
         var all = await Send("pwa", Message("custody-list"), device: "phone-1");
         var records = all.GetProperty("records").EnumerateArray().ToList();
         Assert.Equal(("custody-result", (string?)null), (all.GetProperty("t").GetString(), Error(all)));

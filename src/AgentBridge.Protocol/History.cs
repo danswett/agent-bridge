@@ -210,7 +210,7 @@ public static class HistoryBudget
         DropOldest((p, _) => p.Kind == HistoryPartKind.Reasoning);
         DropOldest((p, _) => p.Kind == HistoryPartKind.Response && p.Id != lastResponseId);
         DropOldest((p, _) => p.Kind == HistoryPartKind.Delegate);
-        Change(p => p.Question is not null, p => p with { Question = p.Question! with { Message = Limits.KeepStart(p.Question.Message, 2 * 1024)!, Truncated = true } });
+        Change(p => p.Question is not null, p => p with { Question = p.Question! with { Message = Limits.KeepStart(p.Question.Message, 2 * 1024)!, Input = null, Truncated = true } });
         Change(p => p.Question is { Fields.Count: > 0 }, p => p with { Question = p.Question! with { Fields = [], Truncated = true } });
         Change(p => p.Answer is not null, p => p with { Answer = null, Truncated = true });
         Change(p => p.Id == lastResponseId, p =>
