@@ -67,7 +67,9 @@ unacknowledged sessions: one checkpoint remains for each until an authoritative 
 The checkpoint is stored as the session's receipt 1 (its hash is the chain, plus a `Covered` count) and later receipts renumber
 from 2, so a build without checkpoints still loads the file and at most logs the folded prefix as inconsistent evidence.
 
-Remaining: Claude/Codex, count/last-turn metadata and served-transcript comparison ([#2144](https://github.com/danswett/agent-bridge/issues/2144) item 4).
+After each whole read of a Copilot transcript, the receipt pass also records how many replies had words and the newest one's record, which history serves as `replyCount` and `lastReply` ([v1-history](protocol/v1-history.md#replies), #9100); it keeps no text.
+
+Remaining: Claude/Codex and served-transcript comparison ([#2144](https://github.com/danswett/agent-bridge/issues/2144) item 4).
 
 ## Which agents
 
@@ -218,7 +220,10 @@ command", or as the footer's "Shell" label or "esc exit shell mode" hint. The re
   drawn as plain text, so the agent can print rows that look like the box and its footer;
   printed above the real box, or above a dialog in its place, they are not anchored there.
   An empty box must also show "/ commands" in the footer, which the CLI draws only while
-  the box is empty. While a turn runs, the footer's place holds the turn's own row (spinner,
+  the box is empty. Under that idle footer the CLI may draw a hint inside the empty box. One
+  line of text under a footer with "/ commands" and no "@ files" or "# issues" is read as
+  that hint, not a draft; the reply is typed over it and its Enter goes only once the box
+  reads back exactly the reply, and a stop types no `/exit` into such a box. While a turn runs, the footer's place holds the turn's own row (spinner,
   "esc interrupt" or another Esc hint, "ctrl+q enqueue"; `LMe`'s activity layout) instead,
   never with "/ commands". CLI 1.0.106 uses "ctrl+c interrupt" or "ctrl+c stop agents"
   when the box is empty (captured live and checked against its rendering code); the Esc

@@ -29,6 +29,14 @@ public sealed class InboxHost : IDisposable
     public const string Dispatching = "dispatching", PossibleEffect = "reconciling:host-restart";
     public const string Updating = "pending: host-updating", Overdue = "pending: host-updating-overdue", Held = "held: ";
     public const int MaxNoEffectRetries = 3;
+    // #8397: a prompt its dead keeper held unwritten is put back as queued with "resent:held-unwritten 1/1", once (MaxResends); after
+    // that it is held visibly, as an exhausted refusal is, so keepers that keep dying on it cannot loop. One whose write had begun shows
+    // "unknown:written-unconfirmed" and is never sent again.
+    public const string Resent = "resent:held-unwritten", Unconfirmed = "unknown:written-unconfirmed";
+    public const int MaxResends = 1;
+    // Steered mail (an urgent append injected into a running turn) stays provider-admitted for good, as the runtime never shows it ingested; once
+    // that turn has ended its receipt says so and is final (Receipt.IsTerminal): it holds no update or quota and is never asked about again.
+    public const string SteerSettled = Receipt.SteerSettled;
     public static readonly TimeSpan CancelWait = TimeSpan.FromSeconds(60);
 
     readonly InboxStore store;
@@ -227,11 +235,19 @@ public sealed class InboxHost : IDisposable
         AdapterResult q;
         try { q = await adapter.QueryOutcomeAsync(id, ct); }
         catch (Exception error) when (error is not OutOfMemoryException) { return false; }
-        var next = q is { Outcome: Outcome.Evidence, State: { } state } ? Forward(r, state)
-            : q.ProvenNoEffect && r.State is Queued or CancelRequested ? new Receipt(r.State) : null;
+        var next = q is { Outcome: Outcome.Evidence, State: ProviderAdmitted, Reason: SteerSettled }
+                && (r.State is ProviderAdmitted && !r.Reconciling || r.State is Queued && r.Reconciling) ? new Receipt(ProviderAdmitted, false, SteerSettled)
+            : q is { Outcome: Outcome.Evidence, State: { } state } ? Forward(r, state)
+            : q.ProvenNoEffect && r.State is Queued or CancelRequested ? q.Reason == Resent ? Again(id, r) : new Receipt(r.State)
+            : q is { Outcome: Outcome.Unknown, Reason: Unconfirmed } && r is { Reconciling: true } && r.Reason != Unconfirmed ? r with { Reason = Unconfirmed } : null;
         if (next is not null) { store.Transition(id, revision, next, q.ProvenNoEffect); }
         return true;
     }
+
+    // The count is the receipt's own history, so it survives every keeper and is not one of the three no-effect tries: a keeper's death is
+    // not the runtime refusing the prompt.
+    Receipt Again(Guid id, Receipt r) => store.Resends(id, Resent) is var done && done >= MaxResends
+        ? new(r.State, false, $"{Held}resent-exhausted: held-unwritten") : new(r.State, false, $"{Resent} {done + 1}/{MaxResends}");
 
     static Receipt? Forward(Receipt r, ReceiptState state)
     {
