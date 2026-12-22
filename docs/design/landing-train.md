@@ -102,11 +102,17 @@ One train runs at a time, in the merge step (`merge-step-v1`, environment `merge
    This fence is a read and then a write, not one atomic step: GitHub's merge call takes an expected head, not an
    expected base. So the train does not prevent main moving in that window; it narrows it and detects it. The merge
    step is the only automation that merges into main and runs one at a time (group `merge-step`), which leaves an
-   admin merge or a direct push by the owner as the only writer that can race it. Step 5 detects that, and main is
-   then tested by its own push run as today, so an untested tree is never accepted as tested. Closing the window
-   needs main moved by a fast-forward of the ref to the candidate's tip, which GitHub refuses unless main is still
-   the candidate's base; that is a ruleset change and a different record on each pull request, and is the owner's
-   choice (O6).
+   admin merge or a direct push by the owner as the only writer that can race it.
+
+   What that race does: a member can land on a main the candidate was not built on, so main then holds a
+   combination nothing tested. That is already on main when step 5 sees it. The train then stops and records no
+   checkpoint for the batch, and main's own push run tests that tree after the fact, exactly as it tests every
+   merge today. So with squash landing the train's claim is this and no more: a batch that lands with no outside
+   write in the window is the tree that was tested; one that was raced is found and is treated as an ordinary,
+   untested merge. It is not a guarantee that main never holds an untested tree. Only a fast-forward of main to the
+   candidate's tip gives that, because GitHub refuses it unless main is still the candidate's base; that is a
+   ruleset change and a different record on each pull request, and is the owner's choice (O6). T8 (main accepting
+   the candidate's run) depends on this: it may rely on the candidate only where step 5 found the trees equal.
 5. **Check.** After the last merge, main's tree must equal the candidate's. If it does, the `carry` job posts the
    checkpoint for the batch's last commit and the next train starts. If it does not (an admin merge raced it, or a
    landing stopped part way), main is left to its ordinary push run, exactly as today, and the train waits for that.
@@ -202,10 +208,13 @@ What stops when it is on:
   secret yet and the repository-level copy of the App key remains (#9097), and #8560 is unmerged.
 - O4: required checks on main do not change in any phase.
 - O5: #8759: hold it unmerged unless Route A is chosen.
-- O6 (optional, not needed for `on`): land a batch by fast-forwarding main to the tested candidate in place of one
-  squash per member. It is the only atomic form (section 4, step 4). It needs the automation App allowed to update
-  main without a pull request, and members would show as closed with a comment naming their commit, not as merged.
-  Recommendation: no for now; decide from what shadow mode counts as races.
+- O6: how much `on` must guarantee. With squash landing (the default here), an admin merge or the owner's direct push
+  in the window of one call can put an untested combination on main; it is found afterwards and tested by main's own
+  run, as every merge is today (section 4, step 4). To rule that out, land a batch by fast-forwarding main to the
+  tested candidate: the only atomic form. It needs the automation App allowed to update main without a pull request,
+  and members would show as closed with a comment naming their commit, not as merged. Recommendation: accept the
+  squash form for `on`, since it is never weaker than today, and decide on the fast-forward from the races shadow
+  mode counts. If the owner wants the guarantee before `on`, T5 waits for this decision.
 - For the Chief, not the owner: the variable `AB_LANDING_TRAIN_LOGIN` (#9377) names the train's bot login. It must be
   the automation App's bot, never a person's login.
 
