@@ -55,8 +55,14 @@ const refuseStopped = () => { throw Object.assign(new Error('stopped'), { code: 
 const inFlight = new Map();
 const stopping = new Map();
 // Accounts whose first create may have committed a key this device holds the only copy of: every stop
-// keeps that key until a later start shows it is recoverable.
+// keeps that key until a later start shows it is recoverable. The hold is also kept in the shared floor
+// store, so a stop from another tab or after a reload keeps it too (#8193 review).
 const holds = new Set();
+const held = async (floors) => (await floors.get())?.hold === true;
+const hold = (floors, account, on) => exclusive(floors, account, async () => {
+  const { hold: was, ...s } = (await floors.get()) ?? {};
+  if (!!was !== on) { await floors.put(on ? { ...s, hold: true } : s); }
+});
 function tracked(account, op) {
   const all = inFlight.get(account) ?? new Set();
   const settled = Promise.resolve(op).catch(() => {});
@@ -89,8 +95,8 @@ export async function orderSealer({ key, account, deviceId, floors, now = Date.n
   let lastSealed = null;
   const state = async () => {
     const s = await floors.get();
-    const stop = s?.stop ?? 0;
-    return s?.epoch === key.epoch ? { epoch: key.epoch, next: s.next, seen: { ...s.seen }, stop } : { epoch: key.epoch, next: s?.next ?? '1', seen: {}, stop };
+    const stop = s?.stop ?? 0, hold = s?.hold === true;
+    return s?.epoch === key.epoch ? { epoch: key.epoch, next: s.next, seen: { ...s.seen }, stop, hold } : { epoch: key.epoch, next: s?.next ?? '1', seen: {}, stop, hold };
   };
   const live = (s) => { if (generation(account) !== fence || s.stop !== mark) { refuseStopped(); } };
   const counters = (s) => new Map(Object.entries(s.seen).map(([w, c]) => [w, BigInt(c)]));
@@ -99,7 +105,7 @@ export async function orderSealer({ key, account, deviceId, floors, now = Date.n
     const now = await state();
     const seen = { ...now.seen };
     for (const [w, c] of Object.entries(s.seen)) { seen[w] = highest(seen[w], c); }
-    await floors.put({ epoch: key.epoch, next: highest(now.next, s.next), seen, ...(now.stop ? { stop: now.stop } : {}) });
+    await floors.put({ epoch: key.epoch, next: highest(now.next, s.next), seen, ...(now.stop ? { stop: now.stop } : {}), ...(now.hold ? { hold: true } : {}) });
   };
   return Object.freeze({
     async seal(text) {
@@ -203,10 +209,11 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
     got = await keyring().pull();
   } catch { failed = true; }
   try {
-    if (bootstrap || holds.has(account)) {
+    if (bootstrap || holds.has(account) || await held(floors).catch(() => false)) {
       const r = await reconcile().catch(() => ({ got: null, safe: false }));
       if (r.got) { got = r.got; failed = false; }
       if (r.safe) { holds.delete(account); } else { holds.add(account); }
+      await hold(floors, account, !r.safe).catch(() => {});
     }
   } finally { booted(); bootstrap = null; }
   if (failed) { return await overtaken().catch(() => true) ? stopped : { state: 'unavailable', reason: 'keyring', sync: null }; }
@@ -246,13 +253,14 @@ export function stopOrderRoam({ account, kept, floors }) {
   const run = (async () => {
     await prior;
     await Promise.all(inFlight.get(account) ?? []);
-    // A first create that may have committed with no wrap to show for it keeps its key; the stop still
-    // marks the store, so every window's work is fenced, and reports that it kept the key.
-    const keep = holds.has(account);
+    // A first create that may have committed with no wrap to show for it keeps its key, whichever context
+    // stops; the stop still marks the store, so every window's work is fenced, and reports that it kept the key.
+    let keep = holds.has(account);
     await exclusive(floors, account, async () => {
-      if (!keep) { await kept.delete(); }
       const s = await floors.get();
-      await floors.put({ ...(s?.next ? { next: s.next } : {}), stop: (s?.stop ?? 0) + 1 });
+      keep ||= s?.hold === true;
+      if (!keep) { await kept.delete(); }
+      await floors.put({ ...(s?.next ? { next: s.next } : {}), ...(keep ? { hold: true } : {}), stop: (s?.stop ?? 0) + 1 });
     }, { lockless: true });
     if (keep) { throw Object.assign(new Error('kept'), { code: 'kept' }); }
   })();
