@@ -113,6 +113,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public DateTimeOffset Since { get; } = since;
         public DateTimeOffset Seen = since;
         public bool Cancelled;
+        // When its cancel began waiting behind an answer or steer still being written (#8353): the second bound runs from here.
+        public DateTimeOffset? Pending;
         public readonly List<Op> Steered = [];
         // Its session/cancel write, abandoned at the second bound; Released: that write's responding and holdPrompts were given back.
         public readonly CancellationTokenSource Write = new();
@@ -847,27 +849,37 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             {
                 if (runtime != r) { return; }
                 if (!Stuck(r)) { continue; }
-                abandon = r.Cancelled;
-                if (abandon) { Settle(EndRuntimeUnderGate(r, true)); } // no idle followed the cancel: closed, so mail moves on
+                if (!r.Cancelled && r.Pending is null) { r.Pending = Clock(); _ = CancelWhenFreeAsync(r); continue; }
+                abandon = r.Cancelled || Clock() - r.Pending >= StuckRuntimeTurn;
+                if (!abandon) { continue; }
+                Settle(EndRuntimeUnderGate(r, true)); // no idle followed the cancel, or it never got to start: closed, so mail moves on
             }
-            // A cancel still waiting on the transport is abandoned, so it is never written later into the successor's turn, and mail is
-            // released now rather than when the stalled write gives up (#8353).
-            if (abandon) { r.Write.Cancel(); ReleaseCancel(r); return; }
-            // After any answer still being written, as CancelAsync does, and decided again under it: the turn may have ended meanwhile and
-            // mail moved on, and session/cancel is session-scoped, so a stale one would abort the successor's turn.
-            await responding.WaitAsync();
-            string session;
-            lock (gate)
-            {
-                if (runtime != r) { responding.Release(); return; }
-                // Not while a steer is out: one paused at its mark would be written after the cancel, into the turn being aborted (#9273).
-                if (r.Cancelled || !Stuck(r) || steering) { responding.Release(); continue; }
-                // holdPrompts keeps any next prompt back until the cancel is written, even if the turn's own idle ends it first.
-                // cancelling too, so urgent mail is not steered into the turn being aborted (#8353 HIAhr).
-                (r.Cancelled, r.Seen, session, holdPrompts, cancelling) = (true, Clock(), sessionId!, holdPrompts + 1, r.Id);
-            }
-            _ = CancelRuntimeAsync(r, session); // not awaited: a stalled write must not hold off the second bound
+            // A cancel still waiting on the transport, or still waiting to start, is abandoned, so it is never written later into the
+            // successor's turn, and mail is released now rather than when the stalled write gives up (#8353).
+            r.Write.Cancel();
+            if (r.Cancelled) { ReleaseCancel(r); }
+            return;
         }
+    }
+    // After any answer still being written, as CancelAsync does, and decided again under it: the turn may have ended meanwhile and mail
+    // moved on, and session/cancel is session-scoped, so a stale one would abort the successor's turn. Apart from the watch, so a stalled
+    // write ahead of it cannot hold off the second bound (#8353).
+    async Task CancelWhenFreeAsync(RuntimeTurn r)
+    {
+        try { await responding.WaitAsync(r.Write.Token); }
+        catch (OperationCanceledException) { return; } // the second bound closed the turn first; nothing is held
+        string session;
+        lock (gate)
+        {
+            r.Pending = null; // the watch may try again, with a fresh bound
+            if (runtime != r) { responding.Release(); return; }
+            // Not while a steer is out: one paused at its mark would be written after the cancel, into the turn being aborted (#9273).
+            if (!Stuck(r) || steering) { responding.Release(); return; }
+            // holdPrompts keeps any next prompt back until the cancel is written, even if the turn's own idle ends it first.
+            // cancelling too, so urgent mail is not steered into the turn being aborted (#8353 HIAhr).
+            (r.Cancelled, r.Seen, session, holdPrompts, cancelling) = (true, Clock(), sessionId!, holdPrompts + 1, r.Id);
+        }
+        await CancelRuntimeAsync(r, session);
     }
     // Under gate: no session/update for the stuck bound, and no open question (a turn waiting on a person is not stuck).
     bool Stuck(RuntimeTurn r)
