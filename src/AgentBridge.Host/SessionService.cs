@@ -509,7 +509,7 @@ public sealed class SessionService
             case ThumbnailProtocol.Op when source.ServesHistory && Thumbnails is not null:
                 return await ThumbnailAsync(data);
             case QuestionProtocol.Op when answers?.Available == true:
-                return WholeQuestion(data);
+                return WholeQuestion(data, Person());
             default:
                 return null;
         }
@@ -538,13 +538,15 @@ public sealed class SessionService
     }
 
     // session.question (#1010): the question as the host holds it, before the listing's budget cut it.
-    QuestionResult WholeQuestion(JsonElement data)
+    // Another reader gets it without Input ([Sensitive]), as session.get sends it, digest included.
+    QuestionResult WholeQuestion(JsonElement data, bool person)
     {
         if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("session.question needs a session id and a question id"); }
         var request = data.Deserialize<QuestionRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.question needs a session id and a question id");
         if (QuestionProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
         if (source.GetUnbudgeted(request.Id)?.Question is not { } whole || whole.Id != request.Question) { return new() { Outcome = QuestionProtocol.NotAsking }; }
         if (whole.Truncated == true) { return new() { Outcome = QuestionProtocol.Cut }; }
+        if (!person && whole.Input is not null) { whole = whole with { Input = null }; }
         var result = new QuestionResult { Question = whole, Digest = QuestionProtocol.Digest(whole) };
         var bytes = JsonSerializer.SerializeToUtf8Bytes(result, ProtocolJson.Options).Length;
         return bytes <= QuestionProtocol.MaxBytes ? result : new() { Outcome = QuestionProtocol.TooLarge, Bytes = bytes, MaxBytes = QuestionProtocol.MaxBytes };
