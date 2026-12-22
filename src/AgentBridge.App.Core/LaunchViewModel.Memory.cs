@@ -28,6 +28,7 @@ public sealed partial class LaunchViewModel
     public string ModelNote => gone.GetValueOrDefault(nameof(Model), "");
     public string EffortNote => gone.GetValueOrDefault(nameof(Effort), "");
     public string ContextNote => gone.GetValueOrDefault(nameof(Context), "");
+    public string PermissionsNote => gone.GetValueOrDefault(nameof(Permissions), "");
 
     LaunchMemory? Memory(Machine? m) => m is null ? null : Prefs?.Invoke().LaunchChoices?.GetValueOrDefault(m.Key);
 
@@ -52,6 +53,8 @@ public sealed partial class LaunchViewModel
         workspace = Seed(nameof(Workspace), mem?.Workspace);
         permissions = PermissionChoices.FirstOrDefault(p => p.Value == mem?.Permissions);
         permissionsSet = permissions is not null;
+        // The app offers a fixed pair: a remembered value outside it (an older or newer app's) is named here and Allow all is used.
+        if (mem?.Permissions is { } was && permissions is null) { gone[nameof(Permissions)] = $"{was} is no longer offered on {Name}. Using the default."; }
     }
 
     // Another agent shown: that agent's remembered values on this machine, else its defaults.
