@@ -178,11 +178,32 @@ keying unkeyed rows of that list in drawn order (or re-keying it when keys disag
 and ended-session drops stay local. `write` only stages the merged record, and `applyBatch` folds
 it in and redraws: registered rows take their register's order in the slots they hold, and
 unregistered rows stay put. A move made while a record is staged wins the list it moves in.
+`staged` says a record still waits to draw, so an engine made after a reconnect or reload
+releases it too.
 
 A remote change never moves a row under the pointer, during a drag, or with a row menu open, and
 never while a row is grabbed (#1209). It applies as one batch when the pointer leaves the list or on
 refresh, with `shift` motion; instant with reduced motion. Focus stays on its row. Nothing is
 announced.
+
+S6p wires this into the PWA (`pwa/js/order-roam-wire.js`). Settings has one switch, "Sync order,
+pins and groups across your devices", off until switched on; read state does not roam yet, so the
+label leaves it out. While on, the PWA pulls on connect and every 30 s while visible, and pushes
+1 s after the person's own edit (a roamed record never echoes back as a push). A pulled record is
+released only when the list reports itself quiet (`SessionListView.quiet`/`onQuiet`). The second
+line shows the §6 wording, and a relay that names no account is "Not fully synced". Turning the
+switch off or signing out forgets that account's key and floors on this device, offline too: the
+relay account a local account last connected as is kept until it signs out.
+
+The order (rows, pins, groups, memberships and any staged record) and the switch are kept per
+account on a device, so another account signing in here starts from its own, empty if it has
+none, and never draws or uploads the first account's; that account finds its own again when it
+signs back in. The order kept before this, under no account, is adopted once by the first account
+to sign in here and the unscoped copy removed, so no second account can take it; roaming stays off
+per account until that person turns it on. The residual risk is the rare device where an older
+build mixed two accounts' sessions in that order: it can roam only once that person opts in. While
+on, each 30 s pull also runs a keyring pass, so a holder wraps the key to a device that asked
+since, and a start turned off or signed out midway makes no further relay or storage step.
 
 ## 8. Read state (visible behaviour)
 

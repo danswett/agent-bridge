@@ -157,17 +157,19 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
   };
   const store = fenced(kept, ['get', 'put', 'delete'], account, began, true, open);
   const stopped = { state: 'unavailable', reason: 'stopped', sync: null };
+  const keyring = new Keyring({ records: relay, identity, account, store });
   let got;
   try {
     mark = await marked(floors);
-    got = await new Keyring({ records: relay, identity, account, store }).pull();
+    got = await keyring.pull();
   } catch { return await overtaken().catch(() => true) ? stopped : { state: 'unavailable', reason: 'keyring', sync: null }; }
   finally { booted(); bootstrap = null; }
   if (await overtaken()) { return stopped; }
   if (got.state !== 'ready') { return { state: got.state, reason: got.reason ?? null, sync: null }; }
   const sealer = await orderSealer({ key: got.key, account, deviceId: identity.deviceId, floors, fence: began, mark });
   if (await overtaken()) { return stopped; }
-  return { state: 'ready', reason: null, sync: createOrderSync({ transport: orderTransport(relay), sealer, order, clock }) };
+  // serve(): another keyring pass, which wraps the key to devices that asked since.
+  return { state: 'ready', reason: null, sync: createOrderSync({ transport: orderTransport(relay), sealer, order, clock }), serve: () => keyring.pull() };
 }
 
 // Turning roaming off forgets this device's key and floors but its counter reservation, so off and

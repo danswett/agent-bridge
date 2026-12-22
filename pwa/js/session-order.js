@@ -77,19 +77,29 @@ export class SessionOrder {
   #state;
   #usable = true;
   #pinListeners = new Set();
+  #changeListeners = new Set();
   #told;
   #ended = [];
   // What the last arrange() showed, by group: moves are among the rows on screen, not among
   // rows remembered for sessions that aren't shown.
   #shown = { pinned: [], sessions: [], pending: new Set() };
 
-  constructor({ storage = globalThis.localStorage, now = () => Date.now() } = {}) {
+  // account: whose order this is. Each account keeps its own (session-order-roaming.md §7), so
+  // another account signed in here never draws or roams it. The order kept before that, under
+  // the bare key, is adopted once by the first account to sign in, then removed.
+  constructor({ storage = globalThis.localStorage, now = () => Date.now(), account = null } = {}) {
     this.storage = storage;
     this.now = now;
+    this.account = account || null;
+    this.key = this.account ? `account:${JSON.stringify(this.account)}:${KEY}` : KEY;
     let raw = null;
     try {
       if (!storage) { throw new Error('no storage'); }
-      raw = storage.getItem(KEY);
+      raw = storage.getItem(this.key);
+      if (raw === null && this.key !== KEY && (raw = storage.getItem(KEY)) !== null) {
+        storage.setItem(this.key, raw);
+        storage.removeItem(KEY);
+      }
     } catch { this.#usable = false; }
     this.#state = read(raw);
     this.#told = JSON.stringify(this.#state.pinned);
@@ -113,6 +123,10 @@ export class SessionOrder {
   get pinnedKeys() { return [...this.#state.pinned]; }
 
   onPinsChange(fn) { this.#pinListeners.add(fn); return () => this.#pinListeners.delete(fn); }
+
+  // A listener for this device's own edits (order roaming pushes them); a merged record
+  // written or drawn by syncStore() is not one. Returns what removes the listener.
+  onChange(fn) { this.#changeListeners.add(fn); return () => this.#changeListeners.delete(fn); }
 
   get groups() {
     return Object.entries(this.#state.groupRecords.groups)
@@ -497,7 +511,7 @@ export class SessionOrder {
   // The order store order-sync.js reconciles (session-order-roaming.md §7). read() is this
   // device's registers, drawn and staged, as a canonical S2 record; write() stages a merged
   // record without changing the list; applyBatch() draws it. Registers only grow by merge, so
-  // a local edit made while a record is staged survives the batch.
+  // a local edit made while a record is staged survives the batch. staged() says one waits to draw.
   syncStore({ nowDay = () => Math.floor(this.now() / 86400000) } = {}) {
     const s = this.#state;
     const kept = () => { if (!this.#usable) { throw new OrderRecordError('unavailable'); } };
@@ -515,9 +529,10 @@ export class SessionOrder {
       write: (text) => {
         kept();
         s.staged = mergeOrder(s.staged, toMergeForm(parseOrder(text)));
-        this.#save();
+        this.#save(false);
         kept();
       },
+      staged: () => s.staged !== null,
       applyBatch: (text) => {
         kept();
         const remote = toMergeForm(parseOrder(text));
@@ -535,7 +550,7 @@ export class SessionOrder {
         s.order = lists.order.filter(shown);
         const live = (id) => s.groupRecords.groups[id] && !s.groupRecords.groups[id].tombstone;
         s.collapsedGroups = s.collapsedGroups.filter(live);
-        this.#save();
+        this.#save(false);
       },
     });
   }
@@ -549,11 +564,16 @@ export class SessionOrder {
     }
   }
 
-  #save() {
+  #save(own = true) {
     this.#tellPins();
+    if (own) {
+      for (const fn of this.#changeListeners) {
+        try { fn(); } catch (e) { console.error(e); }
+      }
+    }
     if (!this.#usable) { return; }
     try {
-      this.storage.setItem(KEY, JSON.stringify(this.#state));
+      this.storage.setItem(this.key, JSON.stringify(this.#state));
     } catch {
       // Full or blocked: an order that can't be kept would be lost at the next reload, so the
       // list says Most recent rather than pretend.

@@ -58,6 +58,9 @@ export class SessionListView {
   #recentTimer = null;
   #scrollTimer = null;
   #recentHolds = new Set();
+  #dragging = false;
+  // Called when the list goes quiet again; roamed order waits for that (session-order-roaming.md §6).
+  onQuiet = null;
   #recentFocus = null;
   #recentListeners = new AbortController();
   #needsSeen = new Set();
@@ -559,6 +562,7 @@ export class SessionListView {
       const was = this.#recentHolds.has(key);
       if (on) { this.#recentHolds.add(key); } else { this.#recentHolds.delete(key); }
       if (was !== on && this.order.sort === 'recent') { this.schedule(); }
+      if (was && !on) { this.#quieted(); }
     };
     c.addEventListener('pointerenter', (e) => { if (e.pointerType !== 'touch') { hold('pointer', true); } }, { signal });
     c.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'touch') { hold('pointer', false); } }, { signal });
@@ -894,6 +898,7 @@ export class SessionListView {
     e.preventDefault();
     const el = card.element;
     el.classList.add('dragging');
+    this.#dragging = true;
     let drop = null;
     const mark = (next) => {
       if (drop?.el === next?.el && drop?.after === next?.after) { return; }
@@ -924,6 +929,7 @@ export class SessionListView {
       document.removeEventListener('pointercancel', cancel);
       document.removeEventListener('keydown', esc, true);
       el.classList.remove('dragging');
+      this.#dragging = false;
       const target = drop;
       mark(null);
       if (commit && target?.into) { this.#setGroup(card, target.el.dataset.group); return; }
@@ -931,6 +937,7 @@ export class SessionListView {
         this.#moved(el, () => this.render());
         this.#say('Moved');
       }
+      this.#quieted();
     };
     const up = (ev) => { if (ev.pointerId === e.pointerId) { finish(true); } };
     const cancel = (ev) => { if (ev.pointerId === e.pointerId) { finish(false); } };
@@ -986,9 +993,14 @@ export class SessionListView {
     this.#moved(card.element, () => this.#draw());
     card.handle.focus({ preventScroll: true });
     const where = this.#where(card);
-    if (!where) { return; }
-    this.#say(drop ? `Dropped ${titleOf(card)} at ${where.text} in ${where.group}.` : `Move cancelled. ${titleOf(card)} is back at ${where.text}.`);
+    if (where) { this.#say(drop ? `Dropped ${titleOf(card)} at ${where.text} in ${where.group}.` : `Move cancelled. ${titleOf(card)} is back at ${where.text}.`); }
+    this.#quieted();
   }
+
+  // No pointer or touch on the list, no drag or grab, no row menu open: rows may move.
+  get quiet() { return this.#recentHolds.size === 0 && !this.#dragging && !this.#grab && !this.#menu.open; }
+
+  #quieted() { if (this.quiet) { try { this.onQuiet?.(); } catch (e) { console.error(e); } } }
 
   // Whether a machine takes answers may have changed: every question of its sessions (of every
   // session, without one) is drawn again, keeping what was typed.
