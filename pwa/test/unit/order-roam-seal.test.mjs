@@ -71,7 +71,7 @@ test('two devices of one person roam one sealed order record', async () => {
 
   await stopOrderRoam(b);
   assert.equal(await b.kept.get(), null);
-  assert.deepEqual(Object.keys(await b.floors.get()), ['next'], 'only the counter reservation stays');
+  assert.deepEqual(Object.keys(await b.floors.get()).filter((k) => k !== 'stop'), ['next'], 'only the counter reservation stays');
 });
 
 test('the sealer spends a counter per object and refuses an older object from a writer', async () => {
@@ -194,7 +194,7 @@ test('a stop during start leaves nothing kept and no ready engine (#9057)', asyn
   const [started] = await Promise.all([starting, stopping]);
   assert.notEqual(started.state, 'ready', 'a start that a stop overtook does not come up');
   assert.equal(await a.kept.get(), null);
-  assert.equal(await a.floors.get(), null);
+  assert.deepEqual(await a.floors.get(), { stop: 1 }, 'only the stop mark stays');
 });
 
 test('a sealer from before a stop writes no floors after it (#9057)', async () => {
@@ -205,7 +205,32 @@ test('a sealer from before a stop writes no floors after it (#9057)', async () =
   await stopOrderRoam({ account: ACCOUNT, kept, floors });
   await assert.rejects(sealer.seal(record()), { code: 'stopped' });
   await assert.rejects(sealer.open(body), { code: 'stopped' });
-  assert.deepEqual(await floors.get(), { next: '6' });
+  assert.deepEqual(await floors.get(), { next: '6', stop: 1 });
+});
+
+test('a stop in one window fences a sealer another window started (#8193 review)', async () => {
+  const other = await import('../../js/order-roam.js?ctx2');
+  const key = { epochKey: crypto.getRandomValues(new Uint8Array(32)), epoch: 'ab'.repeat(16) };
+  const shared = memory();
+  const sealer = await other.orderSealer({ key, account: ACCOUNT, deviceId: 'cd'.repeat(16), floors: shared, now: () => 5 });
+  const body = await sealer.seal(record());
+  await stopOrderRoam({ account: ACCOUNT, kept: memory(), floors: { ...shared } });
+  await assert.rejects(sealer.seal(record()), { code: 'stopped' });
+  await assert.rejects(sealer.open(body), { code: 'stopped' });
+  assert.deepEqual(Object.keys(await shared.get()).sort(), ['next', 'stop'], 'the other window wrote no floors after the stop');
+});
+
+test('a stop while a first create publishes its manifest leaves the key wrapped to this device (#8193 review)', async () => {
+  const records = relayRecords(), a = await device(records), published = gate(), put = records.put;
+  records.put = async (...args) => { if (args[0] === 'manifest') { published.reached(); await published.held; } return put(...args); };
+  const starting = a.start();
+  await published.arrived;
+  const stopping = stopOrderRoam(a);
+  published.open();
+  await Promise.all([starting, stopping]);
+  assert.equal(await a.kept.get(), null, 'the stop still forgets the key');
+  records.put = put;
+  assert.equal((await a.start()).state, 'ready', 'the next start reads the key through its own wrap');
 });
 
 test('a seal after no read names no predecessor, even after an uncommitted seal (#8193 review)', async () => {
@@ -243,16 +268,18 @@ test('a seal that a stop overtakes while it encrypts returns nothing (#8193 revi
 test('a stop through one floor handle fences and waits for a write through another (#8193 review)', async () => {
   const key = { epochKey: crypto.getRandomValues(new Uint8Array(32)), epoch: 'ab'.repeat(16) };
   const shared = memory(), g = gate();
+  let gated = false;
   const one = { get: () => shared.get(), put: (x) => shared.put(x), delete: () => shared.delete() };
-  const two = { get: async () => { g.reached(); await g.held; return shared.get(); }, put: (x) => shared.put(x), delete: () => shared.delete() };
+  const two = { get: async () => { if (gated) { g.reached(); await g.held; } return shared.get(); }, put: (x) => shared.put(x), delete: () => shared.delete() };
   const sealer = await orderSealer({ key, account: ACCOUNT, deviceId: 'cd'.repeat(16), floors: two, now: () => 5 });
+  gated = true;
   const sealing = sealer.seal(record());
   await g.arrived;
   const stopping = stopOrderRoam({ account: ACCOUNT, kept: memory(), floors: one });
   g.open();
   await assert.rejects(sealing, { code: 'stopped' });
   await stopping;
-  assert.deepEqual(Object.keys(await shared.get() ?? {}).filter((k) => k !== 'next'), [], 'no floors outlive the stop');
+  assert.deepEqual(Object.keys(await shared.get() ?? {}).filter((k) => k !== 'next' && k !== 'stop'), [], 'no floors outlive the stop');
   await assert.rejects(sealer.seal(record()), { code: 'stopped' });
 });
 

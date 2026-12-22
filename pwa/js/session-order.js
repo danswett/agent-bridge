@@ -237,7 +237,7 @@ export class SessionOrder {
   setGroup(key, id) {
     if (typeof key !== 'string' || !key) { throw new RangeError('A session key is required.'); }
     if (id !== null) { this.#requireGroup(id); }
-    if (this.groupFor(key) === id) { return; }
+    if (this.#isIn(key, id)) { return; }
     this.#writeGroup('membership', key, id);
     if (id === null) { delete this.#state.groupListed[key]; }
     else { this.#state.groupListed[key] = this.now(); }
@@ -408,8 +408,11 @@ export class SessionOrder {
     return true;
   }
 
+  // In the group both as drawn and as staged: a staged move would otherwise land over this placement.
+  #isIn(key, id) { return this.groupFor(key) === id && groupOf(this.#all(), key) === id; }
+
   #join(key, id) {
-    if (id === this.groupFor(key)) { return; }
+    if (this.#isIn(key, id)) { return; }
     this.#writeGroup('membership', key, id);
     if (id === null) { delete this.#state.groupListed[key]; } else { this.#state.groupListed[key] = this.now(); }
   }
@@ -533,7 +536,13 @@ export class SessionOrder {
       applyBatch: (text) => {
         kept();
         const remote = toMergeForm(parseOrder(text));
+        const before = s.groupRecords.membership;
         s.groupRecords = mergeOrder(mergeOrder(s.groupRecords, s.staged), remote);
+        // A membership another device wrote is kept from now, not from when the one it replaced was listed.
+        for (const [k, r] of Object.entries(s.groupRecords.membership)) {
+          if (before[k]?.counter === r.counter && before[k]?.deviceTag === r.deviceTag) { continue; }
+          if (this.groupFor(k) === null) { delete s.groupListed[k]; } else { s.groupListed[k] = this.now(); }
+        }
         s.staged = null;
         const lists = arrangeRows(s.groupRecords, { pinned: s.pinned, order: s.order });
         const shown = (k) => !s.endedRows.includes(k);

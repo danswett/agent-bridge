@@ -48,31 +48,36 @@ function exclusive(floors, account, fn, { lockless = false } = {}) {
 }
 // Each stop bumps its account's generation, whatever handles it was given; work begun under an
 // older one does not persist. Kept-key operations a start began are tracked, so a stop drains them.
+// Other tabs share only the stores, so a stop also marks the floor store (stop) and sealers check it.
 const stops = new Map();
 const generation = (account) => stops.get(account) ?? 0;
 const refuseStopped = () => { throw Object.assign(new Error('stopped'), { code: 'stopped' }); };
 const inFlight = new Map();
-function fenced(target, names, account, began, track = false) {
+function tracked(account, op) {
+  const all = inFlight.get(account) ?? new Set();
+  const settled = Promise.resolve(op).catch(() => {});
+  inFlight.set(account, all.add(settled));
+  settled.then(() => all.delete(settled));
+}
+const marked = async (floors) => (await floors.get())?.stop ?? 0;
+function fenced(target, names, account, began, track = false, open = () => false) {
   return Object.fromEntries(names.map((name) => [name, (...args) => {
-    if (generation(account) !== began) { refuseStopped(); }
+    if (generation(account) !== began && !open()) { refuseStopped(); }
     const op = target[name](...args);
-    if (track) {
-      const all = inFlight.get(account) ?? new Set();
-      const settled = Promise.resolve(op).catch(() => {});
-      inFlight.set(account, all.add(settled));
-      settled.then(() => all.delete(settled));
-    }
+    if (track) { tracked(account, op); }
     return op;
   }]));
 }
 
 const highest = (a, b) => (b !== undefined && BigInt(b) > BigInt(a ?? '0') ? b : a);
 
-// floors: { get(), put(value) } keeping { next, seen } per account and epoch. next is this device's
-// spent counter reservation, kept across epochs and stops; seen holds only counters authenticated by
+// floors: { get(), put(value) } keeping { next, seen, stop } per account and epoch. next is this
+// device's spent counter reservation and stop its count of stops, both kept across epochs and stops;
+// seen holds only counters authenticated by
 // open, so an object whose put failed never fences the committed one, and an older object from any
 // writer is refused (order-records.md §2).
-export async function orderSealer({ key, account, deviceId, floors, now = Date.now, fence = generation(account) }) {
+export async function orderSealer({ key, account, deviceId, floors, now = Date.now, fence = generation(account), mark }) {
+  mark ??= await marked(floors);
   const recordKey = await deriveRecordKey(key.epochKey, { account, generation: P1.generation, epoch: key.epoch, ...RECORD });
   const context = { account, ...RECORD };
   const writer = unhex(deviceId);
@@ -80,21 +85,23 @@ export async function orderSealer({ key, account, deviceId, floors, now = Date.n
   let lastSealed = null;
   const state = async () => {
     const s = await floors.get();
-    return s?.epoch === key.epoch ? { epoch: key.epoch, next: s.next, seen: { ...s.seen } } : { epoch: key.epoch, next: s?.next ?? '1', seen: {} };
+    const stop = s?.stop ?? 0;
+    return s?.epoch === key.epoch ? { epoch: key.epoch, next: s.next, seen: { ...s.seen }, stop } : { epoch: key.epoch, next: s?.next ?? '1', seen: {}, stop };
   };
+  const live = (s) => { if (generation(account) !== fence || s.stop !== mark) { refuseStopped(); } };
   const counters = (s) => new Map(Object.entries(s.seen).map(([w, c]) => [w, BigInt(c)]));
   // Floors only rise, whatever another writer of the store put in between.
   const raise = async (s) => {
     const now = await state();
     const seen = { ...now.seen };
     for (const [w, c] of Object.entries(s.seen)) { seen[w] = highest(seen[w], c); }
-    await floors.put({ epoch: key.epoch, next: highest(now.next, s.next), seen });
+    await floors.put({ epoch: key.epoch, next: highest(now.next, s.next), seen, ...(now.stop ? { stop: now.stop } : {}) });
   };
   return Object.freeze({
     async seal(text) {
       const fields = await exclusive(floors, account, async () => {
-        if (generation(account) !== fence) { refuseStopped(); }
         const s = await state();
+        live(s);
         // The clock keeps a device whose floors were cleared ahead of its own earlier objects.
         let counter = BigInt(s.next);
         for (const floor of [BigInt(s.seen[deviceId] ?? '0') + 1n, BigInt(Math.floor(now()))]) { if (floor > counter) { counter = floor; } }
@@ -106,13 +113,13 @@ export async function orderSealer({ key, account, deviceId, floors, now = Date.n
       // Its put may never commit, so only a read sets the next predecessor (order-records.md §2).
       const body = await seal(recordKey, { ...context, epochId, ...fields }, new TextEncoder().encode(text));
       // A stop while it encrypted wins: nothing sealed before it is published after it.
-      if (generation(account) !== fence) { refuseStopped(); }
+      if (generation(account) !== fence || await marked(floors) !== mark) { refuseStopped(); }
       return body;
     },
     async open(body) {
       const r = await exclusive(floors, account, async () => {
-        if (generation(account) !== fence) { refuseStopped(); }
         const s = await state();
+        live(s);
         const o = await open(recordKey, context, body, { counters: counters(s) });
         if (hex(o.epochId) !== key.epoch) { throw new Error('epoch'); }
         const w = hex(o.writer);
@@ -130,25 +137,44 @@ export async function orderSealer({ key, account, deviceId, floors, now = Date.n
 export async function startOrderRoam({ records, identity, account, kept, floors, order, clock }) {
   // A stop that overtook this start wins: its relay and kept-key steps are refused from then on,
   // so it neither comes up nor keeps anything, and it never deletes what a later start kept.
-  const began = generation(account), overtaken = () => generation(account) !== began;
-  const relay = fenced(records, ['get', 'put'], account, began);
-  const store = fenced(kept, ['get', 'put', 'delete'], account, began, true);
+  // A first create's manifest write may commit once sent, so that create keeps its key and writes its
+  // own wrap whatever a stop does, and the stop waits for it before forgetting the key.
+  const began = generation(account);
+  let mark, bootstrap = null, booted = () => {};
+  const overtaken = async () => generation(account) !== began || await marked(floors) !== mark;
+  const open = () => bootstrap !== null;
+  const fencedRecords = fenced(records, ['get', 'put'], account, began, false, open);
+  const relay = {
+    get: fencedRecords.get,
+    put: (kind, id, version, body) => {
+      const op = fencedRecords.put(kind, id, version, body);
+      if (kind !== 'manifest' || version !== 0 || bootstrap) { return op; }
+      bootstrap = new Promise((resolve) => { booted = resolve; });
+      tracked(account, bootstrap);
+      // Another device's manifest won: nothing of this create's committed, so nothing is owed.
+      return Promise.resolve(op).then((r) => { if (r?.error === 'conflict') { booted(); bootstrap = null; } return r; });
+    },
+  };
+  const store = fenced(kept, ['get', 'put', 'delete'], account, began, true, open);
   const stopped = { state: 'unavailable', reason: 'stopped', sync: null };
   const keyring = new Keyring({ records: relay, identity, account, store });
   let got;
   try {
+    mark = await marked(floors);
     got = await keyring.pull();
-  } catch { return overtaken() ? stopped : { state: 'unavailable', reason: 'keyring', sync: null }; }
-  if (overtaken()) { return stopped; }
+  } catch { return await overtaken().catch(() => true) ? stopped : { state: 'unavailable', reason: 'keyring', sync: null }; }
+  finally { booted(); bootstrap = null; }
+  if (await overtaken()) { return stopped; }
   if (got.state !== 'ready') { return { state: got.state, reason: got.reason ?? null, sync: null }; }
-  const sealer = await orderSealer({ key: got.key, account, deviceId: identity.deviceId, floors, fence: began });
-  if (overtaken()) { return stopped; }
+  const sealer = await orderSealer({ key: got.key, account, deviceId: identity.deviceId, floors, fence: began, mark });
+  if (await overtaken()) { return stopped; }
   // serve(): another keyring pass, which wraps the key to devices that asked since.
   return { state: 'ready', reason: null, sync: createOrderSync({ transport: orderTransport(relay), sealer, order, clock }), serve: () => keyring.pull() };
 }
 
 // Turning roaming off forgets this device's key and floors but its counter reservation, so off and
-// on never reuses a counter; the record stays for other devices.
+// on never reuses a counter; the record stays for other devices. It also bumps the stored stop mark,
+// which fences sealers other windows started.
 // It fences any start, engine or sealer of the account begun before it, through any handle. The
 // key goes after the kept-key writes those began, and floors clear under the floor-update lock.
 export async function stopOrderRoam({ account, kept, floors }) {
@@ -157,6 +183,6 @@ export async function stopOrderRoam({ account, kept, floors }) {
   await kept.delete();
   await exclusive(floors, account, async () => {
     const s = await floors.get();
-    await (s?.next ? floors.put({ next: s.next }) : floors.delete());
+    await floors.put({ ...(s?.next ? { next: s.next } : {}), stop: (s?.stop ?? 0) + 1 });
   }, { lockless: true });
 }
