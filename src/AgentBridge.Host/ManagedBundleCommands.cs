@@ -9,6 +9,9 @@ namespace AgentBridge.Host;
 
 internal static class ManagedBundleCommands
 {
+    public static CallerGuard Guard(Func<IReadOnlyList<AgentBridge.Local.KnownProcess>> known, Func<string?> processPath) =>
+        new(known, null, hostImage: processPath());
+
     sealed record Manifest(string Repository, string Commit, string InstallPath);
     sealed record Version(string Repository, string Commit, string Slot);
     sealed record Selection(Version Current, Version? Previous);

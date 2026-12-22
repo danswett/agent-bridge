@@ -122,7 +122,7 @@ if (command == "send") { return await SendCommands.RunAsync(arguments, Identity.
 if (command == "bundles")
 {
     if (arguments.ElementAtOrDefault(1) == "pin" && Refused("pin a managed bundle", stateOnly: true)) { return 4; }
-    var callers = new CallerGuard(() => KnownAgents.Running(new SystemProcessInspector()), null, hostImage: Environment.ProcessPath);
+    var callers = ManagedBundleCommands.Guard(() => KnownAgents.Running(new SystemProcessInspector()), () => Environment.ProcessPath);
     using var stop = new CancellationTokenSource();
     ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
     Console.CancelKeyPress += cancel;

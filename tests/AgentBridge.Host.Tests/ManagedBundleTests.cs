@@ -194,6 +194,17 @@ public sealed class ManagedBundleTests : IDisposable
         Assert.DoesNotContain("No bundle is installed", error.ToString());
     }
 
+    // #6112 Hp1J-: bundles pin needs a person present like every HostCli op; a scheduled task is nobody. Elsewhere there is no
+    // session to read and nothing changes.
+    [Fact]
+    public void The_command_line_guard_refuses_a_scheduled_task_on_Windows()
+    {
+        const string host = "/opt/agent-bridge/agent-bridge-host";
+        var guard = ManagedBundleCommands.Guard(() => [], () => host);
+        var caller = guard.Classify([new AgentBridge.Local.PeerProcess(Environment.ProcessId, null, host), new AgentBridge.Local.PeerProcess(25, null, @"C:\Windows\System32\taskhostw.exe")]);
+        Assert.Equal(OperatingSystem.IsWindows() ? CallerKind.Other : CallerKind.HostCli, caller.Kind);
+    }
+
     public void Dispose()
     {
         DurableFile.BeforeCommit.Value = null;
