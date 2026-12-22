@@ -24,6 +24,8 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
     public UpdateObserver.Identity? Self { get; init; }
     // Whether a requested helper provably runs (positive proof: same pid and exact start), before it is admitted.
     public Func<int, long, bool> HelperProvenRunning { get; init; } = UpdateObserver.Running;
+    // The halt gate for a requested release (AdmissionGates.Halt): null admits; otherwise why not. Unset refuses everything.
+    public Func<string, string?> Halt { get; init; } = _ => "halt-policy-unavailable";
 
     // HostsFor: how one switch's processes are asked, found and started (ObserverHosts); Alive: whether that exact
     // process may still run (unreadable is running); LauncherPassesSwitch: the recorded old launcher is a slot hostw the
@@ -123,7 +125,7 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
                 // (UpdateRequest). The request is consumed either way.
                 if (new UpdateRequest(root).Take() is { } request)
                 {
-                    found = UpdateRequest.Admit(root, held, request, HelperProvenRunning, time) is { } refused ? $"request-refused: {refused}" : "admitted";
+                    found = UpdateRequest.Admit(root, held, request, HelperProvenRunning, Halt, time) is { } refused ? $"request-refused: {refused}" : "admitted";
                 }
             }
             // The switch completed is the one reconciliation judged, read under the same hold, never the earlier look.
