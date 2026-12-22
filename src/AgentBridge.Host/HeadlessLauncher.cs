@@ -540,7 +540,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         var found = new List<HeadlessSuspended>();
         foreach (var (key, session) in current.SuspendedLaunches())
         {
-            if (holding.ContainsKey(key)) { continue; }
+            // #8257 review: an adopted row is suspended until its keeper registers; one a launch here still waits on is not recovery's.
+            if (holding.ContainsKey(key) || pending.ContainsKey(key)) { continue; }
             if (ReadSpawn(key, session) is { } kept) { found.Add(kept); } else { GiveUpResume(key, session, "its spawn settings were not kept"); }
         }
         return found;
@@ -582,7 +583,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         if (Launch() is not { } headless) { return Failed("no inbox store is open"); }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = session };
-        if (!pending.TryAdd(start.Key, waiting)) { return Failed("its launch is already starting"); }
+        // Another attempt owns the row (a resume waiting on its keeper): it is left as it is, never failed under a fresh nonce.
+        if (!pending.TryAdd(start.Key, waiting)) { return "its launch is already starting"; }
         var nonce = Guid.NewGuid();
         bool started;
         try { started = await headless.ResumeAsync(start.Key, nonce, ct); }
@@ -617,7 +619,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         string Failed(string why, Guid? at = null) { GiveUpResume(start.Key, session, why, at); return why; }
     }
 
-    public void GiveUpResume(Guid key, string session, string reason) => GiveUpResume(key, session, reason, null);
+    // A row a pending attempt owns (a resume waiting on its keeper) is not given up from outside it: that attempt marks its own failure.
+    public void GiveUpResume(Guid key, string session, string reason)
+    {
+        if (pending.ContainsKey(key)) { log($"launch {key.ToString("D")[..8]}: not given up, a launch here still waits on it ({reason})"); return; }
+        GiveUpResume(key, session, reason, null);
+    }
 
     // An app update's stop, deliveries already held: the keepers connected now are suspended, all or none (InboxStore.SuspendAll), and asked to
     // end, so the update can replace the files they run from; the new host resumes their sessions. False while a session is in a turn: the

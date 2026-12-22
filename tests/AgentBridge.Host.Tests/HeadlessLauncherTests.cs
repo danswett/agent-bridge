@@ -953,6 +953,27 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal((true, key), (Store()!.Launch(key)!.ResumeFailed, Store()!.LaunchOf(session)));
     }
 
+    // #8257 review: an adopted row is suspended until its keeper registers; recovery neither lists it nor, losing the pending claim, fails
+    // it under a fresh nonce, so the resume's own keeper still registers at its adopt nonce.
+    [Fact]
+    public async Task Recovery_leaves_a_resume_still_waiting_for_its_keeper_alone()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Ended();
+        var headless = Open(TimeSpan.FromMinutes(5), alive: _ => true, exited: _ => true);
+        var key = Guid.NewGuid();
+        var resuming = headless.LaunchAsync(Reopen(key, session), CancellationToken.None);
+        await Task.Delay(50);
+        Assert.Empty(headless.Suspended());
+        Assert.NotNull(await headless.ResumeAsync(Start(key), session, CancellationToken.None));
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        var arguments = spawned[^1].Arguments;
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, Guid.Parse(Value(arguments, "--nonce")), Keeper));
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Equal(LaunchOutcome.Started, (await resuming.WaitAsync(TimeSpan.FromSeconds(10))).Outcome);
+    }
+
     // Crash safety (m827 condition 3): a host that stops after the adopt committed but before the new keeper registered finds the new row
     // suspended with its spawn settings, kept before the commit, and resumes it as an update's; the session is never left unowned.
     [Fact]
