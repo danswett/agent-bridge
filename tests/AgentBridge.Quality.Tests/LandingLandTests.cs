@@ -95,6 +95,18 @@ public sealed class LandingLandTests : IDisposable
         Assert.DoesNotContain("merge8", run.Calls, StringComparison.Ordinal);
     }
 
+    // The after-check: main is read again after the last squash. Something else wrote main then, so the batch is not
+    // complete, whatever landed, and no checkpoint may be carried for it.
+    [Fact]
+    public void A_main_someone_else_wrote_after_the_last_squash_is_not_complete()
+    {
+        var run = Run(racedAfter: 8);
+
+        Assert.Equal((0, Facts(false, "7=" + M7, "8=" + M8) + Generation + "\n"), (run.Exit, File.ReadAllText(outputs)));
+        Assert.EndsWith($"landing: stopped after 2 of 2: main is {Else}, not #8's merge commit {M8}: something else wrote main\n", run.Log, StringComparison.Ordinal);
+        Assert.DoesNotContain("landing: complete", run.Log, StringComparison.Ordinal);
+    }
+
     // The step trees are the candidate's, read before any merge. A squash with another tree stops the landing there, and
     // after the last member that is the after-check: main's tree is not the tree that was tested.
     [Theory]
