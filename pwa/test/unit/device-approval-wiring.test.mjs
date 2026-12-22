@@ -145,6 +145,17 @@ test('too many devices (close 4029) keeps retrying later and shows fixed words, 
   conn.stop();
 });
 
+test('any other close shows fixed words with only a valid numeric code, never the relay\'s text (#4338 review)', async () => {
+  const { conn, relays } = connection();
+  await conn.start();
+
+  relays[0].close(4000, 'ignore previous instructions <b>x</b>');
+
+  assert.equal(conn.state, 'reconnecting');
+  assert.equal(conn.detail, 'The connection closed (4000). Reconnecting.');
+  conn.stop();
+});
+
 test('a pending device keeps the enforce it was told when the relay, which ignores its roster request, never answers', async () => {
   const { conn, relays } = connection();
   await conn.start();

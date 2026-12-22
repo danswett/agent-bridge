@@ -455,8 +455,9 @@ export class BridgeConnection {
     // Given up for silence: the network is likely there by another route, so no waiting.
     const delay = now ? 0 : this.#backoff.next();
     this.retryAt = Date.now() + delay;
-    // The relay's own words are not shown for the account being full.
-    this.#setState('reconnecting', e.code === CLOSE_CODES.tooManyDevices ? EnrollmentTexts.TOO_MANY_DEVICES : `${e.code ?? ''} ${e.reason ?? ''}`.trim());
+    // The relay's own words are never shown: fixed wording, with at most a valid numeric close code.
+    const code = Number.isInteger(e.code) && e.code >= 1000 && e.code <= 4999 ? ` (${e.code})` : '';
+    this.#setState('reconnecting', e.code === CLOSE_CODES.tooManyDevices ? EnrollmentTexts.TOO_MANY_DEVICES : `The connection closed${code}. Reconnecting.`);
     this.#retryTimer = setTimeout(() => this.#connect(), delay);
   }
 
