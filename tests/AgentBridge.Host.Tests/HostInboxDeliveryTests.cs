@@ -378,6 +378,27 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Single(inbox.OrCreate()!.Outbox(0).Select(o => o.Op).Distinct());
     }
 
+    // A retry is the same mail only when its signed file facts are the same too: other facts under the same ids are not reused from the
+    // earlier claim, so the store judges them (here the file already went with the first).
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_retry_with_other_signed_file_facts_is_not_the_earlier_mail()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var files = new AttachmentStore(new AttachmentOptions { StagingRoot = staging }, sweep: false);
+        var delivery = Open(inbox, "s1");
+        delivery.Attachments = files;
+        var png = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3 };
+        var id = Upload(files, png, "phone", "shot.png");
+        var facts = new AttachmentFacts("shot.png", png.Length, Attachments.Base64Url(SHA256.HashData(png)));
+        var mail = Reply() with { Text = "see this", Attachments = [new() { Id = id, Signed = facts }] };
+
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(mail, "phone", default)).Outcome);
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(mail, "phone", default)).Outcome);
+        var other = mail with { Attachments = [new() { Id = id, Signed = facts with { Sha256 = Attachments.Base64Url(new byte[32]) } }] };
+        Assert.Equal(AnswerOutcome.Refused, (await delivery.ReplyAsync(other, "phone", default)).Outcome);
+        Assert.Single(inbox.OrCreate()!.Outbox(0).Select(o => o.Op).Distinct());
+    }
+
     static string Upload(AttachmentStore files, byte[] bytes, string peer, string name)
     {
         var start = new AttachmentStart
