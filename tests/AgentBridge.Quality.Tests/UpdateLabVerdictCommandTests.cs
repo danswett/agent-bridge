@@ -17,6 +17,9 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
     [InlineData("mode must be record or gate, not 'off'.", "--run", "r", "--samples", "s", "--mode", "off", "--out", "o")]
     [InlineData("--limit-ms must be a whole number above zero.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--limit-ms", "0")]
     [InlineData("--limit-ms must be a whole number above zero.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--limit-ms", "-5")]
+    [InlineData("--out and --summary name the same file.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--summary", "o")]
+    [InlineData("--out and --run name the same file.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "r")]
+    [InlineData("--summary and --samples name the same file.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--summary", "s")]
     public void Arguments_are_refused_before_anything_is_read_or_written(string expected, params string[] args)
     {
         // Were a bad value ever let through, whatever it wrote would land in the scratch folder.
@@ -25,6 +28,31 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
         Assert.Equal(expected, Assert.Throws<ArgumentException>(() => Program.Run(["update-lab-verdict", .. args], output)).Message);
         Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
     }
+
+    // A link is another name for the receipt: writing --out or --summary through it would rewrite the run record.
+    [Theory]
+    [InlineData("hard", "out")]
+    [InlineData("hard", "summary")]
+    [InlineData("symbolic", "out")]
+    [InlineData("case", "out")]
+    public void An_output_that_is_a_link_to_a_receipt_is_refused_and_the_receipt_kept(string link, string output)
+    {
+        var run = Path.Combine(scratch, "run.json");
+        File.WriteAllText(run, "receipt");
+        var alias = Path.Combine(scratch, link == "case" ? "RUN.JSON" : "alias.json");
+        if (link == "hard" && (!OperatingSystem.IsWindows() || !CreateHardLink(alias, run, IntPtr.Zero))) return;
+        if (link == "symbolic")
+            try { File.CreateSymbolicLink(alias, run); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return; }
+        string[] args = ["update-lab-verdict", "--run", run, "--samples", Path.Combine(scratch, "s"), "--mode", "gate",
+            "--out", output == "out" ? alias : Path.Combine(scratch, "o"), .. output == "summary" ? new[] { "--summary", alias } : []];
+        using var writer = new StringWriter();
+        Assert.Equal($"--{output} and --run name the same file.", Assert.Throws<ArgumentException>(() => Program.Run(args, writer)).Message);
+        Assert.Equal("receipt", File.ReadAllText(run));
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateHardLink(string fileName, string existingFileName, IntPtr securityAttributes);
 
     (int Exit, string Summary, JsonElement Result) Verdict(string mode, string? run, string? samples, params string[] more)
     {

@@ -44,6 +44,8 @@ public sealed class UpdateLabProbeTests : IDisposable
     [InlineData("""{"re":"7","ok":true}""", null, null)]
     [InlineData("""{"ev":"host.status","seq":1,"data":{}}""", null, null)]
     [InlineData("""[7]""", null, null)]
+    [InlineData("""{"re":99999999999999999999,"ok":true}""", null, null)]
+    [InlineData("""{"re":7.5,"ok":true}""", null, null)]
     public void Only_an_ok_answer_to_the_request_asked_counts_and_carries_the_hosts_version(string message, bool? answered, string? version)
     {
         Assert.Equal(answered, UpdateLabProbe.Answer(Utf8(message), 7, out var said));
@@ -74,6 +76,24 @@ public sealed class UpdateLabProbeTests : IDisposable
         Assert.Empty(UpdateLabProbe.ReadSamples([]));
         Assert.Equal("line 2 of the probe's readings is not a reading", Assert.Throws<InvalidDataException>(() => UpdateLabProbe.ReadSamples([good, "{", good])).Message);
         Assert.Equal("line 1 of the probe's readings is not a reading", Assert.Throws<InvalidDataException>(() => UpdateLabProbe.ReadSamples(["""{"t":1}""", good])).Message);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void A_probe_restarted_after_a_torn_write_drops_the_torn_line_before_it_appends(int whole)
+    {
+        var file = Path.Combine(scratch, "readings.jsonl");
+        var good = UpdateLabProbe.Line(new(0, Start, true, true, true));
+        File.WriteAllText(file, string.Concat(Enumerable.Repeat(good + "\n", whole)) + good[..20]);
+        using (var writer = new StreamWriter(UpdateLabProbe.OpenReadings(file)))
+            writer.WriteLine(good);
+        Assert.Equal(whole + 1, UpdateLabProbe.ReadSamples(File.ReadAllLines(file)).Count);
+
+        using (var writer = new StreamWriter(UpdateLabProbe.OpenReadings(file)))
+            writer.WriteLine(good);
+        Assert.Equal(whole + 2, UpdateLabProbe.ReadSamples(File.ReadAllLines(file)).Count);
     }
 
     [Theory]
