@@ -77,8 +77,8 @@ public class ResolveBotThreadsTests
         }
     }
 
-    static object Status(string context, string state, string description, string login = "danswett") =>
-        new { context, state, description, creator = new { login } };
+    static object Status(string context, string state, string description, string login = "danswett", string? type = null) =>
+        new { context, state, description, creator = new { login, type = type ?? (login.EndsWith("[bot]", StringComparison.Ordinal) ? "Bot" : "User") } };
     static object Comment(string? login, string kind = "Bot") =>
         new { author = login is null ? null : new { login, __typename = kind } };
     static object Thread(string id, object[] comments, bool resolved = false, bool more = false) =>
@@ -180,14 +180,15 @@ public class ResolveBotThreadsTests
     }
 
     [Theory]
-    [InlineData("slipgates-reviewers[bot]", 0)]
-    [InlineData("slipgates-reviewers", 0)]
-    [InlineData("other[bot]", 1)]
-    public void A_reviewer_App_receipt_counts_under_its_listed_poster_name(string app, int code)
+    [InlineData("slipgates-reviewers[bot]", "Bot", 0)]
+    [InlineData("slipgates-reviewers[bot]", "User", 1)]
+    [InlineData("slipgates-reviewers", "User", 0)]
+    [InlineData("other[bot]", "Bot", 1)]
+    public void A_reviewer_App_receipt_counts_under_its_listed_poster_name(string app, string type, int code)
     {
         var rule = Good.Replace("[danswett]", "[danswett, slipgates-reviewers]", StringComparison.Ordinal);
-        var result = Execute([], [Status("independent-review", "success", "gpt-6.1-sol", app),
-            Status("independent-review-2", "success", "claude-sonnet-5.5", app)], rule: rule);
+        var result = Execute([], [Status("independent-review", "success", "gpt-6.1-sol", app, type),
+            Status("independent-review-2", "success", "claude-sonnet-5.5", app, type)], rule: rule);
         Assert.Equal(code, result.Code);
     }
     [Fact]

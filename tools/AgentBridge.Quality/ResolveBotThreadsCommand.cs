@@ -67,7 +67,8 @@ static class ResolveBotThreadsCommand
         using var statuses = JsonDocument.Parse(gh(["api", "--paginate", "--slurp", $"repos/{repo}/commits/{head}/statuses?per_page=100"]));
         JsonElement? Receipt(string context) => statuses.RootElement.EnumerateArray().SelectMany(page => page.EnumerateArray())
             .Where(s => Equal(Text(s, "context"), context) && s.GetProperty("creator") is { ValueKind: JsonValueKind.Object } creator &&
-                posters.Contains(Regex.Replace(Text(creator, "login"), @"\[bot\]$", "", Options), StringComparer.OrdinalIgnoreCase))
+                posters.Contains(Text(creator, "login") is var login && login.EndsWith("[bot]", StringComparison.OrdinalIgnoreCase)
+                    ? (creator.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String && Equal(type.GetString()!, "Bot") ? login[..^5] : "") : login, StringComparer.OrdinalIgnoreCase))
             .Select(s => (JsonElement?)s).FirstOrDefault();
         var first = Receipt("independent-review"); var second = Receipt("independent-review-2");
         var problems = new List<string>();
