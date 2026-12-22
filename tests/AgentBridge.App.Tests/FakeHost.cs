@@ -310,9 +310,14 @@ sealed class FakeHost : IAsyncDisposable
 
     // Started at once, unless the test has handlers to attach first: the app constructs its
     // view models before it starts the connection, so none of them misses the first snapshot.
-    public HostConnection Connect(IUiDispatcher? ui = null, bool start = true, Action<string>? log = null)
+    // refresh: the capability refresh, whose post comes on its own every 10 s by default; a test that counts what a held
+    // dispatcher holds sets it out of reach, or a slow run takes that post for one of its own (#7731).
+    public HostConnection Connect(IUiDispatcher? ui = null, bool start = true, Action<string>? log = null, TimeSpan? refresh = null)
     {
-        var c = new HostConnection(ct => LocalClient.ConnectAsync(Endpoint, TimeSpan.FromSeconds(1), ct), ui ?? new LockedDispatcher(), log) { RetryDelay = TimeSpan.FromMilliseconds(100) };
+        var open = (CancellationToken ct) => LocalClient.ConnectAsync(Endpoint, TimeSpan.FromSeconds(1), ct);
+        var c = refresh is { } r
+            ? new HostConnection(open, ui ?? new LockedDispatcher(), log) { RetryDelay = TimeSpan.FromMilliseconds(100), CapabilityRefresh = r }
+            : new HostConnection(open, ui ?? new LockedDispatcher(), log) { RetryDelay = TimeSpan.FromMilliseconds(100) };
         if (start) { c.Start(); }
         return c;
     }
