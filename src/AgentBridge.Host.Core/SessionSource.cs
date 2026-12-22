@@ -250,9 +250,10 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // What a keeper's deaf check goes by (#8439 part 5): when the agent was last heard, whether it is asking, and whether its transcript's
     // latest read succeeded (a failed read says nothing about the agent, so it neither starts nor clears a deaf episode), nor does
     // one that parsed only a tail with no turn start in it, which may have missed a question still open (HaVHz).
-    public (DateTimeOffset LastEvent, bool Asking, bool Read)? Heard(string id)
+    // No event heard yet is null, never a shown change's time, which a touch can move (Copilot on #8643).
+    public (DateTimeOffset? LastEvent, bool Asking, bool Read)? Heard(string id)
     {
-        lock (_gate) { return _entries.TryGetValue(id, out var e) ? (e.LastEvent ?? e.Full.UpdatedAt, e.Full.Question is not null, e.TranscriptRead && e.QuestionsKnown) : null; }
+        lock (_gate) { return _entries.TryGetValue(id, out var e) ? (e.LastEvent, e.Full.Question is not null, e.TranscriptRead && e.QuestionsKnown) : null; }
     }
 
     public long? StopSafetyGeneration

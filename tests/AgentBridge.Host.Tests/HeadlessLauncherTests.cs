@@ -1102,6 +1102,35 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.True(Deaf());
     }
 
+    // Copilot on #8643: with no event heard yet, silence runs from when the turn opened, so a shown change cannot postpone it.
+    [Fact]
+    public async Task A_keeper_whose_agent_was_never_heard_is_deaf_from_when_its_turn_opened()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var now = DateTimeOffset.UtcNow;
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, clock: () => now, log: _ => { })
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        var request = (await Named(headless)).Key;
+        var session = Store()!.Launch(request)!.Session!;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(request, channel, "1.0.1");
+        var opened = now.ToString("O");
+        bool Deaf()
+        {
+            headless.Channels.Report(channel, KeeperChannelsTests.Turn(request, "acp-turn-1", opened), now);
+            headless.KeepersChanged("1.0.1", _ => (null, false, true));
+            return headless.KeeperOf(session)!.Value.Deaf;
+        }
+
+        Assert.False(Deaf());
+        now += HeadlessLauncher.DeafAfter - TimeSpan.FromSeconds(1);
+        Assert.False(Deaf());
+        now += TimeSpan.FromSeconds(2);
+        Assert.True(Deaf());
+        Assert.Empty(channel.Sent);
+    }
+
     // Copilot on #8626: a keeper suspended and asked to end stays connected until it exits; its row keeps its release meanwhile.
     [Fact]
     public async Task A_suspended_keeper_still_connected_keeps_its_release_shown()
