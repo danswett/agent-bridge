@@ -25,6 +25,8 @@ public interface IOrderStore
     string Read();
     void Write(string text);
     void ApplyBatch(string text);
+    // A record written but not yet drawn, kept across a restart.
+    bool Staged => false;
 }
 
 // The unwired C1 boundary, rule for rule pwa/js/order-sync.js (session-order-roaming.md §§4-7).
@@ -168,7 +170,7 @@ public sealed class OrderSync(IOrderTransport transport, IOrderSealer sealer, IO
     // Draws the latest staged record as one batch; false when nothing is staged.
     public bool ReleaseBatch()
     {
-        if (!staged) { return false; }
+        if (!staged && !order.Staged) { return false; }
         var text = order.Read();
         OrderRecord.ParseOrder(text);
         order.ApplyBatch(text);
