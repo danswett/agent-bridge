@@ -493,6 +493,24 @@ test.describe('on a phone', () => {
     await page.evaluate(() => { const at = new Date().toISOString(); window.agentBridgeDemo.upsert({ id: 'redraw-7968', agent: 'copilot', title: 'Redraw.', cwd: 'C:\\Users\\demo\\repos\\notes', status: 'idle', statusSince: at, startedAt: at, updatedAt: at, processId: 4300, activity: { turnCount: 0 } }); });
     await expect(status(page)).toHaveText('');
   });
+  test('a "doesn\'t offer" put away on one machine stays away once another machine\'s is put away too', async ({ page }) => {
+    await openDemo(page, '&machines=2');
+    await openPanel(page);
+    const refuse = async (id, name, model) => {
+      await page.evaluate(([id, name, model]) => window.agentBridgeDemo.machines[id].scriptLaunches([{ outcome: 'refused', reason: `model not offered by ${name}: '${model}' for Copilot; it offers a` }]), [id, name, model]);
+      await launchButton(page).tap();
+      await expect(status(page)).toHaveText(`Not launched: ${name} doesn't offer ${model}.`);
+      const picker = field(page, 'model');
+      await picker.selectOption(await picker.evaluate((s) => [...s.options].find((o) => !o.selected)?.value));
+      await expect(status(page)).toHaveText('');
+    };
+    await refuse('demo', 'Demo machine', 'gpt-x');
+    await field(page, 'machine').selectOption('demo-laptop');
+    await refuse('demo-laptop', 'Laptop', 'gpt-y');
+    await field(page, 'machine').selectOption('demo');
+    await expect(field(page, 'model')).toBeVisible();
+    await expect(status(page)).toHaveText('');
+  });
   test('a refusal naming an effort the refreshed choices no longer list leaves focus on Launch, not on a hidden picker (#7712)', async ({ page }) => {
     await openDemo(page);
     await openPanel(page);
