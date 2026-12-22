@@ -208,6 +208,8 @@ public actor AccountKeyring {
     private let device: NoiseKeyPair
     private let account: String
     private let store: any AccountKeyStore
+    /// The epoch whose own wrap (§4) this device has confirmed on the relay; until then each pass retries it.
+    private var selfWrapped: String?
 
     public init(records: any AccountRecords, device: NoiseKeyPair, account: String, store: any AccountKeyStore) {
         (self.records, self.device, self.account, self.store) = (records, device, account, store)
@@ -250,8 +252,17 @@ public actor AccountKeyring {
         let hash = try AccountKeyP1.manifestHash(manifest), me = device.deviceID
         let known = manifest.holders.contains(me) || manifest.pending.contains { $0.id == me }
         var key = try await kept(manifest)
-        if key == nil, known { key = try await unwrap(manifest, hash: hash) }
+        if key == nil, known {
+            // Only an absent wrap is a wait; any other refusal is the relay saying no, which the caller must see.
+            let wrap = try await get("keywrap", me)
+            if let error = wrap.error, error != "not-found" { return .unavailable(error) }
+            key = try await unwrap(manifest, hash: hash, wrap: wrap)
+            if key != nil { selfWrapped = manifest.epoch }
+        }
         guard let key else { if !known { try await ask(manifest, version: got.version) }; return .waiting }
+        if manifest.holders.contains(me), selfWrapped != manifest.epoch, try await ensureSelfWrap(manifest, hash: hash, key: key) {
+            selfWrapped = manifest.epoch
+        }
         if manifest.holders.contains(me), !manifest.pending.isEmpty || manifest.dropped > 0 { try await serve(manifest, version: got.version, hash: hash, key: key) }
         return .ready(epochKey: key, epoch: manifest.epoch)
     }
@@ -271,8 +282,7 @@ public actor AccountKeyring {
         AccountKeyWrapContext(key: keyContext(manifest.epoch), recipient: id, add: AccountKeyP1.addHash(point), manifestHash: hash)
     }
 
-    private func unwrap(_ manifest: AccountKeyManifest, hash: String) async throws -> Data? {
-        let wrap = try await get("keywrap", device.deviceID)
+    private func unwrap(_ manifest: AccountKeyManifest, hash: String, wrap: AccountRecordResult) async throws -> Data? {
         guard wrap.error == nil, let body = wrap.body, body.count == AccountKey.wrapSize,
               let commitment = BridgeBase64URL.decode(manifest.commitment) else { return nil }
         let context = wrapContext(manifest, id: device.deviceID, point: device.publicKey, hash: hash)
@@ -302,6 +312,7 @@ public actor AccountKeyring {
         try await store.put(rawEpoch + key, name: AccountKeyP1.storeName(account))
         if let wrapFailure { throw wrapFailure }
         guard wrapped else { throw AccountKeyFailure(code: "self-wrap") }
+        selfWrapped = epoch
         return .ready(epochKey: key, epoch: epoch)
     }
 
@@ -317,6 +328,26 @@ public actor AccountKeyring {
         let current = try await get("keywrap", id)
         if let error = current.error, error != "not-found" { return false }
         return try await put("keywrap", id, version: current.error == nil ? current.version : 0, body: sealed).error == nil
+    }
+
+    /// A holder whose own wrap is missing or not this key's (a failed create, an older wrap) writes it again, so a
+    /// cleared store can still unwrap the key. False leaves it for the next pass.
+    private func ensureSelfWrap(_ manifest: AccountKeyManifest, hash: String, key: Data) async throws -> Bool {
+        let me = device.deviceID
+        let wrap = try await get("keywrap", me)
+        if let error = wrap.error, error != "not-found" { return false }
+        if wrap.error == nil, let body = wrap.body, body.count == AccountKey.wrapSize,
+           let commitment = BridgeBase64URL.decode(manifest.commitment),
+           (try? AccountKey.unwrap(device: device, context: wrapContext(manifest, id: me, point: device.publicKey, hash: hash), sealed: body, expectedCommitment: commitment)) != nil {
+            return true
+        }
+        do {
+            return try await wrapTo(manifest, hash: hash, key: key, id: me, point: device.publicKey)
+        } catch let held as NeedsApproval {
+            throw held
+        } catch {
+            return false
+        }
     }
 
     /// Wraps to every pending device, then moves those it wrapped to into holders (§6 Flow 3).

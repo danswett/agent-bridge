@@ -108,17 +108,19 @@ private func keyring(_ records: any AccountRecords, _ device: NoiseKeyPair, _ st
     #expect(try await keyring(held, P1.device(2), store).pull() == P1.ready, "the next pass reads the key")
 }
 
-/// Answers `needs-device-approval` to one kind's gets (or puts) and passes the rest through.
+/// Answers `error` (`needs-device-approval` by default) to one kind's gets (or puts) and passes the rest through.
 private struct ApprovalOnly: AccountRecords {
-    let inner: MemoryRecords, kind: String, puts: Bool
-    init(_ inner: MemoryRecords, kind: String, puts: Bool = false) { (self.inner, self.kind, self.puts) = (inner, kind, puts) }
+    let inner: MemoryRecords, kind: String, puts: Bool, error: String
+    init(_ inner: MemoryRecords, kind: String, puts: Bool = false, error: String = "needs-device-approval") {
+        (self.inner, self.kind, self.puts, self.error) = (inner, kind, puts, error)
+    }
 
     func recordGet(kind: String, id: String) async -> AccountRecordResult {
-        kind == self.kind && !puts ? AccountRecordResult(error: "needs-device-approval", version: 0, body: nil) : await inner.recordGet(kind: kind, id: id)
+        kind == self.kind && !puts ? AccountRecordResult(error: error, version: 0, body: nil) : await inner.recordGet(kind: kind, id: id)
     }
 
     func recordPut(kind: String, id: String, expectedVersion: Int64, body: Data) async -> AccountRecordResult {
-        kind == self.kind && puts ? AccountRecordResult(error: "needs-device-approval", version: 0, body: nil) : await inner.recordPut(kind: kind, id: id, expectedVersion: expectedVersion, body: body)
+        kind == self.kind && puts ? AccountRecordResult(error: error, version: 0, body: nil) : await inner.recordPut(kind: kind, id: id, expectedVersion: expectedVersion, body: body)
     }
 }
 
@@ -134,7 +136,15 @@ private struct ApprovalOnly: AccountRecords {
     #expect(failed, "a key the relay cannot give back is not reported ready")
     #expect(await records.body("manifest/p1") != nil)
     #expect(await store.values[AccountKeyP1.storeName(P1.account)]?.count == 48)
+    #expect(await records.body("keywrap/\(device.deviceID)") == nil)
     #expect(try await keyring(records, device, store).pull() != .waiting)
+    #expect(await records.body("keywrap/\(device.deviceID)")?.count == AccountKey.wrapSize, "the next pass writes the missing wrap")
+}
+
+/// Only an absent keywrap is a wait: a known device whose wrap read is refused reports the refusal.
+@Test func aKnownDeviceWhoseKeywrapReadIsRefusedIsUnavailableNotWaiting() async throws {
+    let records = ApprovalOnly(P1.records(served: true), kind: "keywrap", error: "unavailable")
+    #expect(try await keyring(records, P1.device(2)).pull() == .unavailable("unavailable"))
 }
 
 /// A creator that cannot keep its key throws, and the next pass unwraps it from its own wrap.
