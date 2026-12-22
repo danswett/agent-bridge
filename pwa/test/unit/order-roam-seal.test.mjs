@@ -43,7 +43,7 @@ async function device(records, order = textStore()) {
   const kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
   const pub = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey));
   const deviceId = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', pub)).subarray(0, 16));
-  const d = { account: ACCOUNT, deviceId, kept: memory(), floors: memory(), order };
+  const d = { account: ACCOUNT, deviceId, kept: memory(), floors: memory(), order, identity: { deviceId, key: { privateKey: kp.privateKey, public: pub } } };
   d.start = () => startOrderRoam({ records, account: ACCOUNT, identity: { deviceId, key: { privateKey: kp.privateKey, public: pub } },
     kept: d.kept, floors: d.floors, order, clock: { now: () => 0 } });
   return d;
@@ -267,6 +267,50 @@ test('another window\'s stop during a first create leaves no key kept here (#819
   assert.equal(await a.kept.get(), null, 'the key written after the other window\'s stop is not kept');
   records.put = put;
   assert.equal((await a.start()).state, 'ready', 'the committed key is recovered through this device\'s own wrap');
+});
+
+// #8193 review (order-roam.js:170): the hold is shared before the manifest is sent, so another window's
+// stop keeps a key whose create may commit with its reply lost.
+test('another window\'s stop while a first create\'s manifest is pending keeps a key its reply may never confirm (#8193 review)', async () => {
+  const other = await import('../../js/order-roam.js?ctx-pending');
+  const records = relayRecords(), a = await device(records), published = gate(), put = records.put, get = records.get;
+  let down = false;
+  records.put = async (...args) => {
+    if (args[0] !== 'manifest') { return down ? { error: 'transport' } : put(...args); }
+    published.reached(); await published.held;
+    await put(...args);
+    down = true;
+    throw new Error('reply lost');
+  };
+  records.get = async (...args) => (down ? { error: 'transport', version: 0, body: null } : get(...args));
+  const starting = a.start();
+  await published.arrived;
+  const stopped = await other.stopOrderRoam({ account: ACCOUNT, kept: a.kept, floors: a.floors }).then(() => 'forgot', (e) => e.code);
+  published.open();
+  await starting;
+  assert.equal(stopped, 'kept', 'the other window keeps the staged key');
+  assert.notEqual(await a.kept.get(), null, 'the only copy of a possibly committed key stays');
+  records.put = put; records.get = get;
+  assert.equal((await a.start()).state, 'ready', 'the committed key is recovered, not left waiting');
+});
+
+// #8193 review (order-roam.js:226): an overtaken create forgets its key only while no later start has claimed it.
+test('an overtaken first create does not forget a key a later start in another window kept (#8193 review)', async () => {
+  const other = await import('../../js/order-roam.js?ctx-later');
+  const records = relayRecords(), a = await device(records), checking = gate(), get = records.get;
+  let paused = false;
+  records.get = async (...args) => {
+    if (!paused && args[0] === 'keywrap' && records.rows.has('manifest/p1') && records.rows.has(`keywrap/${a.deviceId}`)) { paused = true; checking.reached(); await checking.held; }
+    return get(...args);
+  };
+  const starting = a.start();
+  await checking.arrived;
+  await other.stopOrderRoam({ account: ACCOUNT, kept: a.kept, floors: a.floors }).catch(() => {});
+  const later = await other.startOrderRoam({ records, account: ACCOUNT, identity: a.identity, kept: a.kept, floors: a.floors, order: textStore(), clock: { now: () => 0 } });
+  checking.open();
+  await starting;
+  assert.equal(later.state, 'ready');
+  assert.notEqual(await a.kept.get(), null, 'the later start\'s key stays kept');
 });
 
 test('a holder start serving a pending device publishes nothing after another window\'s stop (#8193 review)', async () => {
