@@ -168,6 +168,21 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
         Assert.Equal(ended ? 1 : 0, machine.AliveNow.Count());
     }
 
+    // #8889 review: the list handed in can be a mutable one; a halt dropped from it while the proof is awaited still
+    // keeps the halted version from being started again.
+    [Fact]
+    public void A_halt_dropped_from_the_callers_list_during_the_proof_still_holds()
+    {
+        var old = machine.Run(P, N);
+        machine.Halts.Add(new("0.1.4", "pulled", null));
+        machine.ProofOf["0.1.5"] = _ => { machine.Halts.Clear(); return Task.FromResult<Proof?>(null); };
+
+        var outcome = Switch(old);
+
+        Assert.Equal(SwitchResult.Unfinished, outcome.Result);
+        Assert.Empty(machine.AliveNow);
+    }
+
     [Fact]
     public void A_relay_that_is_not_connected_and_sessions_not_taken_back_are_said_and_do_not_fail_the_proof()
     {

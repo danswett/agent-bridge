@@ -35,6 +35,8 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         // A release on trial, or (to is current) a host being put on the version the record already names.
         var trial = to != state.Current;
         var back = (trial ? state.Current : state.Previous) ?? to;
+        // A copy, taken before the first await: the caller's list may change while the proof is awaited (#8889).
+        Halt[]? planned = halts is null ? null : [.. halts];
 
         // The record first, and always: pending names the folder before anything runs from it, and a record that
         // cannot be written stops the switch here, before a host is touched. Without this write a machine whose record
@@ -107,7 +109,7 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
             // look finds this host on the pending folder and reads its proof again.
             return Said(SwitchResult.Unfinished, recorded, $"{to.Version}'s host {why} and could not be ended (pid {started.Pid}); the next look tries again", null, forced, proof);
         }
-        if (Reconcile.HaltOn(halts, back, time.GetUtcNow()) is not null)
+        if (Reconcile.HaltOn(planned, back, time.GetUtcNow()) is not null)
         {
             // Started again it would serve a halted release; with nothing running the next look plans what runs.
             var held = write(recorded, recorded.WithFailedProof(to.Version, time.GetUtcNow())) ?? recorded;
