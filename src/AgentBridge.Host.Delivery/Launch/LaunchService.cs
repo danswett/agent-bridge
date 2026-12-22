@@ -669,8 +669,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (!labels.Add(title)) { continue; }
             }
             if (excluded.Contains(e.Id)) { continue; }
-            if (read.Unreadable is { } why) { unchecked_++; cause ??= why; }
-            else if (!read.Owned) { offered.Add(new Offered(e, title, workspace!.Label)); }
+            // Unbudgeted (a transfer, a resume), ownership is read only for a session that would be offered (#8584 review).
+            var owned = budget.CanBeCanceled ? read : options.InputOwnership?.Read(e.Id, ct) ?? default;
+            if (owned.Unreadable is { } why) { unchecked_++; cause ??= why; }
+            else if (!owned.Owned) { offered.Add(new Offered(e, title, workspace!.Label)); }
         }
         // Eng R5 (Dec 18): an unreadable ownership gate still leaves its sessions out (fail closed), and says so rather than show a short or empty list.
         if (unchecked_ > 0)
@@ -709,7 +711,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (e.Folder is { Length: > 0 } folder && !approvals.TryGetValue(folder, out w)) { approvals[folder] = w = Approved(folder, token); }
                 // #8564 (Eng R7b, option c): an approved session's input ownership is read here, under the same token, so a stuck
                 // read is held to the budget too; a session whose read has not finished at the budget is left out as not checked.
-                var read = w is null ? default : options.InputOwnership?.Read(e.Id, token) ?? default;
+                var read = w is null || !budget.CanBeCanceled ? default : options.InputOwnership?.Read(e.Id, token) ?? default;
                 lock (gate)
                 {
                     if (closed) { return; }
