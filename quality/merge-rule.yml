@@ -17,7 +17,8 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
-    - { pr: 8458, head: 0ffc9e87adad55ca3afbd9e84c0d8d74d0349d16, reason: "Owner one-time size grant Dec 18 (Chief S55 re-point m3925 Dec 21, replaces the 59822aab/1241 row; sensitive; keeper-turn-never-ends host side, no split): 1335 WHOLE, exact head only, void on growth" }
+    - { pr: 8458, head: 78b1c2702325d8f7c822bea666529e33d944a185, reason: "QL R11b Dec 21 regrant: +29 real Copilot thread fix (stuck-turn keeper spawn), 1364 WHOLE, two-family reads, exact head only, void on growth" }
+    - { pr: 8508, head: 6d7eff315a73df6e50c9c0e302d04595cab156e9, reason: "QL R11b Dec 21 grant: real-bug fixes for 6 review threads, 620 WHOLE sensitive, two-family reads, exact head only, void on growth" }
     - { pr: 8316, head: e830907774d931cfffe2d9df2162454a52c4215c, reason: "Chief S55 Dec 21 size grant (m3925) for the exact head (native N16a: headless keeper transcript served via session.history): 599 WHOLE, exact head only, void on growth" }
     - { pr: 7566, head: 074ae9f4ddc9bb97ead75f8f5bcd46482611bc17, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 563 WHOLE, exact head only, void on growth" }
     - { pr: 6292, head: f39ec37dfd34ec1432ecca5b9604fec2a1b32ad2, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 560 WHOLE, exact head only, void on growth" }
