@@ -2345,6 +2345,22 @@ static partial class MergeRuleCommand
         && config.IgnoreWorkflowPaths.Contains(file.GetProperty("path").GetString() ?? "", StringComparer.Ordinal);
 
     /// <summary>
+    /// Copilot's own review run (owner ruling Dec 18): GitHub starts it as a dynamic workflow whose one job is named
+    /// copilot_reviewer, and under a hosted backlog it sits queued for long after everything else is green. The review
+    /// it posts is still judged as a review (or waived); its check run is not judged as a check. Only GitHub starts a
+    /// dynamic run, so a pull request's workflow can't take this exemption by naming a job so.
+    /// </summary>
+    static bool CopilotReviewRun(MergeRuleConfig config, JsonElement run, JsonElement suite)
+    {
+        if (run.GetProperty("event").GetString() != "dynamic")
+            return false;
+        var checkRuns = suite.GetProperty("checkRuns");
+        var jobs = checkRuns.GetProperty("nodes");
+        return jobs.GetArrayLength() > 0 && !Truncated(checkRuns, jobs.GetArrayLength())
+            && jobs.EnumerateArray().All(cr => cr.GetProperty("name").GetString() == config.CopilotReviewer);
+    }
+
+    /// <summary>
     /// The head's check runs, as the verdict reads them. A workflow that ran more than once on the
     /// head (a draft's run, then ready for review's; a cancelled run, then its replacement) counts
     /// by its latest run only, and a job retried within a run by its latest attempt. A run that finished
@@ -2385,7 +2401,7 @@ static partial class MergeRuleCommand
                     }
                     continue;
                 }
-                if (config.IgnoreWorkflows.Contains(workflow, StringComparer.Ordinal) || IgnoredRun(config, wr))
+                if (config.IgnoreWorkflows.Contains(workflow, StringComparer.Ordinal) || IgnoredRun(config, wr) || CopilotReviewRun(config, wr, suite))
                     continue;
                 static bool Cancelled(JsonElement s) => s.GetProperty("status").GetString() == "COMPLETED" && s.GetProperty("conclusion").GetString() == "CANCELLED";
                 if (!latestRun.TryGetValue(workflow, out var current)
