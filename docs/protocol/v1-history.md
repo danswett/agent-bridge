@@ -192,7 +192,7 @@ another agent sent **is** a prompt, with its `from`.
 | `kind` | `"response"` \| `"reasoning"` \| `"tool"` \| `"delegate"` \| `"question"` \| `"plan"` | What it is. A client **skips a part whose kind it doesn't know** (it reads as `unknown`), and draws the rest |
 | `at` | time | When it happened: for a tool, a question and a delegate event, when it started or was asked |
 | `text` | string? (Markdown for `response`) | `response`: one message of the main agent's, at most **16 KiB**, the **end** kept, as `activity.response`. `reasoning`: one reasoning block of the main agent's, at most **4 KiB**, the end kept, as `activity.reasoning` |
-| `truncated` | bool? | `text` was cut, or a question's `answer` was (to its 2 KiB, or left out to fit the turn) |
+| `truncated` | bool? | `text` was cut, or a question's `answer` was (to its 2 KiB, or left out to fit the turn), or a `plan` was: past its first **50** entries, or an entry's `content` past its 512 bytes |
 | `tool` | [ToolCall](v1-sessions.md#toolcall)? | `tool`: the main agent's call, exactly as in `activity.history`: its name, a one-line summary (at most 200 bytes) and status, **never its arguments or results**. A call the transcript never ended reads `running` while the turn is the latest, and `failed` once a later prompt has started (the turn was abandoned), as `activity.history` does after an interruption. A Copilot `session.error` that ends the main agent's turn (the ones live reads as `session.attention`, #841) fails it at once, as live does (#857) |
 | `delegate` | [DelegateEvent](#delegateevent)? | `delegate`: one of the main agent's own delegates starting or reporting back (#661) |
 | `question` | [Question](v1-sessions.md#question)? | `question`: a question or an approval asked in this turn, exactly as `session.question` carried it while it waited (its `message` at most 8 KiB, the same budget rules), with `answerAtMachine` as it was. Never offered for answering again: a client draws it read-only (H4). A part whose question can't be read (Malformed records rule 3) has no `question`, and a client skips it |
@@ -211,8 +211,8 @@ main agent's. A delegate's tool calls are likewise not in the main agent's turn.
 | Field | Type | Notes |
 |---|---|---|
 | `content` | string | What the step is, at most **512 bytes**, the start kept (the part's `truncated` set) |
-| `priority` | `"high"` \| `"medium"` \| `"low"`? | As the agent gave it; a value a client doesn't know reads as `unknown` |
-| `status` | `"pending"` \| `"inProgress"` \| `"completed"`? | As the agent gave it (ACP's `in_progress` is `inProgress`); a value a client doesn't know reads as `unknown` |
+| `priority` | `"high"` \| `"medium"` \| `"low"` \| `"unknown"`? | As the agent gave it; a value the host doesn't know is sent as `unknown`, and a value a client doesn't know reads as `unknown` |
+| `status` | `"pending"` \| `"inProgress"` \| `"completed"` \| `"unknown"`? | As the agent gave it (ACP's `in_progress` is `inProgress`); a value the host doesn't know is sent as `unknown`, and a value a client doesn't know reads as `unknown` |
 
 A client that doesn't draw plans skips the part by its kind, as any part it doesn't know.
 

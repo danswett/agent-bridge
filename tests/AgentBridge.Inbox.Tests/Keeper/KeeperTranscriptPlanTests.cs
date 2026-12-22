@@ -24,7 +24,7 @@ public sealed class KeeperTranscriptPlanTests : IDisposable
     }
 
     [Fact]
-    public void A_plan_update_is_recorded_with_each_entrys_content_priority_and_status()
+    public void A_plan_update_is_recorded_with_each_entry_content_priority_and_status()
     {
         var kept = new KeeperTranscript(folder, () => now);
         kept.Begin(TurnKind.User, "plan it");
@@ -86,5 +86,30 @@ public sealed class KeeperTranscriptPlanTests : IDisposable
             Assert.Equal<string>(["p0:Plan,Response", "p1:Plan"], turns.Select(t => t.Prompt!.Text + ":" + string.Join(",", t.Parts.Select(p => p.Kind))));
             Assert.Equal<string>(["A:High:Completed", "B:Low:InProgress"], turns.Select(t => Shown(t.Parts[0])));
         }
+    }
+
+    [Fact]
+    public void A_plan_keeps_its_first_50_entries_and_each_entry_content_start_within_512_bytes_and_says_it_was_cut()
+    {
+        var kept = new KeeperTranscript(folder, () => now);
+        kept.Begin(TurnKind.User, "plan it");
+        var wide = string.Concat(Enumerable.Repeat("é", 300));
+        kept.Apply(Plan([.. Enumerable.Range(0, 51).Select(i => (i == 0 ? wide : "step " + i, "low", "pending"))]));
+        kept.End("sess_1");
+        var part = Assert.Single(Assert.Single(Read(kept)).Parts, p => p.Kind == HistoryPartKind.Plan);
+        Assert.Equal((50, "step 49", (bool?)true), (part.Plan!.Count, part.Plan[^1].Content, part.Truncated));
+        Assert.Equal(string.Concat(Enumerable.Repeat("é", 256)), part.Plan[0].Content);
+    }
+
+    [Fact]
+    public void A_plan_at_exactly_50_entries_of_512_bytes_is_kept_whole_and_not_cut()
+    {
+        var kept = new KeeperTranscript(folder, () => now);
+        kept.Begin(TurnKind.User, "plan it");
+        var full = string.Concat(Enumerable.Repeat("é", 256));
+        kept.Apply(Plan([.. Enumerable.Range(0, 50).Select(i => (i == 0 ? full : "step " + i, "low", "pending"))]));
+        kept.End("sess_1");
+        var part = Assert.Single(Assert.Single(Read(kept)).Parts, p => p.Kind == HistoryPartKind.Plan);
+        Assert.Equal((50, full, (bool?)null), (part.Plan!.Count, part.Plan[0].Content, part.Truncated));
     }
 }
