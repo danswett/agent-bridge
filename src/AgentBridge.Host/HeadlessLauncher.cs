@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.Processes;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Inbox.Keeper;
 using AgentBridge.Inbox.Launch;
@@ -607,6 +608,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     readonly ConcurrentDictionary<Guid, byte> reported = new();
     // Launches a refresh suspended; Suspended leaves them out until their own keeper exited and the refresh resumed them (or the host restarts).
     readonly ConcurrentDictionary<Guid, byte> refreshing = new();
+    // Launches a refresh passed over because their spawn settings were not kept (reported once each).
+    readonly ConcurrentDictionary<Guid, byte> unkept = new();
+    // The host's delivery gate (Program); null in tests that do not share one.
+    public DeliveryGate? Gate { get; init; }
     public static readonly TimeSpan NeverIdleAfter = TimeSpan.FromMinutes(30);
     // How long a refreshed keeper has to exit after its end before the refresh stops waiting (the session then resumes at the next host start).
     public TimeSpan RefreshExit { get; init; } = TimeSpan.FromMinutes(1);
@@ -621,24 +626,39 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         {
             if (Existing() is not { } store) { return null; }
             var older = Channels.Releases(current).Older;
-            foreach (var gone in notIdle.Keys.Except(older)) { notIdle.TryRemove(gone, out _); reported.TryRemove(gone, out _); }
+            foreach (var gone in notIdle.Keys.Except(older)) { notIdle.TryRemove(gone, out _); reported.TryRemove(gone, out _); unkept.TryRemove(gone, out _); }
             var now = clock();
             foreach (var request in older)
             {
                 if (store.Launch(request) is not { Registered: true, Keeper: { } keeper, Session: { } session }) { continue; }
-                if (Channels.TurnOf(session, now) is null)
+                // Ha3GQ: a launch whose spawn settings were never kept could not be resumed, so its healthy keeper is never ended for a refresh.
+                if (ReadSpawn(request, session) is null)
                 {
-                    // Owned by this refresh before it is suspended: a bulk resume (the ending keeper's LinkLost) never starts it too.
-                    refreshing[request] = 0;
-                    var (busy, suspended) = store.SuspendAll([(request, keeper)]);
-                    if (busy is null && suspended.Count == 1)
-                    {
-                        notIdle.TryRemove(request, out _);
-                        await EndRefreshedAsync(request, keeper, ct);
-                        return request;
-                    }
-                    refreshing.TryRemove(request, out _);
+                    if (unkept.TryAdd(request, 0)) { log($"[keeper-release] launch {request:D}: its spawn settings were not kept; it is not refreshed"); }
+                    continue;
                 }
+                // Ha3Ek: the session's delivery claim is held from the suspension to the resume, so a person's end (StopService) is busy
+                // meanwhile rather than satisfied by this keeper's exit and then undone by the resume.
+                var claim = Guid.NewGuid();
+                if (Gate is { } claims && !claims.TryClaim(session, claim)) { continue; }
+                var claimed = Gate is not null;
+                try
+                {
+                    if (Channels.TurnOf(session, now) is null)
+                    {
+                        // Owned by this refresh before it is suspended: a bulk resume (the ending keeper's LinkLost) never starts it too.
+                        refreshing[request] = 0;
+                        var (busy, suspended) = store.SuspendAll([(request, keeper)]);
+                        if (busy is null && suspended.Count == 1)
+                        {
+                            notIdle.TryRemove(request, out _);
+                            await EndRefreshedAsync(request, keeper, ct);
+                            return request;
+                        }
+                        refreshing.TryRemove(request, out _);
+                    }
+                }
+                finally { if (claimed) { Gate!.Release(session, claim); } }
                 var since = notIdle.GetOrAdd(request, now);
                 if (now - since >= NeverIdleAfter && reported.TryAdd(request, 0))
                 {
@@ -694,7 +714,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     log($"not stopping for the update: {busy} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted");
                     throw new TurnsBusyException(busy, wait);
                 }
-                var (inTurn, held) = current.SuspendIdle([.. Connected(current).Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
+                // Ha3Fr: a launch a refresh owns is left to it (its replacement may be registered but not yet named); the update's own
+                // suspension waits on the refresh (suspending) and then finds it again.
+                var (inTurn, held) = current.SuspendIdle([.. Connected(current)
+                    .Where(k => !refreshing.ContainsKey(k.Key) && holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
                 holds.AddRange(held);
                 Holding(held);
                 busy = inTurn.Count;
