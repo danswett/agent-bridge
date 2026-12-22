@@ -2062,6 +2062,19 @@ public sealed class FleetTests : IAsyncLifetime
         public List<FleetHost> PeopleNow { get; } = [];
         public IReadOnlyList<FleetHost> People => PeopleNow;
         public List<(string Machine, string Question, string Choice, string Request)> Trusted { get; } = [];
+        // #1008: each yes to Claude's warning signed: (machine, request); with SignsBypass off none is, as with no relay key.
+        public List<(string Machine, string Request)> Bypassed { get; } = [];
+        public bool SignsBypass { get; set; } = true;
+
+        public SignedCommand? SignBypass(byte[]? machinePublic, string machine, string request)
+        {
+            if (!SignsBypass) { return null; }
+            lock (Bypassed)
+            {
+                Bypassed.Add((machine, request));
+                return new SignedCommand { Body = $"bypass:{request}", By = "by", Mac = "mac" };
+            }
+        }
 
         public SignedCommand? SignTrust(byte[]? machinePublic, string machine, string question, string choice, string request)
         {
