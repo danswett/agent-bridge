@@ -252,7 +252,9 @@ copy no updater can update, and otherwise always names the release running:
   `… at 18:30.` (`updateNowAt`) · `… once <waiting>.`
 - `Updated to 0.1.6, host was away 2.1 s.` (`back.at − leaving.at`, when both are known)
 - `Could not switch to 0.1.6: <reason>. Still on 0.1.5, which works. <next>`. Next is "Try again after HH:MM"
-  (`updateNowAt`), "It tries again at the next update check" (automatic), or "Update again to retry". A newer release found since does not hide it.
+  (`updateNowAt`), "It tries again at the next update check" (automatic), or "Update again to retry". A newer release found since does not hide it,
+  and neither does a downloading, installing or waiting `phase`. Only a later press hides it: a `request` other than the
+  failed `last.request`.
 - `The update could not switch: <reason>. Still on 0.1.5, which works. <next>` when a failed `last` names no
   target or names the release still running (an install that did not take); it is never "Up to date".
 - `The update has not finished: the app is on 0.1.6 but the host is on 0.1.5. <next>` for `code: version-skew`.

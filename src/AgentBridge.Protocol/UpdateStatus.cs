@@ -19,17 +19,20 @@ public static class UpdateStatus
         if (s.Current is not { } running) { return null; }
         var next = s.Available ?? "the update";
         var still = $" Still on {running}.";
-        if (s.Phase == UpdatePhase.Downloading)
+        // A phase never hides a failed or refused switch (Copilot on #8730); only a later press, another Request, is
+        // newer than it. An automatic retry has no Request, so the failure, which says it tries again, stays shown.
+        var failed = s.Last is { Outcome: UpdateOutcome.Failed or UpdateOutcome.Refused } f && !(s.Request is { } r && r != f.Request);
+        if (!failed && s.Phase == UpdatePhase.Downloading)
         {
             return new(UpdateStatusKind.Downloading, $"Downloading {next}{(s.Progress is { } p ? $" ({p}%)" : "")}.{still}");
         }
-        if (s.Phase == UpdatePhase.Installing) { return new(UpdateStatusKind.Preparing, $"Preparing {next}.{still}"); }
+        if (!failed && s.Phase == UpdatePhase.Installing) { return new(UpdateStatusKind.Preparing, $"Preparing {next}.{still}"); }
         // A departure past its return time, or one a later result answered, is over: it never masks that result.
         if (s.Leaving is { } l && l.To != running && l.BackBy > now && (s.Last is null || s.Last.At < l.At))
         {
             return new(UpdateStatusKind.Ready, $"Ready: switching to {l.To} now.{still}");
         }
-        if (s.Phase == UpdatePhase.Waiting)
+        if (!failed && s.Phase == UpdatePhase.Waiting)
         {
             var when = s.UpdateNowAt is { } at ? $"at {Clock(at, zone)}" : $"once {s.Waiting?.TrimEnd('.') ?? "the machine is quiet"}";
             return new(UpdateStatusKind.Ready, $"Ready: switching to {next} {when}.{still}");

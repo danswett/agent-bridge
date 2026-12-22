@@ -47,6 +47,24 @@ public sealed class UpdateStatusTests
         Assert.Equal("Updated to 0.1.6.", Of(s with { Leaving = null })!.Text);
     }
 
+    // A phase never hides a failed or refused switch (Copilot on #8730): only a later press (another Request) is newer.
+    [Theory]
+    [InlineData(UpdatePhase.Downloading)]
+    [InlineData(UpdatePhase.Installing)]
+    [InlineData(UpdatePhase.Waiting)]
+    public void A_phase_does_not_hide_a_failed_switch_unless_a_later_press_runs(UpdatePhase phase)
+    {
+        var s = new UpdateState
+        {
+            Current = "0.1.5", Available = "0.1.7", Phase = phase, Request = "r1",
+            Last = new() { Outcome = UpdateOutcome.Failed, To = "0.1.6", Reason = "installing 0.1.6 failed: exit code 1603", Request = "r1", At = Now },
+        };
+        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.CouldNotSwitch,
+            "Could not switch to 0.1.6: the installer for 0.1.6 failed: exit code 1603. Still on 0.1.5, which works. Update again to retry."), Of(s));
+        Assert.Equal(UpdateStatusKind.CouldNotSwitch, Of(s with { Request = null })!.Kind);
+        Assert.NotEqual(UpdateStatusKind.CouldNotSwitch, Of(s with { Request = "r2" })!.Kind);
+    }
+
     [Theory]
     [InlineData("files in the installation are held by Code.exe (pid 42, DOM\\dan); the old install is intact; try again after Windows releases these files",
         "Code.exe (pid 42, DOM\\dan) holds files in the installation")]
