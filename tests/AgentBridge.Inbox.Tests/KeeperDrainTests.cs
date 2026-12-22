@@ -330,6 +330,29 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal(S.ProviderAdmitted, host.Outcome(b)!.Value.Receipt.State);
     }
 
+    // #8692: the turn report's urgent has the same source as its held. Urgent mail behind the held admission is in the inbox backlog, not the
+    // runtime's FIFO, so the adapter counts it in neither; the report must not read "N held (0 urgent)" while it waits.
+    [Fact]
+    public async Task The_turn_report_counts_urgent_mail_in_the_backlog_that_the_runtime_does_not_hold()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var a = Admit(host, E());
+        var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pass = drain.DrainAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Admit(host, E(cls: MessageClass.Urgent));
+        Admit(host, E());
+        Assert.Equal((3, 1), (drain.Backlog.Count, drain.Backlog.Urgent));
+        var runtimeOnly = new KeeperTurn("t1", now, Held: 1, Urgent: 0);
+        var reported = KeeperTurnReport.Merge(runtimeOnly, () => drain.Backlog)!;
+        Assert.Equal((3, 1, a), (reported.Held, reported.Urgent, reported.Oldest!.Value.Op));
+        Assert.Same(runtimeOnly, KeeperTurnReport.Merge(runtimeOnly, () => null)); // backlog unread: the runtime's own counts stand
+        held.SetResult(new(Outcome.Admitted, "native"));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     // Mail queued before the keeper starts gets the same barrier: startup's first dispatch is the keeper's ordered pass.
     [Fact]
     public async Task Mail_queued_before_start_is_not_overtaken_by_a_retry_or_a_failed_negotiation()

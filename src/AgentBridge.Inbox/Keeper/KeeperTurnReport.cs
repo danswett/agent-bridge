@@ -29,6 +29,13 @@ public static class KeeperTurnReport
         return data;
     }
 
+    // #8600: the runtime's turn widened by the session's inbox backlog (mail behind a held admission the runtime does not hold yet), with the
+    // oldest op waiting; #8692: urgent is widened from the same backlog as held, so urgent never undercounts mail held there (and stays <= held).
+    // The backlog is read off the store only while the turn holds mail; null (unread): the runtime's own counts stand.
+    public static KeeperTurn? Merge(KeeperTurn? t, Func<(int Count, int Urgent, Guid? Oldest, DateTimeOffset? Since)?> backlog) =>
+        t is not { Held: > 0 } || backlog() is not { } b ? t
+            : t with { Held = Math.Max(t.Held, b.Count), Urgent = Math.Max(t.Urgent, b.Urgent), Oldest = b is { Oldest: { } o, Since: { } s } ? (o, s) : null };
+
     // Whether to report now, given what was last reported, over which connection and when (null: nothing reported yet, or the last send failed).
     public static bool Due(KeeperTurn? now, object? channel, (KeeperTurn? Turn, object? Channel, DateTimeOffset At)? last, DateTimeOffset at) =>
         last is not { } l || !ReferenceEquals(l.Channel, channel) || l.Turn != now || now is not null && at - l.At >= Refresh;
