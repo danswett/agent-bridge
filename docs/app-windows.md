@@ -523,7 +523,7 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
 * A host that crashes is started again by the launcher, not by Task Scheduler: the task's
   restart-on-failure acts only when the task fails to launch, never when its process exits
   with an error, so a crash used to leave the machine without a host until the next sign-in
-  (#106). The launcher starts it again after 3 s, 6 s and 12 s (each under the app's 20 s
+  (#106). The launcher starts it again after 3 s, 6 s and 12 s (each under the app's 60 s
   start timeout, so a Start pressed meanwhile gets that host), then gives up and says so in
   the host's log, which the app shows. A host that ran 10 minutes before crashing has its
   attempts back. Only a crash counts, by exit code: an unhandled exception (0xE0434352) or
@@ -548,7 +548,7 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
   time (Settings' Stop and Restart, an update's), so a second waits for the first and finds the
   host stopped, rather than clearing the first's marker (#238). The app then
   waits until the task's run has ended, stopping a host that opens its pipe meanwhile; and ends
-  the run itself if it is still there after the 20 s start timeout, then waits up to the stop
+  the run itself if it is still there after the 60 s start timeout, then waits up to the stop
   timeout for the launcher and its host to be gone, so a Start or Restart after it never takes a
   host on its way out for one that runs. The host is created in the launcher's kill-on-close job
   object (`PROC_THREAD_ATTRIBUTE_JOB_LIST`, never added afterwards), so it ends with the
@@ -612,7 +612,7 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
   outlives the host it waits for by a moment. Task Scheduler drops a run asked for meanwhile
   without a word, so a start right after a stop (Restart, an update that failed to apply, the
   app quitting during one) runs the task only once its last instance has ended, waiting up to
-  the 20 s start timeout for that, and then gives the host it starts the start timeout of its
+  the 60 s start timeout for that, and then gives the host it starts the start timeout of its
   own (#280). A host that instance is still bringing up counts as started.
 
 ### Updates: Velopack, one version for app and host
@@ -1686,6 +1686,8 @@ connector's Install button on a machine the dashboard drives.
   in the `app-pack` job, which keeps it as the `sbom-<runtime>-<version>` artifact on every build).
   A train whose commit is behind main's head gets its provenance from `attest-train.yml`, which
   `attest` dispatches on the release tag, so the source named is the train's commit (#9009).
+  `attest-train.yml` attests only if the run it names is CI's `Release train <commit>` run of that commit.
+  `attest` waits on that run, so a train whose provenance run fails or never starts is red (#9012).
   To check a download: `gh attestation verify Slipgates-win-Setup.exe -R
   danswett/agent-bridge`, and add `--predicate-type https://cyclonedx.org/bom` for the SBOM.
 
