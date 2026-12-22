@@ -30,14 +30,14 @@ public static class AccountsCommands
         {
             switch (args.ElementAtOrDefault(1))
             {
-                case "set" when args.Count >= 3 && args.Count % 2 == 1:
+                case "set" when args.Count >= 3 && Options(args) is { } options:
                     {
-                        if (Option(args, "--agent") is not { } agent) { return Usage(error); }
+                        if (options.GetValueOrDefault("--agent") is not { } agent) { return Usage(error); }
                         if (Ready(args[2], agent, vault, error) is { } refused) { return refused; }
                         error.Write($"Token for '{args[2]}' (masked; or pipe it in): ");
                         var value = readSecret()?.Trim();
                         if (string.IsNullOrEmpty(value)) { error.WriteLine("Nothing was entered; nothing changed."); return 1; }
-                        return await Save(path, vault!, args[2], agent, Option(args, "--expected-login"), Option(args, "--note"), value, check, output, error, profile);
+                        return await Save(path, vault!, args[2], agent, options.GetValueOrDefault("--expected-login"), options.GetValueOrDefault("--note"), value, check, output, error, profile);
                     }
                 default:
                     return Usage(error);
@@ -56,10 +56,12 @@ public static class AccountsCommands
         return 2;
     }
 
-    static string? Option(IReadOnlyList<string> args, string name)
+    // After the name, only known options, each once and with a value; anything else is usage, before a token is read.
+    static Dictionary<string, string>? Options(IReadOnlyList<string> args)
     {
-        for (var i = 0; i < args.Count - 1; i++) { if (args[i] == name) { return args[i + 1]; } }
-        return null;
+        var options = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var i = 3; i < args.Count; i += 2) { if (args[i] is not ("--agent" or "--expected-login" or "--note") || i + 1 >= args.Count || !options.TryAdd(args[i], args[i + 1])) { return null; } }
+        return options;
     }
 
     static int? Ready(string name, string agent, ICredentialVault? vault, TextWriter error)
@@ -113,14 +115,27 @@ public static class AccountsCommands
                 return 1;
             }
             var saved = false;
+            var putBack = true;
             try { saved = ConfigCommands.Save(path, root, error); }
-            finally { if (!saved) { if (previous is null) { vault.Delete(target); } else { vault.Write(target, previous); } } }
-            if (!saved) { error.WriteLine($"Token '{name}' was not saved: config.json could not be written; nothing changed."); return 1; }
+            finally { if (!saved) { putBack = PutBack(vault, target, previous, error); } }
+            if (!saved) { error.WriteLine($"Token '{name}' was not saved: config.json could not be written{(putBack ? "; nothing changed" : "")}."); return 1; }
         }
         var also = profile == "default" ? "" : $" --profile {profile}";
         output.WriteLine($"Saved token '{name}' for {agent}{(expectedLogin is { Length: > 0 } ? $", as {expectedLogin}" : "")}, in this user's Credential Manager on this machine." +
             $" To launch {agent} with it: agent-bridge-host config set{also} launch.agents.{agent}.account '{{\"source\":\"token\",\"name\":\"{name}\"}}'. Restart agent-bridge-host serve{also} to apply it.");
         return 0;
+    }
+
+    // A failed putback is reported here, not thrown, so a config.json exception still reaches the caller as the cause.
+    static bool PutBack(ICredentialVault vault, string target, string? previous, TextWriter error)
+    {
+        try { if (previous is null) { vault.Delete(target); } else { vault.Write(target, previous); } return true; }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or ExternalException or ArgumentException)
+        {
+            error.WriteLine($"{target} could not be put back in Credential Manager ({e.Message}): it holds the new value, " +
+                (previous is null ? "which config.json does not list; remove it there." : "not the earlier one; run accounts set again."));
+            return false;
+        }
     }
 
     static bool Reserved(string name) => name.Equals("login", StringComparison.OrdinalIgnoreCase) || name.Equals("default", StringComparison.OrdinalIgnoreCase);
