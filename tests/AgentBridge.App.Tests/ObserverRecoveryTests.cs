@@ -100,6 +100,7 @@ public sealed class ObserverRecoveryTests : IDisposable
     [InlineData(true, "{damaged")]
     [InlineData(true, """{"Processes":[{"Id":300,"Started":1,"Kind":"host"}]}""")]
     [InlineData(true, """{"Generation":3,"Processes":[{"Id":300}]}""")]
+    [InlineData(true, """{"Generation":3,"Processes":[{"Id":300,"Started":1,"Kind":"host"}],"EvidenceLost":true,"EvidenceLost":false}""")]
     public void A_damaged_kept_record_never_proves_the_stop(bool reparented, string damaged)
     {
         Pair(300, 301, Next.Slot.RelativePath);
@@ -114,6 +115,48 @@ public sealed class ObserverRecoveryTests : IDisposable
         table.Remove(300);
         Assert.False(actions.StopFailedPair(Record));
         Assert.Single(Directory.GetFiles(root, "switch-failed-pair.damaged-g3-*.json"));
+    }
+
+    // A record or journal that is a link is never followed: it counts as damaged, set aside, and what it points at is untouched.
+    [Fact]
+    public void A_linked_record_or_journal_is_damaged_and_never_followed()
+    {
+        var outside = Path.Combine(profile, "outside.json");
+        File.WriteAllText(outside, """{"Generation":3,"Processes":[],"EvidenceLost":false}""");
+        try { File.CreateSymbolicLink(Path.Combine(root, ObserverRecovery.FailedPairFile), outside); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return; }
+        File.CreateSymbolicLink(Path.Combine(root, ObserverRecovery.FailuresFile), outside);
+        Pair(300, 301, Next.Slot.RelativePath);
+        var actions = Actions;
+
+        Assert.False(actions.StopFailedPair(Record));
+        actions.Account(Record);
+        Assert.Single(Directory.GetFiles(root, "switch-failed-pair.damaged-g3-*.json"));
+        Assert.Single(Directory.GetFiles(root, "switch-failures.damaged-*.json"));
+        Assert.True(JsonSerializer.Deserialize<ObserverRecovery.Journal>(File.ReadAllBytes(Path.Combine(root, ObserverRecovery.FailuresFile)))!.HistoryLost);
+        Assert.Equal("""{"Generation":3,"Processes":[],"EvidenceLost":false}""", File.ReadAllText(outside));
+    }
+
+    [Fact]
+    public void A_journal_with_a_duplicate_member_is_damaged()
+    {
+        File.WriteAllText(Path.Combine(root, ObserverRecovery.FailuresFile),
+            """{"HistoryLost":true,"HistoryLost":false,"Failures":[]}""");
+
+        Actions.Account(Record);
+        Assert.Single(Directory.GetFiles(root, "switch-failures.damaged-*.json"));
+        Assert.True(JsonSerializer.Deserialize<ObserverRecovery.Journal>(File.ReadAllBytes(Path.Combine(root, ObserverRecovery.FailuresFile)))!.HistoryLost);
+    }
+
+    // The launcher's id reused between the census and the look at its parent: that parent is no alias of the failed pair.
+    [Fact]
+    public void A_launcher_whose_id_was_reused_has_an_unknown_alias()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var install = new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []);
+
+        Assert.Equal((true, table[301][1]), install.RootAliasAbove(table[301][0]));
+        Assert.Equal((false, null), install.RootAliasAbove(table[301][0] with { StartedAt = T }));
     }
 
     // A host running from the failed slot is ended even when its launcher runs from elsewhere.
@@ -219,6 +262,27 @@ public sealed class ObserverRecoveryTests : IDisposable
 
         Assert.Equal("stopped by a person", File.ReadAllText(marker));
         Assert.Empty(starts);
+    }
+
+    // A root alias that came up while the lock was awaited is seen again under it: no second one is started.
+    [Fact]
+    public void A_root_alias_started_while_the_lock_is_awaited_is_not_started_again()
+    {
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => true, starts.Add, (pid, _) => table.ContainsKey(pid)) { Time = new Ending(() => table[1] = [new(1, T, Path.Combine(root, Exe("agent-bridge-hostw")))]) }.Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Empty(starts);
+    }
+
+    // A start that fails (the image gone, access refused) leaves the step pending for the next pass, never escapes it.
+    [Fact]
+    public void A_start_that_fails_leaves_the_step_pending()
+    {
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => true, _ => throw new System.ComponentModel.Win32Exception(2), (pid, _) => table.ContainsKey(pid)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
     }
 
     [Fact]
