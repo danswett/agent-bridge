@@ -480,6 +480,7 @@ const NOT_REPLAYED = {
   PushListResult: 'the PWA does not call push.list',
   PushDevice: 'the PWA does not call push.list',
   AttachmentRef: 'written as ReplyRequest\'s attachments, replayed there',
+  AttachmentFacts: 'host-only: what a signed agent message says a file is; never on the wire',
   BlobRef: 'written by the blob-store path of uploadAttachment, which needs a relay',
   ResumableIncomplete: 'read only within LaunchOptions, and not yet by the PWA (#95 S3)',
   LaunchDefaults: 'read only within LaunchOptions, where it must name an agent and a workspace offered',
@@ -536,8 +537,8 @@ const NOT_REPLAYED = {
   ShowWindowResult: 'the PWA does not read session.window.show results yet (#5058)',
   ClearInputRequest: 'sent as a plain { id, confirm? } object by sessions-page clearInput; no typed writer yet (owner P0, Dec 14)',
   ClearInputResult: 'read by ClearInput by outcome only, an unknown one shown as not cleared (clear-input.test.mjs)',
-  ToHeadlessRequest: 'the PWA does not send session.to-headless yet (its row menu is C3)',
-  ToHeadlessResult: 'the PWA does not read session.to-headless results yet (its row menu is C3)',
+  ToHeadlessRequest: 'sent as a plain { id } object by sessions-page toHeadless; no typed writer yet',
+  ToHeadlessResult: 'read by ToHeadless by outcome only, an unknown one shown as not converted (to-headless.test.mjs)',
 
   JournalEntry: 'read by readEntry into what Review shows, not as sent; test/unit/diagnostics.test.mjs replays it',
   JournalStage: 'part of JournalEntry, read by readEntry',
