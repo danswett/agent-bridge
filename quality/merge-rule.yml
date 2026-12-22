@@ -78,7 +78,11 @@ size_cap:
     - { pr: 7279, head: ac71c4a67793a0c21ddec090723e2d6b4f8c80bc, reason: "Chief S55 m4431 Dec 21 size grant for the exact head: 1060 WHOLE, exact head only, void on growth" }
     - { pr: 9119, head: 9cb645f710f0cbf35c09194a753611a65001eb8b, reason: "QL R11b Dec 22 size grant for the exact head: 443 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 9132, head: ac53dd1e53ae283c986fdecf90a1ab5a8e4400fe, reason: "QL R11b Dec 22 size grant for the exact head: 545 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
-    - { pr: 8626, head: 897387912d1f4df92705478e75122db71150613a, reason: "QL R11b Dec 22 size grant for the exact head: 531 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8626, head: bc0278eed42bab9c892dcb194aefa5b2d2aa0660, reason: "QL R11b Dec 22 size grant for the exact head: 531 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 7276, head: 59c9724fd75c30db9aaf70219e503eefae0ccd3e, reason: "QL R11b Dec 22 size grant for the exact head: 569 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8484, head: c651610fe70eac2a6e192dec4e670d45c23affe5, reason: "QL R11b Dec 22 size grant for the exact head: 571 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 7679, head: 71e94998b4432e506cea54f2dc5153d12a036936, reason: "QL R11b Dec 22 size grant for the exact head: 458 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8023, head: 5fa9f640a159e510e66472cdab61e5f786271d17, reason: "QL R11b Dec 21 20:50 size grant (Eng m5834 concurs) for the exact head: 605 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
 
 # Who posts merge-rule, as GraphQL names it (without REST's "[bot]"): the merge-rule GitHub App
 # (docs/merge-rule-app.md, App ID 5607979), so the evaluator recognises its own earlier post and
