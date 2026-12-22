@@ -24,6 +24,13 @@ public sealed partial class SessionDriver
         expectedPrompts.Add(new(send, now, words, label));
     }
 
+    // A send that failed before its words reached the agent: its words are not to come, so they
+    // cannot stand beside a retry's (identical words twice read as ambiguous) or claim a later prompt.
+    public void Retire(long send)
+    {
+        lock (gate) { expectedPrompts.RemoveAll(p => p.Send == send); }
+    }
+
     internal (IReadOnlyList<(string Turn, string? Label)> Attributed, (DriverKind? Kind, string? Principal) Driver, (bool IsAgent, string? Label) Sender) ObservePrompts(
         Session full, TimeProvider time, TimeSpan arm, string? prompt, int prompts, string? promptTurn, IReadOnlyList<DriverPrompt> read, bool discarded)
     {

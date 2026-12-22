@@ -620,6 +620,30 @@ public class DriverTests
         Assert.Empty(driver.AttributePrompts(prompts, Fixture.T0));
     }
 
+    // A press armed before its words were read: an arm meanwhile must not take the press's words,
+    // nor the press take the newer arm's.
+    [Fact]
+    public void Words_known_late_reach_their_own_send_after_a_newer_arm()
+    {
+        var driver = new SessionDrivers().For(Id);
+        var press = driver.ArmDriver("agent", Fixture.T0, Principal, wordsToCome: true);
+        driver.ArmAgent(Fixture.T0, Principal, "newer", "newer");
+        driver.Expect("mine", press);
+        DriverPrompt[] prompts = [new("t1", "mine", null), new("t2", "newer", null)];
+        Assert.Equal([("t1", Principal), ("t2", "newer")], driver.AttributePrompts(prompts, Fixture.T0));
+    }
+
+    // A send that failed leaves no words behind to stand beside its retry's.
+    [Fact]
+    public void A_retired_send_leaves_its_retry_unambiguous()
+    {
+        var driver = new SessionDrivers().For(Id);
+        var failed = driver.ArmDriver("agent", Fixture.T0, Principal, words: "same");
+        driver.Retire(failed);
+        driver.ArmDriver("agent", Fixture.T0, Principal, words: "same");
+        Assert.Equal("t", Assert.Single(driver.AttributePrompts([new("t", "same", null)], Fixture.T0)).Turn);
+    }
+
     [Theory]
     [InlineData("\" \"")]
     [InlineData("""[{"type":"text","text":" "}]""")]

@@ -52,13 +52,21 @@ public class MainTextTests
     [Theory]
     [InlineData("file")]
     [InlineData("drop")]
+    [InlineData("reset")]
     public void Tracker_discards_prompt_evidence_for_another_file_or_an_overlong_row(string loss)
     {
         using var f = new Fixture();
         var p = new Tracked(f, options: new SessionSourceOptions { CopilotHome = f.CopilotHome, ClaudeHome = f.ClaudeHome, CodexHome = f.CodexHome, MaxLineBytes = 1000 });
-        p.Update(Copilot.User("go", 2));
+        p.Update(Copilot.User("go", 2), Copilot.Assistant(new string('a', 500), 3));
         Assert.False(p.Tracker.PromptsDiscarded);
         if (loss == "drop") { p.Update(Copilot.Assistant(new string('x', 2000), 3)); }
+        else if (loss == "reset")
+        {
+            // The reset's replayed prompts are parsed, then reading the anchor fails.
+            File.WriteAllText(p.Path, Copilot.User("go", 2) + "\n");
+            p.Tracker.Tail!.AfterParse = () => throw new IOException("synthetic");
+            p.Tracker.Update(p.Discovered);
+        }
         else { var other = p.Discovered with { TranscriptPath = p.Path + ".copy" }; p.Tracker.Update(other); File.Copy(p.Path, other.TranscriptPath!); p.Tracker.Update(other); }
         Assert.True(p.Tracker.PromptsDiscarded);
     }

@@ -177,8 +177,9 @@ public sealed partial class SessionDriver
     // nothing to compare against. wordsToCome: they will be known later (Expect).
     // label: what the host's delivery knows of the sender from the verified envelope, shown as the
     // prompt's sender; without one it is the principal, as for the Home Assistant connector.
-    public void ArmDriver(string by, DateTimeOffset now, string? agentPrincipal = null, string? words = null, bool wordsToCome = false, string? label = null) =>
-        Apply(by, now, agentPrincipal, null, false, words, wordsToCome, null, label);
+    // Returns the send it armed, for Expect and Retire to name it after a later arm replaced it.
+    public long ArmDriver(string by, DateTimeOffset now, string? agentPrincipal = null, string? words = null, bool wordsToCome = false, string? label = null) =>
+        Swap(by, now, agentPrincipal, null, false, words, wordsToCome, null, label).Generation;
 
     // The whole launch, opening turn included, before anyone hears of it: a source told first
     // would observe an opening turn already here without spending the arm on it. Its words are
@@ -219,11 +220,18 @@ public sealed partial class SessionDriver
     internal void ApplyIf(string by, DateTimeOffset? pending, long generation) => Apply(by, pending, null, null, false, null, false, generation);
 
     // The words the reply armed for is being sent with, once they are known (a press of Send arms
-    // before the box is read). For the arm pending now; a later arm forgets them.
-    public void Expect(string text)
+    // before the box is read). For the arm pending now; a later arm forgets them. send: the send
+    // the words are for; once another arm replaced it, only that send's own expectation takes them.
+    public void Expect(string text, long? send = null)
     {
         lock (gate)
         {
+            if (send is { } s && s != expectedSend)
+            {
+                var own = expectedPrompts.FindIndex(p => p.Send == s);
+                if (own >= 0 && Collapse(text) is { Length: > 0 } words) { expectedPrompts[own] = expectedPrompts[own] with { Words = words }; }
+                return;
+            }
             if ((pendingAt is not null || wordsToCome) && Collapse(text) is { Length: > 0 } said)
             {
                 var index = expectedPrompts.FindIndex(p => p.Send == expectedSend);

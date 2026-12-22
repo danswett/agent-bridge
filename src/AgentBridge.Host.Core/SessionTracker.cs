@@ -204,7 +204,8 @@ internal sealed class SessionTracker
             var outcome = _tail.Read(_receiptSink is null ? _parser : _receiptSink);
             _receiptSink?.Finish(outcome);
             // A read from the start after the first (reset, or another file) may hold rows changed since an arm.
-            if (outcome == TailOutcome.Restarted) { PromptsDiscarded |= _readFromStart; _readFromStart = true; }
+            // Unreadable too: a reset can parse replayed prompts and then fail at the anchor.
+            if (outcome is TailOutcome.Restarted or TailOutcome.Unreadable) { PromptsDiscarded |= _readFromStart; _readFromStart = true; }
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);
             TranscriptComplete = _tail.Complete;
             changed |= outcome is TailOutcome.Appended or TailOutcome.Restarted or TailOutcome.Unreadable;
