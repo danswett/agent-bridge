@@ -273,6 +273,10 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         }
     }
 
+    // #8257 review: whether a first prompt is held for the launch now, by the rule Hold prunes by (an unexpired or committed hold), so the
+    // launcher knows a refused attempt took the hold itself and lets it go.
+    public bool IsHeld(Guid launch) => held.TryGetValue(launch, out var first) && (first.Committed is not null || clock() - first.At <= HeldFor);
+
     // #8257 review: a launch refused after its prompt was held lets the hold go now, rather than counting against the account's room for
     // HeldFor. A hold its keeper already committed is kept: that prompt is still owed to the session.
     public void Release(Guid launch)

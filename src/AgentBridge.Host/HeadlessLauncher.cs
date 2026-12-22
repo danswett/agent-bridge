@@ -325,6 +325,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = start.Request.Resume, Reopens = start.Request.Resume is not null };
         if (!pending.TryAdd(start.Key, waiting)) { return new(LaunchOutcome.Refused, "this launch request is already starting"); }
         abandoned.TryRemove(start.Key, out _);
+        // #8257 review: whether this attempt is the one taking the first prompt's hold, so a refusal below lets go of a hold it took (a replay
+        // of a row whose original never held one too) but never of one an earlier attempt still owes its row.
+        var tookHold = start.Request.Prompt is { Length: > 0 } && FirstPromptHeld is { } isHeld && !isHeld(start.Key);
         // #7803: a prompt that was not held (the account signed out under the launch, or as many launches as are kept already wait for
         // their keepers) was only logged, and the launch went on to answer Started for a session that then sat idle with no instructions.
         if (start.Request.Prompt is { Length: > 0 } prompt && HoldFirstPrompt?.Invoke(start.Key, prompt, start.Peer) == false)
@@ -341,9 +344,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             void Unclaim()
             {
                 pending.TryRemove(new(start.Key, waiting));
-                if (Existing()?.Launch(start.Key) is null)
+                var fresh = Existing()?.Launch(start.Key) is null;
+                if (fresh || tookHold) { ReleaseFirstPrompt?.Invoke(start.Key); }
+                if (fresh)
                 {
-                    ReleaseFirstPrompt?.Invoke(start.Key);
                     try { File.Delete(SpawnFile(start.Key)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
                 }
             }
@@ -363,7 +367,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 // the adopt commits, so a stale one leaves the source (or the suspended row) intact rather than refusing after the handover.
                 if ((start.Holder?.Invoke() ?? start.StillFresh?.Invoke()) is { } holderNow)
                 {
-                    // A replay's row may still owe the original its prompt; Unclaim releases only a fresh adoption's.
+                    // A replay's row may still owe the original its prompt; Unclaim releases a fresh adoption's, or a hold this attempt took.
                     Unclaim();
                     return new(LaunchOutcome.Refused, holderNow);
                 }
@@ -388,7 +392,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (reply.Status == AgentBridge.Inbox.Launch.LaunchStatus.Refused)
         {
             pending.TryRemove(new(start.Key, waiting));
-            if (start.Request.Resume is not null && Existing()?.Launch(start.Key) is null) { ReleaseFirstPrompt?.Invoke(start.Key); }
+            if (start.Request.Resume is not null && (tookHold || Existing()?.Launch(start.Key) is null)) { ReleaseFirstPrompt?.Invoke(start.Key); }
             if (start.Request.Resume is not null && reply.Refused is { } said && said == heldLate) { return new(LaunchOutcome.Refused, said); }
             return new(LaunchOutcome.Refused, ResumeRefusal(reply.Refused) ?? $"the headless launch was refused ({reply.Refused})");
         }
