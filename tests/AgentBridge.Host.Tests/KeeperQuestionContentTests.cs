@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading.Channels;
 using AgentBridge.Host;
@@ -234,13 +235,29 @@ sealed class QuestionKeeper : IDisposable
     readonly Channel<RuntimeEvent> events = Channel.CreateUnbounded<RuntimeEvent>();
     readonly CancellationTokenSource stop = new();
     readonly List<string> log = [], marks = [];
-    long cursor;
+    long cursor, handled;
     QuestionKeeper(QuestionHost host, IInboxAdapter? adapter)
     {
         Current = host;
         reports = new(Guid.Parse("11111111-1111-1111-1111-111111111111"), () => "sess_1", Guid.Parse("33333333-3333-3333-3333-333333333333"), () => Current,
             line => { lock (log) { log.Add(line); } }, adapter: adapter ?? Adapter) { Retry = TimeSpan.FromMilliseconds(10) };
-        _ = reports.RunAsync(events.Reader.ReadAllAsync(), stop.Token);
+        _ = reports.RunAsync(Counted(), stop.Token);
+    }
+
+    // Counts each event once RunAsync has handled it (asked for the next), so a test can act only after an event has taken effect.
+    async IAsyncEnumerable<RuntimeEvent> Counted([EnumeratorCancellation] CancellationToken ct = default)
+    {
+        await foreach (var e in events.Reader.ReadAllAsync(ct))
+        {
+            yield return e;
+            Interlocked.Increment(ref handled);
+        }
+    }
+    // Everything said so far has been handled, without sending anything to a host (Settled needs a host that answers).
+    public Task Consumed()
+    {
+        var said = Interlocked.Read(ref cursor);
+        return Until(() => Interlocked.Read(ref handled) >= said);
     }
 
     // A keeper whose session was named on that host, which answered the naming with that ack.

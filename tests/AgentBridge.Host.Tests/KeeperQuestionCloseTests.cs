@@ -53,6 +53,7 @@ public sealed class KeeperQuestionCloseTests
         var question = keeper.Open(Asks);
         await QuestionKeeper.Until(() => keeper.Log.Length > 0);
         keeper.Say("question-closed", question);
+        await keeper.Consumed(); // the close has stopped the trying before the host comes back
         host.Fails = false;
         await keeper.Settled();
         await Task.Delay(50); // several of the 10 ms tries the open would have made
@@ -134,7 +135,7 @@ public sealed class KeeperQuestionCloseTests
         second.Fails = true;
         keeper.Say("question-closed", owed); // being tried on the host that recorded it when the rollback is named
         await QuestionKeeper.Until(() => keeper.Log.Count(line => line.Contains("close could not be reported")) > 1);
-        second.Fails = false;
+        // second stays away: a retry that got through before the rollback is named would send the owed close regardless.
         await keeper.Name(rolledBack, """{"result":"committed"}""");
         keeper.Say("question-closed", open);
         await keeper.Settled();
