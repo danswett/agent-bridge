@@ -1,4 +1,4 @@
-﻿namespace AgentBridge.App.Core;
+namespace AgentBridge.App.Core;
 
 // When the app window may be swapped for a newer version's (#8404, D4): at once if it is not in
 // front; otherwise after 30 s with no input; in any case 10 minutes after the version was prepared.

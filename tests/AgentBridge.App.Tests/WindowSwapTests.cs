@@ -1,4 +1,4 @@
-﻿using AgentBridge.App.Core;
+using AgentBridge.App.Core;
 using Xunit;
 
 // The app window swap (#8404): when it may run (D4) and the hand-over between the old window and

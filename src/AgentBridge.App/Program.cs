@@ -98,6 +98,18 @@ public static class Program
             new App(options, single, installed);
         });
         ToastActivator.Stop();
+        // Slots off, an app that did not confirm the handover, one from before #8955 (#8945 d): the lock let go first, then it starts.
+        if (App.RestartWith is { } restart)
+        {
+            single.Dispose();
+            try
+            {
+                var start = new System.Diagnostics.ProcessStartInfo(restart) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(restart)! };
+                foreach (var a in SettingsViewModel.SlotsOffRestartArguments(options.Profile, options.Background)) { start.ArgumentList.Add(a); }
+                System.Diagnostics.Process.Start(start)?.Dispose();
+            }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException or InvalidOperationException) { AppLog.Write($"slots off: {restart} did not start: {e.Message}"); }
+        }
         // Said in the self-test's log: on CI, a run whose result showed no failure once ended with
         // exit code 1, and this tells the app's own code from what happened after it.
         if (options.SelfTest is not null) { AppLog.Write($"self-test: the app ends with exit code {App.ExitCode}"); }
@@ -160,6 +172,7 @@ sealed class SingleInstance : IDisposable
         var name = options.SelfTest is not null ? $"AgentBridgeApp.selftest.{Environment.ProcessId}" : options.Demo ? "AgentBridgeApp.demo" : $"AgentBridgeApp.{options.Profile}";
         // A take-over (#8404) starts beside the window it replaces and takes the lock once that one lets go (App.TakeOver).
         var mutex = new Mutex(!options.TakeOver, $@"Local\{name}", out var mine);
+        if (!mine && options.Handover && !options.TakeOver && options.SelfTest is null) { AppHandover.Confirm(options.Profile); mine = AppHandover.Claim(mutex, AppHandover.Wait); }
         var show = new EventWaitHandle(false, EventResetMode.AutoReset, $@"Local\{name}.show");
         if (mine || options.TakeOver) { return new SingleInstance(mutex, show, name); }
         if (!options.Background && !options.ToastActivated) { show.Set(); }
@@ -174,8 +187,11 @@ sealed class SingleInstance : IDisposable
         try { mutex.ReleaseMutex(); } catch (ApplicationException) { }
     }
 
+    bool disposed;
     public void Dispose()
     {
+        if (disposed) { return; }
+        disposed = true;
         ReleaseMain();
         mutex.Dispose();
         Show.Dispose();
