@@ -138,10 +138,12 @@ static partial class CiClusterPrs
             // The run must be this repository's, so a check's URL can't point the reads at another repository.
             if (!shard.Success || !url.Success || !string.Equals(url.Groups["repo"].Value, repository, StringComparison.OrdinalIgnoreCase)
                 || check.GetProperty("completedAt").GetString() is not { } done) continue;
+            // The pattern allows 19 digits, more than a long holds; a check whose ids don't fit is skipped, not the whole scan.
+            if (!long.TryParse(url.Groups["run"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var run)
+                || !long.TryParse(url.Groups["job"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var job)) continue;
             var completed = DateTimeOffset.Parse(done, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
             if (completed >= since)
-                list.Add(new(pr, head, shard.Groups["os"].Value, int.Parse(shard.Groups["k"].Value, CultureInfo.InvariantCulture),
-                    long.Parse(url.Groups["run"].Value, CultureInfo.InvariantCulture), long.Parse(url.Groups["job"].Value, CultureInfo.InvariantCulture), completed));
+                list.Add(new(pr, head, shard.Groups["os"].Value, int.Parse(shard.Groups["k"].Value, CultureInfo.InvariantCulture), run, job, completed));
         }
     }
 
