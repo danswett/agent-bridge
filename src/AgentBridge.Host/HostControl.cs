@@ -47,7 +47,8 @@ public sealed class HostControlOptions
     public Action? PrepareReplacement { get; init; }
     public Func<Task<IDisposable?>>? PrepareStop { get; init; }
     // An update's stop (PlannedReplacement): the same fence, waiting longer (HostStopRequest.ReplacementFence).
-    public Func<CancellationToken, Task<IDisposable?>>? PrepareUpdateStop { get; init; }
+    // With the request's TurnWait (a person's Update, #8864) keepers in a turn get that long to finish it.
+    public Func<TimeSpan?, CancellationToken, Task<IDisposable?>>? PrepareUpdateStop { get; init; }
     public required Action Restart { get; init; }
     // The same restart, for a host.restart that says a person asked for it (#1964); Restart where nothing is given.
     public Action? RestartAsked { get; init; }
@@ -369,6 +370,7 @@ public sealed class HostControl
                 log("stopping: asked by the app");
                 var abandonProbes = Read<HostStopRequest>(data)?.AbandonUsageProbes == true;
                 var replacement = Read<HostStopRequest>(data)?.PlannedReplacement == true;
+                var turnWait = HostStopRequest.TurnWaitFor(Read<HostStopRequest>(data)?.TurnWait);
                 IDisposable? prepared;
                 if (replacement && options.PrepareUpdateStop is { } updateStop)
                 {
@@ -376,12 +378,13 @@ public sealed class HostControl
                     // goes meanwhile, nothing will install or restore, so the fence is given back and the host stays up.
                     using var gone = new CancellationTokenSource();
                     _ = channel.Closed.ContinueWith(_ => { try { gone.Cancel(); } catch (ObjectDisposedException) { } }, TaskScheduler.Default);
-                    try { prepared = await updateStop(gone.Token); }
+                    try { prepared = await updateStop(turnWait, gone.Token); }
                     catch (OperationCanceledException) when (gone.IsCancellationRequested)
                     {
                         log("not stopping for the update: the app that asked went before deliveries here finished");
                         throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
                     }
+                    catch (TurnsBusyException e) { throw new InvalidOperationException(e.Message); }
                     if (prepared is null) { throw new InvalidOperationException(HostStopRequest.DeliveryBusy); }
                     if (gone.IsCancellationRequested || channel.Closed.IsCompleted)
                     {
@@ -486,15 +489,25 @@ public sealed class HostControl
     {
         if (request.RegisterMcp && (options.AgentSetup is null || (request.AgentMessagingScope ?? Configured().AgentMessagingScope) != "same-person"))
             throw new InvalidOperationException("MCP setup requires a current host and agent messaging turned on.");
+        string? mcpProblem = null;
         // The scope asked for is the one in force (a kill counts): nothing is written and nothing is logged for it.
         if (request.AgentMessagingScope is { } sameScope && Configured().AgentMessagingScope == sameScope)
         {
-            if (sameScope == "off") { options.AgentSetup?.MessagingMcp(false, ownedOnly: true); }
+            // An entry the host will not remove does not stop the rest of this save, as on any other scope save (#8397).
+            if (sameScope == "off")
+            {
+                try { options.AgentSetup?.MessagingMcp(false, ownedOnly: true); }
+                catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+                {
+                    log($"agent messaging is off but its MCP entry was left as it is: {e.Message}");
+                    mcpProblem = $"Agent messaging is off. The {Product.Name} MCP entry was left as it is: {e.Message}";
+                }
+            }
             request = request with { AgentMessagingScope = null };
             if (request == new SettingsRequest() && devices is null)
             {
                 var unchanged = Configured();
-                return new SettingsResult(unchanged, NeedsRestart(unchanged));
+                return new SettingsResult(unchanged, NeedsRestart(unchanged), McpProblem: mcpProblem);
             }
         }
         // Made from a list that is no longer the one saved: nothing is changed, and the caller
@@ -503,7 +516,7 @@ public sealed class HostControl
             && !(before.RemoteFolderTrustDevices ?? []).ToHashSet(StringComparer.Ordinal).SetEquals(was.Where(d => d is not null)))
         {
             log("settings not changed by the app: the devices approved for folder trust changed meanwhile");
-            return new SettingsResult(before, NeedsRestart(before), Conflict: true);
+            return new SettingsResult(before, NeedsRestart(before), Conflict: true, McpProblem: mcpProblem);
         }
         // The keep-awake is applied to the running service as well as saved, so what is saved must
         // read back as asked: a file the host rejects for another setting reads as all defaults,
@@ -556,7 +569,11 @@ public sealed class HostControl
             {
                 Changed();
                 log($"agent messaging scope saved but MCP setup failed: {e.Message}");
-                throw new InvalidOperationException($"Messaging scope was saved, but MCP setup failed: {e.Message}", e);
+                // Only a registration the person asked for with this save fails it (#8397). Saving the scope and keeping
+                // an existing entry current are separate: before, an entry the host would not touch made every scope save
+                // an error, though the scope had been saved.
+                if (request.RegisterMcp) { throw new InvalidOperationException($"Messaging scope was saved, but MCP setup failed: {e.Message}", e); }
+                mcpProblem = $"Messaging scope was saved. The {Product.Name} MCP entry was left as it is: {e.Message}";
             }
         }
         log($"settings changed by the app{(request.RemoteApproval is { } r ? $": remote approval {(r ? "on" : "off")}" : "")}{(request.RemoteFolderTrust is { } t ? $"; folder trust from devices {(t ? "on" : "off")}" : "")}{(devices is not null ? $"; devices approved for folder trust: {(devices.Count == 0 ? "none" : string.Join(", ", devices.Select(d => d[..8])))}" : "")}{(request.DevBoxKeepAwake is { } k ? $"; Dev Box keep-awake {(k ? "on" : "off")}" : "")}{(request.PhoneSignIn is { } p ? $"; sign-in from devices {(p ? "on" : "off")} at the next start" : "")}{(request.Name is not null ? "; machine name changed" : "")}");
@@ -564,7 +581,7 @@ public sealed class HostControl
         if (request.AgentMessagingScope is { } messagingScope) { log($"agent messaging scope changed by the app: {messagingScope}"); }
         var now = Configured();
         Changed();
-        return new SettingsResult(now, NeedsRestart(now), McpRegistration: mcp);
+        return new SettingsResult(now, NeedsRestart(now), McpRegistration: mcp, McpProblem: mcpProblem);
     }
 
     // Only ever with the relay that issued the account, so the app never sends the token

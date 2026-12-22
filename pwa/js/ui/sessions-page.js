@@ -13,6 +13,7 @@ import { h } from './dom.js';
 import { SessionListView, renderMachines, renderMachineTabs } from './views.js';
 import { LaunchPanel } from './launch-view.js';
 import { AnswerService } from '../answer-service.js';
+import { keepAnswers } from '../answer-state.js';
 import { TurnClock } from '../turn-clock.js';
 import { ReplyService } from '../reply-service.js';
 import { accountStore } from '../signin.js';
@@ -203,7 +204,9 @@ export class SessionsPage {
     // holds even if one is pressed anyway. What was sent before stays to be resent: the machine
     // checks it against the live question or session.
     const accepts = (hostId) => !!hosts.route(hostId);
+    const replyScope = replyAccount(accountStore.load(storage));
     this.answers = new AnswerService({ current, accepts, ...timing, marks: 'answer' });
+    if (replyScope) { keepAnswers(this.answers, { storage, account: replyScope }); }
     this.turns = new TurnClock();
     const doc = globalThis.document;
     let timingPending = false;
@@ -222,7 +225,6 @@ export class SessionsPage {
       unready?.();
       doc?.removeEventListener('visibilitychange', hidden);
     };
-    const replyScope = replyAccount(accountStore.load(storage));
     this.replies = new ReplyService({ current, accepts, ...timing, blobs, onTap: (e) => this.turns.sent(e.hostId, e.sessionId),
       persistence: replyScope ? { storage, account: replyScope } : null });
     this.stops = new StopService({ current, accepts, ...timing });
@@ -1140,6 +1142,7 @@ export class SessionsPage {
     const base = {
       hostId: id,
       machineName: name,
+      os: link?.machine?.os ?? null,
       held,
       // Through the cache: one ask at a time per machine, and its answer is kept for the next time the page shows.
       load: ({ fresh = false } = {}) => this.launchOptions.ask(id, () => this.#askMachine(id), { fresh }),
