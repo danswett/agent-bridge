@@ -205,7 +205,7 @@ suites:
     # The fleet launch brief composer and its pinned standing rules (docs/design/shared-launch-brief.md).
     command: dotnet test tests/AgentBridge.Blueprint.Tests -c Release
     where: ci.yml product
-    baseline: { tests: 20, seconds: 1 }
+    baseline: { tests: 22, seconds: 1 }
     status: exists
 
   - id: roster
