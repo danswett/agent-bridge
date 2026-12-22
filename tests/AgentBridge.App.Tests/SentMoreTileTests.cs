@@ -17,7 +17,7 @@ public sealed class SentMoreTileTests
         Assert.Equal(2, starts);
         fourth.SetResult();
         Assert.False(opening.IsCompleted);
-        Assert.True(tile.CanOpen(shown: 0));
+        Assert.False(tile.CanOpen(shown: 0));
         fifth.SetException(new IOException("lost"));
         await opening;
 
@@ -25,6 +25,28 @@ public sealed class SentMoreTileTests
         Assert.Equal(2, starts);
         Assert.False(tile.CanOpen(shown: 0));
         Assert.True(tile.CanOpen(shown: 1));
+    }
+
+    // #8693: an open is single-flight: a second click before the images settle is ignored, so only the first enlarges,
+    // and nothing (a late Fill either) may open the tile again until it settles.
+    [Fact]
+    public async Task A_second_open_while_one_is_pending_is_ignored_until_it_settles()
+    {
+        var fourth = new TaskCompletionSource();
+        var starts = 0;
+        var tile = new SentMoreTile([() => { starts++; return fourth.Task; }]);
+
+        var first = tile.OpenAsync(() => 0);
+        Assert.False(tile.CanOpen(shown: 1));
+        var second = tile.OpenAsync(() => 0);
+        Assert.True(second.IsCompleted);
+        Assert.False(await second);
+        Assert.False(first.IsCompleted);
+        fourth.SetResult();
+        Assert.True(await first);
+        Assert.Equal(1, starts);
+        Assert.True(tile.CanOpen(shown: 1));
+        Assert.True(await tile.OpenAsync(() => 1));
     }
 
     [Fact]
