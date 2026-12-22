@@ -137,6 +137,28 @@ public class TranscriptFileSizeTests
         Assert.True(partial.Value.Consumed < new FileInfo(path).Length);
     }
 
+    // #8458 HsmcQ: the reading's session is the committed, unbudgeted one the stop checks read (GetForStop), never the listed form, whose
+    // budget can drop every sub-agent (escaped text) while a running task agent counts in no background.
+    [Fact]
+    public async Task A_turn_reading_is_the_committed_full_session_not_the_budgeted_list_form()
+    {
+        using var f = new Fixture();
+        const string id = "7a7a7a7a-7a7a-47a7-87a7-7a7a7a7a7a7a";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.ToolStart("c1", "task", new { }, 3),
+            Copilot.SubagentStarted("c1", "a1", 4, mode: "sync"));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = new SessionSource(f.Options(), f.Processes, f.Time, hostId: "host-one");
+        await source.RefreshAsync();
+
+        var reading = source.TurnReading(id);
+        Assert.NotNull(reading);
+        Assert.Null(source.Snapshot().Single(s => s.Id == id).Activity.History);
+        Assert.NotNull(reading.Value.Session.Activity.History);
+        Assert.Equal(source.GetForStop(id), reading.Value.Session);
+        Assert.Contains(reading.Value.Session.Subagents ?? [], a => !a.Finished);
+    }
+
     // Q8 at dfb20a52 and Q17 at f04588e9 (P1s on #8458): a transcript emptied or replaced resets the parser, which dates nothing, while the
     // status keeps its old idle time. No consumed length is given, even when that read fails after parsing and the next pass finds it
     // unchanged, until the new transcript itself dates the status.
@@ -216,9 +238,9 @@ public class TranscriptFileSizeTests
     }
 
     // #8458 Hp5Kx: a malformed line after a dated Idle may have been a turn start, a tool or a question: no consumed length (no recovery
-    // reading) until a later event moves the status with its own time.
+    // reading), even once a later event dates the status (Hsma8 below).
     [Fact]
-    public void A_malformed_line_after_a_dated_idle_gives_no_reading_until_a_later_event_dates_the_status()
+    public void A_malformed_line_after_a_dated_idle_gives_no_reading_even_once_a_later_event_dates_the_status()
     {
         using var f = new Fixture();
         const string id = "6a6a6a6a-6a6a-46a6-86a6-6a6a6a6a6a6a";
@@ -238,7 +260,31 @@ public class TranscriptFileSizeTests
         Assert.Null(tracker.TranscriptConsumed);
         Fixture.Append(path, Copilot.TurnStart(5));
         f.Time.Advance(TimeSpan.FromSeconds(1));
-        Assert.Equal((SessionStatus.Working, new FileInfo(path).Length), (tracker.Update(discovered).Status, tracker.TranscriptConsumed));
+        Assert.Equal((SessionStatus.Working, (long?)null), (tracker.Update(discovered).Status, tracker.TranscriptConsumed));
+    }
+
+    // #8458 Hsma8: a later dated status change does not bring back work a malformed line lost. A malformed subagent.started, then the task
+    // call's completion and the turn's end, dates an Idle that never saw the running agent: no reading until the transcript is read anew.
+    [Fact]
+    public void A_malformed_subagent_start_gives_no_reading_after_a_later_dated_idle_until_a_reset()
+    {
+        using var f = new Fixture();
+        const string id = "6b6b6b6b-6b6b-46b6-86b6-6b6b6b6b6b6b";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        tracker.Update(discovered);
+        var started = Copilot.SubagentStarted("c1", "a1", 6);
+        Fixture.Append(path, Copilot.User("more", 4), Copilot.TurnStart(5), started[..^1], Copilot.ToolDone("c1", 7), Copilot.TurnEnd(8));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(SessionStatus.Idle, tracker.Update(discovered).Status);
+        Assert.Null(tracker.TranscriptConsumed);
+        File.WriteAllText(path, "");
+        Fixture.Append(path, Copilot.User("again", 9), Copilot.TurnStart(10), Copilot.TurnEnd(11));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        tracker.Update(discovered);
+        Assert.Equal(new FileInfo(path).Length, tracker.TranscriptConsumed);
     }
 
     // Q8's P1 at dfb20a52, again on #8458's threads: a metadata event (session.start, session.resume) changes no status, so the default Idle it
