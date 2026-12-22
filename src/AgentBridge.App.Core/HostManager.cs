@@ -329,10 +329,11 @@ public sealed partial class HostManager
             if (pointer.Generation() is { } generation) { pointer.RestoreLegacy(generation, Math.Max(generation, pointer.HighWater() ?? 0) + 1); }
         }, async () =>
         {
-            // Outside the install lock, and even when the pointer could not be removed: a host stopped here is never left down.
+            // Outside the install lock, and even when the pointer could not be removed or the caller cancelled: a host stopped
+            // here is never left down, so the restart ignores ct (#9353).
             foreach (var owner in stopped)
             {
-                try { await owner.StartAsync(ct); restarted++; }
+                try { await owner.StartAsync(CancellationToken.None); restarted++; }
                 catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException))
                 {
                     notRestarted.Add($"{owner.layout.Profile}: {e.Message}");

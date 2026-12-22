@@ -81,6 +81,31 @@ public sealed partial class HostManagerTests
         Assert.Equal(Path.Combine(root, "agent-bridge-hostw.exe"), Assert.Single(processes.Started).Path);
     }
 
+    // #9353: a cancellation that arrives once the host has stopped still restarts it; a host stopped here is never left down.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Turning_slots_off_restarts_a_stopped_host_even_when_cancelled_after_the_stop()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var root = Path.Combine(app, "install");
+        var m = ActivatedInstall(root);
+        m.SetStartAtSignIn(true);
+        using var cts = new CancellationTokenSource();
+        host.Start();
+        // Asked about the launcher once the host has been asked to stop: the caller cancels there, the stop already made.
+        tasks.StillRunningWhile = () => { if (host.Sent(HostOps.Stop).Count > 0) { cts.Cancel(); } return false; };
+        tasks.OnRun = () => host.Start();
+        processes.OnStart = () => host.Start();
+
+        var (restarted, notRestarted, _) = await m.DeactivateSlotsAsync(() => null, cts.Token);
+
+        Assert.True(cts.IsCancellationRequested);
+        Assert.Equal(1, restarted);
+        Assert.Empty(notRestarted);
+        Assert.False(File.Exists(Path.Combine(root, "active-slot.json")));
+        Assert.Equal(1, tasks.Ran.Count + processes.Started.Count);
+    }
+
     // Only a person turns slots off, and never during an update: refused, nothing changes and no host is touched.
     [Theory]
     [InlineData(false)]
