@@ -106,6 +106,33 @@ public sealed class FleetTests : IAsyncLifetime
 
     Machine Remote() => TestUi.Read(() => main.MachineOf("remote-id")!);
 
+    // Copilot review (#8175), #7657: the Fleet page shows only what the roster says, so it subscribes to no machine's load to draw its
+    // cards' figures, even a machine that offers it; until the roster reports health a card's figures are left out.
+    [Fact]
+    public async Task The_fleet_page_takes_no_figures_from_a_machines_load_channel()
+    {
+        var subscribed = 0;
+        remoteHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo("remote-id", "Build server", "windows", "0.1.0"),
+            [.. remoteHost.Capabilities, Capabilities.Load]));
+        remoteHost.On("load.subscribe", _ => { Interlocked.Increment(ref subscribed); return new { state = "fresh", cpu = new { percent = 38 } }; });
+        localHost.On("fleet.list", _ => new
+        {
+            machines = new object[]
+            {
+                new { machine = "host-id", state = "online", machineName = "Test PC", complete = true },
+                new { machine = "remote-id", state = "online", machineName = "Build server", complete = true },
+            },
+            sessions = Array.Empty<object>(),
+            page = new { snapshot = "s1", index = 0, count = 1, rows = 0, next = (string?)null },
+        });
+        await BothMachinesAsync();
+        ui.Post(() => main.FleetShown = true);
+        await Wait.UntilAsync(() => TestUi.Read(() => main.FleetCards.Any(c => c.Id == "remote-id")), "the roster's cards");
+        await Remote().Host.CallAsync(FakeHost.Barrier);
+        Assert.Equal(0, Volatile.Read(ref subscribed));
+        Assert.All(TestUi.Read(() => main.FleetCards.ToList()), c => Assert.Null(c.HealthFigures));
+    }
+
     // The other machine's host leaves the relay's presence, as its relay link drops; and comes back.
     void Leave() => link.Set(FleetState.Connected, ("host-id", "Test PC"));
     void Return() => link.Set(FleetState.Connected, ("host-id", "Test PC"), ("remote-id", "Build server"));
