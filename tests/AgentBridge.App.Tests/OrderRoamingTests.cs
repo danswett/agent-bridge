@@ -255,6 +255,20 @@ public sealed class OrderRoamingTests
         Assert.Equal((1, 0, false), (records.Calls, records.Rows.Count, a.HoldsKey));
     }
 
+    // #759 W7: a switch to another opted-in account whose device key is not available yet still leaves the first one's order.
+    [Fact]
+    public async Task A_switch_to_an_opted_in_account_without_its_identity_still_hides_the_previous_accounts_order()
+    {
+        var a = new Device(time);
+        a.Roaming.SetOptedIn([Account, "67890"]);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        a.Order.Groups.SetGroup(K("b"), a.Order.Groups.Create("Private"));
+        a.Roaming.Connected(new Records(), null, "67890");
+        Assert.Equal((true, OrderRoamState.Unavailable, "67890"), (a.Roaming.Enabled, a.Roaming.State, a.Order.Account));
+        Assert.Empty(a.Order.Groups.Items);
+    }
+
     // #759 W7: signing in to another account on this profile never uploads the first one's order under it.
     [Fact]
     public async Task Another_account_never_gets_this_accounts_order_and_it_comes_back_with_its_account()
