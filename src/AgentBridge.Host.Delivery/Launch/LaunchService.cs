@@ -443,7 +443,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // Resumable sessions left out because their folders were not checked in time.
-    internal sealed record Omission(int Count, string Reason);
+    internal sealed record Omission(int Count, string Reason, int Unreadable = 0);
 
     // The options, with what a launch needs that a client is not sent: each launcher's
     // executable and each resumable session's entry.
@@ -509,9 +509,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (omitted is not null)
         {
             // Off the caller's path: a slow log writer must not hold the reply the budget exists to bound.
-            var line = omitted.Reason.StartsWith(UnreadablePrefix, StringComparison.Ordinal)
-                ? $"launch.options: left out {omitted.Count} resumable sessions; input ownership could not be read ({omitted.Reason})"
-                : $"launch.options: left out {omitted.Count} resumable sessions whose folders were not checked within {options.OptionsBudget.TotalSeconds:0.#} s (reason: {omitted.Reason})";
+            var late = omitted.Count - omitted.Unreadable;
+            var budgetWords = $"whose folders were not checked within {options.OptionsBudget.TotalSeconds:0.#} s";
+            var line = omitted.Unreadable > 0
+                ? $"launch.options: left out {omitted.Count} resumable sessions: {omitted.Unreadable} whose input ownership could not be read ({omitted.Reason[UnreadablePrefix.Length..]}){(late > 0 ? $", {late} {budgetWords}" : "")}"
+                : $"launch.options: left out {omitted.Count} resumable sessions {budgetWords} (reason: {omitted.Reason})";
             _ = Task.Run(() => { try { log(line); } catch (Exception e) when (e is not OutOfMemoryException) { } });
         }
         var resumableMs = Lap();
@@ -541,6 +543,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Trust = TrustQuestions() is { Count: > 0 } trust ? trust : null,
             ResumableIncomplete = omitted is { Count: >= 1 } ? new ResumableIncomplete(omitted.Count, omitted.Reason) : null,
         };
+        // #8558: a headless session cannot answer permission prompts, so the tick is offered with Allow all only.
+        if (result.Headless == true) { result = result with { HeadlessPermissions = LaunchProtocol.AllowAll }; }
         // Within its budget, losing the oldest resumable sessions first, then the longest lists.
         while (ProtocolJson.ByteCount(result) > LaunchProtocol.MaxOptionsBytes && result.Resumable.Count > 0)
         {
@@ -671,7 +675,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // Eng R5 (Dec 18): an unreadable ownership gate still leaves its sessions out (fail closed), and says so rather than show a short or empty list.
         if (unchecked_ > 0)
         {
-            omitted = new Omission(unchecked_ + (omitted?.Count ?? 0), $"{UnreadablePrefix}{cause}");
+            omitted = new Omission(unchecked_ + (omitted?.Count ?? 0), $"{UnreadablePrefix}{cause}", unchecked_);
         }
         return (offered, omitted);
     }
@@ -1921,11 +1925,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (BusyReason() is { } busy) { return new LaunchResult(LaunchOutcome.Busy, busy) { Trust = BusyQuestion() }; }
             // And the session to resume, which another press may have resumed while this one
             // waited: two agents on one transcript would corrupt it.
+            // Its keeper first (Copilot review, #8484): a headless session is running too, and its refusal says how to open it.
+            if (plan.Resume is { } owned && Owned(owned.Id) is { } ownedRefusal) { return ownedRefusal; }
             if (plan.Resume is { } again && (source.Get(again.Id) is not null || Starting(again.Id)))
             {
                 return Refused("that session is already running; two agents on one session would corrupt it");
             }
-            if (plan.Resume is { } owned && Owned(owned.Id) is { } ownedRefusal) { return ownedRefusal; }
             // Or whose agent's discovery became held meanwhile. And a new Codex session, which is
             // bound to its launch as the first new Codex session to appear: with Codex's
             // discovery held, one that was running unseen could appear first and be taken for it.
@@ -2350,14 +2355,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (screen.Rows is not { } rows) { p.UnreadableReads++; return screen; }
         p.LastReadAt = now;
         p.EverReady |= StartupQuestions.CopilotReady(rows);
-        p.FooterSeen = false;
-        p.InputBoxSeen = false;
-        for (var i = 0; i < rows.Count; i++)
-        {
-            var row = rows[i].TrimStart();
-            p.FooterSeen |= row.Contains(" / commands ", StringComparison.Ordinal);
-            p.InputBoxSeen |= row.StartsWith('\u257B') && i + 1 < rows.Count && rows[i + 1].TrimStart().StartsWith('\u2503');
-        }
+        p.FooterSeen = rows.Any(r => r.TrimStart().Contains(" / commands ", StringComparison.Ordinal));
+        p.InputBoxSeen = StartupQuestions.CopilotInputBoxSeen(rows);
         return screen;
     }
 
@@ -3299,9 +3298,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public const string UnreadablePrefix = "unreadable: ";
     // Copilot review (#8484): a suspended or unrestarted keeper leaves its ownership row, so Open is offered only for a live session.
     public const string HeadlessUnavailableReason = "This session runs headless, but it isn't running now, so there is nothing to open.";
-    LaunchResult? Owned(string id) => options.InputOwnership?.Read(id) switch
+    // Copilot review (#8484): a session id compares lowercase, as the stores keep it; and while discovery is held, whether it runs cannot be told.
+    LaunchResult? Owned(string id) => Guid.TryParseExact(id, "D", out var g) && g.ToString("D") is var key && key != id ? Owned(key) : options.InputOwnership?.Read(id) switch
     {
         { Unreadable: { } cause } => Refused($"{CantCheckRunning}{cause}"),
+        { Owned: true } when source.Held is { } held => new LaunchResult(LaunchOutcome.Busy, HeldReason(held)),
         { Owned: true } when source.Get(id) is not null => StillHeadless(id),
         { Owned: true } => Refused(HeadlessUnavailableReason),
         _ => null,

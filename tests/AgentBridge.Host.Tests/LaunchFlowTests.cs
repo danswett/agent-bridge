@@ -122,7 +122,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
-        return new(discovery ?? source, gate ?? probe, screens, starterOverride ?? starter, locator, new AgencyCatalog(agencyRunner ?? agency, log: logged.Enqueue), new LaunchServiceOptions
+        return new(discovery ?? source, gate ?? probe, screens, starterOverride ?? starter, locator, new AgencyCatalog(agencyRunner ?? agency), new LaunchServiceOptions
         {
             MachineName = machineName,
             CoordinatorRoles = coordinatorRoles is null ? null : () => coordinatorRoles,
@@ -1614,7 +1614,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     {
         // inbox-contract §9: its keeper may still hold it; a console agent on the same transcript would be a second writer.
         // Chief S54 (Dec 18, owner P1): said in plain words, naming the session so the form can open it, and not offered under Resume.
-        const string Id = "56565656-5656-4565-8565-565656565656";
+        const string Id = "5a5a5a5a-5a5a-4a5a-8a5a-5a5a5a5a5a5a";
         Live(Id, 5656);
         Resumable("11111111-1111-4111-8111-111111111111", app, "Fix the flaky test");
         host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"),
@@ -1625,7 +1625,42 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Equal(["11111111-1111-4111-8111-111111111111"], options.GetProperty("resumable").EnumerateArray().Select(r => r.GetProperty("id").GetString()));
         var refused = await LaunchAsync(ch, new { resume = Id, prompt = "carry on" });
         Assert.Equal(("refused", LaunchService.StillHeadlessReason, IInputOwnership.ConsoleRetired, Id), (refused.Outcome_, refused.Reason, refused.Code, refused.Session));
+        // #8484 review: a resume id is matched without regard to case, so an uppercase one finds the keeper too.
+        var upper = await LaunchAsync(ch, new { resume = Id.ToUpperInvariant(), prompt = "carry on" });
+        Assert.Equal(("refused", IInputOwnership.ConsoleRetired, Id), (upper.Outcome_, upper.Code, upper.Session));
         Assert.Empty(starter.Specs);
+    }
+
+    // #8484 review: while discovery is held, whether the keeper's session still runs cannot be told, so the resume waits as any held one does.
+    [Fact]
+    public async Task An_inbox_owned_session_waits_while_discovery_is_held()
+    {
+        const string Id = "59595959-5959-4595-8595-595959595959";
+        Live(Id, 5959);
+        await source.RefreshAsync();
+        var held = new HeldSource(source, new DiscoveryHeld("an unrecognised copilot process", [AgentKind.Copilot]));
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"),
+            launcher: Launcher(Config(), inputOwnership: new OwnedByInbox(Id), discovery: held)).HandleAsync;
+        var ch = await OpenAsync();
+
+        var waited = await LaunchAsync(ch, new { resume = Id, prompt = "carry on" });
+        Assert.Equal(("busy", (string?)null), (waited.Outcome_, waited.Session));
+        Assert.StartsWith("Held: session discovery is waiting on an unrecognised copilot process", waited.Reason);
+        Assert.Empty(starter.Specs);
+    }
+
+    sealed class HeldSource(ISessionSource inner, DiscoveryHeld held) : ISessionSource
+    {
+        public long Revision => inner.Revision;
+        public event EventHandler<SessionChange>? Changed { add => inner.Changed += value; remove => inner.Changed -= value; }
+        public IReadOnlyList<Session> Snapshot() => inner.Snapshot();
+        public SessionList List(string? cursor = null) => inner.List(cursor);
+        public Session? Get(string id) => inner.Get(id);
+        public SessionSubscription Subscribe() => inner.Subscribe();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => inner.RefreshAsync(cancellationToken);
+        public Task StartAsync(CancellationToken cancellationToken = default) => inner.StartAsync(cancellationToken);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public DiscoveryHeld? Held => held;
     }
 
     // Copilot review (#8484): a keeper suspended or not restarted leaves its ownership row; still no console, but no Open to a session that is not there.
@@ -2287,8 +2322,9 @@ public abstract partial class LaunchFlowFixture
             }
             var args = spec.Arguments.ToList();
             var id = args[args.IndexOf("--session-id") + 1];
-            f.CopilotSession(id, pid, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
-            f.Processes.Run(AgentKind.Copilot, pid, $"copilot --session-id {id}", DateTimeOffset.UtcNow);
+            var started = DateTimeOffset.UtcNow;
+            f.CopilotSession(id, pid, lockWrite: started.AddSeconds(1));
+            f.Processes.Run(AgentKind.Copilot, pid, $"copilot --session-id {id}", started);
         }
     }
 }

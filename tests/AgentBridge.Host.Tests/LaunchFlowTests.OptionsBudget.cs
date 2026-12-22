@@ -80,6 +80,26 @@ public sealed partial class LaunchFlowTests
         finally { held.Release.Set(); }
     }
 
+    // #8484 review: sessions left out at the budget and ones whose ownership could not be read are counted apart, and the log names both.
+    [Fact]
+    public async Task A_budget_omission_and_an_unreadable_ownership_store_are_both_reported()
+    {
+        var (service, time, held) = await BudgetedAsync(hold: true, ownership: _ => new AgentBridge.Host.InboxInputOwnership(() => throw new IOException("locked"), _ => { }));
+        try
+        {
+            var call = service.OptionsResolvedAsync();
+            await held.Reached.Task.WaitAsync(Patience);
+            time.Advance(TimeSpan.FromSeconds(60));
+            var resolved = await call.WaitAsync(Patience);
+
+            Assert.Equal(new LaunchService.Omission(3, "unreadable: IOException", 1), resolved.Omitted);
+            var line = await held.Logged.Task.WaitAsync(Patience);
+            Assert.Contains("1 whose input ownership could not be read (IOException)", line);
+            Assert.Contains("2 whose folders were not checked within 60 s", line);
+        }
+        finally { held.Release.Set(); }
+    }
+
     [Fact]
     public async Task A_pass_the_caller_stopped_waiting_for_starts_no_further_folder_check()
     {
