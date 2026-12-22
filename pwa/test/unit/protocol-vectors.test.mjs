@@ -459,6 +459,7 @@ const NOT_REPLAYED = {
   RosterFieldObservedAt: 'host registry observation stamps are not projected by the PWA yet',
   RosterScreenProof: 'host registry screen proof is not projected by the PWA yet (#5793)',
   RosterSessionHealth: 'registry health fields use the signed registry schema, not a standalone PWA record reader',
+  RosterStopIntentValue: 'host-to-host stop intent in the signed registry; the PWA never reads it',
   HealthObservation: 'signed registry health is not projected by the PWA yet',
   MachineHealth: 'signed registry health is not projected by the PWA yet',
   LaneDeliveryStop: 'signed registry health is not projected by the PWA yet',
