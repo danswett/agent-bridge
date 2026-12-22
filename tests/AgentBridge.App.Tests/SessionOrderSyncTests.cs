@@ -151,6 +151,75 @@ public sealed class SessionOrderSyncTests : IDisposable
     }
 
     [Fact]
+    public async Task A_record_staged_before_a_restart_is_drawn_by_the_next_sync_at_release()
+    {
+        var path = Path.Combine(folder, "order.json");
+        var server = new OrderSyncTests.Relay();
+        var one = new Device(server);
+        one.Order.Place(K("c"), K("a"), false);
+        await one.Sync.Push();
+        await new Device(server, path).Sync.Pull();
+        var again = new SessionOrder(path);
+        Assert.Equal("|a,b,c", Device.View(again));
+        var sync = new OrderSync(server, new OrderSyncTests.Sealer(), again.SyncStore(() => 20000), new OrderSyncTests.Clock());
+        Assert.Equal(OrderSyncState.Synced, (await sync.Pull()).State);
+        Assert.True(sync.ReleaseBatch());
+        Assert.Equal("|c,a,b", Device.View(again));
+    }
+
+    [Fact]
+    public void Rows_a_group_delete_lifts_keep_their_place_when_its_own_record_is_applied()
+    {
+        var order = new SessionOrder(null);
+        order.Arrange(List);
+        var id = order.Groups.Create("Builds");
+        order.Groups.SetGroup(K("c"), id);
+        order.SetPinned(K("a"), true);
+        order.SetPinned(K("a"), false);
+        order.Groups.Delete(id);
+        Assert.Equal("|c,a,b", Device.View(order));
+        var store = order.SyncStore(() => 20000);
+        store.ApplyBatch(store.Read());
+        Assert.Equal("|c,a,b", Device.View(order));
+    }
+
+    [Fact]
+    public void This_machines_own_rows_are_not_exported_under_the_local_sentinel()
+    {
+        var order = new SessionOrder(null);
+        var local = new OrderEntry(Machine.LocalKey, Make.Session("d", updated: Make.T0));
+        order.Arrange([.. List, local]);
+        order.SetPinned(local.Key, true);
+        order.Groups.SetGroup(local.Key, order.Groups.Create("Builds"));
+        order.SetPinned(K("b"), true);
+        var record = System.Text.Json.Nodes.JsonNode.Parse(order.SyncStore(() => 20000).Read())!;
+        Assert.Equal(["h1"], record["h"]!.AsArray().Select(h => (string)h!));
+    }
+
+    [Fact]
+    public async Task A_legacy_group_tombstone_gets_one_day_that_is_kept()
+    {
+        var path = Path.Combine(folder, "order.json");
+        var first = new SessionOrder(path);
+        first.Arrange(List);
+        var id = first.Groups.Create("Builds");
+        first.Groups.Delete(id);
+        var file = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(path))!;
+        Assert.True(file["groupRecords"]!["groups"]![id]!.AsObject().Remove("day"));
+        File.WriteAllText(path, file.ToJsonString());
+
+        var server = new OrderSyncTests.Relay();
+        var order = new SessionOrder(path);
+        var day = 20000;
+        var sync = new OrderSync(server, new OrderSyncTests.Sealer(), order.SyncStore(() => day), new OrderSyncTests.Clock());
+        Assert.Equal(OrderSyncState.Synced, (await sync.Push()).State);
+        day = 20001;
+        Assert.Equal(OrderSyncState.Synced, (await sync.Push()).State);
+        var kept = System.Text.Json.Nodes.JsonNode.Parse(new SessionOrder(path).SyncStore(() => 20002).Read())!;
+        Assert.Equal(20000, (int)kept["x"]!["g"]![id]![2]!.GetValue<double>());
+    }
+
+    [Fact]
     public void A_list_with_no_room_left_between_two_keys_is_rekeyed_in_its_drawn_order()
     {
         var order = new SessionOrder(null);

@@ -1,7 +1,5 @@
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
-using System.Security.Cryptography;
-using System.Text;
 using AgentBridge.App.Core;
 using Windows.Graphics.Imaging;
 using Windows.Storage.Streams;
@@ -28,13 +26,12 @@ static class SentThumbnails
         _ = Task.Run(Prune);
     }
 
-    static string For(string reference) =>
-        Path.Combine(Folder, Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(reference.Replace('/', '\\').ToLowerInvariant()))) + ".png");
+    static string For(string reference, string? host = null) => Path.Combine(Folder, SentThumbnailFetcher.CacheName(reference, host));
 
-    // The kept copy for a reference the conversation shows, if there is one.
-    public static string? Find(string reference)
+    // The kept copy for a reference the conversation shows, if there is one; with a host, the one that host made.
+    public static string? Find(string reference, string? host = null)
     {
-        try { var path = For(reference); return File.Exists(path) ? path : null; }
+        try { var path = For(reference, host); return File.Exists(path) ? path : null; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
     }
 
@@ -66,10 +63,7 @@ static class SentThumbnails
                 var bytes = new byte[output.Size];
                 output.Seek(0);
                 await output.ReadAsync(bytes.AsBuffer(), (uint)bytes.Length, InputStreamOptions.None);
-                var path = For(reference);
-                var part = path + ".part";
-                await File.WriteAllBytesAsync(part, bytes);
-                File.Move(part, path, overwrite: true);
+                await SentThumbnailFetcher.WriteAtomicAsync(For(reference), bytes);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or COMException or ArgumentException or NotSupportedException)
             {
@@ -77,6 +71,24 @@ static class SentThumbnails
             }
         }
         Prune();
+    }
+
+    // A thumbnail a host made (slice 3), already checked, kept under the (host, reference) key; its path, or null if not written.
+    public static async Task<string?> SaveBytesAsync(string host, string reference, byte[] bytes)
+    {
+        try
+        {
+            Directory.CreateDirectory(Folder);
+            var path = For(reference, host);
+            await SentThumbnailFetcher.WriteAtomicAsync(path, bytes);
+            Prune();
+            return path;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            AppLog.Write($"sent image from the host not kept: {e.GetType().Name}");
+            return null;
+        }
     }
 
     // At most Keep of them, none older than KeepFor; leftovers of an interrupted write go too.
