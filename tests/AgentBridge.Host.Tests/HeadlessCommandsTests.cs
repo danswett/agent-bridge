@@ -58,10 +58,13 @@ public sealed class HeadlessCommandsTests
     }
 
     [Theory]
+    [Trait("Category", "Network")]
     [InlineData(Other, true, null, 0, "converted")]
     [InlineData(Other, true, "in-turn", 4, "refused")]
-    [InlineData(Self, false, null, 4, null)]
+    [InlineData(Self, false, null, 4, "refused")]
+    [InlineData(Unknown, false, null, 4, "refused")]
     [InlineData(Other, true, null, 0, null, false)]
+    [InlineData(Unknown, false, null, 4, null, false)]
     public async Task An_agent_with_its_credential_converts_another_session_audited_but_never_its_own(string target, bool reached, string? refusal, int exit,
         string? audited, bool auditable = true)
     {
@@ -94,21 +97,24 @@ public sealed class HeadlessCommandsTests
         var (code, output, _) = await RunAsync(fixture, ["fleet", "headless", target, "--profile", Path.GetFileName(fixture.Root)], token);
         Assert.Equal((exit, reached ? target : null), (code, asked));
         var result = System.Text.Json.JsonSerializer.Deserialize<ToHeadlessResult>(output, ProtocolJson.Options)!;
-        Assert.Equal(reached ? refusal : "own-session", result.Reason);
-        Assert.Equal(!auditable, said.Any(l => l.StartsWith("agent to-headless unaudited: session=" + Other, StringComparison.Ordinal)));
+        Assert.Equal(reached ? refusal : target == Self ? "own-session" : "no such session", result.Reason);
+        Assert.Equal(!auditable, said.Any(l => l.StartsWith("agent to-headless unaudited: session=" + target, StringComparison.Ordinal)));
         var rows = auditable && Directory.Exists(Path.Combine(profile, "audit")) ? Directory.GetFiles(Path.Combine(profile, "audit"), "agents-*.jsonl").SelectMany(File.ReadAllLines)
             .Select(l => System.Text.Json.JsonSerializer.Deserialize<AgentAuditEntry>(l, ProtocolJson.Options)!).Where(r => r.Action == SessionHeadless.Op).ToArray() : [];
         Assert.Equal(audited is null ? [] : ["attempted", audited], rows.Select(r => r.Outcome));
-        Assert.All(rows, r => Assert.Equal(Other, r.Target));
-        if (rows.Length == 2) { Assert.Equal(refusal ?? "", rows[1].Reason); }
+        Assert.All(rows, r => Assert.Equal(target, r.Target));
+        if (rows.Length == 2) { Assert.Equal(reached ? refusal ?? "" : target == Self ? "own-session" : "no-session", rows[1].Reason); }
     }
 
     // Phase 1 (Chief, Dec 15): --target converts on another host of the account. The sender signs the agent's subject; the receiver
     // converts and audits only a fresh, bound, signed request, and only fixed codes come back.
     [Theory]
+    [Trait("Category", "Network")]
     [InlineData("converted", 0, null, true)]
     [InlineData("in-turn", 4, "in-turn", true)]
     [InlineData("free-text", 4, "refused", true)]
+    [InlineData("unlisted", 4, "refused", false)]
+    [InlineData("killed-waiting", 1, "unconfirmed", false)]
     [InlineData("lost", 1, "unconfirmed", false)]
     [InlineData("no-outcome", 1, "unconfirmed", false)]
     [InlineData("offline", 4, "target-offline", false)]
@@ -143,9 +149,13 @@ public sealed class HeadlessCommandsTests
         };
         var receiver = new FleetRemoteHeadless(target, new AgentAuditLog(targetProfile), new Mode(true), startedAt: scenario == "warming" ? null : DateTimeOffset.UtcNow.AddMinutes(-10));
         var channel = new AgentBridge.Host.Lite.LiteChannel(senderDevice, "host", senderStatic, targetDevice, "123", true);
-        var link = new Link(senderDevice, scenario == "offline" ? [] : [new(targetDevice, "Target", "host", DateTimeOffset.UtcNow)], async request =>
+        var mode = new Mode(scenario != "killed");
+        var link = new Link(senderDevice, scenario == "offline" ? [] : [new(targetDevice, "Target", "host", DateTimeOffset.UtcNow)], async (request, ct) =>
         {
             if (scenario == "lost") { throw new IOException("lost"); }
+            if (scenario == "unlisted") { return System.Text.Json.JsonSerializer.SerializeToElement(new { outcome = "refused", reason = "see-c-users-x" }); }
+            // The kill turns on while the answer is awaited: the watch cancels the request rather than waiting out RequestWait.
+            if (scenario == "killed-waiting") { mode.On = false; await Task.Delay(Timeout.Infinite, ct); }
             if (scenario == "no-outcome") { return System.Text.Json.JsonSerializer.SerializeToElement(new { reason = "in-turn" }); }
             if (scenario == "forged-subject")
             {
@@ -162,8 +172,8 @@ public sealed class HeadlessCommandsTests
         var service = new SessionService(source, new("machine", "Fixture", "windows", "0.1.0"))
         {
             ToHeadless = id => throw new InvalidOperationException("converted on the sending host"),
-            RemoteHeadless = new AgentBridge.Host.Lite.FleetRemoteHeadlessSender(link, credentials, new Mode(scenario != "killed"),
-                () => (new AgentBridge.AgentEnvelope.EcdsaEnvelopeSigner(sign), [4, .. q.X!, .. q.Y!])),
+            RemoteHeadless = new AgentBridge.Host.Lite.FleetRemoteHeadlessSender(link, credentials, mode,
+                () => (new AgentBridge.AgentEnvelope.EcdsaEnvelopeSigner(sign), [4, .. q.X!, .. q.Y!]), watchEvery: TimeSpan.FromMilliseconds(20)),
         };
         await using var server = LocalServer.Start(LocalEndpoint.For(fixture.Root), LocalApi.Handler(service, null!, new FixedCallerGuard(new(CallerKind.Agent, "fixture")),
             credentials: credentials, audit: new AgentAuditLog(profile)));
@@ -192,9 +202,10 @@ public sealed class HeadlessCommandsTests
     }
 
     sealed class Mode(bool on) : AgentBridge.Host.Lite.ILiteMode
-    { public bool On => on; public long KillEpoch => 0; public void TurnOff(string why) { } public void RaiseEpoch(long epoch) { } }
+    { public bool On { get; set; } = on; public long KillEpoch => 0; public void TurnOff(string why) { } public void RaiseEpoch(long epoch) { } }
 
-    sealed class Link(string self, IReadOnlyList<AgentBridge.Transport.PresenceEntry> presence, Func<System.Text.Json.JsonElement, Task<System.Text.Json.JsonElement>> serve)
+    sealed class Link(string self, IReadOnlyList<AgentBridge.Transport.PresenceEntry> presence,
+        Func<System.Text.Json.JsonElement, CancellationToken, Task<System.Text.Json.JsonElement>> serve)
         : AgentBridge.Host.Lite.IFleetLaunchLink
     {
         public int Calls;
@@ -202,10 +213,11 @@ public sealed class HeadlessCommandsTests
         public string Account => "123";
         public IReadOnlyList<AgentBridge.Transport.PresenceEntry> Presence => presence;
         public Task<System.Text.Json.JsonElement> RequestAsync(string peerId, string account, string op, System.Text.Json.JsonElement request, CancellationToken ct)
-        { Calls++; Assert.Equal((FleetRemoteHeadless.Op, "123"), (op, account)); return serve(request); }
+        { Calls++; Assert.Equal((FleetRemoteHeadless.Op, "123"), (op, account)); return serve(request, ct); }
     }
 
     const string Self = "88888888-8888-4888-8888-888888888888";
+    const string Unknown = "77777777-7777-4777-8777-777777777777";
     const string Other = Id;
 
     static async Task<(int, string, string)> RunAsync(Fixture fixture, string[] args, string? token = null)

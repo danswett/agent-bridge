@@ -9,7 +9,7 @@ namespace AgentBridge.Host.Lite;
 // judges the local agent credential afresh, seals a FleetActionEnvelope (action session.to-headless) with the host key, states the subject
 // beside it, sends once and never retries or queues. Only fixed codes come back: a lost answer is `unconfirmed`, never a resend.
 public sealed class FleetRemoteHeadlessSender(IFleetLaunchLink link, AgentCredentials credentials, ILiteMode mode,
-    Func<(IEnvelopeSigner Sign, byte[] Point)?> signer, TimeProvider? clock = null)
+    Func<(IEnvelopeSigner Sign, byte[] Point)?> signer, TimeProvider? clock = null, TimeSpan? watchEvery = null)
 {
     public static readonly TimeSpan Lifetime = TimeSpan.FromSeconds(60);
     // The target's own waits add up to about 3 minutes (typing /exit, 30 s for the console to exit, 120 s for its keeper), so with margin;
@@ -26,8 +26,9 @@ public sealed class FleetRemoteHeadlessSender(IFleetLaunchLink link, AgentCreden
         var request = Guid.NewGuid();
         string? cause = null;
         var result = await AttemptAsync(caller, new(1, request, session.ToLowerInvariant()), target, ct, why => cause = why);
-        var device = target.StartsWith("agent_bridge_", StringComparison.Ordinal) ? target[13..] : target;
-        Log?.Invoke($"fleet remote to-headless: request={request:D} target={(device.Length >= 8 ? device[..8] : "other")} outcome={result.Outcome.ToString().ToLowerInvariant()} {(cause is { } c ? "cause=" + c : "reason=" + (result.Reason ?? "none"))}");
+        // Only a well-formed device or node id is logged, and only its first 8 hex; any other target is "other".
+        var device = Wire.IsDeviceId(target) ? target[..8] : IsNodeId(target) ? target[13..21] : "other";
+        Log?.Invoke($"fleet remote to-headless: request={request:D} target={device} outcome={result.Outcome.ToString().ToLowerInvariant()} {(cause is { } c ? "cause=" + c : "reason=" + (result.Reason ?? "none"))}");
         return result;
     }
 
@@ -63,19 +64,42 @@ public sealed class FleetRemoteHeadlessSender(IFleetLaunchLink link, AgentCreden
         try
         {
             // Read by hand: a reply with no outcome must never deserialize to the enum's first value, Converted.
-            var reply = await link.RequestAsync(device, account, FleetRemoteHeadless.Op, request, ct);
+            // The lite kill cancels the request while it waits on the relay or the answer, as for a remote launch.
+            var reply = await RequestWatchedAsync(device, account, request, ct);
             var outcome = reply.ValueKind == JsonValueKind.Object && reply.TryGetProperty("outcome", out var o) && o.ValueKind == JsonValueKind.String ? o.GetString() : null;
             var reason = reply.ValueKind == JsonValueKind.Object && reply.TryGetProperty("reason", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
             return outcome == "converted" ? new(ToHeadlessOutcome.Converted)
-                : outcome == "refused" ? Refused(FleetRemoteHeadless.Code(reason) is var code && code != "unconfirmed" ? code : "refused")
+                : outcome == "refused" ? Refused(FleetRemoteHeadless.Code(reason))
                 : Unconfirmed("invalid-result");
         }
         catch (LitePeerNotTrustedException) { return Refused("peer-not-trusted"); }
         catch (LitePeerOfflineException) { return Refused("target-offline"); }
-        catch (Exception e) { return Unconfirmed(e.GetType().Name); }
+        catch (Exception e) { return Unconfirmed(mode.On ? e.GetType().Name : "kill-switch"); }
 
         ToHeadlessResult Unconfirmed(string why) { cause(why); return Refused("unconfirmed"); }
     }
+
+    async Task<JsonElement> RequestWatchedAsync(string device, string account, JsonElement request, CancellationToken ct)
+    {
+        using var flight = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var watching = new CancellationTokenSource();
+        var watcher = Task.Run(async () =>
+        {
+            try
+            {
+                using var tick = new PeriodicTimer(watchEvery ?? TimeSpan.FromMilliseconds(500));
+                while (await tick.WaitForNextTickAsync(watching.Token))
+                {
+                    if (!mode.On) { flight.Cancel(); return; }
+                }
+            }
+            catch (OperationCanceledException) { }
+        });
+        try { return await link.RequestAsync(device, account, FleetRemoteHeadless.Op, request, flight.Token); }
+        finally { watching.Cancel(); await watcher; }
+    }
+
+    static bool IsNodeId(string target) => target.Length == 29 && target.StartsWith("agent_bridge_", StringComparison.Ordinal) && target[13..].All(Uri.IsHexDigit);
 
     // A 32-hex device id, or the node id (agent_bridge_ + first 16 hex) resolved against present hosts only.
     string? Resolve(string target)
