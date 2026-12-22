@@ -583,6 +583,18 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // The stuck turn (launch, turn, start) each session was last told its keeper could not be reached for.
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, (Guid Request, string Turn, DateTimeOffset Since)> unreachedNoticed = new(StringComparer.Ordinal);
 
+    // True for the one caller that first records this stuck turn for its session (#8555 review: concurrent retries both noticed it).
+    internal static bool FirstNotice(System.Collections.Concurrent.ConcurrentDictionary<string, (Guid Request, string Turn, DateTimeOffset Since)> noticed,
+        string session, (Guid Request, string Turn, DateTimeOffset Since) stuck)
+    {
+        while (true)
+        {
+            if (!noticed.TryGetValue(session, out var was)) { if (noticed.TryAdd(session, stuck)) { return true; } }
+            else if (was == stuck) { return false; }
+            else if (noticed.TryUpdate(session, stuck, was)) { return true; }
+        }
+    }
+
     void Notice(string session, string why)
     {
         try { StuckNotice?.Invoke(session, why); }
@@ -633,8 +645,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             log($"launch {tag}: {(undone ? "registered to its keeper again" : "its suspension had already changed")}; its stuck turn {turn} is tried again later");
             // Raised once per stuck turn, not on every retry after the watch's backoff (#8458 read, P3).
             var stuck = (request, turn, since);
-            if (unreachedNoticed.TryGetValue(session, out var noticed) && noticed == stuck) { failed?.Invoke(Unreached); return null; }
-            unreachedNoticed[session] = stuck;
+            if (!FirstNotice(unreachedNoticed, session, stuck)) { failed?.Invoke(Unreached); return null; }
             Notice(session, Unreached);
             failed?.Invoke(Unreached);
             return null;

@@ -182,6 +182,57 @@ public sealed class KeeperChannelsTests
         Assert.Equal(2, asked);
     }
 
+    // #8555 review: a second report while the store is still asked for a turn's session waits on that one lookup, not a second.
+    [Fact]
+    public async Task A_report_while_its_session_is_being_looked_up_asks_the_store_no_second_time()
+    {
+        using var looking = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var asked = 0;
+        var channels = new KeeperChannels(_ => null, _ => { if (Interlocked.Increment(ref asked) == 1) { looking.Set(); release.Wait(TimeSpan.FromSeconds(30)); } return Session; });
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        var now = DateTimeOffset.Parse("2026-12-16T18:01:00Z");
+        var first = Task.Run(() => channels.Report(keeper, Turn(request, "acp-turn-1"), now));
+        Assert.True(looking.Wait(TimeSpan.FromSeconds(30)));
+        Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1", held: 1), now)));
+        release.Set();
+        await first;
+        Assert.Equal(1, asked);
+        Assert.NotNull(channels.OpenTurnSince(Session, now));
+    }
+
+    // #8555 review: a lookup that a turn's end or its connection's close overtook installs nothing, so the next turn, or the reconnected
+    // keeper's, is looked up afresh and read.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_lookup_overtaken_by_the_turns_end_or_a_reconnect_is_not_installed(bool reconnect)
+    {
+        using var looking = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var asked = 0;
+        var channels = new KeeperChannels(_ => null, _ => { if (Interlocked.Increment(ref asked) == 1) { looking.Set(); release.Wait(TimeSpan.FromSeconds(30)); } return Session; });
+        var (old, now) = (new Chan(), DateTimeOffset.Parse("2026-12-16T18:01:00Z"));
+        channels.Registered(request, old);
+        var first = Task.Run(() => channels.Report(old, Turn(request, "acp-turn-1"), now));
+        Assert.True(looking.Wait(TimeSpan.FromSeconds(30)));
+        var keeper = old;
+        if (reconnect)
+        {
+            old.Closing.SetResult();
+            keeper = new Chan();
+            channels.Registered(request, keeper);
+        }
+        else { channels.Report(old, Turn(request, null), now); }
+        release.Set();
+        await first;
+        Assert.Null(channels.OpenTurnSince(Session, now));
+        channels.Report(keeper, Turn(request, "acp-turn-2"), now);
+        Assert.Equal(2, asked);
+        Assert.NotNull(channels.OpenTurnSince(Session, now));
+    }
+
     // A launch's turn ending never forgets the session's turn under a newer launch that took the session over.
     [Fact]
     public void An_older_launchs_turn_ending_leaves_a_newer_launchs_turn()
