@@ -63,6 +63,9 @@ size_cap:
     - { pr: 6426, head: b079e1b58305b6ad5654de4b627c02c64b5bec52, reason: "Owner 06:5x PT Dec 10 size ceiling <=527 WHOLE (inbox readers durable ingest log), exact head only, void on growth" }
     - { pr: 6190, head: fce994b7f638230a906a262d1ae2b9f7c4c06342, reason: "Owner 06:5x PT Dec 10 size ceiling <=560 WHOLE (agent sender marks for busy prompts), exact head only, void on growth" }
     - { pr: 6616, head: bc59426fc03889dbb2234f152414e6aafdd4c94d, reason: "Owner S45 Dec 9 size exception <=620 WHOLE (ENG427 R2), 620 WHOLE, exact head only, void on growth" }
+    - { pr: 8485, head: ec0e810aa4927e72dba01e1562d89f5fa3b0b19d, reason: "QL R11b Dec 22 size grant (sensitive; main merge of the e59a4462 743 head, unchanged size), 743 WHOLE, exact head only, void on growth" }
+    - { pr: 9104, head: 6a2d94644787d82c0e4f0bb47a296c232648f0ea, reason: "QL R11b Dec 22 size grant (sensitive; thread-fix growth), 526 WHOLE, exact head only, void on growth" }
+    - { pr: 7723, head: 3108f99416909083e0c1e221cddd66335b463a17, reason: "Chief S56 00:10 PT Dec 22 written ruling (Chief CHIEF-STATE.txt, relayed by QL R11b): deletion-heavy +120/-1371, 1491 WHOLE, exact head only, void on growth" }
     - { pr: 6644, head: c6230d7df4cca0d954d8aa6327ab93baf2a0ac35, reason: 'Owner S45 Dec 9 size exception <=560 WHOLE (P0 beta MCP wiring #5880), 527 WHOLE, exact head only, void on growth' }
     - { pr: 6461, head: f5a47e4d77312e18319c98a74921c735cc133aa3, reason: 'Owner S44 Dec 9 test-guard ceiling 1120 WHOLE (ENG397), 1113 WHOLE, exact head only, void on growth' }
     - { pr: 6389, head: 4fa849eeba6c0a77b915a3a0cc803abdf79398bb, reason: "Owner Dec 9 12:36 PT size exception <=500 WHOLE (494), exact head only, void on growth" }
