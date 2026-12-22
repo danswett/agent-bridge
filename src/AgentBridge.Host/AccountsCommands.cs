@@ -28,7 +28,7 @@ public static class AccountsCommands
     // vault: null off Windows. readSecret: the masked prompt or a piped line. userToken: the user-level COPILOT_GITHUB_TOKEN.
     // check: GitHub's answer for a token (name, value, expectedLogin), the launch's own identity check, before it is saved.
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string folder, ICredentialVault? vault, Func<string?> readSecret,
-        Func<string?> userToken, Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error)
+        Func<string?> userToken, Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error, string? profileRoot = null)
     {
         var path = Path.Combine(folder, HostSettings.FileName);
         try
@@ -51,13 +51,20 @@ public static class AccountsCommands
                         if (Ready(args[2], "copilot", vault, error) is { } refused) { return refused; }
                         var value = userToken()?.Trim();
                         if (string.IsNullOrEmpty(value)) { error.WriteLine($"{LegacyVariable} is not set in your user environment; nothing to import."); return 1; }
-                        var (settings, _) = HostSettings.Load(folder);
-                        var code = await Save(path, vault!, args[2], "copilot", settings.Launch.CopilotAccount, "imported from " + LegacyVariable, value, args.Contains("--use"), check, output, error);
+                        // A config serve would not read as written gives launch defaults, so no copilotAccount pin to check the token against.
+                        var (settings, problem) = HostSettings.Load(folder);
+                        if (problem is not null || settings.LaunchProblems.Count > 0)
+                        {
+                            foreach (var p in settings.LaunchProblems.Prepend(problem).OfType<string>()) { error.WriteLine(p); }
+                            error.WriteLine("Fix config.json first; nothing was imported.");
+                            return 1;
+                        }
+                        var code = await Save(path, vault!, args[2], "copilot", settings.Launch.CopilotAccount, "imported from " + LegacyVariable, value, args.Contains("--use"), check, output, error, pinned: true);
                         if (code == 0) { output.WriteLine($"{LegacyVariable} in your user environment is unchanged; remove it yourself once launches use the saved token."); }
                         return code;
                     }
                 case "remove" when args.Count == 3:
-                    return Remove(path, vault, args[2], output, error);
+                    return Remove(path, vault, args[2], profileRoot, output, error);
                 case "use" when args.Count == 4:
                     return Use(path, vault, args[2], args[3], output, error);
                 default:
@@ -115,7 +122,8 @@ public static class AccountsCommands
             {
                 { Login: true } => "its own stored login",
                 { Token: { } name } => $"token '{name}'",
-                _ => agent == "copilot" ? $"{LegacyVariable} from your user environment (default)" : "its own sign-in (default)",
+                // Agency runs the Copilot CLI, so its default is Copilot's (LaunchService.CheckAgentAccount).
+                _ => agent is "copilot" or "agency" ? $"{LegacyVariable} from your user environment (default)" : "its own sign-in (default)",
             };
             output.WriteLine($"{agent}: {source}");
         }
@@ -135,7 +143,7 @@ public static class AccountsCommands
     }
 
     static async Task<int> Save(string path, ICredentialVault vault, string name, string agent, string? expectedLogin, string? note, string value, bool use,
-        Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error)
+        Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error, bool pinned = false)
     {
         if (!CopilotCredentials.LooksLikeToken(value)) { error.WriteLine($"That is not a token ({value.Length} characters, or a space or control character in it); nothing changed."); return 1; }
         // The same identity check a launch makes, so a token for the wrong account is never saved.
@@ -145,6 +153,12 @@ public static class AccountsCommands
         using (HostConfigFile.Lock(Path.GetDirectoryName(path)!))
         {
             var root = ConfigCommands.Read(path);
+            // A pinned login is launch.copilotAccount as it was before GitHub answered; another writer may have changed it since.
+            if (pinned && (Check(root, path, error) is not { } now || now.CopilotAccount != expectedLogin))
+            {
+                error.WriteLine("launch.copilotAccount changed while the token was being checked; run this again. Nothing changed.");
+                return 1;
+            }
             var launch = ConfigCommands.Object(root, "launch");
             var tokens = launch["tokens"] as JsonArray ?? new JsonArray();
             launch["tokens"] = tokens;
@@ -180,15 +194,22 @@ public static class AccountsCommands
         return 0;
     }
 
-    // The token is unlinked from this profile only. AgentBridge/agent-token/<name> is one credential for every profile of the
-    // user, so it is deleted only once no other profile lists or launches with the name.
-    static int Remove(string path, ICredentialVault? vault, string name, TextWriter output, TextWriter error)
+    // Credential Manager ignores case, so `Work` is the same credential as `work`: names are matched as it would.
+    static bool Same(string? a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    static int Remove(string path, ICredentialVault? vault, string name, string? profileRoot, TextWriter output, TextWriter error)
     {
         if (!AgentToken.IsName(name)) { error.WriteLine($"'{name}' is not a token name."); return 2; }
-        // Credential Manager ignores case, so `Work` is the same credential as `work`: names are matched as it would.
-        static bool Same(string? a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
-        using (HostConfigFile.Lock(Path.GetDirectoryName(path)!))
+        // AgentBridge/agent-token/<name> is this Windows user's, shared by every profile: each profile's config is locked, in one order
+        // so two removes never wait on each other, and the value is deleted only when no other profile lists or uses the name.
+        var self = Path.GetFullPath(Path.GetDirectoryName(path)!);
+        var locked = profileRoot is null || !Directory.Exists(profileRoot) ? [] : Directory.EnumerateDirectories(profileRoot)
+            .Where(d => AgentBridge.Transport.ProfileFolders.IsValidProfile(Path.GetFileName(d)) && File.Exists(Path.Combine(d, HostSettings.FileName))
+                && !string.Equals(Path.GetFullPath(d), self, StringComparison.OrdinalIgnoreCase)).ToList();
+        var held = new List<FileStream>();
+        try
         {
+            foreach (var f in locked.Append(self).Order(StringComparer.OrdinalIgnoreCase)) { held.Add(HostConfigFile.Lock(f)); }
             var root = ConfigCommands.Read(path);
             var launch = root["launch"] as JsonObject;
             var users = (launch?["agents"] as JsonObject)?.Where(a => Same(Text((a.Value as JsonObject)?["account"], "name"), name)).Select(a => a.Key).ToList() ?? [];
@@ -197,7 +218,7 @@ public static class AccountsCommands
                 error.WriteLine($"Token '{name}' is in use by {string.Join(", ", users)}; first run agent-bridge-host accounts use <agent> login|default. Nothing changed.");
                 return 1;
             }
-            var others = OtherProfiles(path, name, Same);
+            var others = OtherProfiles(profileRoot, self, name, Same);
             var listed = 0;
             if (launch?["tokens"] is JsonArray tokens)
             {
@@ -222,15 +243,15 @@ public static class AccountsCommands
             }
             if (listed == 0 && !deleted) { error.WriteLine($"No token is named '{name}'."); return 1; }
         }
+        finally { held.ForEach(h => h.Dispose()); }
         output.WriteLine($"Removed token '{name}'. Restart agent-bridge-host serve to apply it.");
         return 0;
     }
 
     // The profiles beside this one that list or launch with the token; one whose settings cannot be read is counted as using it.
-    static List<string> OtherProfiles(string path, string name, Func<string?, string, bool> same)
+    static List<string> OtherProfiles(string? root, string folder, string name, Func<string?, string, bool> same)
     {
-        var folder = Path.GetDirectoryName(Path.GetFullPath(path))!;
-        if (Path.GetDirectoryName(folder) is not { } root) { return []; }
+        if (root is null || !Directory.Exists(root)) { return []; }
         var found = new List<string>();
         foreach (var other in Directory.EnumerateDirectories(root).Order(StringComparer.OrdinalIgnoreCase))
         {

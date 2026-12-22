@@ -1022,9 +1022,10 @@ treat it as the same credential. `use <agent> login|default|<name>` picks the so
 set launch.agents.<id>.account` does the same with JSON). `remove` refuses a token an agent of the profile still uses, and otherwise unlinks it from that profile only; the saved
 value, one credential for all your profiles, is deleted only once no other profile lists or uses the name, and it names
 the profiles that still do (one whose config.json cannot be read, or is not in the shape serve reads, counts as using it). `list` shows
-names, which are saved, and each agent's source; when `COPILOT_GITHUB_TOKEN` is set in your user environment and
+names, which are saved, and each agent's source (Agency's
+default is Copilot's); when `COPILOT_GITHUB_TOKEN` is set in your user environment and
 Copilot still reads it, `list` offers `import-env`, which saves that value as a named token (checked against
-`launch.copilotAccount`) and, with `--use`, makes Copilot launch with it. The variable itself is left as it is.
+`launch.copilotAccount`; refused when config.json has a problem or that pin changes during the check) and, with `--use`, makes Copilot launch with it. The variable itself is left as it is.
 Restart serve to apply a change.
 
 ## Approving a workspace at the machine
