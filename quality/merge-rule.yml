@@ -17,7 +17,6 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
-    - { pr: 8458, head: 78b1c2702325d8f7c822bea666529e33d944a185, reason: "QL R11b Dec 21 regrant: +29 real Copilot thread fix (stuck-turn keeper spawn), 1364 WHOLE, two-family reads, exact head only, void on growth" }
     - { pr: 8508, head: 6d7eff315a73df6e50c9c0e302d04595cab156e9, reason: "QL R11b Dec 21 grant: real-bug fixes for 6 review threads, 620 WHOLE sensitive, two-family reads, exact head only, void on growth" }
     - { pr: 8316, head: e830907774d931cfffe2d9df2162454a52c4215c, reason: "Chief S55 Dec 21 size grant (m3925) for the exact head (native N16a: headless keeper transcript served via session.history): 599 WHOLE, exact head only, void on growth" }
     - { pr: 7566, head: 074ae9f4ddc9bb97ead75f8f5bcd46482611bc17, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 563 WHOLE, exact head only, void on growth" }
@@ -77,6 +76,7 @@ size_cap:
     - { pr: 8041, head: 998de37398af30d3de85973396582bca91824e91, reason: "Chief S55 m4431 Dec 21 size grant for the exact head: 859 WHOLE, exact head only, void on growth" }
     - { pr: 7279, head: ac71c4a67793a0c21ddec090723e2d6b4f8c80bc, reason: "Chief S55 m4431 Dec 21 size grant for the exact head: 1060 WHOLE, exact head only, void on growth" }
     - { pr: 9043, head: 6f740fb6ebbe1450f268596bd1d17751695a2eca, reason: "QL R11b Dec 21 size grant (P0, sensitive; merge growth), 522 WHOLE, exact head only, void on growth" }
+    - { pr: 8458, head: b02b03d4c79ad9814637d39d3c712518826f3a21, reason: "S55 Dec 21 size grant (sensitive), 1552 WHOLE, exact head only, void on growth; replaces 78b1c270" }
     - { pr: 7276, head: d88d62237e847223a81e8a1a95b2ccabdd33469a, reason: "QL R11b Dec 21 size grant (sensitive; merge growth), 529 WHOLE, exact head only, void on growth" }
     - { pr: 8023, head: 5fa9f640a159e510e66472cdab61e5f786271d17, reason: "QL R11b Dec 21 size grant (sensitive; merge growth), 605 WHOLE, exact head only, void on growth" }
     - { pr: 8188, head: 834e785b1ee0582e78297ae5faf92003d0377cfa, reason: "QL R11b Dec 21 size grant (sensitive; merge growth), 619 WHOLE, exact head only, void on growth" }
