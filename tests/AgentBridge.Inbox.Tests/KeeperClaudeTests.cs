@@ -160,6 +160,28 @@ public sealed class KeeperClaudeTests
         Assert.Equal(ClaudePermissions.NotAnExecutable, Why(() => ClaudePermissions.Apply(info, AcpPermissions.Ask)));
     }
 
+    // Windows starts only an .exe as itself: anything else is handed to cmd.exe or refused, and Windows drops a name's trailing
+    // dots and spaces, so "claude.cmd." runs the shim a deny-list let through.
+    [WindowsTheory]
+    [InlineData("claude.cmd.")]
+    [InlineData("claude.bat ")]
+    [InlineData("claude.cmd. .")]
+    [InlineData("claude.exe.")]
+    [InlineData("claude.com")]
+    [InlineData("claude.js")]
+    [InlineData("claude")]
+    public void On_Windows_only_an_exe_is_started(string name)
+    {
+        var path = Path.Combine(Path.GetTempPath(), "npm", name);
+        Assert.Equal(ClaudePermissions.NotAnExecutable, Why(() => AcpRuntime.Claude(path, Cwd, Session)));
+        Assert.NotNull(AcpRuntime.Claude(Path.Combine(Path.GetTempPath(), "npm", "claude.EXE"), Cwd, Session));
+    }
+
+    sealed class WindowsTheoryAttribute : TheoryAttribute
+    {
+        public WindowsTheoryAttribute() { if (!OperatingSystem.IsWindows()) { Skip = "Windows names and starts executables by extension"; } }
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("00000000-0000-0000-0000-000000000000")]

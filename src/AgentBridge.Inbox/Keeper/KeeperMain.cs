@@ -196,10 +196,13 @@ public static class ClaudePermissions
     public static bool Model(string? model) => model is { Length: > 0 and <= 128 } && char.IsAsciiLetterOrDigit(model[0])
         && model.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_' or ':' or '[' or ']');
 
-    // Something a keeper can start as a process and own the stdio of: a full path that is not a script shim.
+    // Something a keeper can start as a process and own the stdio of: a full path that is not a script shim. On Windows that is an
+    // .exe and nothing else (a .cmd or .bat goes through cmd.exe, which reparses the arguments, and Windows drops trailing dots and
+    // spaces, so "claude.cmd." is the shim). Elsewhere a script starts by its #! with the arguments as given, as npm's claude does.
     public static bool Executable(string? path) => path is { Length: > 0 } && Path.IsPathFullyQualified(path)
         && Path.GetExtension(path) is var e && !(e.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || e.Equals(".bat", StringComparison.OrdinalIgnoreCase)
-            || e.Equals(".ps1", StringComparison.OrdinalIgnoreCase));
+            || e.Equals(".ps1", StringComparison.OrdinalIgnoreCase))
+        && (!OperatingSystem.IsWindows() || e.Equals(".exe", StringComparison.OrdinalIgnoreCase));
 
     public static ProcessStartInfo Apply(ProcessStartInfo info, string permissions)
     {
