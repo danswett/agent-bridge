@@ -178,7 +178,7 @@ internal static class ObserverMode
                 // No effect is fenced on the old host yet (effect fencing is its own slice), so it has nothing to restore
                 // for an abort: acknowledged. Once fencing lands, this is the old host's own acknowledgment.
                 AbortAcknowledged = _ => true,
-                Trigger = trigger => AdmissionGates.Window(trigger, SettingsOf(profileFolder, profile), DateTimeOffset.UtcNow) }
+                Trigger = (trigger, requester) => AdmissionGates.Window(trigger, SettingsOf(profileFolder, requester), TimeProvider.System) }
                 .RunAsync(adapters?.Invoke() ?? new(hosts.For, WriterIntent.Alive, recovery.Actions, install.LauncherPassesSwitch, WriterIntent.Alive), ct)
                 .GetAwaiter().GetResult();
         }

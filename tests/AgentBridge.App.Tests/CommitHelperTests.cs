@@ -48,6 +48,19 @@ public sealed partial class SlotPreparationTests
         Assert.Equal((next, (long?)1), (active.Target, active.Generation));
     }
 
+    // The helper forwards the release's gates to the committer: a closed gate is its refusal, and the pointer stays put.
+    [Fact]
+    public async Task A_closed_release_gate_refuses_the_helpers_commit()
+    {
+        var ask = Admit(PointerTarget("new"), 1);
+        var asked = 0;
+
+        Assert.Equal("release-halted", await new CommitHelper(Root, ServingLegacyPair(), commitTime)
+            .RunAsync(ask, Helper, _ => Me(), gates: () => { asked++; return "release-halted"; }));
+        Assert.True(asked > 0);
+        Assert.Null(new SlotPointer(Root).Generation());
+    }
+
     [Fact]
     public async Task A_helper_not_named_by_an_intent_does_nothing()
     {
