@@ -308,6 +308,21 @@ test.describe('on a phone', () => {
     await expect(field(page, 'fleetName')).toHaveValue('Copilot agent-bridge 2');
   });
 
+  test('a fleet name edited to differ only by spaces while its launch runs is kept, its problem shown, once it starts', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    const name = field(page, 'fleetName');
+    await name.fill('Team');
+    await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
+    await launchButton(page).tap();
+    await expect.poll(async () => (await log(page)).length).toBe(1);
+    await name.fill(' Team ');
+    await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
+    await expect(status(page)).toHaveText(/^Session started/);
+    await expect(name).toHaveValue(' Team ');
+    await expect(panel(page).locator('.launch-name-error')).toHaveText('A fleet name has no space at either end.');
+  });
+
   test('resuming a session reopens it in its own folder: no workspace is sent, and it leaves the list', async ({ page }) => {
     await openDemo(page);
     await openPanel(page);
@@ -661,6 +676,24 @@ test.describe('on a phone', () => {
     await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
     // A redraw from the machine's list does not bring it back.
     await page.evaluate(() => { const at = new Date().toISOString(); window.agentBridgeDemo.upsert({ id: 'redraw-7968', agent: 'copilot', title: 'Redraw.', cwd: 'C:\\Users\\demo\\repos\\notes', status: 'idle', statusSince: at, startedAt: at, updatedAt: at, processId: 4300, activity: { turnCount: 0 } }); });
+    await expect(status(page)).toHaveText('');
+  });
+  test('a "doesn\'t offer" put away on one machine stays away once another machine\'s is put away too', async ({ page }) => {
+    await openDemo(page, '&machines=2');
+    await openPanel(page);
+    const refuse = async (id, name, model) => {
+      await page.evaluate(([id, name, model]) => window.agentBridgeDemo.machines[id].scriptLaunches([{ outcome: 'refused', reason: `model not offered by ${name}: '${model}' for Copilot; it offers a` }]), [id, name, model]);
+      await launchButton(page).tap();
+      await expect(status(page)).toHaveText(`Not launched: ${name} doesn't offer ${model}.`);
+      const picker = field(page, 'model');
+      await picker.selectOption(await picker.evaluate((s) => [...s.options].find((o) => !o.selected)?.value));
+      await expect(status(page)).toHaveText('');
+    };
+    await refuse('demo', 'Demo machine', 'gpt-x');
+    await field(page, 'machine').selectOption('demo-laptop');
+    await refuse('demo-laptop', 'Laptop', 'gpt-y');
+    await field(page, 'machine').selectOption('demo');
+    await expect(field(page, 'model')).toBeVisible();
     await expect(status(page)).toHaveText('');
   });
   test('a refusal naming an effort the refreshed choices no longer list leaves focus on Launch, not on a hidden picker (#7712)', async ({ page }) => {
