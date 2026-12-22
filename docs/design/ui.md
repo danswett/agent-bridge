@@ -2411,8 +2411,9 @@ machine, online ones first, then the account's offline machines (#213):
          (the host's working-set sum, labelled "memory in use", not unique RAM). Fewer than three: show
          those; none: "No session to pause." and no Relieve (rule 7).
        - A change of the Health word is announced once, politely; refreshed figures are not announced.
-       - **PWA card (#7658):** the owner's roster-only rule (Dec 15) overrides the load channel here:
-         the PWA shows the roster's word and its age, "Updated 12 s ago" or "Last measured 4 min ago",
+       - **Windows and PWA cards (#7657, #7658):** the owner's roster-only rule (Dec 15) overrides the
+         load channel here: the page subscribes to no machine's load, and the card shows the roster's word
+         and its age, "Updated 12 s ago" or "Last measured 4 min ago",
          from `measuredAt`, never a new timer, and no CPU or Memory figures, bars or heaviest sessions.
          Until the roster publishes the band, Health says "Not measured yet"; offline says "Offline".
     4. **Can run.** Collapsed line "2 agents · 6 models". Open: each agent with its models, efforts and
@@ -2445,6 +2446,9 @@ machine, online ones first, then the account's offline machines (#213):
     9. **The page.** One line heads the list: "5 machines · 4 online · 1 tight", text only. The
        "All machines" row does not exist: it is a filter on the Sessions page, not a machine. The
        machine rows stay online first, then offline (§6.6).
+       In Windows the page reads only the roster (fleet.list; #7657): until a read completes the line
+       says "Not confirmed yet" with no machines, and while none can be read, "Can't read the machine
+       list.", never this machine's host's own view of the account.
     10. **Phone, and any width under 760 px.** One column. Header, Health and Actions always show. Can
         run and Running are disclosure rows: real buttons, `aria-expanded`, closed by default; a
         machine's open state is kept while the page is shown, and is not saved. At most 640 px wide.

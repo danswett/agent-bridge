@@ -38,7 +38,8 @@ namespace AgentBridge.App.Core.FleetView
         // Health is not in the roster yet (#4974, F3): its not-reported form, never a guess. Offline: when it was last seen (§6.6.1 rule 12).
         public string HealthText => card.Online ? "Not measured yet" : card.OfflineLine ?? "Offline";
         public string HealthIcon => MachineTile.Health(!card.Online, null).Icon;
-        // The figures and the measurement in words under it, from the load channel while the page is shown (FleetLoadWatch).
+        // The figures and the measurement in words under it. Not filled until the roster carries them: the page reads nothing but
+        // fleet.list (#7657), so no load channel.
         public FleetHealthLines Health
         {
             get => health;
@@ -143,15 +144,16 @@ namespace AgentBridge.App.Core
     public sealed partial class MainViewModel
     {
         public ObservableCollection<FleetCardViewModel> FleetCards { get; } = [];
-        public string FleetPageSummary { get; private set; } = "";
-        // The cards show once a roster has been read; until then the page keeps its machine rows. fleet.list admits only connections
-        // that passed agent.hello, which this app's does not yet (#7737 review), so a refusal must not empty the page.
+        // The page's one line: until a roster has been read, "Not confirmed yet", or once a read has failed, that it can't be read;
+        // never a figure from this machine's host. This app reads fleet.list over the local pipe as a person (PersonRead, #7672).
+        public string FleetPageSummary { get; private set; } = FleetViewModel.NotConfirmed;
+        public const string RosterUnreadable = "Can't read the machine list.";
         public bool FleetCardsShown => fleetRoster is not null;
 
         // The last roster read whole, and whether the latest read was. A failed read keeps the machines, every figure unconfirmed.
         FleetRoster? fleetRoster;
         IReadOnlyDictionary<string, FleetCanRun>? fleetCanRun;
-        bool rosterCurrent;
+        bool rosterCurrent, rosterTried;
         Task? rosterReading;
         readonly Lock rosterLock = new();
         bool fleetShown;
@@ -160,7 +162,7 @@ namespace AgentBridge.App.Core
         public bool FleetShown
         {
             get => fleetShown;
-            set { if (Set(ref fleetShown, value)) { if (value) { _ = ReadRosterAsync(); } else { SyncFleetLoads(); } } }
+            set { if (Set(ref fleetShown, value) && value) { _ = ReadRosterAsync(); } }
         }
 
         // Narrower than 760 px: a new card's Running starts closed (ui.md §6.6.1 rule 10).
@@ -201,6 +203,7 @@ namespace AgentBridge.App.Core
             var shown = FleetCardsShown;
             if (read is not null) { fleetRoster = read; }
             rosterCurrent = read is not null;
+            rosterTried = true;
             SyncFleetCards();
             if (shown != FleetCardsShown) { Raise(nameof(FleetCardsShown)); }
         }
@@ -251,10 +254,9 @@ namespace AgentBridge.App.Core
                 if (at < 0) { FleetCards.Insert(i, want[i]); }
                 else if (at != i) { FleetCards.Move(at, i); }
             }
-            var summary = FleetCardsShown ? page.Summary : FleetSummary;
+            var summary = FleetCardsShown ? page.Summary : rosterTried ? RosterUnreadable : FleetViewModel.NotConfirmed;
             if (FleetPageSummary != summary) { FleetPageSummary = summary; Raise(nameof(FleetPageSummary)); }
             DrawUpdateAll();
-            SyncFleetLoads();
         }
     }
 }

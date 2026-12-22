@@ -34,7 +34,7 @@
     "AgentBridge.Host.Delivery.Tests": {
       "1": ["AgentMessageTextTests", "CopilotInboxAdapterTests", "CopilotPlannerTests", "CopilotVerifierTests", "LaunchReplyActivityTests", "OutcomeMemoryTests", "ReplyMailboxRouterTests", "ResumeTranscriptTests", "StopDeadlineTests"],
       "2": ["AgentBridge.Host.Delivery.Tests.CopilotLaunchAccountTests", "AgentBridge.Host.Delivery.Tests.WorkerMcpSchemaTests", "AnswerWordsTests", "CopilotTallFormTests", "LaunchCommandNulTests", "QualificationControllerTests", "ReplyExpectationsTests", "RetryEpisodeTests", "SameHostLiteTests", "WorkingIntakeSelectorTests"],
-      "3": ["AgencySessionScanTests", "AgentBridge.Host.Delivery.Tests.DeafSessionWatchTests", "CopilotFormShapeFlowTests", "CopilotPinnedOtherScreenTests", "FleetProvenanceTests", "HandoffAdapterTests", "LaunchStatusLedgerTests", "RulingDeadlinesTests", "TurnControlDurabilityTests", "WindowsGuardTests"],
+      "3": ["AgentBridge.Host.Delivery.Tests.DeafSessionWatchTests", "CopilotFormShapeFlowTests", "CopilotPinnedOtherScreenTests", "FleetProvenanceTests", "HandoffAdapterTests", "LaunchStatusLedgerTests", "RulingDeadlinesTests", "TurnControlDurabilityTests", "WindowsGuardTests"],
       "4": ["AgentBridge.Host.Delivery.Tests.AgentLocatorTests", "AgentDoorbellComposerTests", "AnswerDigestTests", "ClaudeAndCodexPlannerTests", "LaunchConsoleSizeTests", "QualificationGrantTests", "QueueQualificationTests", "ReplyInputOwnershipTests", "ReplyKeyHandoffTests", "ReplyWriteEvidenceTests", "SessionBundleTests"],
       "5": ["WorktreeReclaimerTests"],
       "6": ["LaunchPieceTests"],
