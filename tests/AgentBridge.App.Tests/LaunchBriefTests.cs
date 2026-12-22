@@ -20,7 +20,8 @@ public sealed class LaunchBriefTests : IAsyncLifetime
     Func<BriefPreviewRequest, BriefPreviewResult>? preview;
 
     static string Pack(BriefPreviewRequest asked, int pack) => $"{asked.Role} on {asked.Provider}, pack {pack}";
-    static string Digest(string text) => "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
+    // As the host binds them: role, provider and the standing text, joined by newlines.
+    static string Digest(string role, string provider, string text) => "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{role}\n{provider}\n{text}")));
 
     public async Task InitializeAsync()
     {
@@ -39,7 +40,7 @@ public sealed class LaunchBriefTests : IAsyncLifetime
             var asked = data.Deserialize<BriefPreviewRequest>(ProtocolJson.Options)!;
             if (preview is { } answer) { return answer(asked); }
             var text = Pack(asked, pack);
-            return new BriefPreviewResult(text, Digest(text));
+            return new BriefPreviewResult(text, Digest(asked.Role!, asked.Provider!, text));
         });
         host.On(LaunchProtocol.Launch, data => { lock (launched) { launched.Add(data.Clone()); } return outcome(data); });
         host.Start();
@@ -75,7 +76,7 @@ public sealed class LaunchBriefTests : IAsyncLifetime
         ui.Post(() => { launch.Prompt = "Fix #1"; launch.Launch(); });
         await Wait.UntilAsync(() => launch.State == "started", "started");
         var brief = Assert.Single(Sent()).GetProperty("launchBrief");
-        Assert.Equal(("builder", "github", Digest("builder on github, pack 1")), (brief.GetProperty("role").GetString(), brief.GetProperty("provider").GetString(), brief.GetProperty("shownDigest").GetString()));
+        Assert.Equal(("builder", "github", Digest("builder", "github", "builder on github, pack 1")), (brief.GetProperty("role").GetString(), brief.GetProperty("provider").GetString(), brief.GetProperty("shownDigest").GetString()));
         Assert.Equal("Fix #1", Sent()[0].GetProperty("prompt").GetString());
     }
 
@@ -113,7 +114,7 @@ public sealed class LaunchBriefTests : IAsyncLifetime
         ui.Post(() => { launch.BriefRole = Pick(launch.BriefRoleChoices, "quality"); launch.BriefProvider = Pick(launch.BriefProviderChoices, "github"); });
         await Wait.UntilAsync(() => launch.BriefText.EndsWith("pack 1", StringComparison.Ordinal), "the first pack");
         pack = 2;
-        outcome = data => data.GetProperty("launchBrief").GetProperty("shownDigest").GetString() == Digest("quality on github, pack 2")
+        outcome = data => data.GetProperty("launchBrief").GetProperty("shownDigest").GetString() == Digest("quality", "github", "quality on github, pack 2")
             ? new LaunchResult(LaunchOutcome.Started) { Session = "new-2" } : new LaunchResult(LaunchOutcome.Refused, LaunchProtocol.BriefStale);
         ui.Post(() => { launch.Prompt = "Gate #3"; launch.Launch(); });
         await Wait.UntilAsync(() => launch.State == "refused", "refused");
@@ -122,7 +123,7 @@ public sealed class LaunchBriefTests : IAsyncLifetime
 
         ui.Post(launch.Launch);
         await Wait.UntilAsync(() => launch.State == "started", "started");
-        Assert.Equal(Digest("quality on github, pack 2"), Sent()[^1].GetProperty("launchBrief").GetProperty("shownDigest").GetString());
+        Assert.Equal(Digest("quality", "github", "quality on github, pack 2"), Sent()[^1].GetProperty("launchBrief").GetProperty("shownDigest").GetString());
     }
 
     // Copilot review (#8475): a preview that failed, or one the machine has changed since, is read again when the choices are reloaded.
@@ -141,15 +142,17 @@ public sealed class LaunchBriefTests : IAsyncLifetime
     }
 
     // Q16 on #8475: the digest goes back as what the person saw, so a preview whose text is missing, empty or not the text the digest is of
-    // is not shown and cannot launch, even when the digest itself is the machine's genuine one.
+    // is not shown and cannot launch, even when the digest itself is the machine's genuine one; nor is the right text under a digest bound to another role.
     [Theory]
     [InlineData("empty")]
     [InlineData("other")]
     [InlineData("missing")]
+    [InlineData("other role")]
     public async Task A_preview_whose_text_is_not_what_its_digest_is_of_is_not_shown_and_does_not_launch(string kind)
     {
-        var genuine = Digest("builder on github, pack 1");
+        var genuine = Digest("builder", "github", "builder on github, pack 1");
         if (kind == "missing") { host.On(LaunchProtocol.BriefPreview, _ => new { digest = genuine }); }
+        else if (kind == "other role") { preview = _ => new BriefPreviewResult("builder on github, pack 1", Digest("quality", "github", "builder on github, pack 1")); }
         else { preview = _ => new BriefPreviewResult(kind == "empty" ? "" : "something else entirely", genuine); }
         ui.Post(() => { launch.BriefRole = Pick(launch.BriefRoleChoices, "builder"); launch.BriefProvider = Pick(launch.BriefProviderChoices, "github"); });
         await Wait.UntilAsync(() => launch.BriefNote.StartsWith("Couldn't read the brief", StringComparison.Ordinal), "the preview refused");

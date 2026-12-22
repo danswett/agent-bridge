@@ -370,7 +370,7 @@ public sealed partial class DemoHost : IAsyncDisposable
                     if (asked is not { Role: { } role, Provider: { } provider } || !LaunchProtocol.BriefRoles.Contains(role) || !LaunchProtocol.BriefProviders.Contains(provider))
                     { throw new InvalidOperationException("brief.preview needs a role and a provider"); }
                     var text = DemoBrief(role, provider);
-                    return Done(new BriefPreviewResult(text, BriefDigest(text)));
+                    return Done(new BriefPreviewResult(text, BriefDigest(role, provider, text)));
                 }
             case LaunchProtocol.Launch:
                 return Done(Launch(data.Deserialize<LaunchRequest>(ProtocolJson.Options)!, now));
@@ -434,7 +434,7 @@ public sealed partial class DemoHost : IAsyncDisposable
 
     static string DemoBrief(string role, string provider) =>
         $"You are a {role} in a demo fleet. Track your work in {(provider == "ado" ? "Azure DevOps" : "GitHub")}, report to your lead, and keep messages short.";
-    static string BriefDigest(string text) => LaunchBriefDigest.Of(text);
+    static string BriefDigest(string role, string provider, string text) => LaunchBriefDigest.Of(role, provider, text);
 
     // A session as sent: without its history, and with its attention (#800) when it has one.
     JsonObject Wire(Session s)
@@ -737,7 +737,7 @@ public sealed partial class DemoHost : IAsyncDisposable
                 if (!LaunchProtocol.BriefRoles.Contains(briefRole)) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, $"role '{briefRole}' is not one of {string.Join(", ", LaunchProtocol.BriefRoles)}"); }
                 if (!LaunchProtocol.BriefProviders.Contains(briefProvider)) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, $"provider '{briefProvider}' is not one of {string.Join(", ", LaunchProtocol.BriefProviders)}"); }
                 var brief = DemoBrief(briefRole, briefProvider);
-                if (BriefDigest(brief) != chosen.ShownDigest) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, LaunchProtocol.BriefStale); }
+                if (BriefDigest(briefRole, briefProvider, brief) != chosen.ShownDigest) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, LaunchProtocol.BriefStale); }
                 prompt = $"{brief}\n\n{prompt}";
             }
             var sessionId = resumed?.Id ?? Guid.NewGuid().ToString();

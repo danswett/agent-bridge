@@ -259,7 +259,8 @@ With `launch.brief`, a launch form can start a fleet session with this host's sh
 
 `brief.preview` request `data` is `{ "role": "builder", "provider": "github" }`, both required (no
 provider default); the result is `{ "text", "digest" }`, the standing text the form shows and its
-`sha256:` digest. A role or provider the host's pack does not have fails the request.
+`sha256:` digest, taken over the UTF-8 of `role`, `provider` and the text joined by `\n`, so a text
+shown for one role or provider does not pass for another. A role or provider the host's pack does not have fails the request.
 
 The form then sends `session.launch` with `prompt` as the assignment and `launchBrief`
 `{ role, provider, shownDigest }`, `shownDigest` being the preview's `digest`. The host composes the

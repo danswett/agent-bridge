@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using System.Text;
 using AgentBridge.Protocol;
 
@@ -87,8 +86,7 @@ public static class LaunchBrief
         return reader.ReadToEnd().ReplaceLineEndings("\n").Trim();
     }
 
-    static string Digest(string role, string provider, string standing) =>
-        "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{role}\n{provider}\n{standing}")));
+    static string Digest(string role, string provider, string standing) => LaunchBriefDigest.Of(role, provider, standing);
 
     static (ComposedBrief?, string?) Refuse(string problem) => (null, problem);
 }
