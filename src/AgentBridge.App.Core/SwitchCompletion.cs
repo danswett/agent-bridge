@@ -76,10 +76,10 @@ public sealed class SwitchCompletion(string root, string profileFolder, TimeProv
                 : !Serving(hosts, passed!) ? "candidate-gone"
                 : time.GetUtcNow() >= cutoff ? "past-cutoff"
                 : Closed(new UpdateReconciler(root, time).Close(held, record, hosts.Alive), "committed"));
-            if (committed == "lock-held" && time.GetUtcNow() < cutoff) { await Task.Delay(Poll, time, ct); continue; }
+            if (committed is "lock-held" or "handoff-held" && time.GetUtcNow() < cutoff) { await Task.Delay(Poll, time, ct); continue; }
             if (committed == "candidate-gone") { failed = "the new pair ended or was replaced before its pass was committed"; break; }
             // Recovery began meanwhile (another observer, past the cutoff): it is finished below, never undone.
-            if (committed is "lock-held" or "past-cutoff" or "transaction-changed") { failed = Expired; break; }
+            if (committed is "lock-held" or "handoff-held" or "past-cutoff" or "transaction-changed") { failed = Expired; break; }
             return committed;
         }
         log($"switch completion: {failed}; recovering");
