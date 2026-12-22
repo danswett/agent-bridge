@@ -179,7 +179,14 @@ jobs:
     # request's code has run there (Dec 17: a full hosted queue held each verdict 9-31 minutes for 4 minutes of work).
     # Unset, or anything else, is the hosted runner as before: that is also the way back if the control runner is down.
     runs-on: ${{ vars.AB_CI_CONTROL_RUNNER == 'true' && fromJSON('["self-hosted","linux","x64","ab-ci-control"]') || 'ubuntu-latest' }}
-    timeout-minutes: 10
+    # Scoped judges keep 10 minutes (each holds its head's lock); a sweep reads every open pull request, and at ~564
+    # one ran past 10 and was cancelled (run 51076699086), so it gets 30. Same test as the name above, pinned by tests.
+    timeout-minutes: >-
+      ${{ vars.FLEET_MERGERULE != 'off'
+      && (github.event.pull_request.head.sha || github.event.sha
+      || github.event.check_suite.head_branch != 'main' && github.event.check_suite.head_sha
+      || (github.event.workflow_run.head_branch != 'main' || github.event.workflow_run.head_repository.full_name != github.repository) && github.event.workflow_run.head_sha)
+      && 10 || 30 }}
     # The merge-rule App's key lives in this environment, which only main may deploy from
     # (docs/merge-rule-app.md): a pull request's own workflow can't reach it, so it can't post a
     # merge-rule the ruleset accepts. With GITHUB_TOKEN it could, since every workflow posts as
