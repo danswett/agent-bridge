@@ -75,6 +75,23 @@ public sealed class AttachmentStoreTests : IDisposable
     static IReadOnlyList<AttachmentRef> Refs(params AttachmentStart[] starts) => [.. starts.Select(s => new AttachmentRef { Id = s.Attachment })];
 
     [Fact]
+    public void Agents_hold_at_most_their_share_of_the_slots_so_a_persons_upload_still_fits()
+    {
+        using var s = new AttachmentStore(new AttachmentOptions { StagingRoot = Staging, Time = time, MaxHeld = 6, MaxHeldByAgents = 3, MaxHeldPerAgent = 2 }, sweep: false);
+        const string A = "agent:aaaa/s1", B = "agent:bbbb/s2";
+        s.Start(A, Start(Png(10)));
+        s.Start(A, Start(Png(10)));
+        Assert.Contains("2 attachments from this agent", Assert.Throws<InvalidOperationException>(() => s.Start(A, Start(Png(10)))).Message);
+        s.Start(B, Start(Png(10)));
+        Assert.Contains("3 attachments from agents", Assert.Throws<InvalidOperationException>(() => s.Start(B, Start(Png(10)))).Message);
+        // The person's device is not counted against agents and takes the rest.
+        s.Start(Phone, Start(Png(10)));
+        s.Start(Phone, Start(Png(10)));
+        s.Start(Phone, Start(Png(10)));
+        Assert.Equal(6, s.Count);
+    }
+
+    [Fact]
     public void A_file_arrives_chunk_by_chunk_in_order_and_is_complete_only_when_its_bytes_match_its_sha256()
     {
         var bytes = Png(AttachmentLimits.Bytes);
@@ -232,6 +249,32 @@ public sealed class AttachmentStoreTests : IDisposable
         var (again, problem) = store.Claim(Phone, Refs(start));
         Assert.Null(problem);
         Assert.Equal(1, again!.Count);
+    }
+
+    // A signed message names each file's name, size and sha256; the held file under that id must be exactly it, or the claim takes nothing.
+    [Theory]
+    [InlineData("name")]
+    [InlineData("size")]
+    [InlineData("sha256")]
+    public void A_held_file_that_is_not_the_one_a_signed_message_names_is_never_claimed_for_it(string change)
+    {
+        var start = Upload(Png(10));
+        var other = Upload(Png(12));
+        var signed = new AttachmentFacts(start.Name, start.Size, start.Sha256);
+        var wrong = change switch
+        {
+            "name" => signed with { Name = "SCREENSHOT.png" },
+            "size" => signed with { Size = 11 },
+            _ => signed with { Sha256 = Attachments.Base64Url(new byte[32]) },
+        };
+
+        var (none, problem) = store.Claim(Phone, [new AttachmentRef { Id = other.Attachment }, new AttachmentRef { Id = start.Attachment, Signed = wrong }]);
+
+        Assert.Null(none);
+        Assert.Equal($"attachment {start.Attachment[..8]} is not the file the message names; send it again", problem);
+        var (claim, ok) = store.Claim(Phone, [new AttachmentRef { Id = other.Attachment }, new AttachmentRef { Id = start.Attachment, Signed = signed }]);
+        Assert.Null(ok);
+        Assert.Equal(2, claim!.Count);
     }
 
     [Fact]
@@ -497,6 +540,24 @@ public sealed class AttachmentStoreTests : IDisposable
         s.Start(Phone, unreachable);
         Assert.Equal("the host could not fetch the attachment from the blob store; send it again", (await WaitForFailureAsync(s, unreachable)).Message);
         Assert.DoesNotContain(unreachable.Blob!.Id, blobs.Forgotten);
+    }
+
+    // gpt review of D2: a sender seals afresh on every attempt, so a re-offer of what is held, from another blob, is the held file:
+    // fetched once, from the first blob. A start that differs in content is still refused.
+    [Fact]
+    public async Task A_file_offered_again_from_another_blob_is_the_one_held_and_fetched_once()
+    {
+        var blobs = new FakeBlobs();
+        using var s = WithBlobs(blobs);
+        var photo = Png(400_000);
+        var first = FromBlob(photo, blobs);
+        var again = first with { Blob = FromBlob(photo, blobs).Blob };
+
+        s.Start(Phone, first);
+        Assert.Equal(new AttachmentState(photo.Length, true), await FetchedAsync(s, again));
+        await UntilAsync(() => { lock (blobs.Forgotten) { return blobs.Forgotten.Count == 1; } }, "the blob to be deleted from the store");
+        Assert.Equal([first.Blob!.Id], blobs.Forgotten);
+        Assert.Throws<ArgumentException>(() => s.Start(Phone, again with { Sha256 = Attachments.Base64Url(SHA256.HashData(Png(400_001))) }));
     }
 
     [Theory]
