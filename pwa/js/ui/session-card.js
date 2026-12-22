@@ -4,9 +4,9 @@
 // beside the list on a desktop, or pushes it on a phone.
 //
 // The row: the status glyph (aligned to line 1), the title, and the status words (or "Driven
-// by an agent"), lane badge and queued count/oldest age when reported, then the machine with
-// several shown, or else the repository. The activity age trails it, or the new-activity dot
-// does. The model, SHA and pid are in Details.
+// by an agent"), then the machine with several shown, or else the repository; below them, the
+// lane badge and queued count/oldest age when reported. The activity age trails it, or the
+// new-activity dot does. The model, SHA and pid are in Details.
 //
 // The view: a header (title; one meta line of glyph · status · machine · repository; Pin,
 // Details, and the inspector's toggle, or on a phone Back and an overflow menu), then the
@@ -61,6 +61,8 @@ import { HISTORY, closedQuestionIds } from '../history.js';
 import { MoveStrip } from './move-view.js';
 import { moveView, moves } from '../move.js';
 import { ScrollFollow } from './scroll-follow.js';
+import { jumpText } from './jump-latest.js';
+import { Coalesced, idleFill, replyTurn } from './draw-pace.js';
 
 const AGENT_NAME = { copilot: 'Copilot', claude: 'Claude', codex: 'Codex', unknown: 'Agent' };
 // The original agent-ha-bridge card's list; selection survives redraws and reopening a session.
@@ -469,6 +471,7 @@ export class SessionCard {
   #s = null;
   #last = {};
   #columnSize = null;
+  #jumpFrame = 0;
   // Arrival identity survives machine-metadata redraws.
   #arrival = null;
   #history = { loaded: false, loading: false };
@@ -579,13 +582,16 @@ export class SessionCard {
     e.rowLine1 = h('span', { class: 'row-line1' }, e.rowTitle);
     e.rowFacts = h('span', { class: 'row-facts' });
     e.rowQueue = h('span', { class: 'row-queue', hidden: true });
+    // Line 3 (#6851): a parked lane's badge, then the queue, so neither a long status nor a long
+    // machine name can push the badge off the end of line 2.
+    e.rowLane = h('span', { class: 'row-lane', hidden: true });
     e.rowAge = h('time', { class: 'row-age' });
     // Named by #nameRow (ui.md §9.1 A1). The spaces between its lines draw nothing in the grid,
     // but without them the title, the facts and the age read as run-together words
     // ("…AppWaiting on you"), which no name can contain (axe label-content-name-mismatch, #365).
     e.open = h('button', { type: 'button', class: 'row-main', id: this.ids.row, onclick: () => this.onSelect(this) },
       h('span', { class: 'row-glyph' }, e.rowGlyph), ' ',
-      h('span', { class: 'row-text' }, e.rowLine1, ' ', e.rowFacts, ' ', e.rowQueue), ' ',
+      h('span', { class: 'row-text' }, e.rowLine1, ' ', e.rowFacts, ' ', e.rowLane), ' ',
       e.rowAge);
     this.element = h('div', { class: 'session' }, e.open);
   }
@@ -747,8 +753,11 @@ export class SessionCard {
     if (typeof IntersectionObserver === 'function') {
       new IntersectionObserver((entries) => { this.#questionSeen = entries.at(-1).isIntersecting; this.#syncWaiting(); }, { root: e.scroll }).observe(e.question);
     }
+    e.jump = h('button', { type: 'button', class: 'jump-latest', hidden: true, onclick: () => this.#jump() }, jumpText({}));
+    e.jumpRow = h('div', { class: 'jump-row' }, e.waiting, e.jump);
+    e.scroll.addEventListener('scroll', () => this.#placeJump(), { passive: true });
     e.conversation = h('div', { class: 'conversation', id: this.ids.conversation, role: 'tabpanel', 'aria-labelledby': this.ids.tabC },
-      e.scroll, e.waiting, e.reply, e.replyBar);
+      e.scroll, e.jumpRow, e.reply, e.replyBar);
 
     // The inspector: Details, then Tools.
     e.facts = h('dl', { class: 'facts' });
@@ -822,9 +831,11 @@ export class SessionCard {
             e.reply.style.removeProperty(property);
           }
         }
+        this.#placeJump();
       });
       this.#columnSize.observe(e.scroll);
       this.#columnSize.observe(e.inspector);
+      this.#columnSize.observe(e.reply);
     }
     this.#follow = new ScrollFollow(e.scroll, {
       input: this.view,
@@ -835,8 +846,9 @@ export class SessionCard {
       canFollow: (revealed) => !this.#s?.question || (!revealed && (!this.#placed || (!this.#touches && !this.#pressing && !this.#hovering))),
       canDefer: () => !!this.historyStore && (!e.user.hidden || !e.prompt.hidden || !e.agentBlock.hidden),
       onFollow: () => this.update(this.#s),
+      onPosition: (state) => this.#syncLatest(state),
     });
-    const foot = new CollapsingFoot({ view: this.view, slot: e.reply, bar: e.replyBar, copy: e.replyCopy, scroller: e.scroll });
+    const foot = new CollapsingFoot({ view: this.view, slot: e.reply, bar: e.replyBar, copy: e.replyCopy, scroller: e.scroll, onCoverage: (height) => { const covered = `${height}px`; if (e.jumpRow.style.getPropertyValue('--jump-covered') !== covered) { e.jumpRow.style.setProperty('--jump-covered', covered); this.#placeJump(); } } });
     this.collapse = new CollapsingHeader({ view: this.view, head: e.head, top: e.top, bar: e.bar, scroller: e.scroll, foot });
     this.foot = foot;
     this.#phone?.addEventListener('change', this.#onPhone);
@@ -858,6 +870,7 @@ export class SessionCard {
   }
 
   #movedUnder() {
+    this.#placeJump();
     if (this.#guarded?.isConnected && this.#selected && this.viewing() && this.els.scroll.getClientRects().length) { this.#guard(); }
   }
 
@@ -936,9 +949,10 @@ export class SessionCard {
         ? h('span', { class: 'row-status driver', dataset: { tone: 'agent' }, title: s.driverPrincipal ?? null }, 'Driven by an agent')
         : h('span', { class: `row-status${badgeFirst ? ' badge req' : ''}`, dataset: { tone: rw.tone } }, firstFact);
       const badge = laneBadge && !badgeFirst ? h('span', { class: 'badge req' }, laneBadge) : null;
-      setFacts(e.rowFacts, [status, badge, this.labelled && this.machineName ? h('span', { class: 'machine-label' }, this.machineName) : whereView()]);
+      setFacts(e.rowFacts, [status, this.labelled && this.machineName ? h('span', { class: 'machine-label' }, this.machineName) : whereView()]);
       e.rowQueue.textContent = queue ?? '';
       e.rowQueue.hidden = !queue;
+      e.rowLane.hidden = !setFacts(e.rowLane, [badge, queue ? e.rowQueue : null]);
     }
     // The row's name (ui.md §9.1 A1, #365) starts with the words it draws, in the order drawn:
     // its title, its second line's facts, then its age (#nameRow). What else §9.2's name holds
@@ -950,7 +964,7 @@ export class SessionCard {
     // glyph's name (§9.2).
     const remaining = statusWithoutQueue(s, rw);
     this.#rowName = {
-      drawn: [title, aloud(firstFact), badgeFirst ? null : laneBadge, this.labelled && this.machineName ? this.machineName : where, queue],
+      drawn: [title, aloud(firstFact), this.labelled && this.machineName ? this.machineName : where, badgeFirst ? null : laneBadge, queue],
       unsaid: [
         drivenDrawn || badgeFirst ? remaining.spoken : remaining.facts.slice(1).map(aloud).join(' \u00b7 '),
         rw.driven && !drivenDrawn ? 'driven by an agent' : null,
@@ -985,13 +999,13 @@ export class SessionCard {
     }
 
     this.#renderQuestion(s);
-    this.#syncWaiting();
+    this.#syncLatest();
     this.#renderReply(s);
     this.#renderStop(s);
     // The main agent's own words only (ui.md §1 principle 3); a delegate's are on its own row.
     const voice = liveVoice(displayed);
     const response = currentReply(this.historyStore?.get(this.hostId, displayed.id), displayed);
-    this.#drawResponse(response);
+    this.#drawResponse(response, false, replyTurn(displayed));
     e.response.hidden = !voice.response;
     e.truncated.hidden = !voice.responseTruncated;
     e.dropped.hidden = !voice.responseDropped;
@@ -1430,7 +1444,7 @@ export class SessionCard {
     this.view.hidden = !selected;
     if (selected && this.#s) {
       const s = this.#follow.shown ?? this.#s;
-      this.#drawResponse(currentReply(this.historyStore?.get(this.hostId, s.id), s));
+      this.#drawResponse(currentReply(this.historyStore?.get(this.hostId, s.id), s), true, replyTurn(s));
     }
     if (selected) {
       if (this.#fromRow) {
@@ -1582,10 +1596,12 @@ export class SessionCard {
     this.delegates.dispose();
     this.turns.dispose();
     this.#follow.dispose();
+    this.#response.cancel();
     this.#messageTimes.stop();
     this.detail.dispose();
     this.#moves?.stop();
     this.collapse?.destroy();
+    cancelAnimationFrame(this.#jumpFrame);
     this.#phone?.removeEventListener('change', this.#onPhone);
     clearTimeout(this.#history.timer);
     this.#unwatch?.();
@@ -1632,16 +1648,19 @@ export class SessionCard {
   }
 
   // Fill an otherwise empty first view with at most one older page, when the browser is idle.
+  // Whether the view is unfilled is layout, read only when idle (#2736), not on every draw.
   #wantEarlier() {
-    if (this.#earlierAsked || !this.#canFillEarlier()) { return; }
-    this.#earlierAsked = true;
-    const go = () => {
-      this.#earlierAsked = false;
-      if (!this.#canFillEarlier()) { return; }
-      this.#earlierFilled = true;
-      this.historyStore.loadEarlier(this.hostId, this.#s.id, { keepLatest: true }).catch(() => {});
-    };
-    if (globalThis.requestIdleCallback) { globalThis.requestIdleCallback(go, { timeout: 500 }); } else { setTimeout(go, 50); }
+    if (this.#earlierAsked) { return; }
+    const sc = this.els.scroll;
+    this.#earlierAsked = idleFill({
+      // Cleared on each check, so the idle check frees the next ask whatever it finds.
+      wanted: () => { this.#earlierAsked = false; return this.#canFillEarlier(); },
+      fits: () => sc.getClientRects().length > 0 && sc.clientHeight > 0 && sc.scrollHeight <= sc.clientHeight + 1,
+      fill: () => {
+        this.#earlierFilled = true;
+        this.historyStore.loadEarlier(this.hostId, this.#s.id, { keepLatest: true }).catch(() => {});
+      },
+    });
   }
   #earlierAsked = false;
   #earlierFilled = false;
@@ -1649,9 +1668,7 @@ export class SessionCard {
   #canFillEarlier() {
     if (!this.#unwatch || this.#earlierFilled || this.turns.pending) { return false; }
     const snapshot = this.historyStore.get(this.hostId, this.#s.id);
-    if (snapshot.phase !== 'ready' || !snapshot.more || snapshot.loading || snapshot.error?.on === 'earlier' || this.#atCap(snapshot)) { return false; }
-    const sc = this.els.scroll;
-    return sc.getClientRects().length > 0 && sc.clientHeight > 0 && sc.scrollHeight <= sc.clientHeight + 1;
+    return snapshot.phase === 'ready' && snapshot.more && !snapshot.loading && snapshot.error?.on !== 'earlier' && !this.#atCap(snapshot);
   }
 
   // Another page would be let go at the newest end to stay within the limit, taking the newest turns
@@ -1755,16 +1772,29 @@ export class SessionCard {
       if (full.phase !== 'loading' || full.turns.length) { this.#placed = true; }
     }
     // Replacement can move the question after the history anchor aimed its smooth scroll.
+    this.#keepRevealed();
+  }
+
+  // A question being brought into sight stays there, until the reader takes over, whatever is drawn after it.
+  #keepRevealed() {
     const reveal = this.#revealing;
     if (reveal?.view.isConnected) { reveal.view.scrollIntoView({ block: 'nearest', behavior: reveal.behavior }); }
   }
 
   // Its words drawn only while its view shows (#7703 P12): a hidden card's reply streams in
-  // without being parsed, and is drawn as it stands when the view is chosen.
-  #drawResponse(response) {
+  // without being parsed, and is drawn as it stands when the view is chosen. While it streams the
+  // whole reply is parsed again, so it is drawn at most once per 150 ms (#2736); a new turn's reply is
+  // drawn at once, so its prompt is never shown beside the last turn's reply.
+  #drawResponse(response, now, turn) {
     if (!this.#selected) { return; }
-    if (this.#changed('response', response)) { this.els.response.replaceChildren(renderMarkdown(response)); }
+    if (now) { this.#response.flush(response, turn); } else { this.#response.set(response, turn); }
   }
+  #response = new Coalesced((response) => {
+    if (!this.#selected || !this.#changed('response', response)) { return; }
+    this.els.response.replaceChildren(renderMarkdown(response));
+    // A paced draw can land after a question was revealed, and its taller reply push it back out of sight.
+    this.#keepRevealed();
+  });
 
   // A stored latest turn with questions supplies their order, including after reload. Only words
   // not in that record still need the live exchange below it.
@@ -1775,7 +1805,7 @@ export class SessionCard {
     const focus = [e.userTime, e.promptAge, e.agentAge].map(holdTimeFocus);
     const voice = liveVoice(s);
     const response = currentReply(this.historyStore?.get(this.hostId, s.id), s);
-    this.#drawResponse(response);
+    this.#drawResponse(response, false, replyTurn(s));
     const recorded = (kind) => t?.parts.filter((p) => p.kind === kind && p.text).at(-1)?.text;
     e.user.hidden = !!t || !s.activity.userMessage || !!promptOrigin(s);
     e.prompt.hidden = !!t || !promptOrigin(s);
@@ -1837,7 +1867,7 @@ export class SessionCard {
         this.#reply = null;
       }
       if (hostId) {
-        this.#reply = new ReplyBox({ machineName: this.machineName, replying: { service: ctx.replies, hostId, sessionId: s.id }, attach: ctx.capabilities.includes('sessions.attach'), largeMax: ctx.largeAttachments?.() ?? 0, onGoToQuestion: () => this.#goToQuestion(), onChange: () => this.foot?.changed() });
+        this.#reply = new ReplyBox({ machineName: this.machineName, replying: { service: ctx.replies, hostId, sessionId: s.id }, attach: ctx.capabilities.includes('sessions.attach'), largeMax: ctx.largeAttachments?.() ?? 0, onGoToQuestion: () => this.#goToQuestion(), onChange: () => this.foot?.changed(), onSend: () => this.#jump('auto') });
         if (this.#replyDraft.hostId === hostId) { this.#reply.els.input.value = this.#replyDraft.text; }
       }
       this.#replyHost = hostId;
@@ -2016,8 +2046,51 @@ export class SessionCard {
 
   #questionSeen = true;
 
+  #position = { away: false, count: 0 };
+
+  #syncLatest(state = this.#position) {
+    const e = this.els;
+    this.#position = state;
+    const question = !!this.#s?.question;
+    const text = jumpText({ count: state.count, question });
+    if (e.jump.textContent !== text) { e.jump.textContent = text; }
+    e.jump.toggleAttribute('data-question', question);
+    if (e.jump.hidden === state.away) {
+      if (state.away) { e.jump.hidden = false; enter(e.jump, 'listItem'); } else {
+        if (e.jump === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+        leave(e.jump, 'listItem'); e.jump.hidden = true;
+      }
+    }
+    this.#placeJump();
+    this.#syncWaiting();
+  }
+
+  #placeJump() {
+    cancelAnimationFrame(this.#jumpFrame);
+    const e = this.els, jump = e.jump;
+    if (jump.hidden) { return; }
+    const rect = jump.getBoundingClientRect(), base = rect.bottom + (parseFloat(jump.style.marginBottom) || 0);
+    let bottom = base;
+    const controls = [...e.question.querySelectorAll(`${QUESTION_CONTROLS}, textarea`)].map((el) => el.getBoundingClientRect())
+      .filter((r) => r.width && r.height && r.left < rect.right && r.right > rect.left).sort((a, b) => b.top - a.top);
+    for (const r of controls) { if (r.top < bottom && r.bottom > bottom - rect.height) { bottom = r.top - 8; } }
+    jump.style.marginBottom = `${base - bottom}px`;
+    // A tall question can fill every safe position; its answers take precedence.
+    const hidden = bottom - rect.height < e.scroll.getBoundingClientRect().top + (this.collapse?.covered() ?? 0);
+    if (hidden && jump === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+    jump.style.visibility = hidden ? 'hidden' : '';
+    // Footer motion changes position, not size: keep checking until it settles.
+    if (this.view.classList.contains('fanimating')) { this.#jumpFrame = requestAnimationFrame(() => this.#placeJump()); }
+  }
+
   #syncWaiting() {
-    this.els.waiting.hidden = !this.#s?.question || this.#questionSeen;
+    const e = this.els, hidden = !this.#s?.question || this.#questionSeen || !e.jump.hidden;
+    if (hidden && e.waiting === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+    e.waiting.hidden = hidden;
+  }
+
+  #jump(behavior = scrollBehavior()) {
+    this.#follow.jump(behavior, () => this.#guard());
   }
 
   #showWaiting() {
