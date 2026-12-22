@@ -326,6 +326,34 @@ public sealed class SettledRestartTests
         Assert.NotNull(after);
     }
 
+    // #8979 review: a hold or suspension whose disposal throws still lets the fence and the stop go, so delivery reopens.
+    [Fact]
+    public async Task An_update_whose_hold_or_suspension_throws_on_disposal_still_gives_up_the_fence()
+    {
+        var gate = new DeliveryGate();
+        var stops = new PlannedStops(gate, Bound, _ => { });
+        Task<IDisposable> Throwing(CancellationToken _) => Task.FromResult<IDisposable>(new Released(() => throw new IOException()));
+        Task<IDisposable> Quiet(CancellationToken _) => Task.FromResult<IDisposable>(new Released(() => { }));
+        var resumed = 0;
+        Task<IDisposable?> Suspend(IDisposable? _, CancellationToken __) => Task.FromResult<IDisposable?>(new Released(() => resumed++));
+        async Task Reopened()
+        {
+            using (var open = gate.TryEnterDelivery()) { Assert.NotNull(open); }
+            using var next = await stops.PrepareStopAsync();
+            Assert.NotNull(next);
+        }
+
+        await Assert.ThrowsAsync<IOException>(() => stops.PrepareUpdateStopAsync(Throwing, null));
+        await Reopened();
+        await Assert.ThrowsAsync<IOException>(() => stops.PrepareUpdateStopAsync(Throwing, Suspend));
+        Assert.Equal(1, resumed);
+        await Reopened();
+        var stop = await stops.PrepareUpdateStopAsync(Quiet, (_, _) => Task.FromResult<IDisposable?>(new Released(() => throw new IOException())));
+        Assert.NotNull(stop);
+        Assert.Throws<IOException>(stop.Dispose);
+        await Reopened();
+    }
+
     [Fact]
     public async Task Without_a_usage_monitor_a_restart_hands_over_then_stops_unless_already_stopping()
     {

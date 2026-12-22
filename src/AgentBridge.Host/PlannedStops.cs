@@ -102,14 +102,23 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         // a no-op once the suspension has taken them (TurnHold.Take).
         var fence = await FenceAsync(interrupt, Local.HostStopRequest.ReplacementFence, cancellation, taken);
         if (fence is null) { return null; }
+        // #8979 review: a hold or suspension whose disposal throws still lets the fence (and the suspension) go, then rethrows.
         void Close() { try { taken?.Dispose(); } finally { fence.Dispose(); } }
-        if (suspend is null) { taken?.Dispose(); return fence; }
+        if (suspend is null) { GiveBack(fence); return fence; }
         IDisposable? suspended;
         try { suspended = await suspend(taken, cancellation); }
         catch { Close(); throw; }
         if (suspended is null) { Close(); return null; }
-        taken?.Dispose();
-        return new Released(() => { suspended.Dispose(); fence.Dispose(); });
+        var lease = new Released(() => { try { suspended.Dispose(); } finally { fence.Dispose(); } });
+        GiveBack(lease);
+        return lease;
+
+        // Gives the holds back once the stop goes on; if that throws, the lease is let go before rethrowing.
+        void GiveBack(IDisposable lease)
+        {
+            try { taken?.Dispose(); }
+            catch { lease.Dispose(); throw; }
+        }
     }
 
     void GiveBackThenRelease(IDisposable? giveBack)
