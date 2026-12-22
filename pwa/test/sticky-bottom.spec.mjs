@@ -233,17 +233,78 @@ test('an owner reply followed within 100 ms by a scheduled reply in another snap
 
 const overlaps = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 
-// #9101 review (r4998171318): on a phone the unread button and Question waiting both sit over the reply area.
-test('the unread button stacks above Question waiting on a phone', async ({ page }) => {
+const ask = (page) => page.evaluate((id) => {
+  const d = window.agentBridgeDemo;
+  const until = new Date(Date.now() + 1000).toISOString();
+  d.upsert({ ...d.host.get(id), status: 'waiting', statusSince: until, updatedAt: until, question: {
+    id: 'q-unread', kind: 'form', message: 'Which?', askedAt: until,
+    fields: [{ name: 'answer', type: 'choice', required: true, options: ['First', 'Second', 'Third'].map((label) => ({ value: label, label })) }],
+  } });
+}, ID);
+
+// #9101 review (app.css): the unread button and Question waiting share the conversation's foot, at every width.
+async function stacksAboveWaiting(page) {
   const pane = await start(page);
   await scrollUp(page, pane);
   await say(page, 13, 30);
+  await ask(page);
+  const v = page.locator(`.session-view[data-id="${ID}"]`);
+  const jump = v.getByRole('button', { name: '1 new · Jump to first unread' });
+  const waiting = v.locator('.question-waiting');
+  await expect(jump).toBeVisible();
+  // Within a screen of the end, the question still out of sight: Question waiting, not Jump to latest.
+  await wheel(page, pane, await pane.evaluate((el) => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop - el.clientHeight * 0.9)));
+  await motionsDone(page);
+  await expect(waiting).toBeVisible();
+  await expect(v.locator('.jump-latest')).toBeHidden();
+  await expect(jump).toBeVisible();
+  await motionsDone(page);
+  expect(overlaps(await jump.boundingBox(), await waiting.boundingBox())).toBe(false);
+}
+
+// #9101 review (app.css): scrolled near a question's choices, the unread button must not lie over them.
+async function clearOfQuestion(page) {
+  const pane = await start(page);
+  await scrollUp(page, pane);
+  await say(page, 13, 30);
+  await ask(page);
   const v = page.locator(`.session-view[data-id="${ID}"]`);
   const jump = v.getByRole('button', { name: '1 new · Jump to first unread' });
   await expect(jump).toBeVisible();
-  await v.locator('.question-waiting').evaluate((el) => { el.hidden = false; });
-  const waiting = await v.locator('.question-waiting').boundingBox();
-  expect(overlaps(await jump.boundingBox(), waiting)).toBe(false);
+  await motionsDone(page);
+  const at = await jump.boundingBox();
+  const choice = await v.locator('.question-slot .choice').first().boundingBox();
+  await wheel(page, pane, Math.round(choice.y + choice.height / 2 - (at.y + at.height / 2)));
+  await motionsDone(page);
+  expect(await gap(pane), 'still short of the end, so the reply stays unread').toBeGreaterThan(4);
+  await expect(v.locator('.jump-latest')).toBeHidden();
+  await expect(jump).toHaveCount(1);
+  const covered = await jump.evaluate((el) => {
+    if (getComputedStyle(el).visibility === 'hidden') { return []; }
+    const r = el.getBoundingClientRect();
+    return [...el.closest('.conversation').querySelectorAll('.question-slot :is(button, input, select, label, summary, a, textarea)')]
+      .map((c) => c.getBoundingClientRect())
+      .filter((c) => c.width && c.height && c.left < r.right && c.right > r.left && c.top < r.bottom && c.bottom > r.top)
+      .map((c) => [c.top, c.bottom]);
+  });
+  expect(covered, 'no question control under the unread button').toEqual([]);
+}
+
+test('the unread button stacks above Question waiting on a phone', async ({ page }) => { await stacksAboveWaiting(page); });
+test('the unread button keeps clear of a question\'s controls on a phone', async ({ page }) => { await clearOfQuestion(page); });
+
+// #9101 review (scroll-follow.js): a carried notice drawn without a reply while following gets its first reply after the scroll back.
+test('a carried notice that gets its first reply after the reader scrolls back is unread, in place', async ({ page }) => {
+  const pane = await start(page);
+  await say(page, 13, 0, 'notification');
+  await expect.poll(() => gap(pane)).toBeLessThan(4);
+  const held = await scrollUp(page, pane);
+  await say(page, 13, 30, 'notification');
+  const v = page.locator(`.session-view[data-id="${ID}"]`);
+  await expect(v.getByRole('button', { name: '1 new · Jump to first unread' })).toBeVisible();
+  await expect(pane.locator('[data-first-unread]')).toHaveAttribute('data-turn', `${ID}-turn-13`);
+  await expect(v.locator('.conversation-unread-announce')).toHaveText('Scheduled run replied. 1 new reply.');
+  expect(await position(pane)).toEqual(held);
 });
 
 // Scrolled more than a screen up with an unread reply, both pills show; neither may cover the other.
@@ -317,4 +378,6 @@ test.describe('on a desktop', () => {
   });
 
   test('the unread button and Jump to latest do not cover each other', async ({ page }) => { await bothJumps(page); });
+  test('the unread button stacks above Question waiting', async ({ page }) => { await stacksAboveWaiting(page); });
+  test('the unread button keeps clear of a question\'s controls', async ({ page }) => { await clearOfQuestion(page); });
 });
