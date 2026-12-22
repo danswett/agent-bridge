@@ -76,20 +76,35 @@ public sealed class UpdateObserverTests : IDisposable
         var observers = new UpdateObserver(root);
         var taken = new ManualResetEventSlim();
         var end = new ManualResetEventSlim();
-        // The first observer's thread takes it and then ends without releasing it, as a crashed observer would.
-        var first = new Thread(() => { if (observers.Take(TimeSpan.FromSeconds(5)) is not null) { taken.Set(); } end.Wait(); });
+        object? held = null;
+        // The first observer's thread takes it and then ends without releasing it, as a crashed observer would. It keeps its
+        // singleton until then: a crashed observer's handle closes only after its thread is gone (#8764). The test thread roots
+        // it until the replacement has taken it, so no collection can close the handle and destroy the abandoned mutex (#8769).
+        var first = new Thread(() =>
+        {
+            held = observers.Take(TimeSpan.FromSeconds(5));
+            if (held is not null) { taken.Set(); }
+            end.Wait();
+        });
         first.Start();
         Assert.True(taken.Wait(TimeSpan.FromSeconds(5)));
 
         Assert.Null(RunOnThread(() => observers.Take(TimeSpan.FromMilliseconds(100))));
 
+        // A collection here, as a full run's load brings, must not end the first observer's hold early (#8764).
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
         end.Set();
         first.Join();
+        // Nor may one after the first thread has ended, before the replacement takes it (#8769).
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
         var replacement = RunOnThread(() =>
         {
             using var singleton = observers.Take(TimeSpan.FromSeconds(5));
             return (Taken: singleton is not null, singleton?.TookOver);
         });
+        GC.KeepAlive(held);
         Assert.True(replacement.Taken);
         // Only Windows reliably reports a named mutex abandoned when its owner's thread ends; elsewhere the replacement
         // still takes it, and startup reconciliation runs either way.
