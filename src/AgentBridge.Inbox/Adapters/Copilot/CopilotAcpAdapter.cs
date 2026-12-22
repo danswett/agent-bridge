@@ -197,7 +197,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     {
         if (sessionId is not null || of is null || configuring is not null && of != configuring || lost || abandoned) { return false; }
         whileConfiguring ??= [];
-        if (whileConfiguring.Count >= capacity) { return false; }
+        // Past the cap it is closed there and then (fails closed), never left to fall through unanswered while sessionId is still unset.
+        if (whileConfiguring.Count >= capacity) { drop?.Invoke(); return true; }
         whileConfiguring.Add((of, handle, drop));
         return true;
     }
