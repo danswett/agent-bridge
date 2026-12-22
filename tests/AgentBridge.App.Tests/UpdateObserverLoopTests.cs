@@ -1,0 +1,272 @@
+using System.Text.Json;
+using AgentBridge.App.Core;
+using AgentBridge.Local;
+using Microsoft.Extensions.Time.Testing;
+using Xunit;
+
+// U4 N2a: each look of the root observer takes the one act the durable records call for.
+public sealed class UpdateObserverLoopTests : IDisposable
+{
+    readonly string root = Directory.CreateTempSubdirectory("observer-loop-").FullName;
+    readonly string profile = Directory.CreateTempSubdirectory("observer-loop-profile-").FullName;
+    readonly SteppedTime time = new();
+    const string Txn = "0123456789abcdef0123456789abcdef";
+    static readonly UpdateTransaction.Pair OldPair = new(100, 200, 101, 201), NewPair = new(300, 400, 301, 401);
+    static readonly SlotPointer.Target Next = new(new SlotPreparation.Prepared($"slots/0.2.0-{new string('a', 64)}", "0.2.0",
+        new(PackageDigest.Sha256, new string('a', 64)), "identity"), "packages/0.2.0.nupkg");
+    static readonly TimeSpan Reserve = TimeSpan.FromSeconds(20), Poll = TimeSpan.FromMilliseconds(250);
+    readonly HashSet<(int, long)> running = [(OldPair.HostPid, OldPair.HostStarted), (OldPair.LauncherPid, OldPair.LauncherStarted),
+        (NewPair.HostPid, NewPair.HostStarted), (NewPair.LauncherPid, NewPair.LauncherStarted)];
+    readonly List<string> acts = [];
+    bool helperRunning;
+
+    sealed class SteppedTime() : FakeTimeProvider(new DateTimeOffset(2026, 12, 13, 12, 0, 0, TimeSpan.Zero))
+    {
+        public int Timers;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            Interlocked.Increment(ref Timers);
+            return timer;
+        }
+    }
+
+    public void Dispose()
+    {
+        Directory.Delete(root, recursive: true);
+        Directory.Delete(profile, recursive: true);
+    }
+
+    UpdateTransaction.Record Pending(bool published = true)
+    {
+        var now = time.GetUtcNow();
+        var intent = new WriterIntent.Record(10, 20, Txn, 3, now, now + WriterIntent.UpdateBudget, now + WriterIntent.WriterBudget);
+        File.WriteAllText(Path.Combine(root, "writer-intent.json"), JsonSerializer.Serialize(intent));
+        var record = new UpdateTransaction.Record(Txn, 3, UpdateTransaction.Phase.PendingHealth, "0.2.0", Next, null, OldPair, intent.UpdateDeadline);
+        using (var held = Lock())
+        {
+            new BaselineHandoff(root, time).Persist(held, intent, 10, 20, OldPair);
+            new UpdateTransaction(root, time).Publish(held, intent, record);
+        }
+        if (published)
+        {
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{JsonSerializer.Serialize(Next)}},"Previous":null,"Generation":3}""");
+        }
+        SwitchHealthFiles.Write(root, SwitchHealthFiles.BaselineFile, new SwitchHealthFiles.Baseline(Txn, 3, []));
+        Directory.CreateDirectory(Path.Combine(root, "current"));
+        File.WriteAllText(Path.Combine(root, "current", "AgentBridge.exe"), "");
+        return record;
+    }
+
+    WriterIntent.PackageLock Lock() => new WriterIntent(root, time).Lock(TimeSpan.FromSeconds(5)) ?? throw new TimeoutException();
+
+    void Healthy(bool restored = true) => SwitchHealthFiles.Write(root, SwitchHealthFiles.ResultFile,
+        new SwitchHealthFiles.Result(Txn, 3, Next.Slot.RelativePath, NewPair.HostPid, NewPair.HostStarted, true, true, restored, true, [], []));
+
+    // Set to make the old host's ask a real bounded one that never answers (its cutoff passes while it waits); what it
+    // ended with is kept.
+    bool askHangs, askSent;
+    Exception? askEnded;
+
+    UpdateObserverLoop.Adapters Adapters() => new(
+        record => askHangs
+            ? new(async ct =>
+                {
+                    try
+                    {
+                        await ObserverHosts.AskAsync(_ => Task.FromResult(new NoChannel()), (_, _, c) => { askSent = true; return Task.Delay(Timeout.InfiniteTimeSpan, c); },
+                            record, record.UpdateDeadline - Reserve, time, ct);
+                    }
+                    catch (Exception e) { askEnded = e; throw; }
+                }, (pid, started) => running.Contains((pid, started)), () => acts.Add("root-alias"), () => NewPair)
+            : new(_ => { acts.Add("ask"); running.Remove((OldPair.HostPid, OldPair.HostStarted)); running.Remove((OldPair.LauncherPid, OldPair.LauncherStarted)); return Task.CompletedTask; },
+            (pid, started) => running.Contains((pid, started)), () => acts.Add("root-alias"), () => NewPair),
+        (pid, started) => running.Contains((pid, started)),
+        new(_ => { acts.Add("stop"); return true; }, _ => { acts.Add("start"); return true; }, _ => acts.Add("account")),
+        _ => false, (_, _) => helperRunning);
+
+    async Task<string> Step(TimeSpan? lockWait = null, Action? looked = null, Func<bool>? idleMayAdvance = null)
+    {
+        var run = Task.Run(() => new UpdateObserverLoop(root, profile, time, _ => { }) { SwitchPoll = Poll, LockWait = lockWait ?? TimeSpan.FromMilliseconds(50), RollbackReserve = Reserve, Looked = looked }
+            .StepAsync(Adapters(), CancellationToken.None));
+        var (stepped, watchdog, idle) = (0, System.Diagnostics.Stopwatch.StartNew(), System.Diagnostics.Stopwatch.StartNew());
+        while (!run.IsCompleted && watchdog.Elapsed < TimeSpan.FromSeconds(60))
+        {
+            var timers = Volatile.Read(ref time.Timers);
+            // One poll per wait the worker registers; one long wait (an ask that is never answered) is moved on once the
+            // worker has been idle a while.
+            if (timers > stepped || (idleMayAdvance?.Invoke() == true && idle.Elapsed > TimeSpan.FromMilliseconds(100))) { stepped = timers; time.Advance(Poll); idle.Restart(); }
+            await Task.Delay(1);
+        }
+        return await run.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    UpdateTransaction.Record? TransactionNow => new UpdateTransaction(root, time).Read();
+
+    [Fact]
+    public async Task Nothing_to_do_is_idle()
+    {
+        Assert.Equal("idle", await Step());
+        Assert.Empty(acts);
+    }
+
+    [Fact]
+    public async Task A_published_switch_pending_health_is_completed()
+    {
+        Pending();
+        Healthy();
+
+        Assert.Equal("committed", await Step());
+        Assert.Equal(["ask", "root-alias"], acts);
+        Assert.Null(TransactionNow);
+    }
+
+    // A relaunched observer after the exit: the old pair is gone, so nothing is asked and the root alias is not started again.
+    [Fact]
+    public async Task A_switch_whose_old_pair_already_left_is_not_exited_again()
+    {
+        Pending();
+        Healthy();
+        running.Remove((OldPair.HostPid, OldPair.HostStarted));
+        running.Remove((OldPair.LauncherPid, OldPair.LauncherStarted));
+
+        Assert.Equal("committed", await Step());
+        Assert.Empty(acts);
+    }
+
+    [Fact]
+    public async Task A_recovery_already_begun_is_carried_on()
+    {
+        var record = Pending();
+        using (var held = Lock()) { Assert.Equal("recovering", new UpdateReconciler(root, time).BeginRecovery(held, Reserve, new(Txn, 3))); }
+
+        Assert.Equal("recovered", await Step());
+        Assert.Equal(["stop", "start", "account"], acts);
+        Assert.Null(TransactionNow);
+    }
+
+    [Fact]
+    public async Task Terminal_failed_recovery_is_left_as_it_is()
+    {
+        Pending();
+        using (var held = Lock()) { Assert.Equal("recovering", new UpdateReconciler(root, time).BeginRecovery(held, Reserve, new(Txn, 3))); }
+        time.Advance(WriterIntent.UpdateBudget);
+        using (var held = Lock()) { Assert.Equal("failed-recovery", new UpdateReconciler(root, time).ContinueRecovery(held, new(_ => true, _ => true, _ => { }))); }
+        var failed = TransactionNow;
+
+        Assert.Equal("failed-recovery", await Step());
+        Assert.Empty(acts);
+        Assert.Equal(failed, TransactionNow);
+    }
+
+    [Fact]
+    public async Task An_unpublished_switch_whose_helper_ended_is_aborted()
+    {
+        Pending(published: false);
+
+        Assert.Equal("aborted", await Step());
+        Assert.Equal(UpdateTransaction.Phase.Aborting, TransactionNow!.Phase);
+        Assert.Empty(acts);
+    }
+
+    [Fact]
+    public async Task A_live_helper_inside_its_deadline_keeps_its_switch()
+    {
+        var record = Pending(published: false);
+        helperRunning = true;
+
+        Assert.Equal("owner-live", await Step());
+        Assert.Equal(record, TransactionNow);
+        Assert.Empty(acts);
+    }
+
+    // The transaction can change while the look waits for the lock: what it completes is what it found under the lock.
+    [Fact]
+    public async Task A_switch_replaced_while_the_look_waits_for_the_lock_is_not_completed_for_the_old_one()
+    {
+        var a = Pending();
+        const string TxnB = "fedcba9876543210fedcba9876543210";
+        using var holding = new ManualResetEventSlim();
+        using var replace = new ManualResetEventSlim();
+        Exception? failed = null;
+        var holder = new Thread(() =>
+        {
+            using var held = Lock();
+            holding.Set();
+            replace.Wait(TimeSpan.FromSeconds(30));
+            try
+            {
+            // A finished elsewhere (its handoff gone while its record took over, then the record); B (generation 5)
+            // published, with its own baseline and a passing result.
+            var handoffs = new BaselineHandoff(root, time);
+            if (handoffs.Clear(held, handoffs.Read()!) is { } kept) { throw new InvalidOperationException(kept); }
+            if (new UpdateTransaction(root, time).Clear(held, a) is { } stays) { throw new InvalidOperationException(stays); }
+            var now = time.GetUtcNow();
+            var intent = new WriterIntent.Record(11, 21, TxnB, 5, now, now + WriterIntent.UpdateBudget, now + WriterIntent.WriterBudget);
+            File.WriteAllText(Path.Combine(root, "writer-intent.json"), JsonSerializer.Serialize(intent));
+            handoffs.Persist(held, intent, 11, 21, OldPair);
+            new UpdateTransaction(root, time).Publish(held, intent, new(TxnB, 5, UpdateTransaction.Phase.PendingHealth, "0.2.0", Next, null, OldPair, intent.UpdateDeadline));
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{JsonSerializer.Serialize(Next)}},"Previous":null,"Generation":5}""");
+            SwitchHealthFiles.Write(root, SwitchHealthFiles.BaselineFile, new SwitchHealthFiles.Baseline(TxnB, 5, []));
+            SwitchHealthFiles.Write(root, SwitchHealthFiles.ResultFile,
+                new SwitchHealthFiles.Result(TxnB, 5, Next.Slot.RelativePath, NewPair.HostPid, NewPair.HostStarted, true, true, true, true, [], []));
+            }
+            catch (Exception e) { failed = e; }
+        }) { IsBackground = true };
+        holder.Start();
+        Assert.True(holding.Wait(TimeSpan.FromSeconds(10)));
+        try
+        {
+            // The look has read A (only then is the replacement let go), then waits for the lock; A is replaced by B
+            // before it gets it.
+            var outcome = await Step(TimeSpan.FromSeconds(10), () => { Assert.Equal(a, TransactionNow); replace.Set(); });
+
+            Assert.Null(failed);
+            Assert.Equal("committed", outcome);
+            Assert.Null(TransactionNow);
+        }
+        finally
+        {
+            replace.Set();
+            holder.Join(TimeSpan.FromSeconds(10));
+        }
+    }
+
+    sealed class NoChannel : IAsyncDisposable { public ValueTask DisposeAsync() => ValueTask.CompletedTask; }
+
+    // The ask's own cutoff passing is the exit step's failed ask: the switch is recovered by this same look, inside its
+    // deadline, never left pending for a relaunch.
+    [Fact]
+    public async Task An_ask_cut_off_at_the_cutoff_leads_to_recovery_not_an_escape()
+    {
+        Pending();
+        askHangs = true;
+
+        // Time moves on its own only once the ask is out and waiting for its answer.
+        Assert.Equal("recovered", await Step(idleMayAdvance: () => askSent));
+        Assert.Equal(["stop", "start", "account"], acts.Where(a => a is "stop" or "start" or "account"));
+        Assert.Null(TransactionNow);
+        // The ask itself ended as a timeout, the exit step's failed ask, not as a cancellation.
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref askEnded) is not null, TimeSpan.FromSeconds(5)));
+        Assert.IsType<TimeoutException>(askEnded);
+    }
+
+    // A helper admitted (its intent registered) that died before any handoff: its intent goes once it has provably ended,
+    // never while it runs, so it never blocks the next update.
+    [Fact]
+    public async Task An_admitted_helper_that_died_before_handing_off_has_its_intent_cleared()
+    {
+        var now = time.GetUtcNow();
+        File.WriteAllText(Path.Combine(root, "writer-intent.json"), JsonSerializer.Serialize(new WriterIntent.Record(500, 600, Txn, 2, now, now + WriterIntent.UpdateBudget, now + WriterIntent.WriterBudget)));
+        helperRunning = true;
+
+        Assert.Equal("helper-admitted", await Step());
+        Assert.NotNull(new WriterIntent(root, time).Read());
+
+        helperRunning = false;
+        Assert.Equal("intent-cleared", await Step());
+        Assert.Null(new WriterIntent(root, time).Read());
+        Assert.Equal("idle", await Step());
+    }
+}
+

@@ -121,7 +121,10 @@ by `DefaultAzureCredential`) and runs it with that repository's `GITHUB_TOKEN`. 
 (https only), `--key` (the recipient key ID), `--secret` and an optional `--secret-version`, and `--public-key`, the
 recorded public key. The secret must carry content type `x25519-raw-base64url` and derive that public key. The key is read and checked
 once at the start of every run, before any bundle is listed, even when the container is empty, and that one read serves the
-whole run; any other key stops the run before anything is filed (#7449). Every bundle is filed as a private issue through `FeedbackGitHubPrivateStore`;
+whole run; any other key stops the run before anything is filed (#7449). Because the key comes first, a key that is wrong or
+cannot be read ends the run (1, 4 or 5 below) before the repository's visibility is checked, so a public repository then
+exits with that code, not 3; either way no bundle is listed. The read key serves only the configured `--key`: a bundle
+sealed under any other key ID is filed as `invalid-envelope`, with nothing decrypted and no second read. Every bundle is filed as a private issue through `FeedbackGitHubPrivateStore`;
 there is no public issue store and no receipt store, so each run reads every stored bundle again and the private store
 files each one once. The workflow's concurrency group keeps one writer. It prints one fixed line and exits 0 (done),
 1 (failed: names the exception type only), 2 (usage), 3 (paused: the repository is public), 4 (unavailable for now:
