@@ -1349,6 +1349,27 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.Equal($"@{LaptopId}/{Brought}", launch.Resume!.Value);
     }
 
+    // Copilot review (#8837): a machine whose kept link is still coming up is not named as not answering, and a session picked on
+    // it stays picked; it is asked again once its link changes.
+    [Fact]
+    public async Task A_machine_whose_link_is_still_connecting_is_not_named_and_a_session_picked_on_it_stays_picked()
+    {
+        await LaptopOnlineAsync();
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered");
+        ui.Post(() => launch.Resume = launch.Resumes.Single(r => r.Value == $"@{LaptopId}/{Brought}"));
+
+        lock (link.Failing) { link.Failing.Add(LaptopId); }
+        link.Drop(LaptopId);
+        await Wait.UntilAsync(() => main.MachineOf(LaptopId)?.Host.State == LinkState.Connecting, "the laptop's link coming up again");
+        await Wait.UntilAsync(() => TestUi.Read(() => launch.SourcesSettled), "the sources asked with the laptop connecting");
+
+        Assert.False(launch.ShowSourcesIncomplete);
+        Assert.Equal($"@{LaptopId}/{Brought}", launch.Resume!.Value);
+    }
+
     // Copilot review (#8837): a read that fails in a way the host never answered (its channel disposed under it) is a machine that failed too.
     [Fact]
     public async Task A_machine_whose_channel_is_disposed_under_the_read_is_named_as_missing()

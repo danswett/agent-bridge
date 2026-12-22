@@ -92,6 +92,8 @@ public sealed partial class LaunchViewModel : Observable
     // The machines not heard from in the last answer, by host id (a session picked on one stays picked), named on
     // the page. Turned over by each notice from another machine's catalog, which asks again.
     IReadOnlyList<(string HostId, string Name)> sourcesMissing = [];
+    // Those whose link was still coming up when asked (TransferSources.Pending): not said, and a session picked on one stays picked.
+    IReadOnlyList<(string HostId, string Name)> sourcesPending = [];
     int sourceNotices;
     // Discovery's bookkeeping: each run is numbered and only the latest one's answer is taken (an
     // answer from before an account switch never is); what it asked with (SourcesKey); and whether
@@ -166,7 +168,7 @@ public sealed partial class LaunchViewModel : Observable
     {
         sources = [];
         sourcesKnown = false;
-        sourcesMissing = [];
+        sourcesMissing = sourcesPending = [];
         sourcesRun++;
         sourcesBusy = false;
         sourcesAsked = null;
@@ -330,6 +332,8 @@ public sealed partial class LaunchViewModel : Observable
     public string ResumeIncompleteText => ResumeIncompleteNotice;
     // The machines that did not answer: their sessions are not listed (#7708). One still being asked is not said.
     public bool ShowSourcesIncomplete => ShowForm && sourcesMissing.Count > 0;
+    // On the UI thread: no ask under way, and the last one was asked with everything as it is now (tests).
+    internal bool SourcesSettled => !sourcesBusy && machine is { } m && sourcesAsked == SourcesKey(m);
     public string SourcesIncompleteText => sourcesMissing.Select(s => s.Name).ToList() is { Count: > 0 } names
         ? $"Sessions on {(names.Count == 1 ? names[0] : $"{string.Join(", ", names[..^1])} and {names[^1]}")} are not listed: {(names.Count == 1 ? "it" : "they")} did not answer. Reload choices to try again."
         : "";
@@ -623,6 +627,7 @@ public sealed partial class LaunchViewModel : Observable
             {
                 sources = got.Found;
                 sourcesMissing = got.Missing;
+                sourcesPending = got.Pending;
                 sourcesKnown = true;
                 if (options is not null) { Draw(); }
             }
@@ -707,7 +712,7 @@ public sealed partial class LaunchViewModel : Observable
                 // on an earlier visit stays picked until its machine has, rather than becoming "New
                 // session" (and launching one).
                 if (resume is { Value: ['@', ..] } waiting && away.All(c => c.Value != waiting.Value)
-                    && (!sourcesKnown || sourcesMissing.Any(s => waiting.Value.StartsWith($"@{s.HostId}/", StringComparison.Ordinal)))) { away.Add(waiting); }
+                    && (!sourcesKnown || sourcesMissing.Concat(sourcesPending).Any(s => waiting.Value.StartsWith($"@{s.HostId}/", StringComparison.Ordinal)))) { away.Add(waiting); }
                 Resumes = [new Choice("", "New session"), .. o.Resumable.Select(r => new Choice(r.Id, $"{r.Title}{(r.Workspace is { Length: > 0 } w ? $" · {w}" : "")}")), .. away];
                 resume = Keep(Resumes, resume, "");
                 var resumed = Resumed;

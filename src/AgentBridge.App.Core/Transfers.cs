@@ -16,7 +16,12 @@ namespace AgentBridge.App.Core;
 public sealed record TransferSource(string HostId, string MachineName, byte[] Key, IReadOnlyList<ResumableSession> Resumable);
 
 // What the account's other machines hand on (Found), and those not heard from (Missing: named on the page as not listed).
-public sealed record TransferSources(IReadOnlyList<TransferSource> Found, IReadOnlyList<(string HostId, string Name)> Missing);
+// Pending: machines whose kept link was still coming up and could not be asked over a short channel either; not failed, so not named,
+// and asked again once their link changes (Copilot review, #8837).
+public sealed record TransferSources(IReadOnlyList<TransferSource> Found, IReadOnlyList<(string HostId, string Name)> Missing)
+{
+    public IReadOnlyList<(string HostId, string Name)> Pending { get; init; } = [];
+}
 
 public static class Transfers
 {
@@ -86,16 +91,18 @@ public static class Transfers
     // What each machine (by its host id) hands on, from the launch.options its own connection holds (LaunchOptionsCache, #7708): read
     // over that connection only when what it holds is not fresh, all at once; one not answering by the deadline (on that clock) counts as failed. Its key is the one its
     // link's handshake proved, which signing checks (SignTransfer). One whose link is not up, proved no key or does not say it serves is asked over a
-    // short channel of its own under the same deadline (Fleet.AskTransferAsync), as the PWA does (transferSourcesOf); one that cannot answer there counts as failed too.
+    // short channel of its own under the same deadline (Fleet.AskTransferAsync), as the PWA does (transferSourcesOf); one that cannot answer there counts as failed too,
+    // unless its kept link was still coming up: that one is pending, not failed (Copilot review, #8837).
     // progress hears what has answered so far, each time one more machine with sessions answers before the last: a fresh cache at once,
     // so one slow machine never holds back what is already known (Copilot review, #8837).
     public static async Task<TransferSources> FromCachesAsync(Fleet fleet, IReadOnlyList<(string HostId, Machine Machine)> machines, TimeSpan deadline, TimeProvider time,
         Action<IReadOnlyList<TransferSource>>? progress = null)
     {
-        var missing = new List<(string, string)>();
+        var (missing, pending) = (new List<(string, string)>(), new List<(string, string)>());
         var asks = machines.Select(async p =>
         {
             var h = p.Machine.Host;
+            var connecting = h.State == LinkState.Connecting;
             if (h.State != LinkState.Connected || h.Hello is null || !h.Can(TransferProtocol.ServeCapability) || fleet.TransferKey(p.HostId, h.PeerKey) is not { } key)
             {
                 using var cts = new CancellationTokenSource();
@@ -103,7 +110,7 @@ public static class Transfers
                 catch (Exception e) when (e is not OutOfMemoryException)
                 {
                     cts.Cancel();
-                    lock (missing) { missing.Add((p.HostId, p.Machine.Name)); }
+                    lock (missing) { (connecting ? pending : missing).Add((p.HostId, p.Machine.Name)); }
                     return null;
                 }
             }
@@ -130,7 +137,7 @@ public static class Transfers
         List<TransferSource> Answered() => [.. asks.Where(a => a.IsCompletedSuccessfully).Select(a => a.Result).OfType<TransferSource>()];
         var told = 0;
         await SettleAsync(asks, () => { if (Answered() is { Count: var n } so && n > told) { told = n; progress?.Invoke(so); } });
-        return new TransferSources(Answered(), missing);
+        return new TransferSources(Answered(), missing) { Pending = pending };
     }
 
     // Waits for every ask, calling `answered` before each wait while one is still running. The running set is captured once per wait,

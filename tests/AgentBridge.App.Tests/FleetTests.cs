@@ -2066,8 +2066,20 @@ public sealed class FleetTests : IAsyncLifetime
             }
         }
 
+        // The machines whose link is still coming up: a channel to one fails as the relay's does before its host answers.
+        public HashSet<string> Failing { get; } = [];
+
+        // Ends every channel open to a machine, as the relay does when its link to it drops.
+        public void Drop(string hostId)
+        {
+            List<IClientChannel> gone;
+            lock (open) { gone = [.. open.Where(o => o.Host == hostId).Select(o => o.Channel)]; open.RemoveAll(o => o.Host == hostId); }
+            foreach (var ch in gone) { _ = ch.DisposeAsync().AsTask(); }
+        }
+
         public async Task<IClientChannel> OpenAsync(string hostId, CancellationToken ct)
         {
+            lock (Failing) { if (Failing.Contains(hostId)) { throw new IOException("the machine's link is still coming up"); } }
             if (State != FleetState.Connected || !Hosts.Any(h => h.Id == hostId) || !Endpoints.TryGetValue(hostId, out var e)) { throw new HostNotRunningException("the machine is offline"); }
             IClientChannel ch = await LocalClient.ConnectAsync(e, TimeSpan.FromSeconds(1), ct);
             if (Through is { } through) { ch = through(hostId, ch); }
