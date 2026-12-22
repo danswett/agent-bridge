@@ -263,7 +263,7 @@ bottleneck; §6 (c) puts the levers toward 10-15 min R1 in scope now, none publi
 Today one package, `AgentBridgeApp` (`build/app-channels.ps1`), publishes Host, HostLauncher, Injector, Hook and App
 into one `current` folder at one version (`build/pack-app.ps1:84-88`), with `AgentBridge.exe` as its entry point
 (`:166`), and `Update.exe` replaces it whole. The split touches `build/**` packaging, the updater in
-`src/AgentBridge.App*` and `src/AgentBridge.Host/HostUpdates.cs`, and `docs/protocol/v1-update.md`: **the LANE-UPDATES
+`src/AgentBridge.App*` (the host's own, `HostUpdates.cs`, is removed: #8411), and `docs/protocol/v1-update.md`: **the LANE-UPDATES
 lane, cross-lane; coordinate with Eng and LANE-UPDATES before building.**
 
 - **Boundary.** **Host package:** `AgentBridge.Host`, `HostLauncher` (hostw), `Injector` and `Hook`; the launcher
@@ -276,7 +276,7 @@ lane, cross-lane; coordinate with Eng and LANE-UPDATES before building.**
   `host-win-arm64`, entry point `agent-bridge-hostw.exe` and tags `host-v0.1.N`. Each is `0.1.<FAST run number>` of
   its commit; §3.4's checks, pruning, `HaltPolicy.cs:20-22` and `halts-upload.yml` work per component.
 
-**Host lifecycle owner.** Today the Host's updater (`src/AgentBridge.Host/HostUpdates.cs:23`) finds the App's install
+**Host lifecycle owner.** When this was written the Host's updater (`HostUpdates.cs`, removed since: #8411) found the App's install
 via the default locator and restarts `AgentBridge.exe --background --profile` (`:158`, `:173`); `HealHostAsync` only
 restarts installed files (`AutoUpdater.cs:855`); the App starts hostw from its own folder (`HostManager.cs:22`). Then:
 - **The Host owns automatic Host updates**, headless, as the no-restart design's U7 plans. Its locator is the Host

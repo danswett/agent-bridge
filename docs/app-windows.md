@@ -639,9 +639,9 @@ the reverse). The app restarts its own host onto files already installed once th
 (the host restart, below); any other skew is said, not repaired by itself (the version-skew banner,
 under Ready, below).
 
-The host updater contract (`IHostUpdates` and `UpdateRelease`) lives in
-`AgentBridge.Host.Core.Updates`, independent of the HA adapter. The existing HA update
-controls consume that same contract; this extraction does not disable or remove them.
+The host updater contract (`IHostUpdates` and `UpdateRelease`) still lives in
+`AgentBridge.Host.Core.Updates`. Nothing implements it now: the Home Assistant update controls
+that did are removed (#8411).
 
 * Pack id `AgentBridgeApp`, installed in `%LOCALAPPDATA%\AgentBridgeApp`. Not
   `%LOCALAPPDATA%\AgentBridge`: that is the host's data root (device keys, accounts,
@@ -786,7 +786,7 @@ controls consume that same contract; this extraction does not disable or remove 
   the plain reason it wasn't used, never an exception's text.
 
   **A person's press reads the CDN first, fresh** (owner decision, Nov 22; extends #2225). This slice
-  wires the Home Assistant press and Settings' **Check for updates**.
+  wired the Home Assistant press, since removed (#8411), and Settings' **Check for updates**.
   Settings passes `pressed: true` through `ObservedUpdater` to `VelopackUpdater`, which marks
   that async release check as pressed. Parameterless checks remain background checks, including
   after a failed press; `SettingsUpdatePressTests.cs` covers both successful and failed presses.
@@ -1247,8 +1247,8 @@ controls consume that same contract; this extraction does not disable or remove 
     doubling to thirty, plus up to a quarter more at random, saved with the press so a restart
     keeps the wait. A refusal (4xx), TLS, a checksum mismatch or a halt still ends the press.
   * A read-only host (`delivery.readOnly`) and one beside a running agent-ha-bridge (G5) update
-    like any other: those rules guard what other devices may do (the Home Assistant Install
-    button below), and replacing the app and host touches neither the agents' consoles nor
+    like any other: those rules guard what other devices may do, and replacing the app and host
+    touches neither the agents' consoles nor
     agent-ha-bridge. That is how a shadow beside agent-ha-bridge keeps itself current.
   * It never installs while another profile's app or host runs from this installation (Velopack
     stops every process in the package and restarts only this profile). Running apps, hosts and
@@ -1435,18 +1435,8 @@ controls consume that same contract; this extraction does not disable or remove 
   TLS failures name downloading or applying and retain the original exception chain in memory;
   only exception types/HRESULTs persist, not certificate or endpoint text. Recovery neither
   replays Install consent nor retries an apply handoff; TLS, halt, digest and handoff checks remain.
-* The host can start an update too: the Home Assistant connector's Install button
-  ([ha-connector.md](ha-connector.md), stage 6) for a machine driven from the dashboard. It
-  uses the same feed and the app's "Include pre-releases" for its profile
-  (`<profile>-settings.json` beside `feed.txt`), downloads, calls
-  `WaitExitThenApplyUpdates` (silent, restarting the app with `--background --profile
-  <the host's profile>`) and stops as on Ctrl+C. Update.exe applies the release once the host
-  has exited, force-stops everything still running from the package folder (the app, and every
-  other profile's host), and starts the app again in the background for that profile, which
-  starts the host. Another profile's host comes back as after an update from the app: at its next
-  start. Hence a read-only host serves no Install button, and an agent's press of it is refused. Update.exe outlives the host
-  that started it, so the update hooks may find their ancestry incomplete and leave the host
-  alone (`LifecycleGuard`); the app's own start brings it back either way.
+* The host starts no update itself. The Home Assistant connector's Install button did, through
+  the host's own updater; both are removed (#8411, [ha-connector.md](ha-connector.md), stage 6).
 * Uninstall (`OnBeforeUninstallFastCallback`) stops the host and removes the logon task,
   the app's `Run` entry, the toast registration and the host's empty logon markers
   (`HKCU\Software\AgentBridge\logon-*`, volatile, [host-launch.md](host-launch.md#restoring-after-a-reboot-or-a-crash)),
