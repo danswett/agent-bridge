@@ -141,8 +141,15 @@ public sealed class KeeperScheduleTests : IDisposable
             throw new TimeoutException();
         }
         public int Reloads;
-        // N1d: the wake's reload check; reload answers null while a turn runs.
-        public Task<bool> Reload(Func<int, Guid?> reload) => Schedules.ReloadIfPendingAsync("sess", _ => Task.FromResult(reload(++Reloads)),
+        public List<string> ArmedInReload = [];
+        // N1d: the wake's reload check; reload answers null while a turn runs. #8312 HnAJh: the re-arm is queued within the reload.
+        public Task<bool> Reload(Func<int, Guid?> reload) => Schedules.ReloadIfPendingAsync("sess", async (rearm, _) =>
+            {
+                if (reload(++Reloads) is not { } e) { return null; }
+                await rearm(e);
+                ArmedInReload = [.. Armed];
+                return e;
+            },
             text => { Armed.Add(text()); Texts.Add(text); return null; }, () => DateTimeOffset.MinValue, TimeSpan.FromMilliseconds(1), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
         public void Dispose() { stop.Cancel(); run.Wait(TimeSpan.FromSeconds(10)); }
     }
@@ -167,6 +174,7 @@ public sealed class KeeperScheduleTests : IDisposable
         using var rig = new Rig(Open);
         Assert.True(await rig.Reload(_ => next));
         Assert.Equal<string>(["/every 1h report"], rig.Armed);
+        Assert.Equal<string>(["/every 1h report"], rig.ArmedInReload);
         Assert.Equal((object)0L, Marks());
         rig.Schedules.Post(new("sess", next, 1, false, "report", 3_600_000, true, now));
         await rig.Settle();
@@ -185,7 +193,7 @@ public sealed class KeeperScheduleTests : IDisposable
         using var rig = new Rig(Open);
         Task<bool>? second = null;
         var reloads = 0;
-        Task<bool> Wake(Func<Func<string>, string?> arm) => rig.Schedules.ReloadIfPendingAsync("sess", _ => Task.FromResult<Guid?>(Guid.NewGuid()),
+        Task<bool> Wake(Func<Func<string>, string?> arm) => rig.Schedules.ReloadIfPendingAsync("sess", async (rearm, _) => { var e = Guid.NewGuid(); await rearm(e); return e; },
             arm, () => DateTimeOffset.MinValue, TimeSpan.FromMilliseconds(1), CancellationToken.None);
         var first = Wake(text =>
         {

@@ -15,6 +15,13 @@ public sealed record KeeperDrainHandle(Func<CancellationToken, Task> Start, Func
         var start = Start;
         return this with { Start = async ct => { await first(ct); await start(ct); } };
     }
+
+    // Work after each pass.
+    public KeeperDrainHandle Then(Func<CancellationToken, Task> then, TimeSpan every)
+    {
+        var drain = Drain;
+        return this with { Drain = async ct => { await drain(ct); await then(ct); } };
+    }
 }
 
 // L3c of headless launch (inbox-contract §6; Eng's L5 ruling, Dec 13: InboxHost runs in the keeper). What the keeper does once its runtime has

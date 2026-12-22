@@ -323,4 +323,35 @@ public sealed class KeeperServeTests
         for (var i = 0; i < 200 && !done(); i++) { await Task.Delay(25); }
         Assert.True(done());
     }
+
+    sealed class Child(string name, List<string> closed, Task? closing = null) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync() { lock (closed) { closed.Add(name); } if (closing is not null) { await closing; } }
+    }
+    // #8312 HnAFw: an end heard while a reload replaces the runtime waits for it and ends the replacement; no replacement starts after an end.
+    [Fact]
+    public async Task An_end_during_a_reload_ends_the_replacement_and_none_starts_after_it()
+    {
+        var (closed, closing) = (new List<string>(), new TaskCompletionSource());
+        var slot = new KeeperRuntimeSlot<Child>(new("old", closed, closing.Task));
+        var replacing = slot.ReplaceAsync(() => new("new", closed), default);
+        var ending = slot.EndAsync();
+        Assert.False(ending.IsCompleted);
+        closing.SetResult();
+        await replacing.WaitAsync(TimeSpan.FromSeconds(10));
+        await ending.WaitAsync(TimeSpan.FromSeconds(10));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => slot.ReplaceAsync(() => new("late", closed), default));
+        lock (closed) { Assert.Equal<string>(["old", "new"], closed); }
+    }
+    // #8312 HnAGj: the timer's passes run the work after a pass too, so a lost wake never leaves it undone.
+    [Fact]
+    public async Task Work_after_a_pass_runs_on_the_timer_without_any_wake()
+    {
+        var ran = new TaskCompletionSource();
+        using var stop = new CancellationTokenSource();
+        var timer = Drain().Then(_ => { ran.TrySetResult(); return Task.CompletedTask; }, TimeSpan.FromMilliseconds(1)).Timer(stop.Token);
+        await ran.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => timer.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
 }

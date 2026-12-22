@@ -352,6 +352,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // schedules; the keeper then re-arms the ledger's rest under the fresh schedule epoch this returns. A load in the same runtime is refused
     // (Copilot 1.0.128: -32602 "already loaded") and its schedules keep firing. Null while a turn runs or a prompt is being written, to retry
     // once idle; no prompt is written meanwhile, the load's replay is read as neither a turn nor a schedule, and a failure loses the transport.
+    public async Task<Guid?> ReloadAsync(Func<CancellationToken, Task<AcpClient>> respawn, Func<Guid, Task> rearm, CancellationToken ct)
+    {
+        var epoch = await ReloadAsync(respawn, ct);
+        if (epoch is { } e) { await rearm(e); }
+        return epoch;
+    }
     public async Task<Guid?> ReloadAsync(Func<CancellationToken, Task<AcpClient>> respawn, CancellationToken ct)
     {
         string session;

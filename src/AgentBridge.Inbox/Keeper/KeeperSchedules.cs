@@ -46,7 +46,7 @@ public sealed class KeeperSchedules
     // null while one does, so a cancel waits for the turn) and re-arms the ledger's rest in the reloaded runtime, which clears the mark. One
     // at a time; false when nothing was pending. #8312 HdaKL: a wake that finds one running leaves a request, which the running one checks
     // after each reload (and again once it lets go), so a cancel marked while it re-arms is still reloaded.
-    public async Task<bool> ReloadIfPendingAsync(string session, Func<CancellationToken, Task<Guid?>> reload, Func<Func<string>, string?> arm,
+    public async Task<bool> ReloadIfPendingAsync(string session, Func<Func<Guid, Task>, CancellationToken, Task<Guid?>> reload, Func<Func<string>, string?> arm,
         Func<DateTimeOffset> now, TimeSpan poll, CancellationToken ct)
     {
         Volatile.Write(ref requested, 1);
@@ -60,7 +60,7 @@ public sealed class KeeperSchedules
                     var marked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                     if (!pending.Writer.TryWrite(new Pending(session, marked)) || !await marked.Task.WaitAsync(ct)) { continue; }
                     Guid? epoch;
-                    while ((epoch = await reload(ct)) is null) { await Task.Delay(poll, ct); }
+                    while ((epoch = await reload(_ => Task.CompletedTask, ct)) is null) { await Task.Delay(poll, ct); }
                     await RearmAsync(session, epoch.Value, now(), arm).WaitAsync(ct);
                     reloaded = true;
                 }
