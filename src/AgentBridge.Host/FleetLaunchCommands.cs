@@ -297,7 +297,7 @@ public static class FleetLaunchCommands
         // The provider is always stated with it, never taken from the repository; exactly one brief, and no fallback.
         if (briefRole is not null && roleLaunch?.BriefRole is { } classBrief && classBrief != briefRole)
         { throw new ArgumentRefused($"role {role} launches with brief role {classBrief}, not {briefRole}"); }
-        if (briefRole is not null && roleLaunch?.Brief is { Length: > 0 }) { throw new ArgumentRefused("--brief-role takes no catalog role brief; launch with one brief"); }
+        if (briefRole is not null && roleLaunch?.Brief is not null) { throw new ArgumentRefused("--brief-role takes no catalog role brief; launch with one brief"); }
         var launchBrief = briefRole ?? roleLaunch?.BriefRole;
         // shared-launch-brief.md: a resume is not a new assignment, so it takes no launch brief.
         if ((launchBrief is not null || provider is not null) && values.ContainsKey("resume"))
