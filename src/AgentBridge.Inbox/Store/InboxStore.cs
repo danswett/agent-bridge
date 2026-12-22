@@ -10,7 +10,7 @@ using static AgentBridge.Inbox.Contract.ReceiptState;
 namespace AgentBridge.Inbox.Store;
 
 // a2a store core (§3, §4); capacity enforcement (a2b) lives in InboxStore.Budget.cs. INERT: nothing references it yet. Narrowest readings, open until decided: one DB per account at
-// <root>/<sha256(account)[..32 hex]>/inbox.db; schema user_version 6 (a version 1 store gains the keeper journal, a version 2 one the launch rows, a version 3 one the update-generation row, a version 4 one the sessions gate, a version 5 one the transport-owner lease, in place), any other version refused (no migration policy yet); the AES-GCM
+// <root>/<sha256(account)[..32 hex]>/inbox.db; schema user_version 6 (a version 1 store gains the keeper journal, a version 2 one the launch rows, a version 3 one the update-generation row, a version 4 one the sessions gate, a version 5 one the transport-owner lease, in place; the schedule ledger and the journal's hold column are added in place at 6), any other version refused (no migration policy yet); the AES-GCM
 // body key belongs to one account store, wrapped with DPAPI CurrentUser in its meta row, and the public Open refuses off Windows (the
 // DeliveryQueueStore pattern). Persisted strings are bounded in UTF-8 bytes. The complete envelope is kept: routing columns in the clear,
 // every sender-set field as encrypted JSON (retained), the payload as an encrypted body (deleted at a terminal move). The caller passes an
@@ -167,8 +167,25 @@ public sealed partial class InboxStore : IDisposable
         {
             Progress(() => { using var t = Begin(); Exec("ALTER TABLE keeper_submissions ADD COLUMN hold INTEGER"); Commit(); return 0; });
         }
+        // #8288 N1b: the schedule ledger (InboxStore.Schedules.cs), a row per runtime schedule, created in place at version 6 like the
+        // `hold` column above, for the same reason: no bump, so older keepers still open the store (they never name this table). One B-tree
+        // (WITHOUT ROWID on the natural key), so BootstrapDb still covers the schema; a small progress write that waits for WAL headroom.
+        if (Scalar<long>("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'keeper_schedules'") == 0)
+        {
+            Progress(() =>
+            {
+                using var t = Begin();
+                Exec("CREATE TABLE IF NOT EXISTS keeper_schedules(session TEXT NOT NULL, epoch BLOB NOT NULL, runtime_id INTEGER NOT NULL, id BLOB NOT NULL," +
+                    " prompt BLOB NOT NULL, interval_ms INTEGER, recurring INTEGER NOT NULL, created_at INTEGER NOT NULL, last_fired_at INTEGER," +
+                    " PRIMARY KEY(session, epoch, runtime_id)) WITHOUT ROWID");
+                Commit();
+                return 0;
+            });
+        }
         Exec("INSERT OR IGNORE INTO meta VALUES('body-key', $0)", protect(RandomNumberGenerator.GetBytes(32), false));
         key = protect(Scalar<byte[]>("SELECT value FROM meta WHERE name = 'body-key'")!, true);
+        // A new store's schema chain is durable once written: truncate its WAL so the bootstrap growth is returned before any admission.
+        if (fresh) { Checkpoint(); }
     }
 
     // 2: the f1 keeper journal (InboxStore.Keeper.cs), added in place to a new or a version 1 store, whose rows take its charge and whose
