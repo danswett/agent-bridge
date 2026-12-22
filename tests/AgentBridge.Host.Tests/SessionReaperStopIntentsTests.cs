@@ -1,4 +1,4 @@
-using AgentBridge.Host;
+﻿using AgentBridge.Host;
 using AgentBridge.Host.Reaping;
 using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
@@ -46,12 +46,22 @@ public sealed class SessionReaperStopIntentsTests
     public void An_unbound_refusal_naming_another_session_as_its_request_publishes_nothing_for_it()
     {
         var operation = Guid.NewGuid();
-        var forged = StopOf(Guid.NewGuid(), 3, "terminal", "refused") with { Request = Target };
+        var forged = StopOf(Guid.NewGuid(), 3, "terminal", "refused") is var row ? row with { Request = Target, Gate = row.Gate! with { ActorKind = "agent" } } : null!;
         var history = new SessionReaperStopHistory([StopOf(operation, 1, "intent", "attempted"), StopOf(operation, 2, "terminal", "ended"), forged], true, 0, false);
         var intent = SessionReaperStopIntents.Project(() => history, () => 0, Now)![Target];
         Assert.Equal(("ended", operation.ToString("D"), 2L), (intent.State, intent.Id, intent.Revision));
         Assert.Empty(SessionReaperStopIntents.Project(() => new([forged], true, 0, false), () => 0, Now)!);
         Assert.Equal([Target], Read(new([forged], true, 0, false)));
+    }
+
+    // Only the fleet end writes its request as an unbound target, and it refuses a request equal to its session: a person or Home Assistant
+    // stop whose client key happens to equal its session is that session's real stop and is published.
+    [Fact]
+    public void A_person_stop_whose_request_equals_its_target_is_published()
+    {
+        var operation = Guid.NewGuid();
+        var history = new SessionReaperStopHistory([StopOf(operation, 1, "intent", "attempted") with { Request = Target }], true, 0, false);
+        Assert.Equal("attempted", SessionReaperStopIntents.Project(() => history, () => 0, Now)![Target].State);
     }
 
     [Fact]

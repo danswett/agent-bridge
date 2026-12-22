@@ -15,7 +15,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     FleetActivations? activations = null, DurableSessionErrors? errors = null, Func<string, SessionProcess?, string?>? cliVersion = null,
     Func<string, (DateTimeOffset Since, int Held, int Urgent)?>? turnHold = null,
     Func<string, SessionProcess?, string?>? replaces = null,
-    Func<IReadOnlyDictionary<string, RosterStopIntentValue>?>? stopIntents = null, Func<Func<string, RosterLifecycle.Lifecycle?>>? lifecycle = null)
+    Func<(IReadOnlyDictionary<string, RosterStopIntentValue> Rows, DateTimeOffset At)?>? stopIntents = null, Func<Func<string, RosterLifecycle.Lifecycle?>>? lifecycle = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
@@ -133,7 +133,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         agentKind = relaySupportsExecutionIdentity ? RosterExecutionIdentity.KindOf(s.Agent) : null,
                         hostVersion = relaySupportsExecutionIdentity ? hostVersion : null,
                         cliVersion = relaySupportsExecutionIdentity && s.Agent == AgentKind.Copilot ? RosterExecutionIdentity.Clean(cliVersion?.Invoke(s.Id, fields.Process)) : null,
-                        stopIntent = intents is null ? null : intents.TryGetValue(s.Id, out var intent) ? intent : RosterStopIntent.None,
+                        stopIntent = intents is not { Rows: var known } ? null : known.TryGetValue(s.Id, out var intent) ? intent : RosterStopIntent.None,
                         // Cut 16b (#5743): only for a session launched with a record; its display role only labels the class.
                         lifecycle = lifecycles?.Invoke(s.Id),
                         startedAt = fields.Process is { Id: > 0, StartedAt: { } started }
@@ -142,7 +142,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         attention = evidence?.Attention, openAsks = evidence?.OpenAsks, observedAt = evidence is null ? null : observedAt,
                         screenIdle = proof?.ScreenIdle, mainInputReady = proof?.MainInputReady, screenObservedAt = proof?.Stamp,
                     }, ProtocolJson.Options), omitted);
-                    return relaySupportsFieldObservedAtV2 && stamp is not null ? Stamped(row, stamp) : row;
+                    return relaySupportsFieldObservedAtV2 && stamp is not null
+                        ? Stamped(row, stamp, intents?.At.UtcDateTime.ToString(RosterFieldObservedAt.Format, CultureInfo.InvariantCulture)) : row;
                 }
             var omittedGroups = new HashSet<string>(StringComparer.Ordinal);
             var sessions = ordered.Select(e => Project(e, null, omittedGroups)).ToList();

@@ -21,8 +21,11 @@ public sealed class FleetStopIntentTests
         return Task.CompletedTask;
     }
 
-    Task<bool> Publish(bool on) => new FleetPublisher(source, "machine", time: time, stopIntents: () => intents)
-        .PublishAsync(Put, force: true, relaySupportsStopIntent: on);
+    DateTimeOffset verifiedAt = new(2026, 12, 14, 8, 59, 40, TimeSpan.Zero);
+
+    Task<bool> Publish(bool on, bool stamped = false) => new FleetPublisher(source, "machine", time: time,
+        stopIntents: () => intents is null ? null : (intents, verifiedAt))
+        .PublishAsync(Put, force: true, relaySupportsStopIntent: on, relaySupportsFieldObservedAt: stamped, relaySupportsFieldObservedAtV2: stamped);
 
     [Fact]
     public async Task A_pending_intent_rides_its_row_known_none_is_explicit_and_it_clears_with_the_session()
@@ -57,6 +60,17 @@ public sealed class FleetStopIntentTests
         intents = new Dictionary<string, RosterStopIntentValue>();
         Assert.True(await Publish(on: false));
         Assert.All(sent[^1].GetProperty("sessions").EnumerateArray(), r => Assert.False(r.TryGetProperty("stopIntent", out _)));
+    }
+
+    // The intents are read from a cache up to 30 s old: stopIntent is stamped with the time the journal was verified, not this publish.
+    [Fact]
+    public async Task A_cached_intent_is_stamped_with_the_time_its_journal_was_verified()
+    {
+        source.Sessions = [FleetPublisherTests.NewSession(1)];
+        Assert.True(await Publish(on: true, stamped: true));
+        var stamps = sent[^1].GetProperty("sessions")[0].GetProperty("fieldObservedAt");
+        Assert.Equal(("2026-12-14T08:59:40.000Z", "2026-12-14T09:00:00.000Z"),
+            (stamps.GetProperty("stopIntent").GetString(), stamps.GetProperty("state").GetString()));
     }
 
     [Fact]
