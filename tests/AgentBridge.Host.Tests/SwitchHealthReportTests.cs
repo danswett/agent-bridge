@@ -19,6 +19,8 @@ public sealed class SwitchHealthReportTests : IDisposable
     bool pipe = true;
     Func<CancellationToken, Task<bool>>? probe;
     string? unsettled;
+    // How long the report's work after the budget takes in real time, as under a loaded machine.
+    TimeSpan stall;
     string Slot => Path.Combine(root, "slots", "0.2.0-abc");
     string Profile => Path.Combine(root, "profile");
 
@@ -59,8 +61,14 @@ public sealed class SwitchHealthReportTests : IDisposable
     void Baseline(ISessionSource? source = null) => Assert.Null(SwitchBaseline.ForSwitch(Profile, root, Txn, 7, Machine, source ?? sessions));
 
     Task<SwitchHealthFiles.Result?> Report(string? payload = null, ISessionSource? source = null) =>
-        SwitchHealthReport.RunAsync(payload ?? Slot, Profile, 300, 400, Machine, source ?? sessions, probe ?? (_ => Task.FromResult(pipe)), () => relay, () => unsettled, time, _ => { },
+        SwitchHealthReport.RunAsync(payload ?? Slot, Profile, 300, 400, Machine, source ?? sessions, probe ?? (_ => Task.FromResult(pipe)), Relay, () => unsettled, time, _ => { },
             TimeSpan.FromSeconds(20), CancellationToken.None);
+
+    RelayState Relay()
+    {
+        if (time.GetUtcNow() >= Now.AddSeconds(20)) { Thread.Sleep(stall); }
+        return relay;
+    }
 
     SwitchHealthFiles.Result? Written => SwitchHealthFiles.Read<SwitchHealthFiles.Result>(root, SwitchHealthFiles.ResultFile);
 
@@ -229,7 +237,8 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.False(Written!.PipeAnswered);
     }
 
-    // The probe has only what the wait left of the budget: one still unanswered by then did not answer, and the report keeps its deadline.
+    // The probe has only what the wait left of the budget: one still unanswered by then did not answer, and the report keeps its deadline,
+    // however slowly it finishes after it.
     [Theory]
     [InlineData(RelayState.Connected)]
     [InlineData(RelayState.Connecting)]
@@ -238,6 +247,7 @@ public sealed class SwitchHealthReportTests : IDisposable
         Baseline();
         relay = state;
         probe = ct => Task.Delay(Timeout.InfiniteTimeSpan, ct).ContinueWith(_ => true, TaskScheduler.Default);
+        stall = TimeSpan.FromMilliseconds(100);
 
         await Drive(Report());
 
