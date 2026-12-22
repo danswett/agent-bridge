@@ -202,6 +202,25 @@ public sealed partial class AgentAnswerFlowTests
         await Until(() => !File.Exists(Words));
     }
 
+    // #8041 review: an answer typed and not yet recorded is read again by a service started again over the same ledger, as
+    // Copilot's and Claude's are: once Codex records it, it is delivered with no screen read and no key typed again.
+    [Fact]
+    public async Task A_Codex_option_typed_and_not_yet_recorded_is_read_again_after_a_restart_and_never_typed_again()
+    {
+        await AskSizeAsync();
+        var request = Request(CodexId, "call_size", Large);
+        Assert.Equal(AnswerOutcome.Unconfirmed, (await CodexAnswerer().AnswerAsync(request, sender: "phone")).Outcome);
+        var typed = Assert.Single(codex.Typed);
+
+        var reads = 0;
+        codex.OnRead = () => reads++;
+        codex.Shown = false;
+        Fixture.Append(rollout, SizeAnswered("Large"));
+        Assert.Equal(new AnswerResult(AnswerOutcome.Delivered), await CodexAnswerer().AnswerAsync(request, sender: "phone"));
+        Assert.Equal(0, reads);
+        Assert.Same(typed, Assert.Single(codex.Typed));
+    }
+
     // #8041 review: the rollout read on is the file the call was found in. Replaced before Enter by another file at that
     // path, even one holding the same bytes, it is not read as the session's: the Enter does not go.
     [Fact]
