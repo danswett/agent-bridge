@@ -103,15 +103,20 @@ internal sealed partial class DeliveryLaneScheduler
             var offered = Reoffer(session, redeliver);
             // #8504: the original's journal reason and notice still said "not retried"; each now names the fresh id it went out
             // under, so its sender neither resends it nor reads it as lost.
+            // #8899 review: a fresh id that was offered is durable, so its sender hears it even when the annotation cannot be
+            // journaled; the journal's uncertainty still latches the lane below.
             List<LaneNotice> told = [];
             lock (sync)
             {
                 foreach (var (_, header, body, _) in redeliver)
                 {
-                    if (!offered.TryGetValue(header.Id, out var fresh) || journal.Uncertain) { continue; }
+                    if (!offered.TryGetValue(header.Id, out var fresh)) { continue; }
                     var why = entry.Why is { Length: > 0 } w ? $"{TakenBackAgain} as {fresh:D}; {w}" : $"{TakenBackAgain} as {fresh:D}";
-                    try { journal.Write(session, header, body, DeliveryState.Unconfirmed, reason: why); }
-                    catch (InvalidOperationException) { continue; }
+                    if (!journal.Uncertain)
+                    {
+                        try { journal.Write(session, header, body, DeliveryState.Unconfirmed, reason: why); }
+                        catch (InvalidOperationException) { }
+                    }
                     told.Add(new(session, header, $"Target {session}: never submitted; taken back out of the box; offered again as {fresh:D}.",
                         DeliveryNoticeCause.Reoffered) { Again = fresh });
                 }
