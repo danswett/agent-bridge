@@ -79,13 +79,13 @@ public sealed class GateVerdictTests : IDisposable
     }
 
     [Fact]
-    public void A_person_stop_whose_audit_write_failed_is_counted_in_the_window()
+    public void A_person_stop_whose_audit_write_failed_is_counted_in_the_window_and_an_old_HA_one_is_not()
     {
         var since = Now.AddMinutes(-1);
         Directory.CreateDirectory(Profile);
         var log = new AgentAuditLog(Profile, clock);
         log.RecordUnauditedPerson("stop", "s1");
-        Assert.True(log.Append(new AgentAuditEntry("local", Guid.NewGuid().ToString(), "person:local", [], "push", "x", "sent")));
+        Assert.True(log.Append(new AgentAuditEntry("local", Guid.NewGuid().ToString(), "ha:connector", [], "audit_write_failed", "3", "recorded")));
         var report = GateAuditProjection.ReadWindow(Profile, since);
         Assert.Equal((1, 0), (report.UnauditedWrites, report.LegacyHaDispatches));
         Assert.Equal(GateVerdictKind.Fail, GateVerdict.Evaluate(report, Messages).Kind);
