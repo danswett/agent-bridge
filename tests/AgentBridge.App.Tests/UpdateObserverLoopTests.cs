@@ -87,11 +87,12 @@ public sealed class UpdateObserverLoopTests : IDisposable
 
     UpdateObserver.Identity? self;
     Func<string, string?> halt = _ => null;
+    Func<BaselineHandoff.Record, bool> abortAcknowledged = _ => false;
     Func<string, string, string?>? trigger;
 
     async Task<string> Step(TimeSpan? lockWait = null, Action? looked = null, Func<bool>? idleMayAdvance = null)
     {
-        var run = Task.Run(() => new UpdateObserverLoop(root, profile, time, _ => { }) { SwitchPoll = Poll, LockWait = lockWait ?? TimeSpan.FromMilliseconds(50), RollbackReserve = Reserve, Looked = looked, Self = self, Halt = halt, Trigger = trigger ?? ((t, _) => t == UpdateRequest.Explicit ? null : "install-window-unknown") }
+        var run = Task.Run(() => new UpdateObserverLoop(root, profile, time, _ => { }) { SwitchPoll = Poll, LockWait = lockWait ?? TimeSpan.FromMilliseconds(50), RollbackReserve = Reserve, Looked = looked, Self = self, Halt = halt, AbortAcknowledged = abortAcknowledged, Trigger = trigger ?? ((t, _) => t == UpdateRequest.Explicit ? null : "install-window-unknown") }
             .StepAsync(Adapters(), CancellationToken.None));
         var (stepped, watchdog, idle) = (0, System.Diagnostics.Stopwatch.StartNew(), System.Diagnostics.Stopwatch.StartNew());
         while (!run.IsCompleted && watchdog.Elapsed < TimeSpan.FromSeconds(60))
@@ -701,6 +702,34 @@ public sealed class UpdateObserverLoopTests : IDisposable
         Assert.False(File.Exists(handoff));
         Assert.Null(TransactionNow);
         Assert.Equal("idle", await Step());
+    }
+
+    // U5: an aborted switch (its helper gone before the pointer moved) is completed once the old host acknowledged the abort:
+    // record, handoff and intent cleared, the old pointer standing, and the next look idle. Unacknowledged, it stands.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_acknowledged_abort_is_completed_and_the_next_update_may_come(bool acknowledged)
+    {
+        Pending(published: false);
+        abortAcknowledged = _ => acknowledged;
+
+        Assert.Equal(acknowledged ? "abort-cleared" : "aborted", await Step());
+
+        Assert.Equal(acknowledged, TransactionNow is null);
+        Assert.Equal(acknowledged, new BaselineHandoff(root, time).Read() is null);
+        Assert.Equal(acknowledged, new WriterIntent(root, time).Read() is null);
+        Assert.False(File.Exists(Path.Combine(root, "active-slot.json")));
+        Assert.Equal(acknowledged ? "idle" : "aborted", await Step());
+    }
+
+    // The loop this machine runs acknowledges every abort while nothing is fenced on the old host.
+    [Fact]
+    public void The_observer_acknowledges_aborts_while_nothing_is_fenced()
+    {
+        var loop = AgentBridge.HostLauncher.ObserverMode.Loop(root, profile, Me(), _ => { });
+        Assert.True(loop.AbortAcknowledged(new BaselineHandoff.Record("0123456789abcdef0123456789abcdef", 3, BaselineHandoff.Phase.Aborting, 10, 20,
+            time.GetUtcNow(), time.GetUtcNow(), 1, OldPair)));
     }
 
     // One that cannot be finished yet (its marker's lock is held a while) is tried again, never skipped to the health gate:
