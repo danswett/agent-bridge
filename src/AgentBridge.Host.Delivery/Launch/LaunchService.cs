@@ -1119,6 +1119,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (starter.Unavailable() is { } unavailable) { return Refused(unavailable); }
             if (ReplyPathNotReady() is { } replyPath) { return Refused(replyPath); }
             if (LaunchProtocol.Check(request) is { } invalid) { return Refused(invalid); }
+            // T5: only session.launch composes a form's brief, and clears it as it does; one still here came another way.
+            if (request.LaunchBrief is not null) { return Refused("launchBrief is taken only by a person's session.launch; nothing was started"); }
             if (request.Headless == true && options.Headless is not { Composed: true }) { return Refused("headless launch is not available on this host"); }
             // Only a person's launch gives a session a coordinator role: a new coordinator needs the owner (Nov 23 decision, item 2).
             if (request.CoordinatorRole is not null && (fleet || peer.StartsWith("agent:", StringComparison.Ordinal)))

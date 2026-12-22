@@ -24,7 +24,7 @@ public sealed class RemoteAuthorization : IDisposable
         HistoryProtocol.Op, ThumbnailProtocol.Op,
         Ops.AttachmentStart, Ops.AttachmentChunk, Ops.AttachmentDiscard,
         Ops.PushSubscribe, Ops.PushUnsubscribe, Ops.PushList,
-        LaunchProtocol.Options, LaunchProtocol.Launch, TrustProtocol.Answer,
+        LaunchProtocol.Options, LaunchProtocol.Launch, LaunchProtocol.BriefPreview, TrustProtocol.Answer,
         UsageProtocol.Get, UsageProtocol.Subscribe,
         UpdateProtocol.Get, UpdateProtocol.Subscribe, UpdateProtocol.Check, UpdateProtocol.Install,
         AgentSignIn.Start, AgentSignIn.Cancel, AgentSignIn.Devices,

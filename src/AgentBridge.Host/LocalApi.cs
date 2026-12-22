@@ -515,6 +515,12 @@ public static class LocalApi
         {
             throw Refuse(op, reader, "reading a session's history is for the person, from the app or a phone", log);
         }
+        // A brief preview is the standing brief the person's launch form shows before they launch (T5);
+        // an agent cannot launch from the pipe, so it has no form to fill (#8474, docs/protocol/local-pipe.md).
+        if (op == LaunchProtocol.BriefPreview && callers.Classify(channel) is { Kind: CallerKind.Agent } previewer)
+        {
+            throw Refuse(op, previewer, "a launch brief preview is for the person's launch form, from the app or a phone", log);
+        }
         if (op == Ops.SessionGet && data.ValueKind == JsonValueKind.Object
             && data.TryGetProperty("include", out var include) && include.ValueKind == JsonValueKind.String && include.GetString() == "queue"
             && callers.Classify(channel) is { Kind: CallerKind.Agent } queueReader)
