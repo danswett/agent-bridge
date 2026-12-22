@@ -625,6 +625,40 @@ test('sign-out keeps the relay open until order roaming has signed out', async (
   assert.deepEqual(calls, ['roaming', 'roamed', 'stop']);
 });
 
+// Roaming's second sign-out returns at once, so a second click must not close the relay early.
+test('a second sign-out click while the first is pending does not close the relay', async () => {
+  const calls = [];
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  let first = true;
+  const elements = { signout: {}, feedback: {} };
+  const source = readFileSync(new URL('../../js/main.js', import.meta.url), 'utf8');
+  const handler = source.match(/\$\('signout'\)\.onclick = async \(\) => \{[\s\S]*?\n  \};/)[0];
+  vm.runInNewContext(`let earlyLink, followLink;\n${handler}`, {
+    $: (id) => elements[id], connection: { stop: () => calls.push('stop') }, sentImages: { clear: async () => {} }, setLinked() {},
+    hosts: { forget() {} }, fleet: { clear() {} }, page: { clear() {} },
+    reading: { stop() {} }, feedbackDialog: { open: false },
+    roaming: {
+      signedOut: () => {
+        calls.push('roaming');
+        if (!first) { return Promise.resolve(); }
+        first = false;
+        return pending.then(() => { calls.push('roamed'); });
+      },
+    },
+    accountStore: { clear: async () => {} },
+    notices: { forget: async () => {} }, dropKeptUsage: async () => {}, setTimeout() {},
+    location: { pathname: '/', replace() {} },
+  });
+  const signingOut = elements.signout.onclick();
+  await flush();
+  const again = elements.signout.onclick();
+  await flush();
+  assert.deepEqual(calls, ['roaming']);
+  finish(); await Promise.all([signingOut, again]);
+  assert.deepEqual(calls, ['roaming', 'roamed', 'stop']);
+});
+
 for (const frame of ['baseline', 'change']) {
   test(`sign-out rejects a late registry ${frame} while account cleanup is pending`, async (t) => {
     const { conn, relays } = connected();
