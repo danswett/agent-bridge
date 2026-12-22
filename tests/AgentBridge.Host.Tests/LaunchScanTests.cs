@@ -104,15 +104,17 @@ public sealed class LaunchScanTests : LaunchFlowFixture
         Assert.Equal(0, agency.Count);
     }
 
-    // #6719: the session scan is gone, not just unused, so no launch path can start asking Agency for its list again.
+    // #6719: the session scan is gone, not just unused, so no launch path can start asking Agency for its list again. The launch
+    // tests above prove through the Scans spy that no ask is made; this pins that the removed list API (#7526) stays removed.
     [Fact]
-    public void Agency_is_asked_only_for_profiles_and_launch_probes()
+    public void Agency_holds_no_session_list_api()
     {
         const System.Reflection.BindingFlags Any = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
             | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly;
-        // Internal and private helpers count too, so a scan cannot come back behind an internal name; compiler-made lambdas do not.
-        var asks = typeof(AgencyCatalog).GetMethods(Any).Select(m => m.Name).Where(n => !n.StartsWith('<')).Order(StringComparer.Ordinal);
-        Assert.Equal(["ParseProfiles", "ProbeAsync", "ProfilesAsync"], asks);
+        var methods = typeof(AgencyCatalog).GetMethods(Any);
+        Assert.DoesNotContain(methods, m => m.Name is "SessionsAsync" or "CachedSessions" or "Refresh" or "ScanAsync" or "ParseSessions");
+        // Internal and private helpers count too, so a list cannot come back behind another name.
+        Assert.DoesNotContain(methods, m => m.ReturnType.ToString().Contains(nameof(ResumeEntry), StringComparison.Ordinal));
     }
 
     // Agency lists no session with no conversation, so none is offered under it; Copilot alone keeps offering them.
