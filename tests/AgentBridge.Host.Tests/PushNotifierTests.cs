@@ -2430,6 +2430,37 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal(0, PushStore.Load(StorePath, "A").ApnsCount);
     }
 
+    // #2981 review: an account switch whose save and removal both fail still empties the old account's file.
+    [Fact]
+    public void An_account_switch_that_can_neither_save_nor_remove_still_forgets_the_old_accounts_registrations()
+    {
+        var a = PushStore.Load(StorePath, "A");
+        a.Bind("A");
+        a.PutApns(new ApnsRegistration(Phone, "iPhone", "prod", "01020304", B64Url.Encode(new byte[32]), "p", "q", T));
+        var blocker = Directory.CreateDirectory(StorePath + ".tmp");
+        try
+        {
+            // Held open without delete sharing: neither the move over it nor its removal can happen.
+            using (new FileStream(StorePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                Assert.Equal(1, a.Bind("B"));
+            }
+        }
+        finally { blocker.Delete(); }
+        Assert.Equal(0, PushStore.Load(StorePath, "A").ApnsCount);
+    }
+
+    // #2981 review: with push off, an account switch still forgets the old account's registrations on disk.
+    [Fact]
+    public void An_account_switch_with_push_off_forgets_the_old_accounts_registrations()
+    {
+        var a = PushStore.Load(StorePath, "A");
+        a.Bind("A");
+        a.PutApns(new ApnsRegistration(Phone, "iPhone", "prod", "01020304", B64Url.Encode(new byte[32]), "p", "q", T));
+        PushNotifier.AccountChanged(null, StorePath, "B");
+        Assert.Equal(0, PushStore.Load(StorePath, "A").ApnsCount);
+    }
+
     // #2981 review: a revocation whose removal cannot be saved is retried with a backoff, not on every trust change.
     [Fact]
     public void A_revoked_native_registration_that_cannot_be_removed_is_retried_with_a_backoff()
@@ -2483,6 +2514,21 @@ public sealed class PushNotifierTests : IDisposable
             Assert.Equal(peer.Device, Assert.Single(listed.Devices).Device);
         }
         finally { blocker.Delete(); }
+    }
+
+    // #2981 review: a late Attach from the connection before a sign-in never rebinds to the old account.
+    [Fact]
+    public void A_late_attach_from_the_old_accounts_connection_does_not_undo_a_sign_in()
+    {
+        Start();
+        Subscribe(Phone);
+        notifier.AccountChanged("2");
+        var stale = new FakeSender(Account);
+        notifier.Attach(stale);
+        Assert.Equal("2", store.Account);
+        notifier.Attach(new FakeSender("2"));
+        Assert.Equal("2", store.Account);
+        Assert.Empty(store.All);
     }
 
     // #2981 review: signing in to another account and back before the relay reconnects discards a request in flight.
