@@ -132,6 +132,8 @@ test.describe('on a phone', () => {
     const text = panel(page).locator('.launch-brief-text');
     await expect(text).toContainText('You are a builder on the demo fleet (pack r1).');
     await expect(text).toContainText('Azure DevOps');
+    // Copilot review (#8476): the host's lines wrap on a phone rather than run off the form.
+    expect(await text.evaluate((el) => getComputedStyle(el).whiteSpace)).toBe('pre-wrap');
 
     await launchButton(page).tap();
     await expect(status(page)).toHaveText("Not launched: a launch brief needs the session's assignment in the first message.");
@@ -140,7 +142,7 @@ test.describe('on a phone', () => {
     await field(page, 'prompt').fill('Fix #1');
     await page.evaluate(() => { window.agentBridgeDemo.host.briefRevision = 2; });
     await launchButton(page).tap();
-    await expect(status(page)).toHaveText('Not launched: the launch brief changed on the machine. Its new text is shown; check it and press Launch again.');
+    await expect(status(page)).toHaveText('Not launched: the launch brief changed on the machine. Its new text is being read; check it once it shows and press Launch again.');
     await expect(text).toContainText('(pack r2)');
 
     await launchButton(page).tap();
@@ -168,6 +170,23 @@ test.describe('on a phone', () => {
       expect(await log(page)).toEqual([]);
     });
   }
+
+  // Copilot review (#8476): a preview that failed is asked for again on Reload choices, and then shows and launches.
+  test('Reload choices reads a failed brief preview again', async ({ page }) => {
+    await openDemo(page, '&brief=1');
+    await openPanel(page);
+    await settled(page);
+    await page.evaluate(() => { window.agentBridgeDemo.host.briefTamper = 'empty'; });
+    await field(page, 'prompt').fill('Fix #1');
+    await field(page, 'briefRole').selectOption('builder');
+    await field(page, 'briefProvider').selectOption('ado');
+    await expect(panel(page).locator('.launch-brief-note')).toHaveText(/^Couldn't read the brief/);
+    await page.evaluate(() => { window.agentBridgeDemo.host.briefTamper = null; });
+    await panel(page).getByRole('button', { name: 'Reload choices' }).tap();
+    await expect(panel(page).locator('.launch-brief-text')).toContainText('(pack r1)');
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText(/^Session started/);
+  });
 
   test('resuming a session reopens it in its own folder: no workspace is sent, and it leaves the list', async ({ page }) => {
     await openDemo(page);

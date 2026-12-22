@@ -184,7 +184,7 @@ test('a brief.preview answer is read only whole: its text and a sha256 digest', 
     assert.equal(launch.readBriefPreview(raw), null);
   }
   assert.equal(describeLaunch({ state: 'done', outcome: 'refused', reason: launch.BRIEF.stale }).text,
-    'Not launched: the launch brief changed on the machine. Its new text is shown; check it and press Launch again.');
+    'Not launched: the launch brief changed on the machine. Its new text is being read; check it once it shows and press Launch again.');
 });
 
 // Q16 on #8475: the digest goes back as what the person saw, so a preview is shown only when its text is what its digest is of,
