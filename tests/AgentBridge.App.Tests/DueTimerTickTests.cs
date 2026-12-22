@@ -23,7 +23,7 @@ public sealed class DueTimerTickTests
     }
 
     // The timer waits on the monotonic clock, but a toast's due time is on the wall clock: set forward, a toast
-    // that is now due would wait out the old interval (up to LongestSleep, 30 s). Windows' clock change re-arms it.
+    // that is now due would wait out the old interval, however long. Windows' clock change re-arms it.
     [Fact]
     public void A_wall_clock_change_rearms_the_timer_on_the_ui_thread()
     {

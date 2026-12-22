@@ -108,6 +108,21 @@ public class AppTimingsTests
         Assert.Equal(TimeSpan.Zero, reporter.DueIn);
     }
 
+    [Fact]
+    public async Task A_request_still_running_past_the_gate_keeps_it_shut_for_another_minute()
+    {
+        var time = new FakeTimeProvider(Make.T0);
+        var finished = new TaskCompletionSource<HttpResponseMessage>();
+        using var http = new HttpClient(new Handler(_ => finished.Task));
+        var reporter = new AppTimings(http, time);
+        var pending = reporter.PostAsync(new("https://relay.example"), "token", () => [new(1, 1700000000)]);
+        time.Advance(TimeSpan.FromMinutes(2));
+        Assert.Equal(TimeSpan.FromMinutes(1), reporter.DueIn);
+        finished.SetResult(new(HttpStatusCode.Accepted));
+        await pending;
+        Assert.Equal(TimeSpan.Zero, reporter.DueIn);
+    }
+
     sealed class Handler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) => send(request);
