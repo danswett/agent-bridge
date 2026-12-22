@@ -1148,6 +1148,29 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((Outcome.Evidence, S.RuntimeIngested), await adapter.QueryOutcomeAsync(op, default) is var q ? (q.Outcome, q.State) : default);
     }
 
+    // #8442: the prompt's whole turn, idle included, can be read before its write completes; that idle still settles the turn.
+    [Fact]
+    public async Task Our_prompts_idle_read_while_its_write_completes_still_ends_its_turn()
+    {
+        Clocked();
+        await Ready();
+        agent.OnPrompt = () =>
+        {
+            agent.Update("agent_message_chunk");
+            Runtime("assistant.turn_start", """{"turnId":"0"}""");
+            Runtime("assistant.idle");
+            agent.Say("""{"jsonrpc":"2.0","method":"_ping"}""");
+        };
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var held = adapter.SendAsync(Env("second"), default);
+        (await clock.Pending(CopilotAcpAdapter.IdleSettleAfter)).SetResult();
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(first, """{"stopReason":"cancelled"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:idle-unanswered", "turn-start"], await Events(5));
+    }
+
     [Fact]
     public async Task Another_model_turn_after_our_prompts_idle_keeps_its_turn_open()
     {
