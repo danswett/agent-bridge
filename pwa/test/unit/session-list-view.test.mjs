@@ -152,6 +152,39 @@ test('the Fleet card draws CPU and Memory from the bridge load record, and none 
   assert.match(text(byClass(looked, 'machine-load-note')[0]), /Last measured 4 min ago/);
 });
 
+test('Fleet draws a probed load only for a machine with no live load feed tried (#8940)', () => {
+  // Its private feed state made reachable: drawMachines is called on a plain object here.
+  const pageSource = readFileSync(new URL('../../js/ui/sessions-page.js', import.meta.url), 'utf8')
+    .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '').replace(/#(loads|loadClients)\b/g, '_$1');
+  let options;
+  const draw = vm.runInNewContext(`${pageSource}\nSessionsPage.prototype.drawMachines`, {
+    renderMachines: (_list, o) => { options = o; return 1; }, renderMachineTabs() {},
+  }, { filename: 'sessions-page.js' });
+  const probed = { state: 'fresh', readAt: 1 };
+  const page = {
+    hosts: { staleOf: () => null, link: () => null, away: () => [] }, connection: { presence: [] }, $: () => ({}),
+    _loads: { load: () => null }, _loadClients: new Map([['refused', {}]]), probedLoad: () => probed,
+  };
+  draw.call(page);
+  assert.equal(options.load('unshown'), probed, 'no feed tried: the last look');
+  assert.equal(options.load('refused'), null, 'a refused live feed draws no bars, not old ones');
+});
+
+test('the visible-page ticker redraws Fleet to age a probed load reading (#8940)', () => {
+  const main = readFileSync(new URL('../../js/main.js', import.meta.url), 'utf8');
+  const ticker = main.match(/whileVisible\(\(\) => \{\r?\n[^\n]*fleet\.update\(d\.id\)[\s\S]*?\}, 30000\);/)[0];
+  let tick, draws = 0, probed = null;
+  vm.runInNewContext(ticker, {
+    whileVisible: (fn) => { tick = fn; }, page: { drawMachines: () => { draws++; } },
+    connection: { known: null, presence: [{ id: 'a' }] }, fleet: { update: () => null, probedLoad: () => probed },
+  });
+  tick();
+  assert.equal(draws, 0, 'nothing whose age moves on');
+  probed = { readAt: 1 };
+  tick();
+  assert.equal(draws, 1, '"Last measured 2 s ago" must not stay so for five minutes');
+});
+
 test('Fleet keeps reported names during reconnect grace, then clears stale or unheld lists', () => {
   const pageSource = readFileSync(new URL('../../js/ui/sessions-page.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');

@@ -304,8 +304,8 @@ export class FleetStatus {
       if (link.phase !== 'open' || !client) { continue; }
       // What the machine says now, refreshed hellos included (read-only, say).
       this.#note(id, link.machine, link.capabilities);
-      // Its own channel draws its live load; a hello that no longer offers it leaves no probed bars behind.
-      if (!link.capabilities.includes('load')) { this.#loads.delete(id); }
+      // Its own channel draws its live load: a probed reading is for a machine not shown (#8940).
+      this.#loads.delete(id);
       this.#followUpdates(link);
       this.#readSignIns(link);
       if (this.#viewed.get(id) === client) { continue; }
@@ -417,9 +417,13 @@ export class FleetStatus {
         const state = await client.updateState();
         if (!viewed() && !forgotten()) { this.#updates.set(id, state); }
       } else if (!viewed() && !forgotten()) { this.#updates.delete(id); }
+      // Read on its own: a sign-in devices read that fails must not keep the load from being read.
+      let failed = null;
       if (hello.capabilities.includes(SIGN_IN_DEVICES.capability)) {
-        const read = readSignInDevices(await client.request(SIGN_IN_DEVICES.op));
-        if (!viewed() && !forgotten()) { if (read) { this.#signIns.set(id, read); } else { this.#signIns.delete(id); } }
+        try {
+          const read = readSignInDevices(await client.request(SIGN_IN_DEVICES.op));
+          if (!viewed() && !forgotten()) { if (read) { this.#signIns.set(id, read); } else { this.#signIns.delete(id); } }
+        } catch (e) { failed = e; }
       } else if (!viewed() && !forgotten()) { this.#signIns.delete(id); }
       // One load.get, no subscription: its channel closes with the look.
       if (hello.capabilities.includes('load')) {
@@ -427,6 +431,7 @@ export class FleetStatus {
         const read = await client.request('load.get').then(readLoad, (e) => { if (e instanceof HostError && e.fromHost) { return null; } throw e; });
         if (!viewed() && !forgotten()) { if (read) { this.#loads.set(id, { ...read, readAt: this.now() }); } else { this.#loads.delete(id); } }
       } else if (!viewed() && !forgotten()) { this.#loads.delete(id); }
+      if (failed) { throw failed; }
       this.#retime();
     } catch {
       if (forgotten()) { return; }

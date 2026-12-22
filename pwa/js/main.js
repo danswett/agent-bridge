@@ -1050,7 +1050,7 @@ function begin(account) {
   // "last seen 5m ago" moves on with nothing else to redraw the list: every machine may be offline.
   // So does "checked 5m ago" under a machine's updates.
   whileVisible(() => {
-    if (connection.known?.length || connection.presence.some((d) => fleet.update(d.id))) { page.drawMachines(); }
+    if (connection.known?.length || connection.presence.some((d) => fleet.update(d.id) || fleet.probedLoad(d.id))) { page.drawMachines(); }
   }, 30000);
 
   connection.on('presence', () => {
