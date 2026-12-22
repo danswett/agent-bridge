@@ -228,6 +228,40 @@ public sealed class ClaudeReviewFixTests
         Assert.DoesNotContain(claude.Written, l => l.Contains("after"));
     }
 
+    [Theory] // #8377 review: an interrupt write left held (its turn ended, or its cancel stopped waiting) that then fails takes the adapter
+    // down with the same transition as any failed write: mail already written goes unknown and "unknown" is said, not left waiting.
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_held_interrupt_write_that_fails_later_leaves_written_mail_unknown_and_the_adapter_down(bool turnEndsFirst)
+    {
+        var turn = await InATurn(adapter, claude);
+        var written = adapter.SendAsync(Mail("written, not yet named"), default);
+        Assert.Contains("written, not yet named", await claude.Next());
+        var hold = new TaskCompletionSource();
+        claude.Hold = hold.Task;
+        using var stop = new CancellationTokenSource();
+        var cancel = Cancel(turn, stop.Token);
+        await claude.Reached.Task.WaitAsync(Within);
+        if (turnEndsFirst) { claude.Result("success", [turn]); } else { stop.Cancel(); }
+        Assert.Equal(turnEndsFirst ? Outcome.AlreadyCompleted : Outcome.CancelUnknown, (await cancel.WaitAsync(Within)).Outcome);
+        claude.Hold = null;
+        hold.TrySetException(new IOException("the pipe broke part-way"));
+        Assert.Equal(Outcome.Unknown, (await written.WaitAsync(Within)).Outcome);
+        Assert.Contains(await Events(), e => e.Kind == "unknown");
+        var later = await adapter.SendAsync(Mail("after"), default).WaitAsync(Within);
+        Assert.Equal((Outcome.Refused, "claude:write-failed", true), (later.Outcome, later.Reason, later.ProvenNoEffect));
+    }
+
+    [Fact] // #8377 review: process exit is terminal; a request read after it opens nothing and no turn is still reported.
+    public async Task A_request_read_after_the_process_exited_opens_no_question_and_no_turn_is_reported()
+    {
+        await InATurn(adapter, claude);
+        adapter.ProcessExited();
+        claude.Say(Ask(Colour, request: "read-after-exit"));
+        Assert.Empty((await Now()).OpenQuestions);
+        Assert.Equal((null, null), (adapter.Running, adapter.TurnReport));
+    }
+
     [Fact] // Review, Dec 21: a writer's own OperationCanceledException is a failed write, not the caller's cancel.
     public async Task A_writer_that_throws_a_cancellation_not_the_callers_takes_the_adapter_down()
     {
