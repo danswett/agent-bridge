@@ -49,7 +49,8 @@ public sealed class FleetCardsTests : IAsyncLifetime
         machines = new object[]
         {
             new { machine = Here, state = "online", machineName = "Studio", complete = true },
-            new { machine = There, state = "online", machineName = "Lab", complete = true },
+            new { machine = There, state = "online", machineName = "Lab", complete = true,
+                health = new { updateState = new { value = "pending", observedAt = DateTimeOffset.UtcNow } } },
             new { machine = Away, state = "offline", machineName = "Laptop", complete = false, lastSeen = "2026-12-15T21:58:00Z" },
         },
         sessions,
@@ -73,12 +74,14 @@ public sealed class FleetCardsTests : IAsyncLifetime
         Assert.Equal("Offline · last seen 2m ago", main.FleetCards[2].HealthText);
         Assert.Same(main.MachineRows.Single(r => r.Key == Machine.LocalKey), main.FleetCards[1].Actions);
 
-        // A read that fails keeps the same cards, with nothing confirmed and no rows.
+        // A read that fails keeps the same cards, with nothing confirmed and no rows; its update is not reported, and offers nothing.
         var lab = main.FleetCards[0];
+        Assert.Equal(("Update available", true), (lab.Updates, lab.UpdatePending));
         roster = _ => throw new HostErrorException("refused: fleet.list is for an agent connection that has passed agent.hello");
         await main.ReadRosterAsync();
         Assert.Same(lab, main.FleetCards[0]);
         Assert.Equal((FleetViewModel.NotConfirmed, FleetViewModel.NotConfirmed), (lab.Line2, lab.RunningLine));
+        Assert.Equal((FleetViewModel.UpdatesNotReported, false), (lab.Updates, lab.UpdatePending));
         Assert.Empty(lab.RunningRows);
         Assert.Equal("Last seen 2m ago", main.FleetCards[2].Line2);
     }
