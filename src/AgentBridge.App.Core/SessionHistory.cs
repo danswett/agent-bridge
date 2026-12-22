@@ -104,7 +104,8 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
                 var shown = turn.Parts.Where(p => p.Kind == HistoryPartKind.Response && !string.IsNullOrEmpty(p.Text)).ToList();
                 var refs = string.IsNullOrEmpty(reference) ? null : liveRefs.GetValueOrDefault(turn.Id);
                 var cut = refs is null ? -1 : shown.FindLastIndex(p => refs.GetValueOrDefault(p.Id) == reference);
-                replies = string.Join("\n\n", shown.Take(cut < 0 ? shown.Count : cut + 1).Select(p => p.Text));
+                // A ref no stored part holds says nothing of where the live reply is: the card shows the live words instead.
+                replies = !string.IsNullOrEmpty(reference) && cut < 0 ? "" : string.Join("\n\n", shown.Take(cut < 0 ? shown.Count : cut + 1).Select(p => p.Text));
                 repliesOf = turn;
                 repliesRef = reference;
             }
@@ -472,10 +473,34 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
             if (at < 0) { at = parts.FindIndex(p => first.GetValueOrDefault(p.Id, -1) == n && last.GetValueOrDefault(p.Id, -1) == n); }
             if (at < 0) { continue; }
             var oldId = parts[at].Id;
-            if (oldId == part.Id) { continue; }
+            if (oldId == part.Id)
+            {
+                // Promoted while the request ran: the page's time still marks it stored, so a truncated update cannot cut it.
+                if (parts[at].At == default) { parts[at] = parts[at] with { At = part.At }; }
+                continue;
+            }
             parts[at] = parts[at] with { Id = part.Id, At = part.At };
             if (refs.Remove(oldId, out var reference)) { refs[part.Id] = reference; }
             if (live.TryGetValue(prior.Id, out var versions) && versions.Remove(oldId, out var version)) { versions[part.Id] = version; }
+        }
+        // A ref-only reply that grew during the request into words the page stores as several replies is those replies:
+        // it keeps the first one's words, and its ref moves to the last, where the next ref's reply follows.
+        for (var n = 0; n < page.Parts.Count; n++)
+        {
+            var part = page.Parts[n];
+            var at = parts.FindIndex(p => p.Id == part.Id);
+            if (at < 0 || string.IsNullOrEmpty(part.Text) || parts[at].Text == part.Text || !refs.TryGetValue(part.Id, out var reference)) { continue; }
+            var text = part.Text;
+            for (var k = n + 1; k < page.Parts.Count && page.Parts[k] is { Kind: HistoryPartKind.Response, Text: { Length: > 0 } next } fragment
+                && parts.All(p => p.Id != fragment.Id) && parts[at].Text!.StartsWith(text + "\n\n", StringComparison.Ordinal); k++)
+            {
+                text += "\n\n" + next;
+                if (text != parts[at].Text) { continue; }
+                parts[at] = parts[at] with { Text = part.Text, Truncated = part.Truncated };
+                refs.Remove(part.Id);
+                refs[fragment.Id] = reference;
+                break;
+            }
         }
         return prior with { Parts = parts };
     }

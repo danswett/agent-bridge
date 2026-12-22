@@ -239,6 +239,84 @@ public sealed class SessionHistoryRepliesTests
 
     [Fact]
     [Trait("Category", "Network")]
+    public async Task A_current_ref_the_adopted_page_does_not_hold_shows_the_live_reply_not_later_stored_ones()
+    {
+        await using var host = Serving(() => 0);
+        host.Start();
+        await using var connection = host.Connect();
+        await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+        var card = Card(connection, SaidRef(null, "First", "r1"));
+        try
+        {
+            _ = card.Stored;
+            host.On(HistoryProtocol.Op, _ => new HistoryResult { Turns = [new HistoryTurn { Id = "t1", At = T0, Truncated = true, Parts = [
+                new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "First, as stored", At = T0 },
+                new HistoryPart { Id = "c", Kind = HistoryPartKind.Response, Text = "Deferred", At = T0.AddSeconds(2) }] }] });
+            await card.Stored!.LoadNewestAsync();
+            Assert.Equal("", card.Stored.RepliesFor("t1", "r1"));
+            Assert.Equal("First", card.Response);
+        }
+        finally { card.Detach(); }
+    }
+
+    // Replies observed while a page request is held run before the page is merged.
+    static async Task LoadWhileSaying(FakeHost host, SessionHistory history, HistoryTurn page, Action during)
+    {
+        var captured = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(HistoryProtocol.Op, async _ => {
+            captured.TrySetResult();
+            await release.Task;
+            return new HistoryResult { Turns = [page] };
+        });
+        var loading = history.LoadNewestAsync();
+        try
+        {
+            await captured.Task.WaitAsync(FakeHost.Patience);
+            during();
+            release.SetResult();
+            await loading;
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_ref_only_reply_that_grows_into_two_stored_replies_during_a_page_request_is_not_duplicated()
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        history.Observe(SaidRef(null, "One", "r1"));
+        await LoadWhileSaying(host, history, new HistoryTurn { Id = "t1", At = T0, Parts = [
+            new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "One", At = T0 },
+            new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, Text = "Two", At = T0.AddSeconds(1) }] },
+            () => history.Observe(SaidRef(null, "One\n\nTwo", "r1")));
+        Assert.Equal(["One", "Two"], Replies(history));
+        Assert.Equal("One\n\nTwo", history.RepliesFor("t1", "r1"));
+        history.Observe(SaidRef(null, "Next", "r2"));
+        Assert.Equal(["One", "Two", "Next"], Replies(history));
+        Assert.Equal("One\n\nTwo\n\nNext", history.RepliesFor("t1", "r2"));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_ref_only_reply_promoted_and_grown_during_a_page_request_takes_the_page_time_so_a_truncated_update_cannot_cut_it()
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        history.Observe(SaidRef(null, "Done.", "r1"));
+        await LoadWhileSaying(host, history, new HistoryTurn { Id = "t1", At = T0, Parts = [
+            new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "Done.", At = T0 }] },
+            () => history.Observe(SaidRef("a", "Done. More.", "r1")));
+        Assert.Equal(["Done. More."], Replies(history));
+        Assert.Equal(T0, history.Turns.Single().Parts.Single(p => p.Id == "a").At);
+        var cut = SaidRef("a", "Cut", "r1");
+        history.Observe(cut with { Activity = cut.Activity with { ResponseTruncated = true } });
+        Assert.Equal(["Done. More."], Replies(history));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
     public async Task An_identified_reply_keeps_its_ref_so_an_id_less_reply_is_told_apart_or_updates_it()
     {
         await using var host = Serving(() => 0);
