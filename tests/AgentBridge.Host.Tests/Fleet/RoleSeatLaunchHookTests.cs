@@ -334,6 +334,39 @@ public sealed class RoleSeatLaunchHookTests
         finally { Directory.Delete(folder, recursive: true); }
     }
 
+    // #8679: an uncertain claim (the relay down at startup) that the relay then refuses for good while it settles late drops its
+    // record at once, as a first refusal does: no end is sent, and a host restart while its process still runs would not restore it.
+    [Fact]
+    public async Task A_settling_claim_refused_for_good_drops_its_record_at_once()
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var bound = new SessionProcess(4242, DateTimeOffset.UnixEpoch.AddDays(1));
+            var (seats, ended, done) = (new Seats(), new List<string>(), new TaskCompletionSource());
+            var answered = 0;
+            // Polled through the hook's own records, whose lock keeps a read from racing its file replace.
+            var records = new RoleSeatRecords(folder, _ => { });
+            seats.Answer = () => ++answered <= 13 ? ("unavailable", 0) : ("conflict", 0);
+            var hook = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, l => { if (l.Contains("not claimed (conflict)", StringComparison.Ordinal)) { done.TrySetResult(); } },
+                _ => Task.Delay(1),
+                end: (_, _, activation, _) => { lock (ended) { ended.Add(activation); } return Task.FromResult<string?>(null); },
+                processOf: id => id == Session ? bound : null,
+                processEnded: p => p != bound,
+                records: records, device: "dev-a", scope: () => "acct-a relay");
+            await hook.Wrap((_, _, start) => start())(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), FleetName = "w", SeatRole = "sre", SeatClass = "lead" }, "agent:x",
+                () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session })).WaitAsync(TimeSpan.FromSeconds(10));
+            await done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(14, seats.Claims.Count);
+            // Polled without blocking a pool thread, which the hook's remove may still be waiting for under a loaded run.
+            for (var until = DateTime.UtcNow.AddSeconds(10); records.All().Count > 0 && DateTime.UtcNow < until;) { await Task.Delay(10); }
+            Assert.Empty(records.All());
+            Assert.Empty(ended);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
     // #8634: removing a record that is not there leaves the file untouched.
     [Fact]
     public void Records_skip_a_remove_that_changes_nothing()

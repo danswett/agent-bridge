@@ -178,8 +178,9 @@ public sealed class RoleSeatLaunchHook
         if (error == "moved") { return; }
         // #8628 D14: quiesced for a handoff, the binding is pending at the relay and its holder's end is still the stop proof, so the
         // record and the exit watch stay. Gone, or held by another, the relay confirms it obsolete even after a lost reply.
-        // Otherwise refused for good: this binding is not held (or no longer), so nothing is restored or ended for it.
-        if (error != "quiesced" && (error is "gone" or "held" || error is not null && !uncertain)) { records?.Remove(role, session, activation); return; }
+        // Otherwise refused for good: this binding is not held (or no longer), so nothing is restored or ended for it. #8679: so is an
+        // uncertain claim the relay refuses for good while it settles late, since a retry of the same activation would have adopted it.
+        if (error != "quiesced" && (error is "gone" or "held" || error is not null && (!uncertain || late))) { records?.Remove(role, session, activation); return; }
         if (error is null && Persisting) { Record(epoch); }
         await EndWhenExitedAsync(role, session, activation, who, bound, at);
     }
