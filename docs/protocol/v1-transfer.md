@@ -47,7 +47,9 @@ ended, never live, in a folder approved at it ([v1-launch.md](v1-launch.md#launc
 whose link is not up, proved no key or lacks `serve` is asked over a short channel of its own under
 the same deadline, as the PWA does. A machine whose read fails there or over its link, or that has
 not answered within 15 seconds on the page's clock, is named as not listed, as is one offline, including one on the relay's
-offline roster with no link kept: never left out unsaid. Each machine's sessions are offered as soon as it answers, never held
+offline roster with no link kept: never left out unsaid. The one exception is a machine whose short-channel ask fails
+while its kept link is coming up (`Connecting`): that one is pending, not failed, so it is not named, and it is
+asked again once its link changes. Each machine's sessions are offered as soon as it answers, never held
 for a slower one.
 The key a command is signed for is the one that link's or channel's handshake proved for that machine.
 
