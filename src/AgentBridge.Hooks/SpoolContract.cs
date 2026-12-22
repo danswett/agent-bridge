@@ -356,8 +356,8 @@ public static class SpoolContract
 
     // An expired note is moved out of its slot under a name only this call uses, and judged again there: between the look
     // and the move the host may have taken it and another hook put a fresh note in the slot, which a delete by the slot's
-    // name would have lost. A fresh one taken by mistake goes back to a free slot. A prune name left behind is a .json.tmp,
-    // which the host removes once it is an hour old.
+    // name would have lost. A fresh one taken by mistake goes back to a free slot, or to a free claim name for the host to
+    // journal. A prune name left behind is a .json.tmp, which the host removes once it is an hour old.
     static bool Prune(string directory, int slot, DateTimeOffset now, int pid)
     {
         var path = FailureSlot(directory, slot);
@@ -367,6 +367,7 @@ public static class SpoolContract
         RandomNumberGenerator.Fill(suffix);
         var pruning = Path.Combine(directory, FileName(now, pid, suffix) + ".tmp");
         File.Move(path, pruning, overwrite: false);
+        AfterPruneMove?.Invoke(path);
         if (FailureExpired(File.GetLastWriteTimeUtc(pruning), now))
         {
             try { File.Delete(pruning); }
@@ -378,13 +379,22 @@ public static class SpoolContract
             try { File.Move(pruning, FailureSlot(directory, free), overwrite: false); return false; }
             catch (IOException) when (File.Exists(pruning)) { }
         }
-        // Every slot taken since: this note fits nowhere, as if it had come last.
+        // Every slot taken since: hand the note to the host under a free claim name, which its next pass journals as one it
+        // had taken. Only with every claim name taken too does it fit nowhere, as if it had come last.
+        for (var free = 0; free < MaxFailures; free++)
+        {
+            try { File.Move(pruning, FailureClaim(directory, free), overwrite: false); return false; }
+            catch (IOException) when (File.Exists(pruning)) { }
+        }
         File.Delete(pruning);
         return false;
     }
 
     // A test's way into the moment between finding a note expired and moving it.
     internal static Action<string>? BeforePrune;
+
+    // ...and into the moment after the move, before a fresh note taken by mistake goes back.
+    internal static Action<string>? AfterPruneMove;
 
     // A note as RecordFailure writes it, or null: anything else (another field, a repeated one, a wrong kind) is refused.
     // The host still checks both values against the journal's closed sets before keeping them.
