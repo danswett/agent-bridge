@@ -197,6 +197,75 @@ public sealed class InstallStateNamedTests : IDisposable
         Assert.Equal([Full(V1)], InstallStateFile.NamedFolders(root));
     }
 
+    // Process: on Windows the folder is made case-sensitive with fsutil.exe (quality/catalog.yml, test categories).
+    [Fact, Trait("Category", "Process")]
+    public void A_file_that_differs_from_a_verified_one_only_by_case_is_judged_by_its_own_bytes()
+    {
+        // A folder that tells case apart: always so on Linux, and on Windows by NTFS's per-folder case sensitivity.
+        // A setup that cannot make one fails here, never passes without the security assertions below.
+        var folder = Directory.CreateDirectory(Full(V1)).FullName;
+        if (OperatingSystem.IsWindows())
+        {
+            using var made = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("fsutil.exe", $"file setCaseSensitiveInfo \"{folder}\" enable")
+                { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true })!;
+            var said = made.StandardOutput.ReadToEnd() + made.StandardError.ReadToEnd();
+            made.WaitForExit();
+            Assert.True(made.ExitCode == 0, $"fsutil could not make {folder} case-sensitive (exit {made.ExitCode}): {said.Trim()}");
+        }
+        var ours = Program(folder);
+        var planted = Path.Combine(folder, "agentbridge.exe");
+        File.WriteAllText(planted, "PROGRAM");
+        Assert.True(File.ReadAllText(ours) == "program", $"{folder} does not tell case apart, so the planted file replaced the genuine one");
+        Record(V1);
+
+        Assert.True(InstallStateFile.InNamedFolder(root, ours, out var why), why);
+        // Same length, a name the kept verification lists in another case: the planted file's own bytes are hashed, not the genuine file's.
+        Assert.False(InstallStateFile.InNamedFolder(root, planted, out why));
+        // Where names are told apart by case (Linux), the planted name is simply not listed; elsewhere it is, and its bytes differ.
+        Assert.Contains(OperatingSystem.IsLinux() ? "agentbridge.exe is not a file of the verified folder" : "not the file that was verified", why);
+    }
+
+    // #8563 review: where an open image is must be asked of the open file, so a name swapped after the open cannot
+    // point the place at one file while the bytes hashed are another's.
+    [Fact]
+    public void The_place_of_an_open_image_is_where_that_file_is_even_after_its_name_is_reused()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "moved")).FullName;
+        var first = Path.Combine(folder, "first.exe");
+        var moved = Path.Combine(folder, "moved.exe");
+        File.WriteAllText(first, "program");
+        using var open = new FileStream(first, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        File.Move(first, moved);
+        File.WriteAllText(first, "decoy");
+
+        var place = InstallStateFile.Final(open);
+
+        Assert.NotNull(place);
+        Assert.EndsWith(Path.DirectorySeparatorChar + "moved.exe", place);
+    }
+
+    [Fact]
+    public async Task A_fifo_is_refused_without_waiting_for_a_writer()
+    {
+        // Windows has no FIFO in its file system; elsewhere, opening one for reading used to wait for a writer forever.
+        if (OperatingSystem.IsWindows()) { return; }
+        Program(Full(V1));
+        Record(V1);
+        var outside = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "outside")).FullName, "fifo");
+        var inside = Path.Combine(Full(V1), "fifo");
+        foreach (var fifo in new[] { outside, inside })
+        {
+            Assert.Equal(0, mkfifo(fifo, 0x180));
+            string? why = null;
+            var judged = Task.Run(() => InstallStateFile.InNamedFolder(root, fifo, out why));
+            Assert.True(await Task.WhenAny(judged, Task.Delay(TimeSpan.FromSeconds(10))) == judged, $"{fifo} hung waiting for a writer");
+            Assert.False(await judged, why);
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
+    static extern int mkfifo(string path, uint mode);
+
     [Fact]
     public void Links_are_followed_to_where_the_image_finally_is()
     {
@@ -276,17 +345,22 @@ public sealed class InstallStateNamedTests : IDisposable
         var ours = Program(Full(V1));
         Record(V1);
         var other = Path.Combine(Full(V1), "agentbridge.exe");
+        bool Kept(string path, string name, out string? why)
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            return KeptVerification.Matches(root, V1, name, file, out why);
+        }
         if (File.Exists(other))
         {
             // Case-insensitive: one file, by either name.
-            Assert.True(KeptVerification.Matches(root, V1, "agentbridge.exe", out var why), why);
+            Assert.True(Kept(other, "agentbridge.exe", out var why), why);
             return;
         }
         // Case-sensitive: a second file of the same length beside the verified one is not it.
         File.WriteAllText(other, "PROGRAM");
         Assert.True(InstallStateFile.InNamedFolder(root, ours, out var said), said);
         Assert.False(InstallStateFile.InNamedFolder(root, other, out said));
-        Assert.False(KeptVerification.Matches(root, V1, "agentbridge.exe", out _));
-        Assert.False(KeptVerification.Matches(root, V1, "x\\AgentBridge.exe", out _));
+        Assert.False(Kept(other, "agentbridge.exe", out _));
+        Assert.False(Kept(Path.Combine(Full(V1), "AgentBridge.exe"), "x\\AgentBridge.exe", out _));
     }
 }
