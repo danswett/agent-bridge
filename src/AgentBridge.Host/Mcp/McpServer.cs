@@ -222,34 +222,39 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
 
     async Task<JsonObject> CallAsync(JsonObject? parameters, CancellationToken ct)
     {
-        var reached = new StrongBox<IMcpConnection?>();
+        var reached = new Reached();
         var result = await ToolAsync(parameters, reached, ct);
-        if (reached.Value is { } conn && await NudgeAsync(conn, ct) is { } nudge) { (result["content"] as JsonArray)?.Add(new JsonObject { ["type"] = "text", ["text"] = nudge }); }
+        var nudge = reached.Asked ? reached.Nudge : reached.Conn is { } conn ? await NudgeAsync(conn, ct) : null;
+        if (nudge is not null) { (result["content"] as JsonArray)?.Add(new JsonObject { ["type"] = "text", ["text"] = nudge }); }
         return result;
     }
 
+    // The connection a tool reached, and the nudge if read_inbox already asked for it before taking its session's ingest-log lock.
+    sealed class Reached { public IMcpConnection? Conn; public bool Asked; public string? Nudge; }
+
     // FABLE-TURNS-REVIEW step 5, interim until the keeper can steer: a headless session's urgent mail is held by its keeper behind the open
-    // turn, where read_inbox cannot reach it, so every tool result tells the agent it is waiting and that ending the turn delivers it. Added as
-    // a second content item (read_inbox's ingest log owns the first); asked only of a host that offers inbox.waiting, and silent on any failure.
+    // turn, where read_inbox cannot reach it, so every tool result tells the agent it is waiting and that ending the turn lets it through.
+    // Added as a second content item (read_inbox's ingest log owns the first); asked only of a host that offers inbox.waiting, and silent on
+    // any failure. NudgeTimeout bounds the whole ask, send included, not just the wait for the reply.
     static async Task<string?> NudgeAsync(IMcpConnection conn, CancellationToken ct)
     {
         if (conn.Principal is null || !conn.Has(KeeperTurnReport.WaitingOp)) { return null; }
         try
         {
-            var waiting = await conn.CallAsync(KeeperTurnReport.WaitingOp, new { }, NudgeTimeout, ct);
+            var waiting = await conn.CallAsync(KeeperTurnReport.WaitingOp, new { }, NudgeTimeout, ct).WaitAsync(NudgeTimeout, ct);
             var urgent = waiting.TryGetProperty("urgent", out var u) && u.TryGetInt32(out var n) ? n : 0;
             if (urgent <= 0) { return null; }
             var minutes = waiting.TryGetProperty("minutes", out var m) && m.TryGetInt32(out var mm) ? mm : 0;
             var one = urgent == 1;
             return $"{Product.Name}: {urgent} urgent message{(one ? " is" : "s are")} held for you behind your open turn (running {minutes} min). "
-                + $"read_inbox cannot show {(one ? "it; it arrives" : "them; they arrive")} as your next prompt when this turn ends. Finish or stop any background agents you no longer need, and end the turn.";
+                + $"read_inbox cannot show {(one ? "it" : "them")}; ending this turn lets the keeper deliver {(one ? "it" : "them")}. Finish or stop any background agents you no longer need, and end the turn.";
         }
         catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { return null; }
     }
 
     static readonly TimeSpan NudgeTimeout = TimeSpan.FromSeconds(2);
 
-    async Task<JsonObject> ToolAsync(JsonObject? parameters, StrongBox<IMcpConnection?> reached, CancellationToken ct)
+    async Task<JsonObject> ToolAsync(JsonObject? parameters, Reached reached, CancellationToken ct)
     {
         try
         {
@@ -262,10 +267,12 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             var role = name == "launch_agent_session" ? Role(a) : null;
             if (await Connect() is not { } conn) { throw new McpToolException($"{Product.Name} is not running on this machine.", McpFailure.Unavailable); }
             if (!Allowed(conn, tool)) { throw new McpToolException($"{name} is not available on this connection.", McpFailure.Refused); }
-            reached.Value = conn;
+            reached.Conn = conn;
             if (name == "read_inbox")
             {
                 var session = McpInbox.SessionOf(conn.Principal)!;
+                // Asked before the lock below, so a slow or stalled host never holds the session's other readers for its nudge.
+                (reached.Nudge, reached.Asked) = (await NudgeAsync(conn, ct), true);
                 // Held from before the page is requested until its commit, so reads of one session fetch, show and commit in turn.
                 var log = ingest is null || a["page"] is JsonValue ? null : OpenLog(ingest, session);
                 try
