@@ -63,9 +63,12 @@ public static class FleetEndCommands
         var stage = "arguments";
         var sent = false;
         var json = args.Contains("--json") || !args.Any(a => a is "--session-id" or "--session-ids-file");
+        // #9072: --help (or -h) right after the command prints the usage, exits 0 and sends nothing.
+        if (args.Count > 2 && args[2] is "--help" or "-h") { output.WriteLine(Usage); return 0; }
         try
         {
             var (input, profile, sessions) = Parse(args);
+            json |= sessions is null; // a --force single --session-id prints as --session does
             view = view with { Request = input.Request, Grant = input.Grant, Target = input.Target ?? "local" };
             if (string.IsNullOrWhiteSpace(token)) { view = view with { Reason = "person-required" }; exit = 4; }
             else
@@ -94,6 +97,7 @@ public static class FleetEndCommands
             or HostErrorException or TimeoutException or System.Security.Cryptography.CryptographicException or ArgumentException or NotSupportedException)
         {
             error.WriteLine($"fleet end: stage={stage} error={e.GetType().Name}");
+            if (e is FleetLaunchCommands.ArgumentRefused) { error.WriteLine("fleet end: " + e.Message); }
             if (stage != "complete")
             {
                 var invalid = stage == "arguments" && e is JsonException or FleetLaunchDenied or IOException
@@ -145,10 +149,14 @@ public static class FleetEndCommands
         { return new(Problem: "unavailable"); }
     }
 
+    internal const string Usage = "usage: fleet end [--grant <uuid>] --request <uuid> (--session <session id> [--force] | --session-id <id>... | --session-ids-file <path>)"
+        + " [--target <node id>] [--profile <name>] [--chief-override] [--json]";
+
+    // #9072: each refusal before a send names its argument on stderr, as fleet launch does; the reason stays bad-argument (exit 2).
     static (FleetStopInput Input, string Profile, IReadOnlyList<string>? Sessions) Parse(IReadOnlyList<string> args)
     {
-        void Invalid() => throw new FleetLaunchDenied("bad-argument");
-        if (args.Count < 2 || args[0] != "fleet" || args[1] != "end") { Invalid(); }
+        static void Refuse(string why) => throw new FleetLaunchCommands.ArgumentRefused(why);
+        if (args.Count < 2 || args[0] != "fleet" || args[1] != "end") { throw new FleetLaunchDenied("bad-argument"); }
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var values = new Dictionary<string, string>();
         var sessions = new List<string>();
@@ -156,47 +164,86 @@ public static class FleetEndCommands
         for (var i = 2; i < args.Count; i++)
         {
             var flag = args[i];
-            if (!seen.Add(flag) && flag != "--session-id") { Invalid(); }
+            if (flag is not ("--json" or "--chief-override" or "--force" or "--profile" or "--session-id" or "--request" or "--grant"
+                or "--session" or "--target" or "--session-ids-file"))
+            { Refuse($"unknown argument {flag}"); }
+            if (!seen.Add(flag) && flag != "--session-id") { Refuse($"{flag} is given twice"); }
             if (flag is "--json" or "--chief-override" or "--force") { continue; }
-            if (i + 1 >= args.Count) { Invalid(); }
+            if (i + 1 >= args.Count) { Refuse($"{flag} needs a value"); }
             var value = args[++i];
             if (flag == "--profile") { profile = value; }
-            else if (flag == "--session-id") { sessions.Add(value); if (sessions.Count > AgentBridge.Protocol.FleetEndBatch.MaxSessions) { Invalid(); } }
-            else if (flag is "--request" or "--grant" or "--session" or "--target" or "--session-ids-file") { values[flag[2..]] = value; }
-            else { Invalid(); }
+            else if (flag == "--session-id")
+            {
+                sessions.Add(value);
+                if (sessions.Count > AgentBridge.Protocol.FleetEndBatch.MaxSessions) { Refuse($"more than {AgentBridge.Protocol.FleetEndBatch.MaxSessions} --session-id"); }
+            }
+            else { values[flag[2..]] = value; }
         }
         values.TryGetValue("request", out var request);
         // Phase 1 is grantless (#6381, owner Dec 13): no --grant is the all-zero grant, an end by the host's own launch record.
         var grant = values.GetValueOrDefault("grant", Guid.Empty.ToString("D"));
         values.TryGetValue("session", out var session);
         values.TryGetValue("target", out var target);
+        // #9072: --force with exactly one --session-id is that one session's single end, the same as --session.
+        if (seen.Contains("--force") && sessions.Count == 1 && session is null && !seen.Contains("--session-ids-file"))
+        { session = sessions[0]; sessions.Clear(); seen.Remove("--session-id"); }
         var batch = seen.Contains("--session-id") || seen.Contains("--session-ids-file");
-        if (batch && session is not null || seen.Contains("--session-id") && seen.Contains("--session-ids-file")) { Invalid(); }
+        if (batch && session is not null) { Refuse("--session cannot be combined with --session-id or --session-ids-file"); }
+        if (seen.Contains("--session-id") && seen.Contains("--session-ids-file")) { Refuse("--session-id cannot be combined with --session-ids-file"); }
         if (values.TryGetValue("session-ids-file", out var file))
         {
-            if (string.IsNullOrWhiteSpace(file) || new FileInfo(file).Length > 16384) { Invalid(); }
-            using var reader = File.OpenText(file);
-            // Bound the actual read too: the file may grow after the metadata check.
-            var text = new char[16385];
-            var count = reader.ReadBlock(text, 0, text.Length);
-            if (count > 16384) { Invalid(); }
-            using var lines = new StringReader(new string(text, 0, count));
+            if (string.IsNullOrWhiteSpace(file)) { Refuse("--session-ids-file must name a file of at most 16384 bytes"); }
+            string? content = null;
+            try
+            {
+                if (new FileInfo(file).Length <= 16384)
+                {
+                    using var reader = File.OpenText(file);
+                    // Bound the actual read too: the file may grow after the metadata check.
+                    var text = new char[16385];
+                    var count = reader.ReadBlock(text, 0, text.Length);
+                    if (count <= 16384) { content = new string(text, 0, count); }
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or System.Security.SecurityException
+                or ArgumentException and not FleetLaunchCommands.ArgumentRefused)
+            {
+                // The path is the caller's, so it is never echoed back.
+                Refuse("--session-ids-file could not be read");
+            }
+            if (content is null) { Refuse("--session-ids-file must name a file of at most 16384 bytes"); }
+            using var lines = new StringReader(content!);
             while (lines.ReadLine() is { } line) { sessions.Add(line); }
         }
-        IReadOnlyList<string>? targets = batch ? AgentBridge.Protocol.FleetEndBatchRequest.Create(sessions).Sessions : null;
-        if (!Identity.IsValidProfile(profile) || !Guid.TryParseExact(request, "D", out var requestId) || requestId == Guid.Empty
-            || !Guid.TryParseExact(grant, "D", out var grantId)
-            // The Chief's standing override (#6860) is only for the end by the host's launch record; the host decides who is the Chief.
-            || seen.Contains("--chief-override") && grantId != Guid.Empty
-            // --force (owner, Dec 15) ends a working session too, by the record only; one session at a time.
-            || seen.Contains("--force") && (grantId != Guid.Empty || batch)
-            // The all-zero grant ends by the host's launch record, which names exact canonical ids only (host-launch.md, Stopping).
-            || grantId == Guid.Empty && !(batch ? targets!.All(FleetSessionId.IsCanonical) : FleetSessionId.IsCanonical(session))
-            || !batch && !(FleetSessionId.IsCanonical(session) || session is { Length: 16 } && session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
-            || target is not null && !(target.Length == 32 && target.All(char.IsAsciiHexDigit)
+        IReadOnlyList<string>? targets = null;
+        if (batch)
+        {
+            try { targets = AgentBridge.Protocol.FleetEndBatchRequest.Create(sessions).Sessions; }
+            catch (System.Text.Json.JsonException e) when (e.Message.StartsWith("batch end", StringComparison.Ordinal))
+            {
+                // Name the flag the caller used, not the wire request's "batch end".
+                Refuse((file is null ? "--session-id" : "--session-ids-file") + e.Message["batch end".Length..]);
+            }
+        }
+        if (!Identity.IsValidProfile(profile)) { Refuse("--profile is not a valid profile name"); }
+        if (request is null) { Refuse("missing --request"); }
+        if (!Guid.TryParseExact(request, "D", out var requestId) || requestId == Guid.Empty) { Refuse("--request must be a non-zero uuid"); }
+        if (!Guid.TryParseExact(grant, "D", out var grantId)) { Refuse("--grant must be a uuid"); }
+        // The Chief's standing override (#6860) is only for the end by the host's launch record; the host decides who is the Chief.
+        if (seen.Contains("--chief-override") && grantId != Guid.Empty) { Refuse("--chief-override takes no --grant"); }
+        // --force (owner, Dec 15) ends a working session too, by the record only; one session at a time.
+        if (seen.Contains("--force") && grantId != Guid.Empty) { Refuse("--force takes no --grant"); }
+        if (seen.Contains("--force") && batch) { Refuse("--force ends one session: use --session, or a single --session-id"); }
+        if (!batch && session is null) { Refuse("missing --session (or --session-id / --session-ids-file)"); }
+        // The all-zero grant ends by the host's launch record, which names exact canonical ids only (host-launch.md, Stopping).
+        if (grantId == Guid.Empty && !(batch ? targets!.All(FleetSessionId.IsCanonical) : FleetSessionId.IsCanonical(session)))
+        { Refuse((batch ? "--session-id" : "--session") + " needs the canonical (full) session id without --grant, not a 16-hex id"); }
+        if (!batch && !(FleetSessionId.IsCanonical(session) || session is { Length: 16 } && session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
+        { Refuse("--session must be a canonical session id or a 16-hex id"); }
+        if (target is not null && !(target.Length == 32 && target.All(char.IsAsciiHexDigit)
                 || target.Length == 29 && target.StartsWith("agent_bridge_", StringComparison.Ordinal)
                     && target[13..].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
-        { throw new FleetLaunchDenied("bad-argument"); }
+        { Refuse("--target must be a 32-hex device id or an agent_bridge_<16 hex> node id"); }
         return (new FleetStopInput(1, requestId, grantId, targets?[0] ?? session!, target, seen.Contains("--chief-override") ? true : null,
             seen.Contains("--force") ? true : null), profile, targets);
     }
