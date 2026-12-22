@@ -148,7 +148,11 @@ public static class McpTools
         var outcome = (string?)receipt?["outcome"];
         var answer = new JsonObject { ["id"] = id, ["request"] = request, ["outcome"] = outcome == "unconfirmed" ? "unknown" : outcome };
         if (machine is not null) { answer["machine"] = machine; }
-        if (receipt?["reason"] is JsonValue r && r.TryGetValue<string>(out var reason) && reason.Length > 0) { answer["reason"] = reason; }
+        if (receipt?["reason"] is JsonValue r && r.TryGetValue<string>(out var reason) && reason.Length > 0)
+        {
+            answer["reason"] = reason;
+            if (FleetEndCommands.Hint(reason) is { } next) { answer["next"] = next; }
+        }
         return answer;
     }
 
@@ -278,7 +282,7 @@ public static class McpTools
 
         async Task<JsonElement> CallAsync(string op, object? data)
         {
-            try { return await host.CallAsync(op, data, SendTimeout, ct); }
+            try { return await host.CallAsync(op, data, op == LiteAgentSend.Op && attachments is not null ? SendCommands.AttachTimeout : SendTimeout, ct); }
             // McpHost wraps wire refusals; restore their type for the shared fleet.find retry and fresh-target fences.
             catch (McpToolException e) when (e.Kind == McpFailure.Refused) { throw new AgentBridge.Local.HostErrorException(e.Message); }
         }
