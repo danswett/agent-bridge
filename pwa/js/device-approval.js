@@ -14,6 +14,20 @@ export const rosterModeSource = (connection) => ({ get mode() { return connectio
 // what it always said for the rest. Nothing the relay sent is shown.
 export const signedOutText = (closed) => (closed?.code === 4030 ? EnrollmentTexts.REMOVED : 'The relay no longer accepts this sign-in. Sign in again.');
 
+// The connection pill while it reconnects: the device-limit refusal (close 4029) in its fixed words, so a refused device is not left
+// reading a bare reconnect; anything else, including any other detail, is the plain word. Only the exact fixed text is matched, so nothing
+// the relay sent can reach the pill.
+export const reconnectingPillText = (detail) => (detail === EnrollmentTexts.TOO_MANY_DEVICES ? EnrollmentTexts.TOO_MANY_DEVICES : 'Reconnecting…');
+
+// The sessions page's connection strip, or '' for none. Away from a return's grace and not connected: a device-limit refusal shows always,
+// even before the first connection or with no machine chosen, since it is why nothing ever loads; a plain reconnect shows only once this
+// page has been connected and a machine is chosen, as before.
+export const connectionStripText = ({ away, ready, wasReady, selected, detail }) => {
+  if (!away || ready) { return ''; }
+  if (detail === EnrollmentTexts.TOO_MANY_DEVICES) { return EnrollmentTexts.TOO_MANY_DEVICES; }
+  return wasReady && selected ? 'Reconnecting to the relay…' : '';
+};
+
 export const openDeviceApproval = (source, make) => (rosterModeVisible(source?.mode) ? make() : null);
 
 // What proves a person is present at this device (section 4.6): kind is 'key', 'webauthn' or 'none'. The PWA has none yet (the passkey

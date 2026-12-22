@@ -31,7 +31,7 @@ import { loadIdentity, keepStorage, deviceName, kvGet, kvPut, kvDelete } from '.
 import { accountStore, startDeviceFlow } from './signin.js';
 import { sentImages } from './sent-images.js';
 import { BridgeConnection } from './connection.js';
-import { signedOutText } from './device-approval.js';
+import { reconnectingPillText, signedOutText } from './device-approval.js';
 import { ALL, HostSession } from './host-session.js';
 import { ReturnGrace } from './return-grace.js';
 import { Reading } from './reading.js';
@@ -1079,7 +1079,7 @@ function begin(account) {
       case 'connected': page.refresh(); return setPill('Connected', 'ok');
       // A shown link still waiting to focus an answer is given up when the relay drops: the
       // machine's list will be another by the time it is back.
-      case 'reconnecting': if (linked?.shown) { setLinked(null); } page.refresh(); return setPill('Reconnecting…', 'warn');
+      case 'reconnecting': if (linked?.shown) { setLinked(null); } page.refresh(); return setPill(reconnectingPillText(detail), 'warn');
       case 'replaced': if (linked?.shown) { setLinked(null); } return setPill('Paused', 'warn');
       // Out of sight (connection.js): nobody reads the pill, and coming back connects at once.
       case 'resting': return undefined;

@@ -46,6 +46,7 @@ import { phoneMedia } from '../phone-viewport.js';
 import { INBOX } from '../inbox.js';
 import { glyph } from './glyph.js';
 import { whileVisible } from './ticker.js';
+import { connectionStripText } from '../device-approval.js';
 
 // Needs you's answers (Approve once, Deny, Resend) wait as a question's do (ui.md §5.3): any
 // change to the lane can put Approve once under a pointer aimed at something else (an entry
@@ -985,15 +986,16 @@ export class SessionsPage {
     }
     const slot = this.$('return-slot');
     if (slot.textContent !== text) { slot.textContent = text; }
-    const strip = away && !connection.ready && this.#wasReady && !!hosts.selection;
+    const stripText = connectionStripText({ away, ready: connection.ready, wasReady: this.#wasReady, selected: !!hosts.selection, detail: connection.detail });
+    const strip = !!stripText;
     const stripEl = this.$('connection-strip');
+    if (stripEl.textContent !== stripText) { stripEl.textContent = stripText; }
     if (stripEl.hidden === strip) {
       const head = stripEl.closest('.sessions-head');
       const active = head.ownerDocument.activeElement;
       // The head's controls are hidden under the strip: focus on one goes to the strip, not the page.
       const moveFocus = strip && !!active && head.contains(active);
       stripEl.hidden = !strip;
-      stripEl.textContent = strip ? 'Reconnecting to the relay…' : '';
       stripEl.closest('.sessions-head').dataset.strip = strip ? 'true' : 'false';
       if (moveFocus) { stripEl.tabIndex = -1; stripEl.focus(); }
     }
