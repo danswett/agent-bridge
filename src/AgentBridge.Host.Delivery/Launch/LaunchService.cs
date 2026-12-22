@@ -1579,7 +1579,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (provenance.UnfinishedAgentOrigin(s.Key) is not { } agent) { return null; }
         // #8257 review: the launch switches a new headless launch is held to.
         if (!Config.Enabled) { return KillSwitchCode; }
+        if (probe.Active() is not null) { return "agent-ha-bridge"; }
         if (options.HeadlessOn?.Invoke() == false) { return "headless-unavailable"; }
+        // An agent's or a fleet worker's launch is admitted only while agents.enabled and agents.launch.enabled are on (AgentLaunchGate).
+        if (agent && options.AgentLaunchOn?.Invoke() == false) { return KillSwitchCode; }
         if (ReplyPathNotReady() is not null) { return "reply-path-not-ready"; }
         if (Approved(s.Directory) is not { } workspace || InIsolatedRoot(s.Directory)) { return "workspace"; }
         return agent && (options.AgentExcludedWorkspace?.Invoke(workspace.Label) == true || InExcluded(s.Directory)
