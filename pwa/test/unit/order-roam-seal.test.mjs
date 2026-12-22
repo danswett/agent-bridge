@@ -368,6 +368,32 @@ test('a later stop also keeps a key whose first create could not be reconciled (
   assert.equal(await a.kept.get(), null, 'once a start recovers it, a stop forgets the key again');
 });
 
+// #8193 review (r5021617696): another tab or a reload shares only the stores, not this module's memory.
+test('a stop from a fresh context also keeps a key whose first create could not be reconciled (#8193 review)', async () => {
+  const fresh = await import('../../js/order-roam.js?fresh-context');
+  const records = relayRecords(), a = await device(records), published = gate(), put = records.put, get = records.get;
+  let down = false;
+  records.put = async (...args) => {
+    if (args[0] !== 'manifest') { return down ? { error: 'transport' } : put(...args); }
+    published.reached(); await published.held;
+    await put(...args);
+    down = true;
+    throw new Error('reply lost');
+  };
+  records.get = async (...args) => (down ? { error: 'transport', version: 0, body: null } : get(...args));
+  const starting = a.start();
+  await published.arrived;
+  const first = stopOrderRoam(a);
+  published.open();
+  await Promise.allSettled([starting, first]);
+  await assert.rejects(fresh.stopOrderRoam(a), { code: 'kept' }, 'a stop elsewhere still keeps the key');
+  assert.notEqual(await a.kept.get(), null, 'the only copy of a possibly committed key stays');
+  records.put = put; records.get = get;
+  assert.equal((await a.start()).state, 'ready');
+  await fresh.stopOrderRoam(a);
+  assert.equal(await a.kept.get(), null, 'once a start recovers it, a stop elsewhere forgets the key again');
+});
+
 test('a same-window stop that completes while start reads its last stop mark leaves no ready engine (#8193 review)', async () => {
   const counting = await device(relayRecords());
   let reads = 0;
