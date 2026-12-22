@@ -34,8 +34,8 @@ public sealed class ObserverRecoveryTests : IDisposable
 
     UpdateReconciler.RecoveryActions Actions => new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
         (pid, _) => { acts.Add($"end {pid}"); if (ends) { table.Remove(pid); aliasUp = aliasUp && pid != 1; } return ends; }, starts.Add,
-        (pid, _) => table.ContainsKey(pid) || (pid == 1 && aliasUp)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
-    bool aliasUp = true;
+        (pid, _) => table.ContainsKey(pid) || (pid == 1 && aliasUp)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T), RollbackAnswers = _ => answers }.Actions;
+    bool aliasUp = true, answers = true;
 
     [Fact]
     public void The_failed_pair_is_ended_root_alias_and_launcher_first_and_proven_gone()
@@ -458,6 +458,96 @@ public sealed class ObserverRecoveryTests : IDisposable
 
         Assert.True(Actions.StopFailedPair(Record));
         Assert.Equal(["end 1", "end 301", "end 300"], acts);
+    }
+
+    // U5 rollback health: the previous pair running is not enough; its host must answer on the profile's pipe before the step
+    // is done (otherwise recovery retries until its deadline, then ends in terminal failed recovery).
+    [Fact]
+    public void The_previous_pair_counts_as_started_only_once_its_host_answers()
+    {
+        Pair(100, 101, "current");
+        answers = false;
+        var actions = Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Empty(starts);
+        answers = true;
+        Assert.True(actions.StartPreviousPair(Record));
+    }
+
+    // This machine's probe: a host that answers (a refusal is an answer too) passes; none on the pipe does not.
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData("answers", true)]
+    [InlineData("refuses", true)]
+    [InlineData("none", false)]
+    public async Task The_rollback_probe_asks_the_profiles_pipe(string host, bool answers)
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(profile, "pipe")).FullName;
+        await using var server = host == "none" ? null : LocalServer.Start(LocalEndpoint.For(folder), (_, op, _) =>
+            host == "refuses" ? throw new InvalidOperationException("refused") : Task.FromResult<object?>(new { ok = op }), _ => { });
+
+        Assert.Equal(answers, await Task.Run(() => ObserverRecovery.PipeAnswers(folder, TimeSpan.FromSeconds(3))(TimeSpan.FromMinutes(1))));
+    }
+
+    // The window is the caller's: once it stops waiting the probe's token is already cancelled, however late the probe began.
+    [Fact]
+    public async Task A_rollback_probe_is_cancelled_when_its_caller_stops_waiting()
+    {
+        var seen = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.False(ObserverRecovery.Bounded(TimeSpan.FromMilliseconds(50), async token =>
+        {
+            seen.TrySetResult(token);
+            await Task.Delay(Timeout.Infinite, token);
+            return true;
+        }));
+        // The caller cancelled it before returning: no window started inside the probe keeps it alive.
+        var token = await seen.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(token.IsCancellationRequested);
+        Assert.False(ObserverRecovery.Bounded(TimeSpan.FromSeconds(5), _ => Task.FromResult(false)));
+        Assert.True(ObserverRecovery.Bounded(TimeSpan.FromSeconds(5), _ => Task.FromResult(true)));
+    }
+
+    [Fact]
+    public void The_observer_probes_its_profiles_pipe_for_rollback_health()
+    {
+        var repo = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(repo.FullName, "AgentBridge.slnx"))) { repo = repo.Parent ?? throw new IOException("repository root not found"); }
+
+        Assert.Contains("RollbackAnswers = ObserverRecovery.PipeAnswers(profileFolder, TimeSpan.FromSeconds(3))",
+            File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.HostLauncher", "ObserverMode.cs")));
+    }
+
+    // The probe never waits past the deadline: asked with what is left of it (and nothing once it has passed).
+    [Fact]
+    public void The_rollback_probe_is_bounded_by_the_deadline()
+    {
+        Pair(100, 101, "current");
+        TimeSpan? asked = null;
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T.AddSeconds(59.5));
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (_, _) => true, starts.Add) { Time = time, RollbackAnswers = left => { asked = left; return false; } }.Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Equal(TimeSpan.FromSeconds(0.5), asked);
+        var folder = Directory.CreateDirectory(Path.Combine(profile, "silent")).FullName;
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Assert.False(ObserverRecovery.PipeAnswers(folder, TimeSpan.FromSeconds(3))(TimeSpan.FromMilliseconds(200)));
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(2));
+        Assert.False(ObserverRecovery.PipeAnswers(folder, TimeSpan.FromSeconds(3))(TimeSpan.Zero));
+    }
+
+    // A recovery's own reserve bounds the probe, not the update's original deadline.
+    [Fact]
+    public void The_rollback_probe_is_bounded_by_the_recovery_deadline()
+    {
+        Pair(100, 101, "current");
+        TimeSpan? asked = null;
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (_, _) => true, starts.Add) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T), RollbackAnswers = left => { asked = left; return true; } }.Actions;
+
+        Assert.True(actions.StartPreviousPair(Record with { RecoveryDeadline = T.AddSeconds(10) }));
+        Assert.Equal(TimeSpan.FromSeconds(10), asked);
     }
 
     // The real end: only the exact process (pid and start) is ended; another start under the pid is left alone.
