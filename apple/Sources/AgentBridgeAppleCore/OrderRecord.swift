@@ -12,7 +12,7 @@ struct OrderRecordError: Error, Equatable {
 
 /// The order record plaintext (order-records.md) as OrderRecord.cs, and its merge as OrderMerge.cs.
 enum OrderRecord {
-    /// OrderTransport.Id on Windows and the PWA's; the spec's table says `yours`.
+    /// OrderTransport.Id on Windows and the PWA's, and the spec's table (order-records.md §1).
     static let id = "p1"
     static let maxPlaintextBytes = RecordSeal.maximumSize - RecordSeal.overhead
     private static var maps: [(String, WritableKeyPath<OrderState, [String: GroupRegister]>)] {
@@ -202,7 +202,7 @@ enum OrderRecord {
 }
 
 /// JSON as OrderRecord.cs reads it, keeping object members in order.
-enum JSONNode {
+enum JSONNode: Sendable {
     case object([(String, JSONNode)]), array([JSONNode]), string(String), number(Double), bool(Bool), null
     var pairs: [(String, JSONNode)]? { if case let .object(pairs) = self { pairs } else { nil } }
     var text: String? { if case let .string(text) = self { text } else { nil } }
