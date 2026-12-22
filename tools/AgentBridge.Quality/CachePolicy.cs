@@ -41,7 +41,7 @@ static partial class CachePolicy
     // ci.yml plan and gate (quality-gate, app-gate) changes must deliberately re-review this no-build-server contract before updating a fingerprint.
     static readonly HashSet<string> PlanningScripts = [
         "FEB16E24B6125FB814C793300F18C49D237947727DEEFE1059D5F0E920334632", // Git's bash (a release dispatch on ab-ci-release, a pull request on ab-ci-pr-light)
-        "18F03F9A46C183468B2EAA98605DFFFAC629A7DC50B2C59B566B097612EC7303", // Manual admission (bash; gh reads only, the train commit's compares included)
+        "D14F749B3E100EBD07278D34773C70F2F51F076F5BA6F962E911E4C756517141", // Manual admission (bash; gh reads only, the train commit's compares included)
         "6425924A4A446D86B183F99EE9811BDA9A06ACA7B96D2A8C34563E19D2742035", // One release at a time: a waited dispatch that is already out (gh reads only)
         "35EE2A0922839EBE43651863B657B19F1BF5F4702393FDC8C1F9370CB3D0D423", // PR tree equality (bash)
         "04CAAA104AA3E38D1B94033C76BFF204C5E06D39EED3850B156183FF8C9F0498", // Isolation
