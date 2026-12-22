@@ -141,6 +141,14 @@ public sealed class WindowHandoverSignalsTests : IDisposable
         Assert.False(File.Exists(file));
     }
 
+    [Fact]
+    public void Each_Windows_session_has_its_own_view_file()
+    {
+        // The Local\ hand-over objects are per Windows session, so two sessions' swaps must not share one read-once file.
+        Assert.Equal(Path.Combine(folder, "default-view.2.json"), WindowView.PathFor(folder, "default", 2));
+        Assert.NotEqual(WindowView.PathFor(folder, "default", 1), WindowView.PathFor(folder, "default", 2));
+    }
+
     static bool OnAnotherThread(Func<bool> run)
     {
         var result = false;

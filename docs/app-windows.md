@@ -1290,8 +1290,11 @@ controls consume that same contract; this extraction does not disable or remove 
     A window swap (#8404) is a second way: `AgentBridge.exe --take-over --profile <profile>` starts
     beside the running window, loads hidden, claims `Local\AgentBridgeApp.<profile>.next` (one
     take-over at a time) and sets `.ready`. The old window, if nothing has quit it, saves its
-    placement and whether it was shown (`<profile>-view.json`, read once), releases the profile's
+    placement and whether it was shown (`<profile>-view.<Windows session>.json`, read once; per
+    session, as the `Local\` objects are), releases the profile's
     lock and quits; the new one takes the lock and shows as the old one was (or stays in the tray).
+    It answers `.show` (a shortcut launch) only after it has the lock, so a take-over that gives up
+    never swallows one.
     No lock within 5 s, or another take-over first, and the new one quits without saving its
     placement, leaving the old window up. Nothing starts a take-over yet (#8401).
     An Install pressed on

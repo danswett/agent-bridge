@@ -72,10 +72,14 @@ public sealed class NamedHandoverSignals(string name, Mutex main) : IHandoverSig
     }
 }
 
-// What the old window leaves the one taking over (<profile>-view.json), read once: whether it
-// was shown, so a window hidden in the tray comes back hidden. Placement has its own file.
+// What the old window leaves the one taking over (<profile>-view.<Windows session>.json), read
+// once: whether it was shown, so a window hidden in the tray comes back hidden. Placement has its
+// own file. Per Windows session, as the Local\ hand-over objects are, so two sessions' swaps never
+// read or delete each other's.
 public sealed record WindowView(bool Shown)
 {
+    public static string PathFor(string folder, string profile, int windowsSession) => Path.Combine(folder, $"{profile}-view.{windowsSession}.json");
+
     public void Save(string path) => File.WriteAllText(path, JsonSerializer.Serialize(this));
 
     public static WindowView? Take(string path)

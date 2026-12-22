@@ -389,7 +389,6 @@ public partial class App : Application
 
         // A toast click: open its session, or answer it without opening anything.
         ToastActivator.Attach((arguments, inputs) => queue.TryEnqueueGuarded(() => _ = responder.HandleAsync(arguments, inputs)));
-        showWait = ThreadPool.RegisterWaitForSingleObject(single.Show, (_, _) => queue.TryEnqueueGuarded(() => ShowWindow(null, null)), null, Timeout.Infinite, executeOnlyOnce: false);
         // Another same-account profile's update asks this app to quit (#7004): answered on the UI thread.
         if (manager.ProfileApps is not null)
         {
@@ -403,6 +402,8 @@ public partial class App : Application
             if (!TakeOver(appData)) { return; }
         }
         else if (!options.Background && !options.ToastActivated) { window.Activate(); }
+        // Only once this app owns the window: a take-over still waiting must leave .show to the old app, which may yet keep it.
+        showWait = ThreadPool.RegisterWaitForSingleObject(single.Show, (_, _) => queue.TryEnqueueGuarded(() => ShowWindow(null, null)), null, Timeout.Infinite, executeOnlyOnce: false);
         ListenForTakeOver(appData);
         // Asked for now, though it runs after the setup: a Stop pressed meanwhile cancels it (StartAsync(stopsSeen)).
         var stopsSeen = manager.Stops;
@@ -689,7 +690,11 @@ public partial class App : Application
         }, single.ReleaseMain, Quit, AppLog.Write);
     }
 
-    string ViewFile(string appData) => Path.Combine(appData, $"{options.Profile}-view.json");
+    string ViewFile(string appData)
+    {
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        return WindowView.PathFor(appData, options.Profile, self.SessionId);
+    }
 
     void Quit()
     {
