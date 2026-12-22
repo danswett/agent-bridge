@@ -82,7 +82,7 @@ public static class KeeperCommand
                 {
                     runtime = AcpRuntime.Start(info);
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
-                    var acp = new AcpClient(runtime);
+                    var acp = new AcpClient(runtime) { Trace = runtime.Trace }; // one trace: frames and stderr in the order they came
                     // Headless ask_user Q3: forms are offered, and each one opened is reported to the host (keeper.question) to be answered through the inbox.
                     var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
                     var forms = new KeeperQuestionReports(launch.RequestId, () => adapter.SessionId, adapter.RuntimeEpoch, () => link.Current, error.WriteLine, adapter: adapter);
@@ -90,7 +90,7 @@ public static class KeeperCommand
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
-                    _ = KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, linked.Token), error.WriteLine, linked.Token);
+                    _ = KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, linked.Token), error.WriteLine, linked.Token, runtime.Trace.Since);
                     _ = KeeperServe.RaiseFaultsAsync(adapter.SubscribeAsync(0, linked.Token), link.RaiseAsync, linked.Token);
                     _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token);
                     // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent. #8600:

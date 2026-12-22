@@ -128,10 +128,14 @@ public static class KeeperServe
         catch (OperationCanceledException) { }
     }
 
-    // A headless session's prompt failures in the keeper's log under fixed codes (CopilotAcpAdapter): each error answer, the fault the keeper
-    // raises, and its recovery. The words are ours; the agent's error text is never logged.
-    public static async Task LogFaultsAsync(IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> events, Action<string> log, CancellationToken ct)
+    // A headless session's prompt failures in the keeper's log under fixed codes (CopilotAcpAdapter): each error answer, an answer that could
+    // not be read or never can be (the transport closed), the fault the keeper raises, and its recovery. The words are ours; the agent's error
+    // text is never logged. FABLE-KEEPER-TURN-NEVER-ENDS item 3: after each failure line, the ACP trace's lines since the last such dump
+    // (frame shapes and the runtime's stderr, AcpTrace), so a turn that never ends shows whether the answer was an error, unreadable or absent.
+    public static async Task LogFaultsAsync(IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> events, Action<string> log, CancellationToken ct,
+        Func<long, IReadOnlyList<(long Seq, string Line)>>? trace = null)
     {
+        long dumped = 0;
         try
         {
             await foreach (var e in events.WithCancellation(ct))
@@ -140,6 +144,7 @@ public static class KeeperServe
                 {
                     "prompt-error" => "acp-prompt-error: the prompt goes again after a backoff",
                     "turn-end:error" => "acp-prompt-error: the turn ended on an error",
+                    "unknown" => "acp-prompt-unknown: no readable answer (malformed, or the transport closed)",
                     "fault:prompt-failed" => "acp-prompt-failed: prompts keep failing",
                     "fault:prompt-stalled" => "acp-prompt-stalled: a prompt has shown no progress",
                     "fault:turn-silent" => "acp-turn-silent: the turn has shown no runtime activity",
@@ -147,7 +152,10 @@ public static class KeeperServe
                     "recovered" => "acp-recovered",
                     _ => null,
                 };
-                if (code is not null) { log($"keeper: {code} ({e.TurnId ?? "-"})"); }
+                if (code is null) { continue; }
+                log($"keeper: {code} ({e.TurnId ?? "-"})");
+                if (e.Kind == "recovered" || trace is null) { continue; }
+                foreach (var (seq, line) in trace(dumped)) { log($"keeper: acp-trace: {line}"); dumped = seq; }
             }
         }
         catch (Exception) when (!ct.IsCancellationRequested) { }
