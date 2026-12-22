@@ -286,6 +286,23 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Empty(starts);
     }
 
+    // A kept record another process holds open leaves the stop pending, ending nothing: it never escapes the step.
+    [Fact]
+    public void A_kept_record_held_open_leaves_the_stop_pending()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var path = Path.Combine(root, ObserverRecovery.FailedPairFile);
+        File.WriteAllText(path, JsonSerializer.Serialize(new ObserverRecovery.FailedPair(Record.Generation, [], false)));
+        using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.False(Actions.StopFailedPair(Record));
+            Assert.Empty(acts);
+        }
+
+        Assert.True(Actions.StopFailedPair(Record));
+        Assert.Equal(["end 1", "end 301", "end 300"], acts);
+    }
+
     // A start that fails (the image gone, access refused) leaves the step pending for the next pass, never escapes it.
     [Fact]
     public void A_start_that_fails_leaves_the_step_pending()
@@ -294,6 +311,23 @@ public sealed class ObserverRecoveryTests : IDisposable
             (pid, _) => true, _ => throw new System.ComponentModel.Win32Exception(2), (pid, _) => table.ContainsKey(pid)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
 
         Assert.False(actions.StartPreviousPair(Record));
+    }
+
+    // A stop marker another process holds open (a scanner, a backup) leaves the step pending: it never escapes it.
+    [Fact]
+    public void A_stop_marker_held_open_leaves_the_start_pending()
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, LegacySwitch.MarkerText(3));
+        using (new FileStream(marker, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.False(Actions.StartPreviousPair(Record));
+            Assert.Empty(starts);
+        }
+
+        Assert.False(Actions.StartPreviousPair(Record));
+        Assert.Single(starts);
+        Assert.False(File.Exists(marker));
     }
 
     [Fact]

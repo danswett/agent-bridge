@@ -12,20 +12,21 @@ namespace AgentBridge.App.Core;
 // started. Only full image paths count, by their exact file names. Anything that cannot be read (a process of this
 // session whose image or start is unknown), or more than one pair in one folder (profiles side by side), names no pair:
 // the switch then fails safe through its health gate. Only this session's processes are looked at. No caller yet.
-public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts, Func<int, IReadOnlyList<PeerProcess>> chain)
+public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts, Func<int, IReadOnlyList<PeerProcess>> chain,
+    Func<IReadOnlyList<int>>? launchers = null)
 {
     static readonly string Launcher = OperatingSystem.IsWindows() ? "agent-bridge-hostw.exe" : "agent-bridge-hostw",
         Host = OperatingSystem.IsWindows() ? "agent-bridge-host.exe" : "agent-bridge-host";
     readonly string root = Path.GetFullPath(root);
 
-    // This session's processes: every agent-bridge-host and agent-bridge-hostw in it, and each one's ancestry (itself
-    // first) as the OS reports it.
-    public static InstallProcesses ForThisMachine(string root) => new(root, Running, ProcessChain.Of);
+    // This session's processes: every agent-bridge-host in it, every agent-bridge-hostw apart, and each one's ancestry
+    // (itself first) as the OS reports it.
+    public static InstallProcesses ForThisMachine(string root) => new(root, () => Running(Host), ProcessChain.Of, () => Running(Launcher));
 
-    static IReadOnlyList<int> Running()
+    static IReadOnlyList<int> Running(string image)
     {
         using var self = Process.GetCurrentProcess();
-        var found = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(Host)).Concat(Process.GetProcessesByName(Path.GetFileNameWithoutExtension(Launcher))).ToArray();
+        var found = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(image));
         try
         {
             var ours = new List<int>();
@@ -46,7 +47,7 @@ public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts
         var folder = Path.GetFullPath(Path.Combine(root, relativeFolder));
         UpdateTransaction.Pair? found = null;
         var doubt = false;
-        foreach (var pid in hosts())
+        foreach (var pid in All())
         {
             var ancestry = chain(pid);
             // A host whose image cannot be told might be this folder's: doubt, not a miss.
@@ -68,6 +69,9 @@ public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts
         return doubt ? null : found;
     }
 
+    // Every host and launcher of this session: what In and RootAliasMayRun look through.
+    IEnumerable<int> All() => hosts().Concat(launchers?.Invoke() ?? []);
+
     // Every launcher and serving host (one a launcher started) running from this folder (root-relative), each by pid and
     // exact start; helpers running the host's image (an agent's MCP server, a session console) are not among them. Null
     // when any process of this session might be one of them but cannot be told (its image, parent or start unknown).
@@ -75,7 +79,7 @@ public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts
     {
         var folder = Path.GetFullPath(Path.Combine(root, relativeFolder));
         var found = new List<PeerProcess>();
-        foreach (var pid in hosts())
+        foreach (var pid in All())
         {
             var ancestry = chain(pid);
             if (ancestry is not [var self, ..] || self.Id != pid || !Full(self.Image)) { return null; }
@@ -107,7 +111,7 @@ public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts
 
     // Whether the root alias (root\agent-bridge-hostw) runs, or might: a process that cannot be told counts. control names
     // the update's own processes that run the root image too (the watchdog, the observer), by pid and exact start: no alias.
-    public bool RootAliasMayRun(Func<int, long, bool>? control = null) => hosts().Any(pid =>
+    public bool RootAliasMayRun(Func<int, long, bool>? control = null) => All().Any(pid =>
         chain(pid) is not [var self, ..] || self.Id != pid || !Full(self.Image)
         || (Is(self.Image, root, Launcher) && !(self.StartedAt is { } started && control?.Invoke(self.Id, started.UtcTicks) == true)));
 
