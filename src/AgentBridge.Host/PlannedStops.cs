@@ -13,6 +13,9 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
     public Action? StopHeld { get; set; }
     public Action? StopAborted { get; set; }
 
+    // How long an update's stop waits for the fence; tests shorten it.
+    internal TimeSpan UpdateFence { get; init; } = Local.HostStopRequest.ReplacementFence;
+
     // A hook that fails never refuses or delays the stop; the pump is also disposed when the host exits.
     void BeginPumpStop()
     {
@@ -77,15 +80,16 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
                 BeginPumpStop();
                 return new StopLease(this, lease);
             }
-            log("the host was not stopped: a delivery or typing is still in progress");
-            GiveBackThenRelease(giveBack);
-            return null;
         }
         catch
         {
             GiveBackThenRelease(giveBack);
             throw;
         }
+        // Outside the try (#8979 review): a give-back that throws here must not give back and let go a second time.
+        log("the host was not stopped: a delivery or typing is still in progress");
+        GiveBackThenRelease(giveBack);
+        return null;
     }
 
     // An update's stop (#8864): a person's press first holds the headless sessions as their turns end (holdTurns, throwing past its bound),
@@ -100,7 +104,7 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         catch { Release(); throw; }
         // The holds are given back on every path before the stop is (#8974), so no restart or other stop takes the host meanwhile;
         // a no-op once the suspension has taken them (TurnHold.Take).
-        var fence = await FenceAsync(interrupt, Local.HostStopRequest.ReplacementFence, cancellation, taken);
+        var fence = await FenceAsync(interrupt, UpdateFence, cancellation, taken);
         if (fence is null) { return null; }
         // #8979 review: a hold or suspension whose disposal throws still lets the fence (and the suspension) go, then rethrows.
         void Close() { try { taken?.Dispose(); } finally { fence.Dispose(); } }

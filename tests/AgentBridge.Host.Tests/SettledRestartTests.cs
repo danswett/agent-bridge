@@ -354,6 +354,25 @@ public sealed class SettledRestartTests
         await Reopened();
     }
 
+    // #8979 review: when the fence is not taken and giving the holds back throws, the holds are given back and the stop let go once;
+    // a second let-go could clear a stop another caller took in between.
+    [Fact]
+    public async Task An_update_refused_the_fence_whose_give_back_throws_lets_go_once()
+    {
+        var gate = new DeliveryGate();
+        var stops = new PlannedStops(gate, Bound, _ => { }) { UpdateFence = TimeSpan.FromMilliseconds(50) };
+        var givenBack = 0;
+        Task<IDisposable> Throwing(CancellationToken _) => Task.FromResult<IDisposable>(new Released(() => { givenBack++; throw new IOException(); }));
+
+        using (gate.TryEnterDelivery())
+        {
+            await Assert.ThrowsAsync<IOException>(() => stops.PrepareUpdateStopAsync(Throwing, null));
+        }
+        Assert.Equal(1, givenBack);
+        using var after = await stops.PrepareStopAsync();
+        Assert.NotNull(after);
+    }
+
     [Fact]
     public async Task Without_a_usage_monitor_a_restart_hands_over_then_stops_unless_already_stopping()
     {
