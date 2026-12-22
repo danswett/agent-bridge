@@ -45,9 +45,15 @@ public static class AppHandover
     }
 
     // Whether ack is set within wait; an app that has left is not waited for.
-    public static bool Confirmed(WaitHandle ack, Func<bool> left, TimeSpan wait, Func<TimeSpan>? elapsed = null)
+    public static bool Confirmed(WaitHandle ack, Func<bool> left, TimeSpan wait)
     {
-        if (elapsed is null) { var clock = Stopwatch.StartNew(); elapsed = () => clock.Elapsed; }
+        var clock = Stopwatch.StartNew();
+        return Confirmed(ack, left, wait, () => clock.Elapsed);
+    }
+
+    // The same, against a given clock (tests drive it).
+    public static bool Confirmed(WaitHandle ack, Func<bool> left, TimeSpan wait, Func<TimeSpan> elapsed)
+    {
         while (true)
         {
             // #8974 (1): one reading per pass, so the rest waited for is never negative (WaitOne throws, and -1 ms waits forever).
