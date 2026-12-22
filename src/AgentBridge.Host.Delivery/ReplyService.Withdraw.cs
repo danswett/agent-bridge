@@ -48,9 +48,11 @@ public sealed partial class ReplyService
         public bool Lost;
     }
 
-    // Takes the typed start of `Owned` back out of the box with end-of-line then clear-to-start, read back before
+    // Takes the typed start of `Owned` back out of the box with clear-to-start, held to the cursor that proved where the
+    // host's words end (#8962 review: a person's space after it reads as none, so it is never erased), read back before
     // every press and after it (a last look follows the last press), under the fence and screen checks the handoff was
-    // typed under, until the box reads empty. Null when it does after a press of the host's; EmptiedUnpressed when it was
+    // typed under, until the box reads empty, then once more after an end-of-line that shows nothing is left past the cursor.
+    // Null when it does after a press of the host's; EmptiedUnpressed when it was
     // empty before any; ForeignDraft when the box holds anything that is not, character for character, the start of the
     // `Typed` characters of these words the sends put there (or ever did); TranscriptAdvanced when the transcript moved past
     // the handoff's boundary before a press or before an empty box could be credited to one; "composer-unverified" when it
@@ -58,32 +60,41 @@ public sealed partial class ReplyService
     // events edit its box), so its words are left marked instead.
     async Task<string?> WithdrawAsync(Taking t)
     {
-        for (var round = 0; round <= WithdrawRounds; round++)
+        var probed = false;
+        for (var round = 0; round <= WithdrawRounds + 1; round++)
         {
             ConsoleScreen screen;
             try { screen = await injector.ReadScreenAsync(t.Pid); }
             catch (Exception e) { log($"could not read the screen to take back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
             if (screen.Rows is not { } rows || Find(t.Agent, rows, rows.Count, t.Owned, screen.Cursor) is not { } box) { return "composer-unverified"; }
-            if (box.Empty) { return !t.Pressed || t.Lost ? EmptiedUnpressed : t.Unchanged() ? null : TranscriptAdvanced; }
+            if (box.Empty && (!t.Pressed || t.Lost)) { return EmptiedUnpressed; }
+            if (box.Empty && !t.Unchanged()) { return TranscriptAdvanced; }
+            if (box.Empty && probed) { return null; }
+            // Copilot review (#8962): Ctrl+U erased only up to the cursor, so a person's space after it still reads as an empty
+            // box. Ctrl+E alone, held to the empty box's first cell, moves past any such space; a box no longer empty is not ours.
+            if (box.Empty && (round > WithdrawRounds || screen.Cursor != new ScreenCell(2, box.Rows[1].Row) || t.Fence() is not null)) { return "composer-unverified"; }
             // #8527: once the box held someone else's words it is never pressed on again, whatever it shows later.
-            if (t.Lost) { return ForeignDraft; }
+            if (!box.Empty && t.Lost) { return ForeignDraft; }
             // #8527 review (r4987542642): a box showing every planned word still claims only what was provably written.
-            if (t.Agent == AgentKind.Claude ? !box.BeginsExactly(t.Agent, t.Owned, t.Typed, screen.Cursor) : !box.Holds(t.Owned) && !box.Begins(t.Owned)) { t.Lost = true; return ForeignDraft; }
+            if (!box.Empty && (t.Agent == AgentKind.Claude ? !box.BeginsExactly(t.Agent, t.Owned, t.Typed, screen.Cursor) : !box.Holds(t.Owned) && !box.Begins(t.Owned))) { t.Lost = true; return ForeignDraft; }
             // #8527 review (GsvUR): read before any reason not to press (Codex, a moved fence, the last round), so words
             // that may have been sent are never parked as unverified and offered again.
             if (!t.Unchanged()) { return TranscriptAdvanced; }
             // Codex draws no rules round its box, so one that moved may have taken in rows above it: it is left alone.
             if (t.Agent == AgentKind.Codex && t.Was.Count > 0 && box.Rows[0].Row != t.Was[0].Row) { return "composer-unverified"; }
-            if (round == WithdrawRounds || t.Agent == AgentKind.Codex || t.Fence() is not null) { return "composer-unverified"; }
+            if (!box.Empty && (round >= WithdrawRounds || t.Agent == AgentKind.Codex || t.Fence() is not null)) { return "composer-unverified"; }
             var pinned = box.ForHandoff(t.Agent, rows, t.RequireIdle);
+            // Copilot review (#8962): the cursor BeginsExactly accepted is held at the keys, as AgentClearOwn's, so a space typed
+            // after this read moves it and nothing is pressed; Ctrl+U then erases only up to it, never Ctrl+E first.
+            if (screen.Cursor is { } cursor) { pinned = pinned with { Checks = [.. pinned.Checks!, ScreenRowCheck.Cursor(cursor)] }; }
             if (pinned.Checks!.Any(c => !c.Passes(rows, screen.Cursor))) { return "composer-unverified"; }
             string? Fenced() => t.Fence() ?? (t.Unchanged() ? null : "the transcript moved");
-            var plan = new KeyPlan([new KeySend("\u0005\u0015", false, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = Fenced, Final = Fenced };
+            var plan = new KeyPlan([new KeySend(box.Empty ? "\u0005" : "\u0015", false, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = Fenced, Final = Fenced };
             InjectionResult result;
             try { result = await ResumeKeysAsync(t.Pid, plan); }
             catch (Exception e) { log($"the injector failed taking back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
             if (result.Status != InjectionStatus.Typed) { return "composer-unverified"; }
-            t.Pressed = true;
+            if (box.Empty) { probed = true; } else { t.Pressed = true; }
             await Task.Delay(options.PollInterval, options.Time);
         }
         return "composer-unverified";

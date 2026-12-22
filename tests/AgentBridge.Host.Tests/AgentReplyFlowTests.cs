@@ -149,6 +149,11 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
 
     static string Typed(KeyPlan plan) => string.Concat(plan.Sends.Select(s => s.Text));
 
+    // #8962 review: a withdrawal's keys, Ctrl+U up to the proved cursor, then Ctrl+E to show nothing is left past it.
+    static bool Withdrawing(KeyPlan plan) => Typed(plan) is "\u0015" or "\u0005";
+    void AssertWithdrew() => Assert.Equal(["\u0015", "\u0005"], console.Plans.TakeLast(2).Select(p => Typed(p.Plan)));
+    static bool Clears(KeyPlan plan) => Typed(plan).Contains('\u0015');
+
     // What the agent does only after the reply has looked at it once more, as it was typed into.
     // Real delays and Task.Run raced the reply's 25 ms looks; a timer on the reply's own clock could
     // still fire before the reply's first look, and the test pass without what it is about (#486).
@@ -1078,7 +1083,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             var typed = "";
             console.OnInject = plan =>
             {
-                if (Typed(plan) == "\u0005\u0015") { typed = ""; console.Rows = Shows(""); return; }
+                if (Withdrawing(plan)) { typed = ""; console.Rows = ClaudeCleared(); return; }
                 // The box never draws the last words of the first part, so the reserved text is never proven.
                 typed += Typed(plan);
                 console.Rows = Shows(typed[..^10]);
@@ -1086,8 +1091,8 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             var result = await HandOffAsync(service, id, frame);
             Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
             Assert.Equal(ReplyKeyDisposition.MayHaveBeenSent, result.KeyDisposition);
-            Assert.Equal(2, console.Plans.Count);
-            Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
+            Assert.Equal(3, console.Plans.Count);
+            AssertWithdrew();
             Assert.All(console.Plans.SelectMany(p => p.Plan.Sends), s => Assert.Equal(SubmitKey.None, s.Submit));
             Assert.Equal("", typed);
             Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("check=holds", StringComparison.Ordinal)
@@ -1168,10 +1173,10 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         console.OnInject = plan => { typed += Typed(plan); console.Rows = ClaudeIdle(Changed(typed)); };
         var result = await HandOffAsync(Replier(), ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
         Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("withdraw foreign-draft", StringComparison.Ordinal));
         Assert.Equal("foreign-draft", await result.ResumeHandoff!());
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
     }
 
     // #8527 review: once a box held words that were not the handoff's, it is never pressed on again, even when a later look
@@ -1201,14 +1206,14 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var typed = "";
         console.OnInject = plan =>
         {
-            if (Typed(plan) == "\u0005\u0015") { typed = ""; console.Rows = ClaudeIdle(); return; }
+            if (Withdrawing(plan)) { typed = ""; console.Rows = ClaudeCleared(); return; }
             typed += Typed(plan);
             console.Rows = ClaudeIdle(typed);
         };
         console.Result = plan => plan.Sends.Any(s => s.Submit != SubmitKey.None) ? new InjectionResult(InjectionStatus.NothingTyped, "stopped before typing") : null;
         var result = await HandOffAsync(Replier(), ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
+        AssertWithdrew();
         Assert.Equal("", typed);
         Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
     }
@@ -1236,9 +1241,9 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var result = await HandOffAsync(service, ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("withdraw foreign-draft", StringComparison.Ordinal));
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
         Assert.Equal("foreign-draft", await result.ResumeHandoff!());
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
         console.Result = null;
         var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
         Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
@@ -1252,14 +1257,14 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var injects = 0;
         console.OnInject = plan =>
         {
-            if (Typed(plan) == "\u0005\u0015") { console.Rows = ClaudeIdle(); return; }
+            if (Withdrawing(plan)) { console.Rows = ClaudeCleared(); return; }
             console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : 105)]);
         };
-        console.Result = plan => injects < 2 || Typed(plan) == "\u0005\u0015" ? null
+        console.Result = plan => injects < 2 || Withdrawing(plan) ? null
             : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
         var result = await HandOffAsync(Replier(), ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
+        AssertWithdrew();
         Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
     }
 
@@ -1286,7 +1291,6 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             // Ctrl+U erases from the line's start to the cursor, Ctrl+E moves it to the input's end: the person's space stays.
             switch (Typed(plan))
             {
-                case "\u0005\u0015": console.Rows = ClaudeCleared(); console.Cursor = null; return;
                 case "\u0015": (console.Rows, console.Cursor) = mode == "space-left" ? (ClaudeIdle(" "), (ScreenCell?)new ScreenCell(2, 5)) : (ClaudeCleared(), null); return;
                 case "\u0005": console.Cursor = null; return;
             }
@@ -1294,14 +1298,14 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             if (injects == 2 && mode == "space-left") { console.Cursor = new ScreenCell(2 + shown, 5); }
             if (injects == 2 && mode == "space-before-keys") { console.BeforeInject = () => console.Rows = ClaudeIdle(frame[..shown] + " "); }
         };
-        console.Result = plan => injects < 2 || Typed(plan) is "\u0005\u0015" or "\u0015" or "\u0005" ? null
+        console.Result = plan => injects < 2 || Withdrawing(plan) ? null
             : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = shown - 100, SubmitWritten = false, EnterWritten = false };
         var service = Replier();
         var result = await HandOffAsync(service, ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         if (mode == "own-space")
         {
-            Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
+            AssertWithdrew();
             Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
             return;
         }
@@ -1325,14 +1329,14 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var typed = "";
         console.OnInject = plan =>
         {
-            if (Typed(plan) == "\u0005\u0015") { typed = ""; console.Rows = ClaudeIdle(); if (afterPress) { Fixture.Append(claude, ClaudePrompt(frame[..20])); } return; }
+            if (Withdrawing(plan)) { typed = ""; console.Rows = ClaudeCleared(); if (afterPress) { Fixture.Append(claude, ClaudePrompt(frame[..20])); } return; }
             typed += Typed(plan);
             console.Rows = ClaudeIdle(typed[..^10]);
             if (!afterPress) { Fixture.Append(claude, ClaudePrompt("something else")); }
         };
         var result = await HandOffAsync(Replier(), ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        if (!afterPress) { Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015"); }
+        if (!afterPress) { Assert.DoesNotContain(console.Plans, p => Clears(p.Plan)); }
         Assert.DoesNotContain(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
         Assert.True(result.ResumeHandoff is null || await result.ResumeHandoff() != ReplyResult.ResumeCleared);
     }
@@ -1373,7 +1377,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             : null;
         var result = await HandOffAsync(Replier(), ClaudeId, frame);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
         Assert.DoesNotContain(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
         Assert.True(result.ResumeHandoff is null || await result.ResumeHandoff() != ReplyResult.ResumeCleared);
     }
@@ -1428,8 +1432,8 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var clears = 0;
         console.OnInject = plan =>
         {
-            if (Typed(plan) != "\u0005\u0015") { console.Rows = ClaudeIdle(Typed(plan)[..^10]); return; }
-            if (++clears == (lastRound ? 16 : 1)) { console.Rows = ClaudeIdle(); console.FailReads = !lastRound; }
+            if (!Withdrawing(plan)) { console.Rows = ClaudeIdle(Typed(plan)[..^10]); return; }
+            if (Clears(plan) && ++clears == (lastRound ? 16 : 1)) { console.Rows = ClaudeCleared(); console.FailReads = !lastRound; }
         };
         var result = await Replier().ReplyAsync(request, Peer);
         console.FailReads = false;
@@ -1443,7 +1447,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     {
         var request = await HandoffAsync();
         var typed = "";
-        console.OnInject = plan => { typed = Typed(plan) == "\u0005\u0015" ? "" : typed + Typed(plan); console.Rows = ClaudeIdle(typed); };
+        console.OnInject = plan => { typed = Withdrawing(plan) ? "" : typed + Typed(plan); console.Rows = Withdrawing(plan) ? ClaudeCleared() : ClaudeIdle(typed); };
         console.Result = plan => plan.Sends.Any(s => s.Submit != SubmitKey.None) ? new InjectionResult(InjectionStatus.NothingTyped, "the worker did not start") : null;
         await Replier().ReplyAsync(request, Peer);
         Assert.Contains(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
@@ -1458,7 +1462,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var request = await HandoffAsync();
         console.OnInject = plan => { Fixture.Append(claude, ClaudePrompt(Typed(plan))); console.Rows = ClaudeIdle(Typed(plan)[..^10]); };
         var result = await Replier().ReplyAsync(request, Peer);
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
         Assert.True(result.ResumeHandoff is null || await result.ResumeHandoff() != ReplyResult.ResumeCleared);
     }
 
@@ -1484,7 +1488,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var result = await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = frame,
             RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => current, HandoffText = () => frame }, Peer);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
         Assert.Contains(logged, l => l.Contains("withdraw transcript-advanced", StringComparison.Ordinal));
         Assert.Null(result.ResumeHandoff);
     }

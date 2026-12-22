@@ -26,7 +26,7 @@ public sealed partial class AgentReplyFlowTests
         console.OnInject = plan =>
         {
             // #8504: the stopped handoff takes its words back out.
-            if (Typed(plan) == "\u0005\u0015") { typed = ""; console.Rows = Full(""); return; }
+            if (Withdrawing(plan)) { typed = ""; console.Rows = [.. Full("").Select(r => r == ">" ? "> " : r)]; return; }
             typed += Typed(plan);
             var rows = Full(typed);
             // The whole box drawn a row higher, a row under its footer: its bottom rule is no longer where it was.
@@ -37,7 +37,7 @@ public sealed partial class AgentReplyFlowTests
         var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
             RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
         Assert.Equal(moved ? AnswerOutcome.Unconfirmed : AnswerOutcome.Delivered, result.Outcome);
-        Assert.Equal(moved ? 2 : 3, console.Plans.Count);
+        Assert.Equal(3, console.Plans.Count);
         Assert.Equal(moved ? "" : frame, typed);
     }
 }

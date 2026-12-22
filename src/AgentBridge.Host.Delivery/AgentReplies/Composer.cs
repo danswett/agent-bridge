@@ -66,6 +66,8 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
     // most the sends so far put there), under the same wrap rules as HoldsExactly; a box whose spacing differs does not.
     // #8840: rows are read with their padding trimmed, so a space typed after the words reads as none. For Claude only the
     // console's cursor proves where the box ends: just past the last row's words, plus at most the spaces the host typed next.
+    // #8962 review: that is the caret, not the input's end (a person's space stepped back over hides past it), so a withdrawal
+    // erases only up to the caret and checks the input's end before crediting the box as empty.
     internal bool BeginsExactly(AgentKind agent, string words, int typed, ScreenCell? cursor)
     {
         var mine = words[..Math.Clamp(typed, 0, words.Length)];
