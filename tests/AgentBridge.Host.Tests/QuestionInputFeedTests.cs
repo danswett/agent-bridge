@@ -105,6 +105,26 @@ public sealed class QuestionInputFeedTests
         Assert.Equal(person, sent.Contains(Secret, StringComparison.Ordinal));
     }
 
+    // session.question (#1010) sends the whole question, so it strips the input for other readers as session.get does.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Whole_question_carries_input_only_to_the_person(bool person)
+    {
+        var source = new FleetPublisherTests.Source { Sessions = [Waiting()] };
+        var sessions = new SessionService(source, new MachineInfo("machine", "Test", "windows", "0.1.0"), answers: new AnswerAuditStub(source));
+        var data = JsonSerializer.SerializeToElement(new { id = Waiting().Id, question = Waiting().Question!.Id });
+
+        var result = Assert.IsType<QuestionResult>(person
+            ? await sessions.HandleAsync(new Capture(), QuestionProtocol.Op, data, null, null, null, null, person: true)
+            : await sessions.HandleAsync(new Capture(), QuestionProtocol.Op, data));
+
+        var sent = JsonSerializer.Serialize(result, ProtocolJson.Options);
+        Assert.Equal(person, sent.Contains(Secret, StringComparison.Ordinal));
+        // The answer is checked against the question as held, Input included, so only the person's digest could ever match it.
+        Assert.Equal(person ? QuestionProtocol.Digest(source.GetUnbudgeted(Waiting().Id)!.Question!) : null, result.Digest);
+    }
+
     // The person is asked after the history read, not before it: a pipe that becomes credentialed (agent.hello) while the
     // read is pending gets the turns stripped.
     [Fact]
