@@ -507,6 +507,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (Unended(start.Key)) { return Failed("its last keeper is still loading it"); }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = session };
         if (!pending.TryAdd(start.Key, waiting)) { return Failed("its launch is already starting"); }
+        // A timed-out resume installs its exit guard before it lets the launch go: a caller that passed the check above rechecks it here.
+        if (Unended(start.Key)) { pending.TryRemove(new(start.Key, waiting)); return Failed("its last keeper is still loading it"); }
         var nonce = Guid.NewGuid();
         bool started;
         try { started = await headless.ResumeAsync(start.Key, nonce, ct); }
@@ -528,13 +530,16 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             if (waiting.Session.Task.IsCompleted) { break; }
             var why = waiting.Keeper is { } keeper && alive is not null && !alive(keeper) ? "its keeper ended without loading the session"
                 : clock() >= until ? $"it was not loaded within {ResumeWait.TotalSeconds:0} s" : null;
-            // A commit that won the race (accepted under the claim, or Committed removed it first) is a resume, not a failure.
-            if (why is not null && Abandon(start.Key, waiting) && pending.TryRemove(new(start.Key, waiting)))
+            // A commit that won the race (accepted under the claim, or Committed removed it first) is a resume, not a failure. Once the claim
+            // is ours, the launch stays held until its keeper's exit guard and retry state are in place (#8458 r5021514020).
+            if (why is not null && Abandon(start.Key, waiting))
             {
                 // Still loading past ResumeWait: its keeper is ended too, so it never names the session it gave up. Ending only requests
                 // the exit, so it is kept until alive says it has gone, whatever End returned.
                 if (!Gone(waiting) && waiting.Keeper is { } slow) { End(start.Key, slow, "loaded no session in time"); unended[start.Key] = slow; }
-                return Failed(why, nonce);
+                var failed = Failed(why, nonce);
+                pending.TryRemove(new(start.Key, waiting));
+                return failed;
             }
         }
         return null;
