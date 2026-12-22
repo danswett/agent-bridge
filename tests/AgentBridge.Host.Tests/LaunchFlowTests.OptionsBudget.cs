@@ -23,7 +23,7 @@ public sealed partial class LaunchFlowTests
     }
 
     // newest first: App (checked), API (the stuck one when hold), App (older).
-    async Task<(LaunchService Service, FakeTimeProvider Time, Held Held)> BudgetedAsync(bool hold, Action? onHeld = null, Func<Held, IInputOwnership>? ownership = null)
+    async Task<(LaunchService Service, FakeTimeProvider Time, Held Held)> BudgetedAsync(bool hold, Action? onHeld = null, Func<Held, IInputOwnership>? ownership = null, int? resumeCount = null)
     {
         var now = DateTimeOffset.UtcNow;
         Resumable(Newest, app, "Newest", now.AddHours(-1));
@@ -38,7 +38,7 @@ public sealed partial class LaunchFlowTests
             CopilotHome = f.CopilotHome,
             ClaudeHome = f.ClaudeHome,
             CodexHome = f.CodexHome,
-            Config = Config(),
+            Config = Config(c => resumeCount is { } n ? c with { ResumeCount = n } : c),
             PlatformSupported = true,
             IsSystemDirectory = _ => false,
             PassEnded = () => held.Ended.TrySetResult(),
@@ -192,6 +192,24 @@ public sealed partial class LaunchFlowTests
             await call.WaitAsync(Patience);
 
             Assert.True(owners.Token.IsCancellationRequested);
+        }
+        finally { held.Release.Set(); }
+    }
+
+    // #8584 review: an unbudgeted resolve (a transfer, a resume) reads ownership only for the sessions it offers, so a stuck
+    // read past the resume count does not hold it.
+    [Fact]
+    public async Task An_unbudgeted_resolve_reads_no_ownership_past_the_sessions_it_offers()
+    {
+        StuckOwnership? owners = null;
+        var (service, _, held) = await BudgetedAsync(hold: false, ownership: h => owners = new StuckOwnership(h, watchToken: false), resumeCount: 1);
+        try
+        {
+            var (entry, _, problem) = await service.TransferableAsync(Newest).WaitAsync(Patience);
+
+            Assert.Null(problem);
+            Assert.Equal(Newest, entry!.Id);
+            Assert.Equal([Newest], owners!.Asked);
         }
         finally { held.Release.Set(); }
     }
