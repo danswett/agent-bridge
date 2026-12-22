@@ -314,6 +314,56 @@ test('an overtaken first create does not forget a key a later start in another w
   assert.notEqual(await a.kept.get(), null, 'the later start\'s key stays kept');
 });
 
+// #8193 review (order-roam.js:214, :247): a wrap of the right length that does not recover the key is no wrap.
+test('a stop keeps the key when this device\'s existing wrap cannot recover it and its replacement fails (#8193 review)', async () => {
+  const records = relayRecords(), a = await device(records), put = records.put;
+  records.rows.set(`keywrap/${a.deviceId}`, { version: 1, body: crypto.getRandomValues(new Uint8Array(163)) });
+  records.put = async (...args) => (args[0] === 'keywrap' ? { error: 'transport', version: 0, body: null } : put(...args));
+  assert.equal((await a.start()).state, 'ready');
+  await assert.rejects(stopOrderRoam(a), { code: 'kept' }, 'the stop keeps the only usable key');
+  records.put = put;
+  assert.equal((await a.start()).state, 'ready', 'the key is recovered, not left waiting');
+});
+
+test('an overtaken first create keeps its key when its existing wrap cannot recover it (#8193 review)', async () => {
+  const other = await import('../../js/order-roam.js?ctx-stale-wrap');
+  const records = relayRecords(), a = await device(records), published = gate(), put = records.put;
+  records.rows.set(`keywrap/${a.deviceId}`, { version: 1, body: crypto.getRandomValues(new Uint8Array(163)) });
+  records.put = async (...args) => {
+    if (args[0] === 'keywrap') { return { error: 'transport', version: 0, body: null }; }
+    if (args[0] === 'manifest') { published.reached(); await published.held; }
+    return put(...args);
+  };
+  const starting = a.start();
+  await published.arrived;
+  await other.stopOrderRoam({ account: ACCOUNT, kept: a.kept, floors: a.floors }).catch(() => {});
+  published.open();
+  await starting;
+  assert.notEqual(await a.kept.get(), null, 'the only usable copy of the committed key stays');
+  records.put = put;
+  assert.equal((await a.start()).state, 'ready');
+});
+
+// #8193 review (order-roam.js:189): a create whose manifest write loses to another device's owes nothing.
+test('a stop during a first create that loses its manifest write keeps nothing (#8193 review)', async () => {
+  const records = relayRecords(), a = await device(records), b = await device(records), published = gate(), put = records.put, get = records.get;
+  assert.equal((await b.start()).state, 'ready', 'another device creates the account key first');
+  let unseen = true;
+  records.get = async (...args) => {
+    if (args[0] === 'manifest' && unseen) { unseen = false; return { error: 'not-found', version: 0, body: null }; }
+    return get(...args);
+  };
+  records.put = async (...args) => { if (args[0] === 'manifest') { published.reached(); await published.held; } return put(...args); };
+  const starting = a.start();
+  await published.arrived;
+  const stopping = stopOrderRoam(a);
+  published.open();
+  const [, stopped] = await Promise.allSettled([starting, stopping]);
+  assert.equal(stopped.status, 'fulfilled', 'the stop forgets a candidate that never committed');
+  assert.equal(await a.kept.get(), null);
+  assert.equal((await a.floors.get())?.hold, undefined, 'no hold is left behind');
+});
+
 test('a holder start serving a pending device publishes nothing after another window\'s stop (#8193 review)', async () => {
   const other = await import('../../js/order-roam.js?ctx2');
   const records = relayRecords(), a = await device(records), c = await device(records);
