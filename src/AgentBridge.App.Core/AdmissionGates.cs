@@ -20,14 +20,15 @@ public static class AdmissionGates
     // The trigger's eligibility: an explicit trigger is never held by the install window or the person's hold (as the app
     // never holds a press); one the window started is admitted only while that window is open and nothing is held, so a
     // window that closed or a hold set while it waited refuses it. Settings that cannot be read, or an unknown trigger,
-    // refuse it too; absent settings are the defaults (any time, not held).
-    public static string? Window(string trigger, string settingsFile, DateTimeOffset at)
+    // refuse it too; absent settings are the defaults (any time, not held). The time is taken once they are read, so a read
+    // that outlasts the window's end refuses.
+    public static string? Window(string trigger, string settingsFile, TimeProvider time)
     {
         if (trigger == UpdateRequest.Explicit) { return null; }
         if (trigger != UpdateRequest.Window) { return "trigger-unknown"; }
         if (AppPreferences.TryLoad(settingsFile) is not { } prefs) { return "settings-unreadable"; }
         var window = InstallWindow.Of(prefs);
-        return window.Held ? "updates-held" : window.IsOpen(at) ? null : "outside-install-window";
+        return window.Held ? "updates-held" : window.IsOpen(time.GetUtcNow()) ? null : "outside-install-window";
     }
 
     public static string? Halt(HaltPolicySnapshot policy, string release) =>
