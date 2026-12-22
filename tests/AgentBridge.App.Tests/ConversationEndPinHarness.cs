@@ -265,6 +265,17 @@ namespace AgentBridge.App
             DrainForProbe();
         }
         public int LedToStartForProbe => ConversationList.Led.Count;
+        // A reply grew to `extent` while its first block was drawn at `top` in the viewport, as ShowResponse sees it (#7937).
+        public void GrowForProbe(double top, double extent)
+        {
+            if (blocks.Count == 0) { blocks.Add(new object()); }
+            (ConversationList.Available, ConversationList.BlockTop) = (true, top);
+            var atEnd = HistoryAtEnd();
+            var startShown = (atEnd || pinEnd) && ReplyStartShown();
+            MeasuredExtent = Scroller.ScrollableHeight = extent;
+            KeepPlace(atEnd, Scroller.VerticalOffset, arrived: startShown);
+            DrainForProbe();
+        }
         public void GestureForProbe(string gesture)
         {
             panning = gesture == "pan";
