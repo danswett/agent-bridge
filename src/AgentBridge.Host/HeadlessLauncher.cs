@@ -644,6 +644,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 var claimed = Gate is not null;
                 try
                 {
+                    // Q2: a keeper a person's end (claimed and released first) already asked to end is exiting, never resumed.
+                    if (Channels.Ending(request)) { continue; }
                     if (Channels.TurnOf(session, now) is null)
                     {
                         // Owned by this refresh before it is suspended: a bulk resume (the ending keeper's LinkLost) never starts it too.
