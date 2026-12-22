@@ -98,6 +98,37 @@ public sealed class HostSwitcherClockTests : IDisposable
         Assert.Equal([runs], machine.AliveNow.Select(p => p.Version.Version));
     }
 
+    // #8821's review: a start given up on may still create a host. Until it returns, a later look on the same switcher
+    // starts nothing beside it, after the switch's own start and after the rollback's alike.
+    [Theory]
+    [InlineData("start", "0.1.5", 0)]
+    [InlineData("start 0.1.4", "0.1.4", 1)]
+    public void A_start_that_has_not_returned_is_not_started_over_by_the_next_look(string blocks, string late, int startsBefore)
+    {
+        var old = machine.Run(P, N);
+        if (late == "0.1.4") { machine.ProofOf["0.1.5"] = _ => Task.FromResult<Proof?>(null); }
+        machine.Blocks = blocks;
+        var switcher = machine.Switcher();
+        machine.Pump(switcher.RunAsync(P, machine.Record, X, old));
+        Assert.Empty(machine.AliveNow);
+        machine.Blocks = "never";   // later calls return; the abandoned start is still blocked
+
+        var next = machine.Pump(switcher.RunAsync(P, machine.Record, X, null));
+
+        Assert.Equal(SwitchResult.Unfinished, next.Result);
+        Assert.Contains("a start of default's host from an earlier look has not returned", next.Said);
+        Assert.Equal(startsBefore, machine.Effects.Count(e => e.StartsWith("start 0.") && !e.EndsWith(" blocks")));
+        Assert.Empty(machine.AliveNow);
+
+        // The abandoned start returns: its host is the only one, and the look after it is free to start again.
+        machine.Over();
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (!machine.AliveNow.Any() && waited.Elapsed < TimeSpan.FromSeconds(10)) { Thread.Sleep(10); }
+        var running = Assert.Single(machine.AliveNow);
+        Assert.Equal(late, running.Version.Version);
+        Assert.DoesNotContain("earlier look", machine.Pump(switcher.RunAsync(P, machine.Record, X, running.Seen)).Said);
+    }
+
     [Fact]
     public void A_cancellation_callback_that_blocks_holds_no_bound()
     {
