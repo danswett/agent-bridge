@@ -239,7 +239,7 @@ public sealed partial class SentMessageView : StackPanel
     }
 
     // An image from the host fills the box reserved for it, at the same size; otherwise the box says why not.
-    async Task Fill(Attachment file, Task<SentThumbnail> fetch, Button button, Button? more, List<Picture> pictures, bool single, int version, SessionCardViewModel card)
+    async Task Fill(Attachment file, Task<SentThumbnail> fetch, Button button, Action shown, List<Picture> pictures, bool single, int version, SessionCardViewModel card)
     {
         var (picture, note) = await Fetched(file, fetch, version, card);
         if (version != generation) { return; }
@@ -248,8 +248,8 @@ public sealed partial class SentMessageView : StackPanel
         button.Content = Preview(picture, single, new ProgressRing { IsActive = false, Visibility = Visibility.Collapsed }, button.Width, button.Height);
         button.Tag = picture;
         button.IsEnabled = true;
-        if (more is not null) { more.IsEnabled = true; }
         AutomationProperties.SetName(button, Named(picture));
+        shown();
     }
 
     async Task DrawAttachments(List<Attachment> files, StackPanel panel, int version)
@@ -276,6 +276,16 @@ public sealed partial class SentMessageView : StackPanel
         var previews = new List<(Picture Picture, Button Button, ProgressRing Busy)>();
         var fetches = new List<(Attachment File, Task<SentThumbnail> Fetch, Button Button)>();
         Button? moreButton = null;
+        // One opening at a time (Copilot on #8687): a fill arriving meanwhile never re-enables the tile, and the
+        // tile, once something shows, reads "+N" again even after an earlier opening found nothing.
+        var opening = false;
+        void Shown()
+        {
+            if (opening || moreButton is null || pictures.Count == 0) { return; }
+            moreButton.Content = new TextBlock { Text = $"+{read.Count - 3}" };
+            AutomationProperties.SetName(moreButton, $"{read.Count - 3} more images. Opens larger.");
+            moreButton.IsEnabled = true;
+        }
         // Those behind "+N more" are asked for only once the gallery opens, through the same per-host bound.
         var behind = read.Count > 4 && card is not null ? read.Skip(3).Where(r => r.Picture is null && r.File.Cached is null && !Here(r.File.Path)).Select(r => r.File).ToList() : [];
         async Task Behind(Attachment file, Task<SentThumbnail> fetch) { if (await Fetched(file, fetch, version, card!) is ({ } picture, _) && version == generation) { pictures.Add(picture); } }
@@ -302,18 +312,28 @@ public sealed partial class SentMessageView : StackPanel
                 : p is not null ? Named(p) : fetch is not null ? $"{file.Name}, loading" : $"{file.Name}, Not available on this device");
             button.Click += async (_, _) =>
             {
-                var before = pictures.Count;
-                button.IsEnabled = false;
-                await tile.OpenAsync(() => pictures.Count);
-                if (version != generation) { return; }
-                if (pictures.Count == 0)
+                if (opening) { return; }
+                opening = true;
+                try
                 {
-                    button.Content = new TextBlock { Text = $"+{read.Count - 3}\nNot available", TextAlignment = TextAlignment.Center };
-                    AutomationProperties.SetName(button, $"{read.Count - 3} more images, Not available on this device");
-                    return;
+                    var before = pictures.Count;
+                    button.IsEnabled = false;
+                    await tile.OpenAsync(() => pictures.Count);
+                    if (version != generation) { return; }
+                    if (pictures.Count == 0)
+                    {
+                        button.Content = new TextBlock { Text = $"+{read.Count - 3}\nNot available", TextAlignment = TextAlignment.Center };
+                        AutomationProperties.SetName(button, $"{read.Count - 3} more images, Not available on this device");
+                        return;
+                    }
+                    button.IsEnabled = true;
+                    await Enlarge(pictures, Math.Max(0, button.Tag is Picture held ? pictures.IndexOf(held) : Math.Min(Math.Min(3, before), pictures.Count - 1)));
                 }
-                button.IsEnabled = true;
-                await Enlarge(pictures, Math.Max(0, button.Tag is Picture held ? pictures.IndexOf(held) : Math.Min(Math.Min(3, before), pictures.Count - 1)));
+                finally
+                {
+                    opening = false;
+                    if (version == generation) { Shown(); }
+                }
             };
             Grid.SetRow(button, i / 2);
             Grid.SetColumn(button, i % 2);
@@ -326,7 +346,7 @@ public sealed partial class SentMessageView : StackPanel
         decoded.Clear();
         panel.Children.Insert(0, grid);
         decoded.Add(grid);
-        foreach (var (file, fetch, button) in fetches) { _ = Fill(file, fetch, button, moreButton, pictures, read.Count == 1, version, card!); }
+        foreach (var (file, fetch, button) in fetches) { _ = Fill(file, fetch, button, Shown, pictures, read.Count == 1, version, card!); }
         // Reserve each box from its header before decoding pixels, so loading cannot reflow the bubble.
         foreach (var (picture, button, busy) in previews)
         {
