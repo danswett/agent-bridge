@@ -139,6 +139,43 @@ public sealed class SupervisorHandOverTests
         Assert.Null(gate.TryEnterDelivery()); // and stays closed to new deliveries until it has gone
     }
 
+    // Copilot on #8507 (HostControl): an answer stalled on the pipe never reaches the reply's callback, so the host would
+    // be ended at its deadline without the stop that prepares the next host (PrepareForReplacement). The answer gets a
+    // head start; the same stop then follows whether it was sent or not.
+    [Fact]
+    public async Task An_answer_stalled_on_the_pipe_still_stops_the_host_before_its_deadline()
+    {
+        var handOver = HandOver(Planned());
+
+        handOver.Accept();
+        time.Advance(SupervisorHandOver.HeadStart);
+        await stopped.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await handOver.LeaveAsync();
+
+        Assert.Equal((1, 0), (Volatile.Read(ref stops), Volatile.Read(ref exits)));
+    }
+
+    // Copilot on #8507 (PlannedStops): with the fence busy, the lane pump went on admitting offers (a session.reply queued
+    // and acknowledged) while the host was leaving. The pump stops with the ask, and no stop given back reopens it.
+    [Fact]
+    public async Task The_ask_stops_the_lane_pump_even_while_the_fence_is_busy_and_nothing_reopens_it()
+    {
+        var planned = Planned();
+        int held = 0, aborted = 0;
+        planned.StopHeld = () => held++;
+        planned.StopAborted = () => aborted++;
+        var earlier = await planned.PrepareStopAsync(Patience);
+        Assert.NotNull(earlier);
+        held = 0;
+        var handOver = HandOver(planned);
+
+        handOver.Accept();
+        Assert.True(held > 0);
+        earlier!.Dispose();
+        await handOver.LeaveAsync();
+
+        Assert.Equal(0, aborted);
+    }
     [Fact]
     public async Task A_second_ask_is_answered_with_what_is_left_and_neither_restarts_the_clock_nor_stops_twice()
     {

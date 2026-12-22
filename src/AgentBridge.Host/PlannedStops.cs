@@ -60,6 +60,8 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
             interrupt = restart;
         }
         gate.CloseForGood();
+        // Copilot on #8507: the lane pump stops admitting with the close, not only once the fence is held, which a busy fence never is.
+        BeginPumpStop();
         // Outside the lock: a waiting restart's callbacks may ask this class again.
         interrupt.Cancel();
         return await PrepareStopAsync(wait).ConfigureAwait(false) is not null;
@@ -132,7 +134,8 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         {
             // A refused stop never cancelled the token a waiting restart holds, so it stays.
             if (restart.IsCancellationRequested && !handedOver) { restart = new CancellationTokenSource(); }
-            try { if (abortPump) { AbortPumpStop(); } }
+            // A hand-over's pump stop is for good: a stop given back after it does not restart the pump.
+            try { if (abortPump && !handedOver) { AbortPumpStop(); } }
             finally { stopping = false; }
         }
     }

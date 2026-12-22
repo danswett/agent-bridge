@@ -20,10 +20,12 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
     // Under the supervisor's 3 s (HostSwitcher.HandOver), with room for the answer to cross the pipe.
     public static readonly TimeSpan LeaveWithin = TimeSpan.FromMilliseconds(2500);
     public static readonly TimeSpan Grace = TimeSpan.FromSeconds(1);
+    // The answer's head start on the pipe before the stop follows without it (Copilot on #8507: a stalled write must not skip the stop).
+    public static readonly TimeSpan HeadStart = TimeSpan.FromMilliseconds(500);
 
     readonly Lock sync = new();
     long? accepted;
-    ITimer? deadline;
+    ITimer? deadline, headStart;
     Task<bool>? closing;
     int leaving;
 
@@ -51,6 +53,8 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
             {
                 try { closing = closeToNewWork(Grace); }
                 catch (Exception e) when (e is not OutOfMemoryException) { closing = Task.FromException<bool>(e); }
+                // The answer's callback normally leaves; if the write stalls, this leaves without it (LeaveAsync runs once).
+                headStart = time.CreateTimer(_ => _ = LeaveAsync(), null, HeadStart, Timeout.InfiniteTimeSpan);
             }
         }
         Say(first ? $"handing over: asked to leave; out within {LeaveWithin.TotalSeconds:0.#} s whatever is in progress" : "handing over: asked again; already leaving");
