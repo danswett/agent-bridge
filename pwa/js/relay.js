@@ -189,9 +189,10 @@ export class Relay {
   // One create-only URL for an already encrypted feedback envelope.
   feedbackPut(size) { return this.#blobRequest({ t: 'feedback-put', size }, 'feedback-result'); }
 
-  // The account's role seats (role-seats.js), from a relay that keeps them (roleSeatsV1); null from one that doesn't.
+  // The account's role seats (role-seats.js). A connected relay that keeps none (no roleSeatsV1) has none to give: [],
+  // so seats read before stop counting.
   seatRead() {
-    if (!this.capabilities?.includes('roleSeatsV1')) { return Promise.resolve(null); }
+    if (!this.capabilities?.includes('roleSeatsV1')) { return this.open ? Promise.resolve([]) : Promise.reject(new Error('not connected to the relay')); }
     return this.#blobRequest({ t: 'seat-read' }, 'seat-result').then((r) => r.seats ?? []);
   }
 

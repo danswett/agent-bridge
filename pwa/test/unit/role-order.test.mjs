@@ -32,6 +32,8 @@ test('holdersFrom keeps only active, well-formed seats, and none for a session s
   ], ACCT);
   assert.deepEqual([...held], [[PRED, `${ACCT}/${ROLE}`]]);
   assert.deepEqual([...holdersFrom(undefined, ACCT)], []);
+  // Two sessions said to hold one role: neither is its holder, or both rows would be one row.
+  assert.deepEqual([...holdersFrom([seat(PRED), seat(SUCC), seat(other, other)], ACCT)], [[other, `${ACCT}/${other}`]]);
   // A role id is the same in every account (RoleSeatId.For), so with no account there are no roles.
   for (const account of [undefined, '', 'a/b', 'a\nb', 'x'.repeat(65)]) { assert.deepEqual([...holdersFrom([seat(PRED)], account)], [], String(account)); }
 });
@@ -308,4 +310,20 @@ test('a vacant role keeps its place through the 300-row trim, for its successor'
   o.arrange(others);
   o.setHolders(holdersFrom([seat(SUCC)], ACCT));
   assert.equal(ids(o.arrange([...others, entry(SUCC, 59)])).sessions.at(-1), SUCC);
+});
+
+test('vacant roles\' rows are bounded too: the oldest go first, so the record never grows without end', () => {
+  const storage = new MemoryStorage();
+  const o = new SessionOrder({ storage });
+  const role = (i) => `${ACCT}/00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+  for (let i = 0; i < 450; i++) {
+    o.setHolders(new Map([[`x${i}`, role(i)]]));
+    o.arrange([entry(`x${i}`, 1)]);
+  }
+  o.arrange([]);
+  const order = JSON.parse(storage.getItem('agent-bridge.app.order')).order;
+  const roles = order.filter((k) => k.startsWith('role\n'));
+  assert.equal(roles.length, 100);
+  assert.equal(roles[0], roleKey(role(449)), 'the newest stays');
+  assert.equal(roles.includes(roleKey(role(349))), false, 'the oldest go');
 });

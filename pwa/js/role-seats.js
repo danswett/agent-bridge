@@ -15,12 +15,14 @@ export const ROLE_HOST = 'role';
 export const roleKey = (accountRole) => `${ROLE_HOST}\n${accountRole}`;
 
 // seats: the seat-result's seats; account: whose they are (replyAccount). Returns
-// Map(sessionId -> `account/roleId`) of the seats held now. A seat that is malformed, or a session
-// said to hold two roles, counts for nothing: it keeps its own row. With no account, none do.
+// Map(sessionId -> `account/roleId`) of the seats held now. A seat that is malformed, a session
+// said to hold two roles, or a role said to be held by two sessions counts for nothing: each such
+// session keeps its own row. With no account, none do.
 export function holdersFrom(seats, account) {
   const held = new Map();
   if (typeof account !== 'string' || !ACCOUNT.test(account)) { return held; }
   const twice = new Set();
+  const holderOf = new Map();
   for (const s of Array.isArray(seats) ? seats : []) {
     const b = s?.binding;
     if (typeof s?.roleId !== 'string' || !UUID.test(s.roleId) || b?.state !== 'active') { continue; }
@@ -28,7 +30,9 @@ export function holdersFrom(seats, account) {
     const id = b.holderSessionId.toLowerCase();
     const role = `${account}/${s.roleId}`;
     if (held.has(id) && held.get(id) !== role) { twice.add(id); }
+    if (holderOf.has(role) && holderOf.get(role) !== id) { twice.add(id); twice.add(holderOf.get(role)); }
     held.set(id, role);
+    holderOf.set(role, id);
   }
   for (const id of twice) { held.delete(id); }
   return held;

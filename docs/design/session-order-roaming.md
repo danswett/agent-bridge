@@ -261,10 +261,13 @@ account from inheriting another account's row, pin and group. The v1 order
 record's row key is a host and a session (order-records.md §3), so `role` stands as a reserved
 host and the row roams with no schema change. The evidence is the relay's seat store (person
 `seat-read`, `roleSeatsV1`): only the machine hosting a session can claim a seat for it, fenced
-by epoch, and a session reported holding two roles counts for neither. The first time a session
+by epoch, and a session reported holding two roles counts for neither, as does a role reported
+held by two sessions. A connected relay without `roleSeatsV1` reads as no seats, so holders read
+before stop counting. The first time a session
 is seen holding a role, its own row becomes the role's unless the role already has one. Read
 markers stay per session. A role's pin reaches a machine's notification filter as its current
-holder's row. §12's person-approved succession link replaces the seat store as the authority in
+holder's row. A vacant role's row outlasts the 300-row trim, but at most 100 roles' rows are kept
+unpinned: past that, the vacant ones placed lowest go. §12's person-approved succession link replaces the seat store as the authority in
 Phase 2; until then the slot follows the seat, with no adoption step.
 
 ## 12. Verified continuation, not a launch self-claim (CHANGE C2)

@@ -30,6 +30,8 @@ export const YOUR_ORDER_NAME = 'Your order, on this device';
 // Rows remembered whose sessions aren't shown now (another machine's, one offline): enough for
 // every session of a few busy machines, and bounded so the record never grows without end.
 const MAX_KEYS = 300;
+// Vacant roles' rows, kept apart from that trim for their successors, are bounded on their own.
+const MAX_ROLES = 100;
 const MAX_ENDED = 20;
 const GROUP_RETENTION = 30 * 86400000;
 
@@ -315,12 +317,17 @@ export class SessionOrder {
       const k = keyOf(e);
       if (s.seenTurns[k] === undefined) { s.seenTurns[k] = e.session.activity?.responseTurn ?? null; changed = true; }
     }
+    const live = new Set(all.map((e) => this.#keyOf(e)));
     if (s.order.length + s.pinned.length > MAX_KEYS) {
-      const live = new Set(all.map((e) => this.#keyOf(e)));
       for (let i = s.order.length - 1; i >= 0 && s.order.length + s.pinned.length > MAX_KEYS; i--) {
-        // A role's row is never trimmed: it outlasts a vacancy for its successor (session-order-roaming.md §13).
+        // A role's row outlasts that trim, for its successor (session-order-roaming.md §13); MAX_ROLES bounds those below.
         if (!live.has(s.order[i]) && !s.order[i].startsWith(`${ROLE_HOST}\n`)) { delete s.seenTurns[s.order[i]]; s.order.splice(i, 1); }
       }
+    }
+    // Past MAX_ROLES roles' rows, the vacant ones placed lowest go: a role new to the list is placed at the top.
+    let roles = s.order.filter((k) => k.startsWith(`${ROLE_HOST}\n`)).length;
+    for (let i = s.order.length - 1; i >= 0 && roles > MAX_ROLES; i--) {
+      if (s.order[i].startsWith(`${ROLE_HOST}\n`) && !live.has(s.order[i])) { s.order.splice(i, 1); roles--; changed = true; }
     }
     // The oldest backups go past the cap, never one of a session shown: its row may yet be its own.
     const backups = Object.keys(s.adopted);

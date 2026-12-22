@@ -155,3 +155,15 @@ test('watching the registry subscribes first, then gets, and hands registry fram
   await new Promise((resolve) => { setTimeout(resolve, 10); });
   assert.deepEqual(got, frames.map((data) => [JSON.parse(data).t, utf8.encode(data).byteLength]));
 });
+
+test('a connected relay that keeps no role seats reads as none, so seats held before it stop counting', async (t) => {
+  const { FakeSocket } = fakeRelay({ early: true, capabilities: [] });
+  const real = globalThis.WebSocket;
+  globalThis.WebSocket = FakeSocket;
+  t.after(() => { globalThis.WebSocket = real; });
+  const key = await P256KeyPair.generate();
+  const r = await new Relay({ base: 'https://relay.example', key, deviceId: await deviceIdOf(key.public), name: 'Phone' }).connect('token');
+
+  assert.deepEqual(await r.seatRead(), []);
+  r.close?.();
+});
