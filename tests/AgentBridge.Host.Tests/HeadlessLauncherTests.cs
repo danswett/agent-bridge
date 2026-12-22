@@ -914,6 +914,27 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.False(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
     }
 
+    // #8257 review: a runtime that takes the session after the first holder read (here, while the first prompt is held) refuses the resume
+    // before anything is adopted or spawned.
+    [Fact]
+    public async Task A_headless_resume_whose_session_gains_a_holder_after_the_first_read_is_refused_before_the_adopt()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (old, session) = await Ended();
+        var headless = Open(exited: _ => true);
+        string? holder = null;
+        var prompt = headless.HoldFirstPrompt;
+        headless.HoldFirstPrompt = (request, text, peer) => { holder = "held-by: a console runtime holds it"; return prompt?.Invoke(request, text, peer) ?? true; };
+        var key = Guid.NewGuid();
+        var before = spawned.Count;
+        var result = await headless.LaunchAsync(Reopen(key, session) with { Holder = () => holder }, CancellationToken.None);
+        Assert.Equal((LaunchOutcome.Refused, "held-by: a console runtime holds it"), (result.Outcome, result.Reason));
+        Assert.Equal(before, spawned.Count);
+        Assert.Null(Store()!.Launch(key));
+        Assert.Equal((false, old), (Store()!.Launch(old)!.GivenUp, Store()!.LaunchOf(session)));
+        Assert.False(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+    }
+
     // A resumed keeper that ends without naming the session could not load it: the new row is marked resume-failed and the launch says so.
     [Fact]
     public async Task A_headless_resume_whose_keeper_ends_unnamed_is_marked_resume_failed()
