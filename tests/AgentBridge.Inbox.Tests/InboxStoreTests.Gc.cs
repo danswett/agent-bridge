@@ -286,4 +286,15 @@ public sealed partial class InboxStoreTests
         Assert.Equal(S.Queued, s.Outcome(id)!.Value.Receipt.State);
         Assert.Equal(new (string, int)[] { ("s1", 3) }, s.HeldSessions());
     }
+
+    // #8621: a confirmed operation already gone (GC, an earlier clear) is not counted as cleared.
+    [Fact]
+    public void Clearing_counts_only_the_operations_it_deleted()
+    {
+        using var s = Open();
+        Assert.All(Enumerable.Range(1, 3).Select(i => E(i, session: "s1")), e => Assert.Equal("ok", R(s, e)));
+        var ops = s.OpsOf("s1");
+        Assert.Equal(1, s.ClearSessions([("s1", [ops[0]])], _ => true));
+        Assert.Equal(2, s.ClearSessions([("s1", ops)], _ => true));
+    }
 }

@@ -102,11 +102,12 @@ public sealed partial class InboxStore
             // One statement per table for the batch: outbox has no op index, so a per-operation delete would scan it once per operation.
             var set = string.Join(", ", ids.Select((_, i) => "$" + i));
             var args = ids.Cast<object?>().ToArray();
+            var deleted = 0; // operations goes last: its count is the rows this batch actually deleted (#8621)
             foreach (var (table, column) in new[] { ("bodies", "op"), ("keeper_submissions", "op"), ("outbox", "op"), ("receipt_history", "op"), ("receipts", "op"), ("operations", "id") })
-            { Exec($"DELETE FROM {table} WHERE {column} IN ({set})", args); }
+            { deleted = Exec($"DELETE FROM {table} WHERE {column} IN ({set})", args); }
             Commit();
             Fault?.Invoke("gc-batch");
-            return ids.Count;
+            return deleted;
         }
     }
 
