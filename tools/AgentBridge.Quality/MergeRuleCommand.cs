@@ -1022,6 +1022,33 @@ static partial class MergeRuleCommand
         }
     }
 
+    /// <summary>
+    /// merge-group's verdict on each member of a merge queue's group (#8282 slice 2): judged now, from main's evidence read now and
+    /// the rules in <paramref name="configPath"/>, exactly as a scoped run judges a pull request (receipts, families, size,
+    /// sensitivity, checks), never a status posted earlier. A member that can't be read is an error, never a success.
+    /// </summary>
+    internal static Dictionary<int, (string Head, string State, string Description)> JudgeNow(IGitHub github, MergeRuleConfig config, string slug,
+        string configPath, IReadOnlyList<int> numbers, TextWriter output)
+    {
+        var session = NewSession(github, config, configPath, slug, null, Environment.GetEnvironmentVariable, null, output, headLock: false);
+        session.Main = ReadMain(session, out var mainLog);
+        output.WriteLine(mainLog);
+        var verdicts = new Dictionary<int, (string Head, string State, string Description)>();
+        foreach (var number in numbers)
+        {
+            try
+            {
+                var (pr, verdict) = Assess(session, FetchOne(session, number, checks: false, history: false));
+                verdicts[number] = (pr.HeadSha, verdict?.State ?? "pending", verdict?.Description ?? "not judged");
+            }
+            catch (Exception e) when (IsReadFailure(e))
+            {
+                verdicts[number] = ("", "error", $"unreadable: {e.Message}");
+            }
+        }
+        return verdicts;
+    }
+
     static (PullRequestFacts Pr, MergeVerdict? Verdict) Reread(Session session, PullRequestFacts known)
     {
         PullRequestFacts light;
