@@ -167,6 +167,24 @@ public sealed class OrderRoamingTests
         Assert.Equal((false, false, calls, puts), (a.HoldsKey, a.Roaming.Running, records.Calls, records.OrderPuts));
     }
 
+    // #8427 review: turning back on over the same connection starts afresh, not behind the ended run's guard.
+    [Fact]
+    public async Task Turning_back_on_over_the_same_connection_syncs_again()
+    {
+        var a = new Device(time);
+        a.Roaming.SetOptedIn([Account]);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        a.Roaming.SetOptedIn([]);
+        a.Roaming.SetOptedIn([Account]);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        var puts = records.OrderPuts;
+        a.Order.SetPinned(K("b"), true);
+        time.Advance(TimeSpan.FromSeconds(2));
+        await Until(() => records.OrderPuts > puts);
+        Assert.True(a.HoldsKey);
+    }
+
     // #8421: the relay link follows the next account, so a start still in flight when roaming ends must reach neither the
     // relay nor the kept key (pwa/js/order-roam-wire.js #begin's guard).
     [Theory]
