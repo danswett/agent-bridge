@@ -1,4 +1,5 @@
 using AgentBridge.App.Core;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 // #4468: what installs unasked goes at any time by default (owner, Dec 13 10:27 PT: no 02:00-05:00 window); a person may
@@ -204,7 +205,7 @@ public sealed class InstallWindowTests
 
     // #8782 review: a migration that cannot be saved is not in effect, so the hold the file still holds keeps holding,
     // and the next start tries again.
-    [Fact]
+    [WindowsFact("File.Replace sharing semantics are Windows-only")]
     public void A_migration_that_cannot_be_saved_leaves_the_preferences_as_read_and_the_next_load_retries()
     {
         var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
