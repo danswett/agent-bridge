@@ -63,6 +63,9 @@ public sealed class SlotPointer(string root)
         {
             Snapshot snapshot;
             try { snapshot = Restore(held.State.Current, log); }
+            // A busy active package is not an unusable slot: the launch waits for it (SlotEntry), never starts Previous (#8570).
+            catch (Exception e) when (Damaged(e) && Busy(held.State.Current))
+            { throw new PackageMismatchException($"Slot package busy: {e.Message}"); }
             catch (Exception e) when (Damaged(e) && held.State.Previous is { } previous)
             {
                 log?.Invoke($"stable-entry fallback: active slot {held.State.Current.Slot.Version} is unusable "
@@ -82,7 +85,7 @@ public sealed class SlotPointer(string root)
     // serialized and hold it pinned before the lock is let go, so no later repair moves a healthy slot aside.
     internal Snapshot Restore(Target target, Action<string>? log)
     {
-        try { return Launch(target); }
+        try { return Launch(target, log); }
         catch (Exception e) when (Damaged(e))
         {
             using var owner = RepairLock(target);
@@ -168,6 +171,33 @@ public sealed class SlotPointer(string root)
         return held?.State.Generation;
     }
 
+    // The slot folders the pointer names (current and previous), from its strict metadata only; null without a pointer.
+    internal HashSet<string>? Kept()
+    {
+        using var held = LoadState();
+        return held is null ? null
+            : new(new[] { held.State.Current, held.State.Previous }.OfType<Target>().Select(Folder), StringComparer.OrdinalIgnoreCase);
+    }
+
+    // Every target the pointer names (current, then previous), from its strict metadata only; none without a pointer.
+    internal Target[] Targets()
+    {
+        using var held = LoadState();
+        return held is null ? [] : [.. new[] { held.State.Current, held.State.Previous }.OfType<Target>()];
+    }
+
+    // A package the pointer names that is there but can't be opened to read just now.
+    internal bool Busy() => Targets().Any(Busy);
+
+    internal bool Busy(Target target)
+    {
+        var package = Path.Combine(root, target.Package.Replace('/', Path.DirectorySeparatorChar));
+        try { using var file = new FileStream(package, FileMode.Open, FileAccess.Read, FileShare.Read); return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return e is not (FileNotFoundException or DirectoryNotFoundException); }
+    }
+
+    internal static string Folder(Target target) => target.Slot.RelativePath.Replace('\\', '/').Split('/')[1];
+
     // The generation high-water mark a legacy restoration left; null when none. Damaged is refused, never read as none.
     public long? HighWater()
     {
@@ -250,7 +280,33 @@ public sealed class SlotPointer(string root)
         var current = Math.Max(old?.State.Generation ?? 0, HighWater() ?? 0);
         if (generation is { } given && given <= current) { throw new InvalidOperationException("pointer-generation-not-newer"); }
         if (current == long.MaxValue) { throw new InvalidDataException("Slot pointer generation exhausted."); }
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(new State(next.Target, old?.State.Current, generation ?? current + 1), Json);
+        Write(new State(next.Target, old?.State.Current, generation ?? current + 1), old is not null, beforeCommit);
+    }
+
+    // A relocation of the packages the pointer names (SlotMigration.Relocate), never a switch: the same slots in the same
+    // places under the same generation, so nothing that compares generations (recovery, launch pinning) sees one. Under
+    // the writer lock, by the same replace as a publication; each new name must pass the reference rule, and moved
+    // answers with a new name only for a file it has checked against the slot's digest.
+    internal void Relocate(Func<Target, Target> moved)
+    {
+        NoLinks(root);
+        var lockPath = Path.Combine(root, ".active-slot.lock");
+        NoLinks(lockPath);
+        using var writer = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        using var old = LoadState();
+        if (old is null) { return; }
+        var next = old.State with { Current = moved(old.State.Current), Previous = old.State.Previous is { } previous ? moved(previous) : null };
+        if (next == old.State) { return; }
+        CheckReference(next.Current);
+        if (next.Previous is not null) { CheckReference(next.Previous); }
+        if (next.Current.Slot != old.State.Current.Slot || next.Previous?.Slot != old.State.Previous?.Slot)
+        { throw new InvalidDataException("A package relocation names the same slots."); }
+        Write(next, replace: true, null);
+    }
+
+    void Write(State state, bool replace, Action? beforeCommit)
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(state, Json);
         if (bytes.Length > 8192) { throw new InvalidDataException("Slot pointer exceeds its limit."); }
         var staging = Path.Combine(root, ".active-slot-" + Guid.NewGuid().ToString("N") + ".tmp");
         try
@@ -260,7 +316,7 @@ public sealed class SlotPointer(string root)
             beforeCommit?.Invoke();
             NoLinks(Pointer);
             // ReplaceFileW on Windows; initial same-directory rename must not overwrite a winner.
-            if (old is not null) { File.Replace(staging, Pointer, null); }
+            if (replace) { File.Replace(staging, Pointer, null); }
             else { File.Move(staging, Pointer); }
         }
         finally { File.Delete(staging); }
@@ -403,16 +459,41 @@ public sealed class SlotPointer(string root)
         catch (Exception e) when (Damaged(e) || e is JsonException) { return null; }
     }
 
+    // SlotMigration.Relocate renamed a slot's package (*.nupkg to its kept name, the same digest-checked bytes), and the
+    // kept verification is bound to the whole target: it is rewritten for the new name, so the host and a lost package
+    // still find it (#8485). Only a record in the slot's own write custody is carried over; best effort.
+    internal void Rebind(Target to)
+    {
+        if (!to.Package.EndsWith(SlotMigration.Kept, StringComparison.OrdinalIgnoreCase) || Recall(to) is not null
+            || Recall(to with { Package = Path.ChangeExtension(to.Package, ".nupkg") }) is not { } verified) { return; }
+        try { SlotPreparation.NoLinks(VerifiedFileFor(to), custody: true); }
+        catch (Exception e) when (Damaged(e)) { return; }
+        Remember(to, verified.PackageLength, [.. verified.Files], verified.Required);
+    }
+
     // The launch pin: the remembered result of a full Pin when there is one, otherwise a full Pin.
-    internal Snapshot Launch(Target target)
+    internal Snapshot Launch(Target target, Action<string>? log = null)
     {
         CheckReference(target);
         if (Recall(target) is not { } verified) { return Pin(target); }
-        try { return PinVerified(target, verified); }
+        try { return PinVerified(target, verified, log); }
         catch (Exception e) when (Damaged(e)) { return Pin(target); }
     }
 
-    Snapshot PinVerified(Target target, Verified verified)
+    // The strict pin, or, only when the package file itself is gone, the kept verification (SlotMigration.Prepare's
+    // check of the first bootstrap). A package that is there and differs is still refused.
+    internal Snapshot PinOrVerified(Target target)
+    {
+        try { return Pin(target); }
+        catch (PackageMismatchException) when (!File.Exists(Path.Combine(root, target.Package.Replace('/', Path.DirectorySeparatorChar)))
+            && Recall(target) is { } verified) { return PinVerified(target, verified, null); }
+    }
+
+    // A package that is gone (Dec 18, 2026: Velopack's download deleted it) leaves the kept verification as the one
+    // record of what a full Pin proved: every file must still hash to it, exactly as with the package there, and the
+    // record must be in the slot's own write custody. Nothing can be extracted again until the package is back, so
+    // any difference fails closed.
+    Snapshot PinVerified(Target target, Verified verified, Action<string>? log)
     {
         var directory = Path.Combine(root, target.Slot.RelativePath);
         NoLinks(directory);
@@ -424,9 +505,17 @@ public sealed class SlotPointer(string root)
         {
             var package = Path.Combine(root, target.Package.Replace('/', Path.DirectorySeparatorChar));
             NoLinks(package);
-            var held = new FileStream(package, FileMode.Open, FileAccess.Read, FileShare.Read);
-            snapshot.Held.Add(held);
-            if (held.Length != verified.PackageLength) { throw new PackageMismatchException("Slot package changed since it was verified."); }
+            try
+            {
+                var held = new FileStream(package, FileMode.Open, FileAccess.Read, FileShare.Read);
+                snapshot.Held.Add(held);
+                if (held.Length != verified.PackageLength) { throw new PackageMismatchException("Slot package changed since it was verified."); }
+            }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+            {
+                SlotPreparation.NoLinks(VerifiedFileFor(target), custody: true);
+                log?.Invoke($"stable-entry: slot {target.Slot.Version} has lost its package ({target.Package}); it starts from its kept verification and cannot be repaired until the package is back");
+            }
             // Preparation's checks on an existing slot (SlotPreparation.Validate), but against the kept hashes: write
             // custody of every entry, one match per expected file, and every canonical and required path resolving.
             var pending = new Stack<string>([directory]);

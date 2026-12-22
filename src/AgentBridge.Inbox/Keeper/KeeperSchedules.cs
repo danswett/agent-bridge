@@ -19,7 +19,11 @@ public sealed class KeeperSchedules
     sealed record Rearm(string Session, Guid Epoch, DateTimeOffset Now, Func<string, string?> Arm, TaskCompletionSource Done);
     readonly Channel<object> pending = Channel.CreateUnbounded<object>(new() { SingleReader = true });
     readonly Dictionary<(string Session, string Prompt, long Shape), Queue<Guid>> expected = []; // the loop's own
+    readonly TaskCompletionSource drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly CancellationTokenSource abort = new();
+    int started;
 
+    // After CompleteAsync a notice is dropped: the runtime that raised it has already stopped.
     public void Post(ScheduleNotice notice) => pending.Writer.TryWrite(notice);
 
     // Re-arms the session's schedules from another incarnation: arm queues one keeper prompt ahead of any held mail (null, or why it could
@@ -29,6 +33,20 @@ public sealed class KeeperSchedules
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!pending.Writer.TryWrite(new Rearm(session, epoch, now, arm, done))) { done.TrySetResult(); }
         return done.Task;
+    }
+
+    // #8303 GUsFm/HH_9i: an orderly stop. No more notices are taken, and every one already posted is written before this returns. Only a
+    // write still blocked after `within` is abandoned (said in the log by the caller), so an exceptional shutdown is never held for good.
+    public async Task<bool> CompleteAsync(TimeSpan within)
+    {
+        pending.Writer.TryComplete();
+        if (Volatile.Read(ref started) == 0) { return true; }
+        try { await drained.Task.WaitAsync(within); return true; }
+        catch (TimeoutException)
+        {
+            abort.Cancel();
+            return false;
+        }
     }
 
     public static string? Apply(InboxStore store, ScheduleNotice n) => n.Fired ? store.ScheduleFired(n.Session, n.Epoch, n.RuntimeId, n.At)
@@ -92,10 +110,12 @@ public sealed class KeeperSchedules
 
     public async Task RunAsync(Func<InboxStore> open, Action<string> log, CancellationToken ct)
     {
+        Interlocked.Exchange(ref started, 1);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, abort.Token);
         InboxStore? store = null;
         try
         {
-            await foreach (var item in pending.Reader.ReadAllAsync(ct))
+            await foreach (var item in pending.Reader.ReadAllAsync(stop.Token))
             {
                 if (item is Rearm r)
                 {
@@ -122,12 +142,13 @@ public sealed class KeeperSchedules
                 if (refused is not null) { log($"keeper: schedule #{n.RuntimeId} was not {(n.Fired ? "marked fired" : "recorded")} ({refused})"); }
             }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         finally
         {
             store?.Dispose();
             pending.Writer.TryComplete();
             while (pending.Reader.TryRead(out var left)) { if (left is Rearm r) { r.Done.TrySetResult(); } }
+            drained.TrySetResult();
         }
     }
 }

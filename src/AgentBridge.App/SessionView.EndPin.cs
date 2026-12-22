@@ -34,6 +34,7 @@ public sealed partial class SessionView
         catch (Exception error) when (LayoutReset.IsLayoutCycle(error))
         {
             AppLog.Write("layout cycle in a conversation correction; correction dropped");
+            LayoutCycleTrace.CorrectionCycled?.Invoke();
             return false;
         }
     }
@@ -41,7 +42,9 @@ public sealed partial class SessionView
     internal ItemsUpdatingScrollMode? ConversationAnchoringMode =>
         (ConversationList.ItemsPanelRoot as ItemsStackPanel)?.ItemsUpdatingScrollMode;
 
-    void SetEndPin(bool value) { pinEnd = value; SyncConversationAnchoring(); }
+    void SetEndPin(bool value) { pinEnd = value; if (value) { clampedToEnd = false; } SyncConversationAnchoring(); }
+    // The view is at the end because the list clamped it there, not because the reader went (PinViewChanged).
+    bool clampedToEnd;
 
     void SyncConversationAnchoring()
     {
@@ -142,6 +145,12 @@ public sealed partial class SessionView
             // A later SDK view change can land back from this edge without changing the extent.
             // This input asked to stay at the end, not to release it as a UIA retreat would.
             if (pinEnd) { wheelAtEnd = true; StartWheelLapse(); }
+            // At an end the layout put the view on (clampedToEnd), this is the reader asking for it.
+            else if (clampedToEnd && scrollbarPointers.Count == 0 && !panning && navigationPending is null)
+            {
+                TracePin("end taken again by the reader: a notch down at an end the list clamped the view onto");
+                SetEndPin(true); FollowPinnedEnd();
+            }
             return;
         }
         if (delta > 0 && scroll.VerticalOffset <= 0.5) { return; }
@@ -150,6 +159,8 @@ public sealed partial class SessionView
 
     // The end as it was when the wheel was last turned toward it, until that scroll stops or the reader turns away.
     double? wheelEnd;
+    // The notch that set wheelEnd began within a viewport of the end (review on #8511: judged from the notch's start).
+    bool wheelNear;
 
     // The layout, not the reader, left the view one viewport short of an end it had reached, while the wheel or a pan
     // (which released the pin) was bringing it there: the end is still the destination until the reader turns away (#4243).
@@ -172,6 +183,7 @@ public sealed partial class SessionView
         ReleasePin();
         endLost = lost;
         wheelEnd = towardEnd ? scroll.ScrollableHeight : null;
+        wheelNear = towardEnd && scroll.ScrollableHeight - scroll.VerticalOffset <= scroll.ViewportHeight;
         StartWheelLapse();
     }
 
@@ -206,6 +218,7 @@ public sealed partial class SessionView
         scrollbarPointers.Clear();
         (stationaryRemeasure, stationaryChange) = (0, 0);
         stationaryFromEnd = false;
+        (queuedRemeasure, queuedDrop) = (0, 0);
         endLost = false;
         wheelAtEnd = false;
         // An unfinished notch belongs to the input that was reset: kept, a later view change at the old end re-pinned a
@@ -214,9 +227,20 @@ public sealed partial class SessionView
     }
 
     (double Offset, double Extent)? seen;
+    // Reply corrections to the end queued by KeepPlace and not yet run.
+    int endKeepsQueued;
     double stationaryRemeasure;
     double stationaryChange;
     bool stationaryFromEnd;
+    // A landing split over view changes while a correction is queued: its drop so far and the remeasure that allowed it.
+    double queuedRemeasure;
+    double queuedDrop;
+    // The window opens with the first queued correction: a closed window's allowance never carries into it.
+    void EndKeepQueued() { if (endKeepsQueued++ == 0) { (queuedRemeasure, queuedDrop) = (0, 0); } }
+    // The last queued correction ran or was never queued: the window closes. A landing it allowed that is still under way
+    // (a drain mid-landing, rejected while scrolling) is the list's until its final view change; else its allowance ends here.
+    void EndKeepDone() { if (--endKeepsQueued == 0 && !LandingUnderWay()) { (queuedRemeasure, queuedDrop, stationaryRemeasure, stationaryChange) = (0, 0, 0, 0); stationaryFromEnd = false; } }
+    bool LandingUnderWay() => queuedDrop >= 0.5;
 
     // Layout and stationary view events must not consume the evidence for the next anchored move.
     void RememberStillExtent(ScrollViewer scroll)
@@ -249,7 +273,7 @@ public sealed partial class SessionView
         if (seen is { } at && (at.Offset >= at.Extent - ConversationFollow.EndFollowSlack || stationaryFromEnd) && offset < at.Offset - 8
             && Math.Max(Math.Abs(extent - at.Extent), stationaryRemeasure) > 8 && Math.Abs(extent - offset - scroll.ViewportHeight) <= 8
             && keyTarget is null && scrollbarPointers.Count == 0 && navigationPending is null) { endLost = true; }
-        if (offset >= extent - 0.5) { endLost = false; }
+        if (offset >= extent - 0.5) { endLost = false; (queuedRemeasure, queuedDrop) = (0, 0); }
         // Native measure/arrange can coerce the offset before returning to the UI dispatcher.
         // Only that synchronous layout owns these moves; reader input still releases directly.
         if (conversationLayoutDepth == 0 && (pinEnd || anchoring is { } pending && Math.Abs(pending - extent) <= ConversationFollow.EndFollowSlack) && seen is { } was && offset < was.Offset - 0.5 && extent - offset > was.Extent - was.Offset + 0.5)
@@ -257,30 +281,73 @@ public sealed partial class SessionView
             var (change, drop, gap) = (was.Extent - extent, was.Offset - offset, extent - offset);
             var remeasure = Math.Max(Math.Abs(change), stationaryRemeasure);
             var shrink = Math.Abs(change) >= 0.5 ? change : stationaryChange;
+            var (keptRemeasure, keptDrop) = (remeasure + queuedRemeasure, drop + queuedDrop);
             // A shrink above moves the view by at most the extent delta, and a real remeasure (seen before or
             // with this move) can shift the virtualised anchor to one viewport short of the end. A drop under a
             // text line is layout rounding. Anything else, such as a reader stepping or paging back, is the person's move.
+            // A remeasure while a reply's correction to the end is queued is the list landing the grown reply short of
+            // its new end, which that correction is about to put right (owner, Dec 18: a streaming reply or a new message
+            // left a pinned view a little short of the end, and never followed again).
             var layoutOnly = wheelAtEnd || gap <= 1.5 || drop <= 8 || shrink >= 0.5 && drop <= shrink + 1.5
-                || Math.Max(remeasure, was.Offset - was.Extent) > 8 && Math.Abs(gap - scroll.ViewportHeight) <= 8;
+                || Math.Max(remeasure, was.Offset - was.Extent) > 8 && Math.Abs(gap - scroll.ViewportHeight) <= 8
+                || (endKeepsQueued > 0 || LandingUnderWay()) && keptRemeasure >= 0.5 && keptDrop <= keptRemeasure + 8;
+            if (layoutOnly && (endKeepsQueued > 0 || LandingUnderWay())) { (queuedRemeasure, queuedDrop) = (keptRemeasure, keptDrop); }
             if (!layoutOnly && (anchoring is not { } asked || Math.Abs(offset - asked) >= 0.5)) { ReleasePin(); }
         }
-        if (anchoring is { } target && Math.Abs(target - extent) <= ConversationFollow.EndFollowSlack && Math.Abs(offset - extent) <= ConversationFollow.EndFollowSlack) { SetEndPin(true); }
+        if (anchoring is { } target && Math.Abs(target - extent) <= ConversationFollow.EndFollowSlack && Math.Abs(offset - extent) <= ConversationFollow.EndFollowSlack)
+        {
+            if (!pinEnd) { TracePin($"end taken again by layout: our correction landed on the end at {offset:0.#} of {extent:0.#}"); }
+            SetEndPin(true);
+        }
+        // A reader back from the end did not return to it when the conversation got shorter under them and the list
+        // clamped the view onto its new end: a reply they were reading left the live list for a history row, the offset
+        // fell with the extent, and "at the end" re-engaged following and took them to wherever the end went next
+        // (owner, Dec 16; hosted measure on #7933: 200 back, not followed, moved 12,253 and left pinned). Only a view
+        // that moved up onto a lower end is this; any other move of the view ends it. A reader's own notch toward the
+        // end (wheelEnd) from within a viewport of it, that the list clamps onto its remeasured end, is the reader
+        // reaching it, not this (#1756 on 15455: bounced back from the end and never followed again).
+        if (seen is { } from && Math.Abs(offset - from.Offset) >= 0.5)
+        {
+            var notchToEnd = wheelEnd is not null && wheelNear;
+            var clamped = !pinEnd && offset < from.Offset - 0.5 && offset >= extent - 0.5
+                && from.Offset < from.Extent - ConversationFollow.EndFollowSlack;
+            if (clamped)
+            {
+                TracePin(notchToEnd
+                    ? $"reader's notch reached an end the list remeasured, from {from.Offset:0.#} of {from.Extent:0.#} to {offset:0.#} of {extent:0.#}"
+                    : $"list clamped a reader back from the end onto a lower end, from {from.Offset:0.#} of {from.Extent:0.#} to {offset:0.#} of {extent:0.#}; not followed");
+            }
+            clampedToEnd = clamped && !notchToEnd;
+        }
+        // A notch clamped onto a lower end part way keeps that end as its destination, so later growth is still reached.
+        if (wheelEnd is { } aim && offset >= extent - 0.5 && extent < aim) { wheelEnd = extent; }
         // The person's own scroll (wheel, arrow, key) landing on the very end re-engages the pin (#4243; #1756 case 5),
         // so the last rows realising as the end comes into view are followed, not left above it.
         // A reply that grew during the notch moved the end on; the reader still scrolled as far as there was (wheelEnd).
-        if (final && !pinEnd && conversationLayoutDepth == 0 && extent > 0 && offset >= Math.Min(extent, wheelEnd ?? extent) - 0.5
-            && scrollbarPointers.Count == 0 && !panning && navigationPending is null) { SetEndPin(true); }
+        var repinned = false;
+        if (final && !pinEnd && !clampedToEnd && conversationLayoutDepth == 0 && extent > 0 && offset >= Math.Min(extent, wheelEnd ?? extent) - 0.5
+            && scrollbarPointers.Count == 0 && !panning && navigationPending is null)
+        {
+            TracePin($"end taken again by the reader's own scroll at {offset:0.#} of {extent:0.#}");
+            SetEndPin(true);
+            repinned = true;
+        }
         if (final) { wheelEnd = null; }
         // Still pinned after a move back: layout's, not the person's (they would have released it). Undone even
         // under the pointer, as the hover hold is for moving what is read, and this already moved it (#4243).
-        if (pinEnd && seen is { } before && offset < before.Offset - 0.5) { pinCoerced = true; }
+        if (pinEnd && seen is { } before && offset < before.Offset - 0.5)
+        {
+            if (!pinCoerced && !repinned) { TracePin($"followed view moved back {before.Offset - offset:0.#} with the extent going from {before.Extent:0.#} to {extent:0.#}"); }
+            pinCoerced = true;
+        }
         if (Math.Abs(offset - extent) <= 0.5) { pinCoerced = false; }
         if (seen is { } moved && Math.Abs(offset - moved.Offset) >= 0.5)
         {
             (stationaryRemeasure, stationaryChange) = (0, 0); stationaryFromEnd = false;
         }
         seen = (offset, extent);
-        if (final) { wheelAtEnd = false; }
+        // A landing ends with its final view change: a later move is judged on its own.
+        if (final) { wheelAtEnd = false; (queuedRemeasure, queuedDrop) = (0, 0); }
         SyncConversationAnchoring();
     }
     // A final event can belong to a correction queued before this navigation request.
@@ -289,14 +356,19 @@ public sealed partial class SessionView
     // The person is scrolling: the view is theirs from here, and stays where they leave it.
     internal void ReleasePin([System.Runtime.CompilerServices.CallerMemberName] string by = "", [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
     {
-        restoreReading = null; pinEnd = false; pinCoerced = false; endLost = false; wheelAtEnd = false; wheelEnd = null; navigationPending = null; anchoring = null; stationaryRemeasure = stationaryChange = 0; stationaryFromEnd = false; pinReleases++;
+        var followed = pinEnd;
+        restoreReading = null; pinEnd = false; clampedToEnd = false; pinCoerced = false; endLost = false; wheelAtEnd = false; wheelEnd = null; navigationPending = null; anchoring = null; stationaryRemeasure = stationaryChange = 0; stationaryFromEnd = false; queuedRemeasure = queuedDrop = 0; pinReleases++;
         RecordPin(pinReleased, $"{by}:{line} at ({ConversationScroll?.VerticalOffset}, {ConversationScroll?.ScrollableHeight}) seen={seen} layoutDepth={conversationLayoutDepth}");
+        if (followed) { TracePin($"end let go by {by}:{line}"); }
         SyncConversationAnchoring();
         if (historyFirstFrame is null && history is { } stored && historyVisible < stored.Turns.Count) { historyDraw?.Start(); }
     }
 
-    bool HistoryAtEnd() => navigationPending is null && scrollbarPointers.Count == 0 && (pinEnd || !panning && !ReaderScrolling && keyTarget is null
-        && ConversationScroll is { ScrollableHeight: > 0 } scroll && scroll.VerticalOffset >= scroll.ScrollableHeight - ConversationFollow.EndFollowSlack);
+    // By position, only where the reader put the view: not an end the list clamped it onto, nor one that came to a view
+    // that has not moved since it was back from the end (the extent fell to it with no view change at all).
+    bool HistoryAtEnd() => navigationPending is null && scrollbarPointers.Count == 0 && (pinEnd || !panning && !ReaderScrolling && keyTarget is null && !clampedToEnd
+        && ConversationScroll is { ScrollableHeight: > 0 } scroll && scroll.VerticalOffset >= scroll.ScrollableHeight - ConversationFollow.EndFollowSlack
+        && !(seen is { } last && Math.Abs(scroll.VerticalOffset - last.Offset) < 0.5 && last.Offset < last.Extent - ConversationFollow.EndFollowSlack));
 
     // Older turns can finish measuring after KeepPlace restored an earlier end. Follow the
     // measured end on layout and final view changes, including while an older target is pending.
@@ -352,8 +424,21 @@ public sealed partial class SessionView
     // Counts the corrections that moved the view (#3782, #3842); OnConversationLaidOut skips them in a storm.
     readonly LayoutStormGuard layoutStorm = new(TimeProvider.System);
 
-    void Anchoring(ScrollViewer scroll, double to)
+    // #1756: what the pin did, for a report of the view leaving the bottom or bouncing there to be read back from the
+    // session it happened in. The code path and the numbers only, and no more than PinTrace lets through.
+    readonly PinTrace pinTrace = new(TimeProvider.System);
+    Action<string> pinLog = AppLog.Write;
+
+    void TracePin(string what)
     {
+        var scroll = ConversationScroll;
+        foreach (var line in pinTrace.Lines($"{what}; view {scroll?.VerticalOffset:0.#} of {scroll?.ScrollableHeight:0.#}, viewport {scroll?.ViewportHeight:0.#}; pinned={pinEnd} scrolling={scrolling} wheel={wheelStarting} panning={panning} gripped={follow.Gripped} over={follow.Held} bars={scrollbarPointers.Count} key={keyTarget is not null} layout={conversationLayoutDepth}")) { pinLog(line); }
+    }
+
+    void Anchoring(ScrollViewer scroll, double to, [System.Runtime.CompilerServices.CallerMemberName] string by = "")
+    {
+        // A correction of ours that takes the view up within a viewport of the end is what a bounce at the bottom looks like.
+        if (to < scroll.VerticalOffset - 0.5 && scroll.ScrollableHeight - scroll.VerticalOffset <= scroll.ViewportHeight) { TracePin($"{by} moved the view up {scroll.VerticalOffset - to:0.#} near the end"); }
         layoutStorm.Run();
         anchoring = to;
         anchorAt = to;

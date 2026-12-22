@@ -76,9 +76,19 @@ public sealed class KeeperScheduleTests : IDisposable
         using (Open()) { }
         Sql("DROP TABLE keeper_schedules; PRAGMA user_version=6;");
         using var migrated = Open();
-        Assert.Equal((object)7L, migrated.Pragma("user_version"));
+        Assert.Equal((object)6L, migrated.Pragma("user_version"));
         Assert.Null(migrated.RecordSchedule("sess", epoch, 1, "p", 60_000, true, now));
         Assert.Single(migrated.Schedules("sess"));
+    }
+
+    [Fact]
+    public void A_store_with_the_ledger_stays_at_version_6_so_a_version_6_only_keeper_opens_it()
+    {
+        using (var s = Open()) { Assert.Null(s.RecordSchedule("sess", epoch, 1, "p", 60_000, true, now)); }
+        // Older keepers accept exactly version 6 and never name keeper_schedules, so the ledger must not bump the version.
+        Assert.Equal((6L, 1L), ((long)Sql("PRAGMA user_version")!, (long)Sql("SELECT count(*) FROM sqlite_schema WHERE name = 'keeper_schedules'")!));
+        using var reopened = Open();
+        Assert.Single(reopened.Schedules("sess"));
     }
 
     [Fact]
@@ -242,5 +252,23 @@ public sealed class KeeperScheduleTests : IDisposable
         Assert.Null(s.SetOwner("sess", InputOwner.Inbox, InputOwner.Legacy));
         Assert.Empty(s.Schedules("sess"));
         Assert.Single(s.Schedules("other"));
+    }
+
+    // #8303 GUsFm/HH_9i: an orderly stop (Complete) writes every notice already posted before the recorder ends; a later one is dropped.
+    [Fact]
+    public async Task Completing_the_recorder_writes_every_notice_already_posted()
+    {
+        var recorder = new KeeperSchedules();
+        var gate = new TaskCompletionSource();
+        var run = recorder.RunAsync(() => { gate.Task.Wait(); return Open(); }, _ => { }, default);
+        for (var i = 1; i <= 20; i++) { recorder.Post(new("sess", epoch, i, false, "p", 60_000, true, now)); }
+        var done = recorder.CompleteAsync(TimeSpan.FromSeconds(10));
+        recorder.Post(new("sess", epoch, 99, false, "late", 60_000, true, now));
+        Assert.False(done.IsCompleted);
+        gate.SetResult();
+        await done.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(run.IsCompleted);
+        using var s = Open();
+        Assert.Equal(Enumerable.Range(1, 20).Select(i => (long)i), s.Schedules("sess").Select(x => x.RuntimeId).Order());
     }
 }
