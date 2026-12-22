@@ -324,7 +324,7 @@ public sealed class AccountKeyringTests
         Assert.Equal(("identity", AccountKeyringState.Unavailable), (pull.Reason, pull.State));
         var a = Make(records);
         a.Key.Dispose();
-        pull = await a.Ring.PullAsync();
+        pull = await new AccountKeyring(records, new(a.Id, a.Key), Account, a.Store).PullAsync();
         Assert.Equal(("identity", AccountKeyringState.Unavailable), (pull.Reason, pull.State));
         Assert.Empty(records.Rows);
     }

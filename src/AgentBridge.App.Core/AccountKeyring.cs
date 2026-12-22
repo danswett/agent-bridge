@@ -29,7 +29,13 @@ public interface IKeyValueStore
 // The device key as its public point and raw ECDH (P256KeyPair.Dh), so a key the TPM keeps serves as well.
 public sealed record AccountKeyringIdentity(string DeviceId, byte[] Point, Func<byte[], byte[]> Agree)
 {
-    public AccountKeyringIdentity(string deviceId, ECDiffieHellman key) : this(deviceId, AccountKey.PublicPoint(key), peer => AccountKey.Agree(key, peer)) { }
+    public AccountKeyringIdentity(string deviceId, ECDiffieHellman key) : this(deviceId, PointOf(key), peer => AccountKey.Agree(key, peer)) { }
+    // A key it cannot read (another curve, or disposed) has no point, so its pulls are Unavailable("identity").
+    static byte[] PointOf(ECDiffieHellman key)
+    {
+        try { return AccountKey.PublicPoint(key); }
+        catch (Exception e) when (e is AccountKeyException or CryptographicException or ObjectDisposedException) { return []; }
+    }
 }
 public sealed record AccountEpochKey(byte[] EpochKey, string Epoch);
 public enum AccountKeyringState { Ready, Waiting, Unavailable }
