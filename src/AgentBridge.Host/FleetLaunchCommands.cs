@@ -198,7 +198,12 @@ public static class FleetLaunchCommands
     static async Task<(FleetLaunchInput Input, string Profile, TimeSpan? Wait)> ParseAsync(IReadOnlyList<string> args, TextReader input,
         Func<string, Stream>? openPromptFile, Func<Stream>? standardInput, string root)
     {
-        void Invalid(string? field = null) => throw new FleetLaunchDenied("bad-argument", field: field);
+        // A known hyphenated flag is named by its trusted field name, since the refusal keeps only plain names; unknown flags stay sanitized.
+        void Invalid(string? field = null) => throw new FleetLaunchDenied("bad-argument", field: field switch
+        {
+            "--prompt-file" => "promptFile", "--launch-profile" => "launchProfile", "--display-role" => "displayRole",
+            "--end-when-idle" => "endWhenIdle", _ => field,
+        });
         if (args.Count < 2 || args[0] != "fleet" || args[1] != "launch") { Invalid(); }
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var values = new Dictionary<string, object?> { ["version"] = 1 };
