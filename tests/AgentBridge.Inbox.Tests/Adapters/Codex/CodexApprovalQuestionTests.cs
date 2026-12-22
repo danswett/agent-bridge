@@ -274,6 +274,39 @@ public sealed class CodexApprovalQuestionTests
         Assert.Equal(["call_1", "patch_1"], (await Open()).Select(q => adapter.Question(q)!.ItemId).Order());
     }
 
+    // Review of #8233: one that opens nothing, read before turn/start is answered, used to be lost: no turn was open to name yet.
+    [Theory]
+    [InlineData(false, new[] { "negotiated", "turn-start", "approval-not-shown", "question" })]
+    [InlineData(true, new[] { "negotiated", "turn-start", "turn-end:completed", "turn-start", "approval-not-shown" })]   // the last is the later turn's
+    public async Task An_approval_not_shown_read_before_turn_start_is_answered_says_so_once_that_turn_is_confirmed_and_not_after_it_ended(bool endedFirst, string[] kinds)
+    {
+        await Negotiated();
+        var send = adapter.SendAsync(Env("do it"), default);
+        var start = await server.Next();
+        var hidden = Command.Replace("\"additionalPermissions\":null", "\"additionalPermissions\":{\"network\":{\"enabled\":true}}");
+        AskCommand("7", hidden);
+        AskCommand("8", hidden.Replace("turn_1", "turn_stray"));   // another turn's: nothing of ours waits on it
+        if (endedFirst) { server.Say("""{"method":"turn/completed","params":{"threadId":"thr_1","turn":{"id":"turn_1","status":"completed"}}}"""); }
+        await Open();
+
+        server.Reply(start, """{"turn":{"id":"turn_1"}}""");
+        await send.WaitAsync(Within);
+        if (endedFirst)
+        {
+            // The next turn's own hidden request still says so: what was kept is gone, not the event.
+            var next = adapter.SendAsync(Env("again"), default);
+            server.Reply(await server.Next(), """{"turn":{"id":"turn_2"}}""");
+            await next.WaitAsync(Within);
+            AskCommand("10", hidden.Replace("turn_1", "turn_2"));
+        }
+        else { AskInput(); }   // a question after it, so every event before this one has been raised
+
+        var events = await Events(kinds.Length);
+        Assert.Equal(kinds, events.Select(e => e.Kind));
+        Assert.Equal(endedFirst ? "turn_2" : "turn_1", events.Single(e => e.Kind == "approval-not-shown").TurnId);
+        Assert.True(await server.Silent());
+    }
+
     [Fact]
     public async Task Past_the_cap_an_approval_opens_nothing_and_a_user_input_question_beside_one_is_what_it_always_was()
     {

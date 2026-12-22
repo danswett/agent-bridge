@@ -177,6 +177,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     // and for at most MostNotShown of them: a runtime that repeats one, or sends many, cannot push real events out of the log.
     const int MostNotShown = 64;
     readonly HashSet<string> notShown = [];
+    // Read while turn/start is unanswered: the turn they name is checked, and the event raised, once the answer names the turn.
+    readonly List<(JsonElement Id, string Turn)> unshownEarly = [];
     void NotShown(JsonElement id, JsonElement p, string turn)
     {
         lock (gate) { if (!lost && threadId is not null && Text(p, "threadId") == threadId) { Unshown(id, turn); } }
@@ -184,6 +186,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     // Caller holds the gate.
     void Unshown(JsonElement id, string turn)
     {
+        if (current is null && writing is not null) { if (unshownEarly.Count < MostNotShown) { unshownEarly.Add((id, turn)); } return; }
         if (current?.Id == turn && notShown.Count < MostNotShown && notShown.Add(id.GetRawText())) { Emit("approval-not-shown", null, null, turn: turn); }
     }
     static bool None(JsonElement e, string name) => Prop(e, name).ValueKind is JsonValueKind.Undefined or JsonValueKind.Null;
@@ -241,6 +244,9 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         // Secret-only requests that waited for the turn id: those of the turn now confirmed are settled; another turn's are never answered.
         if (others) { foreach (var s in secrets.Where(s => s.Turn == turn)) { SkipSecrets(s.Id, s.Question); } }
         if (others || turn is null) { secrets.Clear(); }
+        // Hidden approvals that waited for the turn id: those of the turn now confirmed are raised, unless it already ended.
+        if (others && !earlyEnd.ContainsKey(turn!)) { foreach (var u in unshownEarly.Where(u => u.Turn == turn)) { Unshown(u.Id, u.Turn); } }
+        if (others || turn is null) { unshownEarly.Clear(); }
         foreach (var q in questions.Values.Where(q => turn is null || q.Turn == turn != others).ToArray())
         {
             questions.Remove(q.Question.Id); retired.Add(q.Question.Id);
@@ -472,7 +478,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         {
             if (writing is not null || current is not null || quiesced || lost || held.Count == 0) { return; }
             (writing, op) = (held[0], held[0]);
-            held.RemoveAt(0); earlyContent.Clear(); earlyEnd.Clear();
+            held.RemoveAt(0); earlyContent.Clear(); earlyEnd.Clear(); unshownEarly.Clear();
             (start, op.Payload) = (new(threadId!, [new("text", Encoding.UTF8.GetString(op.Payload!.Value.Span))], planModel is { } planned ? new("plan", new(planned)) : null), null);
         }
         string id;
