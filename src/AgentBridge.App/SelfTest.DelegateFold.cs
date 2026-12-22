@@ -188,13 +188,13 @@ static partial class SelfTest
             await demo.Upsert(original with { UpdatedAt = DateTimeOffset.UtcNow });
             await Until(() => card.Delegates.HasFold && Drawn(toggle), TimeSpan.FromSeconds(10));
 
-            // Two started within a minute are one "Started 2 delegates" line with no name to go to: focus goes to where the delegates are listed.
+            // Two started within a minute share one line that names both (#661 D3): focus goes to its first name.
             toggle.Focus(FocusState.Keyboard);
             await Task.Delay(200);
             await demo.Upsert(original with { UpdatedAt = DateTimeOffset.UtcNow, Subagents = original.Subagents!.Where(a => a.Id is "demo-agent-witness" or "demo-agent-suite").ToArray() });
-            var strip = ById<ListView>(view, "DelegateStrip");
-            var toStrip = await Until(() => !card.Delegates.HasFold && FocusManager.GetFocusedElement(window.RootElement.XamlRoot) is ListViewItem item && strip is not null && Under(item, strip), TimeSpan.FromSeconds(5));
-            check(toStrip, $"moves focus to the delegate strip when the fold goes and its one line, \"Started 2 delegates\", has no name to go to ({FocusManager.GetFocusedElement(window.RootElement.XamlRoot)?.GetType().Name}; {card.Delegates.Events.Count} lines)");
+            var toShared = await Until(() => !card.Delegates.HasFold && card.Delegates.Events is [{ Names.Count: 2 } shared]
+                && FocusManager.GetFocusedElement(window.RootElement.XamlRoot) is HyperlinkButton { Tag: string id } && id == shared.Names[0].Id, TimeSpan.FromSeconds(5));
+            check(toShared, $"moves focus to the first name on the one line, \"Started A and B\", when the fold goes ({FocusManager.GetFocusedElement(window.RootElement.XamlRoot)?.GetType().Name}; {card.Delegates.Events.Count} lines)");
             await demo.Upsert(original with { UpdatedAt = DateTimeOffset.UtcNow });
             await Until(() => card.Delegates.HasFold && Drawn(toggle), TimeSpan.FromSeconds(10));
         }
