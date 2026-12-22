@@ -67,16 +67,20 @@ static class CiClusterMain
         var artifacts = CiClusterPrs.Artifacts(s.Gh("api", $"repos/{s.Repository}/actions/runs/{run.Id}/artifacts?per_page=100"));
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
         var complete = true;
+        var green = new HashSet<string>(StringComparer.Ordinal);
         bool Take(string name)
         {
             if (s.Read(artifacts[name], $"main run {run.Id} {name}", main: true, refuse: Withheld) is not { } outcomes) return complete = false;
+            // A failure in a shard whose job still succeeded was retried to a pass there, even when another job turned the run red.
+            var retried = green.Contains(name[(name.StartsWith("coverage-", StringComparison.Ordinal) ? "coverage-".Length : "test-hang-".Length)..]);
             foreach (var g in open)
-                if (outcomes.TryGetValue(g.Test, out var o)) result[g.Test] = CiClusterTrx.Worse(result.GetValueOrDefault(g.Test), o);
+                if (outcomes.TryGetValue(g.Test, out var o))
+                    result[g.Test] = CiClusterTrx.Worse(result.GetValueOrDefault(g.Test), retried && o == "Failed" ? "Retried" : o);
             return true;
         }
         // Every shard's results, so a pass on one platform can't hide a failure on another: each coverage TRX (passed and
         // failed), and test-hang where a shard has no coverage. Every product shard the run ran, green ones too, must have left one.
-        if (Unaccounted(run, artifacts, s)) complete = false;
+        if (Unaccounted(run, artifacts, s, green)) complete = false;
         foreach (var name in artifacts.Keys.Where(n => n.StartsWith("coverage-", StringComparison.Ordinal)
                 || (n.StartsWith("test-hang-", StringComparison.Ordinal) && !artifacts.ContainsKey("coverage-" + n["test-hang-".Length..])))
             .Order(StringComparer.Ordinal))
@@ -111,8 +115,11 @@ static class CiClusterMain
         return null;
     }
 
-    /// <summary>Whether a product shard the run ran (passed or not), or one past the jobs page, left no coverage or test-hang artifact to read.</summary>
-    static bool Unaccounted(MainRun run, Dictionary<string, CiClusterArtifact> artifacts, CiClusterSession s)
+    /// <summary>
+    /// Whether a product shard the run ran (passed or not), or one past the jobs page, left no coverage or test-hang artifact to read.
+    /// Fills <paramref name="green"/> with the shard keys whose job succeeded.
+    /// </summary>
+    static bool Unaccounted(MainRun run, Dictionary<string, CiClusterArtifact> artifacts, CiClusterSession s, HashSet<string> green)
     {
         var page = JsonSerializer.Deserialize<JsonElement>(s.Gh("api", $"repos/{s.Repository}/actions/runs/{run.Id}/jobs?filter=latest&per_page=100"));
         var jobs = page.GetProperty("jobs");
@@ -123,6 +130,7 @@ static class CiClusterMain
             if (!name.StartsWith("product (", StringComparison.Ordinal) || job.GetProperty("conclusion").GetString() == "skipped") continue;
             var shard = CiClusterPrs.ShardPattern().Match(name);
             var key = shard.Success ? $"{shard.Groups["os"].Value}-{shard.Groups["k"].Value}" : name["product (".Length..^1] + "-1";
+            if (job.GetProperty("conclusion").GetString() == "success") green.Add(key);
             if (!artifacts.ContainsKey("test-hang-" + key) && !artifacts.ContainsKey("coverage-" + key))
                 return true;
         }

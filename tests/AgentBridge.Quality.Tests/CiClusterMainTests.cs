@@ -52,6 +52,7 @@ public sealed class CiClusterMainTests
     [InlineData("no-artifact", "UNKNOWN")]
     [InlineData("green-retry", "UNKNOWN")]
     [InlineData("green-missing", "UNKNOWN")] // a green Windows shard published no coverage: its result is unknown
+    [InlineData("retry-in-red-run", "UNKNOWN")] // the shard's retry passed; an unrelated job turned the run red
     public void A_linux_pass_never_hides_a_windows_failure_in_the_same_main_run(string run, string expected)
     {
         var f = TwoPrs();
@@ -61,10 +62,11 @@ public sealed class CiClusterMainTests
             ? Artifacts(("coverage-ubuntu-latest-1", 901))
             : Artifacts(("coverage-ubuntu-latest-1", 901), ("coverage-windows-latest-2", 902), ("test-hang-windows-latest-2", 903));
         f.Rest[$"repos/{Repo}/actions/runs/900/jobs?filter=latest&per_page=100"] =
-            Jobs(("plan", "success"), ("product (ubuntu-latest, 1/4)", "success"), ("product (windows-latest, 2/9)", run.StartsWith("green", StringComparison.Ordinal) ? "success" : "failure"));
+            Jobs(("plan", "success"), ("app (win-x64)", run == "retry-in-red-run" ? "failure" : "success"), ("product (ubuntu-latest, 1/4)", "success"),
+                ("product (windows-latest, 2/9)", run is "green-retry" or "green-missing" or "retry-in-red-run" ? "success" : "failure"));
         f.Zips[$"repos/{Repo}/actions/artifacts/901/zip"] = CiClusterTrxTests.Zip(("T.X", "Passed"));
         // A green run's Windows shard kept the failed first attempt beside the retry that passed (product-test-retry).
-        f.Zips[$"repos/{Repo}/actions/artifacts/902/zip"] = run == "green-retry"
+        f.Zips[$"repos/{Repo}/actions/artifacts/902/zip"] = run is "green-retry" or "retry-in-red-run"
             ? CiClusterTrxTests.Zip(("T.X", "Failed"), ("T.X", "Passed")) : CiClusterTrxTests.Zip(("T.X", "Failed"));
         f.Zips[$"repos/{Repo}/actions/artifacts/903/zip"] = CiClusterTrxTests.Zip(("T.X", "Failed"));
         var finding = Assert.Single(f.Classify().Findings);
