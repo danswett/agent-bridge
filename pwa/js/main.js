@@ -1142,6 +1142,9 @@ function begin(account) {
   });
 
   $('signout').onclick = async () => {
+    // A repeat click would find roaming already signed out and close the relay under the first.
+    if ($('signout').disabled) { return; }
+    $('signout').disabled = true;
     await sentImages.clear();
     earlyLink = null;
     followLink = null;
