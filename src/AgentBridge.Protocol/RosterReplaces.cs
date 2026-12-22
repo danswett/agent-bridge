@@ -40,9 +40,10 @@ public static class RosterReplaces
         row.TryGetProperty(ChainMember, out var chain) && ValidChainRow(row) ? [.. chain.EnumerateArray().Select(e => e.GetString()!)] : null;
 
     // A launch's chain: the id it replaces, then that session's own chain, stopping at a repeat, a bad id, its own session or the cap.
-    // Null when nothing older is known, since replaces alone says the same.
+    // Null when nothing older is known, since replaces alone says the same, and when replaces itself is not canonical or is its own session.
     public static IReadOnlyList<string>? Chain(string replaces, IEnumerable<string> older, string? self)
     {
+        if (!FleetSessionId.IsCanonical(replaces) || replaces == self) { return null; }
         var chain = new List<string> { replaces };
         foreach (var id in older)
         {

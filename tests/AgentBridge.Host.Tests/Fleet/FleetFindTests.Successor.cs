@@ -152,6 +152,8 @@ public sealed partial class FleetFindTests
         Assert.Empty(FleetList.LineageOf(snapshot, X));
         Assert.Equal([Y, X, W], RosterReplaces.Chain(Y, [X, W, Y, Z], self: null));
         Assert.Null(RosterReplaces.Chain(Y, [Z, X], self: Z));
+        Assert.Null(RosterReplaces.Chain(Y, [X, W], self: Y));
+        Assert.Null(RosterReplaces.Chain("not-a-session", [X, W], self: null));
         Assert.Equal(RosterReplaces.MaxChain, RosterReplaces.Chain(Y, Enumerable.Range(1, 20).Select(n => $"{n:x8}-0000-4000-8000-000000000000"), null)!.Count);
     }
 

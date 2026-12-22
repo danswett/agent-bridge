@@ -41,6 +41,19 @@ public sealed class FleetReplacesTests
         Assert.False(rows[HaContract.NodeId(source.Sessions[1].Id)].TryGetProperty("replaces", out _));
     }
 
+    // One read of the hook per row, so replaces and the chain it starts with can never come from two different answers.
+    [Fact]
+    public async Task The_replaces_hook_is_read_once_per_row_for_both_members()
+    {
+        source.Sessions = [FleetPublisherTests.NewSession(1)];
+        var calls = 0;
+        var publisher = new FleetPublisher(source, "machine", time: time, replaces: (_, _) => { calls++; return Old; },
+            replacesChain: (_, _) => [Old, "1b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0"]);
+        Assert.True(await publisher.PublishAsync(Put, force: true, relaySupportsReplaces: true, relaySupportsReplacesChain: true));
+        Assert.Equal(1, calls);
+        Assert.Equal([Old, "1b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0"], RosterReplaces.ReadChain(sent[^1].GetProperty("sessions")[0]));
+    }
+
     [Theory]
     [InlineData(Old, null, true)]
     [InlineData("0b1c2d3e4f506172", null, false)]
