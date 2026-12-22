@@ -285,7 +285,7 @@ shared cross-node storage; no live probe is added.
 - Same machine means local delivery through the same signed receiver checks (owner-approved 14:34 PT Nov 21, 2026). A target device id equal to the sending host's own id routes locally, even without relay presence for itself. The host passes the signed envelope through the same receiver, replay/rate limits and reply-target gates, bound to its own device key and current signed-in account; it never opens a remote channel to itself. Unknown other host IDs refuse loudly as `noSuchMachine`. With `laneDelivery` off a busy local Copilot target (including one in the [background-only wait](#copilot-background-only-wait)) is refused as `busy`, not `offline`; with it on, an authorized busy Copilot offer follows the host `pending` path above.
 - Every host signed in to the account and present on the relay is trusted; there is no pin, and no per-device approval or
   revocation by the signed roster until the roster lands.
-- Text only, at most 4096 characters (a longer CLI send to this host goes as a saved file, above). Delivery uses the same typing routine the Home Assistant reply path
+- Text, at most 4096 characters (a longer CLI send to this host goes as a saved file, above), with optional files (see [Attachments](#attachments-additive-no-version-change)). Delivery uses the same typing routine the Home Assistant reply path
   uses, and text goes only into an idle session (capability-authorized Copilot urgent too; a queueable send is held through the [background-only wait](#copilot-background-only-wait); a working Claude too, only with `agentMessaging.claudeBusyQueue`, proposed, off by default; see [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)) with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words; under a labeled top rule it must be empty, else `composerNotEmpty`: [host-replies.md](../host-replies.md#claude-code-and-codex), #4791). Delivered text starts with one fixed
   prefix line naming the sending machine and session on legacy and live lane paths; restart recovery retains the canonical journal frame as noted above.
 - Launched sessions in any permission mode (#6159): with messaging explicitly on (`remote: "own-account"` or `scope: "same-person"`), a session receives only if this host launched it (in `ask` or allow-all mode) and either the existing `agentMessaging.allowAllTargets` plus exact `agentMessaging.allowAllTargetSessions` list grants it, or `agentMessaging.allowAllLaunchedTargets` is on for this machine. That switch is on when absent (#5884), so with messaging explicitly on (a fresh install seeds `scope`) every live session this host launched receives with nothing set by hand; an explicit `false` or an invalid/non-boolean value is off, off and kill still refuse, and it is read afresh per message. It is independent of the unchanged list path; display names and wildcards never grant access.
@@ -318,8 +318,16 @@ a name of at most 255 UTF-8 bytes with no control characters.
 
 - **Where they go.** To a headless (inbox-owned) session on this machine (slice S1) or on another machine of the account that is
   present now (slice S2). A send with files from a script credential, from a host with no attachment store, or to another machine while
-  this host has no relay blob store is refused `unsupported:attachments` before anything is read or sent; a typed (console) session
-  refuses them at the receiver with the same code, before anything is typed. Typed sessions are a later slice.
+  this host has no relay blob store is refused `unsupported:attachments` before anything is read or sent. A typed (console) Copilot or
+  Claude session takes them directly (slice S3), as a person's attached reply goes (host-replies.md): idle only, never queued, and never
+  through the delivery lane, which journals text only. The host claims them under the sender's
+  principal, stages them and types each as `@path` ahead of the framed words. Copilot's go with no fenced handoff, so only an allow-all
+  Copilot target takes them; a strict-composer (`ask`) Copilot target, promised the guarded handoff, refuses files `unsupported:attachments`
+  before any key. Claude's go in the fenced handoff, `@path` mentions and all, into a box proven empty: a draft,
+  turn or dialog drawn before any key, between chunks or before Enter stops it, and a Claude screen that still shows a turn or a dialog
+  refuses `busy` even when discovery says idle. A Codex session, and a request the lane already holds or its journal names (even with the lane off), refuse files
+  `unsupported:attachments`, before anything is typed. A file the replier cannot claim or stage is refused `attachmentFailed: <why>`
+  with nothing typed.
 - **How, on this machine.** The host, running as the same user as the agent, reads each file, hashes it, and puts it in its attachment
   store in 11 KiB chunks under the sender's principal `agent:<machine>/<session>`, the peer the inbox claims it as. A file that changes
   while it is read fails the store's sha256 check and is refused. The relay message names each file `{id, name, size, sha256}`.
@@ -348,7 +356,9 @@ a name of at most 255 UTF-8 bytes with no control characters.
   changed meanwhile nothing is signed and the copies are discarded.
 - **Custody.** The inbox claims, stages and names the files in the mail exactly as it does an owner reply's uploads (the keeper sends
   each as an image or `resource_link`). The sender discards its copies when the outcome is not delivered, queued or unconfirmed;
-  unclaimed copies expire with the store's hold (15 minutes).
+  unclaimed copies expire with the store's hold (15 minutes). Agents' files take at most 16 of the store's 32 slots together and
+  10 per sending agent, so they never take the slots a person's uploads need; past either, the send is refused with the reason
+  and nothing is sent (`unsupported:attachments` on this machine, as for a full store, `attachmentFailed` from another machine).
 
 <a id="receipt-lookup-for-an-unconfirmed-send-design-slices-1-to-3"></a>
 

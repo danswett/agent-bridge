@@ -250,6 +250,7 @@ namespace AgentBridge.App
         public bool TryWidthAnchorForProbe() => KeepAnchoredBlock(widthChanged: true);
         // What the app runs a turn after every layout: the end if it is followed, else the block at the top edge.
         public void AfterLayoutForProbe() => CorrectAfterLayout();
+        public void LayoutEventForProbe() => OnConversationLaidOut(null, null!);
         public double BlockTopForProbe { set => ConversationList.BlockTop = value; }
         public void DrainForProbe() => DispatcherQueue.Drain();
         public Microsoft.UI.Dispatching.DispatcherQueueTimer DispatcherTimersForProbe => DispatcherQueue.Timers[^1];
@@ -265,6 +266,17 @@ namespace AgentBridge.App
             DrainForProbe();
         }
         public int LedToStartForProbe => ConversationList.Led.Count;
+        // A reply grew to `extent` while its first block was drawn at `top` in the viewport, as ShowResponse sees it (#7937).
+        public void GrowForProbe(double top, double extent)
+        {
+            if (blocks.Count == 0) { blocks.Add(new object()); }
+            (ConversationList.Available, ConversationList.BlockTop) = (true, top);
+            var atEnd = HistoryAtEnd();
+            var startShown = (atEnd || pinEnd) && ReplyStartShown();
+            MeasuredExtent = Scroller.ScrollableHeight = extent;
+            KeepPlace(atEnd, Scroller.VerticalOffset, arrived: startShown);
+            DrainForProbe();
+        }
         public void GestureForProbe(string gesture)
         {
             panning = gesture == "pan";

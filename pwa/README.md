@@ -44,6 +44,10 @@ On hosts offering `sessions.input.clear`, a Copilot session's Details includes *
 input box**. A parked doorbell clears at once; any other words are counted, never shown,
 and cleared only after the person confirms and only if the box still reads the same.
 
+On hosts offering `sessions.to-headless`, a Copilot session's Details includes **Convert to
+headless**: after the person confirms, the machine ends its console and resumes it with no window.
+Its outcome is also kept in a notice on the sessions page, since the card usually goes with the console.
+
 The app was called Agent Bridge before it became Slipgates (#538). The app shows the new name
 as soon as it updates, and an installed app takes the new name and icon too, except that an
 installed iPhone/iPad app keeps its old icon until you choose to reinstall it, with the name
@@ -104,6 +108,7 @@ the history store keeps the held turns and reports a recoverable earlier-load er
 | `js/transfer.js` | Signed commands: bringing a session from another machine (the account's other machines' sessions, `sessions.transfer.serve`, and the command this device signs for the one a session is on, [v1-transfer.md](../docs/protocol/v1-transfer.md)), and answering a folder-trust question (`launch.trust:trust` or `:quit`, for the machine asking it), held to the host's by shared test vectors |
 | `js/launch-options-cache.js` | The last `launch.options` each machine gave, kept in memory with when it came and why the last ask failed. Online machines are asked one at a time in the background, so the Start a session form opens at once with its choices and their age. A machine is asked again only on a data event (it reconnects, the panel is opened, or a launch is refused or fails), never on a timer (#1511). A machine whose host offers `launch.options.notice` is not asked when the panel opens: its answer stays current, with no age shown, until it sends `launch.options.changed` with another version or its channel opens again (#7707). The host still checks every launch itself (#1527) |
 | `js/launch-machines.js` | Launch's Machine picker: every machine of the account in order (those that can launch, then the rest, each by name), each one that cannot take a launch now disabled with the reason this device already holds: offline and when last seen, reconnecting, or Can't take launches. View only stays pickable, for its folder-trust questions (ui.md §6.15 rule 2, #7710) |
+| `js/launch-memory.js` | What Launch remembers on each machine, in this browser's storage by host id: Workspace, Agent and Permissions, and Model, Effort and Context per agent, as the person picks. Ids and names only; one machine's never used for another (ui.md §6.15 rule 4, #7711) |
 | `js/launch-service.js` | Starting sessions: `answer-service.js` with `session.launch`, one launch on its way per machine, resent with the same request until it has an outcome, and only to the run of the host it first went to (`machine.instance`) |
 | `js/launch-state.js` | A launch on its way kept on this device (#7843), per account and machine, so a page closed while it was sending asks again with the same request once it loads; best effort, cleared at sign-out |
 | `js/answer-state.js` | An answer on its way kept on this device (#7843), per account, machine, session and question, so a page closed while it was sending asks again with the same request once it loads, only of the run of the host it went to; best effort, cleared at sign-out |
