@@ -123,10 +123,13 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.True(launch.Headless);
         options = options with { Headless = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
         await launch.RefreshAsync();
-        ui.Post(() => launch.Agent = Pick(launch.Agents, "codex"));
+        // Allow all first, so Codex and the new worktree below hide the tick on their own, not for Ask (#8558).
+        ui.Post(() => { launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll); launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Agent = Pick(launch.Agents, "codex"); });
         Assert.False(launch.ShowHeadless);
-        ui.Post(() => launch.Agent = Pick(launch.Agents, "copilot"));
+        Assert.False(launch.ShowHeadlessNeedsAllowAll);
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "bridge"); });
         Assert.False(launch.ShowHeadless); // the first workspace is a new worktree
+        Assert.False(launch.ShowHeadlessNeedsAllowAll);
         Assert.Null(launch.Settings().Headless);
 
         Assert.True(launch.ShowEffort); // a console launch into the new worktree keeps its effort
@@ -153,6 +156,36 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Null(launch.Settings().Headless);
     }
 
+    // #8558: a headless session cannot answer permission prompts yet, so the host refuses a headless Ask launch (#8539). With Ask picked the
+    // tick hides, says it needs Allow all, and nothing headless is sent; Allow all shows it again, ticked.
+    [Fact]
+    public async Task With_ask_picked_the_headless_tick_hides_and_says_it_needs_allow_all()
+    {
+        options = options with { Headless = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        await launch.RefreshAsync();
+        // Allow all is the default now (rule 4), so Ask is picked by hand.
+        ui.Post(() =>
+        {
+            launch.Agent = Pick(launch.Agents, "copilot");
+            launch.Workspace = Pick(launch.Workspaces, "plain");
+            launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.Ask);
+        });
+        Assert.Equal(LaunchProtocol.Ask, launch.Permissions!.Value);
+        Assert.False(launch.ShowHeadless);
+        Assert.True(launch.ShowHeadlessNeedsAllowAll);
+        Assert.Null(launch.Settings().Headless);
+        Assert.True(launch.ShowEffort);
+
+        var changed = new List<string?>();
+        launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        ui.Post(() => launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll));
+        Assert.Contains(nameof(launch.ShowHeadless), changed);
+        Assert.Contains(nameof(launch.ShowHeadlessNeedsAllowAll), changed);
+        Assert.True(launch.ShowHeadless);
+        Assert.False(launch.ShowHeadlessNeedsAllowAll);
+        Assert.True(launch.Settings().Headless);
+    }
+
     // #7218 gpt F2: a headless session takes no agent launch scope (the host refuses one). With both host switches on, Headless (ticked by
     // default, Dec 15) hides the default-ticked May start agents and sends no agentScope; unticking Headless shows it again, still ticked.
     [Fact]
@@ -162,7 +195,7 @@ public sealed class LaunchTests : IAsyncLifetime
         await launch.RefreshAsync();
         var changed = new List<string?>();
         launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
-        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); });
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll); });
         Assert.True(launch.Headless);
         Assert.False(launch.ShowMayStartAgents);
         Assert.True(launch.MayStartAgents);
@@ -879,7 +912,7 @@ public sealed class LaunchTests : IAsyncLifetime
     {
         options = options with { Headless = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
         await launch.RefreshAsync();
-        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); });
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll); });
         Assert.True(launch.ShowHeadless);
         outcome = _ => new LaunchResult(LaunchOutcome.Refused, "the headless launch store has no room");
         ui.Post(() => { launch.Prompt = "go"; launch.Launch(); });
@@ -1435,8 +1468,10 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.FleetNameError == "A live session is already named Taken.", "the name said taken");
 
         held = true;
+        // A read also asks for canRun (#7654), so count from what has gone already.
+        var before = localHost.Sent("fleet.list").Count;
         var reading = main.ReadRosterAsync();
-        await Wait.UntilAsync(() => localHost.Sent("fleet.list").Count == 2, "a second read on its way");
+        await Wait.UntilAsync(() => localHost.Sent("fleet.list").Count == before + 1, "a second read on its way");
         link.Switch();
         await Wait.UntilAsync(() => launch.FleetNameError == "", "the last account's names gone");
         gate.SetResult();

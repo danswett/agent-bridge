@@ -225,6 +225,10 @@
                                 AutomationProperties.AutomationId="LaunchHeadless"
                                 Visibility="{x:Bind local:Ui.Show(ViewModel.ShowHeadless), Mode=OneWay}"
                                 IsChecked="{x:Bind ViewModel.Headless, Mode=TwoWay}" />
+                            <TextBlock
+                                Text="Headless needs Allow all: a headless session cannot answer permission prompts, so with Ask it starts in a console."
+                                Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap" AutomationProperties.AutomationId="LaunchHeadlessNeedsAllowAll"
+                                Visibility="{x:Bind local:Ui.Show(ViewModel.ShowHeadlessNeedsAllowAll), Mode=OneWay}" />
                             <CheckBox
                                 Content="May start agents (the session can start more sessions)"
                                 AutomationProperties.AutomationId="LaunchMayStartAgents"
