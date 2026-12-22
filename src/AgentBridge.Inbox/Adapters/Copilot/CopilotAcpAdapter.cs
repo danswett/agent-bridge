@@ -190,16 +190,23 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // nothing is dispatched until configuration is done. As for pendingConfig: what was read before an answer (a load's replay) is dropped
     // when the reader reads the answer (OnAnswered), and only the configured session's are kept once its id is known. Bounded by capacity:
     // past it they are handled as for another session, a permission request failing closed. A held request not replayed is closed, never left.
-    List<(string Of, Action Handle, Action? Drop)>? whileConfiguring;
+    // A turn event (a lifecycle event) is never what gives way: past the cap it takes the place of the oldest held content update, and is kept
+    // even when there is none, so a turn started while configuring still ends and never leaves later prompts waiting.
+    List<(string Of, Action Handle, Action? Drop, bool Lifecycle)>? whileConfiguring;
     bool abandoned;
     void Abandon() { lock (gate) { abandoned = true; Replay(keep: false); } }
-    bool Held(string? of, Action handle, Action? drop = null)
+    bool Held(string? of, Action handle, Action? drop = null, bool lifecycle = false)
     {
         if (sessionId is not null || of is null || configuring is not null && of != configuring || lost || abandoned) { return false; }
         whileConfiguring ??= [];
-        // Past the cap it is closed there and then (fails closed), never left to fall through unanswered while sessionId is still unset.
-        if (whileConfiguring.Count >= capacity) { drop?.Invoke(); return true; }
-        whileConfiguring.Add((of, handle, drop));
+        if (whileConfiguring.Count >= capacity)
+        {
+            // Past the cap a request is closed there and then (fails closed), never left to fall through unanswered while sessionId is unset.
+            if (!lifecycle) { drop?.Invoke(); return true; }
+            var content = whileConfiguring.FindIndex(h => h.Drop is null && !h.Lifecycle);
+            if (content >= 0) { whileConfiguring.RemoveAt(content); }
+        }
+        whileConfiguring.Add((of, handle, drop, lifecycle));
         return true;
     }
     // Under gate: just after sessionId is set (the gate is reentrant, so each handler takes it again in place), or with keep false when
@@ -208,7 +215,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     {
         var waiting = whileConfiguring;
         whileConfiguring = null;
-        foreach (var (of, handle, drop) in waiting ?? []) { if (keep && of == sessionId) { handle(); } else { drop?.Invoke(); } }
+        foreach (var (of, handle, drop, _) in waiting ?? []) { if (keep && of == sessionId) { handle(); } else { drop?.Invoke(); } }
     }
     readonly List<string> refusals = [];
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
@@ -906,7 +913,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         lock (gate)
         {
             // #8308: held before anything reads sessionId, so an event read while configuring is replayed whole once it is set.
-            if (Held(Text(p, "sessionId"), Replayed("github.com/copilot/sessionEvent", p))) { return; }
+            if (Held(Text(p, "sessionId"), Replayed("github.com/copilot/sessionEvent", p), lifecycle: true)) { return; }
             if (sessionId is null || Text(p, "sessionId") != sessionId || lost) { return; }
             var before = Background;
             switch (Text(p, "type"))
