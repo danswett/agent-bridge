@@ -850,7 +850,7 @@ refused `request`.
 
 `agent-bridge-host inbox wait --session-id <id> [--timeout <seconds>] [--profile <name>]` sends `hello`, then asks
 `inbox.unread` every 2 seconds. Once mail is unread it prints that line to stdout and exits 0; the agent then runs the
-`inbox read` the line names. The timeout defaults to 600 seconds (1 to 86400). Exit codes are those of `inbox read`
+`inbox read` the line names. The timeout defaults to 600 seconds (1 to 86400) and bounds each request too: a reply after it is not acted on. Exit codes are those of `inbox read`
 (2 usage, 20–29 refusals, 31 print failed), plus:
 
 | Code | Meaning |

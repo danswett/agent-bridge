@@ -25,22 +25,26 @@ public static class InboxWaitCommand
             await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, options.Profile)));
             connected = true;
             await channel.HelloAsync();
-            return await ExecuteAsync(args, output, error, data => channel.CallAsync(InboxReadOps.Unread, data), TimeProvider.System,
+            return await ExecuteAsync(args, output, error, (data, budget) => channel.CallAsync(InboxReadOps.Unread, data, budget), TimeProvider.System,
                 d => Task.Delay(d));
         }
         catch (Exception e) when (InboxReadCommand.Failure(e) || !connected && e is ArgumentException) { return Unreachable(error); }
     }
 
     internal static async Task<int> ExecuteAsync(IReadOnlyList<string> args, TextWriter output, TextWriter error,
-        Func<object, Task<JsonElement>> unread, TimeProvider time, Func<TimeSpan, Task> delay)
+        Func<object, TimeSpan, Task<JsonElement>> unread, TimeProvider time, Func<TimeSpan, Task> delay)
     {
         if (Parse(args) is not { } options) { error.WriteLine("usage: " + Usage); return InboxReadCommand.Exit.Usage; }
         var until = time.GetUtcNow() + options.Timeout;
         while (true)
         {
+            // Each request is bounded by what is left of the timeout, and a reply that comes after it is not acted on.
+            var left = until - time.GetUtcNow();
+            if (left <= TimeSpan.Zero) { return Expired(error); }
             JsonElement reply;
-            try { reply = await unread(new { session = options.Session }); }
-            catch (Exception e) when (InboxReadCommand.Failure(e)) { return Unreachable(error); }
+            try { reply = await unread(new { session = options.Session }, left); }
+            catch (Exception e) when (InboxReadCommand.Failure(e)) { return time.GetUtcNow() >= until ? Expired(error) : Unreachable(error); }
+            if (time.GetUtcNow() > until) { return Expired(error); }
             if (reply.ValueKind == JsonValueKind.Object && reply.TryGetProperty("refused", out var refused))
             {
                 var reason = refused.ValueKind == JsonValueKind.String ? refused.GetString()! : "";
@@ -56,8 +60,8 @@ public static class InboxWaitCommand
                 catch (Exception e) when (e is IOException or ObjectDisposedException)
                 { error.WriteLine("inbox wait: could not print the line"); return InboxReadCommand.Exit.PrintFailed; }
             }
-            var left = until - time.GetUtcNow();
-            if (left <= TimeSpan.Zero) { error.WriteLine("inbox wait: no unread messages before the timeout"); return TimedOut; }
+            left = until - time.GetUtcNow();
+            if (left <= TimeSpan.Zero) { return Expired(error); }
             await delay(left < Every ? left : Every);
         }
     }
@@ -79,6 +83,12 @@ public static class InboxWaitCommand
                 && seconds is > 0 and <= MaxTimeout))
         { return null; }
         return new(session, TimeSpan.FromSeconds(seconds), profile);
+    }
+
+    static int Expired(TextWriter error)
+    {
+        error.WriteLine("inbox wait: no unread messages before the timeout");
+        return TimedOut;
     }
 
     static int Unreachable(TextWriter error)

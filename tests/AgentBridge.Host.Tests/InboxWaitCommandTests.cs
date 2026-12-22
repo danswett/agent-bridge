@@ -11,13 +11,13 @@ public sealed class InboxWaitCommandTests
     readonly FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 17, 20, 0, 0, TimeSpan.Zero));
     readonly List<string> asked = [];
 
-    Func<object, Task<JsonElement>> Host(params object[] replies) => data =>
+    Func<object, TimeSpan, Task<JsonElement>> Host(params object[] replies) => (data, _) =>
     {
         asked.Add(JsonSerializer.Serialize(data));
         return Task.FromResult(JsonSerializer.SerializeToElement(replies[Math.Min(asked.Count - 1, replies.Length - 1)]));
     };
 
-    Task<int> Run(Func<object, Task<JsonElement>> host, TextWriter output, TextWriter error, params string[] options) =>
+    Task<int> Run(Func<object, TimeSpan, Task<JsonElement>> host, TextWriter output, TextWriter error, params string[] options) =>
         InboxWaitCommand.ExecuteAsync(["inbox", "wait", .. options], output, error, host, time, d => { time.Advance(d); return Task.CompletedTask; });
 
     [Fact]
@@ -43,13 +43,32 @@ public sealed class InboxWaitCommandTests
         Assert.Equal("inbox wait: no unread messages before the timeout" + Environment.NewLine, error.ToString());
     }
 
+    // #9121 review (G4MjP): the timeout bounds each request too. A reply later than the deadline is not printed, and a request the
+    // deadline cut short is the timeout's 32, not unavailable's 20.
+    [Theory, InlineData("late"), InlineData("stalled")]
+    public async Task A_request_outlasting_the_timeout_exits_32_and_prints_nothing(string host)
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        var budgets = new List<TimeSpan>();
+        Task<JsonElement> Slow(object _, TimeSpan budget)
+        {
+            budgets.Add(budget);
+            time.Advance(TimeSpan.FromSeconds(5));
+            return host == "late" ? Task.FromResult(JsonSerializer.SerializeToElement(new { text = Line })) : throw new TimeoutException();
+        }
+        Assert.Equal(InboxWaitCommand.TimedOut, await Run(Slow, output, error, "--session-id", Session, "--timeout", "1"));
+        Assert.Equal([TimeSpan.FromSeconds(1)], budgets);
+        Assert.Empty(output.ToString());
+        Assert.Equal("inbox wait: no unread messages before the timeout" + Environment.NewLine, error.ToString());
+    }
+
     [Fact]
     public async Task A_refusal_keeps_inbox_reads_exit_code_and_a_bad_option_is_usage()
     {
         using var error = new StringWriter();
         Assert.Equal(InboxReadCommand.Exit.SessionMismatch, await Run(Host(new { refused = "session-mismatch" }), TextWriter.Null, error, "--session-id", Session));
         Assert.Equal("inbox wait: refused session-mismatch" + Environment.NewLine, error.ToString());
-        Assert.Equal(InboxReadCommand.Exit.Unavailable, await Run(_ => throw new IOException("gone"), TextWriter.Null, TextWriter.Null, "--session-id", Session));
+        Assert.Equal(InboxReadCommand.Exit.Unavailable, await Run((_, _) => throw new IOException("gone"), TextWriter.Null, TextWriter.Null, "--session-id", Session));
         string[][] usage = [[], ["--session-id"], ["--session-id", Session, "--timeout", "0"], ["--session-id", Session, "--timeout", "x"],
             ["--session-id", Session, "--through", "m1"], ["--session-id", Session, "--timeout", "86401"]];
         foreach (var bad in usage)
