@@ -731,14 +731,21 @@ export class SessionCard {
       const before = sc.scrollHeight;
       const was = sc.scrollTop;
       const follow = this.#sticking() && this.#follow.canPin;
+      // What is read is the first history node not wholly above the view: it is kept where it is, so
+      // what changes below it (a gap drawn or taken away) moves nothing. None: all of it is above.
+      const view = sc.getBoundingClientRect().top;
+      const at = (n) => n.getBoundingClientRect().top - view + sc.scrollTop;
+      const read = follow ? null : [...this.turns.element.children].find((n) => n.getClientRects().length && n.getBoundingClientRect().bottom > view);
+      const from = read ? at(read) : 0;
       change();
       const grew = sc.scrollHeight - before;
+      const above = read?.isConnected && read.getClientRects().length ? at(read) - from : grew;
       if (grew !== 0) {
-        // Following the end, to the end (whatever has grown below it too); reading, by what grew (or shrank) above.
+        // Following the end, to the end (whatever has grown below it too); reading, by what grew (or shrank) above what is read.
         // A smooth scroll to a question is cut short by setting scrollTop, so it is started again.
         const keep = () => {
           // Set from where it was, not added to where it is: the browser may have kept the place already.
-          if (follow) { sc.scrollTop = sc.scrollHeight; } else { sc.scrollTop = Math.max(was + grew, 0); }
+          if (follow) { sc.scrollTop = sc.scrollHeight; } else { sc.scrollTop = Math.max(was + above, 0); }
           const r = this.#revealing;
           if (r?.view.isConnected) { r.view.scrollIntoView({ block: 'nearest', behavior: r.behavior }); }
         };
@@ -1173,8 +1180,11 @@ export class SessionCard {
     draws.push([this.#earlier, earlier]);
     // Focus goes with its line to the gap it is now in; a fold's own control goes with its gap, to the group now drawing it.
     const holds = (lines) => where.key && lines.some((l) => l.key === where.key || l.was === where.key);
+    // Its line split (a shared line's delegates now in different gaps): to its delegate's own line, its own group's first.
+    const names = (lines) => where.id && lines.some((l) => l.names?.some((n) => n.id === where.id));
     const to = !where ? null
-      : (where.fold ? draws.find(([g]) => g.gap === where.gap)?.[0] : draws.find(([, lines]) => holds(lines))?.[0])
+      : (where.fold ? draws.find(([g]) => g.gap === where.gap)?.[0]
+        : draws.find(([, lines]) => holds(lines))?.[0] ?? draws.find(([g, lines]) => g === from && names(lines))?.[0] ?? draws.find(([, lines]) => names(lines))?.[0])
         ?? (draws.some(([g]) => g === from) ? from : this.#live);
     const refocus = draws.map(([g, lines]) => this.#drawEvents(g, lines, st, g === to ? { had, ...where } : null));
     const shape = JSON.stringify([[...this.#gapGroups.keys()], earlier.length > 0]);

@@ -25,6 +25,21 @@ async function gapped(page, count, delegates) {
   return open(page, ID);
 }
 
+// The latest turn again with these delegates, and t (a turn after it, m minutes ago) if given.
+async function update(page, delegates, m) {
+  await page.evaluate(({ id, delegates, m }) => {
+    const d = window.agentBridgeDemo;
+    const ago = (x) => new Date(Date.now() - x * 60000).toISOString();
+    if (m !== undefined) { const n = d.host.historyTurns.get(id).length; d.host.historyTurns.set(id, [...d.host.historyTurns.get(id), { id: `t${n}`, kind: 'person', at: ago(m), prompt: { from: 'person', text: `Message ${n}` }, parts: [{ id: `t${n}-1`, kind: 'response', text: `Reply ${n}` }] }]); }
+    const turns = d.host.historyTurns.get(id);
+    const t = turns.at(-1);
+    d.upsert({ id, agent: 'copilot', title: 'Gapped', status: 'idle', updatedAt: t.at,
+      subagents: delegates.map((a) => ({ kind: 'background', shells: 0, ...a, startedAt: ago(a.startedAt), endedAt: a.endedAt ? ago(a.endedAt) : undefined })),
+      activity: { turn: t.id, kind: t.kind, responseTurn: t.id, responseId: t.parts[0].id,
+        userMessage: t.prompt.text, userMessageFrom: t.prompt.from, response: t.parts[0].text, turnCount: turns.length } });
+  }, { id: ID, delegates, m });
+}
+
 test('a delegate that started and reported back between two earlier messages is one line after the first of them, and one started since is under the latest reply', async ({ page }) => {
   const v = await gapped(page, 3, [
     { id: 'mid', name: 'Mid run', status: 'idle', outcome: 'done', startedAt: 25, endedAt: 22 },
@@ -111,6 +126,47 @@ test('a focused fold toggle goes with its fold when a new message moves the fold
       activity: { turn: t.id, kind: t.kind, responseTurn: t.id, responseId: t.parts[0].id, userMessage: t.prompt.text, userMessageFrom: t.prompt.from, response: t.parts[0].text, turnCount: 4 } });
   }, { id: ID, running });
   const moved = v.locator('.history > [data-turn="t2"] + .delegate-events .delegate-fold-toggle');
+  await expect(moved).toBeVisible();
+  await expect(moved).toBeFocused();
+});
+
+// Loads earlier pages, without moving focus, until done() holds.
+async function loadUntil(v, done) {
+  const load = v.locator('.history-top .history-load');
+  for (let i = 0; i < 10 && !(await done()); i++) {
+    const n = await v.locator('.history-turn').count();
+    await load.evaluate((b) => b.click());
+    await expect.poll(async () => (await v.locator('.history-turn').count()) > n || (await done()), { timeout: 15000 }).toBe(true);
+  }
+}
+
+test('a delegate line drawn below what is being read leaves what is being read where it is', async ({ page }) => {
+  const v = await gapped(page, 30, []);
+  const turn = v.locator('.history > [data-turn="t3"]');
+  await loadUntil(v, async () => (await turn.count()) > 0);
+  const top = () => turn.evaluate((n) => n.getBoundingClientRect().top - n.closest('.stream-scroll').getBoundingClientRect().top);
+  await turn.evaluate((n) => { const sc = n.closest('.stream-scroll'); sc.scrollTop += n.getBoundingClientRect().top - sc.getBoundingClientRect().top; });
+  await page.waitForTimeout(300);
+  expect(await v.locator('.history > [data-turn="t25"]').evaluate((n) => n.getBoundingClientRect().top > n.closest('.stream-scroll').getBoundingClientRect().bottom)).toBe(true);
+  const before = await top();
+  await update(page, [{ id: 'late', name: 'Late run', status: 'idle', outcome: 'done', startedAt: 45, endedAt: 44 }]);
+  await expect(v.locator('.history > [data-turn="t25"] + .delegate-events li.delegate-event')).toHaveCount(1);
+  await page.waitForTimeout(300);
+  expect(Math.abs((await top()) - before)).toBeLessThan(2);
+});
+
+test('a focused name in a shared Earlier line keeps focus when loading earlier messages splits the line into two gaps', async ({ page }) => {
+  // Started 36 s apart, either side of t6: one shared line while t6 isn't drawn, one line each in t5's and t6's gaps once it is.
+  const v = await gapped(page, 160, [{ id: 'a', name: 'A run', status: 'working', startedAt: 1540.4 }, { id: 'b', name: 'B run', status: 'working', startedAt: 1539.8 }]);
+  const earlier = v.locator('.history > .delegate-events').first();
+  await earlier.locator('.delegate-fold-toggle').click();
+  const name = earlier.locator('.delegate-fold-lines .delegate-link[data-id="b"]');
+  await expect(earlier.locator('.delegate-fold-lines .delegate-link[data-id="a"]')).toHaveCount(1);
+  await name.focus();
+  await expect(name).toBeFocused();
+  const moved = v.locator('.history > [data-turn="t6"] + .delegate-events .delegate-link[data-id="b"]');
+  await loadUntil(v, async () => (await moved.count()) > 0);
+  await expect(v.locator('.history > [data-turn="t5"] + .delegate-events .delegate-link[data-id="a"]')).toBeVisible();
   await expect(moved).toBeVisible();
   await expect(moved).toBeFocused();
 });
