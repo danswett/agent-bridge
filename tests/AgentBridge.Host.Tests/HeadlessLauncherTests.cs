@@ -864,6 +864,23 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(unread, logged.Count(l => l.StartsWith($"launch {settings.Key.ToString("D")[..8]}: its kept") && l.EndsWith("resumes with the default")));
     }
 
+    // #8447 review HnR09: an adopted session's tuning is written with its spawn settings, so it survives the host restart of an app update.
+    [Fact]
+    public void An_adopted_session_writes_its_effort_and_context()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var settings = new HeadlessSuspended(Guid.NewGuid(), Guid.NewGuid().ToString("D"), @"C:\typed", "claude-haiku-4.5", false, 1)
+        {
+            Effort = "high",
+            Context = "long_context",
+        };
+        Assert.Null(headless.Adopt(settings));
+        var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(root, "launches", settings.Key.ToString("N") + ".json")))!;
+        Assert.Equal(("high", "long_context"), ((string?)json["effort"], (string?)json["context"]));
+        Assert.Equal(settings, Assert.Single(Open().Suspended()));
+    }
+
     [Fact]
     public async Task A_headless_launch_hands_its_effort_and_context_to_the_keeper()
     {
