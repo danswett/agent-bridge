@@ -30,7 +30,7 @@ test('Recovery removes error details, and unknown types and malformed activity t
 test('A stuck mailbox row says each reason, and a hold it cannot count or date shows no row', () => {
   const stuck = (mailboxStuck) => detailRows(readSession({ id: 'held', agent: 'copilot', status: 'idle', activity: {}, mailboxStuck }), { now })
     .find((r) => r.term === 'Mail stuck')?.text;
-  for (const [reason, words] of [['reader-unproven', ' (inbox not read)'], ['probe-unfit', ' (inbox prompt doesn\'t fit)'], ['mailbox-unfiled', ' (mailbox full)'], ['future-reason', '']]) {
+  for (const [reason, words] of [['reader-unproven', ' (inbox not read)'], ['probe-unfit', ' (inbox prompt doesn\'t fit)'], ['mailbox-unfiled', ' (mail could not be filed)'], ['future-reason', '']]) {
     const text = stuck({ reason, held: 2, since: table.now });
     assert.ok(text?.startsWith('2 held since ') && text.endsWith(words), `${reason}: ${text}`);
     if (!words) { assert.ok(!text.includes('('), text); }

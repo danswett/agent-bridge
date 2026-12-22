@@ -2,6 +2,7 @@ using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Host.Lite;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -314,6 +315,27 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(3, composer.Typed.Count); Assert.Empty(typed);
         Assert.Null(rig.Lane.ReadStuck(S)); // a new hold, not stuck
+    }
+
+    // #7329 review: a granted urgent item bypasses the hold and stays on the typed route, so the card's count leaves it out.
+    [Fact]
+    public async Task A_granted_urgent_item_is_not_counted_as_mail_the_mailbox_holds()
+    {
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S)); // the probe
+        var since = time.GetUtcNow();
+        time.Advance(DeliveryLaneScheduler.StuckAfter);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S)); // probed again, and the hold is now stuck
+        Assert.Equal(new MailboxStuck("reader-unproven", 1, since), rig.Lane.ReadStuck(S));
+        var person = new DeliverySender("person", Owner: true); var audience = new GrantAudience(new string('a', 32), "profile");
+        rig.Journal.ReceivingAccount = () => person.Id;
+        rig.Journal.IssuePriority(new PriorityCapability(Guid.NewGuid(), "agent", new("person", audience.Device, "verified-person-proof",
+            time.GetUtcNow(), new string('b', 64)), audience, time.GetUtcNow(), time.GetUtcNow().AddHours(2), 3), person, audience, () => true, time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Pending, rig.Lane.Offer(Guid.NewGuid(), S, new("agent"), "urgent words", () => true,
+            priority: new("urgent", "stop wrong work"), receiver: audience).State);
+        Assert.Equal(new MailboxStuck("reader-unproven", 1, since), rig.Lane.ReadStuck(S));
     }
 
     [Fact]
