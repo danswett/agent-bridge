@@ -88,6 +88,8 @@ private actor ControlRelay: RelaySocket {
     }
 
     func setCorruptBodies() { corruptBodies = true }
+    /// Stores a record as the relay would hold it, past any bound the client enforces on put.
+    func seed(kind: String, id: String, body: Data) { records[kind + "/" + id] = (1, body) }
 
     /// Written with `t` first, as the relay does, so a large get-result is read by its first bytes.
     private func pushRecord(_ control: JSONValue, type: String) throws {
@@ -306,6 +308,17 @@ private let fullSeats = JSONValue.array((0 ..< 64).map { (index: Int) -> JSONVal
     #expect(await socket.texts.count == 5)
     await socket.setCorruptBodies()
     #expect(try await relay.recordGet(kind: "keywrap", id: "a") == AccountRecordResult(error: "bad-response", version: 0, body: nil))
+    #expect(await socket.closed == false)
+    withExtendedLifetime(events) {}
+    await relay.disconnect()
+}
+
+@Test func aRecordBodyThatDecodesPastTheBoundIsABadResponseNotAnOversizedRecord() async throws {
+    let socket = ControlRelay(), relay = controlFixture(socket), events = try await relay.connect()
+    await socket.seed(kind: "keywrap", id: "a", body: Data(repeating: 0xA5, count: RelayBridge.maximumRecordBody + 1))
+    #expect(try await relay.recordGet(kind: "keywrap", id: "a") == AccountRecordResult(error: "bad-response", version: 0, body: nil))
+    await socket.seed(kind: "keywrap", id: "b", body: Data(repeating: 0xA5, count: RelayBridge.maximumRecordBody))
+    #expect(try await relay.recordGet(kind: "keywrap", id: "b").body?.count == RelayBridge.maximumRecordBody)
     #expect(await socket.closed == false)
     withExtendedLifetime(events) {}
     await relay.disconnect()
