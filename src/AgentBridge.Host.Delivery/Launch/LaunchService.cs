@@ -453,7 +453,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public bool FirstRegisteredLaunch(Guid request, string session, SessionProcess? process)
     {
         bool first;
-        lock (pendingGate) { first = registering.TryGetValue(request, out var launch) && launch.RegisteredProcess == process; }
+        lock (pendingGate)
+        {
+            // A headless launch's first observation is the process its keeper bound before registering.
+            first = headlessRegistering.TryGetValue(request, out var bound) ? process == bound
+                : registering.TryGetValue(request, out var launch) && launch.RegisteredProcess == process;
+        }
         return first && RegisteredLaunch(request, session, process);
     }
 
@@ -1687,9 +1692,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the restore record could not note session {Short(session)}: {e.Message}"); }
         try { SessionOwned?.Invoke(session, principal); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch: the owner record could not note session {Short(session)}: {e.Message}"); }
-        auditRegistered?.Invoke(session);
         lock (pendingGate) { headlessRegistering[key] = bound; }
-        try { RequestRegistered?.Invoke(key, session); }
+        try
+        {
+            // Inside the registration scope, so the terminal audit's FirstRegisteredLaunch sees the process the keeper bound.
+            auditRegistered?.Invoke(session);
+            RequestRegistered?.Invoke(key, session);
+        }
         finally { lock (pendingGate) { headlessRegistering.Remove(key); } }
         var started = new LaunchResult(LaunchOutcome.Started) { Session = session, Launched = launched };
         PublishStatus(principal, key, "started", started);
