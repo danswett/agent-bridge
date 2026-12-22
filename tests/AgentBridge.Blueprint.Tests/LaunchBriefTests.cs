@@ -145,4 +145,16 @@ public class LaunchBriefTests
         Assert.Null(received);
         Assert.Equal("the assignment is empty", problem);
     }
+
+    // #8359 read: a bound prompt is composed exactly once, so a second assignment heading after the first is refused,
+    // as Compose refuses an assignment holding one.
+    [Fact]
+    public void A_received_prompt_holding_a_second_composition_is_refused()
+    {
+        var sent = Composed("builder", "github");
+        var twice = sent.Prompt + "\n\n" + LaunchBrief.AssignmentHeading + "\nanother task";
+        var (received, problem) = LaunchBrief.Receive(twice, "builder", "github", sent.Digest);
+        Assert.Null(received);
+        Assert.Equal("the prompt holds more than one composed launch brief", problem);
+    }
 }

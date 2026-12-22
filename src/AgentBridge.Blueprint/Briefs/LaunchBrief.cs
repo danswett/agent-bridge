@@ -53,7 +53,10 @@ public static class LaunchBrief
         if (!Roles.Contains(role, StringComparer.Ordinal) || !Providers.Contains(provider, StringComparer.Ordinal)) { return (null, "the role or provider is not one a brief is composed for"); }
         var at = prompt.IndexOf(Separator, StringComparison.Ordinal);
         if (at <= 0) { return (null, "the prompt holds no composed launch brief"); }
-        if (string.IsNullOrWhiteSpace(prompt[(at + Separator.Length)..])) { return (null, "the assignment is empty"); }
+        var assignment = prompt[(at + Separator.Length)..];
+        if (string.IsNullOrWhiteSpace(assignment)) { return (null, "the assignment is empty"); }
+        // Composed exactly once: Compose refuses an assignment holding the heading, so a bound prompt holds it only once.
+        if (assignment.Contains(AssignmentHeading, StringComparison.Ordinal)) { return (null, "the prompt holds more than one composed launch brief"); }
         if (Encoding.UTF8.GetByteCount(prompt) > LaunchProtocol.MaxPrompt) { return (null, $"the prompt is over {LaunchProtocol.MaxPrompt} bytes"); }
         return Digest(role, provider, prompt[..at]) == digest ? (prompt, null) : (null, "the launch brief does not match its digest");
     }
