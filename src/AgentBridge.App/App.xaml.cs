@@ -12,6 +12,18 @@ namespace AgentBridge.App;
 public partial class App : Application
 {
     public static int ExitCode { get; private set; }
+    // The app Main starts once this one has closed and let go of its lock: an app that did not confirm the handover (one from before #8955), or null.
+    public static string? RestartWith { get; private set; }
+    // Slots off (#8860, #8945 d): the app from current is started while this one can still say why it did not; it waits for this one's lock.
+    string? MoveOnto(string exe, DispatcherQueue queue)
+    {
+        if (quitting) { return "it is already closing"; }
+        bool CloseThen(string? restart) => queue.TryEnqueueGuarded(() => { RestartWith = restart; AppLog.Write($"slots off: restart{(restart is null ? "ed" : "ing")} from {exe}"); Quit(); });
+        var why = AppHandover.Start(exe, options.Profile, s => AppHandover.StartConfirmed(s, options.Profile),
+            () => CloseThen(null), () => CloseThen(exe));
+        if (why is not null) { AppLog.Write($"slots off: {exe} not restarted: {why}"); }
+        return why;
+    }
 
     readonly AppOptions options;
     // The UI thread's watchdog (#2869, a hang takes one minidump): the real app only, never the self-test or the demo.
@@ -143,7 +155,7 @@ public partial class App : Application
         // does is what the account's other devices are told (#51).
         var updater = new ObservedUpdater(new VelopackUpdater(() => prefs.Prereleases, ui, options.Profile, manager.Layout.ProfileFolder, AppLog.Write));
         IAppAtSignIn atSignIn = installed ? new RunKey(Paths.Exe) : new NoRunKey();
-        var settings = new SettingsViewModel(connection, manager, updater, atSignIn, Prefs, SavePrefs, version, HostDefaults.Relay, relayEditable: !installed) { LogTo = AppLog.Write, OpenGuideAtFirstLaunch = installed && !options.Demo && options.SelfTest is null && !options.Background && !options.ToastActivated };
+        var settings = new SettingsViewModel(connection, manager, updater, atSignIn, Prefs, SavePrefs, version, HostDefaults.Relay, relayEditable: !installed) { LogTo = AppLog.Write, MoveApp = installed ? exe => MoveOnto(exe, queue) : null, OpenGuideAtFirstLaunch = installed && !options.Demo && options.SelfTest is null && !options.Background && !options.ToastActivated };
 
         Action? setUp = null;
         if (installed)
@@ -187,6 +199,7 @@ public partial class App : Application
                 Shrinker = shrinker,
                 Blobs = blobs,
                 BlobsFor = blobs is null ? null : key,
+                MachineKey = key,
                 FetchDetail = async id =>
                 {
                     try { return await conn.ReadAsync<Session>(Ops.SessionGet, new { id }, TimeSpan.FromSeconds(15)); }
@@ -245,7 +258,11 @@ public partial class App : Application
         var launch = this.launch = new LaunchViewModel(main, ui) { Prefs = Prefs, SavePrefs = SavePrefs };
         // Where the window was left, kept beside the settings (#180).
         window = new MainWindow(main, launch, options.SelfTest is not null, Path.Combine(appData, $"{options.Profile}-window.json"));
-        if (options.SelfTest is null) { UiCallbacks.LayoutCycled = () => window?.LayoutCycled(); }
+        if (options.SelfTest is null)
+        {
+            UiCallbacks.LayoutCycled = () => window?.LayoutCycled();
+            LayoutCycleTrace.CorrectionCycled = LayoutCycleCapture.Cycled;
+        }
         var feedbackMain = main;
         var feedbackFactory = new FeedbackSenderFactory(Prefs, () => (link as RelayFleetLink)?.Relay, feedbackHttp);
         // #742: marks the host crash offered once its dialog has opened (whether or not it can send), never while its
