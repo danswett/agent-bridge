@@ -116,6 +116,75 @@ public sealed class InstallStateTests : IDisposable
         Assert.Equal(V2, Written(old, old with { Pending = V2 }).Pending);
     }
 
+    // The lock is opened to be created and written, so a link standing there would have a file made, or held, wherever
+    // it points. It is refused as a link at the record's own path is.
+    [Fact]
+    public void A_link_where_the_lock_should_be_is_not_followed_and_nothing_is_written()
+    {
+        var elsewhere = Directory.CreateDirectory(Path.Combine(root, "elsewhere")).FullName;
+        LinkAt(File(".state.lock"), Path.Combine(elsewhere, "taken"));
+
+        var (written, why) = InstallStateFile.Write(root, null, new(V1));
+        Assert.Null(written);
+        Assert.Equal("a link is in the lock's path", why);
+        Assert.Empty(Directory.GetFiles(elsewhere));
+        Assert.Equal(StateRead.Missing, InstallStateFile.Read(root).Read);
+    }
+
+    // A link put there after the writer's own look (the lock taken straight away here) is opened as the link itself:
+    // the lock is not taken, and nothing is made where the link points.
+    [Fact]
+    public void A_link_put_at_the_lock_after_the_look_is_not_opened_through()
+    {
+        var elsewhere = Directory.CreateDirectory(Path.Combine(root, "elsewhere")).FullName;
+        var target = Path.Combine(elsewhere, "taken");
+        var junction = LinkAt(File(".state.lock"), target);
+
+        using (var held = InstallStateFile.Lock(root)) { Assert.Null(held); }
+        Assert.Equal(junction, System.IO.File.Exists(target) || Directory.Exists(target));
+        Assert.Empty(Directory.GetFiles(elsewhere));
+    }
+
+    // A lock another writer holds is waited for, not given up on at once.
+    [Fact]
+    public void A_held_lock_is_taken_once_the_other_writer_lets_go()
+    {
+        var first = InstallStateFile.Lock(root);
+        Assert.NotNull(first);
+        using var letGo = new Timer(_ => first.Dispose(), null, 200, Timeout.Infinite);
+        using var second = InstallStateFile.Lock(root);
+        Assert.NotNull(second);
+    }
+
+    // A look at the opened handle that throws (a device such as NUL answers GetAttributes so) lets the handle go at
+    // once: left to the GC, it would hold the lock against every writer after it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_handle_whose_look_throws_is_let_go_at_once(bool io)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Assert.Null(InstallStateFile.Lock(root, _ => throw (io ? new IOException("probe") : new UnauthorizedAccessException("probe"))));
+        using var after = new FileStream(File(".state.lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+    }
+    // A file link to `target` (which is not made), or a junction to it where a link cannot be made without rights
+    // (Windows without developer mode; the folder is then made, and true is returned).
+    static bool LinkAt(string link, string target)
+    {
+        try { System.IO.File.CreateSymbolicLink(link, target); }
+        catch (Exception e) when (OperatingSystem.IsWindows() && e is IOException or UnauthorizedAccessException)
+        {
+            Directory.CreateDirectory(target);
+            using var made = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"")
+                { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true })!;
+            made.WaitForExit();
+            Assert.True(InstallStateFile.Linked(link), "the test could not make a link");
+            return true;
+        }
+        Assert.True(InstallStateFile.Linked(link), "the test could not make a link");
+        return false;
+    }
+
     [Fact]
     public void A_write_from_a_stale_copy_changes_nothing_and_says_so()
     {

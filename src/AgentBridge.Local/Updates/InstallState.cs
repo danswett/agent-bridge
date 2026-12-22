@@ -235,6 +235,7 @@ public static partial class InstallStateFile
         {
             if ((next.Current.Invalid ?? next.Previous?.Invalid ?? next.Pending?.Invalid) is { } bad) { return (null, $"the next record names a version that cannot be used: {bad}"); }
             if (Linked(path)) { return (null, "a link is in the record's path"); }
+            if (Linked(Path.Combine(root, LockName))) { return (null, "a link is in the lock's path"); }
             using var writer = Lock(root, out var created);
             if (writer is null) { return (null, "another writer holds the record"); }
             // The lock's name is durable before the high-water it holds is relied on (#8828 review).
@@ -296,23 +297,87 @@ public static partial class InstallStateFile
         using var handle = new Microsoft.Win32.SafeHandles.SafeFileHandle((nint)OpenUnix(directory, closeOnExec), ownsHandle: true);
         if (handle.IsInvalid || SyncUnix(handle) != 0) { throw new IOException($"record directory sync failed ({Marshal.GetLastPInvokeError()})"); }
     }
-    [DllImport("libc", EntryPoint = "open", SetLastError = true)] static extern int OpenUnix(string path, int flags);
     [DllImport("libc", EntryPoint = "fsync", SetLastError = true)] static extern int SyncUnix(Microsoft.Win32.SafeHandles.SafeFileHandle handle);
 
+    const string LockName = ".state.lock";
+    const uint OpenReparsePoint = 0x00200000;
+
     // A handle, so a writer that dies lets go by itself. Tried for a second and then given up: a hung writer delays
-    // this look, and the next look tries again.
-    static FileStream? Lock(string root, out bool created)
+    // this look, and the next look tries again. The lock is opened as itself, never through a link, so nothing is
+    // made or held where a link points: on Windows a handle that is a link is let go, whenever the link was put there.
+    internal static FileStream? Lock(string root, Func<Microsoft.Win32.SafeHandles.SafeFileHandle, FileAttributes>? attributes = null) =>
+        Lock(root, out _, attributes);
+
+    // Reports whether this take made the lock, so its name can be synced before the high-water it holds is relied on.
+    internal static FileStream? Lock(string root, out bool created, Func<Microsoft.Win32.SafeHandles.SafeFileHandle, FileAttributes>? attributes = null)
     {
-        var path = Path.Combine(root, ".state.lock");
+        var path = Path.Combine(root, LockName);
         for (var tries = 0; ; tries++)
         {
-            created = !File.Exists(path);
-            try { return new(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None); }
-            catch (DirectoryNotFoundException) { return null; }
+            created = false;
+            try
+            {
+                if (!OperatingSystem.IsWindows()) { return UnixLock(path, out created); }
+                var handle = CreateFileW(path, 0xC0000000, FileShare.None, 0, FileMode.OpenOrCreate, OpenReparsePoint, 0);
+                if (handle.IsInvalid)
+                {
+                    var error = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+                    handle.Dispose();
+                    // Held by another writer (sharing or lock violation): tried again. Anything else: not taken.
+                    if (error is 32 or 33) { throw new IOException("the lock is held"); }
+                    return null;
+                }
+                // OPEN_ALWAYS sets ERROR_ALREADY_EXISTS when the lock was there before.
+                created = System.Runtime.InteropServices.Marshal.GetLastPInvokeError() != 183;
+                // Let go on every way out but the one that hands it on: a look that throws must not leave it to the GC.
+                FileStream? taken = null;
+                try { return taken = ((attributes ?? File.GetAttributes)(handle) & FileAttributes.ReparsePoint) == 0 ? new FileStream(handle, FileAccess.ReadWrite, 1) : null; }
+                finally { if (taken is null) { handle.Dispose(); } }
+            }
+            catch (Exception e) when (e is DirectoryNotFoundException or UnauthorizedAccessException) { return null; }
             catch (IOException) when (tries < 20) { Thread.Sleep(50); }
             catch (IOException) { return null; }
         }
     }
+
+    // Made with O_CREAT|O_EXCL, which never follows a link, even a dangling one; one already there is opened with
+    // O_NOFOLLOW, so a link put there at any time is refused, not opened through. Held, as FileShare.None is, by flock.
+    static FileStream? UnixLock(string path, out bool created)
+    {
+        created = false;
+        try { var made = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None); created = true; return made; }
+        catch (IOException e) when (e is not DirectoryNotFoundException) { }
+        var linux = OperatingSystem.IsLinux();
+        // Linux ARM and PowerPC override the generic O_NOFOLLOW value.
+        var noFollow = !linux ? 0x100 : System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture is
+            System.Runtime.InteropServices.Architecture.Arm or System.Runtime.InteropServices.Architecture.Arm64
+            or System.Runtime.InteropServices.Architecture.Armv6 or System.Runtime.InteropServices.Architecture.Ppc64le ? 0x8000 : 0x20000;
+        // O_RDWR, O_CLOEXEC, and O_NONBLOCK so a FIFO put there is not waited on.
+        var flags = 2 | noFollow | (linux ? 0x80000 | 0x800 : 0x1000000 | 4);
+        var handle = new Microsoft.Win32.SafeHandles.SafeFileHandle(OpenUnix(path, flags), ownsHandle: true);
+        if (handle.IsInvalid)
+        {
+            var error = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+            handle.Dispose();
+            // Gone since the try to make it (ENOENT): tried again. A link (ELOOP) or anything else: not taken.
+            if (error == 2) { throw new IOException("the lock went away"); }
+            return null;
+        }
+        FileStream? taken = null;
+        try
+        {
+            // LOCK_EX | LOCK_NB. Held by another writer: tried again.
+            if (FlockUnix(handle, 2 | 4) != 0) { throw new IOException("the lock is held"); }
+            return taken = new FileStream(handle, FileAccess.ReadWrite, 1);
+        }
+        finally { if (taken is null) { handle.Dispose(); } }
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    static extern int OpenUnix(string path, int flags);
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "flock", SetLastError = true)]
+    static extern int FlockUnix(Microsoft.Win32.SafeHandles.SafeFileHandle handle, int operation);
 
     // The highest generation written here (#8403 C6), kept in the lock before the record it names: a record rebuilt
     // from damage carries on above it, so no copy read before the damage matches one written after. Two slots, each
