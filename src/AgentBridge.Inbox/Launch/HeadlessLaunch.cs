@@ -56,7 +56,8 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
         }
         else if (refused is not null) { return (new(LaunchStatus.Refused, refused), null); }
         await Spawn(requestId, nonce, ct);
-        return (Status(requestId), nonce);
+        // Status reads a suspended row as Registered (an app update's launch did start); this row has not registered its new keeper yet.
+        return (store.Launch(requestId) is { Suspended: true } ? new(LaunchStatus.Starting) : Status(requestId), nonce);
     }
 
     // The caller acks the keeper only on null: the identity is committed first, and a same nonce and identity retry is acked again.
