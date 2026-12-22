@@ -169,7 +169,7 @@ public sealed class CiMainPathTests
             ((YamlMappingNode)plan["outputs"])["fast-ring"].ToString());
         var receipts = Step(plan, "Review receipts on the head");
         Assert.Equal("receipts", receipts["id"].ToString());
-        Assert.Equal("vars.AB_CI_TEST_AFTER_REVIEW == 'true' && github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository",
+        Assert.Equal("vars.AB_CI_TEST_AFTER_REVIEW == 'true' && github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && env.LANDING_CANDIDATE != 'true'",
             receipts["if"].ToString());
         Assert.Equal("true", receipts["continue-on-error"].ToString());
         var script = receipts["run"].ToString();
@@ -186,6 +186,28 @@ public sealed class CiMainPathTests
         var partial = Step((YamlMappingNode)jobs["quality-gate"], "A draft's result is partial");
         Assert.Equal("${{ needs.plan.outputs.fast-ring }}", ((YamlMappingNode)partial["env"])["FAST_RING"].ToString());
         Assert.Contains("awaiting both review receipts; CI re-runs in full when the second lands", partial["run"].ToString());
+    }
+
+    // Landing train, slice T4 (docs/design/landing-train.md): the train's batch is tested as a pull request from landing/NAME.
+    // That pull request is known by its author and head branch together, both from the event, behind a variable that is unset
+    // until the train exists. It skips the receipt wait and the size cap and nothing else, and no script reads the event.
+    [Fact]
+    public void A_landing_trains_candidate_is_known_by_author_and_branch_and_skips_only_the_receipt_wait_and_the_size_cap()
+    {
+        var plan = (YamlMappingNode)Jobs(Workflow)["plan"];
+        var steps = ((YamlSequenceNode)plan["steps"]).Children.Cast<YamlMappingNode>().ToList();
+        var env = (YamlMappingNode)plan["env"];
+        Assert.Equal(["LANDING_CANDIDATE"], env.Children.Keys.Select(k => k.ToString()));
+        Assert.Equal("${{ github.event_name == 'pull_request' && vars.AB_LANDING_TRAIN_LOGIN != '' && github.event.pull_request.user.login == vars.AB_LANDING_TRAIN_LOGIN"
+            + " && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'landing/') }}", env["LANDING_CANDIDATE"].ToString());
+
+        var readers = steps.Where(s => s.Children.TryGetValue("if", out var i) && i.ToString().Contains("LANDING_CANDIDATE", StringComparison.Ordinal)).ToList();
+        Assert.Equal(["Review receipts on the head", "Merge rule's static rules (size cap, paired test)"], readers.Select(s => s["name"].ToString()));
+        Assert.All(readers, s => Assert.EndsWith(" && env.LANDING_CANDIDATE != 'true'", s["if"].ToString(), StringComparison.Ordinal));
+        // Nothing else in the workflow reads it or the variable: no script, job, gate or runner choice changes for a candidate.
+        Assert.Equal(3, System.Text.RegularExpressions.Regex.Matches(Workflow, "LANDING_CANDIDATE").Count);
+        Assert.Equal(2, System.Text.RegularExpressions.Regex.Matches(Workflow, @"vars\.AB_LANDING_TRAIN_LOGIN").Count);
+        Assert.DoesNotContain("needs.plan.outputs.landing", Workflow, StringComparison.Ordinal);
     }
 
     [Fact]

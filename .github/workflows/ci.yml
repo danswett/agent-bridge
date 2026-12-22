@@ -155,6 +155,14 @@ jobs:
       # 'true' on a pull request, or a main push with AB_CI_COMPLETE_ON_RELEASE true, while a release of main is in flight, 'false'
       # while none is (release-in-flight step); empty elsewhere or when the read failed.
       release: ${{ steps.release-in-flight.outputs.release }}
+    env:
+      # A landing train's candidate (docs/design/landing-train.md, slice T4): the pull request the train opens from landing/NAME so
+      # that this ring tests a batch's tree. It is known by its author and its head branch together, both from the event: the train's
+      # login (repository variable AB_LANDING_TRAIN_LOGIN; unset, no pull request is a candidate), this repository, a landing/ head.
+      # No label and nothing in its tree can claim it. A candidate skips two steps below, the wait for review receipts and the size
+      # cap, because it is several reviewed pull requests at once. It is never merged: the merge rule still wants receipts on its
+      # head and still sizes it. An expression, not a step: the value is 'true' or 'false' and no script reads the event.
+      LANDING_CANDIDATE: ${{ github.event_name == 'pull_request' && vars.AB_LANDING_TRAIN_LOGIN != '' && github.event.pull_request.user.login == vars.AB_LANDING_TRAIN_LOGIN && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'landing/') }}
     steps:
       # On the release pool's and the pull-request light lane's Windows runners, bash must be Git's, not WSL's launcher in System32
       # (as in product-complete): the release check, reuse-head and the silent-revert guard run bash.
@@ -341,7 +349,7 @@ jobs:
       # fails open: the full ring runs, never a silent fast ring.
       - name: Review receipts on the head
         id: receipts
-        if: vars.AB_CI_TEST_AFTER_REVIEW == 'true' && github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+        if: vars.AB_CI_TEST_AFTER_REVIEW == 'true' && github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && env.LANDING_CANDIDATE != 'true'
         shell: bash
         timeout-minutes: 1
         continue-on-error: true
@@ -545,7 +553,7 @@ jobs:
       # main...head. A size_cap failure fails here in a minute, not only in merge-rule's status; outcome_guard only warns, as the description
       # can satisfy it; a failed read only warns, as merge-rule stays the gate. Both reads need only contents: read.
       - name: Merge rule's static rules (size cap, paired test)
-        if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft && env.LANDING_CANDIDATE != 'true'
         timeout-minutes: 2
         shell: pwsh
         env:
