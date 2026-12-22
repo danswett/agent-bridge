@@ -147,8 +147,11 @@ Uncapped consoles and headless keepers (`agent-bridge-host keeper`) start from t
 running image does not hold the installation; each keeps its version until its next start. An update
 still waits for every headless keeper to be between turns, then suspends them and the new host resumes
 their sessions ([inbox-contract.md](protocol/inbox-contract.md) §7.6): a busy keeper delays it, never
-interrupted. A copy already in the cache is used only when every file is present at its source's length;
-a damaged one is moved aside and copied again. When the copy cannot be prepared, a capped launch refuses,
+interrupted. A copy already in the cache is used only when every file matches its source's SHA-256 (#8717),
+so a copy cut short, partly deleted or altered at the same length is moved aside and copied again. The host
+hashes a copy once per process, then holds every file open shared only for reading until its package changes,
+so on Windows the verified copy cannot be written, deleted or moved while that host may start it; other
+platforms hash it at every start. When the copy cannot be prepared, a capped launch refuses,
 while an uncapped console or a keeper starts from the installation and logs one line, and then blocks app
 updates while it runs.
 Runtime copies contain no launch prompts or credentials. On Windows, preparing a new copy prunes idle versions;

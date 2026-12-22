@@ -24,7 +24,13 @@ public sealed record AgentAuditEntry(string Direction, string Request, string Pr
 {
     public string? Grant { get; init; }
     public FleetRoleAuthorizationAudit? RoleAuthorization { get; init; }
+    // The files an agent.send carries: their names (never their paths) and, once the sender has read them, size and sha256.
+    public AgentAuditFile[]? Files { get; init; }
 }
+
+public sealed record AgentAuditFile(string Name,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? Size = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Sha256 = null);
 
 internal sealed record AuditLockTiming(Func<long> TickCount, Action Wait);
 
@@ -60,7 +66,8 @@ public sealed partial class AgentAuditLog
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool PreviousTailIncomplete = false,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Grant = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FleetRoleAuthorizationAudit? RoleAuthorization = null,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Coverage? Coverage = null);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Coverage? Coverage = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] AgentAuditFile[]? Files = null);
 
     static readonly string Genesis = new('0', 64);
     readonly object gate = new();
@@ -142,7 +149,8 @@ public sealed partial class AgentAuditLog
             var line = new Line(now, Cap(entry.Direction, MaxField), Cap(entry.Request, MaxField), Cap(entry.Principal, MaxField), chain,
                 Cap(entry.Action, MaxField), Cap(entry.Target, MaxField), Cap(entry.Outcome, MaxField), Cap(entry.Reason, MaxReason),
                 bytes is null ? null : Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), bytes?.Length,
-                Grant: entry.Grant, RoleAuthorization: entry.RoleAuthorization);
+                Grant: entry.Grant, RoleAuthorization: entry.RoleAuthorization,
+                Files: entry.Files is { Length: > 0 } files ? [.. files.Take(MaxChain).Select(f => f with { Name = Cap(f.Name, MaxField), Sha256 = f.Sha256 is null ? null : Cap(f.Sha256, MaxField) })] : null);
             lock (gate)
             {
                 var folder = PrivateFolder.Ensure(Path.Combine(profile, FolderName), "the agent audit folder", "agent actions are not recorded");
