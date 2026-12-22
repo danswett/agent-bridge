@@ -794,6 +794,22 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(new[] { lost.Key, moved.Key }.Order(), headless.Suspended().Select(s => s.Key).Order());
     }
 
+    // #8976: a hold taken again between a give-back's unsuspend and its letting go is the newer hold's; the give-back leaves it, so recovery
+    // never resumes a session the newer hold still owns.
+    [Fact]
+    public async Task Giving_a_hold_back_leaves_a_newer_hold_on_the_same_session()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var named = await Named(headless);
+        Task<HeadlessLauncher.TurnHold>? newer = null;
+        headless.BeforeHoldsReleased = () => { headless.BeforeHoldsReleased = null; newer = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10)); };
+        (await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10))).Dispose();
+        using var held = await newer!.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(Store()!.Launch(named.Key)!.Suspended);
+        Assert.Empty(headless.Suspended());
+    }
+
     async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named(HeadlessLauncher headless)
     {
         var (key, _, launching) = await Begin(headless);
