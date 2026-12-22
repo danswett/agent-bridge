@@ -1,4 +1,4 @@
-using AgentBridge.App.Core;
+﻿using AgentBridge.App.Core;
 using AgentBridge.Host.Core.Switches;
 using AgentBridge.Local;
 using Microsoft.Extensions.Time.Testing;
@@ -73,13 +73,15 @@ public sealed class WindowSwitchTests : IDisposable
         var back = Make.T0.AddSeconds(70);   // after the old window closed at +60
         SwitchStatus Host(DateTimeOffset? at, long? away = 7449) => new("switch: host away ...", "update", At: at, AwayMs: away);
 
-        Assert.Equal("The host was away 7.4 s and the window was gone 3.2 s.", next.Said(Host(back)));
         Assert.Equal("The window was gone 3.2 s.", next.Said(Host(Make.T0.AddSeconds(59))));   // the host's last switch was before this update
         Assert.Equal("The window was gone 3.2 s.", next.Said(Host(back, away: null)));
         Assert.Equal("The window was gone 3.2 s.", next.Said(null));
+        Assert.Equal("The host was away 7.4 s and the window was gone 3.2 s.", next.Said(Host(back)));
+        Assert.Equal("The host was away 7.4 s and the window was gone 3.2 s.", next.Said(null));   // once heard, it stays said
         var unseen = App("unseen", "0.1.2");   // started in the tray: no window shown, and it found no departure
         Assert.Equal("The host was away 7.4 s.", unseen.Said(Host(clock.GetUtcNow())));
-        Assert.Null(unseen.Said(Host(clock.GetUtcNow().AddSeconds(-1))));
+        Assert.Equal("The host was away 7.4 s.", unseen.Said(Host(clock.GetUtcNow().AddSeconds(-1))));   // this update's, once seen
+        Assert.Null(App("early", "0.1.2").Said(Host(clock.GetUtcNow().AddSeconds(-1))));
 
         var bar = new AppUpdateViewModel(() => null, _ => Task.FromResult<string?>(null)) { Measured = () => next.Said(Host(back)) };
         Assert.Equal("", bar.UpdatedMessage);
@@ -87,6 +89,19 @@ public sealed class WindowSwitchTests : IDisposable
         Assert.Equal("Updated to version 0.1.2. The host was away 7.4 s and the window was gone 3.2 s.", bar.UpdatedMessage);
         bar.Measured = () => null;
         Assert.Equal("Updated to version 0.1.2.", bar.UpdatedMessage);
+    }
+
+    [Fact]
+    public async Task The_host_switch_said_is_this_updates_and_a_later_restart_does_not_replace_it_or_stand_in_for_it()
+    {
+        var next = await UpdatedAsync();
+        var back = Make.T0.AddSeconds(70);
+
+        // A slot update that never stopped the host: a restart from Settings after it is not its cost.
+        Assert.Equal("The window was gone 3.2 s.", next.Said(new("switch: host away ...", "restart", At: back, AwayMs: 9000)));
+        Assert.Equal("The host was away 7.4 s and the window was gone 3.2 s.", next.Said(new("switch: host away ...", "update", At: back, AwayMs: 7449)));
+        Assert.Equal("The host was away 7.4 s and the window was gone 3.2 s.", next.Said(new("switch: host away ...", "update", At: back.AddMinutes(5), AwayMs: 9000)));
+        Assert.Equal("The host was away 7.4 s and the window was gone 3.2 s.", next.Said(new("switch: host away ...", "restart", At: back.AddMinutes(6), AwayMs: 9000)));
     }
 
     [Theory]
@@ -229,6 +244,8 @@ public sealed class WindowSwitchTests : IDisposable
     [InlineData("App.xaml.cs", "        window.Brought = Usable;")]
     [InlineData("MainWindow.xaml.cs", "        TrayIcon.SetForegroundWindow(Handle);\n        Brought?.Invoke();")]
     [InlineData("App.xaml.cs", "            appUpdate.Measured = () => windowSwitch?.Said(connection.Status?.LastSwitch);")]
+    [InlineData("App.xaml.cs", "            var hostSwitch = new HostSwitchLine(AppLog.Write, new DateTimeOffset(System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime(), TimeSpan.Zero));")]
+    [InlineData("MainWindow.xaml.cs", "        var updated = update.HasUpdated ? update.UpdatedMessage : null;\n        if (updated != saidUpdated)\n        {\n            saidUpdated = updated;\n            if (updated is not null) { AnnounceLive(UpdatedBar); }")]
     [InlineData("App.xaml.cs", "            if (windowSwitch is not null) { windowSwitch.Changed = () => ui.Post(appUpdate.Changed); }")]
     [InlineData("App.xaml.cs", "            connection.Changed += () => { if (hostSwitch.Heard(connection.Status?.LastSwitch)) { appUpdate.Changed(); } };")]
     public void The_app_tells_the_measurement_when_its_window_goes_and_when_it_is_usable(string file, string line)

@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using static AgentBridge.Host.Core.Switches.SwitchRecord;
 
 namespace AgentBridge.Host.Core.Switches;
@@ -33,7 +33,7 @@ public sealed class HostSwitch
     SwitchEntry? departure;
     (string Cause, string By, SwitchMark At)? asked;
     (SwitchMark At, (int Keepers, int Sessions)? Had)? held;
-    bool complete, left;
+    bool complete, left, ended;
     int said;
     SwitchView? view;
     // Two queues, each one thing at a time in the order asked: the record's file, and the log with the notices. A store
@@ -151,9 +151,11 @@ public sealed class HostSwitch
     }
 
     // Someone asked this host to leave: an update, a restart, a heal, a stop. Asked again, the last one counts, and a
-    // fence held for the ask before (a stop that was not carried out after all) is forgotten.
+    // stale fence held for the ask before is forgotten; while a stop holds a fresh one nothing else can leave, so an ask
+    // then (a restart that waits for the fence, say) does not take that stop's cause.
     public void Asked(string cause, string by) => Safe(() =>
     {
+        if (held is { } h && Now(time, run).At - h.At.At <= AskedFor) { return; }
         held = null;
         asked = (cause, by, Now(time, run));
         lines.Add($"switch: phase {SwitchRecord.Asked} at {Stamp(asked.Value.At)} cause={cause} by={by}");
@@ -161,9 +163,9 @@ public sealed class HostSwitch
 
     // The stop fence is held (no new delivery starts) with the commit still to come: an update's stop suspends the
     // keepers in between, so both the time and the counts are taken here. Other stops commit at once (Closed). Released:
-    // the fence was given back, the stop not carried out after all.
+    // the fence was given back, the stop not carried out after all, so neither it nor its ask is this host's leaving.
     public void Held() => Safe(() => held ??= (Now(time, run), Had()));
-    public void Released() => Safe(() => held = null);
+    public void Released() => Safe(() => { held = null; asked = null; });
 
     (int Keepers, int Sessions)? Had()
     {
@@ -207,6 +209,8 @@ public sealed class HostSwitch
         });
         try { Flushed.Wait(TimeSpan.FromMilliseconds(250)); }
         catch (AggregateException) { }
+        // The profile is the next host's once this one lets it go: a write still queued is not made behind it.
+        Volatile.Write(ref ended, true);
     }
 
     void Say(string phase, SwitchMark mark) => lines.Add($"switch: phase {phase} at {Stamp(mark)}");
@@ -222,7 +226,7 @@ public sealed class HostSwitch
 
     void Queue(ref Task chain, Action work)
     {
-        lock (chains) { chain = chain.ContinueWith(_ => Guarded(work), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default); }
+        lock (chains) { chain = chain.ContinueWith(_ => { if (!Volatile.Read(ref ended)) { Guarded(work); } }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default); }
     }
 
     // The state changes under the gate; what it said is logged, and whoever shows it told, behind the caller.

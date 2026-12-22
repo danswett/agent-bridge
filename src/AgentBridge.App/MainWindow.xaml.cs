@@ -1,4 +1,4 @@
-using System.Numerics;
+﻿using System.Numerics;
 using System.Runtime.InteropServices;
 using AgentBridge.App.Core;
 using AgentBridge.App.Core.Feedback;
@@ -152,9 +152,10 @@ public sealed partial class MainWindow : Window
     // disabled. Its heading takes focus, so its line is read; failing that (the window not in front),
     // its polite live region says it. Should the install not go ahead (InstallAsync clears
     // installing on every way out), all of it comes back and focus goes where it was (the bar's
-    // button, now Try again, ui.md §9.1 A4). The Updated bar is said once as it opens.
+    // button, now Try again, ui.md §9.1 A4). The Updated bar is said as it opens, and again when its words change (the
+    // update's measured cost arriving after it opened), never twice for the same words.
     bool showingUpdating;
-    bool showingUpdated;
+    string? saidUpdated;
     Control? focusBeforeUpdating;
     void FollowUpdating(object? sender, System.ComponentModel.PropertyChangedEventArgs? e)
     {
@@ -185,10 +186,11 @@ public sealed partial class MainWindow : Window
                 if (back is { IsLoaded: true, IsEnabled: true, Visibility: Visibility.Visible }) { Root.UpdateLayout(); back.Focus(FocusState.Programmatic); }
             }
         }
-        if (update.HasUpdated != showingUpdated)
+        var updated = update.HasUpdated ? update.UpdatedMessage : null;
+        if (updated != saidUpdated)
         {
-            showingUpdated = update.HasUpdated;
-            if (showingUpdated) { AnnounceLive(UpdatedBar); }
+            saidUpdated = updated;
+            if (updated is not null) { AnnounceLive(UpdatedBar); }
         }
     }
 

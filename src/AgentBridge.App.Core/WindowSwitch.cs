@@ -1,4 +1,4 @@
-using System.Globalization;
+﻿using System.Globalization;
 using AgentBridge.Host.Core.Switches;
 using AgentBridge.Local;
 
@@ -21,6 +21,7 @@ public sealed class WindowSwitch
     SwitchEntry arrival;
     SwitchEntry? last;
     bool closing, shown;
+    (DateTimeOffset At, long AwayMs)? host;
     int said;
     Task tail = Task.CompletedTask;
 
@@ -86,13 +87,20 @@ public sealed class WindowSwitch
     }
 
     // After "Updated to version X.": what this update cost, as far as it was measured. The host's number only when its
-    // switch ended after this app's window closed (or this app started): a host the update did not restart has none.
-    public string? Said(SwitchStatus? host)
+    // switch was for an update and ended after this app's window closed (or this app started): a host the update did not
+    // restart has none. The first such switch is this update's: a later one (a restart from Settings, say) is not.
+    public string? Said(SwitchStatus? status)
     {
         SwitchEntry now;
-        lock (gate) { now = arrival; }
-        var since = now.Marks.TryGetValue(SwitchRecord.Closed, out var closed) ? closed.At : started;
-        var away = host is { At: { } at, AwayMs: { } ms } && at >= since ? $"the host was away {Seconds(ms / 1000.0)} s" : null;
+        (DateTimeOffset At, long AwayMs)? mine;
+        lock (gate)
+        {
+            now = arrival;
+            var since = now.Marks.TryGetValue(SwitchRecord.Closed, out var closed) ? closed.At : started;
+            if (status is { Cause: "update", At: { } at, AwayMs: { } ms } && at >= since && (host is null || host.Value.At == at)) { host = (at, ms); }
+            mine = host;
+        }
+        var away = mine is { } h ? $"the host was away {Seconds(h.AwayMs / 1000.0)} s" : null;
         var gone = Last is { } done && SwitchRecord.Summarize(done).Gone is { } g ? $"the window was gone {Seconds(g.TotalSeconds)} s" : null;
         var both = away is null ? gone : gone is null ? away : $"{away} and {gone}";
         return both is null ? null : $"{char.ToUpperInvariant(both[0])}{both[1..]}.";

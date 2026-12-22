@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.App.Core.Feedback;
 using AgentBridge.Local;
@@ -438,7 +438,8 @@ public partial class App : Application
             updater.Changed += () => ui.Post(settings.UpdatesChanged);
             main.AppUpdate = appUpdate;
             // The host's measured switch (#8398): its line once in this log too, and its number after "Updated to version X.".
-            var hostSwitch = new HostSwitchLine(AppLog.Write, DateTimeOffset.UtcNow);
+            // From this process's start: a switch that became ready while the app was starting is still one this app saw end.
+            var hostSwitch = new HostSwitchLine(AppLog.Write, new DateTimeOffset(System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime(), TimeSpan.Zero));
             appUpdate.Measured = () => windowSwitch?.Said(connection.Status?.LastSwitch);
             if (windowSwitch is not null) { windowSwitch.Changed = () => ui.Post(appUpdate.Changed); }
             connection.Changed += () => { if (hostSwitch.Heard(connection.Status?.LastSwitch)) { appUpdate.Changed(); } };
