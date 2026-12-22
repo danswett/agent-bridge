@@ -74,7 +74,7 @@ export function describeLaunch(entry, { machineName, session = entry?.detail?.se
     }
     case 'refused':
       // The brief changed on the machine since the form showed it: the form shows the new text (#settled).
-      if (entry.reason === BRIEF.stale) { return { text: 'Not launched: the launch brief changed on the machine. Its new text is shown; check it and press Launch again.', tone: 'bad' }; }
+      if (entry.reason === BRIEF.stale) { return { text: 'Not launched: the launch brief changed on the machine. Its new text is being read; check it once it shows and press Launch again.', tone: 'bad' }; }
       return { text: `Not launched: ${sentence(entry.reason ?? 'the machine refused it')}`, tone: 'bad' };
     default:
       return { text: `Couldn't launch${entry.reason ? `: ${sentence(entry.reason)}` : '. Check at the machine.'}`, tone: 'bad' };
@@ -252,7 +252,7 @@ export class LaunchPanel {
     e.briefProvider = h('select', { name: 'briefProvider', onchange: () => this.#drawBrief() },
       h('option', { value: '' }, 'Pick a provider'), ...BRIEF.providers.map((p) => h('option', { value: p }, p)));
     e.briefNote = h('span', { class: 'note launch-brief-note', 'aria-live': 'polite' });
-    e.briefText = h('pre', { class: 'launch-brief-text', tabindex: 0, hidden: true });
+    e.briefText = h('pre', { class: 'plain launch-brief-text', tabindex: 0, hidden: true });
     for (const c of [e.resume, e.agent, e.workspace, e.profile, e.model, e.effort, e.context, e.permissions, e.prompt, e.fleetName, e.briefRole, e.briefProvider]) { c.classList.add('text-input'); }
     e.fields = {
       resume: field('Resume', e.resume),
@@ -284,7 +284,8 @@ export class LaunchPanel {
         e.launch = h('button', { type: 'submit', class: 'button launch-button' }, 'Launch'),
         e.resend = h('button', { type: 'button', class: 'button secondary resend', hidden: true, onclick: () => this.#resend() }, 'Try again'),
         e.open = h('button', { type: 'button', class: 'button secondary launch-open', hidden: true, onclick: () => this.#openSession(true) }, 'Open session')));
-    e.reload = h('button', { type: 'button', class: 'button secondary launch-reload', hidden: true, onclick: () => this.refresh() }, 'Reload choices');
+    // A brief preview that failed is asked for again here, not on every redraw, so a host that keeps refusing it isn't asked in a loop.
+    e.reload = h('button', { type: 'button', class: 'button secondary launch-reload', hidden: true, onclick: () => { if (this.#brief?.error) { this.#brief = null; } this.refresh(); } }, 'Reload choices');
     // The form's own complaint is about what was picked: a change of a setting ends it.
     for (const type of ['change', 'input']) { e.form.addEventListener(type, () => this.#settingChanged()); }
     e.status = h('p', { class: 'answer-status launch-status', role: 'status', 'aria-live': 'polite' });
