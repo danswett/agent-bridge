@@ -352,6 +352,27 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.True(SpinWait.SpinUntil(() => spawned.Count == before + 2, TimeSpan.FromSeconds(10)));
     }
 
+    // #8458 r5021514020: a resume begun while the timed-out one is still cleaning up (its keeper being ended) spawns no other keeper.
+    [Fact]
+    public async Task A_resume_begun_while_a_timed_out_one_cleans_up_spawns_no_other_keeper()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var before = spawned.Count;
+        HeadlessLauncher headless = null!;
+        Task<string?>? second = null;
+        headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, alive: _ => true,
+            terminate: _ => { second ??= headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None); return false; })
+        { KeeperCheck = TimeSpan.FromMilliseconds(10), ResumeWait = TimeSpan.FromMilliseconds(100) });
+
+        var why = await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.StartsWith(HeadlessStart.RetryPrefix, why, StringComparison.Ordinal);
+        Assert.StartsWith(HeadlessStart.RetryPrefix, await second!.WaitAsync(TimeSpan.FromSeconds(10)), StringComparison.Ordinal);
+        Assert.Equal(before + 1, spawned.Count);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+    }
+
     // The session's registered process is this launch's only when it runs under the keeper started for it (pid and start), read from the
     // process tree now; after a host restart, under the keeper its launch row holds. Another tree, a reused pid or an unread tree is no.
     [Fact]
