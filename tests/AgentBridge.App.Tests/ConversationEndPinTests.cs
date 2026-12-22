@@ -1127,11 +1127,11 @@ public sealed class ConversationEndPinTests
         Assert.Empty(view.Scroller.Targets);
     }
 
-    // The reader who is not at the end is left where they are whatever arrives, and a reply that grows a line at a
-    // time under a followed end is followed past a viewport's height as before: only a reply arriving whole is shown
-    // from its start.
+    // The reader who is not at the end is left where they are whatever arrives. A reply growing under a followed end is
+    // followed while it fits; once following would push its start above the view, the end is let go and its start held
+    // at the top (Eng, Dec 18, #7937). A reader back at the end with that start out of view is followed again.
     [Fact]
-    public void A_reader_back_from_the_end_is_not_moved_by_a_long_arrival_and_a_streaming_reply_is_still_followed()
+    public void A_reader_back_from_the_end_is_not_moved_by_a_long_arrival_and_a_streaming_reply_keeps_its_start_in_view()
     {
         var back = new SessionView { MeasuredExtent = 48000 };
         (back.Scroller.ViewportHeight, back.Scroller.ScrollableHeight) = (600, 48000);
@@ -1145,15 +1145,27 @@ public sealed class ConversationEndPinTests
         var streaming = new SessionView { MeasuredExtent = 48000 };
         (streaming.Scroller.ViewportHeight, streaming.Scroller.ScrollableHeight) = (600, 48000);
         streaming.Moved(48000);
-        foreach (var extent in new[] { 48400.0, 48800, 49200 })
-        {
-            streaming.MeasuredExtent = streaming.Scroller.ScrollableHeight = extent;
-            streaming.ReplyForProbe();
-            streaming.DrainForProbe();
-            Assert.Equal(extent, streaming.Scroller.Targets[^1]);
-            streaming.Moved(extent);
-        }
+        streaming.GrowForProbe(100, 48050);
+        Assert.Equal(48050.0, streaming.Scroller.Targets[^1]);
         Assert.True(streaming.Pinned);
+        streaming.Moved(48050);
+        // Taller than the viewport now: its start, at 50 in the view, is held at the top and the end let go.
+        streaming.Scroller.Targets.Clear();
+        streaming.GrowForProbe(50, 48800);
+        Assert.Equal([48100.0], streaming.Scroller.Targets);
+        Assert.False(streaming.Pinned);
+        streaming.Moved(48100);
+        streaming.Scroller.Targets.Clear();
+        streaming.GrowForProbe(0, 49600);
+        Assert.Empty(streaming.Scroller.Targets);
+
+        // The reader scrolls to the end: the start is out of view, so the rest of the reply is followed.
+        var followed = new SessionView { MeasuredExtent = 48000 };
+        (followed.Scroller.ViewportHeight, followed.Scroller.ScrollableHeight) = (600, 48000);
+        followed.Moved(48000);
+        followed.GrowForProbe(-1500, 48400);
+        Assert.Equal(48400.0, followed.Scroller.Targets[^1]);
+        Assert.True(followed.Pinned);
     }
 
     // Owner, Dec 15 ("the view doesn't stay pinned to the bottom when it should"): a reply streams in, so the view is a line

@@ -72,6 +72,25 @@ public sealed class CallerGuardTests
     }
 
     [Fact]
+    public void A_complete_chain_with_no_agent_in_it_is_the_app_or_host_command_line_even_when_an_agent_parent_was_lost()
+    {
+        // The accepted residual of #8488: ProcessChain.Walk ends complete at a parent that has
+        // gone or whose id was reused, so an agent's detached child reaches Classify as this
+        // one-process chain. Pinned, not endorsed: a positive-person check (C1) is still owed.
+        const string host = @"C:\Users\me\AppData\Local\AgentBridge\current\agent-bridge-host.exe";
+        var known = new KnownProcess(20, T0, "the copilot session 1a2b3c4d");
+
+        Assert.Equal(CallerKind.App, Guard(known).Classify([P(30, App, 9)]).Kind);
+        // The pipe's guard (Program.cs) has no desktop-shell check, so the host's own program is its command line too.
+        Assert.Equal(CallerKind.HostCli, new CallerGuard(() => [known], App, hostImage: host).Classify([P(31, host, 9)]).Kind);
+        // Where the desktop shell must be the direct parent (GrantCommands), the orphan is nobody.
+        Assert.Equal(CallerKind.Other, new CallerGuard(() => [known], null, hostImage: host, desktopShell: () => P(4, @"C:\Windows\explorer.exe")).Classify([P(31, host, 9)]).Kind);
+        // What still holds: the same chain cut short, or with the agent still above it, is not the app.
+        Assert.Equal(CallerKind.Other, Guard(known).Classify(new ProcessAncestry([P(30, App, 9)], Complete: false)).Kind);
+        Assert.Equal(CallerKind.Agent, Guard(known).Classify([P(30, App, 9), P(20, @"C:\nodejs\node.exe")]).Kind);
+    }
+
+    [Fact]
     public void The_hosts_MCP_server_under_the_shim_is_the_agent_above_it_and_under_a_shim_with_no_agent_above_it_is_nobody()
     {
         const string host = @"C:\Users\me\AppData\Local\AgentBridge\current\agent-bridge-host.exe";

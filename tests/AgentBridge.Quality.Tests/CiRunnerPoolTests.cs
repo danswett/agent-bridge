@@ -273,7 +273,10 @@ public class CiRunnerPoolTests
         Assert.StartsWith("vars.AB_CI_SELF_HOSTED == 'true' && ", Text(credentials, "if"), StringComparison.Ordinal);
         Assert.Equal("${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.ubuntu-product || '[]' }}", Text(outputs, "ubuntu-product"));
         Assert.Equal("${{ steps.runner-pool.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_BORROW_PR == 'true' && steps.runner-pool.outputs.borrow || '[]' }}", Text(outputs, "borrow"));
-        Assert.Equal("${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY != '' }}", Text((YamlMappingNode)credentials["env"], "HAS_POOL_KEY"));
+        Assert.Equal("${{ (secrets.AB_CI_RUNNER_POOL_APP_KEY || secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY) != '' }}", Text((YamlMappingNode)credentials["env"], "HAS_POOL_KEY"));
+        // The pool's own read-only App once the owner sets its key; until then the automation App, as before.
+        Assert.Equal("${{ secrets.AB_CI_RUNNER_POOL_APP_KEY != '' && vars.AB_CI_RUNNER_POOL_APP_ID || '6005029' }}", Text((YamlMappingNode)Step("pool-token")["with"], "app-id"));
+        Assert.Equal("${{ secrets.AB_CI_RUNNER_POOL_APP_KEY || secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}", Text((YamlMappingNode)Step("pool-token")["with"], "private-key"));
         Assert.Equal("steps.pool-credentials.outputs.available == 'true'", Text(Step("pool-token"), "if"));
         Assert.Equal("read", Text((YamlMappingNode)Step("pool-token")["with"], "permission-administration"));
         Assert.Equal("steps.pool-token.outcome == 'success'", Text(Step("runner-pool"), "if"));
@@ -378,6 +381,7 @@ public class CiRunnerPoolTests
             var yaml = new StringWriter();
             new YamlStream(new YamlDocument(job.Value)).Save(yaml, assignAnchors: false);
             Assert.DoesNotContain("AB_CI_AUTOMATION_APP_PRIVATE_KEY", yaml.ToString(), StringComparison.Ordinal);
+            Assert.DoesNotContain("AB_CI_RUNNER_POOL_APP_KEY", yaml.ToString(), StringComparison.Ordinal);
             Assert.DoesNotContain("create-github-app-token", yaml.ToString(), StringComparison.Ordinal);
         }
     }
