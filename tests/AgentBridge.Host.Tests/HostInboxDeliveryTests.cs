@@ -217,14 +217,12 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Task<System.Text.Json.JsonElement> Call(AgentBridge.Local.LocalEndpoint _, object data)
         {
             object result;
-            // As over the pipe (LocalChannel): the host's exception reaches the CLI as a HostErrorException carrying its message.
             try { result = inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(data), s => s != ended); }
             catch (InvalidOperationException e) { throw new AgentBridge.Local.HostErrorException(e.Message); }
             ended = "b";
             return Task.FromResult(System.Text.Json.JsonSerializer.SerializeToElement(result));
         }
         var error = new StringWriter();
-        // HjPoi: a refusal (the set changed since the preview) is reported as one, exit 4, not as an unavailable inbox (6).
         Assert.Equal(4, await InboxCommands.ClearEndedAsync(["inbox", "clear-ended"], root, () => false, new StringReader("yes\n"), TextWriter.Null, error, Call));
         Assert.StartsWith("refused: the ended sessions' mail changed since the preview", error.ToString(), StringComparison.Ordinal);
         Assert.Equal(4, store.HeldSessions().Sum(s => s.Ops));

@@ -84,6 +84,8 @@ internal static class InboxCommands
             return 0;
         }
         catch (LocalRefusedException e) { error.WriteLine($"refused: {e.Message}"); return 4; }
+        // The host's refusals (a set changed since the preview, no account, not the person) cross the pipe as its error text.
+        catch (HostErrorException e) when (e.Message.StartsWith("refused: ", StringComparison.Ordinal)) { error.WriteLine(e.Message); return 4; }
         catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or InvalidOperationException or KeyNotFoundException)
         { error.WriteLine($"inbox unavailable: {e.GetType().Name}: {e.Message}"); return 6; }
     }
