@@ -295,4 +295,82 @@ public sealed class ClaudeReviewFixTests
         await Task.Delay(200);
         Assert.Single(await Events(peer, other), x => x.Kind == "unknown");
     }
+
+    // Until the adapter has gone down on a closed stream ("unknown" is said once).
+    async Task WentDown() { for (var i = 0; i < 40 && !(await Events()).Any(x => x.Kind == "unknown"); i++) { } }
+
+    [Fact] // #8377 review: a WriteFailed handler that threw left the line held, and every later write waited for good.
+    public async Task A_write_failed_handler_that_throws_still_releases_the_line()
+    {
+        var raw = new FakeClaude();
+        var client = new ClaudeClient(raw);
+        client.WriteFailed += () => throw new InvalidOperationException("a handler that throws");
+        var hold = new TaskCompletionSource();
+        raw.Hold = hold.Task;
+        using var stop = new CancellationTokenSource();
+        var first = client.RespondAsync("r1", "{}", stop.Token);
+        await raw.Reached.Task.WaitAsync(Within);
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        raw.Hold = null;
+        hold.TrySetException(new IOException("the pipe broke part-way"));
+        await Assert.ThrowsAsync<ClaudeClosedException>(() => client.RespondAsync("r2", "{}", default).WaitAsync(Within));
+    }
+
+    [Fact] // #8377 review: a cancel its caller stopped in the queue was nothing written, even if the adapter went down meanwhile.
+    public async Task A_cancel_stopped_in_the_queue_after_the_adapter_went_down_is_refused_with_no_effect_and_not_kept()
+    {
+        var client = new ClaudeClient(claude);
+        adapter = new(client, Session);
+        var turn = await InATurn(adapter, claude);
+        var (failed, release) = (new TaskCompletionSource(), new TaskCompletionSource());
+        // After the adapter's own handler: the adapter is down (a failed write, so the turn has not ended) and the line is still held.
+        client.WriteFailed += () => { failed.TrySetResult(); release.Task.Wait(); };
+        try
+        {
+            var hold = new TaskCompletionSource();
+            claude.Hold = hold.Task;
+            using var gone = new CancellationTokenSource();
+            var other = client.RespondAsync("held", "{}", gone.Token); // a write whose caller stops waiting holds the line
+            await claude.Reached.Task.WaitAsync(Within);
+            gone.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => other);
+            using var stop = new CancellationTokenSource();
+            var cancel = Cancel(turn, stop.Token); // waits behind it
+            (claude.Hold, _) = (null, hold.TrySetException(new IOException("the pipe broke part-way")));
+            await failed.Task.WaitAsync(Within);
+            stop.Cancel();
+            var refused = await cancel.WaitAsync(Within);
+            Assert.Equal((Outcome.Refused, turn, "cancel:not-written", true), (refused.Outcome, refused.NativeId, refused.Reason, refused.ProvenNoEffect));
+            release.TrySetResult();
+            // Not kept: asked again, it is answered as a cancel asked once down.
+            Assert.Equal((Outcome.CancelUnknown, "claude:write-failed"), await Cancel(turn).WaitAsync(Within) is var again ? (again.Outcome, again.Reason) : default);
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [Fact] // #8377 review: a snapshot taken once down named the turn that was open, as if it still ran.
+    public async Task A_snapshot_taken_once_down_names_no_turn()
+    {
+        var turn = await InATurn(adapter, claude);
+        Assert.Equal(turn, (await Now()).TurnId);
+        claude.Close();
+        await WentDown();
+        Assert.Null((await Now()).TurnId);
+    }
+
+    [Fact] // #8377 review: requests not opened past the cap went uncounted, and were said again and never closed.
+    public async Task Requests_not_opened_past_the_cap_are_each_counted_said_once_and_closed()
+    {
+        adapter = new(new ClaudeClient(claude), Session, capacity: 2);
+        var turn = await InATurn(adapter, claude);
+        string Bad(int i) => Ask("""[{"question":"Which colour?","options":"Red"}]""", request: "bad-" + i);
+        for (var i = 0; i < 4; i++) { claude.Say(Bad(i)); }
+        claude.Say(Bad(3)); // a repeat past the cap: said once
+        var said = await Events(); // the log keeps the last two: bad-2 and bad-3, the repeat not said again
+        Assert.Equal((4, 2), ((await Now()).Unshown, said.Where(x => x.Kind == "request-unopened:" + ClaudeStreamJsonAdapter.NotShownWhole).Select(x => x.Question).Distinct().Count()));
+        claude.Say("""{"type":"control_cancel_request","request_id":"bad-3"}""");
+        var last = (await Events()).Select(x => (x.Kind, x.Turn)).Last();
+        Assert.Equal((3, ("request-closed", (string?)turn)), ((await Now()).Unshown, last));
+    }
 }

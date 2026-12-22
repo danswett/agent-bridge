@@ -238,7 +238,7 @@ public sealed class ClaudeStreamJsonAdapterTests
         claude.Close();
         Assert.Equal((Outcome.Unknown, false, "outcome-unknown:transport-closed"), await b.Admission.WaitAsync(Within) is var u ? (u.Outcome, u.ProvenNoEffect, u.Reason) : default);
         Assert.Equal<string>(["negotiated", "turn-start", "ingested", "unknown"], await Events(4));
-        Assert.Equal(((Outcome.Unknown, S.RuntimeIngested, a.Uuid), (Outcome.Unknown, S.Queued, b.Uuid), a.Uuid), (await Query(a.Env), await Query(b.Env), await Turn()));
+        Assert.Equal(((Outcome.Unknown, S.RuntimeIngested, a.Uuid), (Outcome.Unknown, S.Queued, b.Uuid), (string?)null), (await Query(a.Env), await Query(b.Env), await Turn())); // down: no turn runs
         Assert.Equal((Outcome.Refused, true, "claude:transport-closed"), await adapter.SendAsync(Env("late"), default).WaitAsync(Within) is var l ? (l.Outcome, l.ProvenNoEffect, l.Reason) : default);
         var next = adapter.SubscribeAsync(4, default).FirstAsync().AsTask(); // nothing follows "unknown" until the keeper sees the exit
         Assert.False(next.IsCompleted);

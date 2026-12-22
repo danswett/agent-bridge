@@ -136,7 +136,8 @@ public sealed class ClaudeClient(IAcpLines lines)
         finally
         {
             if (write is null || write.IsCompleted) { writes.Release(); }
-            else { _ = write.ContinueWith(t => { if (!t.IsCompletedSuccessfully) { _ = t.Exception; closed = true; if (Interlocked.Exchange(ref writeFailed, 1) == 0) { WriteFailed?.Invoke(); } } writes.Release(); }, TaskScheduler.Default); }
+            // The line is released whatever a WriteFailed handler throws (#8377 review: one that threw held every later write for good).
+            else { _ = write.ContinueWith(t => { try { if (!t.IsCompletedSuccessfully) { _ = t.Exception; closed = true; if (Interlocked.Exchange(ref writeFailed, 1) == 0) { WriteFailed?.Invoke(); } } } finally { writes.Release(); } }, TaskScheduler.Default); }
         }
     }
     static JsonElement Prop(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) ? v : default;

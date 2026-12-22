@@ -127,7 +127,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     {
         lock (gate) { negotiation ??= Bounded(NegotiateOnceAsync()); }
         var n = await negotiation.WaitAsync(ct);
-        lock (gate) { return n with { Snapshot = new(open?.Uuid, new HashSet<Guid>(questions.Keys), Unshown: unopened.Count) }; }
+        lock (gate) { return n with { Snapshot = new(down is null ? open?.Uuid : null, new HashSet<Guid>(questions.Keys), Unshown: unopened.Count) }; }
     }
     // What an open question asks; null once it is closed.
     public ClaudeQuestion? Question(Guid questionId) { lock (gate) { return questions.GetValueOrDefault(questionId)?.Question; } }
@@ -399,7 +399,9 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
                 {
                     // Nothing was written (the caller stopped waiting for the line, or the wait failed): the turn's one cancel is not
                     // spent, so it may be asked again (review, Dec 18: a token cancelled in the queue used it up for good).
-                    if (!began && down is not null) { given = true; result = new(Outcome.CancelUnknown, turn, down, State: CancelUnknown); } // as a cancel asked once down
+                    // The caller's own stop wins over the adapter going down meanwhile: nothing was written either way (#8377 review).
+                    var stopped = e is OperationCanceledException && ct.IsCancellationRequested;
+                    if (!began && down is not null && !stopped) { given = true; result = new(Outcome.CancelUnknown, turn, down, State: CancelUnknown); } // as a cancel asked once down
                     else if (!began)
                     {
                         given = true;
@@ -557,7 +559,9 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             if (why is not null)
             {
                 if (unopened.ContainsKey(r.RequestId)) { return; } // already said
-                if (unopened.Count < capacity) { unopened[r.RequestId] = qid; }
+                // Every one is kept until its turn ends or it is withdrawn, past the cap too, so each is counted, said once and closed
+                // (#8377 review: past the cap they went uncounted). They are the runtime's own pending requests, which it bounds.
+                unopened[r.RequestId] = qid;
                 Emit("request-unopened:" + why, null, null, qid, turn: open.Uuid);
                 return;
             }
