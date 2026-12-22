@@ -708,6 +708,8 @@ Off until an app sets `roleSeats: true` in `regions/westus2.bicepparam` (it need
   `Relay__ReviewRecords__TableName` and `Relay__ReviewRecords__ManagedIdentityClientId`; the relay then advertises
   `reviewRecordsV1`. Off by default. `Relay__ReviewRecords__ReadAllRoles` (comma-separated) names the roles whose seat holder
   reads every family: absent is `chief,quality`; empty, or any malformed entry, grants nobody.
+  `Relay__RoleSeats__LaunchIndex=true` (off by default) also keeps the launch-request
+  index on the same table and advertises `launchIndexV1` ([design](design/roster-launch-request-index.md)).
 
 Turn it on as for the roster: staging first (the merge applies it through `infra-deploy.yml`, whose what-if shows only the
 table service, the table, the one role assignment and the four variables), then production with a person's approval. The
