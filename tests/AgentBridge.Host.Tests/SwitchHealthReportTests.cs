@@ -14,6 +14,7 @@ public sealed class SwitchHealthReportTests : IDisposable
     const string Machine = "0123456789abcdef0123456789abcdef", Txn = "fedcba9876543210fedcba9876543210";
     readonly string root = Directory.CreateTempSubdirectory("switch-health-report-").FullName;
     readonly FakeTimeProvider time = new(Now);
+    readonly Armed clock;
     readonly Sessions sessions = new();
     RelayState relay = RelayState.Connected;
     bool pipe = true;
@@ -26,6 +27,7 @@ public sealed class SwitchHealthReportTests : IDisposable
 
     public SwitchHealthReportTests()
     {
+        clock = new(time);
         File.WriteAllText(Path.Combine(root, "Update.exe"), "");
         Directory.CreateDirectory(Slot);
         Directory.CreateDirectory(Profile);
@@ -61,7 +63,7 @@ public sealed class SwitchHealthReportTests : IDisposable
     void Baseline(ISessionSource? source = null) => Assert.Null(SwitchBaseline.ForSwitch(Profile, root, Txn, 7, Machine, source ?? sessions));
 
     Task<SwitchHealthFiles.Result?> Report(string? payload = null, ISessionSource? source = null) =>
-        SwitchHealthReport.RunAsync(payload ?? Slot, Profile, 300, 400, Machine, source ?? sessions, probe ?? (_ => Task.FromResult(pipe)), Relay, () => unsettled, time, _ => { },
+        SwitchHealthReport.RunAsync(payload ?? Slot, Profile, 300, 400, Machine, source ?? sessions, probe ?? (_ => Task.FromResult(pipe)), Relay, () => unsettled, clock, _ => { },
             TimeSpan.FromSeconds(20), CancellationToken.None);
 
     RelayState Relay()
@@ -72,11 +74,57 @@ public sealed class SwitchHealthReportTests : IDisposable
 
     SwitchHealthFiles.Result? Written => SwitchHealthFiles.Read<SwitchHealthFiles.Result>(root, SwitchHealthFiles.ResultFile);
 
-    // Drives fake time until the report finishes.
+    // Drives fake time until the report finishes. It ticks only while the report waits on a timer: work a timer set going
+    // (the budget's end) is let finish first, however long it takes, so fake time never runs past the moment it ended.
     async Task<SwitchHealthFiles.Result?> Drive(Task<SwitchHealthFiles.Result?> run)
     {
-        for (var i = 0; i < 400 && !run.IsCompleted; i++) { time.Advance(TimeSpan.FromMilliseconds(250)); await Task.Delay(2); }
+        for (var i = 0; i < 400 && !run.IsCompleted; i++)
+        {
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (!run.IsCompleted && clock.Pending == 0)
+            {
+                Assert.True(waited.Elapsed < TimeSpan.FromSeconds(10), "the report neither finished nor waited on a timer");
+                await Task.Delay(1);
+            }
+            if (!run.IsCompleted) { time.Advance(TimeSpan.FromMilliseconds(250)); }
+        }
         return await run.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    // The fake clock, counting its timers still due to fire: none means whatever the last one set going is still running.
+    sealed class Armed(FakeTimeProvider fake) : TimeProvider
+    {
+        int pending;
+        public int Pending => Volatile.Read(ref pending);
+        public override DateTimeOffset GetUtcNow() => fake.GetUtcNow();
+        public override long GetTimestamp() => fake.GetTimestamp();
+        public override long TimestampFrequency => fake.TimestampFrequency;
+        public override TimeZoneInfo LocalTimeZone => fake.LocalTimeZone;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new Timer(this);
+            timer.Inner = fake.CreateTimer(s => { timer.Fired(); callback(s); }, state, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            timer.Change(dueTime, period);
+            return timer;
+        }
+
+        sealed class Timer(Armed owner) : ITimer
+        {
+            public ITimer Inner = null!;
+            int due;
+            bool periodic;
+            void Set(bool on) => Interlocked.Add(ref owner.pending, (on ? 1 : 0) - Interlocked.Exchange(ref due, on ? 1 : 0));
+            public void Fired() { if (!periodic) { Set(false); } }
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                periodic = period != Timeout.InfiniteTimeSpan && period != TimeSpan.Zero;
+                Set(dueTime != Timeout.InfiniteTimeSpan);
+                return Inner.Change(dueTime, period);
+            }
+            public void Dispose() { Set(false); Inner.Dispose(); }
+            public ValueTask DisposeAsync() { Set(false); return Inner.DisposeAsync(); }
+        }
     }
 
     // The same sessions re-adopted after the restart: the result lists them under the ids the old host's baseline has.
@@ -150,7 +198,7 @@ public sealed class SwitchHealthReportTests : IDisposable
         sessions.Live["s1"] = new(4242, Now);
         Baseline();
 
-        await Drive(SwitchHealthReport.RunAsync(Slot, Profile, 300, 400, "", sessions, _ => Task.FromResult(pipe), () => relay, () => null, time, _ => { }, TimeSpan.FromSeconds(20), CancellationToken.None));
+        await Drive(SwitchHealthReport.RunAsync(Slot, Profile, 300, 400, "", sessions, _ => Task.FromResult(pipe), () => relay, () => null, clock, _ => { }, TimeSpan.FromSeconds(20), CancellationToken.None));
 
         Assert.Equal(["no machine name"], Written!.Unresolved);
         Assert.Empty(Written.Sessions);
