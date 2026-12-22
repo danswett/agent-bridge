@@ -59,6 +59,7 @@ export class AnswerService {
   #listeners = new Map();
   #any = new Set();
   #moved = new Map();
+  #chasing = new Map();
 
   // send(client, data, entry, progress, stage): the op, which may call progress(anything) as it
   // goes, and passes stage to the client as its onProgress for the host's progress frames. It
@@ -226,13 +227,22 @@ export class AnswerService {
       const was = this.#moved.get(entry.key);
       this.#moved.set(entry.key, sign);
       if (was === sign) { continue; }
-      void this.askAgain(hostId, session.id, entry.questionId, {
+      this.#chase(entry.key, () => this.askAgain(hostId, session.id, entry.questionId, {
         withinMs: QUEUED_ANSWER_RECHECK_MS,
         holds: inboxQueued,
         takes: (r) => !!r?.outcome && r.outcome !== 'queued' && r.outcome !== 'busy',
         ask: (client, data) => client.answer(data),
-      });
+      }));
     }
+  }
+
+  // One ask at a time per answer; moves while one is out ask once more after it settles (#8489).
+  async #chase(key, ask) {
+    if (this.#chasing.has(key)) { this.#chasing.set(key, true); return; }
+    this.#chasing.set(key, false);
+    try {
+      do { this.#chasing.set(key, false); await ask(); } while (this.#chasing.get(key));
+    } finally { this.#chasing.delete(key); }
   }
 
   // Everything tied to the signed-in account goes with it.
