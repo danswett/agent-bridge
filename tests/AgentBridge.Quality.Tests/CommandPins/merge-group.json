@@ -1,0 +1,9 @@
+{"Order":100,"Args":[],"Code":2,"Text":"merge-group: usage:","Usage":[
+  "  merge-group --sha SHA --ref REF [--slug OWNER/REPO] [--config FILE] [--post] [--target-url URL]",
+  "      merge-rule on a merge queue's group commit SHA, whose branch REF is gh-readonly-queue/<base>/pr-<N>-<sha>.",
+  "      Success only if every pull request in the group (one per commit since the queue's base, named by its",
+  "      \"(#N)\", made by GitHub after its current queue entry) is open, not a draft, holds no hold label, and",
+  "      passes merge-rule judged now on its current head, and SHA's quality-gate passed. A failure names the",
+  "      first pull request that fails. --post posts it as merge-rule on SHA. Exit 0 once judged, 1 if GitHub",
+  "      couldn't be read (nothing posted), 2 = usage."
+]}

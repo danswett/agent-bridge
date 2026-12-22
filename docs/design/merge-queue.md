@@ -1,6 +1,6 @@
 # Merge queue for main (#8282)
 
-Status: slice 1 built; slices 2–4 to follow. The queue stays **dark** until the owner adds the `merge_queue` ruleset rule
+Status: slices 1 and 2 built (#8759 carries both: slice 2, #8798, was stacked on it); slices 3–4 to follow. The queue stays **dark** until the owner adds the `merge_queue` ruleset rule
 through the Chief. No slice changes repository settings, variables or rulesets.
 
 Approved design: <https://github.com/danswett/agent-bridge/issues/8282#issuecomment-7872866637> (Eng R7b GO, with
@@ -16,7 +16,7 @@ spacing work around this cost. A queue batches merges, so main's full run happen
 | Slice | What | Sensitive |
 | --- | --- | --- |
 | 1 | `ci.yml` runs on `merge_group` and plans the fast ring (this document) | yes (`ci.yml`) |
-| 2 | `merge-rule --merge-group`: the verdict on a group commit | yes (merge-rule) |
+| 2 | `agent-bridge-quality merge-group`: the verdict on a group commit | yes (merge-rule) |
 | 3 | auto-arm enqueues and dequeues; `revert-culprit` names a batch's culprit | after 1 and 2 land |
 | 4 | the ruleset JSON for the owner, and the merge-queue report on each Chief tick | via the Chief |
 
@@ -46,15 +46,28 @@ against a scratch repository.
 
 ## 2. merge-rule on the group commit (slice 2)
 
-A new `--merge-group <sha>` verdict, fed by CI's `workflow_run` with `event == merge_group`. It is **success** only when:
+`merge-rule.yml` already runs on CI's `workflow_run`. When that run's branch is `gh-readonly-queue/main/*` in this
+repository, the judge step runs `agent-bridge-quality merge-group --sha <group> --ref <branch> --post` instead of
+`merge-rule`, and posts `merge-rule` on the group commit as the merge-rule App. The group's pull requests are the
+commits from the queue's base (the 40-hex SHA that ends the ref `gh-readonly-queue/main/pr-<N>-<sha>`: the commit the
+group was built on, so main or the group ahead of it, not the pull request's head) to the group commit, each named by the `(#N)` GitHub puts at the end of a queued
+squash's title; the last one must be the ref's `pr-<N>`. It is **success** only when:
 
-1. every PR in the group (from `gh-readonly-queue/main/pr-<N>-<base>`) already had merge-rule success on its exact head.
-   That verdict carries the Copilot review, CodeQL, every other check and the sensitive-path receipts, so receipts are
-   never asked again on the group commit;
-2. the group commit's own `quality-gate` passed;
-3. no PR in the group gained a hold label, went back to draft or had its head move.
+1. every commit from the base to the group commit was made and signed by GitHub (`web-flow`, verified), so nobody
+   else's commit can pose as a queued squash;
+2. every PR in the group is open into `main`, not a draft, carries no hold label, and is in the merge queue now with
+   the head the group read, and the group's squash of it is no older than its queue entry. A push dequeues a PR and a
+   re-enqueue makes a newer entry, so a group built from an obsolete head fails instead of passing on a later green
+   head. This relies on GitHub's queue metadata and fails closed when it doesn't match;
+3. every PR passes merge-rule **now**: the same evaluator merge-rule runs (Copilot review, CodeQL, every check, the
+   sensitive-path receipts, sensitivity and family, and main) judges each member at its current head. A cached
+   `merge-rule` success is never trusted, and a head that moves while it is judged fails the group;
+4. the group commit's own `quality-gate` check (latest, from GitHub Actions) completed with success.
 
-main_green is not required on a group commit. A failure names the failing PR, so the queue ejects it.
+A failure names the first failing PR, so the queue ejects the group. If GitHub can't be read the command exits 1 and
+posts nothing; the next CI completion or GitHub's queue timeout retries. With the merge-rule kill switch off
+(`FLEET_MERGERULE=off`) a run sweeps every pull request as before and judges no group, so the group waits unjudged.
+`MergeGroupCommandTests` pins each rule against a fake GitHub, and the workflow gate against `merge-rule.yml`.
 
 ## 3. Auto-arm (slice 3)
 
