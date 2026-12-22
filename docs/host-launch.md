@@ -154,8 +154,10 @@ Uncapped consoles and headless keepers (`agent-bridge-host keeper`) start from t
 running image does not hold the installation; each keeps its version until its next start. An update
 still waits for every headless keeper to be between turns, then suspends them and the new host resumes
 their sessions ([inbox-contract.md](protocol/inbox-contract.md) §7.6): a busy keeper delays it, never
-interrupted. A person's Update press waits for turns only up to its bound, then goes on, leaving a keeper still in a
-turn running (#9043). A copy already in the cache is used only when every file matches its source's SHA-256 (#8717),
+interrupted. A person's Update press waits for turns only up to its bound, then goes on: a keeper still in a turn that runs
+outside the installation is left running (it registers again with the new host), while one running from the
+installation, one whose image cannot be read, or one not connected is suspended over its turn so the installer
+can end it and the new host resumes it (#9043). A copy already in the cache is used only when every file matches its source's SHA-256 (#8717),
 so a copy cut short, partly deleted or altered at the same length is moved aside and copied again. The host
 hashes a copy once per process, then holds every file open shared only for reading until its package changes,
 so on Windows the verified copy cannot be written, deleted or moved while that host may start it; other
