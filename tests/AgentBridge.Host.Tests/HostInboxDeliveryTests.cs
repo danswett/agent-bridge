@@ -194,6 +194,21 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal(AnswerOutcome.Refused, (await delivery.AnswerAsync(request, "phone", default)).Outcome);
     }
 
+    // Copilot on #8507: a host that accepted a hand-over takes no new inbox work: a reply or an answer is busy (the sender retries it to the next
+    // host) and nothing is appended or woken, while the keepers go on with the turns they already hold.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_host_handing_over_takes_no_new_reply_or_answer()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var delivery = Open(inbox, "s1");
+        delivery.Leaving = () => true;
+        var answer = new AnswerRequest { Id = "s1", Question = "toolu_9", Request = Guid.NewGuid().ToString(), Fields = new Dictionary<string, System.Text.Json.JsonElement>() };
+
+        Assert.Equal(new ReplyResult(AnswerOutcome.Busy, HostInboxDelivery.HandingOver), await delivery.ReplyAsync(Reply(), "phone", default));
+        Assert.Equal(new AnswerResult(AnswerOutcome.Busy, HostInboxDelivery.HandingOver), await delivery.AnswerAsync(answer, "phone", default));
+        Assert.Empty(inbox.OrCreate()!.Outbox(0));
+        Assert.Empty(woken);
+    }
     // The prompt belongs to the account it launched under: signed out or signed in as another, it waits (busy) and goes nowhere else.
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task A_first_prompt_waits_for_its_own_account_and_a_launch_with_none_held_appends_nothing()

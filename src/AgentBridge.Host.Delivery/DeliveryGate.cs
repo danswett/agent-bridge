@@ -30,7 +30,18 @@ public sealed class DeliveryGate
 
     public void MarkJournalUncertain() { lock (state) { uncertain = true; } }
 
-    public void CloseForGood() { lock (state) { closedForGood = true; } }
+    // An uncommitted quiet lease (one beginning its commit included) is revoked too, so it can no longer clear or commit
+    // a departure after the hand-over, and its expiry cleanup runs as Expire's does.
+    public void CloseForGood()
+    {
+        Exclusion? revoked = null;
+        lock (state)
+        {
+            closedForGood = true;
+            if (exclusion is { Committed: false } held) { exclusion = null; revoked = held; }
+        }
+        if (revoked is not null) { _ = Task.Run(revoked.NotifyExpired); }
+    }
 
     // An injector that threw may have left its worker typing. exited completes once the worker is
     // proven gone (InjectorWorkerException); null, or a faulted task, means nobody can tell, and
@@ -424,7 +435,7 @@ public sealed class DeliveryGate
         lock (state)
         {
             Expire();
-            if (exclusion is not null || stopping is not null || IsUncertain) { typing.Release(); return false; }
+            if (exclusion is not null || stopping is not null || IsUncertain || closedForGood) { typing.Release(); return false; }
             isTyping = true;
         }
         return true;

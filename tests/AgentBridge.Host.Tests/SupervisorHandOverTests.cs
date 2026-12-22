@@ -74,10 +74,29 @@ public sealed class SupervisorHandOverTests
         Assert.Contains(logged, m => m.Contains("still in progress"));
         Assert.Null(gate.TryEnterDelivery());
         Assert.Null(gate.TryExclude(TimeSpan.FromSeconds(5), out _));
+        Assert.False(gate.TryTypeNow()); // a doorbell or an input clear types outside a delivery (Copilot on #8507)
         Assert.True(planned.RestartToken().IsCancellationRequested);
         Assert.False(planned.TryCommitRestart(CancellationToken.None, () => { }));
     }
 
+    // Copilot on #8507: a quiet lease taken just before the hand-over is revoked by it, so it can no longer clear or commit an update's
+    // departure (a policy refresh finishing after the close), and its expiry cleanup runs as for a lease that ran out.
+    [Fact]
+    public async Task A_quiet_lease_taken_before_the_hand_over_is_revoked_by_it()
+    {
+        using var quiet = gate.TryExclude(TimeSpan.FromSeconds(30), out _)!;
+        var revoked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        quiet.Expired += () => revoked.TrySetResult();
+
+        var planned = Planned();
+        Assert.False(planned.HandedOver);
+        HandOver(planned).Accept();
+
+        Assert.True(planned.HandedOver); // what keeps new inbox replies out (HostInboxDelivery.Leaving)
+        Assert.False(quiet.StillHeld(out _));
+        Assert.False(quiet.TryBeginCommit(out _));
+        await revoked.Task.WaitAsync(Patience);
+    }
     // The second latch (a journal doubt, set once and never cleared) refuses an update's departure, not a stop.
     [Fact]
     public async Task A_journal_doubt_that_refuses_a_departure_for_good_does_not_refuse_a_hand_over()
