@@ -103,7 +103,45 @@ public sealed class AdmissionGatesTests
             // One that cannot be reached (here a folder where the file should be) is never taken for absent.
             if (settings == "<unreachable>") { Directory.CreateDirectory(file); }
             else if (settings is not null) { File.WriteAllText(file, settings); }
-            Assert.Equal(refused, AdmissionGates.Window(trigger, file, noon ? Noon : Night));
+            Assert.Equal(refused, AdmissionGates.Window(trigger, file, new FakeTimeProvider(noon ? Noon : Night)));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    // The window is judged at a time taken once the settings are read, not before: here, asking the time removes the file,
+    // so a time taken first would read the defaults (any time) and admit at noon.
+    sealed class RemovesWhenAsked(string file) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() { File.Delete(file); return Noon; }
+    }
+
+    [Fact]
+    public void The_window_is_judged_after_the_settings_are_read()
+    {
+        var folder = Directory.CreateTempSubdirectory("admission-window-").FullName;
+        try
+        {
+            var file = Path.Combine(folder, "work-settings.json");
+            File.WriteAllText(file, """{"installWindowStart":"02:00","installWindowEnd":"05:00"}""");
+            Assert.Equal("outside-install-window", AdmissionGates.Window(UpdateRequest.Window, file, new RemovesWhenAsked(file)));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    // A reader of the settings never blocks the app's atomic replacement of them.
+    [Fact]
+    public void Reading_the_settings_lets_the_app_replace_them()
+    {
+        var folder = Directory.CreateTempSubdirectory("admission-window-").FullName;
+        try
+        {
+            var file = Path.Combine(folder, "work-settings.json");
+            new AppPreferences().Save(file);
+            using (AppPreferences.OpenShared(file))
+            {
+                new AppPreferences { InstallHold = true }.Save(file);
+            }
+            Assert.True(AppPreferences.TryLoad(file)!.InstallHold);
         }
         finally { Directory.Delete(folder, recursive: true); }
     }

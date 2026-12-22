@@ -252,10 +252,13 @@ public sealed record AppPreferences
     // file that is not there is the defaults (File.Exists says false for one it cannot reach too, so it is not asked).
     public static AppPreferences? TryLoad(string path)
     {
-        try { return JsonSerializer.Deserialize<AppPreferences>(File.ReadAllText(path), Json); }
+        try { using var file = OpenShared(path); return JsonSerializer.Deserialize<AppPreferences>(file, Json); }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return new(); }
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return null; }
     }
+
+    // A read that never blocks the app's replacement of the file (Save's File.Replace), as the observer reads it unasked.
+    internal static FileStream OpenShared(string path) => new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
     public static AppPreferences Load(string path)
     {
