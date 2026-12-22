@@ -78,7 +78,7 @@ size_cap:
     - { pr: 9043, head: 6f740fb6ebbe1450f268596bd1d17751695a2eca, reason: "QL R11b Dec 21 size grant (P0, sensitive; merge growth), 522 WHOLE, exact head only, void on growth" }
     - { pr: 8458, head: b02b03d4c79ad9814637d39d3c712518826f3a21, reason: "S55 Dec 21 size grant (sensitive), 1552 WHOLE, exact head only, void on growth; replaces 78b1c270" }
     - { pr: 7276, head: e2bf9083af0afd8f1d69a12f549045d2eab0ea6b, reason: "QL R11b Dec 21 size grant (sensitive; merge growth), 529 WHOLE, exact head only, void on growth" }
-    - { pr: 7279, head: 6ef889a8e0f4669743bfc3a0c28e4866923c6073, reason: "QL R11b Dec 21 size grant (sensitive; merge growth, stacked on #7276), 556 WHOLE, exact head only, void on growth" }
+    - { pr: 7279, head: 6ef889a8e0f4669743bfc3a0c28e4866923c6073, reason: "QL R11b Dec 21 size grant (sensitive; merge growth, stacked on #7276; 556 own), 1077 WHOLE, exact head only, void on growth" }
     - { pr: 8023, head: 5fa9f640a159e510e66472cdab61e5f786271d17, reason: "QL R11b Dec 21 size grant (sensitive; merge growth), 605 WHOLE, exact head only, void on growth" }
     - { pr: 8188, head: 834e785b1ee0582e78297ae5faf92003d0377cfa, reason: "QL R11b Dec 21 size grant (sensitive; merge growth), 619 WHOLE, exact head only, void on growth" }
     - { pr: 8529, head: 3bd0798764f6f1130adf24b51327175a6d0ef62e, reason: "QL R11b Dec 21 size grant (sensitive; merge growth), 534 WHOLE, exact head only, void on growth" }
