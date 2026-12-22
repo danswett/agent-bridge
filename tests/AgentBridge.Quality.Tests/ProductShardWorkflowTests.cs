@@ -42,7 +42,8 @@ public sealed class ProductShardWorkflowTests
         {
             var main = steps[Index(name)];
             Assert.True(Index(name) > steps.IndexOf(first));
-            Assert.StartsWith("(success() || steps.first-classes.outcome == 'failure') && ", main["if"].ToString(), StringComparison.Ordinal);
+            // #7946 Ho9ya: a guard's failure lets the rest run, but never through a cancellation.
+            Assert.StartsWith("(success() || (!cancelled() && steps.first-classes.outcome == 'failure')) && ", main["if"].ToString(), StringComparison.Ordinal);
             Assert.Equal("${{ steps.first-classes.outputs.test-filter || env.TEST_FILTER }}", main["env"]["TEST_FILTER"].ToString());
         }
     }
