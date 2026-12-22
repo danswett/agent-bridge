@@ -850,11 +850,23 @@ public sealed partial class LaunchViewModel : Observable
     SignedCommand? SignBypass(Machine target, Machine via, string request) =>
         DeviceOf(target) is { } id ? main.Fleet?.SignBypass(via.Host.PeerKey, id, request) : null;
 
-    // Each request carries the yes signed for it, so a resend after the last was answered signs again.
+    // #9099: one yes per request. Every attempt of a request, and Try again, which sends the same request, carries the yes first
+    // signed for it: signed again, its time and MAC would change, and the request would go with two consents. A new request
+    // (another launch, or one sent again after a restart) is signed anew. One launch is in flight at a time (Key).
+    (Machine Machine, string Request, SignedCommand Signed)? bypassSigned;
+
+    SignedCommand? SignedBypass(Machine target, Machine via, string request)
+    {
+        if (bypassSigned is { } s && ReferenceEquals(s.Machine, target) && s.Request == request) { return s.Signed; }
+        var signed = SignBypass(target, via, request);
+        if (signed is not null) { bypassSigned = (target, request, signed); }
+        return signed;
+    }
+
     Func<string, object> Data(LaunchRequest launch, Machine via, Machine? bypassFor) => request => launch with
     {
         Request = request,
-        Bypass = bypassFor is null ? null : SignBypass(bypassFor, via, request) ?? throw new HostNotRunningException($"not connected to {bypassFor.Name} through the relay"),
+        Bypass = bypassFor is null ? null : SignedBypass(bypassFor, via, request) ?? throw new HostNotRunningException($"not connected to {bypassFor.Name} through the relay"),
     };
 
     void Submit(Machine m, LaunchRequest launch, Machine? bypassFor = null)
