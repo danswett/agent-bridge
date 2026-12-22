@@ -296,7 +296,9 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     sealed class FakeAccount(LaunchAccount answer) : ILaunchAccount
     {
         public readonly List<string?> Asked = [];
+        public readonly List<CopilotAuth> Auths = [];
         public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken) { Asked.Add(expectedLogin); return Task.FromResult(answer); }
+        public Task<LaunchAccount> CheckAsync(string? expectedLogin, CopilotAuth auth, CancellationToken cancellationToken) { Auths.Add(auth); return CheckAsync(expectedLogin, cancellationToken); }
     }
 
     [Fact]
@@ -304,13 +306,14 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     {
         var account = new FakeAccount(LaunchAccount.Allowed("fake-pat-1518"));
 
-        await Launcher(Config(c => c with { CopilotAccount = "octo-pat" }), account: account).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "phone");
+        await Launcher(Config(c => c with { CopilotAccount = "octo-pat", CopilotAuth = CopilotAuth.Cli }), account: account).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "phone");
 
         var environment = Assert.Single(starter.Specs).Environment!;
         Assert.Equal("fake-pat-1518", environment["COPILOT_GITHUB_TOKEN"]);
         Assert.DoesNotContain("GH_TOKEN", environment.Keys);
         Assert.DoesNotContain("GITHUB_TOKEN", environment.Keys);
         Assert.Equal(["octo-pat"], account.Asked);
+        Assert.Equal([CopilotAuth.Cli], account.Auths);
     }
 
     [Fact]
