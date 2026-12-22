@@ -68,9 +68,14 @@ public static class StatusRules
 
     public static StatusLine Reconnecting() => Line(Away, StatusGlyph.Failed, "offline", StatusTone.Muted, "Reconnecting…");
 
-    public static StatusLine For(Session s)
+    // current: whether the machine's rows are its host's word now (Machine.Current). The queue
+    // figure is left out otherwise, as the phone leaves it off a stale machine's row (#6853).
+    public static StatusLine For(Session s, bool current = true)
     {
         var line = Pick(s);
+        // The figure the phone shows (pwa/js/status.js queueSummary, #6853): the messages the host holds for this session.
+        if (current && s.QueueDeferral is { PendingCount: > 0 } q)
+        { line = line with { Facts = [.. line.Facts, q.OldestAgeSeconds >= 0 ? $"{q.PendingCount} waiting to be typed, oldest {Words.Seconds(q.OldestAgeSeconds)}" : $"{q.PendingCount} waiting to be typed"] }; }
         if (s.QueueDeferral is { LaneError: not null } parked)
         {
             // Chief S54: a doorbell park has no draft to clear; it waits for the session to take its notification.

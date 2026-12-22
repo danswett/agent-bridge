@@ -189,12 +189,16 @@ public class BlobStoreTests
 
     static async Task<string> RefusedAsync(Func<Task> request) => (await Assert.ThrowsAsync<BlobRefusedException>(request)).Reason;
 
-    // Storage took the upload but its answer never came back: the sender cannot tell, so it deletes its ticket.
-    sealed class AnswerLost() : DelegatingHandler(new SocketsHttpHandler())
+    // Storage took the upload but its answer never came back: the sender cannot tell, so it deletes its ticket. Taken first runs
+    // once storage has answered, before the answer is lost (#8655: it cancels the caller, or holds the relay's sends back).
+    sealed class AnswerLost(Action? taken = null) : DelegatingHandler(new SocketsHttpHandler())
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             using var answer = await base.SendAsync(request, cancellationToken);
+            Assert.Equal(HttpStatusCode.Created, answer.StatusCode);
+            taken?.Invoke();
+            cancellationToken.ThrowIfCancellationRequested();
             throw new IOException("the answer was lost");
         }
     }
@@ -218,6 +222,37 @@ public class BlobStoreTests
             Assert.Empty(Store(relay).Stored);
         }
         finally { File.Delete(path); }
+    }
+
+    // #8655: a caller giving up once storage has the upload still has its ticket deleted, as the cancellation goes on up.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_upload_cancelled_once_stored_deletes_its_ticket_and_stays_cancelled()
+    {
+        await using var relay = await StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        var phone = await relay.ConnectAsync(token, "phone", "pwa");
+        var host = await relay.ConnectAsync(token, "host", "host");
+        using var cts = new CancellationTokenSource();
+        using var http = new HttpClient(new AnswerLost(cts.Cancel));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => BlobTransfer.SendAsync(phone.Relay, http, host.Id, RandomNumberGenerator.GetBytes(10_000), cts.Token));
+        Assert.Empty(Store(relay).Stored);
+    }
+
+    // #8655: the cleanup's whole delete, its turn to send included, is bounded: sends held back for a minute do not hold the failure.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_failed_uploads_cleanup_does_not_wait_past_its_bound_for_the_relays_sends()
+    {
+        await using var relay = await StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        var phone = await relay.ConnectAsync(token, "phone", "pwa");
+        var host = await relay.ConnectAsync(token, "host", "host");
+        phone.Relay.BlobRequestFor = TimeSpan.FromSeconds(1);
+        using var http = new HttpClient(new AnswerLost(() => { phone.Relay.PaceWindowOverride = TimeSpan.FromMinutes(1); phone.Relay.MaxFramesPerSecond = 1; }));
+
+        await Assert.ThrowsAsync<IOException>(() => BlobTransfer.SendAsync(phone.Relay, http, host.Id, RandomNumberGenerator.GetBytes(10_000)).WaitAsync(TimeSpan.FromSeconds(15)));
     }
 
     static async Task<HttpStatusCode> PutAsync(HttpClient http, TestRelay relay, string url, byte[] body)
