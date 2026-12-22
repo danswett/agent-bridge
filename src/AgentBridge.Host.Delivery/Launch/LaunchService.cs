@@ -472,6 +472,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var lookupMs = Lap();
         var live = source.Snapshot();
         var agents = new List<LaunchAgent>();
+        // Only while a headless launch would be admitted now (#7634): a full launch store hides every agent's Headless, not only the top-level flag.
+        var headlessAdmits = options.Headless is { Composed: true } && options.Headless.Admits() is null;
         foreach (var l in Launchers.All.Where(l => executables.ContainsKey(l.Id)))
         {
             ct.ThrowIfCancellationRequested();
@@ -498,8 +500,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 NeedsPrompt = l.NeedsPrompt ? true : null,
                 OneShot = l.Id == "copilot" && Config.Agent(l.Id).ExtraArgs.Count == 0 ? true : null,
                 // X4: which agents this host would start headless now, each by its own switch, and that a headless Codex may plan.
-                Headless = options.Headless is { Composed: true } && (l.Id == "copilot" ? options.HeadlessOn?.Invoke() == true : l.Id == "codex" && options.HeadlessCodexOn?.Invoke() == true) ? true : null,
-                Plan = l.Id == "codex" && options.Headless is { Composed: true } && options.HeadlessCodexOn?.Invoke() == true ? true : null,
+                Headless = headlessAdmits && (l.Id == "copilot" ? options.HeadlessOn?.Invoke() == true : l.Id == "codex" && options.HeadlessCodexOn?.Invoke() == true) ? true : null,
+                Plan = l.Id == "codex" && headlessAdmits && options.HeadlessCodexOn?.Invoke() == true ? true : null,
             });
         }
 
@@ -540,7 +542,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Busy = BusyReason(status: true),
             AgentLaunch = options.AgentLaunchOn?.Invoke() == true ? true : null,
             // Only while a launch would be admitted now: a full headless store hides the app's and phone's Headless box (#7634).
-            Headless = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true && options.Headless.Admits() is null ? true : null,
+            Headless = headlessAdmits && options.HeadlessOn?.Invoke() == true ? true : null,
             Trust = TrustQuestions() is { Count: > 0 } trust ? trust : null,
             ResumableIncomplete = omitted is { Count: >= 1 } ? new ResumableIncomplete(omitted.Count, omitted.Reason) : null,
         };

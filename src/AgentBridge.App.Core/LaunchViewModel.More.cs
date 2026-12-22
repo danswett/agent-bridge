@@ -12,7 +12,7 @@ public sealed partial class LaunchViewModel
     static readonly HashSet<string> SummaryInputs =
     [
         nameof(Resume), nameof(Profile), nameof(Model), nameof(Effort), nameof(Context), nameof(Permissions), nameof(Headless),
-        nameof(ShowHeadless), nameof(MayStartAgents), nameof(ShowMayStartAgents), nameof(CoordinatorRole), nameof(ShowForm),
+        nameof(ShowHeadless), nameof(Plan), nameof(ShowPlan), nameof(MayStartAgents), nameof(ShowMayStartAgents), nameof(CoordinatorRole), nameof(ShowForm),
     ];
 
     bool? moreOpen;
@@ -44,7 +44,7 @@ public sealed partial class LaunchViewModel
     void WatchSummary() => PropertyChanged += (_, e) => { if (e.PropertyName is { } n && SummaryInputs.Contains(n)) { RaiseSummary(); } };
     void RaiseSummary() { Raise(nameof(MoreSummary)); Raise(nameof(MoreDescription)); Raise(nameof(ShowMoreSummary)); }
 
-    // In More options' order. The defaults themselves (Allow all, Headless on, the default profile) are never listed.
+    // In More options' order. The defaults themselves (Allow all, the agent's own Headless default, the default profile) are never listed.
     List<string> Differences()
     {
         if (options is not { } o || !ShowForm) { return []; }
@@ -58,7 +58,9 @@ public sealed partial class LaunchViewModel
         if (ShowContext && context is { } c && c.Value != (a?.Defaults?.Context ?? AgentDefault)) { list.Add($"Context {c.Label}"); }
         var allow = o.Defaults.Permissions == LaunchProtocol.AllowAll;
         if (permissions is { } pm && (pm.Value == LaunchProtocol.AllowAll) != allow) { list.Add(pm.Label); }
-        if (ShowHeadless && !headless) { list.Add("Headless off"); }
+        // Against the picked agent's own default: Copilot's Headless is ticked by default, Codex's unticked (asked for each launch).
+        if (ShowHeadless && Headless == ForCodex) { list.Add(Headless ? "Headless on" : "Headless off"); }
+        if (ShowPlan && plan) { list.Add("Plan mode"); }
         if (ShowMayStartAgents && !mayStartAgents) { list.Add("May not start agents"); }
         if (ShowCoordinatorRole && coordinatorRole.Trim() is { Length: > 0 } role) { list.Add($"Role {role}"); }
         return list;

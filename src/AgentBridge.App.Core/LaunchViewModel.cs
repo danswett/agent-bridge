@@ -304,11 +304,12 @@ public sealed partial class LaunchViewModel : Observable
         Raise(nameof(ShowPlan));
     }
     // What a launch came to, for the next: Copilot's tick goes back to ticked after a start and is unticked by a failed send or a refusal,
-    // so the next press is typed; Codex's is unticked either way, being asked for each time.
-    void HeadlessAfter(bool started)
+    // so the next press is typed, and is kept as it was (null) after a host's failed or busy, which a retry repeats; Codex's, and Plan
+    // with it, is unticked after every outcome, being asked for each time.
+    void HeadlessAfter(bool? started)
     {
         var was = Headless;
-        headless = started;
+        headless = started ?? headless;
         codexHeadless = false;
         if (Headless != was) { Raise(nameof(Headless)); }
         RaiseHeadless();
@@ -903,6 +904,8 @@ public sealed partial class LaunchViewModel : Observable
         if (outcome is "started" or "unconfirmed") { HeadlessAfter(started: true); }
         // A refusal unticks it as a failed send does (a full headless store refuses until the host's options say so): the next press is typed.
         if (outcome == "refused") { HeadlessAfter(started: false); }
+        // A keeper that failed to start, or a busy host, keeps Copilot's choice for the retry; Codex's is asked for again.
+        if (outcome is "failed" or "busy") { HeadlessAfter(started: null); }
         if (outcome == "started")
         {
             // Only the prompt that went: one typed since for the next launch stays.

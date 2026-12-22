@@ -3802,7 +3802,8 @@ only, the same fields and rules; the native form is that track's decision.
    - **Nothing is hidden silently.** While it is collapsed, a choice in it that differs from
      the machine's default for the chosen agent is named on one line beside it, for example
      "Resume: Fix the flaky test · Ask for permissions · Model Sonnet 5.5". The defaults
-     themselves (Allow all, Headless on, the default account) are not listed. Too long for
+     themselves (Allow all, the agent's own Headless default: on for Copilot, off for Codex,
+     the default account) are not listed; a ticked Plan mode is. Too long for
      the line, it ends "· and *n* more"; the full line is the disclosure's description (rule 9).
    - **Resume a session** is a link under Workspace that opens More options and moves focus to
      Resume, so resuming stays one step. Resume lists this machine's `resumable` sessions, then

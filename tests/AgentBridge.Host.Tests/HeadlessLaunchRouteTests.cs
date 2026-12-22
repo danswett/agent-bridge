@@ -155,6 +155,9 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         // No headless path, or one not composed: nothing is offered whatever the switches say.
         Assert.Equal(((bool?)null, (bool?)null, (bool?)null, (bool?)null, (bool?)null), await Offered(() => true, () => true, null));
         Assert.Equal(((bool?)null, (bool?)null, (bool?)null, (bool?)null, (bool?)null), await Offered(() => true, () => true, new Taken { Composed = false }));
+        // #7634: a full launch store hides each agent's Headless and Plan too, not only the top-level flag, so a client never offers a refusal.
+        Assert.Equal(((bool?)null, (bool?)null, (bool?)null, (bool?)null, (bool?)null),
+            await Offered(() => true, () => true, new Taken { Refuses = "the headless launch store has no room (backpressure: launches)" }));
     }
 
     // Owner decision (Dec 15, headless by default): an agent's ungranted fleet launch that leaves headless unset is headless whenever this host

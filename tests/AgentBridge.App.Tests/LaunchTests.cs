@@ -431,6 +431,56 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.False(launch.Plan);
     }
 
+    // A host's failed or busy outcome unticks Codex's Headless and Plan (asked for each launch), and leaves Copilot's for the retry.
+    [Theory]
+    [InlineData(LaunchOutcome.Busy)]
+    [InlineData(LaunchOutcome.Failed)]
+    public async Task A_failed_or_busy_launch_unticks_codex_headless_and_plan_and_keeps_copilots(LaunchOutcome came)
+    {
+        options = OfferingHeadlessCodex();
+        await launch.RefreshAsync();
+        outcome = _ => new LaunchResult(came, "not now");
+        ui.Post(() =>
+        {
+            launch.Agent = Pick(launch.Agents, "codex");
+            launch.Workspace = Pick(launch.Workspaces, "plain");
+            launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll);
+            launch.Headless = true;
+            launch.Plan = true;
+            launch.Prompt = "go";
+            launch.Launch();
+        });
+        var state = came == LaunchOutcome.Busy ? "busy" : "failed";
+        await Wait.UntilAsync(() => launch.State == state, state);
+        Assert.False(launch.Headless);
+        Assert.False(launch.Plan);
+        ui.Post(() => launch.Agent = Pick(launch.Agents, "copilot"));
+        await Wait.UntilAsync(() => launch.Agent?.Value == "copilot", "copilot");
+        Assert.True(launch.Headless);
+    }
+
+    // The summary of collapsed More options names a choice against the picked agent's own default: Codex's Headless ticked, and Plan mode.
+    [Fact]
+    public async Task The_more_summary_names_codex_headless_and_plan_mode()
+    {
+        options = OfferingHeadlessCodex();
+        await launch.RefreshAsync();
+        ui.Post(() =>
+        {
+            launch.Agent = Pick(launch.Agents, "codex");
+            launch.Workspace = Pick(launch.Workspaces, "plain");
+            launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll);
+        });
+        await Wait.UntilAsync(() => launch.ShowHeadless, "headless shown");
+        Assert.DoesNotContain("Headless", launch.MoreSummary);
+        ui.Post(() => launch.Headless = true);
+        await Wait.UntilAsync(() => launch.MoreSummary.Contains("Headless on"), "headless on");
+        ui.Post(() => launch.Plan = true);
+        await Wait.UntilAsync(() => launch.MoreSummary.Contains("Plan mode"), "plan mode");
+        ui.Post(() => launch.Agent = Pick(launch.Agents, "copilot"));
+        await Wait.UntilAsync(() => !launch.MoreSummary.Contains("Headless") && !launch.MoreSummary.Contains("Plan"), "copilot default");
+    }
+
     // #2777: the "May start agents" tick: shown only when the host says its agent launch switch is on, sends the scope only when ticked on a new
     // session. Owner ruling (Dec 14): ticked by default, and ticked again after each launch; the person may untick it for one launch.
     [Fact]
