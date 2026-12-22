@@ -23,6 +23,8 @@ public sealed class RoleSeatBackend
         Reviews = CreateReviews(options);
         // The account kill is the seat fence's; it is mirrored onto the review fence before a kill or unkill completes.
         if (Store is { } seats && Reviews is { } reviews) { seats.AuthorityChanged = (account, ct) => MirrorAsync(seats, reviews, account, ct); }
+        LaunchScopeKey = Store is not null && options.RoleSeats.LaunchIndex
+            ? HMACSHA256.HashData(Convert.FromBase64String(options.TokenKey!), "agent-bridge launch index scope v1"u8) : null;
         var roles = (options.ReviewRecords.ReadAllRoles ?? "chief,quality").Split(',', StringSplitOptions.TrimEntries);
         ReviewReadAllSeats = roles.All(r => AgentBridge.Protocol.LaunchProtocol.IsRole(r)) ? [.. roles.Select(RoleSeatIdOf).Distinct()] : [];
         LaunchScopeKey = Store is not null && options.RoleSeats.LaunchIndex
