@@ -1504,6 +1504,18 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered too");
     }
 
+    // Copilot review (#8837): the last asks finishing between the check and the wait (here, while progress is told) never leave
+    // Task.WhenAny an empty set to throw on.
+    [Fact]
+    public async Task Asks_that_all_finish_while_progress_is_told_end_the_wait()
+    {
+        var last = new TaskCompletionSource();
+        Task[] asks = [Task.CompletedTask, last.Task];
+        var told = 0;
+        await Transfers.SettleAsync(asks, () => { told++; last.TrySetResult(); }).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(1, told);
+    }
+
     // One that does not serve offers nothing, whatever its key: it answered, so it is not named as one that failed.
     [Fact]
     public async Task A_machine_asked_over_a_short_channel_that_does_not_serve_offers_nothing_even_with_no_key()

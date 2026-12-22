@@ -129,12 +129,19 @@ public static class Transfers
         }).ToList();
         List<TransferSource> Answered() => [.. asks.Where(a => a.IsCompletedSuccessfully).Select(a => a.Result).OfType<TransferSource>()];
         var told = 0;
+        await SettleAsync(asks, () => { if (Answered() is { Count: var n } so && n > told) { told = n; progress?.Invoke(so); } });
+        return new TransferSources(Answered(), missing);
+    }
+
+    // Waits for every ask, calling `answered` before each wait while one is still running. The running set is captured once per wait,
+    // so asks that finish meanwhile never leave Task.WhenAny an empty set to throw on (Copilot review, #8837).
+    internal static async Task SettleAsync(IReadOnlyList<Task> asks, Action answered)
+    {
         while (asks.Any(a => !a.IsCompleted))
         {
-            if (Answered() is { Count: var n } so && n > told) { told = n; progress?.Invoke(so); }
-            await Task.WhenAny(asks.Where(a => !a.IsCompleted));
+            answered();
+            if (asks.Where(a => !a.IsCompleted).ToList() is { Count: > 0 } running) { await Task.WhenAny(running); }
         }
-        return new TransferSources(Answered(), missing);
     }
 
     // One machine asked over a short channel: null when it does not serve or has nothing resumable this app can launch. One whose
