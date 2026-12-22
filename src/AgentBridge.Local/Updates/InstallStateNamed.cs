@@ -26,6 +26,9 @@ public static partial class InstallStateFile
             var named = Named(root, out why);
             if (named.Count == 0) { why ??= "no folder is named"; return false; }
             if (!Path.IsPathFullyQualified(image)) { why = "the image is not a full path"; return false; }
+            // Taken away as text before any link is followed (on Unix), round/../x would be judged by a file it is not.
+            if (image.Split(Separators).Any(part => part is "." or ".."))
+            { why = "the image's path holds \".\" or \"..\", which is not followed through links"; return false; }
             if (Final(Path.GetFullPath(root)) is not { } realRoot) { why = "the installation's folder cannot be resolved"; return false; }
             if (Final(image) is not { } real || !File.Exists(image)) { why = "the image cannot be resolved to a file"; return false; }
             foreach (var (folder, version) in named)
@@ -47,6 +50,8 @@ public static partial class InstallStateFile
             return false;
         }
     }
+
+    static readonly char[] Separators = [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar];
 
     static StringComparison Case => OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
 
