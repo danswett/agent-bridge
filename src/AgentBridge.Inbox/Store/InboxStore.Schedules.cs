@@ -85,7 +85,32 @@ public sealed partial class InboxStore
         return true;
     });
 
-    // A session's schedules, oldest first.
+    // N1d (§11.3): cancels a schedule. The runtime has no cancel, so the row goes and the session is marked for a reload (session/load drops
+    // every runtime schedule) in the one transaction: a keeper killed before it reloads takes its runtime with it, and the next one loads the
+    // session and re-arms only what is left. Each cancel marks afresh, so a reload clears only a mark it read before the ledger.
+    public string? CancelSchedule(string session, Guid id) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Exec("DELETE FROM keeper_schedules WHERE session = $0 AND id = $1", session, id) != 1) { return "unknown-schedule"; }
+        Exec("INSERT OR REPLACE INTO meta VALUES($0, randomblob(16))", ReloadName(session));
+        Commit();
+        return (string?)null;
+    });
+
+    // Under the gate like Watermark: Scalar shares the one connection with the checkpoint timer (#8312 Hoew4).
+    public byte[]? ReloadMark(string session) { lock (gate) { return Scalar<byte[]>("SELECT value FROM meta WHERE name = $0", ReloadName(session)); } }
+
+    public void Reloaded(string session, byte[] mark) => Progress(() =>
+    {
+        using var t = Begin();
+        Exec("DELETE FROM meta WHERE name = $0 AND value = $1", ReloadName(session), mark);
+        Commit();
+        return true;
+    });
+
+    static string ReloadName(string session) => "schedules-reload:" + session;
+
+    // A session's schedules, oldest first: the ids CancelSchedule takes.
     public IReadOnlyList<KeeperSchedule> Schedules(string session) => Rows(
         "SELECT id, epoch, runtime_id, prompt, interval_ms, recurring, created_at, last_fired_at FROM keeper_schedules WHERE session = $0 ORDER BY created_at, runtime_id",
         r =>

@@ -34,7 +34,7 @@ public sealed class CopilotAcpAdapterTests
         public void Update(string kind) => Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"KIND","content":{"type":"text","text":"ok"}}}}""".Replace("KIND", kind));
         public void Close() => toClient.Writer.Complete();
     }
-    readonly FakeAgent agent = new();
+    FakeAgent agent = new();
     CopilotAcpAdapter adapter;
     public CopilotAcpAdapterTests() => adapter = new(new AcpClient(agent), @"C:\work");
     static Envelope Env(string text, Guid? op = null, int pad = 0, MessageClass cls = MessageClass.Normal) => Encoding.UTF8.GetBytes(text + new string('x', pad)) is var bytes ? Envelope.Create(new(1, op ?? Guid.NewGuid(), "acct",
@@ -1158,6 +1158,90 @@ public sealed class CopilotAcpAdapterTests
         await Prompted("mail");
         Assert.Equal(Outcome.Admitted, (await mail.WaitAsync(HangGuard)).Outcome);
     }
+
+    // #8288 row 1 (N1d): a cancel's reload waits for an idle runtime, restarts it and loads the session in the new one, holds mail behind the
+    // load, reads its replay as no turn or schedule, and hears nothing more from the old runtime.
+    [Fact]
+    public async Task A_reload_waits_for_idle_restarts_the_runtime_loads_the_session_and_moves_the_schedule_epoch()
+    {
+        var seen = new List<AgentBridge.Inbox.Keeper.ScheduleNotice>();
+        adapter.Scheduled += n => { lock (seen) { seen.Add(n); } };
+        var (old, respawns) = (agent, 0);
+        Task<AcpClient> Respawn(CancellationToken _) { respawns++; return Task.FromResult(new AcpClient(agent = new())); }
+        var prompt = await Working("mine");
+        Assert.Null(await adapter.ReloadAsync(Respawn, default));
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn"], await Events(3));
+        var reload = adapter.ReloadAsync(Respawn, default);
+        var init = await agent.Next();
+        Assert.Equal((1, false, "initialize"), (respawns, agent == old, init.GetProperty("method").GetString()));
+        agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+        var load = await agent.Next();
+        Assert.Equal(("session/load", "sess_1"), (load.GetProperty("method").GetString(), load.GetProperty("params").GetProperty("sessionId").GetString()));
+        var mail = adapter.SendAsync(Env("mail"), default);
+        Runtime("session.schedule_created", """{"id":1,"intervalMs":60000,"prompt":"old","recurring":true}""");
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        Assert.True(await agent.Silent());
+        agent.Reply(load, "null");
+        var epoch = await reload.WaitAsync(HangGuard);
+        Assert.NotEqual(adapter.RuntimeEpoch, epoch);
+        var mailed = await Prompted("mail");
+        old.Say("""{"jsonrpc":"2.0","method":"github.com/copilot/sessionEvent","params":{"sessionId":"sess_1","type":"session.schedule_created","timestamp":"2026-12-17T16:24:31.355Z","data":{"id":2,"intervalMs":60000,"prompt":"gone","recurring":true}}}""");
+        old.Close();
+        Runtime("session.schedule_created", """{"id":1,"intervalMs":60000,"prompt":"new","recurring":true}""");
+        for (var i = 0; i < 500 && seen.Count == 0; i++) { await Task.Delay(10); }
+        agent.Reply(mailed, """{"stopReason":"end_turn"}""");
+        Assert.Equal(Outcome.Admitted, (await adapter.SendAsync(Env("after"), default).WaitAsync(HangGuard)).Outcome);
+        lock (seen) { Assert.Equal(("new", epoch), seen is [var only] ? (only.Prompt, (Guid?)only.Epoch) : default); }
+    }
+    // #8312 HnAIB: a keeper prompt backing off after an error answer holds a reload, which would re-arm its schedule a second time.
+    [Fact]
+    public async Task A_keeper_prompt_backing_off_holds_a_reload()
+    {
+        Clocked();
+        await Ready();
+        Assert.Null(adapter.Arm("/every 1h report"));
+        Fail(await Prompted("/every 1h report"));
+        var backoff = await clock.Pending(TimeSpan.FromSeconds(2));
+        var respawns = 0;
+        var reload = adapter.ReloadAsync(_ => { respawns++; return Task.FromResult(new AcpClient(new FakeAgent())); }, default);
+        Assert.Equal(0, respawns);
+        Assert.Null(await reload.WaitAsync(HangGuard));
+        backoff.SetResult();
+        agent.Reply(await Prompted("/every 1h report"), """{"stopReason":"end_turn"}""");
+    }
+    // #8312 HnAI1: a reload's handshake is bounded by NegotiateWithin and hears its cancel; either fails it and loses the transport.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_reload_the_new_runtime_never_answers_fails_and_loses_the_transport(bool bounded)
+    {
+        adapter = new(new AcpClient(agent), @"C:\work") { NegotiateWithin = bounded ? TimeSpan.FromMilliseconds(100) : null };
+        await Ready();
+        using var cancel = new CancellationTokenSource();
+        var reload = adapter.ReloadAsync(_ => Task.FromResult(new AcpClient(agent = new())), cancel.Token);
+        Assert.Equal("initialize", (await agent.Next()).GetProperty("method").GetString());
+        if (!bounded) { cancel.Cancel(); }
+        var failed = await Assert.ThrowsAnyAsync<Exception>(() => reload.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.True(bounded ? failed.Message.StartsWith("acp:negotiation-timeout", StringComparison.Ordinal) : failed is OperationCanceledException, failed.Message);
+        Assert.Equal("acp:transport-closed", adapter.Arm("/every 1h report"));
+    }
+    // #8312 HnAJh: mail held during a reload's load stays held until the re-arm is queued, so the re-armed schedules go first.
+    [Fact]
+    public async Task Mail_held_during_a_reload_goes_after_its_rearm()
+    {
+        await Ready();
+        var reload = adapter.ReloadAsync(_ => Task.FromResult(new AcpClient(agent = new())),
+            _ => { Assert.Null(adapter.Arm("/every 1h report")); return Task.CompletedTask; }, default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+        var load = await agent.Next();
+        var mail = adapter.SendAsync(Env("mail"), default);
+        agent.Reply(load, "null");
+        await reload.WaitAsync(HangGuard);
+        agent.Reply(await Prompted("/every 1h report"), """{"stopReason":"end_turn"}""");
+        await Prompted("mail");
+    }
+
     // #9337 (r5013162729): nothing is steered while a keeper prompt is held (it would get ahead of the re-arm) or running (it would land in it).
     [Fact]
     public async Task Nothing_is_steered_while_a_keeper_prompt_is_held_or_running()

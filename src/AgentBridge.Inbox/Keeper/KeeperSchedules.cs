@@ -17,12 +17,15 @@ public sealed record ScheduleNotice(string Session, Guid Epoch, long RuntimeId, 
 public sealed class KeeperSchedules
 {
     sealed record Rearm(string Session, Guid Epoch, DateTimeOffset Now, Func<Func<string>, string?> Arm, TaskCompletionSource Done);
+    sealed record Pending(string Session, TaskCompletionSource<bool> Done);
     readonly Channel<object> pending = Channel.CreateUnbounded<object>(new() { SingleReader = true });
     readonly Dictionary<(string Session, string Prompt, long Shape), Queue<Guid>> expected = []; // the loop's own
     readonly HashSet<(Guid Row, Guid Epoch)> planned = []; // #8305: rows already armed for an incarnation, so a reconnect skips them
     readonly TaskCompletionSource drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     readonly CancellationTokenSource abort = new();
     int started;
+    int reloading;
+    int requested;
 
     // After CompleteAsync a notice is dropped: the runtime that raised it has already stopped.
     public void Post(ScheduleNotice notice) => pending.Writer.TryWrite(notice);
@@ -37,6 +40,33 @@ public sealed class KeeperSchedules
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!pending.Writer.TryWrite(new Rearm(session, epoch, now, arm, done))) { done.TrySetResult(); }
         return done.Task;
+    }
+
+    // N1d (§11.3): a cancel (InboxStore.CancelSchedule) leaves the session marked for a reload. This reloads it once no turn runs (reload is
+    // null while one does, so a cancel waits for the turn) and re-arms the ledger's rest in the reloaded runtime, which clears the mark. One
+    // at a time; false when nothing was pending. #8312 HdaKL: a wake that finds one running leaves a request, which the running one checks
+    // after each reload (and again once it lets go), so a cancel marked while it re-arms is still reloaded.
+    public async Task<bool> ReloadIfPendingAsync(string session, Func<Func<Guid, Task>, CancellationToken, Task<Guid?>> reload, Func<Func<string>, string?> arm,
+        Func<DateTimeOffset> now, TimeSpan poll, CancellationToken ct)
+    {
+        Volatile.Write(ref requested, 1);
+        var reloaded = false;
+        while (Volatile.Read(ref requested) == 1 && Interlocked.Exchange(ref reloading, 1) == 0)
+        {
+            try
+            {
+                while (Interlocked.Exchange(ref requested, 0) == 1)
+                {
+                    var marked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    if (!pending.Writer.TryWrite(new Pending(session, marked)) || !await marked.Task.WaitAsync(ct)) { continue; }
+                    Guid? epoch;
+                    while ((epoch = await reload(e => RearmAsync(session, e, now(), arm).WaitAsync(ct), ct)) is null) { await Task.Delay(poll, ct); }
+                    reloaded = true;
+                }
+            }
+            finally { Volatile.Write(ref reloading, 0); }
+        }
+        return reloaded;
     }
 
     // #8303 GUsFm/HH_9i: an orderly stop. No more notices are taken, and every one already posted is written before this returns. Only a
@@ -76,8 +106,10 @@ public sealed class KeeperSchedules
     // (recurring) or deleted (one-off), so a crash between the two costs a fire and never doubles one. A recurring one is made again with its
     // interval from now; a one-off is made again for the time it has left. A crash before the runtime's created notice is recorded leaves the
     // row in its old incarnation, which the next load re-arms once more: the runtime that held the first one is gone with the keeper.
+    // A reload mark read before the ledger is cleared once all is re-armed; a cancel after that read marks afresh, for another reload.
     void Plan(InboxStore store, Rearm r, Action<string> log)
     {
+        var mark = store.ReloadMark(r.Session);
         foreach (var s in store.Schedules(r.Session))
         {
             if (s.Epoch == r.Epoch || planned.Contains((s.Id, r.Epoch))) { continue; }
@@ -97,6 +129,7 @@ public sealed class KeeperSchedules
             rows.Enqueue(s.Id);
             planned.Add((s.Id, r.Epoch));
         }
+        if (mark is not null) { store.Reloaded(r.Session, mark); }
     }
 
     // A made schedule's shape: its interval when recurring (as re-armed, in whole minutes), 0 when self-paced, -1 for a one-off (whose
@@ -147,6 +180,18 @@ public sealed class KeeperSchedules
                     finally { r.Done.TrySetResult(); }
                     continue;
                 }
+                if (item is Pending p)
+                {
+                    try { p.Done.TrySetResult((store ??= open()).ReloadMark(p.Session) is not null); }
+                    catch (Exception e) when (e is not OperationCanceledException)
+                    {
+                        log($"keeper: schedules were not reloaded ({e.GetType().Name})");
+                        store?.Dispose();
+                        store = null;
+                    }
+                    finally { p.Done.TrySetResult(false); }
+                    continue;
+                }
                 var n = (ScheduleNotice)item;
                 string? refused;
                 try { refused = Correlated(store ??= open(), n); }
@@ -165,7 +210,7 @@ public sealed class KeeperSchedules
         {
             store?.Dispose();
             pending.Writer.TryComplete();
-            while (pending.Reader.TryRead(out var left)) { if (left is Rearm r) { r.Done.TrySetResult(); } }
+            while (pending.Reader.TryRead(out var left)) { if (left is Rearm r) { r.Done.TrySetResult(); } else if (left is Pending p) { p.Done.TrySetResult(false); } }
             drained.TrySetResult();
         }
     }

@@ -55,6 +55,7 @@ public sealed partial class InboxStore
                 // #8288 row 1 (N1c): a session that leaves the inbox takes its keeper schedules with it; none is re-armed for it again.
                 Exec("DELETE FROM sessions WHERE session = $0", logicalSession);
                 Exec("DELETE FROM keeper_schedules WHERE session = $0", logicalSession);
+                Exec("DELETE FROM meta WHERE name = $0", ReloadName(logicalSession));
             }
             Commit();
             return (string?)null;
