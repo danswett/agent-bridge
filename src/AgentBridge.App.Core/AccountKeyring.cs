@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -22,6 +21,9 @@ public interface IKeyValueStore
     Task<byte[]?> GetAsync(string key);
     Task PutAsync(string key, byte[] value);
     Task DeleteAsync(string key);
+    // What a keyring pass is serialized on: every adapter over the same persisted storage returns
+    // the same value (by reference, or equal strings).
+    object Scope => this;
 }
 
 public sealed record AccountKeyringIdentity(string DeviceId, ECDiffieHellman Key);
@@ -98,16 +100,17 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
     AccountKeyWrapContext Context(P1Manifest m, string recipient, string add, string hash) =>
         new(account, Generation, m.Epoch, recipient, add, hash);
 
-    // One pass at a time per store and account: overlapping creates would each stage a candidate,
-    // and the later one would overwrite a key the relay may already have committed.
-    static readonly ConditionalWeakTable<IKeyValueStore, ConcurrentDictionary<string, SemaphoreSlim>> gates = new();
+    // One pass at a time per store scope and account, whichever adapter reached it: overlapping
+    // creates would each stage a candidate, and the later one would overwrite a key the relay may
+    // already have committed.
+    static readonly ConcurrentDictionary<(object Scope, string Account), SemaphoreSlim> gates = new();
 
     // One pass: Ready with the key, Waiting for a device no holder has wrapped to yet, or Unavailable.
     // An identity whose device id is not its key's publishes nothing.
     public async Task<AccountKeyringPull> PullAsync()
     {
         if (Codec.Hex(SHA256.HashData(Point).AsSpan(0, 16)) != Me) return Unavailable("identity");
-        var gate = gates.GetValue(store, _ => new()).GetOrAdd(account, _ => new(1, 1));
+        var gate = gates.GetOrAdd((store.Scope, account), _ => new(1, 1));
         await gate.WaitAsync();
         try { return await PassAsync(); }
         finally { gate.Release(); }
