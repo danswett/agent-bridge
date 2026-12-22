@@ -84,7 +84,7 @@ public sealed partial class AgentAuditLog
             (bool Intact, bool LegacyPrefix) verdict;
             lock (verdicts) { known = verdicts.TryGetValue((launch, KeyId(key)), out verdict); }
             if (!known) { return Record(launch, key, Within(seen, () => VerifyProfile(profile, launch, log, key: key))); }
-            return verdict.Intact ? Within(seen, () => VerifyProfile(profile, launch, log, key: key, memo: true)) : verdict;
+            return verdict.Intact ? Record(launch, key, Within(seen, () => VerifyProfile(profile, launch, log, key: key, memo: true))) : verdict;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         { log($"agent audit chain could not be verified: {e.GetType().Name}"); return (false, false); }

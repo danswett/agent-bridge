@@ -208,6 +208,7 @@ public sealed class AuditVerifiedStateTests(ITestOutputHelper output) : IDisposa
         }
         else { FlipByte(Days("agents")[0], "xxxx", "y"); }
         Assert.False(audit.VerifyForAction(false).Intact);
+        Assert.Equal(false, audit.Verdict(false)?.Intact);
         Assert.False(audit.ActionVerified());
     }
 
