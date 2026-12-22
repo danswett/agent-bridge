@@ -307,14 +307,30 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 store.RemoveIfEndpoint(subscriber.Device, subscriber.Endpoint);
                 Forget(subscriber.Device);
             }
-            foreach (var registration in store.AllApns)
+            var lapsed = store.AllApns.Where(r => !CurrentPersonGrant(r.Device, r.Grant)).ToList();
+            if (lapsed.Count == 0) { apnsRetryDelay = ApnsRetryFirst; return; }
+            var now = time.GetUtcNow();
+            if (now < apnsRetryAt) { return; }
+            try
             {
-                if (CurrentPersonGrant(registration.Device, registration.Grant)) { continue; }
-                // Restored when it cannot be saved; the next trust change or start tries the removal again.
-                try { store.RemoveApns(registration); } catch (InvalidOperationException) { }
+                store.RemoveApnsMany(lapsed);
+                apnsRetryDelay = ApnsRetryFirst;
+            }
+            catch (InvalidOperationException)
+            {
+                // Restored on disk and in memory; tried again after a growing pause, not on
+                // every trust change, and List and send already leave these out.
+                log($"could not remove {lapsed.Count} native registration(s) after a lost grant; retrying in {apnsRetryDelay}");
+                apnsRetryAt = now + apnsRetryDelay;
+                apnsRetryDelay = TimeSpan.FromTicks(Math.Min(apnsRetryDelay.Ticks * 2, ApnsRetryMost.Ticks));
             }
         }
     }
+
+    static readonly TimeSpan ApnsRetryFirst = TimeSpan.FromMinutes(1);
+    static readonly TimeSpan ApnsRetryMost = TimeSpan.FromMinutes(5);
+    DateTimeOffset apnsRetryAt;
+    TimeSpan apnsRetryDelay = ApnsRetryFirst;
 
     // Outgoing notices not yet sent; tests read it.
     internal int Pending { get { lock (gate) { return outbox.Count; } } }
@@ -327,22 +343,33 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         loop = Task.Run(() => RunAsync(stop.Token));
     }
 
+    // The host signed in as this account. Even a return to the same account discards what
+    // was begun under the one in between, so a native request in flight is not saved.
+    public void AccountChanged(string accountId)
+    {
+        lock (gate) { Bind(accountId); }
+        Signal();
+    }
+
+    void Bind(string accountId)
+    {
+        Interlocked.Increment(ref accountGeneration);
+        if (store.Account == accountId) { return; }
+        var dropped = store.Bind(accountId);
+        if (dropped > 0) { log($"signed in to another account: dropped {dropped} push subscription(s)"); }
+        outbox.Clear();
+        shownOn.Clear();
+        // The new account's devices have heard nothing yet.
+        signInSent.Clear();
+    }
+
     // A new relay connection. Subscriptions saved for another account are dropped, and
     // anything the previous connection could not send goes now.
     public void Attach(IPushSender next)
     {
         lock (gate)
         {
-            if (store.Account != next.AccountId)
-            {
-                Interlocked.Increment(ref accountGeneration);
-                var dropped = store.Bind(next.AccountId);
-                if (dropped > 0) { log($"signed in to another account: dropped {dropped} push subscription(s)"); }
-                outbox.Clear();
-                shownOn.Clear();
-                // The new account's devices have heard nothing yet.
-                signInSent.Clear();
-            }
+            if (store.Account != next.AccountId) { Bind(next.AccountId); }
             sender = next;
             broken = null;
         }
@@ -607,7 +634,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 {
                     RequireRegistrationAccount(generation, peer.AccountId);
                     if (!CurrentPersonGrant(peer.Device, grant)) { throw new InvalidOperationException("native push request discarded because the person grant changed"); }
-                    return new PushListResult([.. store.AllApns.Select(s => new PushDevice(s.Device, s.Name, $"apns:{s.Target}", s.Since, s.Device == peer.Device))]);
+                    return new PushListResult([.. store.AllApns.Where(s => CurrentPersonGrant(s.Device, s.Grant)).Select(s => new PushDevice(s.Device, s.Name, $"apns:{s.Target}", s.Since, s.Device == peer.Device))]);
                 }
             default:
                 return new PushListResult([.. store.All.Select(s => new PushDevice(s.Device, s.Name, ServiceOf(s.Endpoint), s.Since, s.Device == peer.Device))]);

@@ -1293,6 +1293,8 @@ async Task<int> ServeAsync(HostHandover handover)
             // Before anything says the new account: other machines' readings kept for the one before
             // are never served under it, even while the relay reconnects.
             peerUsage?.Bind(result.AccountId);
+            // Native push requests begun under the account before are discarded, even on a return to it.
+            push?.AccountChanged(result.AccountId);
             // An enrollment attempt for the account before ends first; a Finish already writing completes before it.
             lock (enrollmentGate) { enrollment?.Dispose(); enrollment = null; }
             liveRoster.Clear();
@@ -1731,6 +1733,7 @@ async Task<int> ServeAsync(HostHandover handover)
                     samePcPin.AccountChanged(() =>
                     {
                         peerUsage?.Bind(identity.Account!.AccountId);
+                        push?.AccountChanged(identity.Account!.AccountId);
                         signedInRelay = SavedRelay(identity) ?? signedInRelay;
                         PublishCredential();
                         Log($"signed in as {identity.Account!.Login} by another process");

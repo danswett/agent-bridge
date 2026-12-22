@@ -90,7 +90,7 @@ public sealed class PushStore
             store.log("push subscriptions belong to another account; ignoring them");
             // A known new account forgets the old one's registrations on disk now: Bind sees
             // no change and never saves, so a later start as the old account would bring them back.
-            if (account is not null) { lock (store.gate) { store.Save(); } }
+            if (account is not null) { lock (store.gate) { store.SaveOrForget(); } }
         }
         return store;
     }
@@ -132,7 +132,7 @@ public sealed class PushStore
             apns.Clear();
             signIns.Clear();
             account = accountId;
-            Save();
+            SaveOrForget();
             return dropped;
         }
     }
@@ -214,6 +214,36 @@ public sealed class PushStore
             apns.Remove(key);
             SaveApnsOrRestore(before);
             return true;
+        }
+    }
+
+    // Removes these registrations, each only if it is still the one saved, in one save:
+    // returns how many. Restored and thrown like any other APNs change when not saved.
+    public int RemoveApnsMany(IEnumerable<ApnsRegistration> registrations)
+    {
+        lock (gate)
+        {
+            var before = new Dictionary<(string Device, string Target), ApnsRegistration>(apns);
+            var removed = 0;
+            foreach (var registration in registrations)
+            {
+                var key = (registration.Device, registration.Target);
+                if (apns.GetValueOrDefault(key) == registration && apns.Remove(key)) { removed++; }
+            }
+            if (removed > 0) { SaveApnsOrRestore(before); }
+            return removed;
+        }
+    }
+
+    // Another account's registrations must not survive on disk: when the new account cannot
+    // be saved, the old file goes, so a later start as the old account cannot bring them back.
+    void SaveOrForget()
+    {
+        if (Save() || path is null) { return; }
+        try { File.Delete(path); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log($"could not remove the other account's push subscriptions ({e.Message})");
         }
     }
 

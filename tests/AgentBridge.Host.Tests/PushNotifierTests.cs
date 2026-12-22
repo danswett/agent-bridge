@@ -2408,6 +2408,93 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal(0, PushStore.Load(StorePath, "A").ApnsCount);
     }
 
+    // #2981 review: an account switch whose save fails still never brings the old account's registrations back.
+    [Fact]
+    public void An_account_switch_that_cannot_be_saved_still_forgets_the_old_accounts_registrations()
+    {
+        var registration = new ApnsRegistration(Phone, "iPhone", "prod", "01020304", B64Url.Encode(new byte[32]), "p", "q", T);
+        var a = PushStore.Load(StorePath, "A");
+        a.Bind("A");
+        a.PutApns(registration);
+        var blocker = Directory.CreateDirectory(StorePath + ".tmp");
+        try { _ = PushStore.Load(StorePath, "B"); }
+        finally { blocker.Delete(); }
+        Assert.Equal(0, PushStore.Load(StorePath, "A").ApnsCount);
+
+        var again = PushStore.Load(StorePath, "A");
+        again.Bind("A");
+        again.PutApns(registration);
+        blocker = Directory.CreateDirectory(StorePath + ".tmp");
+        try { Assert.Equal(1, again.Bind("B")); }
+        finally { blocker.Delete(); }
+        Assert.Equal(0, PushStore.Load(StorePath, "A").ApnsCount);
+    }
+
+    // #2981 review: a revocation whose removal cannot be saved is retried with a backoff, not on every trust change.
+    [Fact]
+    public void A_revoked_native_registration_that_cannot_be_removed_is_retried_with_a_backoff()
+    {
+        using var host = P256KeyPair.Generate();
+        using var person = P256KeyPair.Generate();
+        var pins = Enforce(host, person).Store;
+        Start();
+        var peer = PinnedPeer(person);
+        SubscribeApns(peer.Device, "prod", "01020304", peer);
+        int Failures() => logs.Count(l => l.Contains("could not remove", StringComparison.Ordinal));
+        var blocker = Directory.CreateDirectory(StorePath + ".tmp");
+        try
+        {
+            pins.Revoke(person.Public);
+            for (var i = 0; i < 10; i++) { notifier.RevalidateTrust(); }
+            Assert.Equal(1, Failures());
+            time.Advance(TimeSpan.FromMinutes(6));
+            for (var i = 0; i < 10; i++) { notifier.RevalidateTrust(); }
+            Assert.Equal(2, Failures());
+        }
+        finally { blocker.Delete(); }
+        Assert.Single(store.AllApns);
+        time.Advance(TimeSpan.FromMinutes(6));
+        notifier.RevalidateTrust();
+        Assert.Empty(store.AllApns);
+        Assert.DoesNotContain("01020304", File.ReadAllText(StorePath));
+    }
+
+    // #2981 review: a registration whose grant lapsed is never listed, even before its removal is saved.
+    [Fact]
+    public void Listing_native_registrations_leaves_out_devices_whose_person_grant_lapsed()
+    {
+        using var host = P256KeyPair.Generate();
+        using var person = P256KeyPair.Generate();
+        using var other = P256KeyPair.Generate();
+        var pins = Enforce(host, person).Store;
+        pins.Put(other.Public, TrustedPeerStore.Person, time.GetUtcNow().AddHours(1));
+        Start();
+        var peer = PinnedPeer(person);
+        var otherPeer = PinnedPeer(other);
+        SubscribeApns(peer.Device, "prod", "01020304", peer);
+        SubscribeApns(otherPeer.Device, "prod", "11121314", otherPeer);
+        var blocker = Directory.CreateDirectory(StorePath + ".tmp");
+        try
+        {
+            pins.Revoke(other.Public);
+            notifier.RevalidateTrust();
+            Assert.Equal(2, store.ApnsCount);
+            var listed = Assert.IsType<PushListResult>(notifier.Handle(peer, ApnsPushRequest.List, JsonSerializer.SerializeToElement(new { })));
+            Assert.Equal(peer.Device, Assert.Single(listed.Devices).Device);
+        }
+        finally { blocker.Delete(); }
+    }
+
+    // #2981 review: signing in to another account and back before the relay reconnects discards a request in flight.
+    [Fact]
+    public void Signing_in_to_another_account_and_back_discards_a_native_request_in_flight()
+    {
+        Start();
+        notifier.BeforeNativeRequest = () => { notifier.AccountChanged("2"); notifier.AccountChanged(Account); };
+        Assert.Contains("account changed", Assert.Throws<InvalidOperationException>(() => SubscribeApns(Phone, "prod", "0102")).Message);
+        Assert.Equal(0, store.ApnsCount);
+    }
+
     [Fact]
     public async Task Native_registrations_are_replaced_persisted_listed_without_secrets_and_removed_per_target()
     {
