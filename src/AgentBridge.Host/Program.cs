@@ -129,6 +129,7 @@ if (command == "fleet" && args.Length > 1 && args[1] == "options") { return awai
 if (command == "fleet" && args.Length > 1 && args[1] == "end") { return await FleetEndCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "list") { return await FleetListCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "review" && args.ElementAtOrDefault(1) == "read") { return await ReviewReadCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
+if (ReviewWriteCommands.Handles(args)) { return await ReviewWriteCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "resume") { return await AgentDoorCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "roles") { return await FleetRoleCatalog.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "headless")
@@ -486,6 +487,7 @@ switch (command)
         Console.Error.WriteLine("       " + SessionsFindCommands.Usage);
         Console.Error.WriteLine("       " + FleetListCommands.Usage);
         Console.Error.WriteLine("       " + ReviewReadCommands.Usage);
+        Console.Error.WriteLine("       " + ReviewWriteCommands.Usage);
         Console.Error.WriteLine("       " + StopCommands.Usage);
         Console.Error.WriteLine("       " + HeadlessCommands.Usage);
         Console.Error.WriteLine("       " + InboxCommands.Usage);
@@ -885,6 +887,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // #6866 step 4: a session launched into a catalog role claims its seat through this (the launch hook, LANE-NATIVE).
     using var roleSeats = new AgentBridge.Host.Fleet.RoleSeatClient(log: Log);
     var reviewReader = new AgentBridge.Host.Fleet.ReviewRecordReader(agentCredentials);
+    // S2c: a reader session's family is the model this host launched it with (the restore record keeps it across restarts).
+    var reviewWriter = new AgentBridge.Host.Fleet.ReviewRecordWriter(agentCredentials, restore.LaunchedModelOf);
     var replyClear = new ReplyClearConfirmations(identity.Key, settings.ClearAndSend,
         EscapedApprovals.Devices(settings.EscapedApprovalDevices, () => launcher.RemoteFolderTrust, () => launcher.TrustDevices), Log) { Trust = trustedPeers };
     // Before the connector, which launches from the card through it.
@@ -1458,7 +1462,7 @@ async Task<int> ServeAsync(HostHandover handover)
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
                 committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))),
             keeperAttention: new KeeperAttentionOp(headless.Launch, keeperAttentions),
-            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel), reviews: reviewReader)), Log); }
+            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel), reviews: reviewReader, reviewWrites: reviewWriter)), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);
@@ -1592,6 +1596,7 @@ async Task<int> ServeAsync(HostHandover handover)
             replyClear.Attach(relay);
             roleSeats.Attach(relay);
             reviewReader.Attach(relay);
+            reviewWriter.Attach(relay);
             updates.Attach(relay);
             manage.Attach(relay);
             Log($"connected as {relay.Login} on {relayUri.Host}{(reconnects > 0 ? $", reconnect {reconnects}" : "")}");
@@ -1698,6 +1703,7 @@ async Task<int> ServeAsync(HostHandover handover)
             replyClear.Attach(null);
             roleSeats.Attach(null);
             reviewReader.Attach(null);
+            reviewWriter.Attach(null);
             updates.Attach(null);
             manage.Attach(null);
         }

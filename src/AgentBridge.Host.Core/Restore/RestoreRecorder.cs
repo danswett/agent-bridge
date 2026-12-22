@@ -971,6 +971,13 @@ public sealed class RestoreRecorder : IRestorePending, ISessionRestorer, IAsyncD
     // machine's defaults, asking permission).
     RestoreLaunch? LaunchOf(RestoreEntry entry) => entry.Launch ?? (launched.TryGetValue(entry.Id, out var l) ? l : null);
 
+    // The model this host launched a session with, kept with its restore entry across host restarts; null for a session this host
+    // did not launch (review-records.md S2c: a reader's family is its launch's, never its own word).
+    public string? LaunchedModelOf(string sessionId)
+    {
+        lock (gate) { return (live.TryGetValue(sessionId, out var e) ? LaunchOf(e) : launched.TryGetValue(sessionId, out var l) ? l : null)?.Model; }
+    }
+
     // caller: a request's own token. Cancelled (or the host stopping) while it waits its turn, it
     // starts nothing, and the launcher honours it until the agent is started.
     async Task<LaunchResult> ResumeOneAsync(ResumeAsk ask, CancellationToken caller = default)

@@ -91,6 +91,7 @@ public sealed partial class AuditStorageBoundTests : IDisposable
     [InlineData("fleet.limit.raise"), InlineData("fleet.launch.cap")]
     [InlineData("scripts.admit"), InlineData("scripts.finished"), InlineData("scripts.add")]
     [InlineData("scripts.revoke"), InlineData("scripts.grant-fleet"), InlineData("scripts.revoke-fleet")]
+    [InlineData("review.claim"), InlineData("review.release"), InlineData("review.verdict")]
     public void Routine_anchored_days_expire_after_the_retention_window(string action)
     {
         var settled = Intent(); settled = settled with { Gate = settled.Gate! with { Run = Guid.Empty } };

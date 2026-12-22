@@ -38,6 +38,27 @@ public sealed class RestoreTests : IDisposable
     readonly Marks marks = new();
     readonly List<string> logs = [];
 
+    // review-records.md S2c: a reader's family is the model this host launched it with, and only a session it launched has one.
+    [Fact]
+    public async Task The_model_a_session_was_launched_with_is_read_from_its_launch()
+    {
+        await using var r = Recorder();
+        r.Launched("s1", new LaunchedWith { Agent = "copilot", Model = "claude-sonnet-5.5", Permissions = LaunchProtocol.Ask });
+        Assert.Equal("claude-sonnet-5.5", r.LaunchedModelOf("s1"));
+        Assert.Null(r.LaunchedModelOf("s2"));
+    }
+
+    // A reader still running across a host restart keeps its launch's model, read from its restore entry.
+    [Fact]
+    public async Task The_launched_model_survives_a_host_restart()
+    {
+        Previous(Fixture.T0, true, E("a") with { Launch = new RestoreLaunch("copilot", "App", null, "work", "gpt-6.1-sol", "high", null, LaunchProtocol.Ask) });
+        source.Sessions.Add(S("a"));
+        await using var r = Recorder();
+        r.Start();
+        Assert.Equal("gpt-6.1-sol", r.LaunchedModelOf("a"));
+    }
+
     bool Logged(string part) { lock (logs) { return logs.Any(l => l.Contains(part, StringComparison.Ordinal)); } }
 
     // A restore runs off the caller's thread; what it does is waited for, never slept on blindly.
