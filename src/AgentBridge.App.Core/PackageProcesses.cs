@@ -1,4 +1,3 @@
-using System.ComponentModel;
 using System.Diagnostics;
 using System.Text.RegularExpressions;
 using AgentBridge.Host.Core.Processes;
@@ -145,22 +144,15 @@ public static partial class PackageProcesses
             {
                 using (p)
                 {
-                    DateTimeOffset? started = null;
-                    string? path;
-                    try
-                    {
-                        // Pin this generation's PID while the command-line reader opens it.
-                        _ = p.SafeHandle;
-                        started = new DateTimeOffset(p.StartTime.ToUniversalTime(), TimeSpan.Zero);
-                        path = p.MainModule?.FileName;
-                    }
-                    catch (InvalidOperationException) { continue; }
-                    catch (Win32Exception) { path = null; }
-                    yield return new(p.Id, name, path, SystemProcessInspector.ReadCommandLine(p.Id)) { StartedAt = started };
+                    if (Observe(p, name) is { } seen) { yield return seen; }
                 }
             }
         }
     }
+
+    // One process as the update sees it, read with query-limited access only (#9013); null once it has gone.
+    internal static Observed? Observe(Process p, string name) =>
+        SystemProcessInspector.Identify(p) is { } seen ? new(p.Id, name, seen.Image, seen.CommandLine) { StartedAt = seen.StartedAt } : null;
 
     // Only the detector's bounded, path-free identity report may bypass the generic UI wording.
     internal static string? RefusalDetail(string why) => Refusal().IsMatch(why) ? why : null;

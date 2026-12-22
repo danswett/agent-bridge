@@ -90,6 +90,9 @@ public sealed class HostCrashOfferTests
             recovery.GetProperty("ExceptionType").GetString(), recovery.GetProperty("Component").GetString()));
         Assert.True(RecoveryFeedback.IsAllowed(doc.RootElement));
         Assert.Equal("Host crash", Assert.Single(bundle.Items).Label);
+        // #5847 P3: host and hook reports name no methods, as Settings says.
+        Assert.False(recovery.TryGetProperty("Frames", out _));
+        Assert.StartsWith("Structured metadata only.", bundle.Items[0].Summary);
         Assert.StartsWith($"The {Product.Name} host stopped unexpectedly. ", RecoveryOffer.Notice(true, FeedbackAvailability.Available, HostCrashOffer.Component));
     }
 
