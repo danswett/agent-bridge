@@ -2722,6 +2722,32 @@ public sealed class CardTests : IAsyncLifetime
         finally { card.Detach(); }
     }
 
+    // A whole whose Waiting differs from the listing (a prompt queued between the two reads) is not
+    // taken: its digest names a question other than the one shown. The next listing asks again.
+    [Fact]
+    public async Task A_whole_question_whose_waiting_count_differs_from_the_listing_is_not_taken()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        var asked = 0;
+        host.On(QuestionProtocol.Op, _ => { asked++; return new QuestionResult { Question = Make.Choice() with { Waiting = 2 }, Digest = $"d{asked}" }; });
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true, Waiting = 1 }), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count == 1, "asked");
+            await Task.Delay(300);
+            Assert.False(card.Question?.Answerable == true, "a whole for another Waiting was taken");
+            card.Update(Make.Session(question: Make.Choice() with { Truncated = true, Waiting = 2 }));
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question once listed alike");
+            card.Question!.Choose(card.Question.Fields[0].Options[1]);
+            await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "sent");
+            Assert.Equal("d2", host.Sent(Ops.SessionAnswer)[0].GetProperty("whole").GetString());
+        }
+        finally { card.Detach(); }
+    }
+
     // The whole and its digest belong to the connection that gave them: after a reconnect the host
     // may be another process, so the whole is asked for again, and a failure is not kept either.
     [Fact]

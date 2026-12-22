@@ -606,7 +606,9 @@ public sealed partial class SessionCardViewModel : Observable
             // A reply on a connection since replaced is dropped: the next one asks again.
             if (!ReferenceEquals(wholeListed, listed) || result is null || host.ConnectionNumber != on) { return; }
             // Only the same question, whole, and no more than the app draws (ReceivedLimits, #493).
+            // The digest covers Waiting, so a whole for another Waiting is a different answer target (#9122).
             if (result.Question is { } whole && result.Digest is { Length: > 0 } digest && whole.Id == listed.Id && whole.Truncated != true
+                && whole.Waiting == listed.Waiting
                 && ReferenceEquals(ReceivedLimits.Fit(session with { Question = whole }).Question, whole))
             { wholeQuestion = whole; wholeDigest = digest; }
             else if (result.Outcome == QuestionProtocol.TooLarge && result.Bytes is { } bytes && result.MaxBytes is { } max)
