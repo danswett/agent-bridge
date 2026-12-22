@@ -1958,11 +1958,11 @@ public abstract class AnswerFlowTests : IAsyncLifetime
 
     // The session as a host lists it once SessionBudget.Fit has cut its question to fit (#1010),
     // over the session as the machine gave it: whole, cut by the machine itself, or too large to send.
-    sealed class Cut(ISessionSource inner, Func<Question, Question>? unbudgeted = null) : ISessionSource
+    internal sealed class Cut(ISessionSource inner, Func<Question, Question>? unbudgeted = null, Func<Question, Question>? fit = null) : ISessionSource
     {
         public long Revision => inner.Revision;
         public event EventHandler<SessionChange>? Changed { add => inner.Changed += value; remove => inner.Changed -= value; }
-        static Session? Fitted(Session? s) => s?.Question is { } q ? s with { Question = q with { Message = "Which", Fields = [], Truncated = true } } : s;
+        Session? Fitted(Session? s) => s?.Question is { } q ? s with { Question = fit?.Invoke(q) ?? q with { Message = "Which", Fields = [], Truncated = true } } : s;
         public IReadOnlyList<Session> Snapshot() => [.. inner.Snapshot().Select(s => Fitted(s)!)];
         public SessionList List(string? cursor = null) => inner.List(cursor);
         public Session? Get(string id) => Fitted(inner.Get(id));
@@ -2041,6 +2041,16 @@ public abstract class AnswerFlowTests : IAsyncLifetime
         Assert.Equal(QuestionProtocol.NotAsking, (await WholeAsync(ch, "q0")).GetProperty("outcome").GetString());
         var bad = await ch.RequestAsync(QuestionProtocol.Op, new { id = Id });
         Assert.False(bad.GetProperty("ok").GetBoolean());
+    }
+
+    [Fact]
+    public async Task A_whole_digest_that_names_another_question_is_refused_when_the_listing_is_no_longer_cut()
+    {
+        var ch = await OpenAsync();
+        var wrong = await ch.RequestAsync(Ops.SessionAnswer, new { id = Id, question = "q1", request = Guid.NewGuid().ToString(), fields = new { pick = "b" }, whole = new string('0', 64) });
+        Assert.Equal("refused", wrong.GetProperty("result").GetProperty("outcome").GetString());
+        Assert.Contains("fetch it again", wrong.GetProperty("result").GetProperty("reason").GetString());
+        Assert.Empty(injector.Plans);
     }
     }
 
