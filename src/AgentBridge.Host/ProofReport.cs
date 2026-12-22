@@ -80,9 +80,11 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
             // Dark: the file is written only where the supervisor owns updates. The pipe answers everywhere.
             var root = UpdateOwner.RootOf(host.Payload) is { } installation && UpdateOwner.Supervisor(installation) ? installation : null;
             var (pid, started) = (current.Pid, current.Started);
-            // The sessions a pass named, once: each is asked whether it is headless until that could be read.
-            List<string> headless = [];
-            HashSet<string>? unsure = null;
+            // Whether each session of the last whole pass is headless, as far as that could be read: reconciled with every
+            // pass, so a session a later pass adds is asked about and one it drops is forgotten.
+            Dictionary<string, bool> kinds = [];
+            // Asked off the look, one batch at a time: a store that blocks leaves its sessions unread, never the report late.
+            Task<(string Id, bool? Headless)[]>? reading = null;
             SessionStopSafetySnapshot? seen = null;
             // last is what was last said; written is what the file holds. A write that fails is tried again at every look
             // until the file holds what was said, so one locked moment never leaves the supervisor an earlier report.
@@ -111,13 +113,16 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                 if (serving && !pipe && left > TimeSpan.Zero) { pipe = await AnswersAsync(left < PipeWait ? left : PipeWait, stopping).ConfigureAwait(false); }
                 // A pass under way says nothing new: the last whole one stands.
                 var pass = serving ? (seen = host.Pass() ?? seen) : null;
-                if (pass is not null) { unsure ??= [.. pass.Sessions.Select(s => s.Session.Id)]; }
-                foreach (var id in unsure?.ToArray() ?? [])
+                string[] ids = [.. (pass?.Sessions ?? []).Select(s => s.Session.Id)];
+                if (reading is { IsCompleted: true })
                 {
-                    if (IsHeadless(id) is not { } known) { continue; }
-                    unsure!.Remove(id);
-                    if (known) { headless.Add(id); }
+                    foreach (var (id, known) in reading.IsCompletedSuccessfully ? reading.Result : []) { if (known is { } k) { kinds[id] = k; } }
+                    reading = null;
                 }
+                foreach (var gone in kinds.Keys.Except(ids).ToArray()) { kinds.Remove(gone); }
+                string[] unsure = [.. ids.Where(id => !kinds.ContainsKey(id))];
+                if (reading is null && unsure.Length > 0) { reading = Task.Run(() => unsure.Select(id => (id, IsHeadless(id))).ToArray(), CancellationToken.None); }
+                var headless = ids.Where(id => kinds.GetValueOrDefault(id));
                 var back = Back();
                 var awaited = headless.Where(id => !back.Contains(id)).ToArray();
                 List<string> unresolved = [];
@@ -125,11 +130,11 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                 if (host.StoreFault() is { } fault) { unresolved.Add($"inbox store: {fault}"); }
                 unresolved.AddRange((pass?.Sessions ?? []).Where(s => s.Process is not { Id: > 0 }).Select(s => $"session {s.Session.Id}: its process is unknown"));
                 unresolved.AddRange(awaited.Select(id => $"session {id}: its keeper has not registered"));
-                unresolved.AddRange((unsure ?? []).Select(id => $"session {id}: whether it is headless could not be read"));
+                unresolved.AddRange(unsure.Select(id => $"session {id}: whether it is headless could not be read"));
                 if (unresolved.Count > HostProof.MostUnresolved)
                 { unresolved = [.. unresolved.Take(HostProof.MostUnresolved - 1), $"and {unresolved.Count - HostProof.MostUnresolved + 1} more"]; }
                 left = Within - time.GetElapsedTime(began);
-                var final = left <= TimeSpan.Zero || (pipe && pass is not null && awaited.Length == 0 && unsure is { Count: 0 } && host.Cut.IsCompleted);
+                var final = left <= TimeSpan.Zero || (pipe && pass is not null && awaited.Length == 0 && unsure.Length == 0 && host.Cut.IsCompleted);
                 var proof = new HostProof(host.Version, current.Folder, host.Profile, pid, started, time.GetUtcNow(), final, pipe, serving, pass is not null,
                     host.Relay(), pass?.Sessions.Count ?? 0, back.Count, unresolved, host.Cut.IsCompletedSuccessfully ? host.Cut.Result : []);
                 // Written only when something in it changed, so a start writes a handful of times and then never again.

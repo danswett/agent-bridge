@@ -19,6 +19,7 @@ public sealed class ProofReportTests : IDisposable
     SessionStopSafetySnapshot? pass = Pass();
     RelayState relay = RelayState.Connecting;
     string? fault, throws;
+    ManualResetEventSlim? blocked;
     IReadOnlyList<CutSend> cut = [];
 
     public void Dispose() => Directory.Delete(root, recursive: true);
@@ -38,7 +39,7 @@ public sealed class ProofReportTests : IDisposable
     {
         Version = "0.1.2", Payload = Payload, Profile = "default", Serving = () => serving,
         PipeAnswers = _ => pipe ? Task.FromResult(true) : new TaskCompletionSource<bool>().Task,
-        Pass = () => throws == "pass" ? throw new IOException("pass") : pass, Headless = id => throws == "headless" ? throw new IOException("store") : headless.Contains(id),
+        Pass = () => throws == "pass" ? throw new IOException("pass") : pass, Headless = id => { blocked?.Wait(); return throws == "headless" ? throw new IOException("store") : headless.Contains(id); },
         KeeperSessions = () => throws == "keepers" ? throw new IOException("store") : [.. keepers], Relay = () => relay, StoreFault = () => fault,
         Cut = Task.FromResult(cut), Self = () => (4120, 638700000000000000), Time = time,
     }, m => { lock (logged) { logged.Add(m); } });
@@ -221,6 +222,54 @@ public sealed class ProofReportTests : IDisposable
 
         Assert.Equal(ProofReport.Within, took);
         Assert.Equal(["session headless-1: its keeper has not registered"], report.Now().Unresolved);
+    }
+
+    // A store that blocks the headless read (InboxStore.Open waits on its mutex) leaves that session unread, never the
+    // report late: the final one is still said at 20 s, naming what could not be read.
+    [Fact]
+    public async Task A_headless_read_that_blocks_does_not_hold_the_final_report_past_its_deadline()
+    {
+        pass = Pass(("headless-1", 300));
+        blocked = new ManualResetEventSlim(false);
+        try
+        {
+            var report = Report();
+
+            var took = await RunAsync(report);
+
+            Assert.Equal(ProofReport.Within, took);
+            Assert.True(report.Now() is { Final: true } proof && proof.ToProof().Serving);
+            Assert.Equal(["session headless-1: whether it is headless could not be read"], report.Now().Unresolved);
+        }
+        finally { blocked.Set(); }
+    }
+
+    // Each whole pass is the membership: a session a later pass adds is classified and awaited, and one it drops is not.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Sessions_a_later_pass_adds_or_drops_are_reconciled(bool adds)
+    {
+        pass = adds ? Pass(("headless-1", 300)) : Pass(("headless-1", 300), ("headless-2", 400));
+        headless.AddRange(["headless-1", "headless-2"]);
+        var report = Report();
+
+        var took = await RunAsync(report, during: () =>
+        {
+            keepers.Add("headless-1");
+            pass = adds ? Pass(("headless-1", 300), ("headless-2", 400)) : Pass(("headless-1", 300));
+        });
+
+        if (adds)
+        {
+            Assert.Equal(ProofReport.Within, took);
+            Assert.Equal(["session headless-2: its keeper has not registered"], report.Now().Unresolved);
+        }
+        else
+        {
+            Assert.True(took < TimeSpan.FromSeconds(3), $"final after {took}");
+            Assert.True(report.Now() is { Final: true, Sessions: 1, Unresolved.Count: 0 });
+        }
     }
 
     // A store that cannot be read for a moment is not a failed start; and whatever does stop the report stops only the report.
