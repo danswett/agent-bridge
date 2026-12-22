@@ -28,9 +28,14 @@ public sealed partial class SessionDriver
 
     // A send that failed before its words reached the agent: its words are not to come, so they
     // cannot stand beside a retry's (identical words twice read as ambiguous) or claim a later prompt.
+    // While it is still the send armed, its arm goes too; a newer arm is left as it is. The shown driver does not change.
     public void Retire(long send)
     {
-        lock (gate) { expectedPrompts.RemoveAll(p => p.Send == send); }
+        lock (gate)
+        {
+            expectedPrompts.RemoveAll(p => p.Send == send);
+            if (expectedSend == send) { (pendingAt, expected, wordsToCome, armedLabel) = (null, null, false, null); }
+        }
     }
 
     internal (IReadOnlyList<(string Turn, string? Label)> Attributed, (DriverKind? Kind, string? Principal) Driver, (bool IsAgent, string? Label) Sender) ObservePrompts(

@@ -667,6 +667,24 @@ public class DriverTests
         Assert.Equal("t", Assert.Single(driver.AttributePrompts([new("t", "same", null)], Fixture.T0)).Turn);
     }
 
+    // Nor its arm: a retired send that is still the one armed cannot take the owner's next prompt as the agent's, and a newer arm is kept.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_retired_send_disarms_only_its_own_arm(bool newer)
+    {
+        var drivers = new SessionDrivers();
+        var driver = drivers.For(Id);
+        driver.Observe(At(1, SessionStatus.Idle, "first"), Fixture.T0, drivers.Arm);
+        var failed = driver.ArmDriver("agent", Fixture.T0, Principal, words: "agent words");
+        if (newer) { driver.ArmDriver("agent", Fixture.T0, Principal, words: "agent words"); }
+        driver.Retire(failed);
+        var observed = driver.ObservePrompts(At(2, SessionStatus.Working, "agent words"), new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Fixture.T0), drivers.Arm, null, 2, "t2",
+            [new("t2", "agent words", null)], discarded: false);
+        Assert.Equal(newer, observed.Sender.IsAgent);
+        Assert.Equal(newer, driver.PromptSender.IsAgent);
+    }
+
     // Discarded prompt evidence may hide the person's prompt in the arm's own words: the legacy arm claims it no more than the queue does.
     [Fact]
     public void Discarded_prompt_evidence_keeps_the_legacy_arm_from_claiming_the_prompt()
