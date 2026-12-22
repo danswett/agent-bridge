@@ -114,13 +114,34 @@ internal static class UpdateLabProbe
         return samples;
     }
 
+    // The readings file opened to append. A probe ended as it wrote leaves a torn last line; it is cut
+    // back to the last whole line first, so the next reading does not land after it mid-file.
+    internal static FileStream OpenReadings(string path)
+    {
+        var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
+        var end = stream.Length;
+        var buffer = new byte[4096];
+        while (end > 0)
+        {
+            var count = (int)Math.Min(buffer.Length, end);
+            stream.Position = end - count;
+            stream.ReadExactly(buffer, 0, count);
+            var newline = Array.LastIndexOf(buffer, (byte)'\n', count - 1, count);
+            if (newline >= 0) { end = end - count + newline + 1; break; }
+            end -= count;
+        }
+        stream.SetLength(end);
+        stream.Position = end;
+        return stream;
+    }
+
     [SupportedOSPlatform("windows")]
     static int Run(string root, string profileFolder, string outFile, string stopFile, int intervalMs, int maxMinutes)
     {
         root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) + Path.DirectorySeparatorChar;
         string sid;
         using (var identity = WindowsIdentity.GetCurrent()) sid = identity.User?.Value ?? throw new InvalidOperationException("this process has no user");
-        using var writer = new StreamWriter(new FileStream(outFile, FileMode.Append, FileAccess.Write, FileShare.Read)) { AutoFlush = true };
+        using var writer = new StreamWriter(OpenReadings(outFile)) { AutoFlush = true };
         using var pipe = new HostPipe(PipeName(sid, profileFolder));
         var clock = Stopwatch.StartNew();
         while (!File.Exists(stopFile) && clock.Elapsed.TotalMinutes < maxMinutes)

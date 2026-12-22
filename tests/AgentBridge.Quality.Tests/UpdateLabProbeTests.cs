@@ -79,6 +79,24 @@ public sealed class UpdateLabProbeTests : IDisposable
     }
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void A_probe_restarted_after_a_torn_write_drops_the_torn_line_before_it_appends(int whole)
+    {
+        var file = Path.Combine(scratch, "readings.jsonl");
+        var good = UpdateLabProbe.Line(new(0, Start, true, true, true));
+        File.WriteAllText(file, string.Concat(Enumerable.Repeat(good + "\n", whole)) + good[..20]);
+        using (var writer = new StreamWriter(UpdateLabProbe.OpenReadings(file)))
+            writer.WriteLine(good);
+        Assert.Equal(whole + 1, UpdateLabProbe.ReadSamples(File.ReadAllLines(file)).Count);
+
+        using (var writer = new StreamWriter(UpdateLabProbe.OpenReadings(file)))
+            writer.WriteLine(good);
+        Assert.Equal(whole + 2, UpdateLabProbe.ReadSamples(File.ReadAllLines(file)).Count);
+    }
+
+    [Theory]
     [InlineData("update-lab-probe needs --profile-folder.", "--root", "r")]
     [InlineData("Unexpected argument '--other'.", "--other", "x")]
     [InlineData("Unexpected argument 'root'.", "root", "r")]
