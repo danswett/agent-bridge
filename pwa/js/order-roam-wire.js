@@ -129,15 +129,25 @@ export class OrderRoaming {
     const run = ++this.#run;
     const { identity, account } = this.#where;
     // Every relay and storage step checks it is still this start's: one turned off or signed out
-    // meanwhile publishes nothing and keeps no key or floors.
-    const guard = (o) => Object.fromEntries(Object.entries(o).map(([k, f]) => [k, (...a) => { if (run !== this.#run) { throw new Error('stale'); } return f(...a); }]));
+    // meanwhile publishes nothing and keeps no key or floors. Once a first create's manifest is
+    // sent it may commit, so from then until the start returns the start's own fence decides: it
+    // keeps the key and writes its own wrap, and the stop waits for it (#8195 review).
+    let creating = false;
+    const guard = (o) => Object.fromEntries(Object.entries(o).map(([k, f]) => [k, (...a) => { if (run !== this.#run && !creating) { throw new Error('stale'); } return f(...a); }]));
     const records = guard(this.#where.records);
+    const put = records.put;
+    records.put = (kind, id, version, ...rest) => {
+      const op = put(kind, id, version, ...rest);
+      if (kind !== 'manifest' || version !== 0) { return op; }
+      creating = true;
+      return Promise.resolve(op).then((r) => { if (r?.error === 'conflict') { creating = false; } return r; });
+    };
     const { kept, floors } = roamStores(this.kv, account);
     let got;
     this.#starting = true;
     try {
       got = await this.start({ records, identity, account, kept: guard(kept), floors: guard(floors), order: this.order.syncStore(), clock: this.clock });
-    } catch { got = { state: 'unavailable', sync: null }; } finally { if (run === this.#run) { this.#starting = false; } }
+    } catch { got = { state: 'unavailable', sync: null }; } finally { creating = false; if (run === this.#run) { this.#starting = false; } }
     if (run !== this.#run) { return; }
     if (got.state !== 'ready') { this.#report(got.state === 'waiting' ? 'waiting' : 'unavailable'); return; }
     this.#sync = got.sync;
