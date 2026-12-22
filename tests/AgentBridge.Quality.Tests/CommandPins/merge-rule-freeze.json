@@ -1,5 +1,5 @@
 {"Order":100,"Args":["--help"],"Code":0,"Text":"merge-rule-freeze --repository OWNER/REPO","Usage":[
-  "  merge-rule-freeze --repository OWNER/REPO [--now TIME] [--success-minutes 90] [--queued-minutes 30]",
+  "  merge-rule-freeze --repository OWNER/REPO [--now TIME] [--success-minutes 90] [--queued-minutes 30 (under 360)]",
   "      Read-only merge-rule freeze alarm. Exit 1 when no merge-rule judge succeeded in",
   "      the window, a run did not start (startup failure, or no job), or a job waited",
   "      with no runner too long; unreadable evidence also fails. Exit 0 otherwise."

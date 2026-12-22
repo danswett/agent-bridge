@@ -7,7 +7,7 @@ public sealed class MergeRuleFreezeCommandTests
 {
     static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-12-18T23:00:00Z", CultureInfo.InvariantCulture);
     const string Runs = "repos/o/r/actions/workflows/merge-rule.yml/runs?";
-    const string Success = Runs + "status=success&per_page=10";
+    const string Success = Runs + "status=success&per_page=100&created=>=2026-12-18T15:30:00Z"; // now - (90 + 360) min
     static string Ago(double minutes) => Now.AddMinutes(-minutes).ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
 
     sealed class Fake
@@ -44,8 +44,8 @@ public sealed class MergeRuleFreezeCommandTests
         }
     }
 
-    static JsonObject WorkflowRun(long id, string status, double created = 40, double? started = null) => new() { ["id"] = id, ["status"] = status,
-        ["event"] = "status", ["created_at"] = Ago(created), ["run_started_at"] = started is { } s ? Ago(s) : null };
+    static JsonObject WorkflowRun(long id, string status, double created = 40, double? started = null, double? updated = null) => new() { ["id"] = id, ["status"] = status,
+        ["event"] = "status", ["created_at"] = Ago(created), ["run_started_at"] = started is { } s ? Ago(s) : null, ["updated_at"] = updated is { } u ? Ago(u) : null };
 
     static JsonObject Job(string name, string status, double created, string? conclusion = null, double completed = 0) => new()
     {
@@ -82,6 +82,30 @@ public sealed class MergeRuleFreezeCommandTests
     }
 
     [Fact]
+    public void A_judge_behind_more_than_ten_backstop_only_green_runs_still_counts()
+    {
+        var f = new Fake();
+        f.Lists[Success] = [.. Enumerable.Range(100, 12).Select(id => (JsonNode)WorkflowRun(id, "completed", created: id - 95, updated: id - 96)), WorkflowRun(1, "completed", created: 500, updated: 200)];
+        foreach (var id in Enumerable.Range(100, 11)) f.Jobs[id] = [Job("backstop", "completed", 5, "success", 4), Job("merge-rule-sweep-v1", "completed", 5, "skipped", 4)];
+        f.Jobs[111] = [Job("merge-rule-scoped-v1", "completed", 20, "success", 16)];
+        var (code, text) = f.Run();
+        Assert.Equal(0, code);
+        Assert.Contains("merge-rule is flowing", text);
+        Assert.DoesNotContain(f.Called, p => p.Contains("/runs/1/"));
+    }
+
+    [Fact]
+    public void A_full_page_of_green_runs_without_a_judge_is_unknown_not_frozen()
+    {
+        var f = new Fake();
+        f.Lists[Success] = [.. Enumerable.Range(100, 100).Select(id => (JsonNode)WorkflowRun(id, "completed", created: 2, updated: 1))];
+        var (code, text) = f.Run();
+        Assert.Equal(1, code);
+        Assert.Contains("successful merge-rule runs were read", text);
+        Assert.DoesNotContain("no merge-rule judge", text);
+    }
+
+    [Fact]
     public void A_recent_startup_failure_is_red_but_an_old_one_is_not()
     {
         var f = new Fake();
@@ -105,7 +129,7 @@ public sealed class MergeRuleFreezeCommandTests
         f.Jobs[1] = [Job("merge-rule-sweep-v1", "completed", 12, "skipped", 10)];
         var (code, text) = f.Run();
         Assert.Equal(1, code);
-        Assert.Contains("no merge-rule judge (merge-rule-sweep-v1 or merge-rule-scoped-v1) succeeded in the last 10 successful runs", text);
+        Assert.Contains("no merge-rule judge (merge-rule-sweep-v1 or merge-rule-scoped-v1) succeeded within 90 min", text);
         Assert.Contains("run 10 (status) has been pending for 31 min with zero jobs: admission is held", text);
         Assert.Contains("job merge-rule-sweep-v1 of run 12 has been waiting for 299 min behind a concurrency lock or environment", text);
         Assert.Contains("run 14 (status) has been requested for 45 min with zero jobs: admission is held", text);

@@ -20,6 +20,7 @@ static class MergeRuleFreezeCommand
     static readonly string[] Judges = ["merge-rule-sweep-v1", "merge-rule-scoped-v1"];
     static readonly string[] Downstream = ["merge-step-v1", "merge-carry-v1"]; // wait on their own locks after the judge
     const int MaxRunsRead = 20;
+    const int HeartbeatRunsRead = 50;
     // Dec 7 left about 30 runs 'queued' with zero jobs for good (GitHub refuses to cancel them), and the Dec 17 holder still sits
     // 'waiting'. Runs older than this are skipped as ghosts; a fresh holder trips at the queued limit, and a freeze that outlives
     // this horizon is still caught by the judge heartbeat.
@@ -85,15 +86,28 @@ static class MergeRuleFreezeCommand
         // A re-run keeps created_at; its current attempt's start is what may be fresh.
         double Attempt(JsonElement run) => Text(run, "run_started_at") == "" ? Age(run, "created_at") : Age(run, "run_started_at");
 
-        // A green run is no heartbeat: a cron run whose backstop yields skips the judge and still succeeds. Runs finish out of order,
-        // so the newest judge completion across all ten counts (one whose run still waits downstream is a known residual).
-        var quiet = Read(Runs("status=success&per_page=10"), "workflow_runs").SelectMany(run => Read(Jobs(run), "jobs"))
-            .Where(j => Judges.Contains(Text(j, "name")) && Text(j, "conclusion") == "success").Select(j => Age(j, "completed_at")).DefaultIfEmpty(double.NaN).Min();
-        if (double.IsNaN(quiet))
-            findings.Add("no merge-rule judge (merge-rule-sweep-v1 or merge-rule-scoped-v1) succeeded in the last 10 successful runs");
-        else if (quiet > successMinutes)
+        // A green run is no heartbeat: a cron run whose backstop yields skips the judge and still succeeds, and merge-rule fires on
+        // every status, so many such runs can follow one judge. Read every green run updated inside the window, freshest first, and
+        // stop at the first judge success there; a judge completes before its run's last update, so older runs cannot hold one.
+        var since = now.AddMinutes(-(successMinutes + GhostMinutes)).ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+        var green = Read(Runs($"status=success&per_page=100&created=>={since}"), "workflow_runs");
+        double Updated(JsonElement run) => Text(run, "updated_at") == "" ? 0 : Age(run, "updated_at");
+        var quiet = double.NaN;
+        var read = 0;
+        foreach (var run in green.OrderBy(Updated))
+        {
+            if (quiet <= successMinutes || Updated(run) > successMinutes || ++read > HeartbeatRunsRead) break;
+            foreach (var job in Read(Jobs(run), "jobs"))
+                if (Judges.Contains(Text(job, "name")) && Text(job, "conclusion") == "success" && !(Age(job, "completed_at") >= quiet))
+                    quiet = Age(job, "completed_at");
+        }
+        if (quiet <= successMinutes) { }
+        else if (read > HeartbeatRunsRead || green.Length == 100)
+            unknown.Add($"no judge success was found, but not all successful merge-rule runs were read in the {successMinutes} min window");
+        else if (double.IsNaN(quiet))
+            findings.Add($"no merge-rule judge (merge-rule-sweep-v1 or merge-rule-scoped-v1) succeeded within {successMinutes} min");
+        else
             findings.Add($"no merge-rule judge has succeeded for {Whole(quiet)} min; the limit is {successMinutes} min");
-
         foreach (var run in Read(Runs("status=startup_failure&per_page=10"), "workflow_runs"))
             if (Attempt(run) <= successMinutes)
                 findings.Add($"run {Id(run)} did not start (startup_failure, zero jobs): merge-rule.yml may be invalid");
