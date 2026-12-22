@@ -65,10 +65,12 @@ public sealed class InstallStateTests : IDisposable
     [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"current\",\"PackageSha256\":\"SHA\"},\"Generation\":1}")]
     [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"C:/slots/x\",\"PackageSha256\":\"SHA\"},\"Generation\":1}")]
     [InlineData("{\"Current\":{\"Version\":\"one\",\"Folder\":\"slots/x\",\"PackageSha256\":\"SHA\"},\"Generation\":1}")]
-    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/x\",\"PackageSha256\":\"SHA\"},\"Generation\":0}")]
-    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/x\",\"PackageSha256\":\"SHA\"},\"Generation\":1,\"Pending\":7}")]
-    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/x\",\"PackageSha256\":\"SHA\"},\"Generation\":1,\"Previous\":{}}")]
-    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/x\",\"PackageSha256\":\"SHA\"}")]
+    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"config/0.1.1-SHA\",\"PackageSha256\":\"SHA\"},\"Generation\":1}")]
+    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/0.1.2-SHA\",\"PackageSha256\":\"SHA\"},\"Generation\":1}")]
+    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/0.1.1-SHA\",\"PackageSha256\":\"SHA\"},\"Generation\":0}")]
+    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/0.1.1-SHA\",\"PackageSha256\":\"SHA\"},\"Generation\":1,\"Pending\":7}")]
+    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/0.1.1-SHA\",\"PackageSha256\":\"SHA\"},\"Generation\":1,\"Previous\":{}}")]
+    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/0.1.1-SHA\",\"PackageSha256\":\"SHA\"}")]
     public void A_damaged_record_reads_as_damaged_with_a_reason_and_is_never_an_exception(string text)
     {
         Record(text.Replace("SHA", new string('a', 64)));
@@ -137,6 +139,19 @@ public sealed class InstallStateTests : IDisposable
         var two = Written(one, one with { Pending = V2, Generation = -50 });
         var three = Written(two, two with { Pending = null, Generation = 2 });
         Assert.Equal((1L, 2L, 3L), (one.Generation, two.Generation, three.Generation));
+        Assert.Equal(4L, Written(three, three with { Generation = long.MinValue }).Generation);
+        // A generation carried in from elsewhere does not make the one on disk jump: only adoption, with no record, starts from it.
+        Assert.Equal(5L, Written(InstallStateFile.Read(root).State, three with { Generation = 50 }).Generation);
+    }
+
+    [Fact]
+    public void A_generation_that_cannot_rise_is_not_written_and_the_record_stays()
+    {
+        Written(null, new(V1));
+        Record(System.Text.RegularExpressions.Regex.Replace(System.IO.File.ReadAllText(File("state.json")), "\"Generation\":\\s*1", $"\"Generation\": {long.MaxValue}"));
+        var top = InstallStateFile.Read(root).State!;
+        Assert.Equal((null, "the generation cannot rise further"), InstallStateFile.Write(root, top, top with { Pending = V2 }));
+        Assert.Equal(top, InstallStateFile.Read(root).State);
     }
 
     [Fact]
@@ -185,6 +200,83 @@ public sealed class InstallStateTests : IDisposable
     }
 
     [Fact]
+    public void A_long_history_keeps_its_newest_failures_and_what_is_written_is_what_is_read()
+    {
+        var state = new InstallState(V1);
+        for (var i = 0; i < 40; i++) { state = state.WithFailedProof($"0.2.{i}", Now); }
+        var (written, why) = InstallStateFile.Write(root, null, state);
+        Assert.Null(why);
+        Assert.Equal(written, InstallStateFile.Read(root).State);
+        Assert.Equal(1, written!.FailedProofsOf("0.2.39", Now));
+        Assert.Null(InstallStateFile.Write(root, written, written with { Pending = V2 }).Why);
+    }
+
+    [Fact]
+    public void A_failed_proof_list_built_by_hand_is_written_as_it_will_be_read()
+    {
+        FailedProof[] proofs = [new("0.3.0", 0, Now), new("", 1, Now), new("0.3.1", 1, Now), new("0.3.1", 2, Now),
+            .. Enumerable.Range(0, 40).Select(i => new FailedProof($"0.4.{i}", 1, Now))];
+        var (written, why) = InstallStateFile.Write(root, null, new InstallState(V1, null, null, 0, proofs));
+        Assert.Null(why);
+        Assert.Equal(written, InstallStateFile.Read(root).State);
+        Assert.Null(InstallStateFile.Write(root, written, written! with { Pending = V2 }).Why);
+    }
+
+    [Fact]
+    public void A_root_that_is_no_path_is_refused_and_nothing_throws()
+    {
+        var (written, why) = InstallStateFile.Write(null!, null, new(V1));
+        Assert.Null(written);
+        Assert.False(string.IsNullOrWhiteSpace(why));
+    }
+
+    [Theory]
+    [InlineData(null), InlineData(""), InlineData("\0")]
+    public void A_root_that_is_no_path_names_no_folder_and_nothing_throws(string? bad) =>
+        Assert.Empty(InstallStateFile.NamedFolders(bad!));
+
+    [Fact]
+    public void A_link_swapped_in_between_the_look_and_the_open_is_refused()
+    {
+        // Only Windows opens the link itself (FILE_FLAG_OPEN_REPARSE_POINT); elsewhere the open follows it (#9396).
+        if (!OperatingSystem.IsWindows()) { return; }
+        Written(null, new InstallState(V1));
+        var outside = Directory.CreateDirectory(Path.Combine(root, "outside")).FullName;
+        Assert.Null(InstallStateFile.Write(outside, null, new InstallState(V2)).Why);
+        var target = Path.Combine(outside, InstallStateFile.FileName);
+        try { System.IO.File.CreateSymbolicLink(Path.Combine(root, "probe"), target); }
+        catch (Exception e) when (OperatingSystem.IsWindows() && e is UnauthorizedAccessException or IOException) { return; }
+        InstallStateFile.BeforeOpen.Value = p => { System.IO.File.Delete(p); System.IO.File.CreateSymbolicLink(p, target); };
+        try
+        {
+            var read = InstallStateFile.Read(root);
+            Assert.Equal(StateRead.Damaged, read.Read);
+            Assert.Contains("link", read.Why);
+        }
+        finally { InstallStateFile.BeforeOpen.Value = null; }
+        Assert.Equal(V2, InstallStateFile.Read(outside).State!.Current);
+    }
+
+    [Fact]
+    public void A_count_or_a_time_at_the_limit_the_record_accepts_neither_wraps_nor_throws()
+    {
+        var full = new InstallState(V1) with { FailedProofs = [new("0.1.2", int.MaxValue, Now)] };
+        Assert.Equal(int.MaxValue, full.WithFailedProof("0.1.2", Now).FailedProofsOf("0.1.2", Now));
+        var late = DateTimeOffset.MaxValue - TimeSpan.FromHours(1);
+        var held = new InstallState(V1) with { FailedProofs = [new("0.1.2", 3, late)] };
+        Assert.Equal(DateTimeOffset.MaxValue, held.HeldUntil("0.1.2", DateTimeOffset.MaxValue));
+    }
+
+    [Fact]
+    public void A_repeated_or_too_deep_unknown_member_still_leaves_a_record_that_reads()
+    {
+        var deep = string.Concat(Enumerable.Repeat("[", 20)) + string.Concat(Enumerable.Repeat("]", 20));
+        Record($"{{\"X\":1,\"X\":2,\"Deep\":{deep}}}");
+        var (written, why) = InstallStateFile.Write(root, null, new InstallState(V1));
+        Assert.Null(why);
+        Assert.Equal(written, InstallStateFile.Read(root).State);
+    }
+    [Fact]
     public void A_newer_release_going_on_trial_ends_the_hold_on_older_ones_and_no_other()
     {
         var state = new InstallState(V1);
@@ -201,6 +293,10 @@ public sealed class InstallStateTests : IDisposable
     [InlineData("0.2.0", "0.10.0", -1)]
     [InlineData("0.1.5", "0.1.5-beta.1", 1)]
     [InlineData("0.1.5-alpha", "0.1.5-beta", -1)]
+    [InlineData("0.1.5-beta.10", "0.1.5-beta.2", 1)]
+    [InlineData("0.1.5-beta.2", "0.1.5-beta.2.1", -1)]
+    [InlineData("9999999999.0.0", "0.1.0", 1)]
+    [InlineData("4294967296.0.0", "4294967295.0.0", 1)]
     public void Releases_are_ordered_by_number_and_a_release_is_above_its_pre_releases(string a, string b, int order)
     {
         Assert.Equal(order, VersionRef.Order(a, b));

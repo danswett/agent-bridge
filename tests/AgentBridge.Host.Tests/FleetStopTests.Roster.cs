@@ -23,7 +23,8 @@ public sealed partial class FleetStopTests
     TargetRoster Roster(string problem = "none")
     {
         var row = new FleetSession("agent_bridge_" + id.Replace("-", "")[..16], null,
-            problem == "ended" ? "ended" : "idle", started, SessionId: id);
+            problem == "ended" ? "ended" : "idle", started, SessionId: id)
+        { Evidence = problem == "stale" ? SessionEvidence.Read(JsonSerializer.SerializeToElement(new { stale = true })) : null };
         return new()
         {
             Machines = [new FleetMachine(Device, true, problem is "missing" or "partial" ? [] : problem == "ambiguous" ? [row, row] : [row],
@@ -69,20 +70,54 @@ public sealed partial class FleetStopTests
     }
 
     [Theory]
-    [InlineData("ambiguous")]
-    [InlineData("ended")]
-    [InlineData("missing")]
-    [InlineData("partial")]
-    [InlineData("unverified")]
-    public async Task An_unresolved_or_ended_roster_target_never_stops_or_claims_end_proof(string problem)
+    [InlineData("ambiguous", "target-ambiguous")]
+    [InlineData("ended", "target-not-found")]
+    [InlineData("missing", "target-not-found")]
+    [InlineData("partial", "roster-incomplete")]
+    [InlineData("unverified", "peer-not-trusted")]
+    public async Task An_unresolved_or_ended_roster_target_never_stops_or_claims_end_proof(string problem, string reason)
     {
         Own();
         var roster = Roster(problem);
         var result = await RosterCli(roster);
         Assert.Equal(5, result.Exit);
-        Assert.Equal(("refused", "scope"), (result.Json.GetProperty("outcome").GetString(),
+        Assert.Equal(("refused", reason), (result.Json.GetProperty("outcome").GetString(),
             result.Json.GetProperty("reason").GetString()));
+        Assert.Contains("fleet end: " + FleetEndCommands.Hint(reason), result.Error);
         Assert.Equal((1, 0), (roster.Reads, injector.Calls));
+    }
+
+    // #9140 review: a row that stays stale through fleet.find's retries is its own reason, not "unavailable".
+    [Fact]
+    public async Task A_target_whose_roster_row_stays_stale_is_refused_as_stale_with_its_retry_hint()
+    {
+        Own();
+        var result = await RosterCli(Roster("stale"));
+        Assert.Equal(5, result.Exit);
+        Assert.Equal(("refused", "target-stale"), (result.Json.GetProperty("outcome").GetString(),
+            result.Json.GetProperty("reason").GetString()));
+        Assert.Contains("fleet end: " + FleetEndCommands.Hint("target-stale"), result.Error);
+        Assert.Equal(0, injector.Calls);
+    }
+
+    // #9140 review: a completed batch exits 0, so each refused row carries its own next step, naming the session.
+    [Fact]
+    public async Task A_completed_batch_prints_the_next_step_for_each_refused_session()
+    {
+        Own();
+        var missing = Guid.NewGuid().ToString();
+        var result = await RosterCli(Roster(), true, ids: [missing, id]);
+        Assert.Equal(0, result.Exit);
+        Assert.Contains($"fleet end: {missing}: " + FleetEndCommands.Hint("target-not-found"), result.Error);
+        Assert.DoesNotContain($"fleet end: {id}:", result.Error);
+    }
+
+    // #9140 review: a hint's next step is a command that exists; lookup is `sessions find`.
+    [Fact]
+    public void No_refusal_hint_names_a_fleet_find_command()
+    {
+        Assert.All(FleetEndCommands.Reasons.Select(FleetEndCommands.Hint).OfType<string>(), hint => Assert.DoesNotContain("fleet find", hint));
+        Assert.Contains("sessions find", FleetEndCommands.Hint("scope"));
     }
 
     [Theory]
@@ -180,7 +215,17 @@ public sealed partial class FleetStopTests
                 }));
         });
         Assert.Null(result.Session);
-        Assert.Equal(problem == "stale" ? "scope" : "unavailable", result.Problem);
+        Assert.Equal(problem == "stale" ? "target-stale" : "unavailable", result.Problem);
         Assert.Equal(1, calls);
+    }
+
+    // #9129: an offline target is its own local reason with a next step, not "scope".
+    [Fact]
+    public async Task An_offline_roster_lookup_names_its_own_reason()
+    {
+        var result = await FleetEndCommands.ReadTargetAsync(id, Device, (_, _) =>
+            Task.FromResult(JsonSerializer.SerializeToElement(new { result = "offline", fleetScope = "123" })));
+        Assert.Equal((null, "target-offline"), (result.Session, result.Problem));
+        Assert.NotNull(FleetEndCommands.Hint("target-offline"));
     }
 }

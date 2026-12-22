@@ -39,16 +39,17 @@ public static partial class InstallStateFile
     // active-slot.json read as SlotLayout.ActiveEntry reads it: only the members needed, whatever else it holds.
     static InstallState? Pointer(string root)
     {
-        if (Bytes(Path.Combine(root, PointerFileName), 16 * 1024, out _) is not { } bytes) { return null; }
         try
         {
+            if (Bytes(Path.Combine(root, PointerFileName), 16 * 1024, out _) is not { } bytes) { return null; }
             using var document = JsonDocument.Parse(bytes, new() { MaxDepth = 8 });
             var json = document.RootElement;
             if (json.ValueKind != JsonValueKind.Object || Slot(json, "Current") is not { } current) { return null; }
             return new(current, Slot(json, "Previous"), null, Number(json, "Generation") is > 0 and var generation ? generation : 0, []);
         }
-        // A damaged pointer is no pointer: the version folders are looked at next.
-        catch (JsonException) { return null; }
+        // A damaged or unreadable pointer is no pointer: the version folders are looked at next.
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException
+            or System.Security.SecurityException) { return null; }
     }
 
     static VersionRef? Slot(JsonElement json, string name)
@@ -76,12 +77,20 @@ public static partial class InstallStateFile
     // The folders this installation's programs may run from, as full paths: exactly the record's current, previous and
     // pending. Without a usable record, what Adopt would start from. current\ is named only when there is nothing else
     // to name, the installation not yet converted; once a record or a pointer exists, a program in current\ is the
-    // pre-slot copy an old shortcut starts (audit row 11) and is not one of ours. Never throws.
+    // pre-slot copy an old shortcut starts (audit row 11) and is not one of ours. Never throws: a root that is no path
+    // names no folder, so nothing may run from it.
     public static IReadOnlyList<string> NamedFolders(string root)
     {
-        var state = Read(root).State ?? Adopt(root);
-        return state is null ? [Path.Combine(Path.GetFullPath(root), "current")]
-            : [.. new[] { state.Current, state.Previous, state.Pending }.OfType<VersionRef>()
-                .Select(v => Path.GetFullPath(Path.Combine(root, v.Folder))).Distinct(StringComparer.OrdinalIgnoreCase)];
+        try
+        {
+            var state = Read(root).State ?? Adopt(root);
+            return state is null ? [Path.Combine(Path.GetFullPath(root), "current")]
+                : [.. new[] { state.Current, state.Previous, state.Pending }.OfType<VersionRef>()
+                    .Select(v => Path.GetFullPath(Path.Combine(root, v.Folder))).Distinct(StringComparer.OrdinalIgnoreCase)];
+        }
+        catch (Exception e) when (e is ArgumentException or IOException or NotSupportedException or System.Security.SecurityException or UnauthorizedAccessException)
+        {
+            return [];
+        }
     }
 }
