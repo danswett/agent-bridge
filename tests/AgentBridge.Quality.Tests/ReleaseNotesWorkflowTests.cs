@@ -125,6 +125,9 @@ public sealed class ReleaseNotesWorkflowTests
         Assert.Contains("gh api \"repos/$REPO/actions/runs/$RUN_ID\"", named);
         Assert.Contains("\"$path\" == .github/workflows/ci.yml && \"$event\" == workflow_dispatch && \"$branch\" == main", named);
         Assert.Contains("\"$title\" == \"Release train $COMMIT\" || \"$title\" == \"Release critical $COMMIT\"", named);
+        // #9041: another dispatch of the commit has the same name; only the run whose number made the tag's version built it.
+        Assert.Contains("[[ \"0.1.$number\" == \"$VERSION\" ]]", named);
+        Assert.Equal("${{ steps.check.outputs.version }}", Field((YamlMappingNode)steps[1].Children[new YamlScalarNode("env")], "VERSION"));
         var digests = steps.FindIndex(s => Field(s, "run")?.Contains("sha256sum --check --strict", StringComparison.Ordinal) == true);
         var download = steps.FindIndex(s => Field(s, "run")?.Contains("gh release download", StringComparison.Ordinal) == true);
         var digestRun = Field(steps[digests], "run")!;

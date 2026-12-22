@@ -48,18 +48,21 @@ jobs:
           [[ "$GITHUB_REF" =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "::error::$GITHUB_REF is not a release tag"; exit 1; }
           echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
       # The predicate names run-id, so it must be CI's release of this commit (#9012). A train's run is at main's head, not
-      # at the commit, so its head_sha cannot say; its run-name, which ci.yml sets to `Release train <commit>`, does.
+      # at the commit, so its head_sha cannot say; its run-name, which ci.yml sets to `Release train <commit>`, does. Another
+      # dispatch of the same commit has that name too, so its run_number, which ci.yml makes the version, must be the tag's.
       - name: Check the named run is CI's release of this commit
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ inputs.run-id }}
           COMMIT: ${{ inputs.commit }}
+          VERSION: ${{ steps.check.outputs.version }}
         run: |
-          IFS=$'\t' read -r path event branch title < <(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '[.path, .event, .head_branch, .display_title] | @tsv')
+          IFS=$'\t' read -r path event branch title number < <(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '[.path, .event, .head_branch, .display_title, .run_number] | @tsv')
           [[ "$path" == .github/workflows/ci.yml && "$event" == workflow_dispatch && "$branch" == main ]] \
             && [[ "$title" == "Release train $COMMIT" || "$title" == "Release critical $COMMIT" ]] \
-            || { echo "::error::run $RUN_ID ($path, $event on $branch, '$title') is not CI's release of $COMMIT"; exit 1; }
+            && [[ "0.1.$number" == "$VERSION" ]] \
+            || { echo "::error::run $RUN_ID ($path, $event on $branch, '$title', number $number) is not CI's release v$VERSION of $COMMIT"; exit 1; }
       - name: Download the packages publish uploaded
         env:
           GH_TOKEN: ${{ github.token }}
