@@ -644,6 +644,7 @@ These rows have no step. Each has its reason. A row moves into a step when its i
 | §1 "Spinner verbs" | Missing (#53). The step would only confirm absence |
 | §1 "Unknown statuses" | Only seen when two versions meet: the first update after the rehearsal, E9-02 |
 | §2 "Cancel request" | Missing (#56) |
+| §2 "Question shapes Claude Code's own" | Intentionally different (#1001): Claude Code refuses these calls itself and draws no prompt, so no live step can reach one. Covered offline by `ClaudeAndCodexPlannerTests` |
 | §2 "Claude free text" | Partial (#7947, #42: one question asked by itself; the rest Missing, #42), untested live: a step would answer a real Claude question with words, and the rehearsal asks none |
 | §4 "A Copilot reply is typed only into its empty input box" | Implemented (#825), untested live: a step would leave a draft, shell mode or vim's normal mode in a live CLI's box, a test-VM check that needs the owner's approval. Covered offline by `CopilotInputBoxTests`, `ReplyFlowTests` and `InjectorIntegrationTests`, on screens built from the captured one and CLI 1.0.105's rendering code |
 | §5 "An agent ends a session that an agent started" | Implemented (#2741), untested live: a step needs a session an agent launched through the fleet route, and the rehearsal launches none. Covered offline by `FleetStopTests` (agent-started ends, person-started, unrecorded and unpushed sessions refused) and `EndCheckCommandTests` (the caller's open pull request check) |
