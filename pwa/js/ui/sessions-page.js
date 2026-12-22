@@ -13,6 +13,7 @@ import { h } from './dom.js';
 import { SessionListView, renderMachines, renderMachineTabs } from './views.js';
 import { LaunchPanel } from './launch-view.js';
 import { AnswerService } from '../answer-service.js';
+import { keepAnswers } from '../answer-state.js';
 import { TurnClock } from '../turn-clock.js';
 import { ReplyService } from '../reply-service.js';
 import { accountStore } from '../signin.js';
@@ -203,7 +204,9 @@ export class SessionsPage {
     // holds even if one is pressed anyway. What was sent before stays to be resent: the machine
     // checks it against the live question or session.
     const accepts = (hostId) => !!hosts.route(hostId);
+    const replyScope = replyAccount(accountStore.load(storage));
     this.answers = new AnswerService({ current, accepts, ...timing, marks: 'answer' });
+    if (replyScope) { keepAnswers(this.answers, { storage, account: replyScope }); }
     this.turns = new TurnClock();
     const doc = globalThis.document;
     let timingPending = false;
@@ -222,7 +225,6 @@ export class SessionsPage {
       unready?.();
       doc?.removeEventListener('visibilitychange', hidden);
     };
-    const replyScope = replyAccount(accountStore.load(storage));
     this.replies = new ReplyService({ current, accepts, ...timing, blobs, onTap: (e) => this.turns.sent(e.hostId, e.sessionId),
       persistence: replyScope ? { storage, account: replyScope } : null });
     this.stops = new StopService({ current, accepts, ...timing });
@@ -307,6 +309,10 @@ export class SessionsPage {
     $('needs-you').before(this.needsToggle);
     this.needsEmpty = h('p', { class: 'note', hidden: true }, 'Nothing else needs you on connected machines.');
     this.view.said.after(this.needsEmpty);
+    // What an action on a session said, kept where the session's card can't take it away (Convert to headless ends the
+    // session's console, and its card goes with it, often before the machine answers). Replaced by the next.
+    this.notice = h('p', { class: 'note session-notice', hidden: true });
+    this.needsEmpty.after(this.notice);
     // An agent that needs sign-in (#800): a banner for each machine, agent and account, above the lane.
     this.signIns = $('sign-in-banners') ? new SignInBanners($('sign-in-banners'), hosts, {
       live: $('sign-in-said'),
@@ -558,18 +564,33 @@ export class SessionsPage {
         if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
         return route.client.request('session.input.clear', confirm ? { id, confirm } : { id }, { timeoutMs: 15000 });
       },
+      // The machine waits up to 30 s for the console to exit and up to 2 minutes for the keeper to load the session.
+      toHeadless: (id) => {
+        const route = this.hosts.route(hostId);
+        if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
+        return route.client.request('session.to-headless', { id }, { timeoutMs: 180000 });
+      },
       // #5868's person verbs for one session's inbox (#5891), offered with inbox.person.
       inbox: (verb, session) => {
         const route = this.hosts.route(hostId);
         if (!route) { throw new Error('the machine is not connected or its session list is not current'); }
         return route.client.request(INBOX.op, { verb, session }, { timeoutMs: 15000 });
       },
+      // speak: the card that would have said it has gone, so the page says it.
+      report: (text, tone, speak) => this.#notify(text, tone, speak),
       capabilities: link.capabilities, readOnly: link.machine?.readOnly ?? null,
       stale: this.hosts.staleOf(hostId),
       largeAttachments: () => largeLimit(link.capabilities, this.relayMax()),
       // Signs an escaped approval's confirmation for this machine (#803), or null.
       confirm: this.confirm(hostId),
     };
+  }
+
+  #notify(text, tone, speak) {
+    this.notice.className = `note session-notice${tone === 'ok' ? '' : ' warn'}`;
+    this.notice.textContent = text;
+    this.notice.hidden = false;
+    if (speak) { this.view.said.textContent = text; }
   }
 
   // A session, once it has arrived: selected on the sessions page, its row scrolled to and its
@@ -843,6 +864,7 @@ export class SessionsPage {
   clear() {
     this.needsToggle?.remove();
     this.needsEmpty?.remove();
+    this.notice?.remove();
     for (const m of [this.wide, this.phone]) { m.removeEventListener?.('change', this.#onResize); }
     this.phone.destroy?.();
     this.#sortPopup.close(false);
@@ -1140,6 +1162,7 @@ export class SessionsPage {
     const base = {
       hostId: id,
       machineName: name,
+      os: link?.machine?.os ?? null,
       held,
       // Through the cache: one ask at a time per machine, and its answer is kept for the next time the page shows.
       load: ({ fresh = false } = {}) => this.launchOptions.ask(id, () => this.#askMachine(id), { fresh }),
