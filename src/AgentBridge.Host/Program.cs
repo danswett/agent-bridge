@@ -1324,6 +1324,12 @@ async Task<int> ServeAsync(HostHandover handover)
     personRoster.Changed += control.Refresh;
     // An inbox store fault raised or cleared (#7788) changes the Settings host line.
     hostInbox.Changed += control.Refresh;
+    // #8403 (epic #8397): the supervisor's hand-over. Dark: it answers only where <root>\update-owner.json names the supervisor, and nothing
+    // in the product asks. It closes the stop fence without waiting on its answer, stops as an update's host.stop does (two field writes: no
+    // wait for usage probes, and the hook intake left for the next host), and exits by its own clock.
+    control.HandOver = new SupervisorHandOver(() => SupervisorHandOver.Owns(AppContext.BaseDirectory),
+        plannedStops.CloseForHandOverAsync,
+        () => { usageMonitor?.AbandonProbesForUpdate(); runningIntake?.PrepareForReplacement(); stop.Cancel(); }, SupervisorHandOver.ExitNow, TimeProvider.System, Log);
     LocalServer? local = null;
     var liteLink = new AgentBridge.Host.Lite.RelayLiteLink(service.LiteReceiver, identity.Key.Public, () => identity.Account?.AccountId ?? "");
     // Both readers count into one accumulator, so RosterStats sees every roster read once.

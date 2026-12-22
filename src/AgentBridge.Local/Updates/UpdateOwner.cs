@@ -10,6 +10,20 @@ public static class UpdateOwner
 {
     public const string FileName = "update-owner.json";
 
+    // The installation a running payload folder belongs to: <root>\current, or <root>\<folder>\<name> for a version
+    // folder (VersionRef.Folder is always two parts). Only the path is read, never the disk: a build run from anywhere
+    // else names a folder with no switch file in it, which is "not the supervisor's".
+    public static string? RootOf(string payload)
+    {
+        try
+        {
+            var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(payload));
+            var parent = Path.GetDirectoryName(folder);
+            return string.Equals(Path.GetFileName(folder), "current", StringComparison.OrdinalIgnoreCase) ? parent : Path.GetDirectoryName(parent);
+        }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or IOException) { return null; }
+    }
+
     public static bool Supervisor(string root)
     {
         try
