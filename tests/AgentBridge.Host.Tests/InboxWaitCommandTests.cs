@@ -18,7 +18,10 @@ public sealed class InboxWaitCommandTests
     };
 
     Task<int> Run(Func<object, TimeSpan, Task<JsonElement>> host, TextWriter output, TextWriter error, params string[] options) =>
-        InboxWaitCommand.ExecuteAsync(["inbox", "wait", .. options], output, error, host, time, d => { time.Advance(d); return Task.CompletedTask; });
+        Open(_ => Task.CompletedTask, host, output, error, options);
+
+    Task<int> Open(Func<TimeSpan, Task> open, Func<object, TimeSpan, Task<JsonElement>> host, TextWriter output, TextWriter error, params string[] options) =>
+        InboxWaitCommand.ExecuteAsync(["inbox", "wait", .. options], output, error, open, host, time, d => { time.Advance(d); return Task.CompletedTask; });
 
     [Fact]
     public async Task It_waits_until_mail_is_unread_then_prints_the_doorbell_line_and_exits_0()
@@ -58,6 +61,21 @@ public sealed class InboxWaitCommandTests
         }
         Assert.Equal(InboxWaitCommand.TimedOut, await Run(Slow, output, error, "--session-id", Session, "--timeout", "1"));
         Assert.Equal([TimeSpan.FromSeconds(1)], budgets);
+        Assert.Empty(output.ToString());
+        Assert.Equal("inbox wait: no unread messages before the timeout" + Environment.NewLine, error.ToString());
+    }
+
+    // #9121 review (HWndj): the timeout starts before the connection, so a host that accepts it but stalls in the hello is the
+    // timeout's 32 too, and no request is sent after it.
+    [Fact]
+    public async Task A_connection_stalling_past_the_timeout_exits_32_and_asks_nothing()
+    {
+        using var output = new StringWriter(); using var error = new StringWriter();
+        var budgets = new List<TimeSpan>();
+        Task Stalled(TimeSpan budget) { budgets.Add(budget); time.Advance(TimeSpan.FromSeconds(5)); throw new TimeoutException(); }
+        Assert.Equal(InboxWaitCommand.TimedOut, await Open(Stalled, Host(new { text = Line }), output, error, "--session-id", Session, "--timeout", "1"));
+        Assert.Equal([TimeSpan.FromSeconds(1)], budgets);
+        Assert.Empty(asked);
         Assert.Empty(output.ToString());
         Assert.Equal("inbox wait: no unread messages before the timeout" + Environment.NewLine, error.ToString());
     }

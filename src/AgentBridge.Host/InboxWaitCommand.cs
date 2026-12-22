@@ -20,22 +20,36 @@ public static class InboxWaitCommand
     {
         if (Parse(args) is not { } options) { error.WriteLine("usage: " + Usage); return InboxReadCommand.Exit.Usage; }
         var connected = false;
+        LocalChannel? channel = null;
         try
         {
-            await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, options.Profile)));
-            connected = true;
-            await channel.HelloAsync();
-            return await ExecuteAsync(args, output, error, (data, budget) => channel.CallAsync(InboxReadOps.Unread, data, budget), TimeProvider.System,
+            var endpoint = LocalEndpoint.For(Path.Combine(root, options.Profile));
+            // #9121 review: connecting and the hello spend the same timeout as the requests, so a host that stalls in either is 32.
+            async Task Open(TimeSpan budget)
+            {
+                using var cut = new CancellationTokenSource(budget);
+                try
+                {
+                    channel = await LocalClient.ConnectAsync(endpoint, budget, cut.Token);
+                    connected = true;
+                    await channel.HelloAsync(cut.Token);
+                }
+                catch (OperationCanceledException) when (cut.IsCancellationRequested) { throw new TimeoutException("inbox wait: the timeout ended while connecting"); }
+            }
+            return await ExecuteAsync(args, output, error, Open, (data, budget) => channel!.CallAsync(InboxReadOps.Unread, data, budget), TimeProvider.System,
                 d => Task.Delay(d));
         }
         catch (Exception e) when (InboxReadCommand.Failure(e) || !connected && e is ArgumentException) { return Unreachable(error); }
+        finally { if (channel is not null) { await channel.DisposeAsync(); } }
     }
 
     internal static async Task<int> ExecuteAsync(IReadOnlyList<string> args, TextWriter output, TextWriter error,
-        Func<object, TimeSpan, Task<JsonElement>> unread, TimeProvider time, Func<TimeSpan, Task> delay)
+        Func<TimeSpan, Task> open, Func<object, TimeSpan, Task<JsonElement>> unread, TimeProvider time, Func<TimeSpan, Task> delay)
     {
         if (Parse(args) is not { } options) { error.WriteLine("usage: " + Usage); return InboxReadCommand.Exit.Usage; }
         var until = time.GetUtcNow() + options.Timeout;
+        try { await open(options.Timeout); }
+        catch (Exception e) when (InboxReadCommand.Failure(e)) { return time.GetUtcNow() >= until ? Expired(error) : Unreachable(error); }
         while (true)
         {
             // Each request is bounded by what is left of the timeout, and a reply that comes after it is not acted on.
