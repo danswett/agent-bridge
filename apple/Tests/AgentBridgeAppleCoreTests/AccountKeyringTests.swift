@@ -108,16 +108,77 @@ private func keyring(_ records: any AccountRecords, _ device: NoiseKeyPair, _ st
     #expect(try await keyring(held, P1.device(2), store).pull() == P1.ready, "the next pass reads the key")
 }
 
-/// Answers `needs-device-approval` to one kind's gets (or puts) and passes the rest through.
+/// Answers `error` (`needs-device-approval` by default) to one kind's gets (or puts) and passes the rest through.
 private struct ApprovalOnly: AccountRecords {
-    let inner: MemoryRecords, kind: String, puts: Bool
-    init(_ inner: MemoryRecords, kind: String, puts: Bool = false) { (self.inner, self.kind, self.puts) = (inner, kind, puts) }
+    let inner: MemoryRecords, kind: String, puts: Bool, error: String
+    init(_ inner: MemoryRecords, kind: String, puts: Bool = false, error: String = "needs-device-approval") {
+        (self.inner, self.kind, self.puts, self.error) = (inner, kind, puts, error)
+    }
 
     func recordGet(kind: String, id: String) async -> AccountRecordResult {
-        kind == self.kind && !puts ? AccountRecordResult(error: "needs-device-approval", version: 0, body: nil) : await inner.recordGet(kind: kind, id: id)
+        kind == self.kind && !puts ? AccountRecordResult(error: error, version: 0, body: nil) : await inner.recordGet(kind: kind, id: id)
     }
 
     func recordPut(kind: String, id: String, expectedVersion: Int64, body: Data) async -> AccountRecordResult {
-        kind == self.kind && puts ? AccountRecordResult(error: "needs-device-approval", version: 0, body: nil) : await inner.recordPut(kind: kind, id: id, expectedVersion: expectedVersion, body: body)
+        kind == self.kind && puts ? AccountRecordResult(error: error, version: 0, body: nil) : await inner.recordPut(kind: kind, id: id, expectedVersion: expectedVersion, body: body)
     }
+}
+
+/// A creator's own wrap is how it gets the key back: refused, the pull throws, and the key is still kept.
+@Test func aCreatorWhoseOwnWrapIsRefusedThrowsYetKeepsItsKeyForTheNextPass() async throws {
+    let records = MemoryRecords(), device = NoiseKeyPair(), store = MemoryAccountKeyStore()
+    var failed = false
+    do {
+        _ = try await keyring(PutRefused(records, kind: "keywrap"), device, store).pull()
+    } catch {
+        failed = true
+    }
+    #expect(failed, "a key the relay cannot give back is not reported ready")
+    #expect(await records.body("manifest/p1") != nil)
+    #expect(await store.values[AccountKeyP1.storeName(P1.account)]?.count == 48)
+    #expect(await records.body("keywrap/\(device.deviceID)") == nil)
+    #expect(try await keyring(records, device, store).pull() != .waiting)
+    #expect(await records.body("keywrap/\(device.deviceID)")?.count == AccountKey.wrapSize, "the next pass writes the missing wrap")
+}
+
+/// Only an absent keywrap is a wait: a known device whose wrap read is refused reports the refusal.
+@Test func aKnownDeviceWhoseKeywrapReadIsRefusedIsUnavailableNotWaiting() async throws {
+    let records = ApprovalOnly(P1.records(served: true), kind: "keywrap", error: "unavailable")
+    #expect(try await keyring(records, P1.device(2)).pull() == .unavailable("unavailable"))
+}
+
+/// A creator that cannot keep its key throws, and the next pass unwraps it from its own wrap.
+@Test func aCreatorThatCannotKeepItsKeyThrowsAndTheNextPassUnwrapsIt() async throws {
+    let records = MemoryRecords(), device = NoiseKeyPair(), store = MemoryAccountKeyStore()
+    var failed = false
+    do {
+        _ = try await AccountKeyring(records: records, device: device, account: P1.account, store: FullStore()).pull()
+    } catch {
+        failed = true
+    }
+    #expect(failed)
+    #expect(try await keyring(records, device, store).pull() != .waiting)
+    #expect(await store.values[AccountKeyP1.storeName(P1.account)]?.count == 48)
+}
+
+/// Refuses one kind's puts as `unavailable` and passes the rest through.
+private struct PutRefused: AccountRecords {
+    let inner: MemoryRecords, kind: String
+    init(_ inner: MemoryRecords, kind: String) { (self.inner, self.kind) = (inner, kind) }
+
+    func recordGet(kind: String, id: String) async -> AccountRecordResult {
+        await inner.recordGet(kind: kind, id: id)
+    }
+
+    func recordPut(kind: String, id: String, expectedVersion: Int64, body: Data) async -> AccountRecordResult {
+        kind == self.kind ? AccountRecordResult(error: "unavailable", version: 0, body: nil) : await inner.recordPut(kind: kind, id: id, expectedVersion: expectedVersion, body: body)
+    }
+}
+
+/// A key store that keeps nothing: every put throws.
+private actor FullStore: AccountKeyStore {
+    struct Full: Error {}
+    func get(_: String) -> Data? { nil }
+    func put(_: Data, name _: String) throws { throw Full() }
+    func delete(_: String) {}
 }
