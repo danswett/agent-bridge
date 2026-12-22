@@ -1293,7 +1293,7 @@ jobs:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
       # A guard that failed still lets the rest of the shard run.
       - name: dotnet test, with coverage and per-test times
-        if: (success() || steps.first-classes.outcome == 'failure') && env.DOTNET_TARGET != '' && matrix.os == 'ubuntu-latest'
+        if: (success() || (!cancelled() && steps.first-classes.outcome == 'failure')) && env.DOTNET_TARGET != '' && matrix.os == 'ubuntu-latest'
         shell: pwsh
         run: |
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-test-shards --target "$env:DOTNET_TARGET" --shard "$env:PRODUCT_SHARD" --of 4 --filter "$env:TEST_FILTER"
@@ -1304,7 +1304,7 @@ jobs:
           TEST_FILTER: ${{ steps.first-classes.outputs.test-filter || env.TEST_FILTER }}
           AB_KNOWN_FLAKES: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.known-flakes || '' }}
       - name: Windows product tests retry only failed cases once
-        if: (success() || steps.first-classes.outcome == 'failure') && env.DOTNET_TARGET != '' && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm')
+        if: (success() || (!cancelled() && steps.first-classes.outcome == 'failure')) && env.DOTNET_TARGET != '' && (matrix.os == 'windows-latest' || matrix.os == 'windows-11-arm')
         shell: pwsh
         run: |
           if ($env:PRODUCT_OS -ne 'windows-11-arm') {
