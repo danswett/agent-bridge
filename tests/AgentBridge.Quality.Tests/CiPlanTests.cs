@@ -5,8 +5,8 @@ public class CiPlanTests
     // ci.yml's wiring to the plan as the repository has it, cut down to two gated jobs.
     const string Wired = """
         concurrency:
-          group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.run_id) }}
-          cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+          group: ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.ref == 'refs/heads/main' && github.event_name == 'push' && github.run_attempt == '1' && (vars.AB_CI_MAIN_LANES == '2' && ((endsWith(github.run_number, '1') || endsWith(github.run_number, '3') || endsWith(github.run_number, '5') || endsWith(github.run_number, '7') || endsWith(github.run_number, '9')) && 'main-b' || 'main-a') || vars.AB_CI_MAIN_LANES == '3' && ((endsWith(github.run_number, '0') || endsWith(github.run_number, '1') || endsWith(github.run_number, '2') || endsWith(github.run_number, '3')) && 'main-a' || (endsWith(github.run_number, '4') || endsWith(github.run_number, '5') || endsWith(github.run_number, '6')) && 'main-b' || 'main-c')) || github.run_id) }}
+          cancel-in-progress: ${{ github.event_name == 'pull_request' && (vars.AB_CI_PR_RERUN_WAITS != 'true' || github.run_attempt == '1') }}
         jobs:
           plan:
             outputs:
@@ -66,8 +66,8 @@ public class CiPlanTests
     [InlineData("|| github.run_id)", "|| 'ci-main')", false)]
     [InlineData("|| github.run_id)", "|| github.sha)", false)]
     [InlineData("format('{0}-{1}', github.workflow,", "github.event_name == 'push' && 'ci-main' || format('{0}-{1}', github.workflow,", false)]
-    [InlineData("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", "cancel-in-progress: true", false)]
-    [InlineData("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", "cancel-in-progress: false", false)]
+    [InlineData("cancel-in-progress: ${{ github.event_name == 'pull_request' && (vars.AB_CI_PR_RERUN_WAITS != 'true' || github.run_attempt == '1') }}", "cancel-in-progress: true", false)]
+    [InlineData("cancel-in-progress: ${{ github.event_name == 'pull_request' && (vars.AB_CI_PR_RERUN_WAITS != 'true' || github.run_attempt == '1') }}", "cancel-in-progress: false", false)]
     [InlineData("concurrency:", "x-concurrency:", false)]
     [InlineData("format('{0}-{1}', github.workflow,", "format('{0}-{1}',   github.workflow,", true)]
     public void Ci_concurrency_gives_every_main_push_its_own_run_and_never_cancels_it(string from, string to, bool fine)
@@ -75,8 +75,8 @@ public class CiPlanTests
         Assert.Contains(from, Wired, StringComparison.Ordinal);
         var problems = Check(Wired.Replace(from, to, StringComparison.Ordinal));
         string[] expected = fine ? [] : [
-            "ci.yml's concurrency isn't group ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.run_id) }}"
-            + " with cancel-in-progress ${{ github.event_name == 'pull_request' }}"];
+            "ci.yml's concurrency isn't group ${{ format('{0}-{1}', github.workflow, github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.critical-release || inputs.release == 'dev' || inputs.release == 'train') && 'release' || github.ref == 'refs/heads/main' && github.event_name == 'push' && github.run_attempt == '1' && (vars.AB_CI_MAIN_LANES == '2' && ((endsWith(github.run_number, '1') || endsWith(github.run_number, '3') || endsWith(github.run_number, '5') || endsWith(github.run_number, '7') || endsWith(github.run_number, '9')) && 'main-b' || 'main-a') || vars.AB_CI_MAIN_LANES == '3' && ((endsWith(github.run_number, '0') || endsWith(github.run_number, '1') || endsWith(github.run_number, '2') || endsWith(github.run_number, '3')) && 'main-a' || (endsWith(github.run_number, '4') || endsWith(github.run_number, '5') || endsWith(github.run_number, '6')) && 'main-b' || 'main-c')) || github.run_id) }}"
+            + " with cancel-in-progress ${{ github.event_name == 'pull_request' && (vars.AB_CI_PR_RERUN_WAITS != 'true' || github.run_attempt == '1') }}"];
 
         Assert.Equal(expected, problems);
     }
@@ -353,7 +353,7 @@ public class CiPlanTests
     const string Queued = Wired + "\n  publish:\n    needs: [publish-gate, sign]\n    if: " + PublishAfterSignIfLine + "\n" + PublishQueued + "\n";
     const string QueueProblem = "ci.yml publish's concurrency isn't exactly group publish-prerelease, cancel-in-progress false and queue max, so publishes could run at once or a re-run's could replace a newer run's waiting one";
     const string HaIf = "if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.ha-integration == 'true'";
-    const string RootCancel = "cancel-in-progress: ${{ github.event_name == 'pull_request' }}";
+    const string RootCancel = "cancel-in-progress: ${{ github.event_name == 'pull_request' && (vars.AB_CI_PR_RERUN_WAITS != 'true' || github.run_attempt == '1') }}";
 
     // By default the next publish to arrive replaces the one waiting, so a re-run of an old run
     // could leave a newer run's app unpublished (#938's review): publish keeps every waiting one.
@@ -550,6 +550,36 @@ public class CiPlanTests
         Assert.True((exit == 0) == (error.Length == 0), log);
         if (error.Length > 0) Assert.Contains("::error title=quality-gate::" + error, log, StringComparison.Ordinal);
         Assert.Contains(jobs.Split(';')[0].Replace("=", ": ", StringComparison.Ordinal), log, StringComparison.Ordinal);
+    }
+
+    // SRE read of #8456: on a main push with static lists (POOL_ADVISORY) runner-pool only decides borrowing, so its failure
+    // is a warning, not a gate failure; a cancelled pool job, or any failure elsewhere, still fails the gate.
+    [Theory]
+    [Trait("Category", "Process")]
+    [InlineData("true", "plan=success;runner-pool=failure;product=success;product-complete=success;light-node=success", "")]
+    [InlineData("true", "plan=success;runner-pool=failure;product=failure;product-complete=success;light-node=success", "failed or cancelled: product")]
+    [InlineData("true", "plan=success;runner-pool=cancelled;product=success;product-complete=success;light-node=success", "failed or cancelled: runner-pool")]
+    [InlineData("", "plan=success;runner-pool=failure;product=success;product-complete=success;light-node=success", "failed or cancelled: runner-pool")]
+    public void A_failed_borrow_check_on_a_static_main_push_only_warns(string advisory, string jobs, string error)
+    {
+        var (exit, log, _) = RunGateStep("Every job the plan selected passed, and none failed", GateNeeds(jobs, Planned),
+            env: new() { ["POOL_ADVISORY"] = advisory });
+
+        Assert.True((exit == 0) == (error.Length == 0), log);
+        if (error.Length > 0) Assert.Contains("::error title=quality-gate::" + error, log, StringComparison.Ordinal);
+        Assert.Equal(advisory == "true" && jobs.Contains("runner-pool=failure", StringComparison.Ordinal),
+            log.Contains("::warning title=quality-gate::runner-pool failed on a main push with static lists", StringComparison.Ordinal));
+        Assert.Contains("runner-pool: " + (jobs.Contains("runner-pool=failure", StringComparison.Ordinal) ? "failure" : "cancelled"), log, StringComparison.Ordinal);
+    }
+
+    // The gate's POOL_ADVISORY is exactly the case in which product runs after a failed runner-pool.
+    [Fact]
+    public void The_gate_treats_the_pool_as_advisory_exactly_where_product_runs_after_its_failure()
+    {
+        const string Case = "github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != ''";
+        var ci = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"));
+        Assert.Contains("needs.runner-pool.result == 'failure' && " + Case + ")", ci, StringComparison.Ordinal);
+        Assert.Contains("POOL_ADVISORY: ${{ " + Case + " && 'true' || '' }}", ci, StringComparison.Ordinal);
     }
 
     [Theory]
