@@ -102,7 +102,7 @@ export function signUpdateNow({ release, accept = null, unchecked = false, reque
 // key, read }], where read() is that link's kept launch.options (asked again on that link only
 // when it may be out of date), never a channel opened to look. Out: [{ hostId, machineName, key,
 // resumable }] newest first, and [{ hostId, machineName, failed: true }] for one whose read failed
-// or did not answer within deadlineMs; one with nothing to hand on is left out.
+// or did not answer within deadlineMs; one with nothing to hand on is left out (onUpdate is told it, empty).
 // Lookups under way: the connection doesn't rest under one (main.js busy), or Launch would show a
 // list cut short that nothing asks again for.
 export const SOURCES_DEADLINE_MS = 15000;
@@ -127,21 +127,24 @@ async function collectEach({ sources, deadlineMs = SOURCES_DEADLINE_MS, onUpdate
     const late = new Promise((_, reject) => { timer = setTimeout(() => { source.abort?.(); reject(new Error('it did not answer')); }, deadlineMs); });
     try {
       const options = await Promise.race([Promise.resolve().then(read), late]);
-      if (options.resumable.length === 0) { return null; }
+      // One with nothing to hand on is told at once (empty), so its old sessions go then, but left out of the end (Copilot review, #8868).
       return { hostId, machineName: source.machineName, key: source.key, resumable: [...options.resumable].sort(newest) };
     } catch {
       return { hostId, machineName: source.machineName, failed: true };
     } finally { clearTimeout(timer); }
   }).map((p, i) => p.then((entry) => { settled[i] = entry; done.add(i); publish(); return entry; })));
-  return out.filter(Boolean);
+  return out.filter((m) => m.failed || m.resumable.length > 0);
 }
 
 // Which source each of the account's other machines is read through (presence entries, skip: this device and the target): a link
 // that is open and hands sessions on, through read(hostId), its kept answer; one with no link (host-session.js links only those shown)
 // through unlinked(hostId, name), a short channel. One whose link is not open yet is named as not answering (it may hold sessions), never
 // left out unsaid; an open link with no key or no TRANSFER.serve is asked over a short channel too, under the same deadline (Eng R7b).
-export function transferSourcesOf({ presence, skip, linkOf, nameOf, read, unlinked }) {
-  return presence.flatMap((d) => {
+// shown: the ids of the links this page still keeps for machines it shows, which a restart may have taken out of presence for now: each
+// is a source too, so one that cannot answer is named and keeps a session picked on it (Copilot review, #8868).
+export function transferSourcesOf({ presence, shown = [], skip, linkOf, nameOf, read, unlinked }) {
+  const absent = shown.filter((id) => !presence.some((d) => d.id === id)).map((id) => ({ kind: 'host', id, name: null }));
+  return [...presence, ...absent].flatMap((d) => {
     if (d.kind !== 'host' || skip.includes(d.id)) { return []; }
     const link = linkOf(d.id);
     if (!link) { return [unlinked(d.id, d.name || 'another machine')]; }

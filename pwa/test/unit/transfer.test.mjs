@@ -126,6 +126,30 @@ test("a cached machine's sessions show before a silent machine's deadline, and t
   assert.deepEqual(updates.at(-1), [[['silent', true], ['studio', false]], []]);
 });
 
+// Copilot review (#8868): a machine that now hands nothing on is told at once, so its old sessions go then, not at a silent one's deadline.
+test("a machine with nothing to hand on is told at once, empty, and left out of the end", async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const updates = [];
+  const asking = collectRemote({ sources: [remoteSource('silent', 'Silent', () => new Promise(() => {})), remoteSource('empty', 'Empty', async () => ({ resumable: [] }))],
+    deadlineMs: 15000, onUpdate: (list, pending) => updates.push([list.map((m) => [m.hostId, m.failed === true, m.resumable?.length ?? null]), pending]) });
+  await new Promise((r) => { setImmediate(r); });
+  assert.deepEqual(updates, [[[['empty', false, 0]], ['silent']]]);
+  t.mock.timers.tick(15000);
+  assert.deepEqual((await asking).map((m) => [m.hostId, m.failed === true]), [['silent', true]]);
+});
+
+// Copilot review (#8868): a shown machine a restart took out of presence still has its link kept: it is a source, named when it cannot answer.
+test('a shown link out of presence for now is still a source, and named when it cannot answer', async () => {
+  const sources = transferSourcesOf({
+    presence: [{ kind: 'host', id: 'den', name: 'den name' }], shown: ['den', 'laptop', 'me'], skip: ['me', 'target'],
+    linkOf: (id) => (id === 'laptop' ? { phase: 'connecting', channel: null, capabilities: [] } : { phase: 'open', channel: { hs: { remoteStatic: new Uint8Array(65) } }, capabilities: [TRANSFER.serve] }),
+    nameOf: (id) => (id === 'laptop' ? 'Laptop' : null), read: async () => ({ resumable: [] }), unlinked: () => null,
+  });
+  assert.deepEqual(sources.map((s) => [s.hostId, s.machineName]), [['den', 'den name'], ['laptop', 'Laptop']]);
+  const out = await collectRemote({ sources });
+  assert.deepEqual(out.map((m) => [m.hostId, m.failed === true]), [['laptop', true]]);
+});
+
 test('a machine this page has no link to is asked over a short channel, its key and name from that channel', async () => {
   const closed = [];
   const connection = { openChannel: async (id) => ({ id, hs: { remoteStatic: new Uint8Array(65).fill(7) }, close: () => closed.push(id) }) };

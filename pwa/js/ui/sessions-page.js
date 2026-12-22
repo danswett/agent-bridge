@@ -1130,7 +1130,7 @@ export class SessionsPage {
     const { hosts, launchOptions: cache } = this;
     const keptOf = (id) => { const c = cache.get(id); return c?.options && !c.error ? c.options : Promise.reject(new Error(c?.error ?? 'not asked yet')); };
     return transferSourcesOf({
-      presence: (this.connection.presence ?? []).filter((d) => !only || d.id === only), skip: [this.me, targetId], linkOf: (id) => hosts.link(id), nameOf: (id) => hosts.nameOf(id),
+      presence: (this.connection.presence ?? []).filter((d) => !only || d.id === only), shown: hosts.links().map((l) => l.id).filter((id) => !only || id === only), skip: [this.me, targetId], linkOf: (id) => hosts.link(id), nameOf: (id) => hosts.nameOf(id),
       read: (id) => (kept ? keptOf(id) : cache.current(id) ? cache.get(id).options : cache.ask(id, () => this.#askMachine(id))),
       unlinked: kept ? () => null : unlinked,
     }).filter(Boolean);
