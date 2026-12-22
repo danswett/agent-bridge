@@ -83,7 +83,7 @@ public sealed record AgentPolicy
         {
             switch (p.Name)
             {
-                case "enabled": policy = policy with { Enabled = Bool(p.Value, "agents.enabled", problems) }; break;
+                case "enabled": policy = policy with { Enabled = Switch(p.Value, "agents.enabled", problems) }; break;
                 case "restrictions": policy = policy with { Restrictions = Choice(p.Value, "agents.restrictions", ["off", "on"], "on", problems) == "on" }; break;
                 case "fleetRoleLaunch":
                     policy = policy with { FleetRoleLaunch = FleetRoleLaunchPolicy.Read(p.Value, problems) };
@@ -125,7 +125,7 @@ public sealed record AgentPolicy
                     if (!Object(p.Value, "agents.launch", problems, out var launch)) { return Denied(problems); }
                     foreach (var l in launch.EnumerateObject())
                     {
-                        if (l.Name == "enabled") { policy = policy with { LaunchEnabled = Bool(l.Value, "agents.launch.enabled", problems) }; }
+                        if (l.Name == "enabled") { policy = policy with { LaunchEnabled = Switch(l.Value, "agents.launch.enabled", problems) }; }
                         else { Unknown($"agents.launch.{l.Name}", problems); }
                     }
                     break;
@@ -178,7 +178,13 @@ public sealed record AgentPolicy
                                     if (ids is null || !ids.All(FleetSessionId.IsCanonical)) { return Denied(problems, "agents.inbound.exclude.sessions holds session ids only (lowercase UUIDs, 8-4-4-4-12)"); }
                                     policy = policy with { ExcludedSessions = ids };
                                 }
-                                else if (e.Name == "workspaces") { policy = policy with { ExcludedWorkspaces = Strings(e.Value, "agents.inbound.exclude.workspaces", problems, keep: int.MaxValue) ?? [] }; }
+                                else if (e.Name == "workspaces")
+                                {
+                                    // An exclusion that cannot be read fails closed, like sessions: an empty list would admit what it meant to keep out.
+                                    var names = Strings(e.Value, "agents.inbound.exclude.workspaces", problems, keep: int.MaxValue);
+                                    if (names is null) { return Denied(problems); }
+                                    policy = policy with { ExcludedWorkspaces = names };
+                                }
                                 else { Unknown($"agents.inbound.exclude.{e.Name}", problems); }
                             }
                         }
@@ -311,9 +317,16 @@ public sealed record AgentPolicy
     static (AgentPolicy, IReadOnlyList<string>) Denied(List<string> problems, string? why = null)
     {
         if (why is not null) { problems.Add(why); }
-        problems.Add("agents: the agents policy is off until this is fixed; agent.send and non-fleet Home Assistant launches carry on; HA fleet launches require readable policy");
+        problems.Add(DeniedProblem);
         return (Off, problems);
     }
+
+    const string DeniedProblem = "agents: the agents policy is off until this is fixed; agent.send and non-fleet Home Assistant launches carry on; HA fleet launches require readable policy";
+    const string LaunchRefused = "; agent launch is refused";
+
+    // #9067: a problem that turns the agents policy off or refuses agent launch, so it still refuses with restrictions off. The rest
+    // (an unknown key, a value read the narrower way) is said in config show but no longer refuses a launch while restrictions are off.
+    public static bool Fatal(string problem) => problem == DeniedProblem || problem.EndsWith(LaunchRefused, StringComparison.Ordinal);
 
     static bool Object(JsonElement v, string path, List<string> problems, out JsonElement obj)
     {
@@ -330,6 +343,16 @@ public sealed record AgentPolicy
         if (v.ValueKind == JsonValueKind.True) { return true; }
         if (v.ValueKind != JsonValueKind.False && v.ValueKind != JsonValueKind.Null) { problems.Add($"{path} is not true or false, so it is false"); }
         return false;
+    }
+
+    // #9075: a malformed agents.enabled or agents.launch.enabled is a settings problem that refuses launch, not a silent kill switch;
+    // an explicit false stays the kill switch.
+    static bool Switch(JsonElement v, string path, List<string> problems)
+    {
+        var before = problems.Count;
+        var on = Bool(v, path, problems);
+        if (problems.Count > before) { problems[^1] += LaunchRefused; }
+        return on;
     }
 
     static string Choice(JsonElement v, string path, string[] allowed, string fallback, List<string> problems)
