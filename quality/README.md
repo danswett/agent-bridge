@@ -838,7 +838,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    an owner or Chief call, may dispatch `critical-release` with a reason. A `release=dev` or `release=train` dispatch
    of `ci.yml` on main is the release dispatch (validation-rings design §3.10): before any build, the plan job's
    guard refuses it unless that commit's `ci.yml` push run and its `Full <sha>` run (not skipped or cancelled) are
-   green, the latest finished daily `schedule` run isn't red (one red only on the waived win-arm64 legs, #2454, isn't), and the commit isn't already the latest release; `dev`
+   green, the newest finished daily ring isn't red (one red only on the waived win-arm64 legs, #2454, isn't; the daily ring is the newest completed `schedule` run or `Ring <sha>` dispatch on main, red or green, and one over 36 hours old means wait), and the commit isn't already the latest release; `dev`
    is also refused once 4 `dev` or `critical` releases are running, succeeded or published (a red run whose `publish`
    job succeeded) in the last 24 hours (`critical` counts but is never refused; `train` doesn't count). Under the
    publish lock, `publish` checks again: main's head must be the commit or one whose R0 and R1 passed, and the commit
@@ -854,6 +854,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    `queue` yet: workflow-lint.yml allows only its exact publish/evaluate locations (#951, #1922). CodeQL,
    perf and the relay
    workflow run apart and don't hold a release.
+   A **Ring** is a dispatch of main with `release=none` (titled `Ring <sha>`): the whole ring, which never publishes
+   and stands in for the daily `schedule` run. The CI lane dispatches one when the 04:17 PT cron is late or the newest
+   daily ring is over 36 hours old (owner P0, Dec 22).
 8. **Keeping the selector honest:** a whole-ring run (ring 2, every gated job) also says in its
    summary which jobs ring 1 chose for the same change. For every ring-2
    failure, a nightly job asks whether ring 1's selection for that PR would have included
@@ -2257,6 +2260,10 @@ head and its `merge-rule-generation` checkpoint, read again in one query just be
 generation the snapshot judged (`repository.main`) and still posted by the `status_poster` (another writer's
 checkpoint under that name merges nothing and is named in the summary). Its runs share one group (`merge-step`), so
 its merges never race each other. Anything else merges nothing until the next Merge rule run or sweep; an unreadable main fails the step.
+`agent-bridge-quality landing-plan` (docs/design/landing-train.md, slice T2) prints the batch a landing train would take:
+the merge step's candidates, judged through the merge step's own snapshot and `arm-check`, oldest first, up to `--max`
+(8), all read on one main commit and generation. It only reads: it never disarms, merges, comments or writes a ref, and no
+workflow runs it yet (`LandingPlanTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is

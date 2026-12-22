@@ -9,6 +9,8 @@ public sealed class DeferredPass
     readonly object gate = new();
     bool queued, running, again;
 
+    public bool Pending { get { lock (gate) { return queued || running; } } }
+
     public void Request(Action<Action> post, Action work)
     {
         lock (gate)
