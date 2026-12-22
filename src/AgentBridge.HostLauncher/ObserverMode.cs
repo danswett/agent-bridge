@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using AgentBridge.App.Core;
 using AgentBridge.Host.Core.Processes;
+using AgentBridge.Local;
 using AgentBridge.Transport;
 
 namespace AgentBridge.HostLauncher;
@@ -9,13 +10,16 @@ namespace AgentBridge.HostLauncher;
 // watchdog and root observer modes. --update-watchdog-v1 keeps the observer running (UpdateWatchdog: started again at
 // once when it ends, its readiness published while it runs); --update-observer-v1 takes the per-user singleton
 // (UpdateObserver.Take), or leaves at once when another holds it, then runs UpdateObserverLoop with this machine's
-// adapters. Each takes only --profile; the installation is the one this image belongs to, never an argument. No caller
-// yet: what starts the watchdog comes with the switch's trigger.
+// adapters. Each takes only --profile; the installation is the one this image belongs to, never an argument.
+// --update-switch-v1 is the switch's trigger (N5b): it prepares a slot from a package checked against its SHA-256, then
+// asks for one host-only switch to it (SwitchRequester, which starts the watchdog when none is ready). The app is left
+// running.
 internal static class ObserverMode
 {
-    internal const string Watchdog = "--update-watchdog-v1", Observer = "--update-observer-v1", Commit = "--update-commit-v1";
+    internal const string Watchdog = "--update-watchdog-v1", Observer = "--update-observer-v1", Commit = "--update-commit-v1",
+        Switch = "--update-switch-v1";
 
-    internal static bool Requested(string[] args) => args is [Watchdog or Observer or Commit, ..];
+    internal static bool Requested(string[] args) => args is [Watchdog or Observer or Commit or Switch, ..];
 
     // The installation and profile, or null: exactly [mode, --profile, name] with a name the host accepts, from the
     // installation's root image only (beside Update.exe): never a slot's or legacy current's, whose processes a switch or
@@ -37,6 +41,37 @@ internal static class ObserverMode
         args is [Commit, "--profile", var profile, "--ask", var encoded] && Parse([Observer, "--profile", profile], imageFolder) is { } where
             && CommitHelper.Decode(encoded) is { } ask ? (where.Root, where.Profile, ask) : null;
 
+    // The trigger's arguments: [--update-switch-v1, --profile, name, --package, full path, --version, release, --sha256, hex],
+    // from the root image only.
+    internal static (string Root, string Profile, string Package, string Version, PackageDigest Digest)? ParseSwitch(string[] args, string imageFolder) =>
+        args is [Switch, "--profile", var profile, "--package", var package, "--version", var version, "--sha256", var hex]
+            && Path.IsPathFullyQualified(package) && UpdateVersions.Identity(version) is not null
+            && hex.Length == 64 && hex.All(Uri.IsHexDigit)
+            && Parse([Observer, "--profile", profile], imageFolder) is { } where
+            ? (where.Root, where.Profile, package, version, new(PackageDigest.Sha256, hex)) : null;
+
+    // The trigger: the slot staged, then the switch asked for; 0 once the pointer moved (the observer completes the switch
+    // from there), 1 when either refused or failed, each said in the profile's log.
+    internal static async Task<int> SwitchAsync(Func<SlotPointer.Target> stage, Func<SlotPointer.Target, Task<string?>> request, Action<string> log)
+    {
+        SlotPointer.Target next;
+        try { next = stage(); }
+        catch (Exception e) when (Operational(e))
+        {
+            log($"update switch: no slot prepared: {e.GetType().Name}: {e.Message}");
+            return 1;
+        }
+        string? refused;
+        try { refused = await request(next).ConfigureAwait(false); }
+        catch (Exception e) when (Operational(e)) { refused = $"{e.GetType().Name}: {e.Message}"; }
+        log(refused is null ? $"update switch: {next.Slot.Version} published" : $"update switch: {next.Slot.Version} not published: {refused}");
+        return refused is null ? 0 : 1;
+    }
+
+    // The trigger is its own process: whatever a package or the request throws is said and is a failure, never an unlogged
+    // crash (a manifest missing a member throws KeyNotFoundException, say).
+    static bool Operational(Exception e) => e is not OutOfMemoryException;
+
     // The update's own processes on the root image, by pid and exact start: this observer, and the watchdog its readiness
     // names. Readiness that cannot be read names none (the process then counts as a root alias, and recovery waits).
     internal static Func<int, long, bool> ControlOf(UpdateObserver.Identity self, Func<UpdateObserver.Readiness?> readiness) => (pid, started) =>
@@ -50,6 +85,14 @@ internal static class ObserverMode
 
     internal static async Task<int> RunAsync(string[] args)
     {
+        if (args is [Switch, ..])
+        {
+            if (ParseSwitch(args, AppContext.BaseDirectory) is not { } trigger) { Console.Error.WriteLine("update-mode-arguments-refused"); return 2; }
+            return await SwitchAsync(
+                () => new SlotMigration(trigger.Root, CoordinatorHandoff.RuntimeTarget).Stage(trigger.Package, trigger.Version, trigger.Digest, TimeSpan.FromSeconds(5)),
+                next => new SwitchRequester(trigger.Root, trigger.Profile, SwitchRequester.Launch).RequestAsync(next),
+                LauncherLog.For(Path.Combine(ProfileFolders.DefaultRoot, trigger.Profile)));
+        }
         if (args is [Commit, ..])
         {
             if (ParseCommit(args, AppContext.BaseDirectory) is not { } commit) { Console.Error.WriteLine("update-mode-arguments-refused"); return 2; }
