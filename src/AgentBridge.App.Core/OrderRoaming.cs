@@ -295,11 +295,22 @@ public sealed class OrderRoaming
     }
 
     // Follows the app's relay link: connected to an account, reconnecting, or signed out.
-    public void Follow(RelayFleetLink link, P256KeyPair key)
+    public void Follow(RelayFleetLink link, P256KeyPair key) =>
+        Follow<RelayClient>(() => link.State, () => link.Connection is { } c ? (c.Relay, c.AccountId) : (null, null), relay => new RelayAccountRecords(() => relay),
+            () => IdentityOf(link.DeviceId, key), h => link.Changed += h);
+
+    // connection: the link's relay and account, read together; records: the account records bound to one relay.
+    internal void Follow<T>(Func<FleetState> state, Func<(T? Relay, string? Account)> connection, Func<T?, IAccountRecords> records,
+        Func<AccountKeyringIdentity?> identity, Action<Action> changed) where T : class
     {
-        // Each connection's records stay bound to it, so a cycle still in flight after a switch never reaches the next account.
-        void Update() => Saw(link.State, link.Relay, link.AccountId, () => { var relay = link.Relay; return (new RelayAccountRecords(() => relay), IdentityOf(link.DeviceId, key)); });
-        link.Changed += () => post(Update);
+        // One read of the link: the relay compared, the account taken and the records' relay are the same connection's, and
+        // each connection's records stay bound to it, so a cycle still in flight after a switch never reaches the next account.
+        void Update()
+        {
+            var (relay, account) = connection();
+            Saw(state(), relay, account, () => (records(relay), identity()));
+        }
+        changed(() => post(Update));
         post(Update);
     }
 
