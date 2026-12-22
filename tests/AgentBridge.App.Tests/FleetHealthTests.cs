@@ -122,8 +122,9 @@ public sealed class FleetHealthTests
             return DemoHost.DemoLoad() with { Cpu = new(70, 16) };
         });
         other.Start();
+        // The capability refresh posts on its own every 10 s: past that, one held among the answer and the update took the count past 1 (#7731).
         var ui = new HoldingDispatcher();
-        await using var host = other.Connect(ui);
+        await using var host = other.Connect(ui, refresh: TimeSpan.FromHours(1));
         await Wait.UntilAsync(() => host.Sessions.Complete, "the snapshot");
         var watch = new FleetLoadWatch(host);
         await Wait.UntilAsync(() => watch.Load?.Cpu?.Percent == 38, "the subscribe's record");
