@@ -48,7 +48,7 @@ sealed class CiClusterFixture
         if (args[1] == "graphql")
             return Graphs[args.Any(a => a.Contains("node(id", StringComparison.Ordinal)) ? $"ctx:{Var("id")}:{Var("after")}" : Var("after")];
         if (Rest.TryGetValue(args[1], out var answer)) return answer;
-        if (args.Contains("--paginate")) return ""; // no open ci-cluster issue, no marked comment
+        if (args[1].Contains("&page=", StringComparison.Ordinal)) return "0\n"; // no open ci-cluster issue, no marked comment
         return args[1].Contains("/compare/", StringComparison.Ordinal) ? "ahead\n" : throw new InvalidOperationException($"no answer for {args[1]}");
     }
 

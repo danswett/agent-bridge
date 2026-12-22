@@ -5,14 +5,14 @@ namespace AgentBridge.Quality.Tests;
 
 public sealed class CiClusterIssueTests
 {
-    const string Issues = $"repos/{Repo}/issues?state=open&labels=ci-cluster&per_page=100";
+    const string Issues = $"repos/{Repo}/issues?state=open&labels=ci-cluster&per_page=100&page=1";
 
     static string[] Fields(IReadOnlyList<string> write, string key) =>
         [.. write.Where(a => a.StartsWith(key + "=", StringComparison.Ordinal)).Select(a => a[(key.Length + 1)..])];
 
     static string M(string test) => CiClusterIssue.Marker(test);
 
-    static string Lines(params object[] items) => string.Join('\n', items.Select(i => JsonSerializer.Serialize(i)));
+    static string Lines(params object[] items) => $"{items.Length}\n" + string.Join('\n', items.Select(i => JsonSerializer.Serialize(i)));
 
     /// <summary>Two armed PRs failing T.X, main green before them: PR-LOCAL, with PR 1's artifact giving a failure message.</summary>
     static CiClusterFixture PrLocal()
@@ -48,7 +48,7 @@ public sealed class CiClusterIssueTests
         // The same cluster again, with its issue and comments in place, writes nothing.
         var again = PrLocal();
         again.Rest[Issues] = Lines(new { number = 77, title = "CI cluster: T.X", body, labels = new[] { "ci-cluster", "pr-local" } });
-        foreach (var pr in new[] { 1, 2 }) again.Rest[$"repos/{Repo}/issues/{pr}/comments?per_page=100"] = Lines(new { id = pr * 10, body = Fields(f.Writes[1], "body").Single() });
+        foreach (var pr in new[] { 1, 2 }) again.Rest[$"repos/{Repo}/issues/{pr}/comments?per_page=100&page=1"] = Lines(new { id = pr * 10, body = Fields(f.Writes[1], "body").Single() });
         again.Run();
         Assert.Empty(again.Writes);
     }
@@ -60,7 +60,7 @@ public sealed class CiClusterIssueTests
         f.Prs(f.Failed(1, ["T.X"]), f.Failed(2, ["T.X"]));
         f.Main((900, 3, [("T.X", "Failed")]));
         f.Rest[Issues] = Lines(new { number = 5, title = "CI cluster: T.X", body = M("T.X") + "\nold", labels = new[] { "ci-cluster", "pr-local", "keep-me" } });
-        f.Rest[$"repos/{Repo}/issues/1/comments?per_page=100"] = Lines(new { id = 41, body = M("T.X") + "\nold" }, new { id = 42, body = M("T.XY") + "\nother" });
+        f.Rest[$"repos/{Repo}/issues/1/comments?per_page=100&page=1"] = Lines(new { id = 41, body = M("T.X") + "\nold" }, new { id = 42, body = M("T.XY") + "\nother" });
         f.Run();
         Assert.Equal(["api", "-X", "PATCH", $"repos/{Repo}/issues/5"], f.Writes[0].Take(4));
         Assert.Equal(["ci-cluster", "keep-me", "fixes-main"], Fields(f.Writes[0], "labels[]"));
@@ -126,11 +126,50 @@ public sealed class CiClusterIssueTests
         Assert.Empty(f.Writes);
 
         var comments = PrLocal();
-        comments.Rest[$"repos/{Repo}/issues/1/comments?per_page=100"] = "{";
+        comments.Rest[$"repos/{Repo}/issues/1/comments?per_page=100&page=1"] = "{";
         // A quiet marked issue stays open too: closing waits for a run with no warning at all.
         comments.Rest[Issues] = Lines(new { number = 8, title = "CI cluster: Old.Test", body = M("Old.Test") + "\nx", labels = new[] { "ci-cluster" } });
         Assert.Contains("::warning::ci-cluster: couldn't read PR #1's comments, so it wasn't marked", comments.Run(), StringComparison.Ordinal);
         Assert.Equal([$"repos/{Repo}/issues", $"repos/{Repo}/issues/2/comments"], comments.Writes.Select(w => w[3]));
+    }
+
+    [Fact]
+    public void Listings_page_inside_the_call_budget_and_each_pr_is_read_once()
+    {
+        var f = new CiClusterFixture();
+        f.Prs(f.Failed(1, ["T.X", "T.Y"]), f.Failed(2, ["T.X", "T.Y"]));
+        f.Main((900, 3, [("T.X", "Passed"), ("T.Y", "Passed")]));
+        // A full first page sends the read on to page 2 (which the fixture answers as empty).
+        f.Rest[Issues] = "100\n" + JsonSerializer.Serialize(new { number = 9, title = "CI cluster: Old", body = M("Old") + "\nx", labels = new[] { "ci-cluster" } });
+        f.Run();
+        var reads = f.Calls.Select(c => c[1]).ToList();
+        Assert.DoesNotContain(f.Calls, c => c.Contains("--paginate"));
+        Assert.Contains($"repos/{Repo}/issues?state=open&labels=ci-cluster&per_page=100&page=2", reads);
+        Assert.All(new[] { 1, 2 }, pr => Assert.Single(reads, r => r == $"repos/{Repo}/issues/{pr}/comments?per_page=100&page=1"));
+        Assert.Equal(4, f.Writes.Count(w => w.Any(a => a.EndsWith("/comments", StringComparison.Ordinal)))); // 2 clusters x 2 PRs, from 2 reads
+
+        var endless = new CiClusterFixture();
+        endless.Prs(endless.Failed(1, ["T.X"]), endless.Failed(2, ["T.X"]));
+        endless.Main((900, 3, [("T.X", "Passed")]));
+        for (var page = 1; page <= 11; page++) endless.Rest[$"repos/{Repo}/issues?state=open&labels=ci-cluster&per_page=100&page={page}"] = "100\n";
+        Assert.Contains("couldn't read the open ci-cluster issues", endless.Run(), StringComparison.Ordinal);
+        Assert.Empty(endless.Writes);
+        Assert.DoesNotContain(endless.Calls, c => c[1].EndsWith("&page=11", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void The_issue_body_stays_under_githubs_limit_however_long_its_cells()
+    {
+        var s = new CiClusterFixture().Session();
+        var failures = Enumerable.Range(1, 50).Select(pr =>
+        {
+            s.FirstLines[(pr, "T.X")] = new string('m', 5000);
+            return new CiClusterFailure(pr, $"h{pr}", "ubuntu-latest", 1, pr * 100, pr * 1000, CiClusterFixture.Now, new string('b', 5000));
+        }).ToList();
+        var body = CiClusterIssue.Body(new CiClusterFinding("T.X", "PR-LOCAL", failures, null, CiClusterFixture.Now), s, 3);
+        Assert.InRange(body.Length, 1, 65536);
+        Assert.Contains("| #1 | " + new string('b', 299) + "… |", body, StringComparison.Ordinal);
+        Assert.DoesNotContain(new string('m', 301), body, StringComparison.Ordinal);
     }
 
     [Fact]

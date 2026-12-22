@@ -17,10 +17,10 @@ namespace AgentBridge.Quality;
 static partial class CiClusterIssue
 {
     internal const string Prefix = "CI cluster: ", Bot = "github-actions[bot]";
-    internal const int CloseHours = 3, MaxRows = 50;
+    internal const int CloseHours = 3, MaxRows = 50, MaxPages = 10, PageSize = 100, MaxBody = 60000, MaxCell = 300;
     static readonly string[] ClassLabels = ["pr-local", "needs-triage", "fixes-main"];
-    const string IssueQuery = ".[] | select(.pull_request == null and .user.login == \"" + Bot + "\") | {number, title, body, labels: [.labels[].name]} | @json";
-    const string CommentQuery = ".[] | select(.user.login == \"" + Bot + "\" and ((.body // \"\") | startswith(\"<!-- ci-cluster:\"))) | {id, body} | @json";
+    const string IssueQuery = "select(.pull_request == null and .user.login == \"" + Bot + "\") | {number, title, body, labels: [.labels[].name]}";
+    const string CommentQuery = "select(.user.login == \"" + Bot + "\" and ((.body // \"\") | startswith(\"<!-- ci-cluster:\"))) | {id, body}";
     sealed record Issue(int Number, string Title, string? Body, string[] Labels);
     sealed record Comment(long Id, string Body);
 
@@ -31,15 +31,33 @@ static partial class CiClusterIssue
     static bool Marks(Issue i, string marker) => (i.Body ?? "").StartsWith(marker + "\n", StringComparison.Ordinal);
     static string Label(string cls) => cls switch { "PR-LOCAL" => "pr-local", "MAIN-RED" => "fixes-main", _ => "needs-triage" };
 
-    static IEnumerable<T> Lines<T>(string jq) =>
-        [.. jq.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(l => JsonSerializer.Deserialize<T>(l, JsonSerializerOptions.Web)!)];
+    /// <summary>
+    /// Every item of a listing, one page per budgeted call (no --paginate, whose extra requests the budget wouldn't see);
+    /// each page answers its size, then the selected items. Past <see cref="MaxPages"/> pages the listing counts as unread.
+    /// </summary>
+    static List<T> Paged<T>(CiClusterSession s, string path, string select)
+    {
+        var all = new List<T>();
+        for (var page = 1; page <= MaxPages; page++)
+        {
+            var lines = s.Gh("api", $"{path}&page={page}", "--jq", $"(length | tostring), (.[] | {select} | @json)")
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            var size = lines.Length == 0 ? 0 : int.Parse(lines[0], NumberStyles.None, CultureInfo.InvariantCulture);
+            all.AddRange(lines.Skip(1).Select(l => JsonSerializer.Deserialize<T>(l, JsonSerializerOptions.Web)!));
+            if (size < PageSize) return all;
+        }
+        s.Incomplete.Add($"{path} has more than {MaxPages} pages");
+        throw new InvalidDataException($"{path} has more than {MaxPages} pages");
+    }
+
+    static string Clip(string text, int max) => text.Length > max ? text[..(max - 1)] + "…" : text;
 
     /// <summary>Opens, updates or closes the issues and marks the pull requests; returns what it did (or would do), one line each.</summary>
     internal static List<string> Publish(IReadOnlyList<CiClusterFinding> clusters, CiClusterSession s, Func<IReadOnlyList<string>, string> gh, int hours, bool dry)
     {
         var done = new List<string>();
         List<Issue> open;
-        try { open = [.. Lines<Issue>(s.Gh("api", $"repos/{s.Repository}/issues?state=open&labels=ci-cluster&per_page=100", "--paginate", "--jq", IssueQuery))]; }
+        try { open = Paged<Issue>(s, $"repos/{s.Repository}/issues?state=open&labels=ci-cluster&per_page={PageSize}", IssueQuery); }
         catch (Exception e) when (CiClusterPrs.IsReadFailure(e))
         {
             s.Warnings.Add($"couldn't read the open ci-cluster issues, so none was opened, updated or closed ({e.Message}).");
@@ -52,6 +70,9 @@ static partial class CiClusterIssue
             catch (Exception e) when (CiClusterPrs.IsReadFailure(e)) { s.Warnings.Add($"couldn't {what} ({e.Message})."); return null; }
         }
         static string[] Fields(string body, IEnumerable<string> labels) => ["-f", $"body={body}", .. labels.SelectMany(l => new[] { "-f", $"labels[]={l}" })];
+
+        // Each PR's marked comments are read once per invocation, a failed read included, so many clusters on one PR cost one read.
+        var history = new Dictionary<int, List<Comment>?>();
 
         foreach (var c in clusters)
         {
@@ -77,9 +98,14 @@ static partial class CiClusterIssue
             var marker = Marker(c.Test);
             var body = $"{marker}\nCI cluster: **{CiClusterTrx.Cell(c.Test)}** is failing on this and other auto-merge-armed pull requests ({c.Class}); "
                 + (number > 0 ? $"see #{number}." : "see its CI cluster issue.");
-            Comment? mine;
-            try { mine = Lines<Comment>(s.Gh("api", $"repos/{s.Repository}/issues/{pr}/comments?per_page=100", "--paginate", "--jq", CommentQuery)).FirstOrDefault(m => m.Body.StartsWith(marker, StringComparison.Ordinal)); }
-            catch (Exception e) when (CiClusterPrs.IsReadFailure(e)) { s.Warnings.Add($"couldn't read PR #{pr}'s comments, so it wasn't marked ({e.Message})."); return; }
+            if (!history.TryGetValue(pr, out var comments))
+            {
+                try { comments = Paged<Comment>(s, $"repos/{s.Repository}/issues/{pr}/comments?per_page={PageSize}", CommentQuery); }
+                catch (Exception e) when (CiClusterPrs.IsReadFailure(e)) { s.Warnings.Add($"couldn't read PR #{pr}'s comments, so it wasn't marked ({e.Message})."); comments = null; }
+                history[pr] = comments;
+            }
+            if (comments is null) return;
+            var mine = comments.FirstOrDefault(m => m.Body.StartsWith(marker, StringComparison.Ordinal));
             if (mine is null) Write($"comment on PR #{pr}", "api", "-X", "POST", $"repos/{s.Repository}/issues/{pr}/comments", "-f", $"body={body}");
             else if (mine.Body != body) Write($"update the comment on PR #{pr}", "api", "-X", "PATCH", $"repos/{s.Repository}/issues/comments/{mine.Id}", "-f", $"body={body}");
         }
@@ -97,17 +123,24 @@ static partial class CiClusterIssue
     }
 
     /// <summary>The issue's body: the test, the class and main's evidence, and a row per failure (PR, head branch, run; for PR-LOCAL its first failure line).</summary>
-    static string Body(CiClusterFinding c, CiClusterSession s, int hours)
+    internal static string Body(CiClusterFinding c, CiClusterSession s, int hours)
     {
         var (repo, local) = (s.Repository, c.Class == "PR-LOCAL");
         var text = new StringBuilder(Marker(c.Test)).Append('\n').Append(CultureInfo.InvariantCulture,
             $"**{CiClusterTrx.Cell(c.Test)}** failed on {c.Failures.Select(f => f.Pr).Distinct().Count()} auto-merge-armed pull requests' product shards in the last {hours} h. Class: **{c.Class}**");
         text.Append(c.MainRun is { } run ? $"; main's evidence: [run {run}](https://github.com/{repo}/actions/runs/{run}).\n\n" : "; main has no evidence.\n\n");
         text.Append(local ? "| PR | Head branch | Run | First failure line |\n|---|---|---|---|\n" : "| PR | Head branch | Run |\n|---|---|---|\n");
+        // Each cell is clipped and the rows stop short of MaxBody, well under GitHub's 65536-character issue body.
+        var listed = 0;
         foreach (var f in c.Failures.Take(MaxRows))
-            text.Append(CultureInfo.InvariantCulture, $"| #{f.Pr} | {CiClusterTrx.Cell(f.Branch)} | [run {f.Run} ({f.Os} {f.Shard})](https://github.com/{repo}/actions/runs/{f.Run}/job/{f.Job}) |")
-                .Append(local ? $" {CiClusterTrx.Cell(s.FirstLines.GetValueOrDefault((f.Pr, c.Test), "not recorded"))} |\n" : "\n");
-        if (c.Failures.Count > MaxRows) text.Append(CultureInfo.InvariantCulture, $"\n{c.Failures.Count - MaxRows} more failures not listed.\n");
+        {
+            var row = $"| #{f.Pr} | {CiClusterTrx.Cell(Clip(f.Branch, MaxCell))} | [run {f.Run} ({f.Os} {f.Shard})](https://github.com/{repo}/actions/runs/{f.Run}/job/{f.Job}) |"
+                + (local ? $" {CiClusterTrx.Cell(Clip(s.FirstLines.GetValueOrDefault((f.Pr, c.Test), "not recorded"), MaxCell))} |\n" : "\n");
+            if (text.Length + row.Length > MaxBody) break;
+            text.Append(row);
+            listed++;
+        }
+        if (c.Failures.Count > listed) text.Append(CultureInfo.InvariantCulture, $"\n{c.Failures.Count - listed} more failures not listed.\n");
         return text.Append('\n').Append(c.Class switch
         {
             "PR-LOCAL" => "Main passed this test at a commit every pull request above includes, so each pull request's own change is the likely cause.",
