@@ -44,7 +44,8 @@ public sealed class FleetEndCommandsTests
                 [new(Ids[0], "ended", null), new(Ids[1], "already-ended", null),
                     new(Ids[2], "refused", "scope"), new(ids[3], "unproved", "still-running")]), ProtocolJson.Options));
         Assert.Equal(0, result.Exit);
-        Assert.Empty(result.Error);
+        // A completed batch exits 0, so only the refused row gets a next step, prefixed with its session.
+        Assert.Equal($"fleet end: {Ids[2]}: {FleetEndCommands.Hint("scope")}", Assert.Single(result.Error.Split('\n', StringSplitOptions.RemoveEmptyEntries)).TrimEnd('\r'));
         Assert.Equal([Ops.Hello, AgentProtocol.Hello, "fleet.end.batch"], calls.Select(c => c.Op));
         var input = Assert.IsType<BatchRequest>(calls[^1].Data);
         Assert.Equal((request, grant), (input.Request, input.Grant));
