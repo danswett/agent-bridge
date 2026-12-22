@@ -214,3 +214,43 @@ test('turned off during its first manifest read, a start publishes nothing and k
   assert.deepEqual(puts, []);
   assert.deepEqual([...kv.keys()], []);
 });
+// #8195 review: the relay's account for this local one outlives a reload, so offline it is still forgotten.
+test('after a reload while disconnected, turning it off or signing out forgets the relay account\'s key and floors', async () => {
+  const storage = new MemoryStorage();
+  const d = device(server(), { storage });
+  await d.roaming.connected(where);
+  d.roaming.disconnected();
+  const off = device(server(), { storage });
+  await off.roaming.setEnabled(false);
+  assert.deepEqual(off.stops.map((s) => s.account), ['12345']);
+  const out = device(server(), { storage, on: false });
+  await out.roaming.signedOut();
+  assert.deepEqual(out.stops.map((s) => s.account), ['12345']);
+  const after = device(server(), { storage, on: false });
+  await after.roaming.signedOut();
+  assert.deepEqual(after.stops, [], 'signed out, the association goes too');
+});
+
+// #8195 review: a roamed order waiting for a quiet list still draws after a reconnect or a reload.
+for (const how of ['reconnect', 'reload']) {
+  test(`a staged roamed order is drawn once quiet after a ${how}`, async () => {
+    const relay = server(), storage = new MemoryStorage();
+    const one = device(relay);
+    let two = device(relay, { storage });
+    await one.roaming.connected(where);
+    await two.roaming.connected(where);
+    one.order.place(key('c'), key('a'));
+    one.timers.flush();
+    await settle();
+    two.quiet = false;
+    await two.roaming.tick();
+    assert.deepEqual(two.view(), ['a', 'b', 'c']);
+    two.roaming.disconnected();
+    if (how === 'reload') { two = device(relay, { storage }); }
+    two.quiet = false;
+    await two.roaming.connected(where);
+    two.quiet = true;
+    assert.equal(two.roaming.release(), true);
+    assert.deepEqual(two.view(), ['c', 'a', 'b']);
+  });
+}

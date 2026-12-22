@@ -15,6 +15,8 @@ export function keyBetween(lo, hi) {
     const x = i < lo.length ? DIGITS.indexOf(lo[i]) : 0;
     const y = hi === null ? 36 : i < hi.length ? DIGITS.indexOf(hi[i]) : 0;
     if (x < 0 || y < 0) { return null; }
+    // Past the end of lo, a prefix of hi that is longer than lo already sorts between them.
+    if (x === y && i >= lo.length && hi !== null && i < hi.length - 1) { return out + DIGITS[x]; }
     if (x === y) { out += DIGITS[x]; continue; }
     const mid = Math.floor((x + y) / 2);
     if (mid > x) { return out + DIGITS[mid]; }
