@@ -9,6 +9,8 @@ namespace AgentBridge.Host;
 //             host's chief seat holder (a coordinator claim, handed later to the reader it launches). Off by default.
 //   families  which families a head needs: "gpt" and "claude" (the default), each at most once.
 //   models    the model named in each family's claim, by family: required for every family while consumer is on.
+//   workspace the approved launch workspace (a launch.workspaces label) this host starts each claimed family's reader in (S4b-3).
+//             Absent, it starts none, and its coordinator claims lapse unhanded.
 //
 // Anything this host cannot read with confidence turns the consumer off and is said so.
 public sealed record ReviewSettings
@@ -20,13 +22,14 @@ public sealed record ReviewSettings
     public bool Consumer { get; init; }
     public IReadOnlyList<string> Families { get; init; } = Known;
     public IReadOnlyDictionary<string, string> Models { get; init; } = new Dictionary<string, string>(StringComparer.Ordinal);
+    public string? Workspace { get; init; }
 
     public static (ReviewSettings Settings, IReadOnlyList<string> Problems) Read(JsonElement? section)
     {
         var problems = new List<string>();
         if (section is not { } s || s.ValueKind == JsonValueKind.Null) { return (Default, problems); }
         if (s.ValueKind != JsonValueKind.Object) { return (Default, ["review is not an object, so review.consumer is off"]); }
-        problems.AddRange(s.EnumerateObject().Where(p => p.Name is not ("consumer" or "families" or "models"))
+        problems.AddRange(s.EnumerateObject().Where(p => p.Name is not ("consumer" or "families" or "models" or "workspace"))
             .Select(p => $"review.{Limits.KeepStart(p.Name, 40)} is not a setting, so review.consumer is off"));
         if (s.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() > 1)) { problems.Add("review names a setting twice, so review.consumer is off"); }
         var read = Default;
@@ -48,6 +51,12 @@ public sealed record ReviewSettings
                 || m.EnumerateObject().Any(p => !Known.Contains(p.Name) || p.Value.ValueKind != JsonValueKind.String || p.Value.GetString() is not { Length: > 0 and <= 128 }))
             { problems.Add("review.models is not an object of family to model name, so review.consumer is off"); }
             else { read = read with { Models = m.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString()!, StringComparer.Ordinal) }; }
+        }
+        if (s.TryGetProperty("workspace", out var w) && w.ValueKind != JsonValueKind.Null)
+        {
+            if (w.ValueKind != JsonValueKind.String || w.GetString() is not { Length: > 0 and <= 128 } label || label != label.Trim() || label.Any(char.IsControl))
+            { problems.Add("review.workspace is not a launch workspace label, so review.consumer is off"); }
+            else { read = read with { Workspace = label }; }
         }
         if (read.Consumer && read.Families.FirstOrDefault(n => !read.Models.ContainsKey(n)) is { } missing)
         { problems.Add($"review.models has no model for {missing}, so review.consumer is off"); }

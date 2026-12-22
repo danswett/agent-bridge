@@ -112,6 +112,16 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     internal Task<FleetLaunchContext> PrepareRemoteAsync(GrantSubject subject, FleetLaunchInput input) =>
         PrepareAsync(RemoteSubject(subject), subject.Session, input);
 
+    // review-records.md S4b-3: this host's own review reader launch, ungranted only. Its subject is this host process under
+    // ReviewReaderLaunch.Session, so Principal gives agent:<machine>/host:review-reader, the principal its request record is kept under.
+    internal Task<FleetLaunchContext> PrepareReviewerAsync(FleetLaunchInput input)
+    {
+        if (!Ungranted(input) || input.WatchUntil is not null) { throw new FleetLaunchDenied("policy"); }
+        using var self = Process.GetCurrentProcess();
+        return PrepareAsync(new(account() ?? "", device, Fleet.ReviewReaderLaunch.Session, "host", new(self.Id, self.StartTime.ToUniversalTime())),
+            Fleet.ReviewReaderLaunch.Session, input);
+    }
+
     // The launch payload a request id is bound to; a grantless watch carries the same payload plus its deadline.
     internal static string Bind(FleetLaunchInput input) =>
         Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(input with { WatchUntil = null }, ProtocolJson.Options)));

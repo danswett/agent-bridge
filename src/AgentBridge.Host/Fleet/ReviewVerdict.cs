@@ -8,8 +8,8 @@ namespace AgentBridge.Host.Fleet;
 
 // review-records.md S4b-2: `agent-bridge-host review verdict`, a reader's own verdict. The CLI only carries its session's own agent
 // credential (AGENT_BRIDGE_TOKEN) to the host. The host takes the session from that credential, and the record key and the family from
-// the reading ReviewReaders handed that session, then writes review-verdict to the relay as that reader. Dark until S4b-3 sets
-// SessionService.ReviewReaders: until then the op answers unavailable.
+// the reading ReviewReaders handed that session, then writes review-verdict to the relay as that reader. SessionService.ReviewReaders
+// is set only with review.consumer and review.workspace (S4b-3); otherwise the op answers unavailable.
 public static class ReviewVerdict
 {
     public const string Op = "review.verdict";
