@@ -143,6 +143,15 @@ public sealed class ReconcileTests
     }
 
     [Fact]
+    public void Never_an_older_release_by_the_order_of_releases_and_not_of_their_text()
+    {
+        VersionRef beta9 = Ref("0.1.5-beta.9", 'e'), beta10 = Ref("0.1.5-beta.10", 'f');
+        Assert.Equal(new Step.Switch(P, beta10, On(beta9)), Reconcile.Next(See(State(beta9), offered: beta10)));
+        Assert.Equal(new Step.Nothing("up to date (0.1.5-beta.10)"), Reconcile.Next(See(State(beta10), offered: beta9)));
+        Assert.Equal(new Step.Switch(P, X, On(beta10)), Reconcile.Next(See(State(beta10, null, beta9), offered: X)));
+    }
+
+    [Fact]
     public void Returning_to_previous_keeps_what_was_current_named_and_changes_nothing_without_a_previous()
     {
         Assert.Equal(State(N, null, X), Reconcile.Returned(State(X, N, Old)));

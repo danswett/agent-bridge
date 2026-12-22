@@ -51,7 +51,7 @@ public static class Reconcile
         // The release to be on: the newest offered, else whatever the record already has on trial. Never an older one.
         var wanted = new[] { seen.Offered, state.Pending }.OfType<VersionRef>()
             .Where(v => VersionRef.Order(v.Version, current.Version) > 0)
-            .MaxBy(v => v, Comparer<VersionRef>.Create((a, b) => VersionRef.Order(a.Version, b.Version)));
+            .MaxBy(v => v, Comparer<VersionRef>.Create((a, b) => VersionRef.Order(a.Version, b.Version) ?? 0));
         var prepared = wanted is not null && Verifies(seen, wanted);
 
         // A current version that cannot be run is left at once when there is one to go back to. Without one, a newer
