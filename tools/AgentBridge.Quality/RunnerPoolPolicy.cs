@@ -58,6 +58,7 @@ static class RunnerPoolPolicy
               RUN_ATTEMPT: ${{ github.run_attempt }}
               BORROW: ${{ github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_BORROW_PR || '' }}
               PUSH_SHARDS: ${{ vars.AB_CI_MAIN_PUSH_SHARDS }}
+              PR_POOL_WAIT: ${{ vars.AB_CI_PR_POOL_WAIT }}
             run: |
               $shards = @()
               $borrow = @()
@@ -162,7 +163,9 @@ static class RunnerPoolPolicy
                     $labels = @($_.labels.name)
                     $_.status -eq 'online' -and @('self-hosted', 'windows', 'x64', 'ab-ci', 'ab-ci-pr').Where({ $_ -notin $labels }).Count -eq 0
                   }).Count
-                  if ($online -ge 3) {
+                  # AB_CI_PR_POOL_WAIT=true holds them so with no release in flight too (unset or anything else: off).
+                  if ($online -ge 3 -and $env:PR_POOL_WAIT -eq 'true') { $shards = $eligible; $reason = 'none (AB_CI_PR_POOL_WAIT: every Windows shard waits for ab-ci-pr)' }
+                  elseif ($online -ge 3) {
                     try {
                       $env:GH_TOKEN = $env:RUN_TOKEN
                       $runs = @(gh api "repos/$env:REPO/actions/workflows/ci.yml/runs?event=workflow_dispatch&branch=main&per_page=100")
