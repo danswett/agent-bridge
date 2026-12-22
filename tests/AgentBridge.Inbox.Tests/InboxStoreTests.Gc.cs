@@ -243,6 +243,7 @@ public sealed partial class InboxStoreTests
         }
         var sweep = Task.Run(s.Collect);
         Assert.Same(sweep, await Task.WhenAny(sweep, Task.Delay(TimeSpan.FromSeconds(30))));
+        await sweep;
         Assert.Equal(ops.Count * InboxStore.MetaPerOp, s.Usage().Metadata);
     }
 
