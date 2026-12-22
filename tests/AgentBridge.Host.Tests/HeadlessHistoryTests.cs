@@ -30,4 +30,20 @@ public sealed class HeadlessHistoryTests
         Assert.Equal("typed", (await Read(Typed, null)).Turns!.Single().Prompt!.Text);
         Assert.Equal([(Headless, "c", 7), (Typed, null, 7)], asked);
     }
+
+    // #8316 review: a reader that is not the person gets a headless page redacted as a typed session's is.
+    [Fact]
+    public async Task A_headless_page_is_redacted_for_a_reader_that_is_not_the_person()
+    {
+        using var fixture = new Fixture();
+        await using var source = fixture.Source();
+        var question = new Question { Id = "q1", Kind = QuestionKind.Approval, Message = "run it?", AskedAt = DateTimeOffset.UnixEpoch, Input = "secret" };
+        var kept = new HistoryResult
+        {
+            Turns = [new HistoryTurn { Id = "k1", Kind = TurnKind.User, At = DateTimeOffset.UnixEpoch, Parts = [new HistoryPart { Id = "q", Kind = HistoryPartKind.Question, At = DateTimeOffset.UnixEpoch, Question = question }] }],
+        };
+        var service = new SessionService(source, new MachineInfo("machine1", "Fixture", "windows", "0.1.0")) { HeadlessHistory = (_, _, _) => kept };
+        var page = (HistoryResult)(await service.HandleAsync(null!, HistoryProtocol.Op, JsonSerializer.SerializeToElement(new { id = Headless }, ProtocolJson.Options)))!;
+        Assert.Null(page.Turns!.Single().Parts.Single().Question!.Input);
+    }
 }

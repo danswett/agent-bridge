@@ -524,10 +524,11 @@ public sealed class SessionService
         var request = data.Deserialize<HistoryRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.history needs a session id");
         if (HistoryProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
         var limit = request.Limit ?? HistoryLimits.DefaultTurns;
-        if (HeadlessHistory?.Invoke(request.Id, request.Before, limit) is { } headless) { return headless; }
-        var page = await source.HistoryAsync(request.Id, request.Before, limit);
+        // A headless session's page is its keeper's, redacted for another reader as any other's is (#8316 review).
+        var headless = HeadlessHistory?.Invoke(request.Id, request.Before, limit);
+        var result = headless ?? await source.HistoryAsync(request.Id, request.Before, limit);
         // Only a reader that asked sees the new fields (#9100): a stricter one never meets them.
-        var result = request.Replies == true && request.Before is null && source.ServesReplies ? source.WithReplies(request.Id, page) : page;
+        if (headless is null && request.Replies == true && request.Before is null && source.ServesReplies) { result = source.WithReplies(request.Id, result); }
         return person() || result.Turns is not { Count: > 0 } turns ? result : result with { Turns = [.. turns.Select(SensitiveFields.ForOthers)] };
     }
 

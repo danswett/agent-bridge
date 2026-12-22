@@ -1836,4 +1836,64 @@ public sealed class CopilotAcpAdapterTests
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
+
+    // #8316 review: a known prompt and a first large chunk are bounded when taken, not only at Finish.
+    [Fact]
+    public void A_running_turns_prompt_and_first_chunks_are_bounded_when_taken()
+    {
+        var folder = Folder();
+        try
+        {
+            var kept = new KeeperTranscript(folder);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, new string('p', 3 * AgentBridge.Protocol.HistoryLimits.Prompt));
+            kept.Apply(JsonSerializer.SerializeToElement(new { sessionUpdate = "agent_message_chunk", content = new { type = "text", text = new string('x', 5 * AgentBridge.Protocol.HistoryLimits.Response) } }));
+            kept.Apply(JsonSerializer.SerializeToElement(new { sessionUpdate = "agent_thought_chunk", content = new { type = "text", text = new string('y', 5 * AgentBridge.Protocol.HistoryLimits.Reasoning) } }));
+            var running = typeof(KeeperTranscript).GetField("running", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(kept)!;
+            Assert.True(((string)running.GetType().GetField("Prompt")!.GetValue(running)!).Length <= AgentBridge.Protocol.HistoryLimits.Prompt);
+            var parts = (List<AgentBridge.Protocol.HistoryPart>)running.GetType().GetField("Parts")!.GetValue(running)!;
+            Assert.All(parts, p => Assert.True(p.Text!.Length <= 2 * AgentBridge.Protocol.HistoryLimits.Response && p.Truncated == true));
+            kept.End("sess_1");
+            kept.Flush();
+            Assert.True(KeeperTranscript.Read(folder, "sess_1", null, 1).Turns![0].Prompt!.Truncated);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    // #8316 review: a tool call whose id looks like a text part's never shares its part id, and its updates still find it.
+    [Fact]
+    public void A_tool_calls_part_id_never_collides_with_a_text_parts()
+    {
+        var folder = Folder();
+        try
+        {
+            var kept = new KeeperTranscript(folder);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            kept.Apply(JsonSerializer.SerializeToElement(new { sessionUpdate = "agent_message_chunk", content = new { type = "text", text = "a" } }));
+            kept.Apply(JsonSerializer.SerializeToElement(new { sessionUpdate = "tool_call", toolCallId = "r0", title = "t", status = "pending" }));
+            kept.Apply(JsonSerializer.SerializeToElement(new { sessionUpdate = "tool_call_update", toolCallId = "r0", status = "completed" }));
+            kept.End("sess_1");
+            kept.Flush();
+            var parts = KeeperTranscript.Read(folder, "sess_1", null, 1).Turns![0].Parts;
+            Assert.Equal(2, parts.Select(p => p.Id).Distinct().Count());
+            Assert.Equal(("r0", AgentBridge.Protocol.ToolStatus.Done), (parts[1].Tool!.Id, parts[1].Tool!.Status));
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    // #8316 review: a write whose move fails leaves no temporary file behind.
+    [Fact]
+    public void A_failed_transcript_write_leaves_no_temporary_file()
+    {
+        var folder = Folder();
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(folder, "sess_1.json")); // the move onto it fails
+            var kept = new KeeperTranscript(folder);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            kept.End("sess_1");
+            kept.Flush();
+            Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
 }

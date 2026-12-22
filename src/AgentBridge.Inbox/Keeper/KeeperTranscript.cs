@@ -40,8 +40,12 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
 
     // A live turn: ours (its prompt known) or one the runtime started (Scheduled, its prompt read from user_message_chunk). From: the prompt's
     // sender, from the envelope's authenticated origin; absent only for the person (a scheduled turn's is the schedule).
-    public void Begin(TurnKind kind, string? prompt = null, UserMessageFrom? from = null) =>
-        (running, shown) = (new(kind, clock(), prompt, from ?? (kind == TurnKind.Scheduled ? UserMessageFrom.Schedule : null)), DateTimeOffset.MinValue);
+    // A prompt longer than Finish keeps is cut here, so the running turn never holds more (#8316 review).
+    public void Begin(TurnKind kind, string? prompt = null, UserMessageFrom? from = null)
+    {
+        var (words, cut) = Head(prompt, HistoryLimits.Prompt);
+        (running, shown) = (new(kind, clock(), words, from ?? (kind == TurnKind.Scheduled ? UserMessageFrom.Schedule : null)) { PromptCut = cut }, DateTimeOffset.MinValue);
+    }
     public bool Running => running is not null;
     // The running turn is served as it goes (marked running), at most once a second; Flush writes it.
     public void Apply(JsonElement update, string? session = null)
@@ -124,7 +128,10 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
                 File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(new TranscriptFile(p.Limited, p.Turns, p.First), TranscriptJson.Default.TranscriptFile));
                 File.Move(temp, path, overwrite: true);
             }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                try { File.Delete(temp); } catch (Exception gone) when (gone is IOException or UnauthorizedAccessException) { }
+            }
         }
     }
 
@@ -136,13 +143,14 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
             case "user_message_chunk" when content is not null && (replay || !turn.Known):
                 // Finish keeps at most Prompt bytes from the start, never more chars than that, so more is never held.
                 if (turn.PromptCut) { break; }
-                turn.Prompt += content;
-                if (turn.Prompt.Length > HistoryLimits.Prompt) { (turn.Prompt, turn.PromptCut) = (turn.Prompt[..HistoryLimits.Prompt], true); }
+                // Only the part that fits is copied, so a huge chunk is never concatenated whole.
+                (var more, turn.PromptCut) = Head(content, HistoryLimits.Prompt - (turn.Prompt?.Length ?? 0));
+                turn.Prompt += more;
                 break;
             case "agent_message_chunk" when content is not null: Append(turn, HistoryPartKind.Response, content); break;
             case "agent_thought_chunk" when content is not null: Append(turn, HistoryPartKind.Reasoning, content); break;
             case "tool_call" or "tool_call_update" when Text(update, "toolCallId") is { } id:
-                var at = turn.Parts.FindIndex(p => p.Kind == HistoryPartKind.Tool && p.Id == id);
+                var at = turn.Parts.FindIndex(p => p.Kind == HistoryPartKind.Tool && p.Tool?.Id == id);
                 var old = at >= 0 ? turn.Parts[at].Tool : null;
                 var status = Text(update, "status") switch { "completed" => ToolStatus.Done, "failed" => ToolStatus.Failed, null => old?.Status ?? ToolStatus.Running, _ => ToolStatus.Running };
                 var now = clock();
@@ -151,7 +159,7 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
                     Id = id, Name = Text(update, "title") ?? old?.Name ?? Text(update, "kind") ?? "tool", Status = status, StartedAt = old?.StartedAt ?? now,
                     EndedAt = status == ToolStatus.Running ? null : old?.EndedAt ?? now,
                 };
-                var part = new HistoryPart { Id = id, Kind = HistoryPartKind.Tool, At = old?.StartedAt ?? now, Tool = tool };
+                var part = new HistoryPart { Id = at >= 0 ? turn.Parts[at].Id : Unique(turn, id), Kind = HistoryPartKind.Tool, At = old?.StartedAt ?? now, Tool = tool };
                 if (at >= 0) { turn.Parts[at] = part; } else { Add(turn, part); }
                 break;
         }
@@ -165,12 +173,33 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
             var max = kind == HistoryPartKind.Response ? HistoryLimits.Response : HistoryLimits.Reasoning;
             var whole = last.Text + text;
             if (whole.Length <= 2 * max) { turn.Parts[^1] = last with { Text = whole }; return; }
-            var start = whole.Length - max;
-            if (char.IsLowSurrogate(whole[start])) { start++; }
-            turn.Parts[^1] = last with { Text = whole[start..], Truncated = true };
+            turn.Parts[^1] = last with { Text = Tail(whole, max), Truncated = true };
             return;
         }
-        Add(turn, new() { Id = $"r{turn.Added}", Kind = kind, At = clock(), Text = text });
+        // A first chunk is bounded as a later one is (#8316 review).
+        var cap = kind == HistoryPartKind.Response ? HistoryLimits.Response : HistoryLimits.Reasoning;
+        var big = text.Length > 2 * cap;
+        Add(turn, new() { Id = Unique(turn, $"r{turn.Added}"), Kind = kind, At = clock(), Text = big ? Tail(text, cap) : text, Truncated = big ? true : null });
+    }
+    static string Tail(string text, int max)
+    {
+        var start = text.Length - max;
+        if (char.IsLowSurrogate(text[start])) { start++; }
+        return text[start..];
+    }
+    static (string? Text, bool Cut) Head(string? text, int max)
+    {
+        if (text is null || text.Length <= max) { return (text, false); }
+        var end = Math.Max(0, max);
+        if (end > 0 && char.IsHighSurrogate(text[end - 1])) { end--; }
+        return (text[..end], true);
+    }
+    // Text parts are numbered and tool parts take the runtime's id; neither may take an id another part of the turn holds.
+    static string Unique(Building turn, string id)
+    {
+        var candidate = id;
+        for (var i = 1; turn.Parts.Exists(p => p.Id == candidate); i++) { candidate = $"{id}~{i}"; }
+        return candidate;
     }
     // A new part. Past its kind's cap the oldest of that kind goes, counted.
     static void Add(Building turn, HistoryPart part)
