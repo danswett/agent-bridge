@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBridge.Host.Core.Parsing;
 using AgentBridge.Protocol;
 
@@ -25,7 +26,8 @@ public sealed class AttemptLedger
     static readonly TimeSpan RememberFor = TimeSpan.FromMinutes(15);
     static readonly JsonSerializerOptions StrictJson = new() { RespectRequiredConstructorParameters = true };
     const int Version = 1;
-
+    // A ledger with a floor (Heal): an earlier build, which would not see the floor, refuses it instead.
+    const int FlooredVersion = 2;
     // Who a request was admitted for: the sender (the channel's peer, or the connector), and the
     // session and question it answers, as the request named them.
     internal sealed record Owner(string? Sender, string Session, string Question);
@@ -34,7 +36,8 @@ public sealed class AttemptLedger
     // to before the first key.
     internal sealed record Reread(string Agent, string Transcript, string Call, long Offset);
     // What a claim is made with. Words are kept only with a Reread, there being nothing else to use them for.
-    internal sealed record Admission(Owner By, byte[] Digest, Reread? Reread = null, AnswerWords.Words? Words = null);
+    // Asked: when the question was asked, checked against a healed ledger's floor.
+    internal sealed record Admission(Owner By, byte[] Digest, Reread? Reread = null, AnswerWords.Words? Words = null, DateTimeOffset? Asked = null);
     // A prompt's first answer as kept here, for a host that has restarted: Reread and Words only while
     // the words may still be read again.
     internal sealed record First(Guid Request, Owner By, byte[] Digest, DateTimeOffset At, AnswerResult? Result, Reread? Reread, AnswerWords.Words? Words);
@@ -45,7 +48,12 @@ public sealed class AttemptLedger
     // earlier build is under another name, never read, and so never matches.
     sealed record ClaimEntry(DateTimeOffset At, Guid? Request, Owner? By = null, string? Hmac = null, AnswerResult? Result = null, Reread? Reread = null, string? WordsKey = null);
     sealed record Receipt(DateTimeOffset At, AnswerResult Result, Owner? By = null);
-    sealed record FileData(int Version, Dictionary<string, ClaimEntry> Attempts, Dictionary<Guid, Receipt> Outcomes);
+    // Floor: set when a ledger that was not JSON was set aside (Heal); absent otherwise, so other files are written as before.
+    sealed record FileData(int Version, Dictionary<string, ClaimEntry> Attempts, Dictionary<Guid, Receipt> Outcomes,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? Floor = null);
+    sealed class NotJsonException(JsonException inner) : Exception(inner.Message, inner);
+    internal const string AsideMark = ".corrupt-";
+    const int KeepAside = 3;
 
     readonly string? path;
     readonly TimeProvider time;
@@ -62,6 +70,8 @@ public sealed class AttemptLedger
     // Latched only for history that is corrupt; a failed write is retryable and is re-verified instead.
     string? broken;
     bool unverified;
+    DateTimeOffset? floor;
+    string? setAside;
 
     public event Action? Changed;
 
@@ -97,7 +107,7 @@ public sealed class AttemptLedger
         lock (gate)
         {
             if (Load() is { } problem) { return problem; }
-            if (attempts!.ContainsKey(key)) { return AlreadyTyped; }
+            if (attempts!.ContainsKey(key) || Floored(admission?.Asked)) { return AlreadyTyped; }
             var now = time.GetUtcNow();
             // No key to hash it with: nothing may rely on its hash, so it is refused before any key
             // as one the machine can't keep safely.
@@ -322,7 +332,20 @@ public sealed class AttemptLedger
         if (agent is null) { return false; }
         var id = session.Agent == AgentKind.Codex ? CodexApprovalId.Parse(question.Id)?.DecisionId : question.Id;
         if (id is null) { return false; }
-        lock (gate) { return Load() is not null || attempts!.ContainsKey(Key(agent, session.Id, id)); }
+        lock (gate) { return Load() is not null || Floored(question.AskedAt) || attempts!.ContainsKey(Key(agent, session.Id, id)); }
+    }
+
+    // A question asked by the floor may have been claimed in the ledger set aside; one whose time is unknown is treated so too.
+    bool Floored(DateTimeOffset? asked) => floor is { } f && (asked is not { } at || at <= f);
+
+    // Where a ledger that was not JSON was moved this run, for the host to tell the person; null when none was.
+    public string? SetAside()
+    {
+        lock (gate)
+        {
+            Load();
+            return setAside;
+        }
     }
 
     public string? RecordOutcome(Guid request, AnswerResult result) => RecordOutcome(request, result, null);
@@ -435,10 +458,10 @@ public sealed class AttemptLedger
         }
         try
         {
-            var (durableAttempts, durableOutcomes, plain) = ReadDurable();
+            var (durableAttempts, durableOutcomes, plain, durableFloor) = ReadDurable();
             if (attempts is null)
             {
-                (attempts, outcomes) = (durableAttempts, durableOutcomes);
+                (attempts, outcomes, floor) = (durableAttempts, durableOutcomes, durableFloor);
                 // At start, before anything is served: the words of every entry past an exit, and
                 // words no entry refers to, go (with every leftover temporary file).
                 Exits(time.GetUtcNow());
@@ -451,6 +474,7 @@ public sealed class AttemptLedger
                 // in memory, whatever the file does or does not yet say.
                 foreach (var (k, v) in durableAttempts) { attempts.TryAdd(k, v); }
                 foreach (var (k, v) in durableOutcomes) { outcomes!.TryAdd(k, v); }
+                floor ??= durableFloor;
             }
             unverified = false;
             // A plain hash an earlier build wrote (#1184 review): never read, but on disk it is a
@@ -466,9 +490,13 @@ public sealed class AttemptLedger
             log($"the record of answers already typed ({path}) could not be read, so nothing is typed: {e.GetType().Name}: {e.Message}");
             return DeliveryReasons.CouldNotDeliver;
         }
-        catch (Exception e) when (e is JsonException or NotSupportedException)
+        catch (NotJsonException e) when (attempts is null)
         {
-            var kind = e is JsonException ? nameof(JsonException) : e.GetType().Name;
+            return Heal(e);
+        }
+        catch (Exception e) when (e is JsonException or NotSupportedException or NotJsonException)
+        {
+            var kind = e is JsonException or NotJsonException ? nameof(JsonException) : e.GetType().Name;
             log($"the record of answers already typed ({path}) could not be read, so nothing is typed: {kind}: {e.Message}");
             broken = DeliveryReasons.CouldNotDeliver;
             // No entry can be read, so no words are kept for any.
@@ -479,19 +507,22 @@ public sealed class AttemptLedger
     }
 
     // plain: a claim still holds the plain hash (Digest) an earlier build wrote, to be dropped.
-    (Dictionary<string, ClaimEntry>, Dictionary<Guid, Receipt>, bool Plain) ReadDurable()
+    (Dictionary<string, ClaimEntry>, Dictionary<Guid, Receipt>, bool Plain, DateTimeOffset? Floor) ReadDurable()
     {
         try
         {
             using var stream = Transient(() => new FileStream(path!, FileMode.Open, FileAccess.Read, FileShare.Read), WaitForRetry);
-            using var doc = JsonDocument.Parse(stream);
+            JsonDocument parsed;
+            try { parsed = JsonDocument.Parse(stream); }
+            catch (JsonException e) { throw new NotJsonException(e); }
+            using var doc = parsed;
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object) { throw new JsonException("ledger is not an object"); }
             CheckUniqueProperties(root);
             if (root.TryGetProperty(nameof(FileData.Version), out _))
             {
                 var data = root.Deserialize<FileData>(StrictJson) ?? throw new JsonException("empty ledger");
-                if (data.Version != Version || data.Attempts is null || data.Outcomes is null
+                if (data.Version != (data.Floor is null ? Version : FlooredVersion) || data.Attempts is null || data.Outcomes is null || data.Floor == default(DateTimeOffset)
                     || data.Attempts.Any(a => a.Value is null || a.Value.At == default || !Valid(a.Value.Result) || !Valid(a.Value.By)
                         || a.Value.Reread is { } r && (r.Agent is null || r.Transcript is null || r.Call is null))
                     || data.Outcomes.Any(o => o.Value is null || o.Value.At == default || o.Value.Result is null || !Valid(o.Value.Result) || !Valid(o.Value.By)))
@@ -500,20 +531,68 @@ public sealed class AttemptLedger
                 }
                 var plain = root.GetProperty(nameof(FileData.Attempts)).EnumerateObject()
                     .Any(a => a.Value.ValueKind == JsonValueKind.Object && a.Value.TryGetProperty("Digest", out _));
-                return (new(data.Attempts, StringComparer.Ordinal), data.Outcomes, plain);
+                return (new(data.Attempts, StringComparer.Ordinal), data.Outcomes, plain, data.Floor);
             }
             else
             {
                 // The old format was a map from prompt key to claim time, with no request id.
                 var old = root.Deserialize<Dictionary<string, DateTimeOffset>>() ?? throw new JsonException("empty ledger");
                 if (old.Any(a => a.Value == default)) { throw new JsonException("invalid claim"); }
-                return (old.ToDictionary(a => a.Key, a => new ClaimEntry(a.Value, null), StringComparer.Ordinal), [], false);
+                return (old.ToDictionary(a => a.Key, a => new ClaimEntry(a.Value, null), StringComparer.Ordinal), [], false, null);
             }
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
         {
-            return (new(StringComparer.Ordinal), [], false);
+            return (new(StringComparer.Ordinal), [], false, null);
         }
+    }
+
+    // #7828: a file that is not JSON at all (torn or overwritten) would refuse every answer on every
+    // start. A copy is kept as evidence, then a new ledger with a floor of now is written over it:
+    // any question asked by then may have been claimed in it, so counts as claimed. Should that
+    // write fail, the file is still not JSON and the next start tries again. A JSON file this build
+    // can't read is never touched (it may be a newer build's, after a rollback).
+    string? Heal(NotJsonException e)
+    {
+        var now = time.GetUtcNow();
+        var aside = path + AsideMark + now.UtcDateTime.ToString("yyyyMMdd'T'HHmmssfff'Z'", System.Globalization.CultureInfo.InvariantCulture);
+        string? failed;
+        try
+        {
+            File.Copy(path!, aside);
+            (attempts, outcomes, floor) = (new(StringComparer.Ordinal), [], now);
+            failed = Save();
+        }
+        catch (Exception copy) when (copy is IOException or UnauthorizedAccessException)
+        {
+            failed = copy.Message;
+        }
+        if (failed is not null)
+        {
+            (attempts, outcomes, floor, unverified) = (null, null, null, false);
+            log($"the record of answers already typed ({path}) is not JSON and could not be set aside, so nothing is typed: {e.Message}");
+            broken = DeliveryReasons.CouldNotDeliver;
+            words.Load(_ => false);
+            words.Retain(_ => false);
+            return broken;
+        }
+        setAside = aside;
+        log($"the record of answers already typed ({path}) was not JSON ({e.Message}); it was kept as {aside} and a new one started: a question asked by {now:O} is answered only at the machine");
+        words.Load(Referenced);
+        Arm();
+        try
+        {
+            var folder = Path.GetDirectoryName(Path.GetFullPath(path!))!;
+            foreach (var old in Directory.GetFiles(folder, Path.GetFileName(path) + AsideMark + "*").Order(StringComparer.Ordinal).SkipLast(KeepAside))
+            {
+                File.Delete(old);
+            }
+        }
+        catch (Exception prune) when (prune is IOException or UnauthorizedAccessException)
+        {
+            log($"an older record of answers set aside beside {path} could not be deleted: {prune.Message}");
+        }
+        return null;
     }
 
     static bool Valid(AnswerResult? result) =>
@@ -572,7 +651,7 @@ public sealed class AttemptLedger
             // ledger (#1237), and a refused save leaves the next request to a failed read.
             using (var stream = Transient(() => new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough), WaitForRetry))
             {
-                JsonSerializer.Serialize(stream, new FileData(Version, claims, receipts));
+                JsonSerializer.Serialize(stream, new FileData(floor is null ? Version : FlooredVersion, claims, receipts, floor));
                 stream.Flush(flushToDisk: true);
             }
             Transient(() => { File.Move(temp, path, overwrite: true); return 0; }, WaitForRetry);

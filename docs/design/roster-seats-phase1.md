@@ -124,6 +124,7 @@ or `{kind: lane, namespace, key}`, exactly those members.
 |---|---|---|
 | `seat-read` | Any admitted device | at most one of `roleId` or `roleClass` |
 | `custody-read` | Any admitted device | `roleClass` and `subject` |
+| `custody-list` | Any admitted device | optional `roleClass` (the roster projection, issue 6865) |
 | `seat-claim`, `seat-renew`, `seat-release`, `seat-end` | Host, for a session it publishes; renew, release and end only from the host that claimed | `roleId`, `epoch`, `holderSessionId`, `activationId` |
 | `custody-assign`, `custody-renew`, `custody-release` | Host, for a session it publishes that holds the seat now; only from the host that claimed it | `roleClass`, `subject`, and the seat's `roleId`, `epoch`, `holderSessionId`, `activationId`, plus `revision` |
 | `seat-kill` | Host | `killEpoch` |
@@ -138,14 +139,20 @@ also match the device's signed kind. A `seat-result` carries `error`: null on su
 `seats` for a read) when the store returns one; kill, unkill and early refusals carry none.
 A `custody-result` carries `error` (`stale`, `held`, `seat`, `killed`, `too-many`, `bad-request`,
 `not-allowed`, `needs-device-approval`, `busy`, `unknown`, `unavailable`), a read's `outcome`
-(`assigned`, `noMatch` or `unknown`) and the `custody` record when there is one.
+(`assigned`, `noMatch` or `unknown`) and the `custody` record when there is one. A list carries `records`:
+every custody record of the account (or of that class) at one store read, released ones included, in class then subject
+order. A key absent from a complete list is a proven no-match at that read; an `assigned` record past `expiresAt` is unknown.
+A list too big for one frame (`Wire.MaxFrame`) is refused whole as `too-many`, never cut short; narrow it by `roleClass`.
 Phase 1 adds no permission checks beyond account admission and device kind.
 
 ## Visibility (OPEN 6)
 
 A reader sees only seat state:
 - seats: `roleId`, `roleClass`, `state`, `holderEpoch`, binding `state` (`active`/`noHolder`),
-  `holderSessionId`, `activationId` and `expiresAt`;
+  `holderSessionId`, `activationId` and `expiresAt`, and `load.assignedSubjects` ([S.load](roster-seat-index.md#seat-fields):
+  the seat's distinct assigned, unexpired custody keys, read in the same view; `load` is null when unknown, as when an
+  assigned record has expired without a release or a custody row cannot be read, never zero; `queuedMessages` is not counted
+  yet);
 - custody: `roleClass`, `subject`, `roleId`, `state`, `revision` and `expiresAt`.
 
 Never shown: `hostDevice`, host keys or tokens, connection or device credentials, process IDs,
