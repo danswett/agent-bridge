@@ -27,7 +27,7 @@ public static class UpdateStatus
         // A departure past its return time, or one a later result answered, is over: it never masks that result.
         if (s.Leaving is { } l && l.To != running && l.BackBy > now && (s.Last is null || s.Last.At < l.At))
         {
-            return new(UpdateStatusKind.Ready, $"Ready: switching to {l.To} now.");
+            return new(UpdateStatusKind.Ready, $"Ready: switching to {l.To} now.{still}");
         }
         if (s.Phase == UpdatePhase.Waiting)
         {
@@ -43,7 +43,8 @@ public static class UpdateStatus
             {
                 return new(UpdateStatusKind.CouldNotSwitch, $"The update has not finished: {Reason(last.Reason)}. {then}");
             }
-            if (last.To is { } to && to != running && (s.Available ?? to) == to)
+            // A newer release found since never hides the failure: the switch that failed is still named.
+            if (last.To is { } to && to != running)
             {
                 return new(UpdateStatusKind.CouldNotSwitch, $"Could not switch to {to}: {Reason(last.Reason)}. Still on {running}, which works. {then}");
             }

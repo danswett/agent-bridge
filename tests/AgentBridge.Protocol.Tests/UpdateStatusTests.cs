@@ -25,7 +25,7 @@ public sealed class UpdateStatusTests
     [Fact]
     public void Ready_says_when_it_switches()
     {
-        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.Ready, "Ready: switching to 0.1.6 now."),
+        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.Ready, "Ready: switching to 0.1.6 now. Still on 0.1.5."),
             Of(new() { Current = "0.1.5", Available = "0.1.6", Leaving = new("0.1.6", Now, Now.AddMinutes(3)) }));
         Assert.Equal(new UpdateStatusLine(UpdateStatusKind.Ready, "Ready: switching to 0.1.6 at 18:30. Still on 0.1.5."),
             Of(new() { Current = "0.1.5", Available = "0.1.6", Phase = UpdatePhase.Waiting, UpdateNowAt = Now.AddMinutes(30) }));
@@ -78,6 +78,15 @@ public sealed class UpdateStatusTests
             })!.Text);
 
     [Fact]
+    public void A_failed_switch_is_not_hidden_by_a_newer_available_release() =>
+        Assert.Equal("Could not switch to 0.1.6: the installer for 0.1.6 failed: exit code 1603. Still on 0.1.5, which works. Update again to retry.",
+            Of(new()
+            {
+                Current = "0.1.5", Available = "0.1.7",
+                Last = new() { Outcome = UpdateOutcome.Failed, From = "0.1.5", To = "0.1.6", Reason = "installing 0.1.6 failed: exit code 1603", At = Now },
+            })!.Text);
+
+    [Fact]
     public void A_copy_no_updater_can_update_has_no_status() => Assert.Null(Of(new() { Unavailable = "no app" }));
 
     // Q2 on #8730: the app's first start after a failed install reports To = the release still running
@@ -121,6 +130,6 @@ public sealed class UpdateStatusTests
         Assert.Equal(Failed, Of(s with { Leaving = new("0.1.6", Now.AddMinutes(-10), Now.AddMinutes(-7)) })!.Text);
         Assert.Equal(Failed, Of(s with { Leaving = new("0.1.6", Now.AddMinutes(-2), Now.AddMinutes(1)) })!.Text);
         Assert.Equal("Running 0.1.5; 0.1.6 is available.", Of(s with { Last = null, Leaving = new("0.1.6", Now.AddMinutes(-10), Now.AddMinutes(-7)) })!.Text);
-        Assert.Equal("Ready: switching to 0.1.6 now.", Of(s with { Leaving = new("0.1.6", Now.AddSeconds(-30), Now.AddMinutes(2)) })!.Text);
+        Assert.Equal("Ready: switching to 0.1.6 now. Still on 0.1.5.", Of(s with { Leaving = new("0.1.6", Now.AddSeconds(-30), Now.AddMinutes(2)) })!.Text);
     }
 }

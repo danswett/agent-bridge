@@ -248,11 +248,11 @@ copy no updater can update, and otherwise always names the release running:
 
 - `Up to date (0.1.5).` · `Running 0.1.5; 0.1.6 is available.`
 - `Downloading 0.1.6 (40%). Still on 0.1.5.` · `Preparing 0.1.6. Still on 0.1.5.`
-- `Ready: switching to 0.1.6 now.` (leaving, until its `backBy` passes or a later `last` answers it) ·
+- `Ready: switching to 0.1.6 now. Still on 0.1.5.` (leaving, until its `backBy` passes or a later `last` answers it) ·
   `… at 18:30.` (`updateNowAt`) · `… once <waiting>.`
 - `Updated to 0.1.6, host was away 2.1 s.` (`back.at − leaving.at`, when both are known)
 - `Could not switch to 0.1.6: <reason>. Still on 0.1.5, which works. <next>`. Next is "Try again after HH:MM"
-  (`updateNowAt`), "It tries again at the next update check" (automatic), or "Update again to retry".
+  (`updateNowAt`), "It tries again at the next update check" (automatic), or "Update again to retry". A newer release found since does not hide it.
 - `The update could not switch: <reason>. Still on 0.1.5, which works. <next>` when a failed `last` names no
   target or names the release still running (an install that did not take); it is never "Up to date".
 - `The update has not finished: the app is on 0.1.6 but the host is on 0.1.5. <next>` for `code: version-skew`.
