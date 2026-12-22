@@ -237,7 +237,12 @@ public sealed class OrderRoaming
         var on = Consented();
         if (!on) { if (Enabled) { Report(OrderRoamState.Off); } Draw(order.UseAccount(null)); }
         Enabled = on;
-        if (account is null || identity is null) { Report(Enabled ? OrderRoamState.Unavailable : OrderRoamState.Off); }
+        if (account is null || identity is null)
+        {
+            // An opted-in account's own slot is drawn even before its key is available, never the previous account's.
+            if (Enabled && account is not null) { Draw(order.UseAccount(account)); }
+            Report(Enabled ? OrderRoamState.Unavailable : OrderRoamState.Off);
+        }
         else if (Enabled) { Started = Begin(); }
         Timers();
         Changed?.Invoke();
