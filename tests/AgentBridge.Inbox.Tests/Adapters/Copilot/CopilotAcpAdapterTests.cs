@@ -1542,6 +1542,13 @@ public sealed class CopilotAcpAdapterTests
         using var guard = new CancellationTokenSource(HangGuard);
         while (!sent.Since(0).Any(l => l.Line.Contains("out: session/cancel", StringComparison.Ordinal))) { await Task.Delay(5, guard.Token); }
     }
+    // #8353 HmCha: waits until the watch has recorded this of the runtime turn, so the clock moves only after it did.
+    DateTimeOffset At(long m) => start.AddMinutes(m);
+    async Task Watched(Func<(DateTimeOffset Seen, DateTimeOffset? Pending), bool> holds)
+    {
+        using var guard = new CancellationTokenSource(HangGuard);
+        while (adapter.RuntimeWatch is not { } w || !holds(w)) { await Task.Delay(5, guard.Token); }
+    }
     async Task Cancelled()
     {
         var cancel = await agent.Next();
@@ -1598,6 +1605,26 @@ public sealed class CopilotAcpAdapterTests
         await Cancelled();
         Runtime("assistant.idle");
         await Prompted("after");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+    }
+
+    // #8353 HmCgc: a steer held at its mark across both bounds keeps the cancel's second bound running, so the turn still closes there.
+    [Fact]
+    public async Task A_steer_held_across_both_bounds_still_lets_the_second_bound_close_the_turn()
+    {
+        var held = await StuckRuntimeTurn(Steering);
+        var (marking, release) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        adapter.BeforeWrite = _ => { marking.TrySetResult(); release.Task.Wait(HangGuard); return true; };
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        await marking.Task.WaitAsync(HangGuard);
+        Advance(31);
+        await Watched(w => w.Pending == At(31));
+        Advance(31);
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-end:aborted").AsTask().WaitAsync(HangGuard);
+        release.SetResult();
+        agent.Reply(await Prompted("now"), """{"stopReason":"end_turn"}""");
+        await Prompted("after"); // no session/cancel at any point
+        Assert.Equal(Outcome.Admitted, (await urgent.WaitAsync(HangGuard)).Outcome);
         Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
     }
 
@@ -1742,11 +1769,13 @@ public sealed class CopilotAcpAdapterTests
         new CopilotAcpAdapter(new AcpClient(agent), @"C:\work") { StuckRuntimeTurn = TimeSpan.FromMilliseconds(stuckMs), StuckCheckEvery = TimeSpan.FromMilliseconds(everyMs) });
 
     // #8353 HjKHO: the check period goes to Task.Delay, which throws inside the watch past its maximum (uint.MaxValue - 1 ms), leaving the turn
-    // unwatched; refused when set instead. The maximum itself is accepted.
+    // unwatched; refused when set instead. The maximum itself is accepted. Below 1 ms (HmCf3) Task.Delay waits nothing and the watch spins.
     [Fact]
     public void The_stuck_check_period_must_fit_a_delay()
     {
         var max = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new CopilotAcpAdapter(new AcpClient(agent), @"C:\work") { StuckCheckEvery = TimeSpan.FromTicks(1) });
+        Assert.Equal(TimeSpan.FromMilliseconds(1), new CopilotAcpAdapter(new AcpClient(agent), @"C:\work") { StuckCheckEvery = TimeSpan.FromMilliseconds(1) }.StuckCheckEvery);
         Assert.Throws<ArgumentOutOfRangeException>(() => new CopilotAcpAdapter(new AcpClient(agent), @"C:\work") { StuckCheckEvery = max + TimeSpan.FromMilliseconds(1) });
         Assert.Throws<ArgumentOutOfRangeException>(() => new CopilotAcpAdapter(new AcpClient(agent), @"C:\work") { StuckCheckEvery = TimeSpan.MaxValue });
         Assert.Equal(max, new CopilotAcpAdapter(new AcpClient(agent), @"C:\work") { StuckCheckEvery = max }.StuckCheckEvery);
@@ -1765,6 +1794,7 @@ public sealed class CopilotAcpAdapterTests
         await agent.Holding.Task.WaitAsync(HangGuard);
         Advance(31);
         Assert.True(await agent.Silent()); // the watch now waits behind the answer's write
+        await Watched(w => w.Pending == At(31));
         Advance(31);
         await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-end:aborted").AsTask().WaitAsync(HangGuard);
         agent.Hold.SetResult();
@@ -1788,10 +1818,12 @@ public sealed class CopilotAcpAdapterTests
         await agent.Holding.Task.WaitAsync(HangGuard);
         Advance(31);
         Assert.True(await agent.Silent()); // the cancel now waits behind the answer's write
+        await Watched(w => w.Pending == At(31));
         Advance(1);
         agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"still here"}}}}""");
-        Assert.True(await agent.Silent());
+        await Watched(w => w.Seen == At(32));
         Advance(30); // stuck again, 31 minutes after the cancel was queued
+        await Watched(w => w.Pending == At(62));
         Assert.True(await agent.Silent());
         Assert.Equal("acp-run-1", adapter.Running?.Turn); // not closed on the stale stamp
         Advance(30);

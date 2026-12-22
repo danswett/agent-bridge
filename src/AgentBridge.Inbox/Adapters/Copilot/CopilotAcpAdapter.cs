@@ -121,6 +121,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public int Released;
     }
     RuntimeTurn? runtime;
+    // For tests (#8353 HmCha): what the watch last recorded of the runtime turn, so a test moves its clock only after the watch did.
+    internal (DateTimeOffset Seen, DateTimeOffset? Pending)? RuntimeWatch { get { lock (gate) { return runtime is { } r ? (r.Seen, r.Pending) : null; } } }
     // §11.2 item 5: a runtime turn whose end is never seen would hold mail for ever. One with no session/update for StuckRuntimeTurn (the
     // keeper's long-turn bound, KeeperWatch.After) is sent session/cancel and ends interrupted ("aborted") on its next assistant.idle, or once
     // a second bound passes without one. A turn with an open question waits on a person, not stuck. Checked every StuckCheckEvery.
