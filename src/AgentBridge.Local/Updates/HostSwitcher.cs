@@ -19,9 +19,9 @@ public sealed record SwitchOutcome(SwitchResult Result, InstallState State, stri
 // prove itself or the version that worked is started again at once.
 //
 // Nothing is kept between the steps but the record: stop after any one of them and Reconcile.Next names the step that
-// goes on from there. The one exception is an end or a start given up on at its bound, which the switcher holds until it
-// returns (Outstanding, #9251); so every look at a profile goes through the same switcher.
-// `write(expected, next)` is InstallStateFile.Write for the root: the written record, or null.
+// goes on from there. `write(expected, next)` is InstallStateFile.Write for the root: the written record, or null.
+// One switcher serves every look on the machine: it is what knows a start or an end from an earlier look has not
+// returned (#8821's review, #9251).
 public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, InstallState, InstallState?> write, TimeProvider time, Action<string> log)
 {
     // The old host is ended this long after it was asked, whatever it answered (#8397, decision D3).
@@ -47,10 +47,10 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         var trial = to != state.Current;
         var back = (trial ? state.Current : state.Previous) ?? to;
 
-        // An end or a start given up on by an earlier look may still land (#9251): until it returns, a host proved and
-        // committed here could be the one it ends, so nothing, the record included, is touched.
+        // An end given up on by an earlier look may still land (#9251): until it returns, a host proved and committed
+        // here could be the one it ends, so nothing, the record included, is touched. A start given up on is StartAsync's.
         if (Outstanding)
-        { return Said(SwitchResult.Unfinished, state, $"an end or a start asked of {profile}'s host by an earlier look has not returned, so nothing was done; the next look tries again", null, false, null); }
+        { return Said(SwitchResult.Unfinished, state, $"an end asked of {profile}'s host by an earlier look has not returned, so nothing was done; the next look tries again", null, false, null); }
 
         // The record first, and always: pending names the folder before anything runs from it, and a record that
         // cannot be written stops the switch here, before a host is touched. Without this write a machine whose record
@@ -80,7 +80,7 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
                 {
                     forced = true;
                     log($"switch: {profile}'s host (pid {old.Pid}) had not left {HandOver.TotalSeconds:0} s after it was asked; ending it");
-                    var ended = await Unstopped(() => hosts.End(old.Pid, old.Started)).ConfigureAwait(false);
+                    var ended = await Ending(() => hosts.End(old.Pid, old.Started)).ConfigureAwait(false);
                     if (ended is not (true, true))
                     {
                         return Said(SwitchResult.Unfinished, recorded, $"{profile}'s host (pid {old.Pid}) {NotEnded(ended.Returned)}, so {to.Version} was not started; "
@@ -89,9 +89,9 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
                 }
             }
             gone = time.GetTimestamp();
-            var start = await Unstopped(() => hosts.Start(profile, to)).ConfigureAwait(false);
+            var start = await StartAsync(profile, to).ConfigureAwait(false);
             // A start that may still happen: nothing is started beside it. The next look sees what runs.
-            if (!start.Returned) { return Said(SwitchResult.Unfinished, recorded, $"starting {to.Version} {NotBack}; nothing is started over it, and the next look sees what runs", null, forced, null); }
+            if (!start.Returned) { return Said(SwitchResult.Unfinished, recorded, $"starting {to.Version} {(start.Earlier ? StillStarting(profile) : NotBack)}; nothing is started over it, and the next look sees what runs", null, forced, null); }
             started = start.Value;
         }
 
@@ -137,7 +137,7 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
             : !hosts.Alive(started.Pid, started.Started) ? "exited before it proved itself"
             : proof is null ? $"gave no proof within {ProofWithin.TotalSeconds:0} s"
             : $"was not serving within {ProofWithin.TotalSeconds:0} s ({proof.Missing})";
-        var failed = started is null ? (true, true) : await Unstopped(() => hosts.End(started.Pid, started.Started)).ConfigureAwait(false);
+        var failed = started is null ? (true, true) : await Ending(() => hosts.End(started.Pid, started.Started)).ConfigureAwait(false);
         if (failed is not (true, true))
         {
             // Two hosts of one profile cannot run, so the previous one is not started over it. Not counted: the next
@@ -145,13 +145,13 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
             return Said(SwitchResult.Unfinished, recorded, $"{to.Version}'s host {why} and {NotEnded(failed.Item1)} (pid {started!.Pid}); the next look tries again", null, forced, proof);
         }
         // The version that worked comes back before anything is written: the host being away is what a person sees.
-        var returned = await Unstopped(() => hosts.Start(profile, back)).ConfigureAwait(false);
+        var returned = await StartAsync(profile, back).ConfigureAwait(false);
         TimeSpan? down = gone is { } at ? time.GetElapsedTime(at) : null;
         var failedAt = time.GetUtcNow();
         var counted = write(recorded, recorded.WithFailedProof(to.Version, failedAt));
         return Said(SwitchResult.Returned, counted ?? recorded, $"could not switch to {to.Version}: its host {why}. "
-            + (returned is (true, not null) ? $"Still on {back.Version}, which was started again"
-                : !returned.Returned ? $"Starting {back.Version} again {NotBack}; the next look sees what runs"
+            + (returned is (true, not null, _) ? $"Still on {back.Version}, which was started again"
+                : !returned.Returned ? $"Starting {back.Version} again {(returned.Earlier ? StillStarting(profile) : NotBack)}; the next look sees what runs"
                 : $"{back.Version} could not be started again either; the next look starts it")
             + (counted is not null ? $" (failed proof {counted.FailedProofsOf(to.Version, failedAt)} of {InstallState.FailedProofLimit})"
                 : "; this failed proof could not be written to the record, so the next look is handed it to count"),
@@ -165,6 +165,22 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
     }
 
     static readonly string NotBack = $"did not return within {CallWithin.TotalSeconds:0} s";
+    static string StillStarting(string profile) => $"was not asked: a start of {profile}'s host from an earlier look has not returned";
+
+    // A start given up on after CallWithin may still create a host. Until it returns, no other start of that profile
+    // is made, by this look or a later one (#8821's review): two hosts of one profile cannot run.
+    readonly Dictionary<string, Task> starting = new(StringComparer.Ordinal);
+    async Task<(bool Returned, HostSeen? Value, bool Earlier)> StartAsync(string profile, VersionRef version)
+    {
+        var mine = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (starting)
+        {
+            if (starting.TryGetValue(profile, out var earlier) && !earlier.IsCompleted) { return (false, null, true); }
+            starting[profile] = mine.Task;
+        }
+        var (returned, value) = await Unstopped(() => { try { return hosts.Start(profile, version); } finally { mine.TrySetResult(); } }).ConfigureAwait(false);
+        return (returned, value, false);
+    }
     static string NotEnded(bool returned) => returned ? "could not be ended" : $"could not be ended (the call {NotBack})";
 
     // A call run off the sequence and waited for no longer than `within`. One that has not returned by then is
@@ -195,21 +211,24 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
     }
 
     // Ending or starting a host is never cancelled part-way: once the old host is asked to go, a cancel would leave
-    // no host running. Each call is still bounded by CallWithin. One given up on at its bound is still this switcher's
-    // until it returns (#9251): it may yet end or start a host, so nothing else is done to the profile meanwhile.
-    Task<(bool Returned, T? Value)> Unstopped<T>(Func<T> call)
+    // no host running. Each call is still bounded by CallWithin.
+    Task<(bool Returned, T? Value)> Unstopped<T>(Func<T> call) => Off(call, CallWithin, CancellationToken.None);
+
+    // An end given up on at its bound is still this switcher's until it returns (#9251): it may yet end the host a
+    // later look would commit, so RunAsync does nothing meanwhile.
+    Task<(bool Returned, T? Value)> Ending<T>(Func<T> call)
     {
         Interlocked.Increment(ref outstanding);
-        return Off(() =>
+        return Unstopped(() =>
         {
             try { return call(); }
             finally { Interlocked.Decrement(ref outstanding); }
-        }, CallWithin, CancellationToken.None);
+        });
     }
 
     int outstanding;
 
-    // True while an end or a start this switcher asked for has not returned, however long ago it was given up on.
+    // True while an end this switcher asked for has not returned, however long ago it was given up on.
     public bool Outstanding => Volatile.Read(ref outstanding) > 0;
 
     // Cancels what is still asked of a host, off the sequence: a cancellation callback that blocks holds nothing here.

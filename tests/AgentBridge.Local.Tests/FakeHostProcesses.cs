@@ -122,7 +122,7 @@ sealed class FakeHostProcesses : IHostProcesses
         return true;
     }
 
-    // The call ("ask", "end", "start" or "proof") that blocks before it returns, until the test is over; and one that
+    // The call ("ask", "end", "start", "start <version>" or "proof") that blocks before it returns, until the test is over; and one that
     // takes a second, on the pool, as a real one does.
     public string? Blocks, Slow;
     public int WritesAllowed = int.MaxValue;
@@ -242,7 +242,7 @@ sealed class FakeHostProcesses : IHostProcesses
     public HostSeen? Start(string profile, VersionRef version)
     {
         Guard();
-        Block("start");
+        Block(Blocks == $"start {version.Version}" ? Blocks : "start");   // "start 0.1.4" blocks that version's start only
         Assert.DoesNotContain(AliveNow, p => p.Seen.Profile == profile);   // two hosts of one profile never run
         if (CannotStart.Contains(version.Version)) { Journal.Add($"{Elapsed.TotalSeconds:0.000} start refused {version.Version}"); return null; }
         var seen = Run(profile, version);
