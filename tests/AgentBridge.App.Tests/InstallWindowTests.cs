@@ -147,6 +147,7 @@ public sealed class InstallWindowTests
     // window hours a person set are kept for Daily window. A window chosen without either stays the window.
     [Theory]
     [InlineData(UpdateWhenReady.RestartToUpdate, false)]
+    [InlineData(UpdateWhenReady.RestartToUpdate, true)]
     [InlineData(UpdateWhenReady.InstallBetweenTurns, true)]
     [InlineData(null, true)]
     public void A_saved_Restart_to_update_or_hold_reads_as_At_once_and_keeps_the_hours(UpdateWhenReady? when, bool hold)
