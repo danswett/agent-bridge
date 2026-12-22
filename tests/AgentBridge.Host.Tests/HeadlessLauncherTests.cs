@@ -1107,6 +1107,25 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(heldBefore, holding.ContainsKey(key));
     }
 
+    // #8257 review (HwXmu): a refused resume lets go of its prompt and spawn settings while it still owns the request's claim, so a retry
+    // arriving during that cleanup is refused as already starting, never left to lose its own prompt or settings to it.
+    [Fact]
+    public async Task A_retry_arriving_during_a_refused_resumes_cleanup_is_refused_as_already_starting()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Ended();
+        var key = Guid.NewGuid();
+        var headless = Open(TimeSpan.FromMilliseconds(50), exited: _ => true);
+        Task<LaunchResult>? retry = null;
+        headless.ReleaseFirstPrompt = _ => retry ??= headless.LaunchAsync(Reopen(key, session), CancellationToken.None);
+
+        var refused = await headless.LaunchAsync(Reopen(key, session) with { StillFresh = () => "refused: the source's slot went stale" }, CancellationToken.None);
+
+        Assert.Equal((LaunchOutcome.Refused, "refused: the source's slot went stale"), (refused.Outcome, refused.Reason));
+        var result = await retry!.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal((LaunchOutcome.Refused, "this launch request is already starting"), (result.Outcome, result.Reason));
+    }
+
     // #8257 review: recovery's give-up holds the request's claim while it marks the row, so a replay arriving meanwhile is refused as already
     // starting rather than taking the claim and having its own attempt failed under it.
     [Fact]
