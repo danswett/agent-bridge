@@ -2461,6 +2461,17 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal(0, PushStore.Load(StorePath, "A").ApnsCount);
     }
 
+    // #2981 review: a host started as another account with push off still forgets the old account's registrations.
+    [Fact]
+    public void A_start_with_push_off_forgets_another_accounts_registrations()
+    {
+        var a = PushStore.Load(StorePath, "A");
+        a.Bind("A");
+        a.PutApns(new ApnsRegistration(Phone, "iPhone", "prod", "01020304", B64Url.Encode(new byte[32]), "p", "q", T));
+        Assert.Null(PushNotifier.Open(false, StorePath, "B", _ => throw new InvalidOperationException("push is off")));
+        Assert.Equal(0, PushStore.Load(StorePath, "A").ApnsCount);
+    }
+
     // #2981 review: a revocation whose removal cannot be saved is retried with a backoff, not on every trust change.
     [Fact]
     public void A_revoked_native_registration_that_cannot_be_removed_is_retried_with_a_backoff()
@@ -2529,6 +2540,28 @@ public sealed class PushNotifierTests : IDisposable
         notifier.Attach(new FakeSender("2"));
         Assert.Equal("2", store.Account);
         Assert.Empty(store.All);
+    }
+
+    // #2981 review: a notice already on its way when the host signs in to another account is never
+    // retried, even to the same device enrolled again under the new account.
+    [Fact]
+    public async Task A_notice_in_flight_across_an_account_switch_is_not_retried_to_the_new_account()
+    {
+        Start();
+        Subscribe(Phone);
+        sender.Respond = _ =>
+        {
+            notifier.AccountChanged("2");
+            Subscribe(Phone, peer: Peer(Phone, account: "2"));
+            return new PushResult(503, "busy");
+        };
+        source.Upsert(S("s1", SessionStatus.Waiting, question: Q("q1")));
+        await After(TimeSpan.FromSeconds(2));
+        sender.Respond = null;
+        await After(TimeSpan.FromMinutes(10));
+
+        Assert.Equal(1, sender.Attempts);
+        Assert.Equal(0, notifier.Pending);
     }
 
     // #2981 review: signing in to another account and back before the relay reconnects discards a request in flight.
