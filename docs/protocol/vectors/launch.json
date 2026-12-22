@@ -2402,6 +2402,46 @@
       "step": "read",
       "csharp": "reads it, the field its type's default",
       "pwa": "reads it, the field absent or filled in from another"
+    },
+    {
+      "vector": "LaunchRequest/a-launch-brief-without-its-shown-digest",
+      "issue": 8476,
+      "differs": "pwa",
+      "step": "check",
+      "csharp": "LaunchProtocol.Check refuses the brief",
+      "pwa": "checkLaunch ignores launchBrief until T5c"
+    },
+    {
+      "vector": "LaunchRequest/a-launch-brief-without-a-provider",
+      "issue": 8476,
+      "differs": "pwa",
+      "step": "check",
+      "csharp": "LaunchProtocol.Check refuses the brief",
+      "pwa": "checkLaunch ignores launchBrief until T5c"
+    },
+    {
+      "vector": "LaunchRequest/a-launch-brief-on-a-resume",
+      "issue": 8476,
+      "differs": "pwa",
+      "step": "check",
+      "csharp": "LaunchProtocol.Check refuses the brief",
+      "pwa": "checkLaunch ignores launchBrief until T5c"
+    },
+    {
+      "vector": "LaunchRequest/a-launch-brief-on-a-one-shot",
+      "issue": 8476,
+      "differs": "pwa",
+      "step": "check",
+      "csharp": "LaunchProtocol.Check refuses the brief",
+      "pwa": "checkLaunch ignores launchBrief until T5c"
+    },
+    {
+      "vector": "LaunchRequest/a-form-launch-with-a-previewed-brief",
+      "issue": 8476,
+      "differs": "pwa",
+      "step": "build",
+      "csharp": "sends the brief",
+      "pwa": "drops launchBrief until T5c"
     }
   ]
 }

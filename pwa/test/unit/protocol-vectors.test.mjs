@@ -562,6 +562,10 @@ const NOT_REPLAYED = {
   RelayMessageUnavailable: 'local typed relay result; no PWA typed relay client yet (#5566)',
   RelayMessageRefused: 'local typed relay result; no PWA typed relay client yet (#5566)',
   FleetFlagsRead: 'each host\'s fleet flags read, shown in the Windows app only; the PWA view is a follow-up (#6873)',
+  LaunchBriefChoice: 'the PWA Launch form\'s brief comes with T5c (#8476)',
+  BriefPreviewRequest: 'the PWA Launch form\'s brief comes with T5c (#8476)',
+  BriefPreviewResult: 'the PWA Launch form\'s brief comes with T5c (#8476)',
+  LaunchBriefDigest: 'the PWA Launch form\'s brief comes with T5c (#8476)',
 };
 
 // ---- the replay ----
