@@ -111,12 +111,43 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
         }
     }
 
-    RemoteAuthorization Renaming(bool enabled)
+    // #9067 (owner u74 C1): the remote-title person pin is Phase 2. With agents.restrictions off another machine of the account
+    // (its host, and the fleet tools on it) may set a title too: listed by the relay as a host with pins off, holding a current host
+    // pin with pins on. The read-only service role and a test device are still refused, and with restrictions on (or unwired)
+    // nothing changes, in the same words.
+    [Theory]
+    [InlineData(false, "host", null, "off", true)]
+    [InlineData(false, "host", null, "on", false)]
+    [InlineData(false, "host", null, "unwired", false)]
+    [InlineData(false, "test", null, "off", false)]
+    [InlineData(false, "phone", null, "off", true)]
+    [InlineData(true, "host", TrustedPeerStore.Host, "off", true)]
+    [InlineData(true, "host", TrustedPeerStore.Host, "on", false)]
+    [InlineData(true, "host", TrustedPeerStore.Service, "off", false)]
+    [InlineData(true, "phone", TrustedPeerStore.Person, "off", true)]
+    public async Task With_restrictions_off_another_machine_of_the_account_may_set_a_title(bool pins, string kind, string? role, string restrictions, bool allowed)
+    {
+        using var policy = Renaming(enabled: pins, restrictions == "unwired" ? null : () => restrictions == "off");
+        var peer = await PeerAsync(kind);
+        if (role is not null) { Pin(peer, role); }
+        var response = await RenameAsync(peer, "Fleet title");
+        Assert.Equal(allowed, response.GetProperty("ok").GetBoolean());
+        Assert.Equal(allowed ? "Fleet title" : null, source.Get(SessionId)!.DisplayTitle);
+        if (!allowed)
+        {
+            Assert.Equal(pins
+                ? "This machine takes renames only from a device pinned to it as yours, and this one isn't (or its pin has expired). Rename the session in Slipgates on that machine instead."
+                : "Only your Slipgates app on a phone, browser or computer can rename a session. Rename it there instead.",
+                response.GetProperty("error").GetString());
+        }
+    }
+
+    RemoteAuthorization Renaming(bool enabled, Func<bool>? restrictionsOff = null)
     {
         var titles = new AgentBridge.Host.Fleet.SessionTitles(fixture.Root);
         source.DisplayTitle = titles.Get;
         var sessions = new SessionService(source, new MachineInfo(host.Id, "Fixture", "windows", "0.1.0")) { SessionTitles = titles };
-        var policy = new RemoteAuthorization(enabled, store, time);
+        var policy = new RemoteAuthorization(enabled, store, time, restrictionsOff);
         policy.Attach(host.Hub);
         host.Hub.Handler = policy.Handler(sessions);
         return policy;
@@ -671,6 +702,36 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
             .Select(l => JsonSerializer.Deserialize<AgentAuditEntry>(l, ProtocolJson.Options)!).Where(r => r.Action == SessionHeadless.Op).ToArray();
         Assert.Equal(["attempted", "converted"], rows.Select(r => r.Outcome));
         Assert.All(rows, r => Assert.Equal((SessionId, $"person:{peer.Id}"), (r.Target, r.Principal)));
+    }
+
+    // question.input (sensitive) reaches only the person's own device over the relay; another host, a tool or agent (test kind)
+    // on it, and a service never get it. With agents.restrictions off another host may rename, but it is still not the person.
+    [Theory]
+    [InlineData(false, "pwa", null, true, false)]
+    [InlineData(false, "host", null, false, false)]
+    [InlineData(false, "test", null, false, false)]
+    [InlineData(true, "pwa", TrustedPeerStore.Person, true, false)]
+    [InlineData(true, "host", TrustedPeerStore.Service, false, false)]
+    [InlineData(true, "pwa", TrustedPeerStore.Service, false, false)]
+    [InlineData(false, "host", null, false, true)]
+    [InlineData(false, "pwa", null, true, true)]
+    public async Task Question_input_goes_over_the_relay_only_to_the_persons_device(bool pins, string kind, string? role, bool shown, bool restrictionsOff)
+    {
+        var asking = new FleetPublisherTests.Source();
+        asking.Sessions = [asking.Sessions[0] with { Status = SessionStatus.Waiting,
+            Question = FleetPublisherTests.Ask(QuestionKind.Approval) with { Input = "deploy --token secret-token-6c1" } }];
+        authorization.Dispose();
+        authorization = new RemoteAuthorization(pins, store, time, () => restrictionsOff);
+        authorization.Attach(host.Hub);
+        host.Hub.Handler = authorization.Handler(new SessionService(asking, new MachineInfo(host.Id, "Host", "windows", "0.1.0")));
+        var peer = await PeerAsync(kind);
+        if (role is not null) { Pin(peer, role); }
+        var channel = await peer.Hub.OpenAsync(host.Id, Patience);
+
+        var sent = Result(await channel.RequestAsync(Ops.SessionGet, new { id = asking.Sessions[0].Id }, Patience)).GetRawText();
+
+        Assert.Contains("private question text", sent);
+        Assert.Equal(shown, sent.Contains("secret-token-6c1", StringComparison.Ordinal));
     }
 
     // The roster's own record of the device (kind and platform), never the channel's declaration.
