@@ -29,7 +29,7 @@ public static class ConfigCommands
     [
         "permissions.remoteApproval", "permissions.trustedPeers", "permissions.remoteManage", "permissions.escapedApproval", "permissions.escapedApprovalDevices", "permissions.phoneSignIn", "push.enabled", "delivery.readOnly",
         "sessions.restoreOnStart", "fleet.share", "load.enabled",
-        "agents.fleetRoleLaunch", "agents.headless.copilot",
+        "agents.fleetRoleLaunch", "agents.headless.copilot", "agents.headless.cancelStuckTurns",
         "launch.enabled", "launch.hiddenConsole", "launch.defaultWorkspace", "launch.defaultAgent", "launch.permissions",
         "launch.worktrees.root", "launch.worktrees.limit", "launch.worktrees.idleHours",
         "launch.profiles", "launch.defaultProfile", "launch.resumeCount", "launch.remoteFolderTrust", "launch.remoteFolderTrustDevices",
@@ -206,7 +206,8 @@ public static class ConfigCommands
         }
         if (!Save(path, root, error)) { return 1; }
         output.WriteLine($"{(value is null ? "Unset" : "Set")} {key}." + (key.StartsWith("agentMessaging.", StringComparison.Ordinal) ? " It applies from the next message; no restart is needed."
-            : key == "agents.headless.copilot" ? " It applies from the next launch; no restart is needed." : " Restart agent-bridge-host serve to apply it."));
+            : key == "agents.headless.copilot" ? " It applies from the next launch; no restart is needed."
+            : key == "agents.headless.cancelStuckTurns" ? " It applies from the host's next check; no restart is needed." : " Restart agent-bridge-host serve to apply it."));
         return 0;
     }
 
