@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using AgentBridge.Inbox.Contract;
@@ -23,8 +24,11 @@ public sealed class KeeperDrain : IDisposable
     readonly string session;
     readonly FileStream held;
     readonly Func<DateTimeOffset> clock;
-    readonly SemaphoreSlim pass = new(1, 1), reconciling = new(1, 1), answering = new(1, 1);
-    int again, answersAgain;
+    readonly SemaphoreSlim pass = new(1, 1), reconciling = new(1, 1);
+    readonly Sweep answering = new(Kind.Control), urging = new(Kind.Urgent);
+    int again;
+    enum Kind { Ordered, Control, Urgent }
+    sealed class Sweep(Kind kind) { public readonly Kind Kind = kind; public readonly SemaphoreSlim Gate = new(1, 1); public int Again; }
 
     KeeperDrain(InboxHost host, InboxStore store, string session, FileStream held, Func<DateTimeOffset> clock) =>
         (this.host, this.store, this.session, this.held, this.clock) = (host, store, session, held, clock);
@@ -41,6 +45,23 @@ public sealed class KeeperDrain : IDisposable
     }
 
     public HostPhase Phase => host.Phase;
+
+    // #8600: the session's mail not yet admitted by the runtime: the one a pass is waiting on and every one behind it, not the runtime's own
+    // FIFO alone (ACP holds one there while the turn runs), with how many are urgent, the oldest of them and when it was admitted. Mail held
+    // for good is skipped by the pass, so it is not behind anything. Read every 15s while a turn holds mail, so it reads only this session's
+    // rows off the plaintext columns; an append's class is in its sealed envelope, opened once per operation and kept while it waits.
+    public (int Count, int Urgent, Guid? Oldest, DateTimeOffset? Since) Backlog
+    {
+        get
+        {
+            var behind = store.Waiting(session).Where(w => w.Verb != Verb.Answer && (w.Reason is not { } why
+                || !why.StartsWith(InboxHost.Held, StringComparison.Ordinal) && !why.StartsWith("unsupported:", StringComparison.Ordinal))).ToList();
+            foreach (var gone in urgent.Keys.Except(behind.Select(w => w.Op))) { urgent.TryRemove(gone, out _); }
+            var count = behind.Count(w => w.Verb == Verb.Append && urgent.GetOrAdd(w.Op, op => store.Sent(op)?.Fields.Class == MessageClass.Urgent));
+            return behind is [var first, ..] ? (behind.Count, count, first.Op, first.AcceptedAt) : (0, 0, null, null);
+        }
+    }
+    readonly ConcurrentDictionary<Guid, bool> urgent = new();
 
     // Test-only: runs at the start of each pass; internal, visible only to AgentBridge.Inbox.Tests.
     internal Action? Fault { get; set; }
@@ -65,7 +86,8 @@ public sealed class KeeperDrain : IDisposable
         // the progress of work already handed off now; the pass's own claim is live and skipped. Headless ask_user Q2: that call also dispatches
         // queued answers, since the turn holding the prompt may be waiting on one of them (contract §2: answers go ahead of blocked next-turn appends).
         // Answers never wait on reconciliation: each is fenced to its own open question, and a retained uncertain claim is never queued.
-        if (pass.CurrentCount == 0) { await ReconcileAsync(ct); await AnswersAsync(ct); }
+        // Urgent mail likewise never waits behind the pass: an adapter that can steer takes it into the running turn (CopilotAcpAdapter).
+        if (pass.CurrentCount == 0) { await ReconcileAsync(ct); await SweepAsync(answering, ct); Urge(ct); }
         while (Volatile.Read(ref again) == 1 && await pass.WaitAsync(0, ct))
         {
             try
@@ -75,9 +97,10 @@ public sealed class KeeperDrain : IDisposable
                 // Retained claims the start could not reconcile (its negotiation or a query failed) are retried first; an unreachable runtime
                 // hands nothing off this pass, so a later pass retries both.
                 var reconciled = await ReconcileAsync(ct);
-                await AnswersAsync(ct);
+                await SweepAsync(answering, ct);
                 if (!reconciled) { continue; }
-                foreach (var id in Queued(controls: false))
+                Urge(ct);
+                foreach (var id in Queued(Kind.Ordered))
                 {
                     ct.ThrowIfCancellationRequested();
                     if (Waiting((await host.DispatchAsync(id, ct)).Receipt)) { break; }
@@ -96,22 +119,25 @@ public sealed class KeeperDrain : IDisposable
     }
 
     // The session's queued answers, outside the ordered pass: none waits behind mail or another answer's retry, and each is fenced to its own
-    // question. One sweep at a time; a call meanwhile marks it, so an answer admitted mid-sweep is still taken.
-    async Task AnswersAsync(CancellationToken ct)
+    // question. Urgent appends sweep the same way, in their own order, so a steering adapter delivers them while the pass waits on a held
+    // prompt (contract: urgent grants priority, not an abort). One sweep of each at a time; a call meanwhile marks it, so work admitted
+    // mid-sweep is still taken.
+    async Task SweepAsync(Sweep sweep, CancellationToken ct)
     {
-        Volatile.Write(ref answersAgain, 1);
-        while (Volatile.Read(ref answersAgain) == 1 && await answering.WaitAsync(0, ct))
+        Volatile.Write(ref sweep.Again, 1);
+        while (Volatile.Read(ref sweep.Again) == 1 && await sweep.Gate.WaitAsync(0, ct))
         {
             try
             {
-                Volatile.Write(ref answersAgain, 0);
-                foreach (var id in Queued(controls: true))
+                Volatile.Write(ref sweep.Again, 0);
+                foreach (var id in Queued(sweep.Kind))
                 {
                     ct.ThrowIfCancellationRequested();
-                    await host.DispatchAsync(id, ct);
+                    // Urgent mail keeps the ordered pass's retry barrier among itself; each answer or cancel is fenced alone, so none waits.
+                    if (Waiting((await host.DispatchAsync(id, ct)).Receipt) && sweep.Kind == Kind.Urgent) { break; }
                 }
             }
-            finally { answering.Release(); }
+            finally { sweep.Gate.Release(); }
         }
     }
 
@@ -145,6 +171,9 @@ public sealed class KeeperDrain : IDisposable
         catch (Exception error) when (error is not OutOfMemoryException && !ct.IsCancellationRequested) { failed?.Invoke(error); }
     }
 
+    // Not awaited: an urgent message held until the turn ends (no steering) never holds back the caller or the ordered pass.
+    void Urge(CancellationToken ct) => _ = SweepAsync(urging, ct).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+
     // §4 GC rides the timer, at most once an hour per drain. It is store maintenance, not delivery: it sweeps every session's acknowledged,
     // retention-expired results (an ended session has no keeper left to sweep its own), under the host gate, never touching live work.
     internal static readonly TimeSpan CollectEvery = TimeSpan.FromHours(1);
@@ -159,7 +188,7 @@ public sealed class KeeperDrain : IDisposable
     }
 
     // Controls are answers at queued and turn cancels at cancel-requested (FABLE step 7): both must reach a turn the ordered pass waits behind.
-    IEnumerable<Guid> Queued(bool controls)
+    IEnumerable<Guid> Queued(Kind kind)
     {
         var latest = new Dictionary<Guid, ReceiptState>();
         var order = new List<Guid>();
@@ -168,10 +197,16 @@ public sealed class KeeperDrain : IDisposable
             if (!latest.ContainsKey(op)) { order.Add(op); }
             latest[op] = state;
         }
-        return order.Where(op => (latest[op] == ReceiptState.Queued || controls && latest[op] == ReceiptState.CancelRequested)
-            && store.Load(op) is { } env && env.Fields.Destination.LogicalSessionId == session
-            && (controls ? env.Fields.Verb == (latest[op] == ReceiptState.Queued ? Verb.Answer : Verb.CancelTurn) : env.Fields.Verb != Verb.Answer)).ToList();
+        return order.Where(op => latest[op] is ReceiptState.Queued or ReceiptState.CancelRequested && store.Load(op) is { } env && env.Fields.Destination.LogicalSessionId == session && Of(env.Fields, latest[op]) == kind).ToList();
     }
+    static Kind? Of(EnvelopeFields f, ReceiptState state) => state switch
+    {
+        ReceiptState.CancelRequested when f.Verb == Verb.CancelTurn => Kind.Control,
+        ReceiptState.Queued when f.Verb == Verb.Answer => Kind.Control,
+        ReceiptState.Queued when f is { Verb: Verb.Append, Class: MessageClass.Urgent } => Kind.Urgent,
+        ReceiptState.Queued => Kind.Ordered,
+        _ => null,
+    };
 
     public void Dispose()
     {
@@ -179,6 +214,6 @@ public sealed class KeeperDrain : IDisposable
         held.Dispose();
         pass.Dispose();
         reconciling.Dispose();
-        answering.Dispose();
+        answering.Gate.Dispose(); urging.Gate.Dispose();
     }
 }
