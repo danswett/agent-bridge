@@ -373,11 +373,29 @@ public sealed class CallerGuardTests
                 Assert.Contains("no app is trusted", notes[0]); // the phrase the update lab (#8528) counts as a refusal
                 Assert.DoesNotContain("falls back to", notes[0]);
             }
-            foreach (var damaged in new[] { "", "{}", "{not json", $$"""{"Target":{{Target("0.1.2", 'a')}},"PackageLength":10,"Files":[],"Required":[],"Extra":1}""" })
+            var t = Target("0.1.2", 'a');
+            foreach (var damaged in new[]
+            {
+                "", "{}", "{not json", $$"""{"Target":{{t}},"PackageLength":10,"Files":[],"Required":[],"Extra":1}""",
+                // What SlotPointer.Recall rejects is a Mismatch too (#8485 Copilot): it reads null and the launcher pins again.
+                $$"""{"Target":{{t}},"PackageLength":0,"Files":[{"Name":"AgentBridge.exe","Length":3,"Sha256":"{{Hex('C')}}"}],"Required":[]}""",
+                $$"""{"Target":{{t}},"PackageLength":10,"Files":[{"Name":"AgentBridge.exe","Length":3,"Sha256":"{{Hex('c')}}"}],"Required":[]}""",
+                $$"""{"Target":{{t}},"PackageLength":10,"Files":[{"Name":"AgentBridge.exe","Length":3}],"Required":[]}""",
+                $$"""{"Target":{{t}},"PackageLength":10,"Files":[{"Name":"AgentBridge.exe","Length":3,"Sha256":"{{Hex('C')}}"},{"Name":"agentbridge.EXE","Length":3,"Sha256":"{{Hex('C')}}"}],"Required":[]}""",
+                $$"""{"Target":{{t}},"PackageLength":10,"Files":[{"Name":"AgentBridge.exe","Length":3,"Sha256":"{{Hex('C')}}"}],"Required":["../x"]}""",
+                $$"""{"Target":{{t}},"PackageLength":10,"Files":[{"Name":"AgentBridge.exe","Length":3,"Sha256":"{{Hex('C')}}"}]}""",
+                $$"""{"Target":{{t}},"PackageLength":10,"Files":[{"Name":"AgentBridge.exe","Length":3,"Sha256":"{{Hex('C')}}"},{"Name":"\uD800","Length":3,"Sha256":"{{Hex('C')}}"}],"Required":[]}""",
+            })
             {
                 File.WriteAllText(Path.Combine(root, "slots", $"0.1.2-{Hex('a')}.verified.json"), damaged);
                 Assert.Empty(Named(payload));
             }
+            // A byte order mark, which Recall's stream read skips, is no damage.
+            File.WriteAllText(Path.Combine(root, "slots", $"0.1.2-{Hex('a')}.verified.json"),
+                $$"""{"Target":{{t}},"PackageLength":10,"Files":[{"Name":"AgentBridge.exe","Length":3,"Sha256":"{{Hex('C')}}"}],"Required":[]}""",
+                new System.Text.UTF8Encoding(true));
+            Assert.Equal([Final(a)], Named(payload));
+            Verify(root, "0.1.2", 'a', entry: "Other.exe");
             // A verified Previous is still trusted beside a mismatched Current: the launcher starts it if the Pin fails.
             Point(root, Target("0.1.2", 'a'), Target("0.1.1", 'b'));
             Assert.Equal([Final(b)], Named(payload));
@@ -393,6 +411,17 @@ public sealed class CallerGuardTests
             Assert.Empty(Named(payload, notes));
             Assert.Single(notes, n => n.Contains("verifies it again in full") && n.Contains("no app is trusted"));
             Directory.Delete(kept);
+            // Nor is a linked one (#8485 Copilot): Recall's NoLinks reads null for it, so it is a Mismatch, not current\.
+            var elsewhere = Directory.CreateTempSubdirectory("ab-slot-link-").FullName;
+            try
+            {
+                Junction(kept, elsewhere);
+                notes.Clear();
+                Assert.Empty(Named(payload, notes));
+                Assert.Single(notes, n => n.Contains("verifies it again in full") && n.Contains("no app is trusted"));
+                Directory.Delete(kept);
+            }
+            finally { Directory.Delete(elsewhere, true); }
             Verify(root, "0.1.2", 'a');
 
             // A kept verification that is there but cannot be opened is not a reason to trust current\ (#8485 Q12 P2): the
@@ -419,6 +448,14 @@ public sealed class CallerGuardTests
                 Assert.Equal([Final(current)], Named(payload, notes));
                 Assert.Single(notes, n => n.Contains("not one the launcher would load") && n.Contains("falls back"));
             }
+            // A string LoadState cannot decode (a lone surrogate) is damage too, not a throw past the fallback.
+            Point(root, good.Replace("\"m\"", "\"\\uD800\""), null);
+            notes.Clear();
+            Assert.Equal([Final(current)], Named(payload, notes));
+            Assert.Single(notes, n => n.Contains("not one the launcher would load"));
+            // A byte order mark, which LoadState's stream read skips, is not.
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{good}},"Previous":null,"Generation":1}""", new System.Text.UTF8Encoding(true));
+            Assert.Equal([Final(a)], Named(payload));
             // A folder not named for its version and digest, which the launcher loads (CheckReference does not tie them),
             // is refused alone (#8485 GPT P2): as Previous, Current is still trusted and current\ is not.
             var unbound = new[]

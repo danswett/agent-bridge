@@ -116,7 +116,11 @@ public static class SlotLayout
         using (document)
         {
             var state = document.RootElement;
-            if (!PointerShape(state)) { return Fallback(root, entry, "the slot pointer is not one the launcher would load", note); }
+            bool shaped;
+            // A string that cannot be decoded (a lone surrogate) makes LoadState throw, which the launcher reads as damaged.
+            try { shaped = PointerShape(state); }
+            catch (InvalidOperationException) { shaped = false; }
+            if (!shaped) { return Fallback(root, entry, "the slot pointer is not one the launcher would load", note); }
             var named = new List<string>(2);
             var refused = new List<string>(2);
             string? mismatched = null;
@@ -216,7 +220,7 @@ public static class SlotLayout
         if (file.Length is <= 0 or > 8192) { throw new InvalidDataException("slot pointer size"); }
         var bytes = new byte[file.Length];
         file.ReadExactly(bytes);
-        return JsonDocument.Parse(bytes, new() { AllowDuplicateProperties = false, MaxDepth = 8 });
+        return JsonDocument.Parse(WithoutBom(bytes), new() { AllowDuplicateProperties = false, MaxDepth = 8 });
     }
 
     // What SlotPointer.LoadState (with CheckReference) accepts, and no more: exactly Current, Previous and Generation
@@ -276,9 +280,15 @@ public static class SlotLayout
     static Verification Verified(string root, string name, JsonElement target, string entry, long length)
     {
         var path = Path.Combine(root, "slots", name + ".verified.json");
-        NoLinksBelow(root, path);
-        try { if ((File.GetAttributes(path) & FileAttributes.Directory) != 0) { return Verification.Mismatch; } }
+        // A linked record, or one whose attributes cannot be read, is there and not usable: Recall reads null for it and
+        // the launcher verifies the slot again, so it is a Mismatch, never a reason to fall back to current\.
+        try
+        {
+            NoLinksBelow(root, path);
+            if ((File.GetAttributes(path) & FileAttributes.Directory) != 0) { return Verification.Mismatch; }
+        }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return Verification.Absent; }
+        catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException or ArgumentException) { return Verification.Mismatch; }
         byte[] bytes;
         try
         {
@@ -292,18 +302,44 @@ public static class SlotLayout
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return Verification.Mismatch; }
         try
         {
-            using var document = JsonDocument.Parse(bytes, new() { AllowDuplicateProperties = false, MaxDepth = 8 });
+            using var document = JsonDocument.Parse(WithoutBom(bytes), new() { AllowDuplicateProperties = false, MaxDepth = 8 });
             var verified = document.RootElement;
             return Only(verified, "Target", "PackageLength", "Files", "Required")
                 && verified.TryGetProperty("Target", out var bound) && JsonElement.DeepEquals(bound, target)
-                && verified.TryGetProperty("Files", out var files) && files.ValueKind == JsonValueKind.Array
-                && files.EnumerateArray().Any(f => f.ValueKind == JsonValueKind.Object
-                    && string.Equals(Text(f, "Name"), entry, StringComparison.OrdinalIgnoreCase)
-                    && f.TryGetProperty("Length", out var l) && l.ValueKind == JsonValueKind.Number && l.TryGetInt64(out var n) && n == length)
+                && verified.TryGetProperty("PackageLength", out var packageLength) && packageLength.ValueKind == JsonValueKind.Number
+                    && packageLength.TryGetInt64(out var p) && p > 0
+                && verified.TryGetProperty("Required", out var required) && required.ValueKind == JsonValueKind.Array
+                    && required.EnumerateArray().All(r => r.ValueKind == JsonValueKind.String && SafeRelative(r.GetString()!))
+                && verified.TryGetProperty("Files", out var files) && Recallable(files)
+                && files.EnumerateArray().Any(f => string.Equals(Text(f, "Name"), entry, StringComparison.OrdinalIgnoreCase)
+                    && f.GetProperty("Length").GetInt64() == length)
                 ? Verification.Matches : Verification.Mismatch;
         }
-        catch (JsonException) { return Verification.Mismatch; }
+        // A string that cannot be decoded (a lone surrogate) is read as damaged, as Recall reads it.
+        catch (Exception e) when (e is JsonException or InvalidOperationException) { return Verification.Mismatch; }
     }
+
+    // The Files SlotPointer.Recall accepts, and no more: non-empty, each with a safe relative Name (unique, ignoring case),
+    // a Length >= 0 and an uppercase SHA-256. An aligned copy of Recall's checks: a change to either must be made to both.
+    static bool Recallable(JsonElement files)
+    {
+        if (files.ValueKind != JsonValueKind.Array || files.GetArrayLength() == 0) { return false; }
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var f in files.EnumerateArray())
+        {
+            if (f.ValueKind != JsonValueKind.Object || Text(f, "Name") is not { } fileName || !SafeRelative(fileName) || !names.Add(fileName)
+                || Text(f, "Sha256") is not { } sha || !Regex.IsMatch(sha, @"\A[0-9A-F]{64}\z")
+                || !f.TryGetProperty("Length", out var l) || l.ValueKind != JsonValueKind.Number || !l.TryGetInt64(out var n) || n < 0) { return false; }
+        }
+        return true;
+    }
+
+    // SlotPayloadRules.SafeRelative: '/'-separated segments, each one Safe.
+    static bool SafeRelative(string path) => path.Length > 0 && path.Split('/').All(Safe);
+
+    // LoadState and Recall parse from a stream, which skips a UTF-8 byte order mark; so does this.
+    static ReadOnlyMemory<byte> WithoutBom(byte[] bytes) =>
+        bytes.AsSpan().StartsWith((ReadOnlySpan<byte>)[0xEF, 0xBB, 0xBF]) ? bytes.AsMemory(3) : bytes;
 
     static string? Existing(string root, string executable)
     {

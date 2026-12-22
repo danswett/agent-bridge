@@ -232,9 +232,22 @@ host also asks *which* process each request comes from, op by op:
 | The caller | How the host tells | May |
 |---|---|---|
 | **Inside an agent session** | The connecting process, or any process it descends from, is a live session's own process (by id and start time, so a reused id does not count), one a launch started, any agent CLI found running (Copilot, Claude, Codex, including under Node or Bun), or an executable named `copilot`, `claude`, `codex` or `agency` | Read: `hello` (offering only `sessions.read` and `usage`), `sessions.list`, `session.get`, `sessions.subscribe`, `usage.*`, `launch.options`, `load.get` (the four figures only, [v1-machine-load.md](v1-machine-load.md#the-local-pipes-load)), `load.read` (a machine's whole load record, [v1-machine-load.md](v1-machine-load.md#loadread-the-users-agents-read_machine_load)), `host.status`, `host.subscribe`, `host.roster.stats`. Everything else is refused: `refused: this connection is from pid 4120, inside the copilot session 1a2b3c4d (pid 3112); …`. That includes `session.history` (`…; reading a session's history is for the person, from the app or a phone`, [v1-history.md](v1-history.md#security-and-authorization)) and `sessions.focus` (`…; telling the host the person is using the app is for the person, from the app or a phone`): a device in use holds back the person's pushes ([v1-sessions.md](v1-sessions.md#while-the-person-uses-a-device-1190)) |
-| **The app** | Not inside an agent session, its whole ancestry read, and its executable is `AgentBridge.exe` (the app) in the host's own folder, which is how the app ships | Everything, `host.manage` included; the script credential ops (`scripts.add`, `scripts.revoke`, `scripts.grant-fleet`, `scripts.revoke-fleet`, `scripts.list`, `scripts.confirm`) only with the confirmation `scripts.confirm` issued on this connection (below) |
+| **The app** | Not inside an agent session, its whole ancestry read, and its executable is `AgentBridge.exe` (the app) in the host's own folder, which is how the app ships, or, in an installation that uses slots, the app of a folder the slot pointer names ([below](#the-app-in-an-installation-that-uses-slots)) | Everything, `host.manage` included; the script credential ops (`scripts.add`, `scripts.revoke`, `scripts.grant-fleet`, `scripts.revoke-fleet`, `scripts.list`, `scripts.confirm`) only with the confirmation `scripts.confirm` issued on this connection (below) |
 | **The host's command line** | Not inside an agent session, its whole ancestry read, and its executable is this host's own (`agent-bridge-host`, as `migrate` and `rollback` run it) | What anything else may, `session.launch`, `session.rename`, `session.title`, `agent.adopt`, `agent.revoke`, `scripts.list` (read only; it no longer changes script credentials), and `host.restart`, which a migration and a rollback need to hand the hook spool over and back ([migration.md](../migration.md)). Nothing else the app may |
 | **Anything else of the user's** | Neither, a process that could not be traced, or one whose ancestry could be read only in part (an agent may be above what was read) | The sessions ops as before except `session.rename`, `session.title` and `session.launch`; `load.get` (the four figures only); `load.read`; `host.status`, `host.subscribe` and `host.roster.stats`; not the other management ops (`only the Slipgates app beside this host may stop, restart, sign in, change settings or read the relay account`) |
+
+#### The app in an installation that uses slots
+
+Both the caller classification above and the reporter exception below take "the app" to be
+`AgentBridge.exe` of any folder the slot pointer names (`SlotLayout.NamedEntries`): its Current
+slot unless a kept verification there does not match it (a Current with no kept verification is
+accepted, and the host logs it), and its Previous slot once verified, so the app of the slot just
+switched away from is still the app. When the pointer is damaged or unreadable, names no usable
+folder, or cannot be read with certainty, it is the app the launcher falls back to,
+`current\AgentBridge.exe` (not a link), and the host logs one line saying why. The exception:
+when Current is refused because its kept verification does not match and no Previous is usable,
+no app is trusted, since the launcher verifies that slot again in full and starts `current\`
+only if that and a repair fail; once the slot is verified again it is trusted.
 
 The `host.agents.fleetRoleLaunch` read exception above also applies to a live
 session read credential; it never permits an agent to change settings.
@@ -245,15 +258,9 @@ or an incomplete parent chain. The pipe's same-user and same-elevation checks st
 apply, and the connecting process's own full executable path must be known and match; an app
 somewhere above another executable does not qualify. This never changes the caller's
 person classification or permits `host.update.depart`, management or Install presses.
-In an installation that uses slots, "the canonical `AgentBridge.exe`" is the app of any
-folder the slot pointer names (`SlotLayout.NamedEntries`): its Current slot unless a kept
-verification there does not match it, and its Previous slot once verified, so the app of the
-slot just switched away from may still report. When the pointer is damaged or unreadable,
-names no usable folder, or cannot be read with certainty, it is the app the launcher falls
-back to, `current\AgentBridge.exe` (not a link), and the host logs one line saying why. The
-exception: when Current is refused because its kept verification does not match and no
-Previous is usable, no app is trusted, since the launcher verifies that slot again in full and
-starts `current\` only if that and a repair fail; once the slot is verified again it is trusted.
+In an installation that uses slots, "the canonical `AgentBridge.exe`" is the app as
+[the app in an installation that uses slots](#the-app-in-an-installation-that-uses-slots) defines it;
+only the ancestry exception here is the reporter's own.
 
 `session.launch` checks caller classification afresh. An untraceable caller is refused
 with `untraceableCaller` and audited as `unknown:local`, without trusting identity fields
