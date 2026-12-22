@@ -200,6 +200,24 @@ public sealed class OrderRoamingTests
         Assert.Empty(a.Order.Groups.Items);
     }
 
+    // #8242 review: turning sync on while reconnecting or before the device key is available still selects the account's slot,
+    // so what is edited then is not left in the local one and lost from view when the reconnect lands.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Turning_on_without_a_device_key_or_while_reconnecting_selects_the_accounts_slot(bool reconnecting)
+    {
+        var a = new Device(time);
+        if (reconnecting) { a.Connect(records); a.Roaming.Disconnected(); } else { a.Roaming.Connected(records, null, Account); }
+        Assert.Null(a.Order.Account);
+        a.Roaming.SetOptedIn([Account]);
+        Assert.Equal((true, Account), (a.Roaming.Enabled, a.Order.Account));
+        var group = a.Order.Groups.Create("Private");
+        a.Order.Groups.SetGroup(K("b"), group);
+        a.Roaming.Connected(records, reconnecting ? a.Identity : null, Account);
+        Assert.Equal((Account, group), (a.Order.Account, a.Order.Groups.GroupOf(K("b"))));
+    }
+
     // #759 W7: signing in to another account on this profile never uploads the first one's order under it.
     [Fact]
     public async Task Another_account_never_gets_this_accounts_order_and_it_comes_back_with_its_account()
