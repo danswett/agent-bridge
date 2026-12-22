@@ -97,8 +97,10 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         foreach (var turn in replayed)
         {
             var same = merged.Count < kept.Count && kept[merged.Count].Prompt?.Text == turn.Prompt?.Text ? kept[merged.Count] : null;
-            // A replay carries no sender: a matching saved turn keeps its prompt's provenance.
-            var prompt = same?.Prompt is { From: { } from } saved && turn.Prompt is { } words ? words with { From = from, Label = saved.Label } : turn.Prompt;
+            // A replay carries no sender: a matching saved turn keeps its prompt's provenance (none for the person's own); one never saved
+            // (a crash before its turn was written) is unknown, so it is never shown as the person's words.
+            var prompt = turn.Prompt is not { } words ? null
+                : same?.Prompt is { } saved ? words with { From = saved.From, Label = saved.Label } : words with { From = UserMessageFrom.Other };
             merged.Add(turn with { Id = IdOf(first + merged.Count, turn.Prompt?.Text), Kind = same?.Kind ?? turn.Kind, At = same?.At ?? turn.At, Prompt = prompt });
         }
         var over = Math.Max(0, merged.Count - HistoryLimits.Kept);
