@@ -50,6 +50,8 @@ public sealed record HistoryRequest
     public required string Id { get; init; }
     public string? Before { get; init; }
     public int? Limit { get; init; }
+    // True asks for ReplyCount, LastReply and LastReplyTurn; only to a host that offers RepliesCapability (#9100).
+    public bool? Replies { get; init; }
 }
 
 // One page of a session's history, or why there is none: Missing (the session is not listed),
@@ -67,6 +69,12 @@ public sealed record HistoryResult
     public bool? Missing { get; init; }
     public bool? Stale { get; init; }
     public string? Unavailable { get; init; }
+    // Only for a request with replies and no before, once the host has read the session's transcript whole:
+    // how many of the main agent's replies had words, each a response part; the id of the newest one's
+    // record, which its parts' ids start with followed by "."; and the turn here holding it, absent when none does.
+    public long? ReplyCount { get; init; }
+    public string? LastReply { get; init; }
+    public string? LastReplyTurn { get; init; }
 
     public static readonly HistoryResult Gone = new() { Missing = true };
     public static readonly HistoryResult StaleCursor = new() { Stale = true };
@@ -145,6 +153,7 @@ public static class HistoryProtocol
 {
     public const string Op = "session.history";
     public const string Capability = "sessions.history";
+    public const string RepliesCapability = "sessions.history.replies";
 
     // Null when the host takes the request; otherwise why not.
     public static string? Check(HistoryRequest r)
@@ -201,7 +210,7 @@ public static class HistoryBudget
         DropOldest((p, _) => p.Kind == HistoryPartKind.Reasoning);
         DropOldest((p, _) => p.Kind == HistoryPartKind.Response && p.Id != lastResponseId);
         DropOldest((p, _) => p.Kind == HistoryPartKind.Delegate);
-        Change(p => p.Question is not null, p => p with { Question = p.Question! with { Message = Limits.KeepStart(p.Question.Message, 2 * 1024)!, Truncated = true } });
+        Change(p => p.Question is not null, p => p with { Question = p.Question! with { Message = Limits.KeepStart(p.Question.Message, 2 * 1024)!, Input = null, Truncated = true } });
         Change(p => p.Question is { Fields.Count: > 0 }, p => p with { Question = p.Question! with { Fields = [], Truncated = true } });
         Change(p => p.Answer is not null, p => p with { Answer = null, Truncated = true });
         Change(p => p.Id == lastResponseId, p =>

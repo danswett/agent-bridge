@@ -41,6 +41,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         public bool LastRequireIdle;
         public AgentKind Adapter = AgentKind.Copilot;
         public ReplyResult DispatchResult = new(AnswerOutcome.Delivered);
+        public string? Refusal;
         public Fake(IEnumerable<DeliveryJournalRecord>? reservations = null, bool dispatch = false,
             IPriorityAnchor? anchor = null, DeliveryQueueStore? store = null, bool batch = false,
             Func<string, string?>? targetFailure = null, IDictionary<(string, string), DeliveryJournalRecord>? latest = null)
@@ -64,6 +65,7 @@ public sealed partial class DeliveryLaneSchedulerTests
                 Adapter = _ => Adapter,
                 QueueStore = store,
                 TargetFailure = targetFailure,
+                TargetRefusal = _ => Refusal,
                 Dispatch = dispatch ? async (request, cancellation) =>
                 {
                     var attempt = Guid.Parse(request.Request);
