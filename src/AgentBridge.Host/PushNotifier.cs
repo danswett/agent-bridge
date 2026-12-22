@@ -619,8 +619,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             case Ops.PushUnsubscribe:
                 {
                     var request = data.ValueKind == JsonValueKind.Object ? Read<PushUnsubscribeRequest>(data, "push.unsubscribe takes an optional endpoint") : new PushUnsubscribeRequest();
-                    var removed = store.Remove(peer.Device, request.Endpoint);
-                    lock (gate) { Forget(peer.Device); }
+                    bool removed;
+                    lock (gate) { RequireRegistrationAccount(generation, peer.AccountId); removed = store.Remove(peer.Device, request.Endpoint); Forget(peer.Device); }
                     if (removed) { log($"push subscription removed by {Clean(peer.Name) ?? peer.Device[..Math.Min(8, peer.Device.Length)]}; {store.Count} left"); }
                     return new PushUnsubscribeResult(removed);
                 }
@@ -668,7 +668,11 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                     return new PushListResult([.. store.AllApns.Where(s => CurrentPersonGrant(s.Device, s.Grant)).Select(s => new PushDevice(s.Device, s.Name, $"apns:{s.Target}", s.Since, s.Device == peer.Device))]);
                 }
             default:
-                return new PushListResult([.. store.All.Select(s => new PushDevice(s.Device, s.Name, ServiceOf(s.Endpoint), s.Since, s.Device == peer.Device))]);
+                lock (gate)
+                {
+                    RequireRegistrationAccount(generation, peer.AccountId);
+                    return new PushListResult([.. store.All.Select(s => new PushDevice(s.Device, s.Name, ServiceOf(s.Endpoint), s.Since, s.Device == peer.Device))]);
+                }
         }
     }
 
