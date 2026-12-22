@@ -447,13 +447,16 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     }
 
     // The launches an app update suspended, each with its spawn settings; one whose settings were not kept is given up here.
-    public IReadOnlyList<HeadlessSuspended> Suspended()
+    public IReadOnlyList<HeadlessSuspended> Suspended() => SuspendedWhere(key => !refreshing.ContainsKey(key));
+    public HeadlessSuspended? Refreshed(Guid key) => SuspendedWhere(k => k == key).FirstOrDefault();
+
+    IReadOnlyList<HeadlessSuspended> SuspendedWhere(Func<Guid, bool> take)
     {
         if (Existing() is not { } current) { return []; }
         var found = new List<HeadlessSuspended>();
         foreach (var (key, session) in current.SuspendedLaunches())
         {
-            if (holding.ContainsKey(key)) { continue; }
+            if (holding.ContainsKey(key) || !take(key)) { continue; }
             if (ReadSpawn(key, session) is { } kept) { found.Add(kept); } else { GiveUpResume(key, session, "its spawn settings were not kept"); }
         }
         return found;
@@ -596,6 +599,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // Older keepers seen in a turn, from when; one past NeverIdleAfter is reported once (reported), never ended (#8600 open).
     readonly ConcurrentDictionary<Guid, DateTimeOffset> notIdle = new();
     readonly ConcurrentDictionary<Guid, byte> reported = new();
+    // Launches a refresh suspended; Suspended leaves them out until their own keeper exited and the refresh resumed them (or the host restarts).
+    readonly ConcurrentDictionary<Guid, byte> refreshing = new();
     public static readonly TimeSpan NeverIdleAfter = TimeSpan.FromMinutes(30);
     // How long a refreshed keeper has to exit after its end before the refresh stops waiting (the session then resumes at the next host start).
     public TimeSpan RefreshExit { get; init; } = TimeSpan.FromMinutes(1);
@@ -617,6 +622,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 if (store.Launch(request) is not { Registered: true, Keeper: { } keeper, Session: { } session }) { continue; }
                 if (Channels.TurnOf(session, now) is null)
                 {
+                    // Owned by this refresh before it is suspended: a bulk resume (the ending keeper's LinkLost) never starts it too.
+                    refreshing[request] = 0;
                     var (busy, suspended) = store.SuspendAll([(request, keeper)]);
                     if (busy is null && suspended.Count == 1)
                     {
@@ -624,6 +631,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                         await EndRefreshedAsync(request, keeper, ct);
                         return request;
                     }
+                    refreshing.TryRemove(request, out _);
                 }
                 var since = notIdle.GetOrAdd(request, now);
                 if (now - since >= NeverIdleAfter && reported.TryAdd(request, 0))
@@ -652,7 +660,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     }
                 }
                 log($"[keeper-release] launch {request:D}: its keeper on release {release} ended between turns; resuming it on {current}");
-                await resume(request, ct);
+                try { await resume(request, ct); } finally { refreshing.TryRemove(request, out _); }
             }
         }
         finally { suspending.Release(); }

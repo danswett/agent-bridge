@@ -795,9 +795,12 @@ public sealed class HeadlessLauncherTests : IDisposable
         headless.Channels.Registered(current, currentChannel, "1.0.1");
         headless.Channels.Report(busyChannel, KeeperChannelsTests.Turn(busy, "acp-turn-1"), DateTimeOffset.UtcNow);
         var resumed = new List<Guid>();
+        var inBulk = true;
 
-        Assert.Equal(idle, await headless.RefreshAsync("1.0.1", (key, _) => { resumed.Add(key); return Task.CompletedTask; }, CancellationToken.None));
+        Assert.Equal(idle, await headless.RefreshAsync("1.0.1", (key, _) =>
+        { resumed.Add(key); inBulk = headless.Suspended().Any(s => s.Key == key); return Task.CompletedTask; }, CancellationToken.None));
         Assert.Equal([idle], resumed);
+        Assert.False(inBulk); // a bulk resume (an ended keeper's LinkLost) must not start it beside the refresh's own resume
         Assert.Equal(["keeper.end"], idleChannel.Sent);
         Assert.Empty(busyChannel.Sent);
         Assert.Empty(currentChannel.Sent);
