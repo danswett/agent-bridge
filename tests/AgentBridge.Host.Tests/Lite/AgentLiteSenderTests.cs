@@ -253,31 +253,27 @@ public partial class AgentLiteSenderTests
         Assert.Equal(kept ? attention : null, outcome.Attention);
     }
 
-    sealed class NoBell(string? why, LiteDelivery result) : ILiteDeliver, ILiteDoorbell
+    sealed class NoBell(LiteDelivery result) : ILiteDeliver
     {
-        public string? Asked;
-        public string? DoorbellOff(string session) { Asked = session; return why; }
         public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => Task.FromResult(result);
     }
 
-    // #8536: the receipt says why the target got no doorbell, as the receiver's fixed code; a refused send never carries one. The receiver asks
-    // about the canonical session the deliverer used, never the wire address (a node id); a delivery naming none (inbox mail) has no doorbell.
+    // #8536: the receipt says why the target got no doorbell, as the receiver's fixed code; a refused send never carries one.
+    // #8562 review: it is the reason the deliverer recorded when it routed the message; the receiver reads no reader state once delivery is done.
     [Theory]
-    [InlineData(true, true, LiteKind.Delivered)]
-    [InlineData(true, false, LiteKind.Delivered)]
-    [InlineData(false, true, LiteKind.Refused)]
-    public async Task A_receivers_doorbell_off_reason_for_the_used_session_reaches_the_outcome_of_an_accepted_send_only(bool accepted, bool named, LiteKind expected)
+    [InlineData(true, LiteDoorbell.Unproven, LiteKind.Delivered)]
+    [InlineData(true, null, LiteKind.Delivered)]
+    [InlineData(false, LiteDoorbell.Unproven, LiteKind.Refused)]
+    public async Task A_doorbell_off_reason_recorded_when_routed_reaches_the_outcome_of_an_accepted_send_only(bool accepted, string? recorded, LiteKind expected)
     {
         using var r = new Rig();
-        const string Used = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
-        var deliver = new NoBell(LiteDoorbell.Unproven, (accepted ? new LiteDelivery(true, null) : new LiteDelivery(false, "busy")) with { Target = named ? Used : null });
+        var deliver = new NoBell((accepted ? new LiteDelivery(true, null) : new LiteDelivery(false, "busy")) with { Doorbell = recorded });
         var receiver = new LiteReceiver(new Mode(), deliver);
         var channel = new LiteChannel(Self, "host", OwnStatic, Other, Account, true);
         r.Link.Reply = (req, ct) => receiver.ReceiveAsync(channel, System.Text.Json.JsonSerializer.SerializeToElement(req), ct);
         var outcome = await r.Send();
         Assert.Equal(expected, outcome.Kind);
-        Assert.Equal(accepted && named ? LiteDoorbell.Unproven : null, outcome.Doorbell);
-        if (accepted) { Assert.Equal(named ? Used : null, deliver.Asked); }
+        Assert.Equal(accepted ? recorded : null, outcome.Doorbell);
     }
 
     // A peer's doorbell member is a fixed code or nothing: free text never reaches the sender's receipt.

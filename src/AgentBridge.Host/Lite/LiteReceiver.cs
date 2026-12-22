@@ -172,9 +172,8 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         if (!replay && !result.Typed && !result.MayHaveTyped && result.Code is not null && result.Outcome is null or LiteKind.Refused) { Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken); }
         var attention = (deliver as ILiteAttention)?.Attention;
         // #8536: a message that went typed or was held, to a session this host's setting covers but whose reader never proved itself, says so.
-        // Asked of the canonical session the deliverer used (a node id resolved, a replay's bound target); inbox mail names none, so has no doorbell.
-        string? doorbell = null;
-        try { doorbell = result.Target is { Length: > 0 } used ? (deliver as ILiteDoorbell)?.DoorbellOff(used) : null; } catch (Exception) { }
+        // #8562 review: the reason the deliverer recorded as it routed the message (inbox mail has none), never the reader's state read now.
+        var doorbell = LiteDoorbell.IsCode(result.Doorbell) ? result.Doorbell : null;
         if (!result.Typed && result.Outcome is LiteKind.Pending or LiteKind.Queued or LiteKind.Unconfirmed)
         { return Done(key, generation, new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch, attention, ReplyTo: replyTo,
             Durable: result is { Outcome: LiteKind.Queued, Durable: true } ? true : null) { Doorbell = doorbell }, result.LaneBody); }

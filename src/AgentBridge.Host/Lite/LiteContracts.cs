@@ -40,9 +40,10 @@ public sealed record LiteDelivery(bool Typed, string? Code)
     // The lane's Offer took this attempt's body against its journal record (HMAC), so the durable record answers for this body (#7458).
     // Never an inbox, legacy typed or refused path: their pending or queued says nothing about the body the lane holds.
     public bool LaneBody { get; init; }
-    // #8536: the canonical session the typed or lane path used (a node id resolved, a replay's bound target). Inbox mail leaves it unset: it has no doorbell to report.
-    // Where the delivery went, not what it came to, so it stays out of equality.
-    public string? Target { get; init; }
+    // #8536: LiteDoorbell's code for the canonical session the typed or lane path used (a node id resolved, a replay's bound target), read
+    // when the deliverer routed it (#8562 review): before the keys for a typed send, as the lane took the offer. Inbox mail has none.
+    // Why it went where it went, not what it came to, so it stays out of equality.
+    public string? Doorbell { get; init; }
     public bool Equals(LiteDelivery? other) => other is not null && Typed == other.Typed && Code == other.Code && Outcome == other.Outcome
         && MayHaveTyped == other.MayHaveTyped && At == other.At && Durable == other.Durable && LaneBody == other.LaneBody;
     public override int GetHashCode() => HashCode.Combine(Typed, Code, Outcome, MayHaveTyped, At, Durable, LaneBody);
@@ -56,8 +57,6 @@ internal interface ILiteReplayQuery
 }
 // What a receiver adds to a delivery acknowledgement when its host stopped lane delivery: "lane delivery stopped: <reason> since <t>".
 internal interface ILiteAttention { string? Attention { get; } }
-// #8536: why the target session gets no doorbell (LiteDoorbell.Unproven), so a sender learns its message went typed or is held for a probe.
-internal interface ILiteDoorbell { string? DoorbellOff(string session); }
 // The doorbell-off codes a receipt may carry; a sender passes on only these, never free text from a peer.
 public static class LiteDoorbell
 {
