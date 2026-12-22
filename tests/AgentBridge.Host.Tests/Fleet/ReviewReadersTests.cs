@@ -269,6 +269,48 @@ public sealed class ReviewReadersTests
         Assert.Null(readers.Of("reader-gpt"));
     }
 
+    // #7366 review: the reader probe at the window end can itself go unanswered; it is retried within the coordinator's lease, never
+    // read as non-ownership, so a claim the reader may hold is not released.
+    [Fact]
+    public async Task An_unanswered_reader_probe_at_the_window_end_is_retried_before_any_release()
+    {
+        var probes = 0;
+        reply = m => m.GetProperty("t").GetString() switch
+        {
+            "review-handover" => "unavailable",
+            "review-claim" => ++probes == 1 ? "unavailable" : null,
+            _ => null,
+        };
+        var readers = Readers();
+        var run = readers.RunAsync("danswett/agent-bridge", 7304, Head, "chief-1", ["gpt"]);
+        await Until(() => Ops().Length == 1);
+        await AdvanceUntil(ReviewReaders.Retry, () => readers.Of("reader-gpt") is not null || run.IsCompleted);
+        Assert.NotNull(readers.Of("reader-gpt"));
+        Assert.DoesNotContain("review-release:chief-1", Ops());
+        alive.Clear();
+        await AdvanceUntil(ReviewReaders.Renewal, () => run.IsCompleted);
+        Assert.DoesNotContain("review-release:chief-1", Ops());
+    }
+
+    // #7366 review: the three-hour lifetime runs from the reader's start, so the handover window is spent from it, not added to it.
+    [Fact]
+    public async Task A_reader_is_renewed_no_later_than_three_hours_after_it_starts()
+    {
+        var start = time.GetUtcNow();
+        var last = start;
+        reply = m =>
+        {
+            last = time.GetUtcNow();
+            return m.GetProperty("t").GetString() == "review-handover" && last - start < TimeSpan.FromMinutes(9) ? "not-allowed" : null;
+        };
+        var readers = Readers();
+        var run = readers.RunAsync("danswett/agent-bridge", 7304, Head, "chief-1", ["gpt"]);
+        await Until(() => Ops().Length == 1);
+        await AdvanceUntil(ReviewReaders.Retry, () => readers.Of("reader-gpt") is not null);
+        await AdvanceUntil(ReviewReaders.Renewal, () => run.IsCompleted);
+        Assert.True(last - start < ReviewReaders.Longest, $"{last - start}");
+    }
+
     // The handover kept the coordinator's lease, so an unanswered first renewal is retried promptly, not five minutes on.
     [Fact]
     public async Task An_acknowledged_handover_retries_an_unanswered_first_renewal_promptly()

@@ -51,8 +51,9 @@ public sealed partial class ReviewReaders(Func<Func<long, object>, CancellationT
         }
         // Whether the claim may still be the coordinator's: if so, every way out releases it, cancellation included.
         var held = true;
-        // The coordinator claimed just before this; a handover keeps that lease.
+        // The coordinator claimed just before this; a handover keeps that lease. The reader's three hours run from here too.
         var leaseEnd = clock.GetUtcNow() + Lease;
+        var end = clock.GetUtcNow() + Longest;
         void Hand(string reader)
         {
             held = false;
@@ -82,9 +83,19 @@ public sealed partial class ReviewReaders(Func<Func<long, object>, CancellationT
                 unanswered |= error is "unavailable" or "unknown";
                 if (error is not ("not-allowed" or "unavailable" or "busy" or "unknown") || clock.GetUtcNow() + Retry >= until || !running(reader))
                 {
-                    // Out of retries with a handover that may have landed unanswered: the reader's own claim settles it before any release
-                    // (a not-allowed one was probed above).
-                    if (unanswered && error is not "not-allowed" && running(reader) && await Send("review-claim", reader) is null) { owned = true; break; }
+                    // Out of retries with a handover that may have landed unanswered: the reader's own claim settles it before any release.
+                    // A probe that is itself unanswered is retried within the coordinator's lease; only a definite answer releases.
+                    if (unanswered && running(reader))
+                    {
+                        var probe = await Send("review-claim", reader);
+                        while (probe is "unavailable" or "busy" or "unknown" && clock.GetUtcNow() + Retry < leaseEnd && running(reader))
+                        {
+                            await Task.Delay(Retry, clock, ct);
+                            probe = await Send("review-claim", reader);
+                        }
+                        if (probe is null) { owned = true; break; }
+                        error = probe;
+                    }
                     log?.Invoke($"review readers: {what} not handed over ({error}); its claim is released");
                     return;
                 }
@@ -116,7 +127,7 @@ public sealed partial class ReviewReaders(Func<Func<long, object>, CancellationT
                         Hand(reader);
                     }
                 }
-                for (var end = clock.GetUtcNow() + Longest; renewal is null || Recoverable(renewal);)
+                for (; renewal is null || Recoverable(renewal);)
                 {
                     await Task.Delay(Renewal, clock, ct);
                     if (clock.GetUtcNow() >= end || !running(reader)) { break; }

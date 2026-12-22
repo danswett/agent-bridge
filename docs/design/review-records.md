@@ -71,10 +71,12 @@ Quality or the Chief watcher arms or merges.
   reader started, any other refusal, the window passed, or the host stopping first) is released as the coordinator. A
   handover keeps the lease, so the host renews the claim as the reader (`review-claim` with the reader's session and model)
   at once, retrying a passing refusal (`unavailable`, `busy`, `unknown`, `not-allowed`) every 15 seconds within that
-  15-minute lease, and then every 5 minutes, for at most 3 hours, while the reader runs here and its record is not final;
+  15-minute lease, and then every 5 minutes, for at most 3 hours from the reader's start, while the reader runs here and its record is not final;
   later renewals ride out the same passing refusals and stop on any other, `final` included. A handover is taken once, so
   after an unanswered (`unavailable` or `unknown`) attempt, `stale` is settled by that first renewal, retried within the
   window, and a `not-allowed` retry is checked by a renewal as the reader: either succeeds only if the reader holds the claim.
+  If the window closes with that still unsettled, a renewal as the reader decides it before any release, retried while it
+  is itself unanswered within the coordinator's lease.
   Once the reader is gone, its lease lapses within 15 minutes; the relay takes
   no release from a session the host no longer publishes.
   At most 8 readers run per host, each counted until it stops, handed over or not; past that, a claim is released and
