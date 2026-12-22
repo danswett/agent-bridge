@@ -42,7 +42,7 @@ public static class RosterLifecycle
         return v.TryGetProperty("class", out var c) && c.ValueKind == JsonValueKind.String && Classes.Contains(c.GetString()!)
             && v.TryGetProperty("policyRef", out var p) && p.ValueKind == JsonValueKind.String && PolicyRef(p.GetString())
             && v.TryGetProperty("endWhenIdle", out var e) && Bool(e)
-            && (!v.TryGetProperty("keepAlive", out var k) || Bool(k) && !(k.GetBoolean() && e.GetBoolean()))
+            && (!v.TryGetProperty("keepAlive", out var k) || k.ValueKind == JsonValueKind.False && e.GetBoolean())
             && (!v.TryGetProperty("protected", out var pr) || Bool(pr));
     }
 }

@@ -29,6 +29,7 @@ public sealed class FleetLifecycleTests : IDisposable
     [Theory]
     [InlineData("lead", null, "persistent", false, null)]
     [InlineData("reviewer", true, "reviewer-once", true, false)]
+    [InlineData("reviewer", null, "reviewer-once", true, false)]           // unsaid: ends when idle, as the stop path reads it
     [InlineData("reviewer", false, "manual", false, null)]
     [InlineData("builder", true, "builder-assignment", true, false)]
     [InlineData("builder", null, "builder-assignment", false, null)]
@@ -96,6 +97,8 @@ public sealed class FleetLifecycleTests : IDisposable
         Assert.False(Valid(new { @class = "manual", policyRef = "req 1", endWhenIdle = false }));
         Assert.False(Valid(new { @class = "manual", policyRef = "req-1" }));
         Assert.False(Valid(new { @class = "manual", policyRef = "req-1", endWhenIdle = true, keepAlive = true }));   // contradictory
+        Assert.False(Valid(new { @class = "manual", policyRef = "req-1", endWhenIdle = false, keepAlive = true }));  // keepAlive is published only as false
+        Assert.False(Valid(new { @class = "manual", policyRef = "req-1", endWhenIdle = false, keepAlive = false }));
         Assert.False(Valid(new { @class = "manual", policyRef = "req-1", endWhenIdle = false, owner = "x" }));
         Assert.False(Valid(new { @class = "manual", policyRef = "req-1", endWhenIdle = false, @protected = "yes" }));
         Assert.Contains(RosterFieldCatalog.Fields, f => f.Name == "lifecycle" && f.Group.Capability == RosterLifecycle.RelayCapability);

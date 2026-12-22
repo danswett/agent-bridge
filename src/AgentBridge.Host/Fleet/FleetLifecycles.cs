@@ -21,7 +21,8 @@ internal static class FleetLifecycles
     internal static RosterLifecycle.Lifecycle? Of(LaunchRequestStore? requests, SessionReaperSettings? reaper, string session)
     {
         if (FleetStopCommands.Latest(requests, session) is not { } record || !RosterLifecycle.PolicyRef(record.Id)) { return null; }
-        var endWhenIdle = record.EndWhenIdle == true;
+        // As the stop path reads it (FleetStopCommands.ReviewerRequest): a reviewer that left endWhenIdle unsaid ends when idle.
+        var endWhenIdle = record.EndWhenIdle ?? record.DisplayRole == "reviewer";
         var isProtected = reaper is null ? null : SessionReaperPolicy.Protected(reaper.ProtectedIds, reaper.ProtectedNames, session);
         return new(RosterLifecycle.ClassOf(record.DisplayRole, endWhenIdle), record.Id, endWhenIdle, endWhenIdle ? false : null, isProtected);
     }
