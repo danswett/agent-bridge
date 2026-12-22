@@ -315,7 +315,10 @@ public sealed partial class HostManager
                 {
                     // AnswersAsync, not IsRunningAsync: a host that refuses this app's connection is running and reported.
                     if (!await owner.AnswersAsync(ct)) { continue; }
-                    await owner.StopAsync(ct);
+                    // A cancellation inside StopAsync can land after the stop was sent: the host is restarted anyway (a host still
+                    // running is left as it is), so it is never left down.
+                    try { await owner.StopAsync(ct); }
+                    catch (OperationCanceledException) { stopped.Add(owner); throw; }
                     stopped.Add(owner);
                 }
                 catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException))

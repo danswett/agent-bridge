@@ -106,6 +106,27 @@ public sealed partial class HostManagerTests
         Assert.Equal(1, tasks.Ran.Count + processes.Started.Count);
     }
 
+    // 7HfdVV: a cancellation that arrives once the stop has been sent but before StopAsync returns still restarts the host.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Turning_slots_off_restarts_a_host_whose_stop_was_cancelled_after_it_was_sent()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var root = Path.Combine(app, "install");
+        var m = ActivatedInstall(root);
+        using var cts = new CancellationTokenSource();
+        host.StopsWhenAsked(_ => cts.Cancel());
+        host.Start();
+        processes.OnStart = () => host.Start();
+
+        try { await m.DeactivateSlotsAsync(() => null, cts.Token); }
+        catch (OperationCanceledException) { }
+
+        Assert.True(cts.IsCancellationRequested);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Single(processes.Started);
+    }
+
     // Only a person turns slots off, and never during an update: refused, nothing changes and no host is touched.
     [Theory]
     [InlineData(false)]
