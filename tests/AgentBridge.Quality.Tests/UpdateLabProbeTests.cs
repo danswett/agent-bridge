@@ -44,6 +44,8 @@ public sealed class UpdateLabProbeTests : IDisposable
     [InlineData("""{"re":"7","ok":true}""", null, null)]
     [InlineData("""{"ev":"host.status","seq":1,"data":{}}""", null, null)]
     [InlineData("""[7]""", null, null)]
+    [InlineData("""{"re":99999999999999999999,"ok":true}""", null, null)]
+    [InlineData("""{"re":7.5,"ok":true}""", null, null)]
     public void Only_an_ok_answer_to_the_request_asked_counts_and_carries_the_hosts_version(string message, bool? answered, string? version)
     {
         Assert.Equal(answered, UpdateLabProbe.Answer(Utf8(message), 7, out var said));

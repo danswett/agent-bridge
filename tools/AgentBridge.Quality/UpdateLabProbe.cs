@@ -86,7 +86,7 @@ internal static class UpdateLabProbe
         var reader = new Utf8JsonReader(message);
         using var document = JsonDocument.ParseValue(ref reader);
         var root = document.RootElement;
-        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("re", out var re) || re.ValueKind != JsonValueKind.Number || re.GetInt64() != id) return null;
+        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("re", out var re) || re.ValueKind != JsonValueKind.Number || !re.TryGetInt64(out var reId) || reId != id) return null;
         if (!root.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True) return false;
         if (root.TryGetProperty("result", out var result) && result.ValueKind == JsonValueKind.Object
             && result.TryGetProperty("machine", out var machine) && machine.ValueKind == JsonValueKind.Object
