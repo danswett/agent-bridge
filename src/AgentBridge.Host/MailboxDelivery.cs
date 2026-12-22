@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Immutable;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
@@ -26,7 +27,8 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     }
     // #8824 Q17: an inherited message's revocation, once seen, stays (Inherit rebuilds its authority on every judgement), but only
     // for the incarnation that saw it (#8824 review): a later relaunch is judged anew on its own rebuilt fence.
-    readonly ConcurrentDictionary<Guid, DoorbellTarget?> inheritedRevoked = new();
+    // Every incarnation that saw it is kept (Q19): a late probe of an older one never replaces a newer one's.
+    readonly ConcurrentDictionary<Guid, ImmutableList<DoorbellTarget?>> inheritedRevoked = new();
     internal void Forget(Guid id) { authority.TryRemove(id, out _); trust.TryRemove(id, out _); inheritedRevoked.TryRemove(id, out _); }
     // #6192: a read consults the retained offer fence, not a reconstruction; `unknown` judges mail with none (a restart's recovery).
     internal bool Readable(Guid id, Func<bool> unknown) => authority.TryGetValue(id, out var a) ? !a.Revoked() && a.Current() : unknown(); // revocation first: it latches
@@ -49,10 +51,10 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     }
     bool Latched(Guid id, DoorbellTarget? live, Func<bool> revoked)
     {
-        bool Seen() => inheritedRevoked.TryGetValue(id, out var at) && at == live;
+        bool Seen() => inheritedRevoked.TryGetValue(id, out var seen) && seen.Contains(live);
         if (Seen()) { return true; }
         if (!revoked()) { return Seen(); } // another read may have latched it since (RevocationLatch.Probe)
-        inheritedRevoked[id] = live;
+        inheritedRevoked.AddOrUpdate(id, _ => [live], (_, seen) => seen.Contains(live) ? seen : seen.Add(live));
         return true;
     }
 

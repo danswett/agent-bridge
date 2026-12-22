@@ -146,4 +146,29 @@ public sealed partial class MailboxDeliveryTests
         race = true;
         Assert.False(rig.Mail.Readable(item, () => false));
     }
+
+    // #8824 Q19 P1: a late probe of an older incarnation that saw a revocation never erases the one a newer incarnation latched meanwhile.
+    [Fact]
+    public void A_late_older_incarnation_probe_never_erases_a_newer_incarnations_revocation()
+    {
+        var (first, second) = (new DoorbellTarget(S, 43, target.StartedAt + 1), new DoorbellTarget(S, 44, target.StartedAt + 2));
+        Rig rig = null!; DeliveryQueueItem item = null!; DoorbellTarget? now = target; var (race, revoked) = (false, false);
+        inherit = (_, _) => (() => true, () =>
+        {
+            if (!race) { return revoked; }
+            race = false; // the old probe pauses having sampled `first`; a relaunch's read latches `second`
+            doors.Close(first); doors.Advertise(second); now = second;
+            revoked = true; Assert.False(rig.Mail!.Readable(item, () => false));
+            return true;
+        });
+        bound = _ => now;
+        rig = Open();
+        item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, durable: item).State);
+        current = false; doors.Close(target); doors.Advertise(first); now = first;
+        race = true;
+        Assert.False(rig.Mail!.Readable(item, () => false));
+        revoked = false; // the account came back; `second` is unchanged
+        Assert.False(rig.Mail.Readable(item, () => false));
+    }
 }
