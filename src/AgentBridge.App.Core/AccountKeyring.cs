@@ -1,4 +1,4 @@
-using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -102,18 +102,39 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
 
     // One pass at a time per store scope and account, whichever adapter reached it: overlapping
     // creates would each stage a candidate, and the later one would overwrite a key the relay may
-    // already have committed.
-    static readonly ConcurrentDictionary<(object Scope, string Account), SemaphoreSlim> gates = new();
+    // already have committed. The scope is held weakly and each account's gate is counted out when
+    // its last pass ends, so neither dropped stores nor switched accounts accumulate.
+    static readonly ConditionalWeakTable<object, Dictionary<string, Gate>> gates = new();
+    sealed class Gate { public readonly SemaphoreSlim Lock = new(1, 1); public int Users; }
+
+    internal static int GatesHeld(object scope)
+    {
+        if (!gates.TryGetValue(scope, out var map)) return 0;
+        lock (map) return map.Count;
+    }
 
     // One pass: Ready with the key, Waiting for a device no holder has wrapped to yet, or Unavailable.
     // An identity whose device id is not its key's publishes nothing.
     public async Task<AccountKeyringPull> PullAsync()
     {
         if (Codec.Hex(SHA256.HashData(Point).AsSpan(0, 16)) != Me) return Unavailable("identity");
-        var gate = gates.GetOrAdd((store.Scope, account), _ => new(1, 1));
-        await gate.WaitAsync();
-        try { return await PassAsync(); }
-        finally { gate.Release(); }
+        var map = gates.GetValue(store.Scope, _ => []);
+        Gate gate;
+        lock (map)
+        {
+            if (!map.TryGetValue(account, out gate!)) map[account] = gate = new();
+            gate.Users++;
+        }
+        try
+        {
+            await gate.Lock.WaitAsync();
+            try { return await PassAsync(); }
+            finally { gate.Lock.Release(); }
+        }
+        finally
+        {
+            lock (map) { if (--gate.Users == 0) map.Remove(account); }
+        }
     }
 
     async Task<AccountKeyringPull> PassAsync()

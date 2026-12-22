@@ -90,6 +90,24 @@ public sealed class AccountKeyringTests
         Assert.Equal(key.EpochKey, again.Key!.EpochKey);
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    static async Task<WeakReference> PulledAndDropped(Records records)
+    {
+        var a = Make(records);
+        Assert.Equal(AccountKeyringState.Ready, (await a.Ring.PullAsync()).State);
+        Assert.Equal(0, AccountKeyring.GatesHeld(a.Store));
+        return new WeakReference(a.Store);
+    }
+
+    // The pass gate outlives neither the pass nor its store: a dropped adapter's store can be collected.
+    [Fact]
+    public async Task A_finished_pass_keeps_no_gate_and_a_dropped_store_can_be_collected()
+    {
+        var gone = await PulledAndDropped(new Records());
+        for (var i = 0; i < 5 && gone.IsAlive; i++) { GC.Collect(); GC.WaitForPendingFinalizers(); }
+        Assert.False(gone.IsAlive);
+    }
+
     // A manifest the relay committed but whose reply never came (or a crash before the key was kept) still has its key here.
     [Fact]
     public async Task A_created_manifest_whose_reply_was_lost_keeps_its_key_and_its_own_wrap()
