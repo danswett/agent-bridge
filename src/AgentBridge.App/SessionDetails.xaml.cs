@@ -104,6 +104,7 @@ public sealed partial class SessionDetails : UserControl
         ToHeadlessConfirm.Hide();
         if (headless is not null && ReferenceEquals(headless, Card?.Headless)) { await headless.PressAsync(); }
     }
+
     async void OnClearInput(object sender, RoutedEventArgs e) { if (Card?.ClearInput is { } clear) { await clear.PressAsync(words => ConfirmClearAsync(clear, words)); } }
 
     // The PWA's confirm (#7484): the box may hold someone's typing, so the default is Cancel.
