@@ -45,10 +45,10 @@ function device(relay, { on = true, ready = () => 'ready', storage = new MemoryS
   if (on) { storage.setItem(`agent-bridge.order-roam:${JSON.stringify(account)}`, 'on'); }
   const order = new SessionOrder({ storage, account, now: () => Date.UTC(2026, 11, 16) });
   order.arrange(list);
-  const d = { order, quiet: true, draws: 0, lines: [], starts: 0, stops: [], timers: timers() };
+  const d = { order, quiet: true, draws: 0, lines: [], starts: 0, stops: [], timers: timers(), events: new EventTarget(), enabled: [] };
   d.view = () => order.arrange(list).sessions.map((e) => e.session.id);
   d.roaming = new OrderRoaming({
-    order, kv: {}, storage, timers: d.timers, clock: { now: () => 0 },
+    order, kv: {}, storage, timers: d.timers, clock: { now: () => 0 }, events: d.events, onEnabled: (on) => d.enabled.push(on),
     quiet: () => d.quiet, redraw: () => { d.draws += 1; }, onStatus: (line) => d.lines.push(line),
     start: async ({ order: store, clock, account }) => {
       d.starts += 1;
@@ -120,6 +120,40 @@ test('a relay that names no account is Not fully synced, never a guess', async (
   await d.roaming.connected({ ...where, account: null });
   assert.equal(d.starts, 0);
   assert.equal(d.roaming.line, 'Not fully synced');
+});
+
+test('switching it on where the relay names no account says Not fully synced (#8195 review)', async () => {
+  const d = device(server(), { on: false });
+  await d.roaming.connected({ ...where, account: null });
+  assert.equal(d.roaming.line, '');
+  await d.roaming.setEnabled(true);
+  assert.equal(d.starts, 0);
+  assert.equal(d.roaming.line, 'Not fully synced');
+});
+
+test('turning it off in one window turns it off in another, which stops and forgets too (#8195 review)', async () => {
+  const relay = server(), storage = new MemoryStorage();
+  const one = device(relay, { storage }), two = device(relay, { storage });
+  await one.roaming.connected(where);
+  await two.roaming.connected(where);
+  await one.roaming.setEnabled(false);
+  // A browser tells only the other windows that a shared setting changed.
+  const changed = (value) => Object.assign(new Event('storage'), { key: `agent-bridge.order-roam:${JSON.stringify('alice')}`, newValue: value });
+  two.events.dispatchEvent(changed('off'));
+  await settle();
+  assert.equal(two.roaming.enabled, false);
+  assert.deepEqual(two.enabled, [false], 'its Settings switch follows');
+  assert.equal(two.stops.length, 1, 'it fences its own work and forgets the key as well');
+  const version = relay.version;
+  two.order.place(key('c'), key('a'));
+  two.timers.flush();
+  await settle();
+  assert.equal(relay.version, version, 'it pushes nothing more');
+  two.events.dispatchEvent(changed('on'));
+  await settle();
+  assert.equal(two.roaming.enabled, true);
+  assert.deepEqual(two.enabled, [false, true]);
+  assert.equal(two.starts, 2, 'switched back on elsewhere, it starts again');
 });
 
 test('turning it off or signing out forgets this account\'s key and floors, and stops pushing', async () => {
@@ -212,7 +246,8 @@ test('turned off during its first manifest read, a start publishes nothing and k
   await started;
   await settle();
   assert.deepEqual(puts, []);
-  assert.deepEqual([...kv.keys()], []);
+  assert.deepEqual([...kv.keys()], ['order-roam.floors.12345'], 'no key is kept');
+  assert.deepEqual(Object.keys(kv.get('order-roam.floors.12345')), ['stop'], 'only the stop mark stays');
 });
 // #8195 review: the relay's account for this local one outlives a reload, so offline it is still forgotten.
 test('after a reload while disconnected, turning it off or signing out forgets the relay account\'s key and floors', async () => {

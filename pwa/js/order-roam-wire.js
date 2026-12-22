@@ -32,12 +32,15 @@ export class OrderRoaming {
   #serve = null;
   #pref;
   #seen;
+  #relayless = false;
 
   // order: SessionOrder. quiet(): whether rows may move. redraw(): draw the list.
   // onStatus(line): the switch's second line, '' when there is nothing to say.
+  // onEnabled(on): the switch was turned on or off in another window of this browser.
   constructor({ order, kv, storage = globalThis.localStorage, quiet = () => true, redraw = () => {}, onStatus = () => {},
-    clock = { now: () => globalThis.performance.now() }, timers = globalThis, start = startOrderRoam, stop = stopOrderRoam }) {
-    Object.assign(this, { order, kv, storage, quiet, redraw, onStatus, clock, timers, start, stop });
+    clock = { now: () => globalThis.performance.now() }, timers = globalThis, start = startOrderRoam, stop = stopOrderRoam,
+    events = globalThis, onEnabled = () => {} }) {
+    Object.assign(this, { order, kv, storage, quiet, redraw, onStatus, clock, timers, start, stop, onEnabled });
     // Per account, as the order is: an order kept under no account (from before) never roams.
     this.#pref = order.account ? `agent-bridge.order-roam:${JSON.stringify(order.account)}` : null;
     try { this.#on = !!this.#pref && storage?.getItem(this.#pref) === 'on'; } catch { this.#on = false; }
@@ -46,6 +49,14 @@ export class OrderRoaming {
     this.#seen = order.account ? `agent-bridge.order-roam-relay:${JSON.stringify(order.account)}` : null;
     try { this.#last = (this.#seen && storage?.getItem(this.#seen)) || null; } catch { this.#last = null; }
     order.onChange(() => this.#edited());
+    // The setting is shared by this browser's windows, and a browser tells the others it changed:
+    // one turned off elsewhere stops and forgets here too, so no window keeps roaming (#8195 review).
+    events?.addEventListener?.('storage', (e) => {
+      if (!this.#pref || e.key !== this.#pref || (e.newValue === 'on') === this.#on) { return; }
+      this.#on = e.newValue === 'on';
+      this.onEnabled(this.#on);
+      void this.#apply(this.#on).catch(() => {});
+    });
   }
 
   get enabled() { return this.#on; }
@@ -60,7 +71,14 @@ export class OrderRoaming {
     if (on === this.#on || !this.#pref) { return; }
     this.#on = on;
     try { this.storage?.setItem(this.#pref, on ? 'on' : 'off'); } catch { /* kept for this page only */ }
-    if (on) { if (this.#where) { await this.#begin(); } return; }
+    await this.#apply(on);
+  }
+
+  async #apply(on) {
+    if (on) {
+      if (this.#where) { await this.#begin(); } else if (this.#relayless) { this.#report('unavailable'); }
+      return;
+    }
     const account = this.#where?.account ?? this.#last;
     this.#end();
     this.#report('off');
@@ -71,6 +89,7 @@ export class OrderRoaming {
   async connected({ records, identity, account }) {
     this.#end();
     this.#where = account ? { records, identity, account } : null;
+    this.#relayless = !account;
     if (account) {
       this.#last = account;
       try { if (this.#seen) { this.storage?.setItem(this.#seen, account); } } catch { /* kept for this page only */ }
@@ -79,7 +98,7 @@ export class OrderRoaming {
     if (this.#on) { await this.#begin(); }
   }
 
-  disconnected() { this.#end(); this.#where = null; }
+  disconnected() { this.#end(); this.#where = null; this.#relayless = false; }
 
   // Signing out takes the account's order key and floors off this device, as turning it off does.
   async signedOut() {
