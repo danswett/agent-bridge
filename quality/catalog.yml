@@ -926,12 +926,16 @@ suites:
     kind: packaging
     ring: 2
     select: always
-    # Install the latest published release, then update to this build through Velopack's
-    # delta, then self-test; and uninstall leaves nothing behind. Today only a fresh install
-    # is tested, but every installed copy updates by delta.
+    # Install the latest published release, then update to this build and to the same bits under
+    # the next version, untouched, through the feed override; an outside probe times how long the
+    # host and the window are away; and uninstall leaves nothing behind (the update lab, #8399).
+    # By hand, and skipped unless the repository variable AB_UPDATE_LAB is record or gate. Written
+    # and never run: no sessions or fault cases yet, and nothing reads its verdict.
     platforms: [win-x64, win-arm64]
     runner: hosted
-    status: planned
+    command: gh workflow run update-lab.yml --ref main [-f ref=<candidate>]
+    where: update-lab.yml lab
+    status: partial
 
   # ---------------------------------------------------------------- integration
   - id: ha-integration
