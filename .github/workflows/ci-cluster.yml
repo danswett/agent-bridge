@@ -29,7 +29,9 @@ jobs:
     permissions:
       contents: read
       actions: read # runs and their artifacts
-      pull-requests: read # the armed pull requests and their checks
+      pull-requests: read # the armed pull requests
+      checks: read # their heads' check runs (statusCheckRollup)
+      statuses: read # and commit statuses
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

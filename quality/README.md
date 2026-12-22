@@ -2469,7 +2469,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
 - **CI clusters: a test failing on several armed pull requests, slice C1a (summary only)**
   ([ci-cluster.yml](../.github/workflows/ci-cluster.yml), CI cluster design, Dec 15). A failed pull_request run of CI
   wakes it, with a 30-minute schedule as the backstop; it checks out main, never the run's code, and only reads
-  (`contents`, `actions` and `pull-requests: read`). The native `ci-cluster` command reads the open pull requests and
+  (`contents`, `actions`, `pull-requests`, `checks` and `statuses: read`). The native `ci-cluster` command reads the open pull requests and
   their head's checks in GraphQL pages (most recently updated first, at most 5 of 100 pull requests, and 5 of 100 checks each), keeps the non-draft,
   auto-merge-armed ones' failed `product (OS, K/N)` checks completed in the last 3 hours, and names each shard's failed
   tests from its `test-hang-OS-K` artifact (a missing or expired artifact names none). A test failing on 2 or more of

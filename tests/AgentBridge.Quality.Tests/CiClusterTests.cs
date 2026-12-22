@@ -72,6 +72,9 @@ public sealed class CiClusterTests
         Assert.StartsWith("::warning::ci-cluster: couldn't read the armed pull requests (", output, StringComparison.Ordinal);
         Assert.Contains("ci-cluster: no test failed on two or more armed pull requests in the last 3 h.", output, StringComparison.Ordinal);
         Assert.Contains("No test failed on two or more armed pull requests.", f.Summary, StringComparison.Ordinal);
+        // An unread scan is not a clean one: the output, summary and JSON say coverage is incomplete.
+        Assert.Contains("ci-cluster: coverage incomplete: the armed pull requests not read.", output, StringComparison.Ordinal);
+        Assert.Contains("the armed pull requests not read", f.Summary, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -100,7 +103,7 @@ public sealed class CiClusterTests
         var job = (YamlMappingNode)root["jobs"]["cluster"];
         Assert.Equal("github.repository == 'danswett/agent-bridge' && (github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'failure'))",
             job["if"].ToString());
-        Assert.Equal([("contents", "read"), ("actions", "read"), ("pull-requests", "read")],
+        Assert.Equal([("contents", "read"), ("actions", "read"), ("pull-requests", "read"), ("checks", "read"), ("statuses", "read")],
             ((YamlMappingNode)job["permissions"]).Children.Select(p => (p.Key.ToString(), p.Value.ToString())));
         var steps = ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>().ToArray();
         Assert.Equal("main", steps[0]["with"]["ref"].ToString());

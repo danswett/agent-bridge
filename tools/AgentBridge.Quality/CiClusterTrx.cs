@@ -87,10 +87,15 @@ static partial class CiClusterTrx
     internal static readonly TimeSpan DownloadTimeout = TimeSpan.FromMinutes(2);
 
     /// <summary>gh's binary answer for an API path, through <see cref="Drain"/>'s byte, stderr and time bounds.</summary>
-    internal static byte[] Download(string path)
+    internal static byte[] Download(string path) => Gh(["api", path], path);
+
+    /// <summary>gh's text answer for a metadata read (<c>gh api ...</c>), through the same bounds, so a stalled read can't hang the command.</summary>
+    internal static string Api(IReadOnlyList<string> args) => Encoding.UTF8.GetString(Gh(args, args.Count > 1 ? args[1] : ""));
+
+    static byte[] Gh(IReadOnlyList<string> args, string path)
     {
         var start = new ProcessStartInfo("gh") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
-        foreach (var arg in new[] { "api", path }) start.ArgumentList.Add(arg);
+        foreach (var arg in args) start.ArgumentList.Add(arg);
         using var process = Process.Start(start) ?? throw new InvalidOperationException("Couldn't start gh.");
         void Kill() { try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { } }
         try { return Drain(process.StandardOutput.BaseStream, process.StandardError.BaseStream, DownloadTimeout, Kill, () => { process.WaitForExit(); return process.ExitCode; }, path); }
