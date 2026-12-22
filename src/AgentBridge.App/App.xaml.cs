@@ -34,7 +34,6 @@ public partial class App : Application
     MainWindow? window;
     TrayIcon? tray;
     DispatcherTimer? timer;
-    DispatcherTimer? updateTimer;
     AutoUpdater? autoUpdater;
     UpdateReporter? updateReporter;
     HostConnection? connection;
@@ -373,6 +372,8 @@ public partial class App : Application
         tray = new TrayIcon(window.Handle, Path.Combine(AppContext.BaseDirectory, AppAssets.Icon), () => ShowWindow(null, null), window.FeedbackFromTray, Quit,
             () => main.AllCards.Select(c => c.Window).OfType<SessionWindowViewModel>().ToArray(),
             async session => tray?.ShowInfo(await session.PressAsync()));
+        tray.SetTip(MainViewModel.TrayTip(main.Waiting));
+        main.TrayTipChanged += tip => tray?.SetTip(tip);
         timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += UiCallbacks.TimerTicks((_, _) =>
         {
@@ -382,7 +383,6 @@ public partial class App : Application
             {
                 _ = relay.ReportTimingsAsync(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray());
             }
-            tray?.SetTip(MainViewModel.TrayTip(main.Waiting));
         });
         timer.Start();
 
@@ -460,9 +460,7 @@ public partial class App : Application
             // When an update is ready, changed in Settings, is acted on and said to the devices at once.
             var updates = autoUpdater;
             settings.PreferencesChanged += () => _ = updates.TickAsync();
-            updateTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
-            updateTimer.Tick += UiCallbacks.TimerTicks((_, _) => _ = autoUpdater.TickAsync());
-            updateTimer.Start();
+            autoUpdater.StartClock();
             _ = autoUpdater.TickAsync();
         }
         // What this machine's updater is doing, for the account's other devices to see, and their
@@ -651,7 +649,7 @@ public partial class App : Application
         if (quitting) { return; }
         quitting = true;
         timer?.Stop();
-        updateTimer?.Stop();
+        autoUpdater?.StopClock();
         // What was seen since the last tick's flush (SessionOrder.MarkSeen).
         main?.Order.Flush();
         window?.SavePlacement();
