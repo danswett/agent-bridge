@@ -60,21 +60,34 @@ internal static class GateLaunchAudit
                     || other.Operation != gate.Operation || other.LaunchBinding != binding))
             { return Refused("the request conflicts with its durable launch binding"); }
             var terminal = matching.FirstOrDefault(r => r.Gate?.Phase == "terminal" && r.Outcome == "started");
+            // #8257 review: reconciled as the original audited call (worker mode, live checks), so an ungranted worker is not refused.
+            Task<LaunchResult>? Reconcile() => terminal is null ? launcher.ReconcileHeadlessAsync(request, peer, worker: phase1,
+                dispatch: ingress.Grant is not null ? () => refusal?.Invoke() : dispatch) : null;
+            Task<LaunchResult>? reconciling;
             if (launcher.ReplayAuditedAsync(request, peer) is { } remembered)
             {
                 var result = await remembered;
                 // #7524: an ungranted (Phase 1) launch that started says started; only a grant needs the terminal row to report it.
                 if (ingress.Grant is not null && ingress.Grant != Ungranted && terminal is null && result.Outcome == LaunchOutcome.Started)
                 { return new(LaunchOutcome.Unconfirmed, "audit-unavailable"); }
-                if (terminal is null || result.Outcome == LaunchOutcome.Started && result.Session == terminal.Target) { return result; }
+                if (terminal is null || result.Outcome == LaunchOutcome.Started && result.Session == terminal.Target)
+                {
+                    // #8257 review: a remembered Unconfirmed (or other unstarted answer) is read again from the launch row, so a retry
+                    // after the keeper confirms its load sees it rather than the cached answer.
+                    if (result.Outcome == LaunchOutcome.Started || (reconciling = Reconcile()) is null) { return result; }
+                }
+                else { reconciling = null; }
             }
             // #8257 review: a headless resume whose intent a host restart left without its result is reconciled with the launch its request
             // already holds (no second intent), and a start it proves gets the terminal row the restart lost.
-            else if (terminal is null && launcher.ReconcileHeadlessAsync(request, peer) is { } reconciling)
+            else { reconciling = Reconcile(); }
+            if (reconciling is not null)
             {
                 var result = await reconciling;
                 if (result.Outcome != LaunchOutcome.Started || result.Session is not { } session) { return result; }
-                var process = registeredTarget?.Invoke(session) is { } target && target.Session == session ? target.ProcessInstance : null;
+                // #8257 review: the row names a process only when this request's own record bound it to that session.
+                var process = registeredTarget?.Invoke(session) is { } target && target.Session == session
+                    && launcher.BoundTo(id, session, new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) ? target.ProcessInstance : null;
                 var written = audit.Append(new AgentAuditEntry(first.Direction ?? "local", id.ToString(), first.Principal, first.Chain ?? [],
                     "session.launch", session, "started", Gate: gate with { Phase = "terminal", LaunchProcess = process }) { Grant = first.Grant });
                 if (written) { confirmed?.Invoke(session); }
