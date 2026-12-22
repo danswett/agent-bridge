@@ -131,7 +131,12 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
         if (_started)
         {
             if (length < _offset || !AnchorStillMatches(stream)) { restart = true; }
-            else if (length == _offset) { return TailOutcome.Unchanged; }
+            else if (length == _offset)
+            {
+                // A read that parsed and then failed before capturing its anchor has none: take it now.
+                if (_anchorLength == 0) { _anchorLength = ReadAnchor(stream, _offset, _anchor); }
+                return TailOutcome.Unchanged;
+            }
         }
         if (restart)
         {

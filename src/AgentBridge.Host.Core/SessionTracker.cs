@@ -201,6 +201,7 @@ internal sealed class SessionTracker
             var outcome = _tail.Read(_receiptSink is null ? _parser : _receiptSink);
             _receiptSink?.Finish(outcome);
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);
+            if (!TranscriptRead) { _anchor = null; }
             TranscriptComplete = _tail.Complete;
             TranscriptConsumed = TranscriptRead && TranscriptComplete ? _tail.Offset : null;
             TranscriptAnchor = !TranscriptRead || !TranscriptComplete ? null
