@@ -55,6 +55,97 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Empty(logged);
     }
 
+    // #8568: a host at its store's metadata cap held every launch's first prompt and answered Started, and the keeper's append was refused
+    // forever. Hold now refuses (the launcher answers NotHeld) when a new session's first append would not fit, naming the component.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void A_first_prompt_is_not_held_when_the_store_has_no_room_for_a_new_sessions_append()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now) { Limits = OneSession };
+        using var delivery = Open(inbox);
+        Assert.Null(Admit(inbox.OrCreate()!, "s0").Refused);
+        var launch = Guid.NewGuid();
+        Assert.False(delivery.Hold(launch, "start", "phone"));
+        Assert.Contains(logged, l => l.Contains($"launch {launch:D}'s first prompt was not held: backpressure: metadata", StringComparison.Ordinal));
+    }
+
+    // #8585 review: room for one new session must not let two held prompts through before either keeper appends; the second would answer
+    // Started while its append is refused. Each hold counts the prompts already held for the account.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void A_second_first_prompt_is_not_held_on_the_room_an_unappended_held_prompt_already_needs()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now) { Limits = OneSession };
+        using var delivery = Open(inbox);
+        var (first, second) = (Guid.NewGuid(), Guid.NewGuid());
+        Assert.True(delivery.Hold(first, "start", "phone"));
+        Assert.True(delivery.Hold(first, "a replay's prompt", "phone")); // a repeat is not refused
+        Assert.False(delivery.Hold(second, "start", "phone"));
+        Assert.Contains(logged, l => l.Contains($"launch {second:D}'s first prompt was not held: backpressure: metadata", StringComparison.Ordinal));
+    }
+
+    // #8568: the host sweeps its own store (it is the custodian of every append it admits, contract §4): settled rows are acknowledged and
+    // collected after retention, with no keeper drain, and a store still at its cap after GC is host attention until it frees.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void The_host_sweep_acks_and_collects_settled_mail_without_a_keeper_and_raises_attention_while_still_at_the_cap()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now) { Limits = OneSession };
+        var store = inbox.OrCreate()!;
+        var e = Mail("s0");
+        Assert.Null(store.Admit(e).Refused);
+        Assert.Null(store.Transition(e.Fields.OperationId, 1, new Receipt(ReceiptState.Queued).Move(ReceiptState.Processed)));
+
+        inbox.Sweep();
+        Assert.True(store.Outcome(e.Fields.OperationId)!.Value.Acked);
+        Assert.Contains("stuck at its cap", inbox.Attention, StringComparison.Ordinal);
+        Assert.False(inbox.Owns("s0")); // an ownership read's clear does not hide the stuck alarm
+        Assert.Contains("stuck at its cap", inbox.Attention, StringComparison.Ordinal);
+
+        now += TimeSpan.FromHours(25); // past the 24-hour retention (contract §4)
+        inbox.Sweep();
+        Assert.Null(store.Outcome(e.Fields.OperationId));
+        Assert.Null(inbox.Attention);
+    }
+
+    // #8585 review: a store left by another account still charges the host-wide caps, so the sweep acks and collects it too, by its folder.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void The_host_sweep_also_acks_and_collects_another_accounts_store()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        account = "other";
+        var e = Mail("s0", "other");
+        var store = inbox.OrCreate()!;
+        Assert.Null(store.Admit(e).Refused);
+        Assert.Null(store.Transition(e.Fields.OperationId, 1, new Receipt(ReceiptState.Queued).Move(ReceiptState.Processed)));
+        account = "acct";
+
+        inbox.Sweep();
+        now += TimeSpan.FromHours(25);
+        inbox.Sweep();
+        account = "other";
+        Assert.Null(inbox.OrCreate()!.Outcome(e.Fields.OperationId));
+    }
+
+    // Room for exactly one session's first append and the protected reserve it holds, as measured on a scratch store.
+    StoreLimits OneSession
+    {
+        get
+        {
+            using var scratch = new HostInbox(Path.Combine(root, "scratch"), () => account, () => now);
+            Assert.Null(Admit(scratch.OrCreate()!, "x").Refused);
+            var u = scratch.OrCreate()!.Usage();
+            return StoreLimits.Default with { Metadata = u.Metadata + u.ReservedMetadata };
+        }
+    }
+
+    Envelope Mail(string session, string owner = "acct")
+    {
+        var bytes = Encoding.UTF8.GetBytes("hi");
+        return Envelope.Create(new(1, Guid.NewGuid(), owner, new(session, AddressMode.Exact, Guid.NewGuid()), Guid.NewGuid(), 1, 1,
+            Verb.Append, MessageClass.Normal, Schedule.NextEligibleBoundary, null, null, null, "text/plain", bytes.Length,
+            Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "corr", null, null), new(OriginKind.Person, "pc", null));
+    }
+
+    (Receipt? Receipt, string? Refused) Admit(InboxStore store, string session) => store.Admit(Mail(session));
+
     // #7218 verdict follow-up: an agent's headless launch keeps its authenticated agent origin on the first prompt (never a person's), as an
     // agent's later mail does; a person's launch stays a person's.
     [Theory]
@@ -129,7 +220,9 @@ public sealed class HostInboxDeliveryTests : IDisposable
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task A_prompt_never_committed_is_let_go_and_no_more_than_the_store_keeps_are_held()
     {
-        using var inbox = new HostInbox(root, () => account, () => now);
+        // Default caps fit 127 new sessions at once and held prompts are summed (#8585), so the store has room for MaxHeld here: this tests MaxHeld.
+        var d = StoreLimits.Default;
+        using var inbox = new HostInbox(root, () => account, () => now) { Limits = d with { Payload = 2 * d.Payload, Metadata = 2 * d.Metadata, Db = 2 * d.Db } };
         using var delivery = Open(inbox, "s1");
         var refused = Guid.NewGuid();
         delivery.Hold(refused, "never started", "phone");
@@ -259,6 +352,27 @@ public sealed class HostInboxDeliveryTests : IDisposable
         var again = await AgentBridge.Host.Lite.LiteAttachments.PutAsync(files, peer, [source], default, request, key);
         Assert.Equal(put, again);
         Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(mail, peer, default)).Outcome);
+        Assert.Single(inbox.OrCreate()!.Outbox(0).Select(o => o.Op).Distinct());
+    }
+
+    // A retry is the same mail only when its signed file facts are the same too: other facts under the same ids are not reused from the
+    // earlier claim, so the store judges them (here the file already went with the first).
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_retry_with_other_signed_file_facts_is_not_the_earlier_mail()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var files = new AttachmentStore(new AttachmentOptions { StagingRoot = staging }, sweep: false);
+        var delivery = Open(inbox, "s1");
+        delivery.Attachments = files;
+        var png = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3 };
+        var id = Upload(files, png, "phone", "shot.png");
+        var facts = new AttachmentFacts("shot.png", png.Length, Attachments.Base64Url(SHA256.HashData(png)));
+        var mail = Reply() with { Text = "see this", Attachments = [new() { Id = id, Signed = facts }] };
+
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(mail, "phone", default)).Outcome);
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(mail, "phone", default)).Outcome);
+        var other = mail with { Attachments = [new() { Id = id, Signed = facts with { Sha256 = Attachments.Base64Url(new byte[32]) } }] };
+        Assert.Equal(AnswerOutcome.Refused, (await delivery.ReplyAsync(other, "phone", default)).Outcome);
         Assert.Single(inbox.OrCreate()!.Outbox(0).Select(o => o.Op).Distinct());
     }
 
