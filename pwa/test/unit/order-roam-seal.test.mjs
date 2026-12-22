@@ -265,6 +265,24 @@ test('another window\'s stop during a first create leaves no key kept here (#819
   published.open();
   await starting;
   assert.equal(await a.kept.get(), null, 'the key written after the other window\'s stop is not kept');
+  records.put = put;
+  assert.equal((await a.start()).state, 'ready', 'the committed key is recovered through this device\'s own wrap');
+});
+
+test('a same-window stop that completes while start reads its last stop mark leaves no ready engine (#8193 review)', async () => {
+  const counting = await device(relayRecords());
+  let reads = 0;
+  const count = counting.floors.get;
+  counting.floors.get = () => { reads++; return count(); };
+  assert.equal((await counting.start()).state, 'ready');
+  const a = await device(relayRecords()), last = gate(), read = a.floors.get;
+  let n = 0;
+  a.floors.get = async () => { const v = await read(); if (++n === reads) { last.reached(); await last.held; } return v; };
+  const starting = a.start();
+  await last.arrived;
+  await stopOrderRoam(a);
+  last.open();
+  assert.notEqual((await starting).state, 'ready', 'a start whose key the stop forgot does not come up');
 });
 
 test('a seal that a stop overtakes while it encrypts returns nothing (#8193 review)', async () => {
