@@ -49,22 +49,24 @@ public sealed class FolderTrustAnswers(P256KeyPair key, ISessionLauncher launche
     }
 
     // #1008: why a launch's Bypass Permissions yes is not a person's own, for this launch and the warning their device showed; null when it is.
-    // The same checks as a folder-trust answer, with launch.remoteFolderTrust on and the device approved at the machine.
-    public string? BypassRefusal(string peer, SignedCommand command, string request)
+    // The same checks as a folder-trust answer, with launch.remoteFolderTrust on and the device approved at the machine. allowExpired: null
+    // also for a yes refused only for having expired, which only a resend of a launch it already admitted may rely on (#9086 review).
+    public string? BypassRefusal(string peer, SignedCommand command, string request, bool allowExpired = false)
     {
-        var (c, _, problem) = launcher.RemoteFolderTrust ? Check(peer, command, TrustProtocol.Bypass, request, "the Bypass Permissions warning", "launch")
+        var (c, _, problem) = launcher.RemoteFolderTrust ? Check(peer, command, TrustProtocol.Bypass, request, "the Bypass Permissions warning", "launch", allowExpired)
             : (null, null, "Bypass Permissions is confirmed from a device only while launch.remoteFolderTrust is on; answer at the machine");
         problem ??= !launcher.TrustDevices.Contains(peer) ? LaunchService.NotApproved(peer)
             : c!.Request != request ? "the command is for another launch"
             : c.Target.Shown != TrustProtocol.BypassShown ? "the command is not for the Bypass Permissions warning this machine shows" : null;
-        if (problem is not null) { log($"bypass confirmation refused from {peer[..Math.Min(8, peer.Length)]}: {problem}"); }
+        if (problem is not null && !allowExpired) { log($"bypass confirmation refused from {peer[..Math.Min(8, peer.Length)]}: {problem}"); }
         return problem;
     }
 
-    (CommandBody? Command, PresenceEntry? Signer, string? Problem) Check(string peer, SignedCommand command, string action, string target, string answers, string targetIs)
+    (CommandBody? Command, PresenceEntry? Signer, string? Problem) Check(string peer, SignedCommand command, string action, string target, string answers, string targetIs,
+        bool allowExpired = false)
     {
         if (Volatile.Read(ref presence) is not { } devices) { return (null, null, "this machine is not connected to the relay now"); }
-        var (c, problem) = SignedCommands.Verify(key, command, action, time.GetUtcNow());
+        var (c, problem) = SignedCommands.Verify(key, command, action, time.GetUtcNow(), allowExpired);
         if (c is null) { return (null, null, problem!); }
         if (Trust is { } trust && (!trust.HasRole(peer, TrustedPeerStore.Person) || !trust.PersonKey(command.By)))
         {

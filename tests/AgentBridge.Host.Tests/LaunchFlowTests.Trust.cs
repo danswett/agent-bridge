@@ -574,6 +574,16 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         Assert.Equal(first.GetProperty("outcome").GetString(), again.GetProperty("outcome").GetString());
         Assert.Single(starter.Specs);
 
+        // Only for its age, and only the request word for word: the same UUID asking for something else, or a yes refused for anything
+        // but its age, is refused as ever (Copilot on #9086).
+        var changed = JsonSerializer.SerializeToNode(launch, ProtocolJson.Options)!.AsObject();
+        changed["prompt"] = "something else";
+        var swapped = await RequestAsync(ch, LaunchProtocol.Launch, JsonSerializer.SerializeToElement(changed, ProtocolJson.Options));
+        Assert.Equal(("refused", "the command has expired; press again"), (swapped.GetProperty("outcome").GetString(), swapped.GetProperty("reason").GetString()));
+        var stranger = await RequestAsync(ch, LaunchProtocol.Launch, ClaudeLaunch(id, Bypass(ch, P256KeyPair.Generate(), id)));
+        Assert.Equal("refused", stranger.GetProperty("outcome").GetString());
+        Assert.Single(starter.Specs);
+
         var other = Guid.NewGuid().ToString();
         var late = await RequestAsync(ch, LaunchProtocol.Launch, ClaudeLaunch(other, Bypass(ch, client.Key, other)));
         Assert.Equal(("refused", "the command has expired; press again"), (late.GetProperty("outcome").GetString(), late.GetProperty("reason").GetString()));
