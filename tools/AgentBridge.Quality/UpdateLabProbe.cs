@@ -125,11 +125,15 @@ internal static class UpdateLabProbe
         var clock = Stopwatch.StartNew();
         while (!File.Exists(stopFile) && clock.Elapsed.TotalMinutes < maxMinutes)
         {
-            var (t, utc) = (clock.ElapsedMilliseconds, DateTimeOffset.UtcNow);
-            var image = Images("agent-bridge-host", root).FirstOrDefault();
+            // The pipe's answer can take a second, so the processes and window are read after it and the
+            // reading is stamped once all three are in; the next one is scheduled from this one's start.
+            var started = clock.ElapsedMilliseconds;
             var answered = pipe.Ask(out var version);
-            writer.WriteLine(Line(new(t, utc, image is not null, answered, Window(root), image is null ? null : Relative(root, image), version)));
-            var wait = t + intervalMs - clock.ElapsedMilliseconds;
+            var image = Images("agent-bridge-host", root).FirstOrDefault();
+            var window = Window(root);
+            var (t, utc) = (clock.ElapsedMilliseconds, DateTimeOffset.UtcNow);
+            writer.WriteLine(Line(new(t, utc, image is not null, answered, window, image is null ? null : Relative(root, image), version)));
+            var wait = started + intervalMs - clock.ElapsedMilliseconds;
             if (wait > 0) Thread.Sleep((int)wait);
         }
         return 0;
