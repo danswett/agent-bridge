@@ -325,6 +325,30 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.True(Store()!.Launch(key)!.ResumeFailed);
     }
 
+    // #8458 HmNTu: a retried resume past ResumeWait whose keeper could not be ended spawns no other keeper while that one still runs.
+    [Fact]
+    public async Task A_timed_out_resume_whose_keeper_was_not_ended_is_not_resumed_again_until_it_exits()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var running = true;
+        var before = spawned.Count;
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, alive: _ => Volatile.Read(ref running), terminate: _ => false)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10), ResumeWait = TimeSpan.FromMilliseconds(100) });
+
+        var why = await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.StartsWith(HeadlessStart.RetryPrefix, why, StringComparison.Ordinal);
+        Assert.Equal(before + 1, spawned.Count);
+        var again = await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.StartsWith(HeadlessStart.RetryPrefix, again, StringComparison.Ordinal);
+        Assert.Equal(before + 1, spawned.Count);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Volatile.Write(ref running, false);
+        _ = headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None);
+        Assert.True(SpinWait.SpinUntil(() => spawned.Count == before + 2, TimeSpan.FromSeconds(10)));
+    }
+
     // The session's registered process is this launch's only when it runs under the keeper started for it (pid and start), read from the
     // process tree now; after a host restart, under the keeper its launch row holds. Another tree, a reused pid or an unread tree is no.
     [Fact]
