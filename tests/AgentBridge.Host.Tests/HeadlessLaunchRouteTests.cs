@@ -124,14 +124,14 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         if (which == "worktree") { Assert.DoesNotContain(logged, l => l.Contains("no room", StringComparison.Ordinal)); }
     }
 
-    // Owner P1 (#8288 headless parity): the keeper's runtime applies effort and context (session/set_config_option), so an agent's launch is
-    // headless by default with the host's default effort and context or ones it asked for, any offered value included, and the keeper is
-    // started with them.
+    // Owner P1 (#8288 headless parity): the keeper's runtime applies effort and context (session/set_config_option), so an agent's launch that
+    // asks for either, any offered value included, stays headless and the keeper is started with exactly what it named. The host's own
+    // defaults are not forwarded (#8308 review, v1-launch.md).
     [Theory]
-    [InlineData(null, null, "high", "long_context")]
     [InlineData("low", "default", "low", "default")]
-    [InlineData(null, "tier[1m]", "high", "tier[1m]")]
-    public async Task A_default_or_asked_for_tuning_goes_to_the_headless_keeper(string? effort, string? context, string sentEffort, string sentContext)
+    [InlineData("low", null, "low", null)]
+    [InlineData(null, "tier[1m]", null, "tier[1m]")]
+    public async Task Asked_for_tuning_goes_to_the_headless_keeper_as_named(string? effort, string? context, string? sentEffort, string? sentContext)
     {
         var taken = new Taken();
         var config = Config(c => c with { Agents = new Dictionary<string, AgentConfig>
@@ -145,6 +145,21 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal((1, 0), (taken.Seen.Count, starter.Specs.Count));
         Assert.Equal((sentEffort, sentContext), (taken.Seen[0].Effort, taken.Seen[0].Context));
         Assert.DoesNotContain(logged, l => l.Contains("not applied", StringComparison.Ordinal));
+    }
+
+    // A person's explicit headless launch hands the keeper the effort it named, and never the host's default for one it left out.
+    [Theory]
+    [InlineData(null)]
+    [InlineData("low")]
+    public async Task A_headless_start_gets_only_the_effort_the_request_named(string? effort)
+    {
+        var taken = new Taken();
+        var config = Config(c => c with { Agents = new Dictionary<string, AgentConfig> { ["copilot"] = new() { Effort = "high", Efforts = ["low", "high"] } } });
+        var launcher = Launcher(config, headless: taken, headlessOn: () => true, wait: TimeSpan.FromMilliseconds(200));
+
+        await launcher.LaunchAsync(Request() with { Effort = effort }, "phone");
+
+        Assert.Equal(effort, Assert.Single(taken.Seen).Effort);
     }
 
     // #8539: a headless session cannot answer permission prompts yet, so Ask runs typed by default and an asked-for headless Ask launch is
@@ -207,7 +222,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // Convert to headless: a typed session is resumed by a keeper in its own folder, with its model, effort, context, Allow all only as asked, at the depth
-    // it keeps (unknown, so 1). Nothing reaches its console unless headless and launching are on and the account passes; the exit adopts it; a console that stays is not resumed.
+    // it keeps (unknown, so 1). Nothing reaches its console unless headless and launching are on, the account passes and no mail waits for it; the exit adopts it; a console that stays is not resumed.
     // A session that asks for permissions is refused before /exit (#8539): a headless session cannot answer its permission prompts yet.
     [Theory]
     [InlineData("resumed", null)]
@@ -219,6 +234,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [InlineData("not-adopted", "its console exited but it was not adopted (backpressure: launches); resume it at the machine")]
     [InlineData("resume-fails", "its keeper ended without loading the session")]
     [InlineData("held-at-load", "its console exited but another process may hold it (other-holder); resume it at the machine")]
+    [InlineData("mail-waits", "the session still has 2 message(s) waiting for its console; try again once they are delivered")]
     public async Task A_typed_session_converts_to_headless_through_its_console_exit_and_a_resume(string how, string? expected)
     {
         const string Typed = "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e";
@@ -234,20 +250,23 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var launcher = Launcher(how == "disabled" ? Config(c => c with { Enabled = false }) : Config(), headless: converting, headlessOn: () => how != "off",
             account: new Account(how == "account" ? LaunchAccount.Refuse("no premium interactions left") : LaunchAccount.Allowed("fake-pat-headless")));
         var exits = new List<Guid>();
+        var hold = new Hold();
 
         var result = await launcher.ToHeadlessAsync(Typed, allowAll: how != "ask", (key, adopt) =>
         {
             exits.Add(key);
+            Assert.False(hold.Disposed); // new console mail is held off across the exit and the adopt
             if (how == "stays") { return Task.FromResult(new HeadlessExit(false, "console-did-not-exit")); }
             f.Processes.Exit(AgentKind.Copilot, 7200);
             // A runtime that resumed it after the exit check is fenced off from the keeper's load.
             if (how == "held-at-load") { f.Processes.Run(AgentKind.Copilot, 7300, $"copilot --session-id {Typed}", DateTimeOffset.UtcNow); }
             return Task.FromResult(new HeadlessExit(true, adopt()));
-        }, CancellationToken.None);
+        }, CancellationToken.None, session => how == "mail-waits" ? (expected, null) : (null, hold));
 
         Assert.Equal(expected, result);
-        Assert.Equal(how is "account" or "off" or "disabled" or "ask" ? 0 : 1, exits.Count);
-        Assert.Equal(how is "account" or "off" or "disabled" or "stays" or "ask" ? 0 : 1, converting.Adopted.Count);
+        Assert.Equal(how is "account" or "off" or "disabled" or "ask" or "mail-waits" ? 0 : 1, exits.Count);
+        Assert.Equal(how is "account" or "off" or "disabled" or "stays" or "ask" or "mail-waits" ? 0 : 1, converting.Adopted.Count);
+        Assert.Equal(exits.Count == 1, hold.Disposed);
         if (converting.Adopted is [var adopted]) { Assert.Equal(new HeadlessSuspended(exits[0], Typed, app, "gpt-6.1-sol", true, 1, "xhigh", "long_context"), adopted); }
         var resumes = how is "resumed" or "resume-fails" ? 1 : 0;
         Assert.Equal(resumes, converting.Resumed.Count);
@@ -259,6 +278,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         }
         Assert.Empty(starter.Specs);
     }
+
+    sealed class Hold : IDisposable { public bool Disposed; public void Dispose() => Disposed = true; }
 
     // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
     sealed class Playing(Fixture f) : IHeadlessLauncher

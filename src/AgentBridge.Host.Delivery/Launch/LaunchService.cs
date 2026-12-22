@@ -1367,8 +1367,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             result = await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
                 plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = proofFresh,
-                Depth = agentPrincipal is not null ? 1 : 0, Effort = plan.Effort.Length > 0 ? plan.Effort : null,
-                Context = plan.Context.Length > 0 ? plan.Context : null }, ct);
+                // Only what the request named: the host's own defaults are not applied to a headless start (RunAsync, v1-launch.md).
+                Depth = agentPrincipal is not null ? 1 : 0, Effort = request.Effort is not null && plan.Effort.Length > 0 ? plan.Effort : null,
+                Context = request.Context is not null && plan.Context.Length > 0 ? plan.Context : null }, ct);
         }
         catch { GiveUp(failed: false); throw; }
         if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed) { GiveUp(failed: false); return result; }
@@ -1507,8 +1508,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // asks, and one that asks is refused: #8539), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
     // (StopService.ExitToHeadlessAsync); nothing is typed unless the account check passes first. Null once the keeper loaded the session;
     // otherwise why not. Refused before /exit, the session is untouched; its console gone but not adopted, it is simply ended, resumable at
-    // the machine; adopted, a resume that fails is given up as an update's is (the session's error raised).
-    public async Task<string?> ToHeadlessAsync(string sessionId, bool allowAll, Func<Guid, Func<string?>, Task<HeadlessExit>> exit, CancellationToken ct)
+    // the machine; adopted, a resume that fails is given up as an update's is (the session's error raised). hold, when given, refuses while
+    // mail accepted for the console still waits (it would be dropped as target-ended once the console exits) and otherwise holds new
+    // console mail off from just before /exit until the adopt has settled.
+    public async Task<string?> ToHeadlessAsync(string sessionId, bool allowAll, Func<Guid, Func<string?>, Task<HeadlessExit>> exit, CancellationToken ct,
+        Func<string, (string? Refusal, IDisposable? Hold)>? hold = null)
     {
         if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return "headless-unavailable"; }
         // Checked before /exit, as a launch is: launching turned off, or no reply path, leaves the console as it is.
@@ -1522,7 +1526,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // The effort and context it ran with too (headless parity, #8288): the keeper sets them again after loading it.
         var settings = new HeadlessSuspended(key, sessionId, cwd, session.Model is { Length: > 0 } model ? model : null, allowAll, provenance.DepthKept(sessionId),
             string.IsNullOrWhiteSpace(session.Effort) ? null : session.Effort, string.IsNullOrWhiteSpace(session.Context) ? null : session.Context);
-        var exited = await exit(key, () => headless.Adopt(settings));
+        var (waiting, held) = hold?.Invoke(sessionId) ?? (null, null);
+        if (waiting is not null) { return waiting; }
+        HeadlessExit exited;
+        using (held) { exited = await exit(key, () => headless.Adopt(settings)); }
         if (!exited.Exited) { return exited.Refusal ?? "console-did-not-exit"; }
         if (exited.Refusal is { } notAdopted) { return $"its console exited but it was not adopted ({notAdopted}); resume it at the machine"; }
         var console = new HashSet<SessionProcess>(exited.Console ?? new HashSet<SessionProcess>());

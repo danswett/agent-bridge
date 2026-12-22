@@ -105,10 +105,12 @@ public sealed class CopilotAcpAdapterTests
         try { return adapter.NegotiateAsync(default); }
         finally { SynchronizationContext.SetSynchronizationContext(previous); }
     }
+    // Waits until the reader has handled every line said so far: lines are handled in order, and an elicitation with forms not offered is
+    // answered at once, so its answer comes only after those before it (docs/contributor-workflow.md: a signal, not a sleep).
     async Task Handled()
     {
-        for (var i = 0; i < 200 && agent.Pending > 0; i++) { await Task.Delay(5); }
-        await Task.Delay(100);
+        agent.Say("""{"jsonrpc":"2.0","id":"handled","method":"elicitation/create","params":{"mode":"form"}}""");
+        Assert.Equal("handled", (await agent.Next()).GetProperty("id").GetString());
     }
     static string ConfigUpdate(string option) =>
         """{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"config_option_update","configOptions":[""" + option + "]}}}";
@@ -202,12 +204,33 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal("session/load", (await agent.Next() is var load ? load : default).GetProperty("method").GetString());
         agent.Reply(load, Configs(Option("model", "sonnet", "sonnet", "opus"), Option("reasoning_effort", "medium", "medium", "xhigh"), Option("mode", Agent, Agent, Plan)));
         var id = (await Set("reasoning_effort", "xhigh")).GetProperty("id").GetInt64();
-        agent.Say($$"""{"jsonrpc":"2.0","id":{{id}},"error":{"code":-32603,"message":"not supported for model"}""" + "}");
+        agent.Say($$"""{"jsonrpc":"2.0","id":{{id}},"error":{"code":-32603,"message":"not supported for model SECRET-MARKER"}""" + "}");
         agent.Reply(await Set("mode", Plan), Configs(Option("mode", Plan, Agent, Plan)));
         await negotiate;
         Assert.Equal("sess_1", adapter.SessionId);
-        Assert.Equal(["reasoning_effort=xhigh: acp:config-refused: AcpException: not supported for model"], adapter.ConfigRefusals);
+        // The runtime's error text never reaches the log, only its code (#8308 review).
+        Assert.Equal(["reasoning_effort=xhigh: acp:config-refused: code -32603"], adapter.ConfigRefusals);
         Assert.Equal(adapter.ConfigRefusals, logged);
+        Assert.DoesNotContain(logged, l => l.Contains("SECRET-MARKER", StringComparison.Ordinal));
+        Assert.True(await agent.Silent());
+    }
+
+    // #8308 review: a runtime turn and its permission request read while a set is in flight are neither dropped nor answered early: they are
+    // reported once negotiation is done, in order, after "negotiated".
+    [Fact]
+    public async Task A_turn_and_a_request_read_while_configuring_are_reported_once_negotiated()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work") { Options = new(null, "high", null, null) };
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1",""" + Configs(Option("reasoning_effort", "medium", "medium", "high"))[1..]);
+        var set = await Set("reasoning_effort", "high");
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        AskPermission();
+        await Handled(); // nothing answered the request while configuring
+        agent.Reply(set, Configs(Option("reasoning_effort", "high", "medium", "high")));
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Equal<string>(["negotiated", "turn-start", "question"], await Events(3));
         Assert.True(await agent.Silent());
     }
 
@@ -259,11 +282,13 @@ public sealed class CopilotAcpAdapterTests
             Assert.Equal(("session/load", "sess_1", @"C:\work", 0), (load.GetProperty("method").GetString(), p.GetProperty("sessionId").GetString(),
                 p.GetProperty("cwd").GetString(), p.GetProperty("mcpServers").GetArrayLength()));
             agent.Update("agent_message_chunk");
+            Commands("""{"name":"compact"}"""); // the load replays the session's commands before it answers
             var id = load.GetProperty("id").GetInt64();
             agent.Say(how == "loaded" ? $$"""{"jsonrpc":"2.0","id":{{id}},"result":null}""" : $$"""{"jsonrpc":"2.0","id":{{id}},"error":{"code":-32002,"message":"not found"}""" + "}");
         }
         await negotiate;
         Assert.Equal(how == "loaded" ? "sess_1" : null, adapter.SessionId);
+        Assert.Equal<string>(how == "loaded" ? ["compact"] : [], adapter.Commands);
         Assert.Equal(how switch { "loaded" => null, "unsupported" => "acp:load-unsupported", _ => "acp:load-failed:" },
             adapter.ResumeFailure?[..Math.Min(adapter.ResumeFailure.Length, how == "failed" ? 16 : 99)]);
         if (how != "loaded") { Assert.True(await agent.Silent()); return; }
@@ -1624,6 +1649,57 @@ public sealed class CopilotAcpAdapterTests
         if (sent) { Fail(prompt); } else { agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}}}"""); }
         Assert.Equal(sent ? "turn-end:error" : "unknown", (await Events(4))[^1]);
         if (sent) { await Prompted("second"); } else { Assert.True(await agent.Silent() && !held.IsCompleted); }
+    }
+
+    // #8288 row 2 (N2): the slash commands the runtime lists (ACP available_commands_update) are the session's commands[], each update
+    // replacing the last. A message whose first token is one goes out as its own session/prompt once the session is idle, never by steering.
+    void Commands(string names, string session = "sess_1") => agent.Say(
+        $$$$"""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"{{{{session}}}}","update":{"sessionUpdate":"available_commands_update","availableCommands":[{{{{names}}}}]}}}""");
+    Task Published(int count) => adapter.SubscribeAsync(0, default).Where(e => e.Kind == "commands").Skip(count - 1).FirstAsync().AsTask().WaitAsync(HangGuard);
+
+    [Fact]
+    public async Task The_runtimes_slash_commands_are_published_and_replaced_by_each_update()
+    {
+        await Ready();
+        Assert.Empty(adapter.Commands);
+        Commands("""{"name":"model","description":"Pick a model","input":{"hint":"model id"}},{"name":"compact","description":"Compact"}""");
+        await Published(1);
+        Assert.Equal<string>(["model", "compact"], adapter.Commands);
+        Commands("""{"name":"other"}""", session: "sess_2"); // another session's list is not this one's
+        Commands("""{"name":"help","description":"Help"},{"description":"no name"}""");
+        await Published(2);
+        Assert.Equal<string>(["help"], adapter.Commands);
+        Assert.True(adapter.IsCommand("/help me") && adapter.IsCommand("  /help") && !adapter.IsCommand("/model") && !adapter.IsCommand("help") && !adapter.IsCommand("/helps"));
+        Assert.Null(adapter.Running); // a commands update is not turn content
+    }
+
+    [Fact]
+    public async Task A_listed_slash_command_goes_as_a_session_prompt_when_the_session_is_idle()
+    {
+        await Ready();
+        Commands("""{"name":"compact"}""");
+        await Published(1);
+        var sent = adapter.SendAsync(Env("/compact"), default);
+        var prompt = await Prompted("/compact");
+        Assert.Equal(Outcome.Admitted, (await sent.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "commands", "turn-start", "turn-end:end_turn"], await Events(4));
+    }
+
+    [Fact]
+    public async Task A_listed_slash_command_during_a_turn_is_never_steered_and_goes_once_the_turn_ends()
+    {
+        var prompt = await Working("first");
+        Commands("""{"name":"compact"}""");
+        await Published(1);
+        Assert.Equal((Outcome.Unsupported, "acp:command-next-turn"), await adapter.SteerAsync(Env("/compact", cls: MessageClass.Urgent), default) is var s ? (s.Outcome, s.Reason) : default);
+        Assert.Equal((Outcome.Unsupported, Capabilities.Unsupported(Cap.Steer)), await adapter.SteerAsync(Env("/nope"), default) is var n ? (n.Outcome, n.Reason) : default);
+        var held = adapter.SendAsync(Env("/compact", cls: MessageClass.Urgent), default);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        Assert.Equal((1, 0), adapter.TurnReport is { } t ? (t.Held, t.Urgent) : default); // never counted as urgent mail a steer could take
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        await Prompted("/compact");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
     }
 
     // A caller's long-lived token (a host-lifetime one, say) must not keep an adapter alive: its withdrawal is released once the send leaves the FIFO.
