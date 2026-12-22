@@ -1052,6 +1052,10 @@ html[data-touch-only-keys]:not([data-keyboard-seen]) .row-menu-key { display: no
    the trailing one gives way. */
 :is(.row-facts, .row-lane) > :not(.badge, .sep) { flex: none; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 :is(.row-facts, .row-lane) > :last-child:not(.badge, .sep) { flex: 0 1 auto; }
+/* The queue count is never cut either: when the badge and the count don't fit one line (e.g.
+   "Lane parked · 2 waiting to be typed" on a phone), the count wraps below the badge. */
+.row-lane { flex-wrap: wrap; }
+.row-lane > .row-queue:last-child { flex: none; }
 .row-status[data-tone="needs"] { color: var(--ab-needs-text); }
 .row-status[data-tone="agent"] { color: var(--ab-agent-text); }
 .row-age {

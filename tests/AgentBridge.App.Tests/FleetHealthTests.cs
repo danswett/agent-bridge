@@ -129,7 +129,9 @@ public sealed class FleetHealthTests
         await Wait.UntilAsync(() => watch.Load?.Cpu?.Percent == 38, "the subscribe's record");
 
         await other.SendAsync(Events.SessionPatch, new SessionPatch { Id = "a", Base = 9999, Set = JsonSerializer.SerializeToElement(new { status = "working" }) });
-        await Wait.UntilAsync(() => Volatile.Read(ref asked) == 2 && host.Sessions.Complete, "the record asked for again");
+        // The gap's own snapshot whole too (a gap leaves Complete as it was): its posts held with the answer threw the counts off (#9213).
+        await Wait.UntilAsync(() => Volatile.Read(ref asked) == 2 && host.Sessions.Snapshots == 2 && host.Sessions.Complete, "the record asked for again",
+            why: () => $"asked {Volatile.Read(ref asked)}, snapshots {host.Sessions.Snapshots}, complete {host.Sessions.Complete}");
         ui.Hold();
         var update = DemoHost.DemoLoad() with { Cpu = new(50, 16) };
         if (!updateAfter)
@@ -138,7 +140,7 @@ public sealed class FleetHealthTests
             await Wait.UntilAsync(() => ui.QueuedCount == 1, "the update, held");
         }
         answer.SetResult();
-        await Wait.UntilAsync(() => ui.QueuedCount == (updateAfter ? 1 : 2), "the answer, held");
+        await Wait.UntilAsync(() => ui.QueuedCount == (updateAfter ? 1 : 2), "the answer, held", why: () => $"{ui.QueuedCount} held");
         if (updateAfter) { await other.SendAsync(FleetLoadWatch.UpdateEvent, update); }
         await Wait.UntilAsync(() => ui.QueuedCount == 2, "the answer and the update, held");
 
