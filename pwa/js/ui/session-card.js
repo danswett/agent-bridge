@@ -731,6 +731,9 @@ export class SessionCard {
       const before = sc.scrollHeight;
       const was = sc.scrollTop;
       const follow = this.#sticking() && this.#follow.canPin;
+      // What moved the answers before this change (an open fold drawn again in the same update) is
+      // found now, before the settle below takes where they are as the place to measure from.
+      this.#moves?.check();
       // What is read is the first history node not wholly above the view: it is kept where it is, so
       // what changes below it (a gap drawn or taken away) moves nothing. None: all of it is above.
       const view = sc.getBoundingClientRect().top;
