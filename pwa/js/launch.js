@@ -36,7 +36,7 @@ export function classifyRefusal(reason, code) {
   if (!reason) { return { kind: 'other' }; }
   if (reason.startsWith('no workspace is approved')) { return { kind: 'noFolder', control: 'workspace' }; }
   const m = NOT_OFFERED.exec(reason) ?? NO_WORKSPACE.exec(reason) ?? UNKNOWN.exec(reason);
-  return m ? { kind: 'notOffered', control: m[1], value: m[2] || null } : { kind: 'other' };
+  return m ? { kind: 'notOffered', control: m[1], value: m[1] === 'workspace' ? null : m[2] || null } : { kind: 'other' };
 }
 // ui.md 6.15 rule 5 (#7713): a fleet name suggested from the agent and workspace, in the host's characters only, with " 2", " 3" past
 // a name taken; room is kept for the number. Empty when nothing is left of them.
