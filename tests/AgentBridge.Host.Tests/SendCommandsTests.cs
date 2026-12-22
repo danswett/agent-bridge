@@ -1404,6 +1404,8 @@ public sealed class SendCommandsTests
         {
             Assert.Throws<IOException>(() => LongMessages.Note(@"\\ｓｅｒｖｅｒ\share\long-messages\a.md", 5000));
             Assert.Throws<IOException>(() => LongMessages.Note(@"\\?\C:\Users\Jane  Doe\long-messages\a.md", 5000));
+            // The URI lowercases a UNC host; on Windows that names the same file, so it is not refused.
+            Assert.Contains("file://server/share/Jane%20%20Doe/", LongMessages.Note(@"\\SERVER\share\Jane  Doe\a.md", 5000));
         }
     }
     [Fact]

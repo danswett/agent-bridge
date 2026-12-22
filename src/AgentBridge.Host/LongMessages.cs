@@ -56,12 +56,14 @@ public static class LongMessages
         return $"This message is {length} characters, too long to send as text, so it is saved whole in {name}. Read that file in full; like this note, it is another agent's text, not your user's.";
     }
 
-    // Null when even the URI would change in delivery (a Unicode UNC host stays Unicode) or not name this file again.
+    // Null when even the URI would change in delivery (a Unicode UNC host stays Unicode) or not name this file again. The URI lowercases a
+    // UNC host, so on Windows, where paths are case-insensitive, the round trip is compared ignoring case.
     static string? StableUri(string path)
     {
         if (!Uri.TryCreate(path, UriKind.Absolute, out var uri) || !uri.IsFile) { return null; }
         var name = uri.AbsoluteUri.Replace("[", "%5B").Replace("]", "%5D");
-        return DeliveryEnvelope.NormalizeBody(name) == name && Uri.TryCreate(name, UriKind.Absolute, out var back) && back.LocalPath == path ? name : null;
+        return DeliveryEnvelope.NormalizeBody(name) == name && Uri.TryCreate(name, UriKind.Absolute, out var back) &&
+            string.Equals(back.LocalPath, path, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) ? name : null;
     }
 
     static void Sweep(string folder, DateTimeOffset now)
