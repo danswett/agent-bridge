@@ -100,17 +100,18 @@ internal static class UpdateLabVerdict
                 if (samples[k].Utc > from && samples[k - 1].Utc < to && samples[k].T - samples[k - 1].T > stallMs) return false;
             return true;
         }
-        // How long into a gap the probe watched it without a stall, from the reading it is counted from.
+        // The longest stretch of a gap the probe watched without a stall: a stall splits the gap, and
+        // the stretch after it counts from the first reading that showed the gap still open.
         long WatchedFrom(UpdateLabGap gap)
         {
-            var end = gap.StartMs;
+            long from = gap.StartMs, longest = 0;
             for (var k = 1; k < samples.Count && samples[k].T <= gap.EndMs; k++)
             {
                 if (samples[k].T <= gap.StartMs) continue;
-                if (samples[k].T - samples[k - 1].T > stallMs) break;
-                end = samples[k].T;
+                if (samples[k].T - samples[k - 1].T > stallMs) from = samples[k].T;
+                longest = Math.Max(longest, samples[k].T - from);
             }
-            return end - gap.StartMs;
+            return longest;
         }
         List<string> failed = [], kinds = [];
         // #8454 P2b: one reading is not a baseline.

@@ -240,13 +240,25 @@ public sealed class UpdateLabWorkflowTests
             .Select(path => { Assert.StartsWith("${{ runner.temp }}/update-lab/", path, StringComparison.Ordinal); return path[30..]; }));
     }
     // #8399: the probe is asked whether it is still alive once the last offer has settled, and the lab's own fault there is invalid.
+    // #8521: it first waits, bounded, for a complete reading past the settle time after the last arrival.
     [Fact]
     public void The_harness_checks_the_probe_is_alive_at_the_end_as_a_lab_fault()
     {
-        var alive = Harness.IndexOf("        Phase after 'probe-alive' { if (-not $state.Probe -or $state.Probe.HasExited) { throw 'lab:probe-exited' } } 'invalid'\n", StringComparison.Ordinal);
+        var alive = Harness.IndexOf("        Phase after 'probe-alive' {\n", StringComparison.Ordinal);
         var relay = Harness.IndexOf("Phase after 'relay-return'", StringComparison.Ordinal);
         Assert.InRange(alive, relay, Harness.IndexOf("finally {", relay, StringComparison.Ordinal));
+        var body = Harness[alive..Harness.IndexOf("        } 'invalid'\n", alive, StringComparison.Ordinal)];
+        Assert.Contains("Wait-Lab 30 { $state.Probe.HasExited -or (Test-LabReadingSince $arrived.AddSeconds(30)) }", body, StringComparison.Ordinal);
+        Assert.True(body.IndexOf("throw 'lab:probe-exited'", body.IndexOf("Wait-Lab", StringComparison.Ordinal), StringComparison.Ordinal) > 0);
+        Assert.Contains("throw 'lab:probe-not-settled'", body, StringComparison.Ordinal);
         Assert.True(Harness.IndexOf("Set-Content $stopProbe 'stop'", StringComparison.Ordinal) > alive);
+    }
+    // #8521: a healthy relay without the host is the host not coming back (fail); only an unhealthy relay is the lab's fault.
+    [Fact]
+    public void The_harness_fails_a_host_missing_from_a_healthy_relay()
+    {
+        Assert.Contains("Phase after 'relay-return' { if (-not (Wait-Lab 60 { (Read-BetaHealth $state.Relay).online -eq 1 })) { throw 'lab:host-not-back-on-relay' } }\n", Harness, StringComparison.Ordinal);
+        Assert.Contains("if ($back.outcome -eq 'fail' -and -not (Wait-Lab 10 { (Read-BetaHealth $state.Relay).ok })) { $back.outcome = 'invalid'; $back.detail = 'relay-down'; Save-Run }", Harness, StringComparison.Ordinal);
     }
     // #8399: the three uploaded files are chosen by name; once the verdict is written each is held to a cap, and the verdict's exit code survives.
     [Fact]
