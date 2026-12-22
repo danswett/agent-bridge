@@ -56,11 +56,28 @@ public static partial class InstallStateFile
     static StringComparison Case => OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
 
     // The image opened for reading, following links to the file they finally lead to; null when it is no file that opens.
+    // Elsewhere than Windows a FIFO opened for reading waits for a writer, so the open never waits (O_NONBLOCK) and a
+    // file it cannot seek in (a FIFO, a socket, a terminal) is no image: refused before a byte of it is read.
     static FileStream? Open(string image)
     {
-        try { return new FileStream(image, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete); }
+        try
+        {
+            if (OperatingSystem.IsWindows()) { return new FileStream(image, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete); }
+            var handle = new SafeFileHandle(open(image, OperatingSystem.IsMacOS() ? 0x4 | 0x1000000 : 0x800 | 0x80000), ownsHandle: true);
+            if (handle.IsInvalid) { handle.Dispose(); return null; }
+            FileStream? stream = null;
+            try { stream = new FileStream(handle, FileAccess.Read); }
+            finally { if (stream is null) { handle.Dispose(); } }
+            if (stream.CanSeek) { return stream; }
+            stream.Dispose();
+            return null;
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
     }
+
+    // O_RDONLY | O_NONBLOCK | O_CLOEXEC, with each system's own values.
+    [DllImport("libc", SetLastError = true)]
+    static extern int open(string path, int flags);
 
     // Where the open file finally is: the system's answer for the handle on Windows, the process's own descriptor link
     // on Linux, and the path followed by name elsewhere.

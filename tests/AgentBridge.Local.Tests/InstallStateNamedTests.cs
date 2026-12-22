@@ -215,8 +215,31 @@ public sealed class InstallStateNamedTests : IDisposable
         Assert.True(InstallStateFile.InNamedFolder(root, ours, out var why), why);
         // Same length, a name the kept verification lists in another case: the planted file's own bytes are hashed, not the genuine file's.
         Assert.False(InstallStateFile.InNamedFolder(root, planted, out why));
-        Assert.Contains("not the file that was verified", why);
+        // Where names are told apart by case (Linux), the planted name is simply not listed; elsewhere it is, and its bytes differ.
+        Assert.Contains(OperatingSystem.IsLinux() ? "agentbridge.exe is not a file of the verified folder" : "not the file that was verified", why);
     }
+
+    [Fact]
+    public async Task A_fifo_is_refused_without_waiting_for_a_writer()
+    {
+        // Windows has no FIFO in its file system; elsewhere, opening one for reading used to wait for a writer forever.
+        if (OperatingSystem.IsWindows()) { return; }
+        Program(Full(V1));
+        Record(V1);
+        var outside = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "outside")).FullName, "fifo");
+        var inside = Path.Combine(Full(V1), "fifo");
+        foreach (var fifo in new[] { outside, inside })
+        {
+            Assert.Equal(0, mkfifo(fifo, 0x180));
+            string? why = null;
+            var judged = Task.Run(() => InstallStateFile.InNamedFolder(root, fifo, out why));
+            Assert.True(await Task.WhenAny(judged, Task.Delay(TimeSpan.FromSeconds(10))) == judged, $"{fifo} hung waiting for a writer");
+            Assert.False(await judged, why);
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", SetLastError = true)]
+    static extern int mkfifo(string path, uint mode);
 
     [Fact]
     public void Links_are_followed_to_where_the_image_finally_is()
