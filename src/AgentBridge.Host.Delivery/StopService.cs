@@ -294,10 +294,11 @@ public sealed partial class StopService : ISessionStopper
             var row = source.GetForStop(session.Id);
             var current = row ?? (rootExited ? session : null);
             // An end by the record (#9129), a recovery of a hung or errored session included, is not held back by a discovery hold:
-            // its process is checked below, and a recovery still has to be Recoverable.
+            // its process is checked below, and a recovery still has to be Recoverable. Only byRecord (the provenance) exempts it;
+            // agentEnd alone, a direct end not by the record, stays held (#9141 review).
             // A saved session's lane error is a cached copy: once the row has left discovery,
             // only Error or NotResponding attention can still back recovery of its tree.
-            if (source.Held is not null && !agentEnd && !byRecord || current is null
+            if (source.Held is not null && !byRecord || current is null
                 || !force && !agentEnd && (fleetRecovery ? !Recoverable(current, lane: row is not null) : current.Status != SessionStatus.Idle || current.QueueDeferral?.LaneError is not null))
             { return new(StopOutcome.Confirm, "person-required"); }
             if (Hold(current, force, agentEnd, () => ConfirmationHint(current, unaged: true, recovery: fleetRecovery)) is not null) { return new(StopOutcome.Confirm, "person-required"); }
