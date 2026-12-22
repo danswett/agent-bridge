@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -184,6 +185,9 @@ public sealed record AppPreferences
     public string? InstallWindowKeptEnd { get; init; }
     // UpdateWhenMigration has run on these preferences, so it never runs again.
     public bool UpdateWhenMigrated { get; init; }
+    // Read, not saved: whenUpdateReady was the legacy restartToUpdate itself, for a migration Load could not save and
+    // Settings finishes with the next edit (#8782 review).
+    [JsonIgnore] public bool SavedRestartToUpdate { get; init; }
     // Set just before an update is applied, and cleared by the new version's first start, which
     // announces it: the version updated from, and the new one's release notes.
     public string? UpdatedFrom { get; init; }
@@ -255,26 +259,67 @@ public sealed record AppPreferences
         Converters = { new TolerantEnumConverterFactory() },
     };
 
+    // Tests only: called with the full path just before the migration's write.
+    internal static event Action<string>? BeforeMigrationSave;
+
     public static AppPreferences Load(string path)
     {
-        AppPreferences read;
-        var explicitRestart = false;
+        // A bare file name is the current directory's (#8782 review).
+        if (path.Length > 0) { path = Path.GetFullPath(path); }
+        for (var attempt = 1; ; attempt++)
+        {
+            AppPreferences read;
+            string? text;
+            var explicitRestart = false;
+            try
+            {
+                text = File.Exists(path) ? File.ReadAllText(path) : null;
+                read = text is null ? new() : JsonSerializer.Deserialize<AppPreferences>(text, Json) ?? new();
+                explicitRestart = text is not null && read.WhenUpdateReady == UpdateWhenReady.RestartToUpdate && SavesRestartToUpdate(text);
+            }
+            catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return UpdateWhenMigration.Apply(new(), savedRestartToUpdate: false); }
+            var migrated = UpdateWhenMigration.Apply(read, explicitRestart);
+            // The marker is saved the moment the migration is decided, even when nothing else changed: a hold set in the file
+            // after this start (the supervisor's, #8401) is then never migrated away by a later one (#8782 Q2).
+            if (read.UpdateWhenMigrated || text is null) { return migrated; }
+            // Not saved, not in effect: what the file holds still applies, Settings finishes the migration with its next edit,
+            // and the next load tries again (#8782 review).
+            var unsaved = read with { SavedRestartToUpdate = explicitRestart };
+            try
+            {
+                BeforeMigrationSave?.Invoke(path);
+                // Another app session (one per Windows session, docs/app-windows.md) saved since this read: migrate what it
+                // saved rather than write over it (#8782 review).
+                if (File.ReadAllText(path) != text) { if (attempt < 3) { continue; } return unsaved; }
+                Write(path, Patched(text, read, migrated));
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return unsaved; }
+            return migrated;
+        }
+    }
+
+    // Only what the migration changed is written into the file as read, so a value this version does not know (a later
+    // whenUpdateReady, which reads as RestartToUpdate, or a field it has no property for) is kept for a version that does
+    // (#8782 review). A file that is not one JSON object with distinct names is written as read by this version.
+    static byte[] Patched(string text, AppPreferences read, AppPreferences migrated)
+    {
         try
         {
-            var text = File.Exists(path) ? File.ReadAllText(path) : null;
-            read = text is null ? new() : JsonSerializer.Deserialize<AppPreferences>(text, Json) ?? new();
-            explicitRestart = text is not null && read.WhenUpdateReady == UpdateWhenReady.RestartToUpdate && SavesRestartToUpdate(text);
+            if (JsonNode.Parse(text) is JsonObject file)
+            {
+                var before = JsonSerializer.SerializeToNode(read, Json)!.AsObject();
+                var after = JsonSerializer.SerializeToNode(migrated, Json)!.AsObject();
+                foreach (var name in before.Select(p => p.Key).Union(after.Select(p => p.Key)).ToList())
+                {
+                    if (JsonNode.DeepEquals(before[name], after[name])) { continue; }
+                    foreach (var same in file.Select(p => p.Key).Where(k => string.Equals(k, name, StringComparison.OrdinalIgnoreCase)).ToList()) { file.Remove(same); }
+                    if (after[name] is { } value) { file[name] = value.DeepClone(); }
+                }
+                return JsonSerializer.SerializeToUtf8Bytes(file, Json);
+            }
         }
-        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return UpdateWhenMigration.Apply(new(), savedRestartToUpdate: false); }
-        var migrated = UpdateWhenMigration.Apply(read, explicitRestart);
-        // The marker is saved the moment the migration is decided, even when nothing else changed: a hold set in the file
-        // after this start (the supervisor's, #8401) is then never migrated away by a later one (#8782 Q2).
-        if (!read.UpdateWhenMigrated && File.Exists(path))
-        {
-            // Not saved, not in effect: what the file holds still applies, and the next load tries again (#8782 review).
-            try { migrated.Save(path); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return read; }
-        }
-        return migrated;
+        catch (Exception e) when (e is JsonException or ArgumentException or InvalidOperationException) { }
+        return JsonSerializer.SerializeToUtf8Bytes(migrated, Json);
     }
 
     // Whether whenUpdateReady is the legacy restartToUpdate itself, not a value this version does not know, which also
@@ -293,15 +338,18 @@ public sealed record AppPreferences
         return saved == JsonNamingPolicy.CamelCase.ConvertName(nameof(UpdateWhenReady.RestartToUpdate));
     }
 
-    public void Save(string path)
+    public void Save(string path) => Write(path, JsonSerializer.SerializeToUtf8Bytes(this, Json));
+
+    static void Write(string path, byte[] bytes)
     {
+        path = Path.GetFullPath(path);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var temp = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
             using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                stream.Write(JsonSerializer.SerializeToUtf8Bytes(this, Json));
+                stream.Write(bytes);
                 stream.Flush(flushToDisk: true);
             }
             if (File.Exists(path)) { File.Replace(temp, path, null); }

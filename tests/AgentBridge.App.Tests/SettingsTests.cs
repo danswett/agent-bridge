@@ -3582,6 +3582,25 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Equal("Installs by itself only from 01:30 to 04:00 Pacific Time. Restart to update is never limited.", settings.InstallWhenNote);
     }
 
+    // #8782 review: preferences whose migration could not be saved at load are shown and edited as migrated, so the edit
+    // saves the migration with it and the next start does not move the chosen hours aside for At once.
+    [Fact]
+    public async Task A_schedule_chosen_before_the_migration_was_saved_saves_the_migration_with_it()
+    {
+        await Connected();
+        prefs = new() { WhenUpdateReady = UpdateWhenReady.RestartToUpdate, SavedRestartToUpdate = true };
+        settings.InstallWhenIndex = 1;
+        Assert.Equal((true, UpdateWhenReady.InstallBetweenTurns, "02:00", "05:00"), (prefs.UpdateWhenMigrated, prefs.WhenReady, prefs.InstallWindowStart, prefs.InstallWindowEnd));
+        Assert.Same(prefs, UpdateWhenMigration.Apply(prefs, savedRestartToUpdate: true));
+
+        prefs = new() { InstallHold = true, InstallWindowStart = "01:00", InstallWindowEnd = "04:00" };
+        Assert.Equal(0, settings.InstallWhenIndex);
+        settings.InstallWhenIndex = 1;
+        Assert.Equal((true, false, "01:00", "04:00"), (prefs.UpdateWhenMigrated, prefs.InstallHold, prefs.InstallWindowStart, prefs.InstallWindowEnd));
+        settings.InstallWindowEndTime = new TimeSpan(3, 0, 0);
+        Assert.Equal(("01:00", "03:00", true), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.UpdateWhenMigrated));
+    }
+
     // #8782 review: a hold set by other means (the supervisor) is not lifted by changing the schedule; the schedule alone
     // picks the option, and its hours stay editable under the hold.
     [Fact]
@@ -3757,7 +3776,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
 
         // A hold is no longer offered here (#8409), but one set by other means (the supervisor) is still said.
         prefs = prefs with { InstallHold = true };
-        Assert.Equal("An update is ready; it is held until you turn the hold off or choose Restart to update.", page.InstallWaitNote);
+        Assert.Equal("An update is ready; automatic installation is on hold. Choose Restart to update to install now.", page.InstallWaitNote);
 
         // Restart to update mode, or downloads off: nothing installs by itself, so nothing is waiting for the window.
         prefs = prefs with { WhenUpdateReady = UpdateWhenReady.RestartToUpdate };

@@ -225,18 +225,58 @@ public sealed class InstallWindowTests
 
     // #8782 review: only a saved restartToUpdate is the legacy choice. A value this version does not know reads as Restart
     // to update ([UnknownAs]) and still waits for the person's press, before and after the migration.
+    // The marker is written into the file as read, changing only what the migration changed, so a later version that knows
+    // the unknown value (or a field this one has no property for) still finds it.
     [Theory]
-    [InlineData("restartToUpdate", UpdateWhenReady.InstallBetweenTurns)]
-    [InlineData("someLaterMode", UpdateWhenReady.RestartToUpdate)]
-    public void Only_an_explicit_Restart_to_update_is_migrated_never_a_value_this_version_does_not_know(string saved, UpdateWhenReady reads)
+    [InlineData("restartToUpdate", UpdateWhenReady.InstallBetweenTurns, null)]
+    [InlineData("someLaterMode", UpdateWhenReady.RestartToUpdate, "someLaterMode")]
+    public void Only_an_explicit_Restart_to_update_is_migrated_never_a_value_this_version_does_not_know(string saved, UpdateWhenReady reads, string? onDisk)
     {
         var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
         try
         {
-            File.WriteAllText(file, $$"""{"whenUpdateReady":"{{saved}}"}""");
+            File.WriteAllText(file, $$"""{"whenUpdateReady":"{{saved}}","laterField":7}""");
             Assert.Equal((reads, true), (AppPreferences.Load(file) is var p ? (p.WhenReady, p.UpdateWhenMigrated) : default));
+            var raw = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsObject();
+            Assert.Equal((onDisk, 7, true), ((string?)raw["whenUpdateReady"], (int)raw["laterField"]!, (bool)raw["updateWhenMigrated"]!));
             Assert.Equal(reads, AppPreferences.Load(file).WhenReady);
         }
         finally { File.Delete(file); }
+    }
+
+    // A bare file name is the current directory's, as it was before the first load saved anything.
+    [Fact]
+    public void Preferences_named_without_a_directory_are_migrated_in_the_current_one()
+    {
+        var name = $"ab-8782-{Guid.NewGuid():N}.json";
+        try
+        {
+            File.WriteAllText(Path.GetFullPath(name), """{"whenUpdateReady":"restartToUpdate"}""");
+            Assert.Equal((UpdateWhenReady.InstallBetweenTurns, true), (AppPreferences.Load(name) is var p ? (p.WhenReady, p.UpdateWhenMigrated) : default));
+            Assert.Contains("updateWhenMigrated", File.ReadAllText(Path.GetFullPath(name)));
+        }
+        finally { File.Delete(Path.GetFullPath(name)); }
+    }
+
+    // Another app session's save between this read and the migration's write is not overwritten: the file is read again
+    // and that is what is migrated.
+    [Fact]
+    public void A_save_by_another_session_after_the_read_is_migrated_not_overwritten()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        var raced = 0;
+        void Other(string path)
+        {
+            if (path == file && Interlocked.Exchange(ref raced, 1) == 0) { File.WriteAllText(file, """{"whenUpdateReady":"restartToUpdate","autoUpdate":false}"""); }
+        }
+        try
+        {
+            File.WriteAllText(file, """{"whenUpdateReady":"restartToUpdate"}""");
+            AppPreferences.BeforeMigrationSave += Other;
+            var p = AppPreferences.Load(file);
+            Assert.Equal((false, UpdateWhenReady.InstallBetweenTurns, true), (p.AutoUpdate, p.WhenReady, p.UpdateWhenMigrated));
+            Assert.Equal((false, true), (AppPreferences.Load(file) is var again ? (again.AutoUpdate, again.UpdateWhenMigrated) : default));
+        }
+        finally { AppPreferences.BeforeMigrationSave -= Other; File.Delete(file); }
     }
 }
