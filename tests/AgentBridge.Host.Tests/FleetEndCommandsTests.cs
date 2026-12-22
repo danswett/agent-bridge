@@ -96,6 +96,82 @@ public sealed class FleetEndCommandsTests
         Assert.Contains("bad-argument", result.Error);
     }
 
+    // #9072: a refusal before the send names its argument on stderr, as fleet launch does; the reason and exit stay bad-argument / 2.
+    [Theory]
+    [InlineData("fleet end: unknown argument --sesion", "--sesion", "0000000112344567")]
+    [InlineData("fleet end: --target is given twice", "--session", "0000000112344567", "--target", "x", "--target", "y")]
+    [InlineData("fleet end: --session needs a value", "--session")]
+    [InlineData("fleet end: --session cannot be combined with --session-id or --session-ids-file",
+        "--session-id", "0000000112344567", "--session", "0000000212344567")]
+    [InlineData("fleet end: --session-id cannot be combined with --session-ids-file",
+        "--session-id", "0000000112344567", "--session-ids-file", "unused")]
+    [InlineData("fleet end: --force takes no --grant", "--session", "0000000112344567", "--force")]
+    [InlineData("fleet end: --chief-override takes no --grant", "--session", "0000000112344567", "--chief-override")]
+    [InlineData("fleet end: missing --session (or --session-id / --session-ids-file)", "--json")]
+    [InlineData("fleet end: --session must be a canonical session id or a 16-hex id", "--session", "bogus")]
+    [InlineData("fleet end: --target must be a 32-hex device id or an agent_bridge_<16 hex> node id", "--session", "0000000112344567", "--target", "nope")]
+    [InlineData("fleet end: --profile is not a valid profile name", "--session", "0000000112344567", "--profile", "../x")]
+    public async Task Each_refusal_before_the_send_names_its_argument(string expected, params string[] args)
+    {
+        var result = await Run(args);
+        Assert.Equal(2, result.Exit);
+        Assert.Empty(calls);
+        Assert.Contains(expected, result.Error);
+        Assert.Contains("reason=bad-argument", result.Error);
+    }
+
+    [Fact]
+    public async Task Request_grant_and_grantless_id_refusals_are_named()
+    {
+        async Task<string> Refusal(params string[] args)
+        {
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            Assert.Equal(2, await FleetEndCommands.RunAsync(["fleet", "end", .. args], "unused", output, error, "fixture-token",
+                (_, _) => throw new InvalidOperationException("sent")));
+            return error.ToString();
+        }
+        Assert.Contains("fleet end: missing --request", await Refusal("--session", Ids[0]));
+        Assert.Contains("fleet end: --request must be a non-zero uuid", await Refusal("--request", Guid.Empty.ToString(), "--session", Ids[0]));
+        Assert.Contains("fleet end: --grant must be a uuid", await Refusal("--request", request.ToString(), "--grant", "x", "--session", Ids[0]));
+        Assert.Contains("fleet end: --session needs the canonical (full) session id without --grant",
+            await Refusal("--request", request.ToString(), "--session", "0000000112344567"));
+        Assert.Contains("fleet end: --force ends one session",
+            await Refusal("--request", request.ToString(), "--force", "--session-id", Ids[0], "--session-id", Ids[1]));
+    }
+
+    [Theory]
+    [InlineData("--help")]
+    [InlineData("-h")]
+    public async Task Help_prints_the_usage_and_sends_nothing(string flag)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, await FleetEndCommands.RunAsync(["fleet", "end", flag], "unused", output, error, "fixture-token",
+            (_, _) => throw new InvalidOperationException("sent")));
+        Assert.StartsWith("usage: fleet end ", output.ToString());
+        Assert.Contains("--session-ids-file", output.ToString());
+        Assert.Empty(error.ToString());
+    }
+
+    // #9072: --force with a single --session-id is that session's single end (fleet.stop), not a refused batch.
+    [Fact]
+    public async Task Force_with_one_session_id_is_the_single_end()
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var exit = await FleetEndCommands.RunAsync(["fleet", "end", "--request", request.ToString(), "--force", "--session-id", Ids[0]],
+            "unused", output, error, "fixture-token", (op, data) =>
+            {
+                calls.Add((op, data));
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+            });
+        Assert.Equal([Ops.Hello, AgentProtocol.Hello, FleetStopCommands.Op], calls.Select(c => c.Op));
+        var input = Assert.IsType<FleetStopInput>(calls[^1].Data);
+        Assert.Equal((Ids[0], true), (input.Session, input.Force));
+        Assert.NotEqual(2, exit);
+    }
+
     // Phase 1 (#6409): the all-zero grant reaches the host's record-backed end (host-launch.md, Stopping), single and batch; no --grant is that grant.
     [Theory]
     [InlineData(false, true)]
@@ -202,6 +278,39 @@ public sealed class FleetEndCommandsTests
         Assert.Equal(2, result.Exit);
         Assert.Empty(calls);
         Assert.DoesNotContain(file, result.Output + result.Error);
+        Assert.Contains("fleet end: --session-ids-file could not be read", result.Error);
+        Assert.Contains("error=ArgumentRefused", result.Error);
+    }
+
+    // #9080 review: batch validation names the selector that carried the ids, never the file path.
+    [Theory]
+    [InlineData("fleet end: --session-ids-file needs 1 to 200 session ids", "")]
+    [InlineData("fleet end: --session-ids-file has an invalid session id", "bogus")]
+    [InlineData("fleet end: --session-ids-file has duplicate or ambiguous session ids", "0000000112344567\n0000000112344567")]
+    public async Task Ids_file_validation_failures_name_the_file_flag(string expected, string content)
+    {
+        var file = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(file, content);
+            var result = await Run(["--session-ids-file", file, "--json"]);
+            Assert.Equal(2, result.Exit);
+            Assert.Empty(calls);
+            Assert.Contains(expected, result.Error);
+            Assert.DoesNotContain(file, result.Output + result.Error);
+        }
+        finally { File.Delete(file); }
+    }
+
+    [Theory]
+    [InlineData("fleet end: --session-id has an invalid session id", "--session-id", "invalid")]
+    [InlineData("fleet end: --session-id has duplicate or ambiguous session ids",
+        "--session-id", "0000000112344567", "--session-id", "0000000112344567")]
+    public async Task Session_id_validation_failures_name_the_flag(string expected, params string[] args)
+    {
+        var result = await Run([.. args, "--json"]);
+        Assert.Equal(2, result.Exit);
+        Assert.Contains(expected, result.Error);
     }
 
     [Theory]
