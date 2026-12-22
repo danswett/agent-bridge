@@ -30,8 +30,10 @@ public sealed class PublishPendingCommandTests
         var ciRun = (YamlMappingNode)on["workflow_run"];
         Assert.Equal(["CI", "Full"], ((YamlSequenceNode)ciRun["workflows"]).Children.Select(c => c.ToString()));
         Assert.Equal(["completed"], ((YamlSequenceNode)ciRun["types"]).Children.Select(c => c.ToString()));
-        Assert.Equal(["main"], ((YamlSequenceNode)ciRun["branches"]).Children.Select(c => c.ToString()));
+        // Main's pushes, and the train's FULL run by hand on train/<sha> (#9170).
+        Assert.Equal(["main", "train/**"], ((YamlSequenceNode)ciRun["branches"]).Children.Select(c => c.ToString()));
         Assert.Contains("github.event.workflow_run.event == 'push'", job["if"].ToString(), StringComparison.Ordinal);
+        Assert.Contains("(github.event.workflow_run.event == 'workflow_dispatch' && startsWith(github.event.workflow_run.head_branch, 'train/'))", job["if"].ToString(), StringComparison.Ordinal);
         Assert.True(int.Parse(job["timeout-minutes"].ToString(), CultureInfo.InvariantCulture) > 16 + 5);
         var build = Array.FindIndex(steps, s => s.Children.TryGetValue("run", out var run) &&
             run.ToString() == "dotnet build tools/AgentBridge.Quality -c Release -m:1");
@@ -267,13 +269,13 @@ public sealed class PublishPendingCommandTests
         JsonSerializer.Serialize(new { sha, parents = new[] { parent }, date = Now.AddHours(-hours).ToUniversalTime().ToString("o"), subject });
     static string Ring(string sha, string conclusion = "success", string status = "completed") =>
         JsonSerializer.Serialize(new { head_sha = sha, status, conclusion });
-    static string Full(string sha, string conclusion = "success") =>
-        JsonSerializer.Serialize(new { display_title = "Full " + sha, status = "completed", conclusion });
+    static string Full(string sha, string conclusion = "success", string branch = "main", string status = "completed") =>
+        JsonSerializer.Serialize(new { display_title = "Full " + sha, head_branch = branch, status, conclusion });
     sealed class Train
     {
         // Main's line: Head, then Sha (the latest release, v0.1.19).
         public string Releases = Release("v0.1.19", minutes: 5 * 60), Dispatches = "", Main = Head, R0 = Ring(Head), Full = PublishPendingCommandTests.Full(Head),
-            Daily = """{"conclusion":"success"}""", Tagged = Sha, Plan = """{"name":"plan","conclusion":"success"}""", DailyJobs = "", Compare = "ahead",
+            Daily = """{"conclusion":"success"}""", Tagged = Sha, Plan = """{"name":"plan","conclusion":"success"}""", DailyJobs = "", Compare = "ahead", Trains = "",
             Commits = Commit(Head, Sha) + "\n" + Commit(Sha, Older, 6);
         public List<string[]> Calls = [];
         public string Check(string train = "true")
@@ -293,6 +295,7 @@ public sealed class PublishPendingCommandTests
                 path == "repos/o/r/commits/main" ? Main :
                 path.StartsWith("repos/o/r/commits?sha=", StringComparison.Ordinal) ? Commits :
                 path.StartsWith("repos/o/r/compare/", StringComparison.Ordinal) ? Compare :
+                path == "repos/o/r/git/matching-refs/heads/train/" ? Trains :
                 path.Contains("event=push", StringComparison.Ordinal) ? R0 :
                 path.Contains("/full.yml/", StringComparison.Ordinal) ? Full :
                 path.Contains("event=schedule", StringComparison.Ordinal) ? Daily :
@@ -300,6 +303,7 @@ public sealed class PublishPendingCommandTests
         }
         public void Waits(string expected) { Assert.Equal(expected, Check()); Assert.DoesNotContain(Calls, c => c.Contains("POST")); }
     }
+    static string Ref(string sha) => JsonSerializer.Serialize(new { @ref = "refs/heads/train/" + sha });
     static string Dispatch(string title, string status = "completed", string conclusion = "failure", double hours = 2) =>
         JsonSerializer.Serialize(new { id = 7, display_title = title, status, conclusion, created_at = Now.AddHours(-hours) });
     [Fact]
@@ -383,7 +387,7 @@ public sealed class PublishPendingCommandTests
         // The newest R0 per commit counts; skipped and cancelled R1 runs don't.
         new Train { R0 = Ring(Head, "failure") + "\n" + Ring(Head) }.Waits($"no commit on main's line from its head {Head} (R0 failure, R1 success) {Waits}");
         new Train { Full = Full(Head, "cancelled") + "\n" + Full(Head, "failure") }.Waits($"no commit on main's line from its head {Head} (R0 success, R1 failure) {Waits}");
-        new Train { Full = Full(Sha) }.Waits($"no commit on main's line from its head {Head} (R0 success, R1 none) {Waits}");
+        new Train { Full = Full(Sha), Trains = Ref(Head) }.Waits($"no commit on main's line from its head {Head} (R0 success, R1 none) {Waits} for FULL on {Head} (R1 requested)");
         new Train { Daily = """{"conclusion":"timed_out"}""" }.Waits("the latest daily whole ring is timed_out; the train waits for it to pass");
         // A daily red on another leg, or red with no failed job to show for it, still holds the train.
         new Train { Daily = """{"id":9,"conclusion":"failure"}""", DailyJobs = """{"name":"app-installer (win-arm64)","conclusion":"failure"}""" + "\n" + """{"name":"product (ubuntu-latest, 2/4)","conclusion":"failure"}""" }
@@ -394,5 +398,31 @@ public sealed class PublishPendingCommandTests
         Assert.StartsWith("::warning::nothing re-run this time: --release-train takes true or false", new Train().Check("yes"));
         // Off, the deferred-publish check runs as before and dispatches nothing.
         var off = new Train(); off.Check("false"); Assert.DoesNotContain(off.Calls, c => c.Any(a => a.Contains("dispatches", StringComparison.Ordinal)));
+    }
+
+    // #9170: main's pushed FULL runs stand down for a newer head, so on a busy main no commit had both rings and no train left Dec 19-21.
+    [Fact]
+    public void Train_starts_full_on_a_train_ref_for_the_newest_fast_green_commit_and_deletes_finished_train_refs()
+    {
+        const string Waits = "back to v0.1.19 (1 commits) has R0 and R1 green; the train waits";
+        var f = new Train { Full = Full(Head, "cancelled") };
+        Assert.Equal($"no commit on main's line from its head {Head} (R0 success, R1 none) {Waits}; started FULL (R1) for {Head} on train/{Head}", f.Check());
+        Assert.Equal(["api", "-X", "POST", "repos/o/r/git/refs", "-f", $"ref=refs/heads/train/{Head}", "-f", $"sha={Head}"], f.Calls[^2]);
+        Assert.Equal(["api", "-X", "POST", "repos/o/r/actions/workflows/full.yml/dispatches", "-f", $"ref=train/{Head}"], f.Calls[^1]);
+        // Its FULL going (or the ref there, the run not yet listed): no second start.
+        new Train { Full = Full(Head, null!, $"train/{Head}", "in_progress"), Trains = Ref(Head) }
+            .Waits($"no commit on main's line from its head {Head} (R0 success, R1 in_progress) {Waits} for FULL on {Head} (R1 in_progress)");
+        // Green there, the train dispatches it; a FULL run on another branch never counts.
+        Assert.StartsWith($"dispatched the release train for {Head}", new Train { Full = Full(Head, branch: $"train/{Head}"), Trains = Ref(Head) }.Check());
+        new Train { Full = Full(Head, branch: "proof"), Trains = Ref(Head) }
+            .Waits($"no commit on main's line from its head {Head} (R0 success, R1 none) {Waits} for FULL on {Head} (R1 requested)");
+        // A failed FULL, a finished train or a commit off the walk deletes its ref.
+        var failed = new Train { Full = Full(Head, "failure", $"train/{Head}"), Trains = Ref(Head) + "\n" + Ref(Sha) };
+        failed.Check();
+        Assert.Equal(2, failed.Calls.Count(c => c.Contains("DELETE")));
+        Assert.Contains(failed.Calls, c => c.SequenceEqual(["api", "-X", "DELETE", $"repos/o/r/git/refs/heads/train/{Sha}"]));
+        var ran = new Train { Full = Full(Head, branch: $"train/{Head}"), Trains = Ref(Head), Dispatches = Dispatch("Release train " + Head) };
+        ran.Check();
+        Assert.Contains(ran.Calls, c => c.SequenceEqual(["api", "-X", "DELETE", $"repos/o/r/git/refs/heads/train/{Head}"]));
     }
 }
