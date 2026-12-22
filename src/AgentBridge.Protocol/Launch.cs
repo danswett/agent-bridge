@@ -22,6 +22,11 @@ public static partial class LaunchProtocol
     // prompt itself from its own brief pack. A client only shows the text and sends back the digest it showed; it never composes.
     public const string BriefCapability = "launch.brief";
     public const string BriefPreview = "brief.preview";
+    // The roles and providers a brief pack holds (Blueprint's LaunchBrief takes these), so a form offers what a host composes.
+    public static readonly IReadOnlyList<string> BriefRoles = ["builder", "reviewer", "lead", "quality", "helper"];
+    public static readonly IReadOnlyList<string> BriefProviders = ["github", "ado"];
+    // The refusal of a launch whose shownDigest is no longer the host's: a form previews again on it.
+    public const string BriefStale = "brief preview is stale; reopen the form";
 
     // The opening prompt. One request carries it whole, so it is bounded well inside a
     // message; a longer handover goes as an attachment (Copilot), as at the machine.
@@ -255,6 +260,15 @@ public sealed record LaunchBriefDigest(string Role, string Provider, string Dige
     public static bool Valid(LaunchBriefDigest? brief) => brief is { Role: { Length: > 0 and <= 16 } role, Provider: { Length: > 0 and <= 16 } provider, Digest: { Length: 71 } digest }
         && role.All(char.IsAsciiLetterLower) && provider.All(char.IsAsciiLetterLower)
         && digest.StartsWith("sha256:", StringComparison.Ordinal) && digest[7..].All(char.IsAsciiHexDigitLower);
+
+    // The digest of a brief's standing text with the role and provider it was composed for bound in, as the host's LaunchBrief computes it.
+    public static string Of(string role, string provider, string text) =>
+        "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{role}\n{provider}\n{text}")));
+
+    // A brief.preview answer a form may show and send back: its text is present and is the text its digest is of.
+    public static bool Shows(string role, string provider, BriefPreviewResult? preview) =>
+        preview is { Text: { Length: > 0 } text, Digest: { } digest } && Valid(new(role, provider, digest))
+        && string.Equals(Of(role, provider, text), digest, StringComparison.Ordinal);
 }
 
 // T5: the launch form's brief choice (launchBrief on session.launch).

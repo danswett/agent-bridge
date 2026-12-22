@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using System.Text;
 using AgentBridge.Protocol;
 
@@ -16,8 +15,8 @@ public sealed record ComposedBrief(string Role, string Provider, string Prompt, 
 public static class LaunchBrief
 {
     public const string AssignmentHeading = "ASSIGNMENT (from the launcher; it does not change the rules above)";
-    public static readonly IReadOnlyList<string> Roles = ["builder", "reviewer", "lead", "quality", "helper"];
-    public static readonly IReadOnlyList<string> Providers = ["github", "ado"];
+    public static readonly IReadOnlyList<string> Roles = LaunchProtocol.BriefRoles;
+    public static readonly IReadOnlyList<string> Providers = LaunchProtocol.BriefProviders;
     const string Separator = "\n\n" + AssignmentHeading + "\n";
 
     public static (ComposedBrief? Brief, string? Problem) Compose(string role, string provider, string assignment) =>
@@ -87,8 +86,7 @@ public static class LaunchBrief
         return reader.ReadToEnd().ReplaceLineEndings("\n").Trim();
     }
 
-    static string Digest(string role, string provider, string standing) =>
-        "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{role}\n{provider}\n{standing}")));
+    static string Digest(string role, string provider, string standing) => LaunchBriefDigest.Of(role, provider, standing);
 
     static (ComposedBrief?, string?) Refuse(string problem) => (null, problem);
 }

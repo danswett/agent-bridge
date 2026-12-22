@@ -259,7 +259,8 @@ With `launch.brief`, a launch form can start a fleet session with this host's sh
 
 `brief.preview` request `data` is `{ "role": "builder", "provider": "github" }`, both required (no
 provider default); the result is `{ "text", "digest" }`, the standing text the form shows and its
-`sha256:` digest. A role or provider the host's pack does not have fails the request.
+`sha256:` digest, taken over the UTF-8 of `role`, `provider` and the text joined by `\n`, so a text
+shown for one role or provider does not pass for another. A role or provider the host's pack does not have fails the request.
 
 The form then sends `session.launch` with `prompt` as the assignment and `launchBrief`
 `{ role, provider, shownDigest }`, `shownDigest` being the preview's `digest`. The host composes the
@@ -267,6 +268,13 @@ brief and assignment from its own pack, as a fleet launch does, and records `{ro
 on the ledger row. A `shownDigest` that is no longer this host's digest is `refused` with
 `brief preview is stale; reopen the form`, and nothing starts. The client's digest is never authority:
 it only proves the person saw the text that is sent.
+
+The Windows app's Launch page (T5b) offers **Brief role** (None, then the roles) and **Brief provider**
+(no default) for a new session on a machine with `launch.brief`; a resume, a transfer, or a machine
+without it hides them and sends no `launchBrief`. Picking both previews the text read-only above
+**First message**. A press is refused locally with no provider, with no preview shown yet, or with an
+empty first message (the assignment). A `stale` refusal re-reads the preview and says so; the next
+press sends the new digest.
 
 ## Folder trust
 
