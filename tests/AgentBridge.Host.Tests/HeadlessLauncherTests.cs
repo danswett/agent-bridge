@@ -1080,6 +1080,41 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal((true, nonce), (Store()!.Launch(key)!.Suspended, Store()!.Launch(key)!.Nonce));
     }
 
+    // #8257 review: recovery's give-up holds the request's claim while it marks the row, so a replay arriving meanwhile is refused as already
+    // starting rather than taking the claim and having its own attempt failed under it.
+    [Fact]
+    public async Task A_replay_arriving_during_a_give_up_is_refused_and_the_give_up_fails_only_the_suspended_row()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Ended();
+        var key = Guid.NewGuid();
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await Open(TimeSpan.FromMilliseconds(50), exited: _ => true).LaunchAsync(Reopen(key, session), CancellationToken.None)).Outcome);
+        store!.Dispose();
+        store = null;
+        Assert.True(Store()!.Launch(key)!.Suspended);
+
+        HeadlessLauncher headless = null!;
+        Task<LaunchResult>? replay = null;
+        var armed = false;
+        bool Enabled()
+        {
+            if (armed) { armed = false; replay = headless.LaunchAsync(Reopen(key, session), CancellationToken.None); }
+            return on;
+        }
+        headless = Watch(new(Enabled, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, exited: _ => true)
+        { CommitWait = TimeSpan.FromMilliseconds(50), KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        var before = spawned.Count;
+
+        armed = true;
+        headless.GiveUpResume(key, session, "its spawn settings were not kept");
+
+        var result = await replay!.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal((LaunchOutcome.Refused, "this launch request is already starting"), (result.Outcome, result.Reason));
+        Assert.Equal(before, spawned.Count);
+        Assert.True(Store()!.Launch(key)!.ResumeFailed);
+    }
+
     // #8257 review: a holder read that throws after the claim is taken leaves no claim behind, so a retry is not refused as already starting.
     [Fact]
     public async Task A_resume_whose_holder_check_throws_leaves_no_claim_behind()
