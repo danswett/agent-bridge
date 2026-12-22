@@ -1,4 +1,4 @@
-using System.Runtime.CompilerServices;
+﻿using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -1066,8 +1066,8 @@ public sealed class CopilotAcpAdapterTests
         var negotiate = adapter.NegotiateAsync(default);
         var init = await agent.Next();
         var meta = init.GetProperty("params").GetProperty("clientCapabilities").GetProperty("_meta").GetProperty("github.com/copilot");
-        Assert.Equal<string>(["assistant.turn_start", "assistant.idle", "session.idle", "subagent.started", "subagent.completed", "subagent.failed"],
-            meta.GetProperty("events").EnumerateArray().Select(e => e.GetString()!));
+        Assert.Equal<string>(["assistant.turn_start", "assistant.idle", "session.idle", "subagent.started", "subagent.completed", "subagent.failed",
+            "session.schedule_created", "user.message"], meta.GetProperty("events").EnumerateArray().Select(e => e.GetString()!));
         Assert.Equal(JsonValueKind.False, meta.GetProperty("interactive").ValueKind);
         agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}""");
         agent.Reply(await agent.Next(), """{"sessionId":"sess_1"}""");
@@ -1113,6 +1113,33 @@ public sealed class CopilotAcpAdapterTests
         Assert.Null(adapter.Running);
         await adapter.SendAsync(Env("next"), default);
         await Prompted("next");
+    }
+
+    // #8288 row 1 (N1b): the runtime's schedules are raised for the ledger, during our own turn as well, and never another session's or a subagent's.
+    [Fact]
+    public async Task The_runtimes_schedules_and_their_fires_are_raised_for_the_ledger()
+    {
+        var seen = new List<AgentBridge.Inbox.Keeper.ScheduleNotice>();
+        adapter.Scheduled += n => { lock (seen) { seen.Add(n); } };
+        var prompt = await Working("/every 1h report");
+        Runtime("session.schedule_created", """{"id":1,"intervalMs":3600000,"prompt":"report","recurring":true,"origin":"user"}""");
+        Runtime("session.schedule_created", """{"id":2,"prompt":"tidy","recurring":true,"selfPaced":true}""");
+        Runtime("session.schedule_created", """{"id":3,"intervalMs":60000,"prompt":"x","recurring":false}""", session: "sess_2");
+        Runtime("session.schedule_created", """{"id":4,"intervalMs":60000,"prompt":"x","recurring":false}""", agentId: "sub-1");
+        Runtime("session.schedule_created", """{"id":5,"recurring":false}"""); // no prompt, no interval: not a schedule
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn"], await Events(3));
+        Runtime("user.message", """{"content":"report","source":"schedule-1"}""");
+        Runtime("user.message", """{"content":"hi","source":"user"}""");
+        Runtime("user.message", """{"content":"x","source":"schedule-+1"}""");
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start" && e.TurnId == "acp-run-1").AsTask().WaitAsync(HangGuard);
+        lock (seen)
+        {
+            Assert.Equal<string>(["1 made report 3600000 recurring", "2 made tidy  recurring", "1 fired   once"],
+                seen.Select(n => $"{n.RuntimeId} {(n.Fired ? "fired" : "made")} {n.Prompt} {n.IntervalMs} {(n.Recurring ? "recurring" : "once")}"));
+            Assert.All(seen, n => Assert.Equal(("sess_1", adapter.RuntimeEpoch), (n.Session, n.Epoch)));
+        }
     }
 
     [Fact]
@@ -1483,6 +1510,20 @@ public sealed class CopilotAcpAdapterTests
         stall.SetResult();
         Fail(prompt);
         Assert.Equal("turn-end:error", (await Events(5))[^1]);
+        await adapter.SendAsync(Env("second"), default);
+        await Prompted("second");
+    }
+    // #8303 HIAAC: a schedule the prompt made shows it ran, so an error answering it never sends it again (that would make the schedule twice).
+    [Fact]
+    public async Task A_prompt_that_made_a_schedule_is_never_sent_again_after_an_error()
+    {
+        Clocked();
+        await Ready();
+        await adapter.SendAsync(Env("/every 1h report"), default);
+        var prompt = await Prompted("/every 1h report");
+        Runtime("session.schedule_created", """{"id":1,"intervalMs":3600000,"prompt":"report","recurring":true}""");
+        Fail(prompt);
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:error"], await Events(3));
         await adapter.SendAsync(Env("second"), default);
         await Prompted("second");
     }
