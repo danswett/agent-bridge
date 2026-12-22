@@ -1379,13 +1379,15 @@ public sealed partial class HostManager
     public Task RestartAsync(CancellationToken ct = default) => RestartAsync(null, ct);
 
     // stopped: told once the old host is gone (stopped, or handed over), before its replacement starts (#8974).
-    async Task RestartAsync(Action? stopped, CancellationToken ct)
+    internal async Task RestartAsync(Action? stopped, CancellationToken ct)
     {
         try { await StopAsync(ct); }
         catch (HostRefusedException e) when (RefusedTheCaller(e.Message))
         {
             var (outcome, detail) = await HandOverAsync(e.Message, ct: ct);
             if (outcome == SlotHandover.Done) { stopped?.Invoke(); return; }
+            // HostDown: the old host is gone though none started in its place, so the caller is told it stopped (7Hkjeb).
+            if (outcome == SlotHandover.HostDown) { stopped?.Invoke(); }
             if (outcome is SlotHandover.NeedsYou or SlotHandover.HostDown) { throw new HostRefusedException(detail); }
             throw;
         }

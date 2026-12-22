@@ -213,6 +213,24 @@ public sealed partial class HostManagerTests
 
         Assert.Contains("the host is NOT running", refused.Message, StringComparison.Ordinal);
     }
+
+    // A handover that leaves the old host down still tells the caller it is gone, so turning slots off does not report the
+    // app's host as still running from its slot; one still running (NeedsYou) does not (#8979's review).
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [Trait("Category", "Network")]
+    public async Task A_restart_whose_handover_leaves_the_host_down_says_the_old_host_is_gone(bool down)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var m = SlotInstall();
+        if (down) { tasks.OnRun = null; } else { tasks.OnStop = null; }
+        var stopped = false;
+
+        await Assert.ThrowsAsync<HostRefusedException>(() => m.RestartAsync(() => stopped = true, CancellationToken.None));
+
+        Assert.Equal(down, stopped);
+    }
     // Ended once for a release: not again for the same host, nor within the hour for one that came back old under another
     // pid, though the app has restarted since (the record is the profile's); and a second caller while one is under way
     // is told so, not taken for a repeat.
