@@ -76,6 +76,30 @@ public sealed class HostSwitcherClockTests : IDisposable
         Assert.Equal(call == "proof" ? 1 : 0, machine.Record.FailedProofsOf("0.1.5", machine.Time.GetUtcNow()));
     }
 
+    // #8821 review: a liveness check is a call into the machine like any other. One that blocks holds no bound, and
+    // the switch does nothing on a liveness it could not read: the old host is not ended, the new one neither ended
+    // nor counted as failed, and the next look tries again.
+    [Theory]
+    [InlineData(false, "0.1.4", 5, "whether default's host (pid 100) runs is not known (the call did not return within 5 s); nothing was done to it", "0.1.4")]
+    [InlineData(true, "0.1.4", 5, "whether default's host (pid 100) runs is not known (the call did not return within 5 s); it was asked to hand over and 0.1.5 was not started", "0.1.4")]
+    [InlineData(false, "0.1.5", 8, "whether 0.1.5's host (pid 101) runs is not known (the call did not return within 5 s); its proof is read again", "0.1.5")]
+    public void A_liveness_check_that_blocks_holds_no_bound_and_is_not_acted_on(bool afterAsk, string whose, int seconds, string said, string runs)
+    {
+        var old = machine.Run(P, N);
+        machine.Blocks = afterAsk ? "never" : $"alive {whose}";
+        if (afterAsk) { machine.OnAsk = (_, _) => { machine.Blocks = $"alive {whose}"; return Task.CompletedTask; }; }
+
+        var outcome = Switch(old);
+
+        Assert.Equal(SwitchResult.Unfinished, outcome.Result);
+        Assert.Contains(said, outcome.Said);
+        Assert.Equal(seconds * Second, machine.Elapsed);
+        Assert.False(machine.HeldTheSequence, "the liveness check ran on the sequence's own thread");
+        Assert.Equal(afterAsk || whose == "0.1.5", machine.Effects.Any(e => e.StartsWith("ask ")));
+        Assert.Equal([runs], machine.AliveNow.Select(p => p.Version.Version));
+        Assert.Equal(0, machine.Record.FailedProofsOf("0.1.5", machine.Time.GetUtcNow()));
+    }
+
     // From the ask to a host started, the switch is not cancelled: each step there is bounded already, and a cancel
     // between them would leave the profile with no host at all (an asked host that leaves by itself, an end that
     // still lands).

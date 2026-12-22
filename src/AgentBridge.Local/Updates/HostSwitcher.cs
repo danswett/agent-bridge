@@ -61,31 +61,35 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         var forced = false;
         long? gone = null;
         HostSeen? started;
-        if (old is not null && Reconcile.SameFolder(old.Folder, to.Folder) && hosts.Alive(old.Pid, old.Started))
+        bool? oldAlive = old is null ? false : await AliveAsync(old).ConfigureAwait(false);
+        if (oldAlive is null) { return Unsure(recorded, profile, old!, "nothing was done to it", false, null); }
+        if (oldAlive == true && Reconcile.SameFolder(old!.Folder, to.Folder))
         {
             // An earlier run got this far and stopped: the host is already the one on trial, and only its proof is owed.
             started = old;
         }
         else
         {
-            if (old is not null && hosts.Alive(old.Pid, old.Started))
+            if (oldAlive == true && old is { } leaving)
             {
                 var asked = time.GetTimestamp();
                 // Not linked to ct (#8821 review): the hand-over runs its course whatever the caller does, and a cancellation
                 // callback the host registered runs on the pool through Release, never on the thread that cancels ct.
                 var asking = new CancellationTokenSource();
-                _ = AskAsync(old, asking.Token);
-                while (hosts.Alive(old.Pid, old.Started) && HandOver - time.GetElapsedTime(asked) is { } left && left > TimeSpan.Zero)
+                _ = AskAsync(leaving, asking.Token);
+                bool? stays;
+                while ((stays = await AliveAsync(leaving).ConfigureAwait(false)) == true && HandOver - time.GetElapsedTime(asked) is { } left && left > TimeSpan.Zero)
                 { await Task.Delay(left < Poll ? left : Poll, time, CancellationToken.None).ConfigureAwait(false); }
                 Release(asking);
-                if (hosts.Alive(old.Pid, old.Started))
+                if (stays is null) { return Unsure(recorded, profile, leaving, $"it was asked to hand over and {to.Version} was not started", false, null); }
+                if (stays == true)
                 {
                     forced = true;
-                    log($"switch: {profile}'s host (pid {old.Pid}) had not left {HandOver.TotalSeconds:0} s after it was asked; ending it");
-                    var ended = await Ending(() => hosts.End(old.Pid, old.Started)).ConfigureAwait(false);
+                    log($"switch: {profile}'s host (pid {leaving.Pid}) had not left {HandOver.TotalSeconds:0} s after it was asked; ending it");
+                    var ended = await Ending(() => hosts.End(leaving.Pid, leaving.Started)).ConfigureAwait(false);
                     if (ended is not (true, true))
                     {
-                        return Said(SwitchResult.Unfinished, recorded, $"{profile}'s host (pid {old.Pid}) {NotEnded(ended.Returned)}, so {to.Version} was not started; "
+                        return Said(SwitchResult.Unfinished, recorded, $"{profile}'s host (pid {leaving.Pid}) {NotEnded(ended.Returned)}, so {to.Version} was not started; "
                             + "the next look tries again", null, true, null);
                     }
                 }
@@ -109,9 +113,10 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         }), null);
         // One read at a time: a read that never comes back is waited on, never asked again beside itself.
         Task<Proof?>? read = null;
+        bool? up = started is not null;
         try
         {
-            while (started is not null && hosts.Alive(started.Pid, started.Started) && ProofWithin - time.GetElapsedTime(since) is { } left && left > TimeSpan.Zero)
+            while (started is not null && (up = await AliveAsync(started).ConfigureAwait(false)) == true && ProofWithin - time.GetElapsedTime(since) is { } left && left > TimeSpan.Zero)
             {
                 read ??= ReadAsync(started, reading.Token, ct);
                 if (!read.IsCompleted)
@@ -142,8 +147,11 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
                 : Said(SwitchResult.Unfinished, recorded, $"{to.Version} is serving but the record could not be written; the next look reads its proof again", away, forced, proof);
         }
 
+        // A bound that ran out was read with the host up: whether it still is, is asked once more.
+        if (up == true && started is not null) { up = await AliveAsync(started).ConfigureAwait(false); }
+        if (up is null) { return Unsure(recorded, to.Version, started!, "its proof is read again", forced, proof); }
         var why = started is null ? "could not be started"
-            : !hosts.Alive(started.Pid, started.Started) ? "exited before it proved itself"
+            : up == false ? "exited before it proved itself"
             : proof is null ? $"gave no proof within {ProofWithin.TotalSeconds:0} s"
             : $"was not serving within {ProofWithin.TotalSeconds:0} s ({proof.Missing})";
         var failed = started is null ? (true, true) : await Ending(() => hosts.End(started.Pid, started.Started)).ConfigureAwait(false);
@@ -218,6 +226,14 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         }
         return (true, await done.Task.ConfigureAwait(false));
     }
+
+    // Whether a host runs, asked off the sequence like every call into the machine (#8821 review): null when the call
+    // did not return within CallWithin, and then nothing is done on it.
+    async Task<bool?> AliveAsync(HostSeen host) =>
+        await Unstopped(() => hosts.Alive(host.Pid, host.Started)).ConfigureAwait(false) is (true, var alive) ? alive : null;
+
+    SwitchOutcome Unsure(InstallState recorded, string whose, HostSeen host, string done, bool forced, Proof? proof) =>
+        Said(SwitchResult.Unfinished, recorded, $"whether {whose}'s host (pid {host.Pid}) runs is not known (the call {NotBack}); {done}, and the next look tries again", null, forced, proof);
 
     // Ending or starting a host is never cancelled part-way: once the old host is asked to go, a cancel would leave
     // no host running. Each call is still bounded by CallWithin.
