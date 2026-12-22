@@ -600,6 +600,33 @@ test('bootstrap overflow releases pending changes, cancels retries on disconnect
   assert.equal(r.watched, 1);
 });
 
+test('a relay-forced sign-out does not redraw the cleared page from the registry event stop() sends (#8913)', () => {
+  const source = readFileSync(new URL('../../js/main.js', import.meta.url), 'utf8');
+  const registry = source.match(/^ {2}[^\n]*connection\.on\('registry'[^\n]*$/m)[0];
+  const signedOut = source.match(/connection\.on\('signed-out', \(\) => \{[\s\S]*?\n {2}\}\);/)[0];
+  const listeners = new Map(), events = [];
+  const emit = (type) => { for (const fn of [...(listeners.get(type) ?? [])]) { fn(); } };
+  const connection = {
+    on(type, fn) { if (!listeners.has(type)) { listeners.set(type, new Set()); } listeners.get(type).add(fn); return () => listeners.get(type).delete(fn); },
+    stop() { events.push('stop'); emit('registry'); },
+  };
+  const none = { clear() {}, forget() {}, stop() {} };
+  vm.runInNewContext(`${registry}\n${signedOut}`, {
+    connection, $: () => ({}), sentImages: { clear: async () => {} }, setLinked() {}, hosts: none, fleet: none,
+    forgets: none, updates: none, diagnose: none, reading: none, feedbackDialog: { open: false },
+    page: { clear: () => events.push('clear'), drawMachines: () => events.push('draw') },
+    shell: { route: 'machines', rest: [] }, accountStore: { clear: async () => {} }, dropKeptUsage() {},
+    notices: { forget: async () => {} }, showSignIn() {}, console,
+  });
+  emit('registry');
+  assert.deepEqual(events, ['draw'], 'a registry event draws the signed-in page');
+  events.length = 0;
+  emit('signed-out');
+  assert.deepEqual(events, ['clear', 'stop'], 'the retired page is not drawn again');
+  emit('registry');
+  assert.deepEqual(events, ['clear', 'stop']);
+});
+
 for (const frame of ['baseline', 'change']) {
   test(`sign-out rejects a late registry ${frame} while account cleanup is pending`, async (t) => {
     const { conn, relays } = connected();
