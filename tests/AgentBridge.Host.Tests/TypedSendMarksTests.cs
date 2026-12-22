@@ -22,12 +22,15 @@ public sealed class TypedSendMarksTests : IDisposable
 
     Func<bool>? ownsBy;
     Action? logging;
+    Action? reading;
 
     TypedSendMarks Marks(Action? writing = null, string? at = null) => new(at ?? folder, ownsBy ?? (() => owns),
-        pid => pid == 7 ? ["1a2b3c4d-0000-seven"] : pid == 9 ? Enumerable.Range(0, 9).Select(i => $"s{i}") : throw new InvalidOperationException("unknown"),
+        pid => pid == 5 ? Held(reading) : pid == 7 ? ["1a2b3c4d-0000-seven"] : pid == 9 ? Enumerable.Range(0, 9).Select(i => $"s{i}") : throw new InvalidOperationException("unknown"),
         time, m => { logging?.Invoke(); lock (logged) { logged.Add(m); } }) { Writing = writing };
 
     static KeyPlan Keys() => new([]);
+
+    static IEnumerable<string> Held(Action? reading) { reading?.Invoke(); return ["5"]; }
 
     [Fact]
     public async Task A_typed_send_is_marked_before_its_worker_starts_and_unmarked_when_it_ends()
@@ -97,8 +100,11 @@ public sealed class TypedSendMarksTests : IDisposable
     {
         var never = new TaskCompletionSource<InjectionResult>();
         var marks = Marks();
-        var typist = marks.Over(new Typist(() => never.Task));
-        for (var i = 0; i < TypedSendMarks.Most + 6; i++) { _ = typist.InjectAsync(9, Keys()); }
+        var started = new SemaphoreSlim(0);
+        var typist = marks.Over(new Typist(() => { started.Release(); return never.Task; }));
+        // Copilot on #8508: each send has begun typing, so its mark is registered, before the next one and before the file
+        // is looked at.
+        for (var i = 0; i < TypedSendMarks.Most + 6; i++) { _ = typist.InjectAsync(9, Keys()); Assert.True(await started.WaitAsync(Patience)); }
         await Settled(marks);
 
         using (var file = JsonDocument.Parse(File.ReadAllBytes(Mark)))
@@ -178,14 +184,80 @@ public sealed class TypedSendMarksTests : IDisposable
         var marks = Marks(writing: () => { if (Interlocked.Increment(ref writes) == 1) { release.Wait(); } });
         var typist = marks.Over(new Typist(() => Task.FromResult(new InjectionResult(InjectionStatus.Typed, "typed"))));
 
-        for (var i = 0; i < 10; i++)
-        {
-            var sending = typist.InjectAsync(7, Keys());
-            for (var spin = 0; !sending.IsCompleted && spin < 100; spin++) { time.Advance(TypedSendMarks.WriteWithin); await Task.Delay(10); }
-        }
+        for (var i = 0; i < 10; i++) { await Sent(typist.InjectAsync(7, Keys())); }
+        // Copilot on #8508: twenty changes queued behind the held write start no write of their own. How many writes follow
+        // the release is the scheduler's, so coalescing is asserted while the write is held.
+        await Task.Delay(50);
+        Assert.Equal(1, Volatile.Read(ref writes));
         release.Set();
         await Gone(marks);
-        Assert.InRange(writes, 2, 4);
+    }
+
+    // Copilot on #8508: a switch file or a session read that hangs holds a bounded number of reads, not one per send.
+    [Theory]
+    [InlineData("switch")]
+    [InlineData("sessions")]
+    public async Task Reads_that_hang_are_bounded_however_many_sends_follow(string hangs)
+    {
+        using var release = new ManualResetEventSlim();
+        var reads = 0;
+        if (hangs == "switch") { ownsBy = () => { Interlocked.Increment(ref reads); release.Wait(); return true; }; }
+        else { reading = () => { Interlocked.Increment(ref reads); release.Wait(); }; }
+        var marks = Marks();
+        var typed = 0;
+        var typist = marks.Over(new Typist(() => { Interlocked.Increment(ref typed); return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "typed")); }));
+
+        for (var i = 0; i < 3 * TypedSendMarks.Most; i++) { await Sent(typist.InjectAsync(5, Keys())); }
+
+        Assert.Equal(3 * TypedSendMarks.Most, typed);
+        Assert.InRange(Volatile.Read(ref reads), 1, hangs == "switch" ? 1 : TypedSendMarks.Most);
+        release.Set();
+        await Gone(marks);
+    }
+
+    // Copilot on #8508: a finished send leaves the bound while a write is stalled, so the bound holds only sends still
+    // typing, and the one typing when the disk recovers is the one left marked.
+    [Fact]
+    public async Task Finished_sends_leave_the_bound_while_a_write_is_stalled()
+    {
+        using var release = new ManualResetEventSlim();
+        var held = 0;
+        var marks = Marks(writing: () => { if (Interlocked.Increment(ref held) == 1) { release.Wait(); } });
+        var done = marks.Over(new Typist(() => Task.FromResult(new InjectionResult(InjectionStatus.Typed, "typed"))));
+        for (var i = 0; i < TypedSendMarks.Most + 4; i++) { await Sent(done.InjectAsync(9, Keys())); }
+        var typing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var last = marks.Over(new Typist(() => { typing.SetResult(); return new TaskCompletionSource<InjectionResult>().Task; })).InjectAsync(7, Keys());
+        for (var spin = 0; !typing.Task.IsCompleted && spin < 300; spin++) { time.Advance(TypedSendMarks.WriteWithin); await Task.Delay(10); }
+
+        release.Set();
+        await Settled(marks);
+
+        Assert.Equal(7, Assert.Single(await Marks().Previous()).Pid);
+        Assert.False(last.IsCompleted);
+    }
+
+    // Copilot on #8508: a log that hangs keeps one task outstanding, not a chain that grows with every late mark.
+    [Fact]
+    public async Task A_log_that_hangs_keeps_one_task_outstanding_however_many_marks_are_late()
+    {
+        using var release = new ManualResetEventSlim();
+        logging = release.Wait;
+        var marks = Marks(writing: release.Wait);
+        var typist = marks.Over(new Typist(() => Task.FromResult(new InjectionResult(InjectionStatus.Typed, "typed"))));
+
+        for (var i = 0; i < 20; i++) { await Sent(typist.InjectAsync(7, Keys())); }
+        for (var spin = 0; marks.Outstanding > 1 && spin < 300; spin++) { await Task.Delay(10); }
+
+        Assert.Equal(1, marks.Outstanding);
+        release.Set();
+        await Gone(marks);
+    }
+
+    // A send whose mark is late answers once the fake clock passes WriteWithin.
+    async Task Sent(Task<InjectionResult> sending)
+    {
+        for (var spin = 0; !sending.IsCompleted && spin < 300; spin++) { time.Advance(TypedSendMarks.WriteWithin); await Task.Delay(10); }
+        Assert.Equal(InjectionStatus.Typed, (await sending.WaitAsync(Patience)).Status);
     }
 
     // Copilot on #8508: a worker whose exit is not yet known may still be typing, so its mark stays until it has gone.

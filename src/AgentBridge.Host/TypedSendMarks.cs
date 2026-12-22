@@ -34,17 +34,26 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
     readonly Lock sync = new();
     readonly Dictionary<long, CutSend> inFlight = [];
     Task<IReadOnlyList<CutSend>>? previous;
-    Task writes = Task.CompletedTask, saying = Task.CompletedTask;
+    Task writes = Task.CompletedTask;
+    // Copilot on #8508: each task still running, taken out as it ends, so a log that hangs holds one entry, not a chain.
+    readonly HashSet<Task> tracked = [];
     CutSend[]? pending;
     TaskCompletionSource? pendingDone;
     long last, askedAt;
-    bool owns, asked, writing;
-    int said;
+    bool owns, asked, writing, refreshing;
+    int said, probing;
 
     // Tests: runs as a write begins, so one can be held; and every write queued so far, late marks' removals too, has run.
     internal Action? Writing { get; init; }
     internal Task Written => Quiet();
-    async Task Quiet() { for (Task all; ; await all.ConfigureAwait(false)) { lock (sync) { if (writes.IsCompleted && saying.IsCompleted) { return; } all = Task.WhenAll(writes, saying); } } }
+    internal int Outstanding { get { lock (sync) { return tracked.Count(t => !t.IsCompleted); } } }
+    async Task Quiet()
+    {
+        for (Task all; ; await all.ConfigureAwait(false))
+        {
+            lock (sync) { if (writes.IsCompleted && tracked.All(t => t.IsCompleted)) { return; } all = Task.WhenAll([writes, .. tracked]); }
+        }
+    }
 
     sealed record Marks(IReadOnlyList<CutSend?>? Sends);
 
@@ -94,39 +103,47 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
 
     // Before the worker starts, for WriteWithin at most. Copilot on #8508: the switch file's and the sessions' reads too. A mark may land after the
     // send has begun; End takes it out whenever it lands (0, nothing was marked: not the supervisor's, or the bound is reached).
+    // Copilot on #8508: the mark that End waits for is its registration, not its write, so a finished send leaves the bound
+    // while a write is stalled; and at most Most reads are outstanding, so a read that hangs costs a bounded number of
+    // threads, and a send past them is typed unmarked at once.
     async ValueTask<Task<long>> BeginAsync(int processId)
     {
+        if (Interlocked.Increment(ref probing) > Most)
+        {
+            Interlocked.Decrement(ref probing);
+            SayLater("a typed send was not marked before it began (its reads are held); it is typed all the same");
+            return Task.FromResult(0L);
+        }
         var timeout = Task.Delay(WriteWithin, time);
-        var marking = Task.Run(() => MarkAsync(processId));
+        var registering = Task.Run(() => { try { return Register(processId); } finally { Interlocked.Decrement(ref probing); } });
+        var marked = registering.ContinueWith(r => r.IsCompletedSuccessfully ? r.Result.Id : 0L, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        var written = registering.ContinueWith(r => r.Result.Written, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default).Unwrap();
         try
         {
-            if (await Task.WhenAny(marking, timeout).ConfigureAwait(false) != marking) { throw new TimeoutException(); }
-            await marking.ConfigureAwait(false);
+            if (await Task.WhenAny(written, timeout).ConfigureAwait(false) != written) { throw new TimeoutException(); }
+            await written.ConfigureAwait(false);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             // Copilot on #8508: said off this thread, so a log that blocks cannot hold the send either.
-            Track(Task.Run(() => SayOnce($"a typed send was not marked before it began ({e.GetType().Name}); it is typed all the same")));
+            SayLater($"a typed send was not marked before it began ({e.GetType().Name}); it is typed all the same");
         }
-        return marking;
+        return marked;
     }
 
-    async Task<long> MarkAsync(int processId)
+    (long Id, Task Written) Register(int processId)
     {
-        if (!Owns()) { return 0; }
+        if (!Owns()) { return (0, Task.CompletedTask); }
         string[] sessions;
         try { sessions = [.. sessionsOf(processId).Take(MostSessions)]; }
         catch (Exception e) when (e is not OutOfMemoryException) { sessions = []; }
-        long id;
-        Task written;
         lock (sync)
         {
-            if (inFlight.Count >= Most) { return 0; }
+            if (inFlight.Count >= Most) { return (0, Task.CompletedTask); }
+            long id;
             inFlight[id = ++last] = new(processId, sessions, time.GetUtcNow());
-            written = Flush();
+            return (id, Flush());
         }
-        await written.ConfigureAwait(false);
-        return id;
     }
 
     // Copilot on #8508: once the worker is known to have gone. A worker whose end is unknown keeps its mark, so a host
@@ -190,18 +207,30 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException) { }
     }
 
+    // Copilot on #8508: one read of the switch file at a time; while it runs, sends go by the last answer (unmarked if
+    // there is none yet), so a read that hangs is one blocked thread, not one per send.
     bool Owns()
     {
-        lock (sync) { if (asked && time.GetElapsedTime(askedAt) < AskAgain) { return owns; } }
+        lock (sync)
+        {
+            if (refreshing || (asked && time.GetElapsedTime(askedAt) < AskAgain)) { return owns; }
+            refreshing = true;
+        }
         bool now;
         try { now = supervisorOwns(); }
         catch (Exception e) when (e is not OutOfMemoryException) { now = false; }
-        lock (sync) { (owns, asked, askedAt) = (now, true, time.GetTimestamp()); }
+        lock (sync) { (owns, asked, askedAt, refreshing) = (now, true, time.GetTimestamp(), false); }
         return now;
     }
 
-    // Only what is still running is kept, so the chain never grows.
-    void Track(Task work) { lock (sync) { saying = saying.IsCompleted ? work : Task.WhenAll(saying, work); } }
+    void Track(Task work)
+    {
+        lock (sync) { if (work.IsCompleted) { return; } tracked.Add(work); }
+        _ = work.ContinueWith(w => { lock (sync) { tracked.Remove(w); } }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    // Nothing is started once it has been said: SayOnce says one thing in a host's life.
+    void SayLater(string message) { if (Volatile.Read(ref said) == 0) { Track(Task.Run(() => SayOnce(message))); } }
 
     void SayOnce(string message) { if (Interlocked.Exchange(ref said, 1) == 0) { Say(message); } }
 
