@@ -15,8 +15,22 @@ public sealed class CodexUserInputAnswerTests
     sealed class FakeServer : IAcpLines
     {
         readonly Channel<string> toClient = Channel.CreateUnbounded<string>(), fromClient = Channel.CreateUnbounded<string>();
+        int said, asked;
         public bool FailWrites;
-        public async ValueTask<string?> ReadLineAsync(CancellationToken ct) => await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
+        public async ValueTask<string?> ReadLineAsync(CancellationToken ct)
+        {
+            Interlocked.Increment(ref asked);
+            return await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
+        }
+        // The client reads a line, handles it where it stands, then asks for the next: one more ask than lines said means every line
+        // said so far has been handled (as in CodexUserInputQuestionTests; a fixed pause loses to a loaded runner).
+        public async Task Handled()
+        {
+            for (var until = DateTime.UtcNow.AddSeconds(5); Volatile.Read(ref asked) <= Volatile.Read(ref said); await Task.Delay(5))
+            {
+                if (DateTime.UtcNow > until) { throw new TimeoutException("the client did not handle every line said within 5 s"); }
+            }
+        }
         public async ValueTask WriteLineAsync(string line, CancellationToken ct)
         {
             if (FailWrites) { throw new IOException("write failed"); }
@@ -25,8 +39,8 @@ public sealed class CodexUserInputAnswerTests
         }
         public async Task<string> NextLine() => await fromClient.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
         public async Task<JsonElement> Next() => JsonDocument.Parse(await NextLine()).RootElement;
-        public async Task<bool> Silent() { await Task.Delay(50); return !fromClient.Reader.TryPeek(out _); }
-        public void Say(string json) => toClient.Writer.TryWrite(json);
+        public async Task<bool> Silent() { await Handled(); await Task.Delay(50); return !fromClient.Reader.TryPeek(out _); }
+        public void Say(string json) { Interlocked.Increment(ref said); toClient.Writer.TryWrite(json); }
         public void Reply(JsonElement request, string result) => Say($$"""{"id":{{request.GetProperty("id").GetInt64()}},"result":""" + result + "}");
         public void Close() => toClient.Writer.Complete();
     }
@@ -57,7 +71,7 @@ public sealed class CodexUserInputAnswerTests
         server.Reply(await server.Next(), """{"turn":{"id":"turn_1"}}""");
         await send;
         server.Say("""{"id":ID,"method":"item/tool/requestUserInput","params":{"threadId":"thr_1","turnId":"turn_1","itemId":"item_9","isBlocking":true,"questions":QUESTIONS}}""".Replace("ID", id).Replace("QUESTIONS", questions));
-        await Task.Delay(60);
+        await server.Handled();
         return Assert.Single((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
     }
     void Resolved(string id = "7") => server.Say("""{"method":"serverRequest/resolved","params":{"threadId":"thr_1","requestId":ID}}""".Replace("ID", id));
@@ -78,7 +92,7 @@ public sealed class CodexUserInputAnswerTests
         Assert.Equal(S.ProviderAdmitted, (await adapter.QueryOutcomeAsync(envelope.Fields.OperationId, default)).State);
 
         Resolved();
-        await Task.Delay(60);
+        await server.Handled();
 
         Assert.Equal((Outcome.Evidence, S.AnswerResolved), (await adapter.QueryOutcomeAsync(envelope.Fields.OperationId, default)) is var q ? (q.Outcome, q.State) : default);
         var events = await Events(5);
@@ -225,7 +239,7 @@ public sealed class CodexUserInputAnswerTests
         Assert.Contains(await Events(4), e => e.Kind == "question-unknown" && e.QuestionId == question);
         // The server's resolved notice for a request whose response was never written resolves nothing.
         Resolved();
-        await Task.Delay(60);
+        await server.Handled();
         Assert.NotEqual(S.AnswerResolved, (await adapter.QueryOutcomeAsync(envelope.Fields.OperationId, default)).State);
     }
 
@@ -241,7 +255,7 @@ public sealed class CodexUserInputAnswerTests
         var send = adapter.SendAsync(Env("plan it"), default);
         var start = await server.Next();
         server.Say("""{"id":7,"method":"item/tool/requestUserInput","params":{"threadId":"thr_1","turnId":"turn_1","itemId":"item_9","isBlocking":true,"questions":[""" + Size + "]}}");
-        await Task.Delay(60);
+        await server.Handled();
         var question = Assert.Single((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
 
         var early = await adapter.AnswerAsync(question, Answer(question, """{"size":"Small"}"""), default);
@@ -252,12 +266,74 @@ public sealed class CodexUserInputAnswerTests
         await send;
         Assert.Equal(Outcome.Answered, (await adapter.AnswerAsync(question, Answer(question, """{"size":"Small"}"""), default)).Outcome);
     }
+
+    async Task<(Task<AdapterResult> Send, JsonElement Start)> Starting()
+    {
+        var negotiate = adapter.NegotiateAsync(default);
+        server.Reply(await server.Next(), """{"userAgent":"codex"}""");
+        await server.Next();
+        server.Reply(await server.Next(), """{"thread":{"id":"thr_1"}}""");
+        await negotiate;
+        var send = adapter.SendAsync(Env("plan it"), default);
+        return (send, await server.Next());
+    }
+    const string SecretOnly = """{"id":7,"method":"item/tool/requestUserInput","params":{"threadId":"thr_1","turnId":"turn_1","itemId":"item_9","isBlocking":true,"questions":[""" + Key + "]}}";
+
+    // Nothing but secrets, read before turn/start names its turn: nothing is written until the turn is known to be this adapter's.
+    [Fact]
+    public async Task A_request_of_nothing_but_secrets_read_before_its_turn_is_confirmed_is_settled_only_once_it_is()
+    {
+        var (send, start) = await Starting();
+        server.Say(SecretOnly);
+
+        Assert.True(await server.Silent());
+        server.Reply(start, """{"turn":{"id":"turn_1"}}""");
+        await send;
+
+        Assert.Equal("""{"id":7,"result":{"answers":{"key":{"answers":[]}}}}""", await server.NextLine());
+        Assert.Equal("question-secret-skipped", (await Events(3))[^1].Kind);
+    }
+
+    // Answers and sends share one operation id space: an id taken by an answer is not a send's.
+    [Fact]
+    public async Task An_operation_id_used_by_an_answer_is_refused_as_a_send_and_nothing_is_written()
+    {
+        var question = await Asked();
+        var op = Guid.NewGuid();
+        Assert.Equal(Outcome.Answered, (await adapter.AnswerAsync(question, Answer(question, """{"size":"Small"}""", op: op), default)).Outcome);
+        await server.NextLine();
+
+        var bytes = Encoding.UTF8.GetBytes("plan it");
+        var send = Envelope.Create(new(1, op, "acct", new("ls", AddressMode.SuccessorAllowed, null), Guid.Empty, 1, 1, Verb.Append, MessageClass.Normal,
+            Schedule.NextTurn, null, null, null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "corr", null, null),
+            new(OriginKind.Person, "pc", null));
+        var result = await adapter.SendAsync(send, default);
+
+        Assert.Equal((Outcome.Refused, "identity-conflict"), (result.Outcome, result.Reason));
+        Assert.True(await server.Silent());
+    }
+
+    // The resolved notice correlates by request id within the answered request's turn; once that turn is over the id resolves nothing.
+    [Fact]
+    public async Task A_resolved_notice_after_the_answered_requests_turn_is_over_resolves_nothing()
+    {
+        var question = await Asked();
+        var envelope = Answer(question, """{"size":"Small"}""");
+        await adapter.AnswerAsync(question, envelope, default);
+        await server.NextLine();
+        server.Say("""{"method":"turn/completed","params":{"threadId":"thr_1","turn":{"id":"turn_1","status":"completed"}}}""");
+
+        Resolved();
+        await server.Handled();
+
+        Assert.NotEqual(S.AnswerResolved, (await adapter.QueryOutcomeAsync(envelope.Fields.OperationId, default)).State);
+    }
     [Fact]
     public async Task A_question_whose_turn_is_over_or_whose_stream_closed_is_stale_and_nothing_is_written()
     {
         var question = await Asked();
         server.Say("""{"method":"turn/completed","params":{"threadId":"thr_1","turn":{"id":"turn_1","status":"interrupted"}}}""");
-        await Task.Delay(60);
+        await server.Handled();
 
         var result = await adapter.AnswerAsync(question, Answer(question, """{"size":"Small"}"""), default);
 
