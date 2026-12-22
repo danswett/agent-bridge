@@ -40,6 +40,10 @@ public sealed record AgentPolicy
     // agents.headless.forms (L1, Eng R5 Dec 18): the person's switch for the forms a headless session's agent may open. On unless
     // stated false; set at the machine only (config set), never by manage.agents.set; read at each keeper registration.
     public bool HeadlessForms { get; init; } = true;
+    // agents.headless.cancelStuckTurns (FABLE-TURNS-REVIEW step 9; owner decision 3, Dec 16: on by default): the host cancels a headless
+    // turn left open with mail held behind it and nothing running (StuckTurnCancelService). Unstated is on; stated false or null is off.
+    public bool? CancelStuckTurns { get; init; }
+    public bool StuckTurnCancelOn => CancelStuckTurns != false;
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -109,6 +113,7 @@ public sealed record AgentPolicy
                     {
                         if (h.Name == "copilot") { policy = policy with { HeadlessCopilot = Bool(h.Value, "agents.headless.copilot", problems) }; headlessStated = true; }
                         else if (h.Name == "forms") { policy = policy with { HeadlessForms = Bool(h.Value, "agents.headless.forms", problems) }; }
+                        else if (h.Name == "cancelStuckTurns") { policy = policy with { CancelStuckTurns = Bool(h.Value, "agents.headless.cancelStuckTurns", problems) }; }
                         else { Unknown($"agents.headless.{h.Name}", problems); }
                     }
                     break;
