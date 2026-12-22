@@ -170,9 +170,12 @@ public sealed class UiHangWatchdog : IDisposable
         if (uiState is null) { return; }
         var state = Volatile.Read(ref lastState);
         Say(state is null
-            ? "UI hang: the last UI state: none was recorded (no ping was ever answered)"
-            : $"UI hang: the last UI state, {Seconds(time.GetElapsedTime(state.Stamp, now))} before the freeze was seen: {state.Text}");
+            ? $"{LastStateLine}: none was recorded (no ping was ever answered)"
+            : $"{LastStateLine}, {Seconds(time.GetElapsedTime(state.Stamp, now))} before the freeze was seen: {state.Text}");
     }
+
+    /// <summary>How the last-state line begins; feedback's default report carries the newest one (Eng ruling m266).</summary>
+    public const string LastStateLine = "UI hang: the last UI state";
 
     static string Seconds(TimeSpan span) => $"{(int)span.TotalSeconds} s";
 

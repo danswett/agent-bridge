@@ -23,25 +23,20 @@ Quality or the Chief watcher arms or merges.
   record is then final.
 - **Storage**: the relay's own table (not the seat table), one partition per account under its own fence row, as the seat
   store's; a record the relay cannot read fails the operation, never reads as absent. A head holds at most 8 families.
-- **Fencing**: device revocation and the account kill are both ordered against this table's own fence row `F`. The seat
-  fence's kill state and its `authorityVersion` (advanced by every kill, unkill and host revocation; an older mirror never
-  overwrites a newer one) are mirrored onto `F` before a kill, unkill or revocation completes. This fence refuses any decision
-  that writes rows while its own `F` says killed, and a write that read `F` before a mirror loses its compare-and-swap, re-reads
-  and re-runs the admission check (admitted device, published session, not killed) in that attempt, so no record mutation
-  commits after a kill or revocation has completed (gpt #7379 and #7288 P1s). A mirror that fails answers `unavailable`; the
-  retry is a no-op on the seats and mirrors again; for a revocation the relay retries with its next roster change, and until then
-  every new attempt still re-checks admission. Reads, and commits of `F` alone, are not refused.
+- **Fencing**: device revocation and the account kill are ordered on this table's own fence row `F`: the seat fence's kill
+  state and `authorityVersion` (advanced by every kill, unkill and host revocation; never moves back) are mirrored onto `F`
+  before a kill, unkill or revocation completes. Row writes are refused while `F` says killed, and a write that read `F` before
+  a mirror loses its compare-and-swap and re-checks admission, so nothing commits after a kill or revocation completed (gpt
+  #7379 and #7288 P1s). A failed mirror answers `unavailable` and its retry mirrors again; a roster append or enforce is not
+  acknowledged until every removed host's revocation and mirror is confirmed. Reads and `F`-only commits are not refused.
 
 ## Slices
 
 - **S2a** `TableReviewRecordStore`: the store above.
-- **S2b-1** (`ReviewRecordIngress`, `Relay:ReviewRecords`, advertised `reviewRecordsV1`): `review-claim {repository, pr,
-  head, family, readerSession, model}`, `review-release` and `review-verdict {..., verdict, summary?}`, each answered by a
-  `review-result` carrying only the caller's own record (never the holder's device). From an admitted host only, for a reader
-  session that host publishes; the holder is `<device>/<readerSession>`; the family is `gpt` or `claude`. One holder never
-  holds or writes two families at one head (`conflict`), so the two reads stay independent even if a host misstates a family.
-  The account kill (the seat fence; unreadable is killed, so review records need `Relay:RoleSeats`) and the device's admission
-  are checked inside every fenced attempt.
+- **S2b-1** (`ReviewRecordIngress`, `Relay:ReviewRecords`, `reviewRecordsV1`): `review-claim {repository, pr, head, family,
+  readerSession, model}`, `review-release`, `review-verdict {..., verdict, summary?}`, each answered by a `review-result` with
+  only the caller's own record. From an admitted host for a session it publishes; holder `<device>/<readerSession>`; family
+  `gpt` or `claude`; one holder never takes two families at a head (`conflict`). Needs `Relay:RoleSeats` (the kill's fence).
 - **S2b-2** (`review-read {repository, pr, head, readerSession?}`, answered by a `review-result` with `head`, `at` and
   the records): CI's S1 command is a thin client of it. A person device, or a reader session that is the active holder
   of a seat for a `Relay:ReviewRecords:ReadAllRoles` role (comma-separated; absent is `chief,quality`; seat IDs hashed
