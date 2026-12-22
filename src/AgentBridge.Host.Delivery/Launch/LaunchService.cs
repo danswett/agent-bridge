@@ -357,6 +357,71 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     LaunchConfig Config => options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config;
+
+    // ResumableRetention, when launch.resumableKeep turns it on: a dry run, counting only; moving comes with a cross-process hold
+    // that every profile sharing the Copilot home honours (#8170 read). Null, deciding nothing, while discovery is held (a session
+    // missing from it may still be live) or suspended sessions cannot be read. Protected: every live session, every one a launch
+    // here started or is starting, and every headless one suspended or inbox-owned, in any profile. Launches and discovery are
+    // checked again as each folder is decided: a pass is minutes long, and either may change meanwhile.
+    public RetentionResult? RetainResumable()
+    {
+        if (Config.ResumableKeep == 0 || source.Held is not null) { return null; }
+        var live = new HashSet<string>(source.Snapshot().Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
+        IReadOnlySet<string> suspended = new HashSet<string>();
+        if (options.Headless is { } headless)
+        {
+            if (headless.SuspendedSessions() is not { } read)
+            {
+                log("resumable retention: suspended sessions could not be read; nothing archived");
+                return null;
+            }
+            suspended = read;
+        }
+        try
+        {
+            return new ResumableRetention(new CopilotResumableFolders(options.CopilotHome), options.Time, log)
+                .Prune(new RetentionLimits(Config.ResumableKeep, TimeSpan.FromDays(Config.ResumableMinAgeDays), DryRun: true),
+                    id => live.Contains(id) || suspended.Contains(id) || RetentionProtects(id));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log($"resumable retention: could not list sessions ({e.GetType().Name})");
+            return null;
+        }
+    }
+
+
+    // Discovery is read outside pendingGate: SessionSource takes its own lock for it. Get finds a session resumed since the pass's snapshot.
+    bool RetentionProtects(string id) => source.Held is not null || source.Get(id) is not null || LaunchHolds(id);
+
+    internal bool LaunchHolds(string id)
+    {
+        lock (pendingGate)
+        {
+            return launchedOn.ContainsKey(id)
+                || string.Equals(creatingConsole?.SessionId, id, StringComparison.OrdinalIgnoreCase)
+                || pending.Any(p => string.Equals(p.SessionId, id, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+
+    public async Task RetainResumableAsync(TimeSpan first, TimeSpan every, CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(first, options.Time, ct);
+            using var timer = new PeriodicTimer(every, options.Time);
+            do
+            {
+                try { await Task.Run(RetainResumable, ct); }
+                // One failed pass must not end the watch.
+                catch (Exception e) when (e is not OperationCanceledException) { log($"resumable retention failed: {e.GetType().Name}"); }
+            }
+            while (await timer.WaitForNextTickAsync(ct));
+        }
+        catch (OperationCanceledException) { }
+    }
+
     public IReadOnlyList<LaunchStatus> LaunchStatuses() => statusLedger.Read();
     public void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result)
     {
@@ -1187,11 +1252,20 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         : request.Attachments is { Count: > 0 } ? "it has attachments"
         : plan.Role is not null ? "a worker role runs typed (launch.workerMcp)"
         : plan.AgentScope is not null ? "the agent launch scope runs typed"
+        : !plan.AllowAll ? AskTyped
         // Asked for by the launcher; the host's own defaults alone do not keep it typed (they are not applied, logged in RunAsync).
         : request.Effort is not null || request.Context is not null ? "an effort or context was asked for (the headless runtime applies only the model)"
         : request.Profile is not null || request.McpProfiles is { Count: > 0 } ? "a launch profile or MCP profiles"
         // Last: it may open the headless store, so a launch that is typed anyway never touches it.
         : options.Headless.Admits();
+
+    // #8539: a headless session's permission requests are not routed (AnswerService answers only its forms), so an Ask session would wait on
+    // its first prompt for good. Until they are, Ask runs typed by default, and an asked-for headless Ask launch, or converting an Ask
+    // session to headless, is refused.
+    const string AskTyped = "permissions are ask (a headless session cannot answer permission prompts yet)";
+    const string AskCannotAnswer = "a headless session cannot answer permission prompts yet";
+    const string AskRefused = AskCannotAnswer + "; launch it with permissions allowAll, or typed; nothing was started";
+    const string AskNotConverted = AskCannotAnswer + "; this session asks for permissions, so it was left as it is";
 
     async Task<LaunchResult> HeadlessAsync(Plan plan, LaunchRequest request, Guid key, string peer, CancellationToken ct,
         Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)
@@ -1207,6 +1281,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (plan.AgentScope is not null) { return Refused("a headless session cannot be given the agent launch scope yet; nothing was started"); }
         // launch.workerMcp narrows a role's MCP servers by Copilot's command line (#1525), which the keeper's ACP runtime does not take yet.
         if (plan.Role is not null) { return Refused("a headless session cannot take a worker role yet (launch.workerMcp is not applied to it); nothing was started"); }
+        if (!plan.AllowAll) { return Refused(AskRefused); }
         var launched = new LaunchedWith
         {
             Agent = plan.Launcher.Id,
@@ -1382,8 +1457,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Keeper-turn-never-ends, host side (KeeperTurnWatch): one launch suspended for a turn that never ended is resumed as after an update.
     // Null once the keeper loaded the session; otherwise why not, and the launch was given up, or (retry) kept suspended: HeadlessStart.RetryPrefix.
-    public Task<string?> ResumeStuckAsync(HeadlessSuspended s, bool retry, CancellationToken ct) =>
-        options.Headless is { } headless ? ResumeOneAsync(headless, s, "after its turn never ended", ct, retry: retry) : Task.FromResult<string?>("headless-unavailable");
+    // readOnly (ServeReadOnly) is read on every try, after the account check, just before the keeper is spawned: read-only, it stays suspended.
+    public Task<string?> ResumeStuckAsync(HeadlessSuspended s, bool retry, CancellationToken ct, Func<string?>? readOnly = null) =>
+        options.Headless is { } headless ? ResumeOneAsync(headless, s, "after its turn never ended", ct, retry: retry, readOnly: readOnly) : Task.FromResult<string?>("headless-unavailable");
 
     // The HA reply address a launched agent is given, when that path is on.
     Uri? ReplyUrl() => options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null;
@@ -1401,8 +1477,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // initialize still come after it.
     const string HeldPrefix = "held: ";
     async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null,
-        bool retry = false)
+        bool retry = false, Func<string?>? readOnly = null)
     {
+
         var account = await CheckAccount(s.Key, ct);
         if (account.Refusal is { } refused)
         {
@@ -1410,6 +1487,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (retry) { log($"launch {Short(s.Key)}: not resumed yet, {refused}"); return HeadlessStart.RetryPrefix + refused; }
             headless.GiveUpResume(s.Key, s.Session, refused);
             return refused;
+        }
+        if (readOnly?.Invoke() is { } serving)
+        {
+            log($"launch {Short(s.Key)}: not resumed yet, the host serves read-only ({serving})");
+            return HeadlessStart.RetryPrefix + $"the host serves read-only ({serving})";
         }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
             locator.ChildPath(), ReplyUrl());
@@ -1443,23 +1525,30 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // Convert to headless (inbox-contract §7.6): a typed Copilot session this host sees is ended at its console and resumed by a keeper that
-    // loads it, in the folder and with the model it ran with, Allow all only as allowAll says (what this host launched it with; a session
-    // started by hand asks), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
+    // loads it, in the folder and with the model it ran with, with Allow all (what this host launched it with; a session started by hand
+    // asks, and one that asks is refused: #8539), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
     // (StopService.ExitToHeadlessAsync); nothing is typed unless the account check passes first. Null once the keeper loaded the session;
     // otherwise why not. Refused before /exit, the session is untouched; its console gone but not adopted, it is simply ended, resumable at
-    // the machine; adopted, a resume that fails is given up as an update's is (the session's error raised).
-    public async Task<string?> ToHeadlessAsync(string sessionId, bool allowAll, Func<Guid, Func<string?>, Task<HeadlessExit>> exit, CancellationToken ct)
+    // the machine; adopted, a resume that fails is given up as an update's is (the session's error raised). hold, when given, refuses while
+    // mail accepted for the console still waits (it would be dropped as target-ended once the console exits) and otherwise holds new
+    // console mail off from just before /exit until the adopt has settled.
+    public async Task<string?> ToHeadlessAsync(string sessionId, bool allowAll, Func<Guid, Func<string?>, Task<HeadlessExit>> exit, CancellationToken ct,
+        Func<string, (string? Refusal, IDisposable? Hold)>? hold = null)
     {
         if (options.Headless is not { Composed: true } headless || options.HeadlessOn?.Invoke() != true) { return "headless-unavailable"; }
         // Checked before /exit, as a launch is: launching turned off, or no reply path, leaves the console as it is.
         if (!Config.Enabled) { return KillSwitchCode; }
         if (ReplyPathNotReady() is not null) { return "reply-path-not-ready"; }
+        if (!allowAll) { return AskNotConverted; }
         if (source.Get(sessionId) is not { Agent: AgentKind.Copilot } session) { return "session-ended"; }
         if (session.Cwd is not { } cwd || !Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) { return "folder-unknown"; }
         var key = Guid.NewGuid();
         if ((await CheckAccount(key, ct)).Refusal is { } refused) { return refused; }
         var settings = new HeadlessSuspended(key, sessionId, cwd, session.Model is { Length: > 0 } model ? model : null, allowAll, provenance.DepthKept(sessionId));
-        var exited = await exit(key, () => headless.Adopt(settings));
+        var (waiting, held) = hold?.Invoke(sessionId) ?? (null, null);
+        if (waiting is not null) { return waiting; }
+        HeadlessExit exited;
+        using (held) { exited = await exit(key, () => headless.Adopt(settings)); }
         if (!exited.Exited) { return exited.Refusal ?? "console-did-not-exit"; }
         if (exited.Refusal is { } notAdopted) { return $"its console exited but it was not adopted ({notAdopted}); resume it at the machine"; }
         var console = new HashSet<SessionProcess>(exited.Console ?? new HashSet<SessionProcess>());
@@ -1903,6 +1992,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         Pending? preparing = null;
         LaunchedWith launched;
         var queueLeft = new StrongBox<Func<TimeSpan>?>();
+
         var (turn, early) = await TakeTurnAsync(plan, key, agentPrincipal is not null, dispatch, ct, queueLeft);
         // queue-full, queue-timeout or refused while waiting: a proven no-start, which settles a role launch's reservation (FleetRoleLaunchAdapter).
         if (early is not null) { RequestNotStarted?.Invoke(key); return early; }
