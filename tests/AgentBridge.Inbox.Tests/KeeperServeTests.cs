@@ -33,15 +33,18 @@ public sealed class KeeperServeTests
     Func<CancellationToken, Task> negotiation = _ => Task.CompletedTask;
     bool endExits = true;
 
+    Func<int, int>? runtimeExited;
+    Func<KeeperDrainHandle, KeeperDrainHandle> wrap = h => h;
+
     Task<int> Serve(string? session = Session, string? refused = null, bool drainable = true, CancellationToken ct = default) => KeeperServe.RunAsync(
         ct => { lock (steps) { steps.Add("negotiate"); } return negotiation(ct); },
         () => session,
         exited.Task,
         (s, _) => { steps.Add($"name {s}"); return Task.FromResult(refused); },
-        s => { steps.Add($"drain {s}"); return drainable ? Drain() : null; },
+        s => { steps.Add($"drain {s}"); return drainable ? wrap(Drain()) : null; },
         events.Reader,
         () => { lock (steps) { steps.Add("end"); } if (endExits) { exited.TrySetResult(0); } return Task.CompletedTask; },
-        ct, e => { lock (failures) { failures.Add(e); } });
+        ct, e => { lock (failures) { failures.Add(e); } }, runtimeExited);
 
     // Self-review: the host's end is heard while a pass waits on the runtime (here the start's first drain never finishes).
     [Fact]
@@ -66,6 +69,20 @@ public sealed class KeeperServeTests
 
         Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Equal(["negotiate", "end"], steps);
+    }
+
+    // Quality on #7642: the runtime exiting by itself is the caller's to name (a resume never loaded exits 9); the host's end is not.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Only_the_runtimes_own_exit_is_given_to_the_caller(bool byItself)
+    {
+        negotiation = ct => Task.Delay(Timeout.Infinite, ct);
+        runtimeExited = code => code + 100;
+        var serving = Serve();
+        if (byItself) { exited.TrySetResult(3); } else { await events.Writer.WriteAsync(KeeperServe.End); }
+
+        Assert.Equal(byItself ? 103 : 0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
     // Self-review round 3: a failed start is reported once, however many wakes are waiting on it, and no wake drains.
@@ -166,6 +183,23 @@ public sealed class KeeperServeTests
         { foreach (var e in all) { await Task.Yield(); yield return e; } }
     }
 
+    // keeper.attention (#7646 PR 2): the adapter's faults reach the host as fixed codes, never the agent's text, and recovery clears them.
+    [Fact]
+    public async Task Runtime_faults_are_raised_as_fixed_codes_and_recovery_clears_them()
+    {
+        var raised = new List<string?>();
+        await KeeperServe.RaiseFaultsAsync(Events(
+            new(1, "fault:prompt-failed", null, null, null, null),
+            new(2, "turn-start", Guid.NewGuid(), "t1", null, AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted),
+            new(3, "fault:prompt-stalled", null, null, null, null),
+            new(4, "fault:something-else", null, null, null, null),
+            new(5, "recovered", null, null, null, null)), (code, _) => { raised.Add(code); return Task.CompletedTask; }, default);
+        Assert.Equal(["acp-prompt-failed", "acp-prompt-stalled", null], raised);
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
     [Fact]
     public async Task The_hosts_end_ends_the_runtime()
     {
@@ -198,6 +232,25 @@ public sealed class KeeperServeTests
         Assert.Equal("end", steps[^1]);
         Assert.DoesNotContain("start", steps);
         Assert.Equal(0, drains);
+    }
+
+    // #9337: a loaded session's rearm may send, so it runs only once the name is committed and the drain is owned, and before the start.
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("session-owned", true)]
+    [InlineData(null, false)]
+    public async Task Rearm_runs_only_after_the_name_and_the_drain_are_taken(string? refused, bool drainable)
+    {
+        wrap = h => h.Before(_ => { lock (steps) { steps.Add("rearm"); } return Task.CompletedTask; });
+        var serving = Serve(refused: refused, drainable: drainable);
+        if (refused is null && drainable)
+        {
+            await WaitFor(() => { lock (steps) { return steps.Contains("start"); } });
+            lock (steps) { Assert.Equal(["negotiate", $"name {Session}", $"drain {Session}", "rearm", "start"], steps.Take(5)); }
+            exited.SetResult(0);
+        }
+        await serving.WaitAsync(TimeSpan.FromSeconds(10));
+        if (refused is not null || !drainable) { Assert.DoesNotContain("rearm", steps); }
     }
 
     // Self-review (R5): cancelling a serving keeper ends its runtime and disposes the drain; it never waits on the runtime forever.

@@ -15,7 +15,10 @@ public sealed class TransportLeaseStoreTests : IDisposable
     InboxStore Open() => OperatingSystem.IsWindows()
         ? InboxStore.Open(root, "acct", () => now) : InboxStore.Open(root, "acct", () => now, (key, _) => key);
 
-    static TransportOwner Owner(InboxStore store) => new(store, store);
+    // The relay has acknowledged whatever epoch the lease is at (TransportOwnerTests covers the acknowledgement itself).
+    sealed class Acked(ITransportLeases leases) : IRelayEpochAcks { public long Acknowledged => leases.Current?.Epoch ?? 0; }
+
+    static TransportOwner Owner(InboxStore store) => new(store, store, new Acked(store));
 
     object? Sql(string text)
     {
@@ -72,7 +75,7 @@ public sealed class TransportLeaseStoreTests : IDisposable
         using (Open()) { }
         Sql("DROP TABLE transport_lease; PRAGMA user_version=5;");
         using var migrated = Open();
-        Assert.Equal(((object)7L, (TransportLease?)null), (migrated.Pragma("user_version"), ((ITransportLeases)migrated).Current));
+        Assert.Equal(((object)6L, (TransportLease?)null), (migrated.Pragma("user_version"), ((ITransportLeases)migrated).Current));
         Assert.NotNull(Owner(migrated).Claim("sup-a"));
     }
 }

@@ -76,9 +76,19 @@ public sealed class KeeperScheduleTests : IDisposable
         using (Open()) { }
         Sql("DROP TABLE keeper_schedules; PRAGMA user_version=6;");
         using var migrated = Open();
-        Assert.Equal((object)7L, migrated.Pragma("user_version"));
+        Assert.Equal((object)6L, migrated.Pragma("user_version"));
         Assert.Null(migrated.RecordSchedule("sess", epoch, 1, "p", 60_000, true, now));
         Assert.Single(migrated.Schedules("sess"));
+    }
+
+    [Fact]
+    public void A_store_with_the_ledger_stays_at_version_6_so_a_version_6_only_keeper_opens_it()
+    {
+        using (var s = Open()) { Assert.Null(s.RecordSchedule("sess", epoch, 1, "p", 60_000, true, now)); }
+        // Older keepers accept exactly version 6 and never name keeper_schedules, so the ledger must not bump the version.
+        Assert.Equal((6L, 1L), ((long)Sql("PRAGMA user_version")!, (long)Sql("SELECT count(*) FROM sqlite_schema WHERE name = 'keeper_schedules'")!));
+        using var reopened = Open();
+        Assert.Single(reopened.Schedules("sess"));
     }
 
     [Fact]
@@ -112,11 +122,17 @@ public sealed class KeeperScheduleTests : IDisposable
     {
         public readonly KeeperSchedules Schedules = new();
         public readonly List<string> Armed = [], Log = [];
+        public readonly List<Func<string>> Texts = [];
         public string? Refuse;
+        public DateTimeOffset At; // the clock a one-off's time left is read from
         readonly CancellationTokenSource stop = new();
         readonly Task run;
-        public Rig(Func<InboxStore> open) => run = Schedules.RunAsync(open, line => { lock (Log) { Log.Add(line); } }, stop.Token);
-        public Task Rearm(Guid epoch, DateTimeOffset at) => Schedules.RearmAsync("sess", epoch, at, text => { if (Refuse is null) { Armed.Add(text); } return Refuse; }).WaitAsync(TimeSpan.FromSeconds(10));
+        public Rig(Func<InboxStore> open) => (Schedules.Clock, run) = (() => At, Schedules.RunAsync(open, line => { lock (Log) { Log.Add(line); } }, stop.Token));
+        public Task Rearm(Guid epoch, DateTimeOffset at)
+        {
+            At = at;
+            return Schedules.RearmAsync("sess", epoch, at, text => { if (Refuse is null) { Armed.Add(text()); Texts.Add(text); } return Refuse; }).WaitAsync(TimeSpan.FromSeconds(10));
+        }
         // A sentinel notice the store refuses: once it is logged, every earlier item was handled.
         public async Task Settle()
         {
@@ -127,7 +143,7 @@ public sealed class KeeperScheduleTests : IDisposable
         public int Reloads;
         // N1d: the wake's reload check; reload answers null while a turn runs.
         public Task<bool> Reload(Func<int, Guid?> reload) => Schedules.ReloadIfPendingAsync("sess", _ => Task.FromResult(reload(++Reloads)),
-            text => { Armed.Add(text); return null; }, () => DateTimeOffset.MinValue, TimeSpan.FromMilliseconds(1), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+            text => { Armed.Add(text()); Texts.Add(text); return null; }, () => DateTimeOffset.MinValue, TimeSpan.FromMilliseconds(1), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
         public void Dispose() { stop.Cancel(); run.Wait(TimeSpan.FromSeconds(10)); }
     }
 
@@ -209,6 +225,19 @@ public sealed class KeeperScheduleTests : IDisposable
         Assert.Equal((object)0L, Marks());
     }
 
+    // #9337 (r5013162786): a one-off's time left is measured when its prompt is sent, not when it is queued; once past, it goes in a minute.
+    [Fact]
+    public async Task A_one_offs_time_left_is_measured_when_it_is_sent()
+    {
+        using (var s = Open()) { Assert.Null(s.RecordSchedule("sess", epoch, 3, "later", 3_600_000, false, now.AddMinutes(-30))); }
+        using var rig = new Rig(Open);
+        await rig.Rearm(Guid.NewGuid(), now);
+        rig.At = now.AddMinutes(20);
+        Assert.Equal("/after 10m later", rig.Texts.Single()());
+        rig.At = now.AddMinutes(45);
+        Assert.Equal("/after 1m later", rig.Texts.Single()());
+    }
+
     [Fact]
     public async Task A_reload_rearms_each_schedule_once_and_its_created_notice_moves_the_row()
     {
@@ -234,6 +263,43 @@ public sealed class KeeperScheduleTests : IDisposable
         // The same incarnation loading again (a reconnect) makes nothing twice.
         await rig.Rearm(next, now);
         Assert.Equal(3, rig.Armed.Count);
+    }
+
+    [Fact]
+    public async Task A_reconnect_before_the_created_notices_makes_nothing_twice()
+    {
+        using (var s = Open()) { Assert.Null(s.RecordSchedule("sess", epoch, 1, "report", 3_600_000, true, now.AddMinutes(-30))); }
+        var next = Guid.NewGuid();
+        using var rig = new Rig(Open);
+        await rig.Rearm(next, now);
+        await rig.Rearm(next, now); // the same incarnation again, before its created notice is handled
+        Assert.Equal<string>(["/every 1h report"], rig.Armed);
+        rig.Schedules.Post(new("sess", next, 1, false, "report", 3_600_000, true, now));
+        await rig.Settle();
+        using var after = Open();
+        Assert.Equal((next, 1L), after.Schedules("sess") is [var only] ? (only.Epoch, only.RuntimeId) : default);
+    }
+
+    // #9337 (#8305 r5013162669, r5013382719): a repeated created notice consumes no expectation, and one whose row was deleted meanwhile
+    // (its ownership ended) is consumed without making the row again.
+    [Fact]
+    public async Task A_repeated_notice_takes_no_rows_place_and_a_deleted_row_is_not_made_again()
+    {
+        using (var s = Open())
+        {
+            Assert.Null(s.RecordSchedule("sess", epoch, 1, "report", 3_600_000, true, now.AddMinutes(-30)));
+            Assert.Null(s.RecordSchedule("sess", epoch, 2, "report", 3_600_000, true, now.AddMinutes(-30)));
+            Assert.Null(s.RecordSchedule("sess", epoch, 3, "gone", 3_600_000, true, now.AddMinutes(-30)));
+        }
+        var next = Guid.NewGuid();
+        using var rig = new Rig(Open);
+        await rig.Rearm(next, now);
+        using (var s = Open()) { Assert.True(s.DeleteSchedule(s.Schedules("sess").Single(r => r.Prompt == "gone").Id)); }
+        foreach (var id in new long[] { 1, 1, 2 }) { rig.Schedules.Post(new("sess", next, id, false, "report", 3_600_000, true, now)); }
+        rig.Schedules.Post(new("sess", next, 3, false, "gone", 3_600_000, true, now));
+        await rig.Settle();
+        using var after = Open();
+        Assert.Equal<string>([$"1 {next}", $"2 {next}"], after.Schedules("sess").Select(r => $"{r.RuntimeId} {r.Epoch}"));
     }
 
     [Fact]
@@ -311,7 +377,7 @@ public sealed class KeeperScheduleTests : IDisposable
     }
 
     [Theory]
-    [InlineData(1L, "1m"), InlineData(60_000L, "1m"), InlineData(60_001L, "2m"), InlineData(3_600_000L, "1h"), InlineData(5_400_000L, "90m"), InlineData(7_200_000L, "2h")]
+    [InlineData(1L, "1m"), InlineData(60_000L, "1m"), InlineData(60_001L, "2m"), InlineData(3_600_000L, "1h"), InlineData(5_400_000L, "90m"), InlineData(7_200_000L, "2h"), InlineData(long.MaxValue, "153722867280913m")]
     public void A_span_is_whole_minutes_rounded_up_or_hours(long ms, string span) => Assert.Equal(span, KeeperSchedules.Span(ms));
 
     [Fact]
@@ -324,5 +390,23 @@ public sealed class KeeperScheduleTests : IDisposable
         Assert.Null(s.SetOwner("sess", InputOwner.Inbox, InputOwner.Legacy));
         Assert.Empty(s.Schedules("sess"));
         Assert.Single(s.Schedules("other"));
+    }
+
+    // #8303 GUsFm/HH_9i: an orderly stop (Complete) writes every notice already posted before the recorder ends; a later one is dropped.
+    [Fact]
+    public async Task Completing_the_recorder_writes_every_notice_already_posted()
+    {
+        var recorder = new KeeperSchedules();
+        var gate = new TaskCompletionSource();
+        var run = recorder.RunAsync(() => { gate.Task.Wait(); return Open(); }, _ => { }, default);
+        for (var i = 1; i <= 20; i++) { recorder.Post(new("sess", epoch, i, false, "p", 60_000, true, now)); }
+        var done = recorder.CompleteAsync(TimeSpan.FromSeconds(10));
+        recorder.Post(new("sess", epoch, 99, false, "late", 60_000, true, now));
+        Assert.False(done.IsCompleted);
+        gate.SetResult();
+        await done.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(run.IsCompleted);
+        using var s = Open();
+        Assert.Equal(Enumerable.Range(1, 20).Select(i => (long)i), s.Schedules("sess").Select(x => x.RuntimeId).Order());
     }
 }

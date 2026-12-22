@@ -89,23 +89,35 @@ public sealed partial class InboxStoreTests
     }
 
     [Fact]
-    public void The_session_ceiling_counts_progress_and_retained_progress_evidence_and_cancels_carry_no_body()
+    // §4: the session's 2 MiB holds live work only. Acknowledged answers leave it without using up its protected reserve: after many
+    // sequential questions, ordinary work still cannot take the two maximum answers' room, and questions keep cycling on a full session.
+    public void The_session_ceiling_counts_live_work_and_protects_answers_after_acked_ones_and_cancels_carry_no_body()
     {
         using var s = Open();
         var seq = 1L;
         Assert.Equal(["cancel-body", "ok"], new[] { R(s, E(seq, "x", Verb.CancelTurn)), R(s, E(seq++, "", Verb.CancelTurn)) });
-        while (R(s, E(seq, Big(256))) == "ok") { seq++; }
-        var (cycles, refused) = (0, "ok");
-        for (; cycles < 100; cycles++, seq++)
+        for (var i = 0; i < 12; i++, seq++)
         {
-            var answer = E(seq, Big(200), Verb.Answer);
-            if ((refused = R(s, answer)) != "ok") { break; }
+            var answer = E(seq, Big(256), Verb.Answer);
+            Assert.Equal("ok", R(s, answer));
             Settle(s, answer);
         }
-        Assert.Equal("backpressure: session", refused);
-        Assert.InRange(cycles, 2, 99);
+        while (R(s, E(seq, Big(256))) == "ok") { seq++; }
+        while (R(s, E(seq, "x")) == "ok") { seq++; }
+        Assert.Equal("backpressure: session", R(s, E(seq, "x")));
+        var (first, second) = (E(seq, Big(256), Verb.Answer), E(seq + 1, Big(256), Verb.Answer));
+        Assert.Equal(["ok", "ok", "backpressure: protected"], new[] { R(s, first), R(s, second), R(s, E(seq + 2, Big(256), Verb.Answer)) });
+        Settle(s, first);
+        Settle(s, second);
+        seq += 2;
+        for (var i = 0; i < 12; i++, seq++)
+        {
+            var answer = E(seq, Big(256), Verb.Answer);
+            Assert.Equal("ok", R(s, answer));
+            Settle(s, answer);
+        }
+        Assert.Equal("backpressure: session", R(s, E(seq, "x")));
     }
-
     [Fact]
     public void Settled_ordinary_mail_no_one_acks_never_wedges_its_session_but_live_mail_still_backpressures()
     {
@@ -122,6 +134,28 @@ public sealed partial class InboxStoreTests
         for (; (refused = R(s, E(seq))) == "ok"; seq++) { live++; }
         Assert.Equal("backpressure: session", refused);
         Assert.InRange(live, 2, 99);
+    }
+
+    [Fact]
+    // A steer settled at its turn's end stays provider-admitted (never claimed ingested) but is final: its body goes, it leaves the session's
+    // quota, it can be acknowledged and collected, so a session steered many times never refuses ordinary mail.
+    public void Settled_steers_release_their_body_and_quota_and_can_be_acknowledged_and_collected()
+    {
+        using var s = Open();
+        var steered = new List<Envelope>();
+        for (var seq = 1L; seq <= 100; seq++)
+        {
+            var e = E(seq);
+            steered.Add(e);
+            Assert.Equal("ok", R(s, e));
+            Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+            Assert.Null(s.Transition(e.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted, false, AgentBridge.Inbox.Host.InboxHost.SteerSettled)));
+            Assert.Null(s.Load(e.Fields.OperationId));
+        }
+        Assert.Equal("illegal-transition", s.Transition(steered[0].Fields.OperationId, 3, new Receipt(S.ProviderAdmitted).Move(S.Processed)));
+        Assert.Equal(100, s.AckSettled("ls", Verb.Append));
+        now += InboxStore.Retention;
+        Assert.Equal(100, s.Collect());
     }
 
     [Fact]
@@ -340,7 +374,7 @@ public sealed partial class InboxStoreTests
         } // the last connection closing checkpoints and removes the WAL
         Assert.False(File.Exists(file + "-wal") && new FileInfo(file + "-wal").Length > 0);
         using var migrated = Open(limits: loose);
-        Assert.Equal(((object)7L, InboxStore.MigrationBatch * InboxStore.MetaPerOp), (migrated.Pragma("user_version"), migrated.Usage().Metadata));
+        Assert.Equal(((object)6L, InboxStore.MigrationBatch * InboxStore.MetaPerOp), (migrated.Pragma("user_version"), migrated.Usage().Metadata));
         Assert.InRange(new FileInfo(file + "-wal").Length, 1, InboxStore.MaintenanceWal);
     }
 

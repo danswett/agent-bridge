@@ -16,17 +16,25 @@ public sealed record ScheduleNotice(string Session, Guid Epoch, long RuntimeId, 
 // its row to the new incarnation instead of adding a second row, and one the user makes meanwhile with another shape is a row of its own.
 public sealed class KeeperSchedules
 {
-    sealed record Rearm(string Session, Guid Epoch, DateTimeOffset Now, Func<string, string?> Arm, TaskCompletionSource Done);
+    sealed record Rearm(string Session, Guid Epoch, DateTimeOffset Now, Func<Func<string>, string?> Arm, TaskCompletionSource Done);
     sealed record Pending(string Session, TaskCompletionSource<bool> Done);
     readonly Channel<object> pending = Channel.CreateUnbounded<object>(new() { SingleReader = true });
     readonly Dictionary<(string Session, string Prompt, long Shape), Queue<Guid>> expected = []; // the loop's own
+    readonly HashSet<(Guid Row, Guid Epoch)> planned = []; // #8305: rows already armed for an incarnation, so a reconnect skips them
+    readonly TaskCompletionSource drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly CancellationTokenSource abort = new();
+    int started;
     int reloading;
 
+    // After CompleteAsync a notice is dropped: the runtime that raised it has already stopped.
     public void Post(ScheduleNotice notice) => pending.Writer.TryWrite(notice);
 
+    // #9337 (r5013162786): when a one-off's time left is measured, at dispatch.
+    public Func<DateTimeOffset> Clock { get; set; } = () => DateTimeOffset.UtcNow;
+
     // Re-arms the session's schedules from another incarnation: arm queues one keeper prompt ahead of any held mail (null, or why it could
-    // not). Completes once every prompt is queued (not written), or when the loop ends.
-    public Task RearmAsync(string session, Guid epoch, DateTimeOffset now, Func<string, string?> arm)
+    // not), its text made when it is sent. Completes once every prompt is queued (not written), or when the loop ends.
+    public Task RearmAsync(string session, Guid epoch, DateTimeOffset now, Func<Func<string>, string?> arm)
     {
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!pending.Writer.TryWrite(new Rearm(session, epoch, now, arm, done))) { done.TrySetResult(); }
@@ -36,7 +44,7 @@ public sealed class KeeperSchedules
     // N1d (§11.3): a cancel (InboxStore.CancelSchedule) leaves the session marked for a reload. This reloads it once no turn runs (reload is
     // null while one does, so a cancel waits for the turn) and re-arms the ledger's rest in the reloaded runtime, which clears the mark. One
     // at a time; false when nothing was pending.
-    public async Task<bool> ReloadIfPendingAsync(string session, Func<CancellationToken, Task<Guid?>> reload, Func<string, string?> arm,
+    public async Task<bool> ReloadIfPendingAsync(string session, Func<CancellationToken, Task<Guid?>> reload, Func<Func<string>, string?> arm,
         Func<DateTimeOffset> now, TimeSpan poll, CancellationToken ct)
     {
         if (Interlocked.Exchange(ref reloading, 1) == 1) { return false; }
@@ -52,18 +60,37 @@ public sealed class KeeperSchedules
         finally { Volatile.Write(ref reloading, 0); }
     }
 
+    // #8303 GUsFm/HH_9i: an orderly stop. No more notices are taken, and every one already posted is written before this returns. Only a
+    // write still blocked after `within` is abandoned (said in the log by the caller), so an exceptional shutdown is never held for good.
+    public async Task<bool> CompleteAsync(TimeSpan within)
+    {
+        pending.Writer.TryComplete();
+        if (Volatile.Read(ref started) == 0) { return true; }
+        try { await drained.Task.WaitAsync(within); return true; }
+        catch (TimeoutException)
+        {
+            abort.Cancel();
+            return false;
+        }
+    }
+
     public static string? Apply(InboxStore store, ScheduleNotice n) => n.Fired ? store.ScheduleFired(n.Session, n.Epoch, n.RuntimeId, n.At)
         : store.RecordSchedule(n.Session, n.Epoch, n.RuntimeId, n.Prompt ?? "", n.IntervalMs, n.Recurring, n.At);
 
     string? Correlated(InboxStore store, ScheduleNotice n)
     {
-        if (!n.Fired && n.Prompt is { } prompt && expected.TryGetValue((n.Session, prompt, Shape(n.IntervalMs, n.Recurring)), out var rows))
-        {
-            var row = rows.Dequeue();
-            if (rows.Count == 0) { expected.Remove((n.Session, prompt, Shape(n.IntervalMs, n.Recurring))); }
-            if (store.Rearmed(row, n.Epoch, n.RuntimeId)) { return null; }
-        }
-        return Apply(store, n);
+        var key = (n.Session, n.Prompt ?? "", Shape(n.IntervalMs, n.Recurring));
+        // #9337: a repeated notice (already a row in this incarnation) takes no expectation; Apply says it is a duplicate. The expectation is
+        // consumed only once the store has answered, so a failed write leaves it for the same incarnation's reconnect, and a row deleted
+        // meanwhile (its ownership ended) is not made again.
+        if (n.Fired || n.Prompt is null || !expected.TryGetValue(key, out var rows)
+            || store.Schedules(n.Session).Any(s => s.Epoch == n.Epoch && s.RuntimeId == n.RuntimeId)) { return Apply(store, n); }
+        var row = rows.Peek();
+        store.Rearmed(row, n.Epoch, n.RuntimeId);
+        rows.Dequeue();
+        planned.Remove((row, n.Epoch));
+        if (rows.Count == 0) { expected.Remove(key); }
+        return null;
     }
 
     // The steps, in order, for each schedule not made in this incarnation. An overdue one gets one catch-up prompt, after its row is stamped
@@ -76,20 +103,22 @@ public sealed class KeeperSchedules
         var mark = store.ReloadMark(r.Session);
         foreach (var s in store.Schedules(r.Session))
         {
-            if (s.Epoch == r.Epoch) { continue; }
-            var due = s.IntervalMs is { } every ? (s.LastFiredAt ?? s.CreatedAt).AddMilliseconds(every) : (DateTimeOffset?)null;
+            if (s.Epoch == r.Epoch || planned.Contains((s.Id, r.Epoch))) { continue; }
+            var due = s.IntervalMs is { } every ? Later(s.LastFiredAt ?? s.CreatedAt, every) : (DateTimeOffset?)null;
             var overdue = due <= r.Now;
             if (overdue && !(s.Recurring ? store.ScheduleStamped(s.Id, r.Now) : store.DeleteSchedule(s.Id))) { continue; }
-            if (overdue && !Arm(r, s.Prompt, log)) { return; }
+            if (overdue && !Arm(r, () => s.Prompt, log)) { return; }
             if (overdue && !s.Recurring) { continue; }
-            var text = s.SelfPaced ? $"/every {s.Prompt}" : s.Recurring ? $"/every {Span(s.IntervalMs!.Value)} {s.Prompt}"
-                : $"/after {Span((long)(due!.Value - r.Now).TotalMilliseconds)} {s.Prompt}";
-            if (!Arm(r, text, log)) { return; }
+            // A one-off's time left is measured when its prompt is sent, after any catch-up ahead of it; once past, it goes in a minute.
+            var text = s.SelfPaced ? $"/every {s.Prompt}" : s.Recurring ? $"/every {Span(s.IntervalMs!.Value)} {s.Prompt}" : null;
+            var left = due.GetValueOrDefault();
+            if (!Arm(r, text is null ? () => $"/after {Span(Math.Max(0, (long)(left - Clock()).TotalMilliseconds))} {s.Prompt}" : () => text, log)) { return; }
             // Expected only once armed, so a refused one leaves nothing behind; its created notice still cannot come first, as notices are
             // handled on this same loop after Plan returns.
             var key = (r.Session, s.Prompt, Shape(s.SelfPaced ? null : Minutes(s.IntervalMs!.Value) * 60_000, s.Recurring));
             if (!expected.TryGetValue(key, out var rows)) { expected[key] = rows = new(); }
             rows.Enqueue(s.Id);
+            planned.Add((s.Id, r.Epoch));
         }
         if (mark is not null) { store.Reloaded(r.Session, mark); }
     }
@@ -98,9 +127,13 @@ public sealed class KeeperSchedules
     // interval is the time it had left).
     static long Shape(long? intervalMs, bool recurring) => intervalMs is not { } every ? 0 : recurring ? every : -1;
 
-    static long Minutes(long ms) => Math.Max(1, (ms + 59_999) / 60_000);
+    // Rounded up without overflowing near long.MaxValue (#8305).
+    static long Minutes(long ms) => Math.Max(1, ms / 60_000 + (ms % 60_000 == 0 ? 0 : 1));
 
-    static bool Arm(Rearm r, string text, Action<string> log)
+    static DateTimeOffset Later(DateTimeOffset from, long ms) =>
+        ms >= (DateTimeOffset.MaxValue - from).TotalMilliseconds ? DateTimeOffset.MaxValue : from.AddMilliseconds(ms);
+
+    static bool Arm(Rearm r, Func<string> text, Action<string> log)
     {
         if (r.Arm(text) is not { } refused) { return true; }
         log($"keeper: schedules were not re-armed ({refused})");
@@ -116,10 +149,12 @@ public sealed class KeeperSchedules
 
     public async Task RunAsync(Func<InboxStore> open, Action<string> log, CancellationToken ct)
     {
+        Interlocked.Exchange(ref started, 1);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, abort.Token);
         InboxStore? store = null;
         try
         {
-            await foreach (var item in pending.Reader.ReadAllAsync(ct))
+            await foreach (var item in pending.Reader.ReadAllAsync(stop.Token))
             {
                 if (item is Rearm r)
                 {
@@ -158,12 +193,13 @@ public sealed class KeeperSchedules
                 if (refused is not null) { log($"keeper: schedule #{n.RuntimeId} was not {(n.Fired ? "marked fired" : "recorded")} ({refused})"); }
             }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         finally
         {
             store?.Dispose();
             pending.Writer.TryComplete();
             while (pending.Reader.TryRead(out var left)) { if (left is Rearm r) { r.Done.TrySetResult(); } else if (left is Pending p) { p.Done.TrySetResult(false); } }
+            drained.TrySetResult();
         }
     }
 }
