@@ -147,6 +147,8 @@ public static class KeeperServe
                     "unknown" => "acp-prompt-unknown: no readable answer (malformed, or the transport closed)",
                     "fault:prompt-failed" => "acp-prompt-failed: prompts keep failing",
                     "fault:prompt-stalled" => "acp-prompt-stalled: a prompt has shown no progress",
+                    "fault:turn-silent" => "acp-turn-silent: the turn has shown no runtime activity",
+                    "turn-heard" => "acp-turn-heard: the turn shows runtime activity again",
                     "recovered" => "acp-recovered",
                     _ => null,
                 };

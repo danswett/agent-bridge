@@ -43,7 +43,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     {
         // A null turn and since may be written or left out (the writer may omit nulls); nothing else is taken. Other fields, which a newer keeper
         // may add, are ignored, not refused (#8600), so this host still takes a newer keeper's turn.
-        JsonElement t = default, s = default, e = default;
+        JsonElement t = default, s = default, e = default, f = default;
         Guid epoch = default;
         if (data.ValueKind != JsonValueKind.Object
             || !data.TryGetProperty("request", out var r) || r.ValueKind != JsonValueKind.String || !Guid.TryParseExact(r.GetString(), "D", out var request)
@@ -55,9 +55,11 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
             || t.ValueKind == JsonValueKind.String && t.GetString() is { Length: 0 or > 64 }
             || s.ValueKind == JsonValueKind.String && !DateTimeOffset.TryParseExact(s.GetString(), "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
             || data.TryGetProperty("epoch", out e) && e.ValueKind is not JsonValueKind.Null
-                && (e.ValueKind != JsonValueKind.String || !Guid.TryParseExact(e.GetString(), "D", out epoch) || epoch == Guid.Empty))
+                && (e.ValueKind != JsonValueKind.String || !Guid.TryParseExact(e.GetString(), "D", out epoch) || epoch == Guid.Empty)
+            || data.TryGetProperty("fault", out f) && f.ValueKind is not JsonValueKind.Null
+                && (f.ValueKind != JsonValueKind.String || f.GetString() is not { Length: > 0 and <= 64 } token || !token.All(ch => ch is (>= 'a' and <= 'z') or '-') || t.ValueKind != JsonValueKind.String))
         {
-            return Refused("bad-argument", "keeper.turn needs a request, a turn and its start (both null or absent between turns), held and urgent counts, and an optional runtime epoch");
+            return Refused("bad-argument", "keeper.turn needs a request, a turn and its start (both null or absent between turns), held and urgent counts, and an optional runtime epoch and turn fault (a lower-case token)");
         }
         if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
         { return Refused("not-registered", "no keeper is registered for that request on this connection"); }
@@ -67,7 +69,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
             if (turns.TryRemove(request, out var ended)) { Log($"[keeper-turn] launch {request:D} turn {ended.Turn.Turn} ended"); }
             return new { result = "reported" };
         }
-        var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent, epoch == Guid.Empty ? null : epoch);
+        var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent, epoch == Guid.Empty ? null : epoch,
+            f.ValueKind == JsonValueKind.String ? f.GetString() : null);
         turns[request] = (turn, now);
         if (was.Turn?.Turn != id)
         {
@@ -75,6 +78,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
             Log($"[keeper-turn] launch {request:D} turn {id} opened {turn.Since.UtcDateTime:HH:mm:ss}Z, {held} held ({urgent} urgent)");
         }
         else if (was.Turn.Held != held || was.Turn.Urgent != urgent) { Log($"[keeper-turn] launch {request:D} turn {id}: {held} held ({urgent} urgent)"); }
+        if (turn.Fault != (was.Turn?.Turn == id ? was.Turn.Fault : null))
+        { Log($"[keeper-turn] launch {request:D} turn {id}: " + (turn.Fault is { } fault ? $"fault {fault}" : "recovered")); }
         return new { result = "reported" };
     }
 
