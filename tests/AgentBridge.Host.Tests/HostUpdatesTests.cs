@@ -1,4 +1,4 @@
-using System.Net;
+﻿using System.Net;
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Updates;
@@ -367,6 +367,9 @@ public sealed class HostUpdatesTests : IDisposable
         var packages = Path.Combine(root, "packages");
         File.WriteAllText(Path.Combine(root, "slot-activation.json"), """{"On":true,"ChangedAt":"2026-12-13T16:00:00+00:00"}""");
         var sha256 = Feed();
+        // A slot's package another install cached under Velopack's own extension: its download's sweep would delete it.
+        var cached = Path.Combine(packages, "AgentBridgeApp-0.2.0-full.nupkg");
+        File.WriteAllText(cached, "slot");
         var stopped = false;
         var updates = new VelopackHostUpdates(root, "work", () => stopped = true, _ => { },
             new TestVelopackLocator("AgentBridgeApp", "0.2.0", packages, null, root, null, "win"), runSwitch: Answer(0),
@@ -379,7 +382,42 @@ public sealed class HostUpdatesTests : IDisposable
         var (ran, arguments) = Assert.Single(switches);
         Assert.Equal((image, Path.Combine(packages, "AgentBridgeApp-0.3.0-full.nupkg"), sha256.ToLowerInvariant()), (ran, arguments[4], arguments[8]));
         Assert.True(File.Exists(arguments[4]));
+        Assert.Equal("slot", File.ReadAllText(cached));
         Assert.False(stopped);
+    }
+
+    // A switch past its 3 minutes is reported failed but left to finish (it may be committing): until it ends, no other
+    // install starts beside it, since it may yet publish.
+    [Fact]
+    public async Task A_switch_past_its_budget_blocks_another_install_until_it_ends()
+    {
+        Launcher();
+        var packages = Path.Combine(root, "packages");
+        var bytes = "package"u8.ToArray();
+        var feed = Directory.CreateDirectory(Path.Combine(root, "feed")).FullName;
+        File.WriteAllBytes(Path.Combine(feed, "AgentBridgeApp-0.3.0-full.nupkg"), bytes);
+        File.WriteAllText(Path.Combine(feed, "releases.win.json"),
+            $$"""{"Assets":[{"PackageId":"AgentBridgeApp","Version":"0.3.0","Type":"Full","FileName":"AgentBridgeApp-0.3.0-full.nupkg","SHA1":"{{Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(bytes))}}","SHA256":"{{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))}}","Size":{{bytes.Length}}}]}""");
+        Directory.CreateDirectory(Path.Combine(root, "app"));
+        File.WriteAllText(Path.Combine(root, "app", "feed.txt"), feed);
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider();
+        var running = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var runs = 0;
+        var updates = new VelopackHostUpdates(root, "work", () => { }, _ => { },
+            new TestVelopackLocator("AgentBridgeApp", "0.2.0", packages, null, root, null, "win"), runSwitch: (_, _) => { runs++; return running.Task; },
+            image: Path.Combine(root, "slots", "0.2.0-" + new string('b', 64), "agent-bridge-host.exe"), time: time);
+        var release = (await updates.CheckAsync(CancellationToken.None))!;
+        await updates.DownloadAsync(release, _ => { }, CancellationToken.None);
+
+        var first = updates.ApplyAndRestartAsync(release);
+        time.Advance(TimeSpan.FromMinutes(3));
+        Assert.Contains("did not finish in 3 minutes", (await Assert.ThrowsAsync<InvalidOperationException>(() => first)).Message);
+        Assert.Contains("still running", (await Assert.ThrowsAsync<InvalidOperationException>(() => updates.ApplyAndRestartAsync(release))).Message);
+        Assert.Equal(1, runs);
+
+        running.SetResult(0);
+        await updates.ApplyAndRestartAsync(release);
+        Assert.Equal(2, runs);
     }
 
     // Slot activation off: legacy current goes on to the in-place install (C5 decides it); a slot cannot.

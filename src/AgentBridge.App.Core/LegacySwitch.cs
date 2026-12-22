@@ -50,6 +50,14 @@ public sealed class LegacySwitch(string profileFolder, TimeProvider time, Action
     // root alias started while the lock is held. Its marker gone (already started, or a person's Start) or replaced (a
     // person's Stop) starts nothing, so it is never started twice. Also what a relaunched observer finishes (U5) when the
     // old pair left but its observer ended before this step.
+    // Whether this switch's own stop marker still stands (its start not yet finished).
+    public bool Stands(long generation)
+    {
+        try { return File.ReadAllText(Marker) == MarkerText(generation); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return true; } // there, not readable yet
+    }
+
     public bool FinishStart(long generation, Action startRootAlias, DateTimeOffset deadline, CancellationToken ct = default)
     {
         using var held = HostLauncherContract.LockStopMarker(profileFolder, LockWait);

@@ -196,17 +196,21 @@ internal static class ObserverMode
         { Log = log, RollbackAnswers = ObserverRecovery.PipeAnswers(profileFolder, TimeSpan.FromSeconds(3)) };
         try
         {
-            new UpdateObserverLoop(root, profileFolder, TimeProvider.System, log) { Self = self, Halt = release => HaltOf(profileFolder, release),
-                // No effect is fenced on the old host yet (effect fencing is its own slice), so it has nothing to restore
-                // for an abort: acknowledged. Once fencing lands, this is the old host's own acknowledgment.
-                AbortAcknowledged = _ => true,
-                Trigger = trigger => AdmissionGates.Window(trigger, SettingsOf(profileFolder, profile), DateTimeOffset.UtcNow) }
+            Loop(root, profileFolder, self, log)
                 .RunAsync(adapters?.Invoke() ?? new(hosts.For, WriterIntent.Alive, recovery.Actions, install.LauncherPassesSwitch, WriterIntent.Alive), ct)
                 .GetAwaiter().GetResult();
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         return 0;
     }
+
+    // The observer's loop as this machine runs it.
+    internal static UpdateObserverLoop Loop(string root, string profileFolder, UpdateObserver.Identity self, Action<string> log) =>
+        new(root, profileFolder, TimeProvider.System, log) { Self = self, Halt = release => HaltOf(profileFolder, release),
+            // No effect is fenced on the old host yet (effect fencing is its own slice), so it has nothing to restore
+            // for an abort: acknowledged. Once fencing lands, this is the old host's own acknowledgment.
+            AbortAcknowledged = _ => true,
+            Trigger = (trigger, requester) => AdmissionGates.Window(trigger, SettingsOf(profileFolder, requester), TimeProvider.System) };
 
     // The halt gate on the policy as this machine's hosts last renewed it: the shared release-discovery file beside the
     // profiles (the host's own ReleaseDiscovery folder), read with no request.
