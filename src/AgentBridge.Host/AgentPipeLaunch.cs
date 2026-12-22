@@ -75,7 +75,7 @@ public sealed class AgentPipeLaunch
     string? Still(AgentCredential caller, LaunchRequest r)
     {
         if (!credentials.IsLive(caller)) { return "the credential is no longer live"; }
-        var (policy, problem) = HostSettings.CurrentAgents(folder);
+        var (policy, problem) = HostSettings.CurrentLaunchAgents(folder);
         var grant = problem is null && policy.Enabled ? policy.InboundLocal.Launch : null;
         if (grant is null || !grant.Agents.Contains(r.Agent ?? "", StringComparer.Ordinal) || !grant.Workspaces.Contains("approved", StringComparer.Ordinal)
             && !grant.Workspaces.Contains(r.Workspace ?? "", StringComparer.Ordinal))
@@ -102,7 +102,7 @@ public sealed class AgentPipeLaunch
     internal string AuditRemoteRefusal(string device, FleetLaunchInput input, string reason)
     {
         try { LocalApi.AuditRefusal(AgentProtocol.Principal(device, "unmatched"), [], LaunchProtocol.Launch, JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
-        catch (InvalidOperationException) { return "audit-unavailable"; }
+        catch (InvalidOperationException) { Log?.Invoke($"fleet launch {input.Request.ToString("N")[..8]}: refused {reason}; its refusal audit row was not written"); }
         return reason;
     }
     async Task<FleetLaunchReceipt> GrantedAsync(LaunchCaller caller, JsonElement data,
@@ -124,10 +124,11 @@ public sealed class AgentPipeLaunch
         {
             if (context?.Starting == true) { return fleetGrants!.Finish(context, new(LaunchOutcome.Unconfirmed)); }
             var reason = e is FleetLaunchDenied ? e.Message : e is JsonException ? "bad-argument" : "policy";
-            if (reason == "policy") { Write(Log, $"fleet launch refused: request={input?.Request.ToString("D") ?? "none"} principal={Clean(caller.Principal)} reason={reason} cause={Cause(e)}"); }
+            if (reason is "policy" or "account" or "settings") { Write(Log, $"fleet launch refused: request={input?.Request.ToString("D") ?? "none"} principal={Clean(caller.Principal)} reason={reason} cause={Cause(e)}"); }
             if (e is not FleetLaunchDenied && reason == "policy") { Write(Log, $"fleet launch {input?.Request.ToString("N")[..8] ?? "(unread)"}: refused policy ({e.Message})"); }
             try { LocalApi.AuditRefusal(caller.Principal, caller.Chain, LaunchProtocol.Launch, data, audit, reason, refusals); }
-            catch (InvalidOperationException) { reason = "audit-unavailable"; }
+            // Owner (Dec 14): nothing launches either way, so an unwritten refusal row is logged and the refusal keeps its own reason.
+            catch (InvalidOperationException) { Log?.Invoke($"fleet launch {input?.Request.ToString("N")[..8] ?? "(unread)"}: refused {reason}; its refusal audit row was not written"); }
             return context?.Admitted == true ? fleetGrants!.Finish(context, new(LaunchOutcome.Refused, reason))
                 : FleetGrantLaunch.Receipt(context, new(LaunchOutcome.Refused), input, reason);
         }
@@ -184,10 +185,11 @@ public sealed class AgentPipeLaunch
         if (request is null || !Guid.TryParseExact(request.Request, "D", out var asked))
         { throw Refusal("a launch needs its own request id, a UUID"); }
         // The seat role never travels in this request's JSON; a fleet launch restores it from its own trusted, parsed input.
-        request = request with { Request = asked.ToString("D"), SeatRole = fleet?.Request?.SeatRole, SeatClass = fleet?.Request?.SeatClass };
+        request = request with { Request = asked.ToString("D"), SeatRole = fleet?.Request?.SeatRole, SeatClass = fleet?.Request?.SeatClass, Replaces = fleet?.Request?.Replaces };
         var (settings, settingsProblem) = HostSettings.Load(folder);
-        var (policy, policyProblem) = HostSettings.CurrentAgents(folder);
-        if (settingsProblem is not null || policyProblem is not null) { throw Refusal("the launch settings cannot be read safely"); }
+        var (policy, policyProblem) = HostSettings.CurrentLaunchAgents(folder);
+        if (settingsProblem is not null || policyProblem is not null)
+        { throw fleet is null ? Refusal("the launch settings cannot be read safely") : new FleetLaunchDenied("settings", "the launch settings cannot be read safely"); }
         if (AgentLaunchRequestCheck.Check(data, request.Agent is { } named ? settings.Launch.Agent(named).ExtraArgs : [], fleet is not null) is { } invalid)
         { throw Refusal(invalid); }
         var ungranted = fleet?.Ungranted == true;
@@ -201,8 +203,10 @@ public sealed class AgentPipeLaunch
         if (!ungranted && caller.Credential is { } local && callers.Check(local, principal, request.Request, request.Workspace, approved) is { Allowed: false } denied)
         { throw new InvalidOperationException($"refused: {denied.Reason}"); }
         // A resume reopens in the session's own folder, which the launch service holds to an approved workspace.
-        if (ungranted && request.Agent is not null && request.Resume is null && !approved.Contains(request.Workspace, StringComparer.Ordinal))
-        { throw new FleetLaunchDenied("workspace"); }
+        // Workspace approval is Phase 2 (#9067, owner u74 C1): a listed label or an existing folder by full path launches; only an unknown name refuses.
+        if (ungranted && request.Agent is not null && request.Resume is null && !approved.Contains(request.Workspace, StringComparer.Ordinal)
+            && !Folders.IsExistingPath(request.Workspace))
+        { throw new FleetLaunchDenied(LaunchService.WorkspaceUnknownCode); }
         if (ungranted ? request.Agent is null
             : grant is null || request.Agent is null || !grant.Agents.Contains(request.Agent, StringComparer.Ordinal))
         {
@@ -366,7 +370,7 @@ public sealed class AgentPipeLaunch
 
     // A launch service refusal's fixed code, kept on the request's record so a repeat of it is told the same code.
     static readonly string[] KeptCodes = [LaunchService.StartFailedCode, LaunchService.CredentialCode, LaunchService.KillSwitchCode,
-        LaunchService.WorkspaceCode, LaunchService.BadArgumentCode];
+        LaunchService.WorkspaceCode, LaunchService.WorkspaceUnknownCode, LaunchService.BadArgumentCode];
     // #7799: an unfinished record this host is still queueing, starting or following is said to be starting, so a caller follows it
     // by its id instead of launching again under a new one. One left launching by a restart reads failed ("restarted") on load.
     LaunchResult Told(LaunchRequestRecord r, Guid id)
