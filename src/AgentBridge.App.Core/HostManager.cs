@@ -330,7 +330,8 @@ public sealed partial class HostManager
             command = Path.GetFullPath(value.Trim().Trim('"'));
             root = Path.GetFullPath(SlotEntry.RootForPayload(layout.AppFolder) ?? layout.AppFolder);
         }
-        catch (Exception e) when (e is System.Xml.XmlException or ArgumentException or NotSupportedException or IOException or UnauthorizedAccessException) { return null; }
+        // Task Scheduler's own read can fail too (a COM or Win32 error): that is unreadable, not fatal.
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return null; }
         return command.StartsWith(Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     }
 

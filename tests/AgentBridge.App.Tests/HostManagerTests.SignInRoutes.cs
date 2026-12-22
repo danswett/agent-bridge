@@ -209,4 +209,19 @@ public sealed partial class HostManagerTests
         Assert.True(tasks.Registered.ContainsKey(For("other").TaskName));
         Assert.False(tasks.Registered.ContainsKey(For("disabled").TaskName));
     }
+
+    [Fact]
+    public void Uninstall_still_removes_its_own_profiles_logon_task_when_task_scheduler_fails_to_read_it()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (m, For) = FourProfiles(Path.Combine(app, "install"));
+        tasks.XmlFails.Add(m.TaskName);
+        tasks.XmlFails.Add(For("other").TaskName);
+
+        Assert.Equal(2, m.RemoveSignInForThisInstall());
+
+        Assert.False(tasks.Registered.ContainsKey(m.TaskName));
+        Assert.True(tasks.Registered.ContainsKey(For("other").TaskName));
+        Assert.False(tasks.Registered.ContainsKey(For("disabled").TaskName));
+    }
 }
