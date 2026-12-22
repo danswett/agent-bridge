@@ -21,7 +21,8 @@ public sealed class SessionQueueTests
         Assert.Equal(1, calls);
         Assert.True(queue.ShowBadge);
         Assert.Equal("3", queue.Badge);
-        Assert.Contains("omitted", queue.Note);
+        Assert.Equal("3 waiting to be typed. Some entries were omitted.", queue.Note);
+        Assert.Equal("3 waiting to be typed", queue.BadgeLabel);
         var row = Assert.Single(queue.Messages);
         Assert.Equal("Agent on node", row.Sender);
         Assert.Contains("urgent", row.Metadata);

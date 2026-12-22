@@ -437,11 +437,15 @@ turn was the latest, with the same `from`.
 A delegate is reported **once per run within a turn**, as the live list counts runs: a message to
 it (Copilot's stamped `user.message`, Codex's `send_input`, `resume_agent`, `send_message` or
 `followup_task`) starts another run. Claude says a run's end only by its notice, so a turn reports
-one notice for each run it can hold: one for a run that began before it, one for the run its own
-start began, and one more for each `SendMessage` to the delegate, even while a run is going or its
-notice is still to come (a message can wake it after one run stopped and before that run's notice
-is delivered, and the next notice then ends the run it started). Further notices are not reported:
-Claude fires a run's notice again, sometimes hours later, and live takes it once. A run's end
+each different notice once (its `<usage>` aside, since Claude fires a run's notice again,
+sometimes hours later, and live takes it once), and for a delegate whose start is in the turn no
+more than one for each run the turn can hold: one for the run its start began, and one more for
+each `SendMessage` to the delegate, even while a run is going or its notice is still to come (a
+message can wake it after one run stopped and before that run's notice is delivered, and the next
+notice then ends the run it started). A turn cannot see how many runs began before it (a message
+in an earlier turn can leave two notices to land in this one), so for a delegate started earlier
+it drops only repeated notices (#830). A notice fired again in a later turn is reported again
+there: a turn cannot tell it from one in an earlier turn, so here history does not match live. A run's end
 said by the run itself (a completion, a failure, a Codex wait) and then by a notice in the same turn is one report: the
 notice is spent on that run, never on one a message has started since. Each turn decides its
 reports from its own records alone, so **a turn reads the same whatever page it is on**: a run's end

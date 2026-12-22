@@ -32,7 +32,8 @@ validation rings... with app releases separated out. We release updates too fast
 
 Each ring is a separate stage with one job: R0 fast feedback, each later ring a confidence level gating one promotion,
 never a merge. R0 is README §2's ring 1; R1 and R2 split its ring 2; R3 and R4 are its rings 3 and 4. Draft PRs keep
-the ring-0 fast ring (`quality/README.md:227-243`).
+the ring-0 fast ring (`quality/README.md:227-243`). With `AB_CI_TEST_AFTER_REVIEW` on, a ready PR keeps the fast ring
+too, until both review receipts are on its head; `ci-after-review.yml` then re-runs CI in full.
 
 | Ring | Job | Runs | Target | Its green makes a commit |
 |---|---|---|---|---|
@@ -370,7 +371,12 @@ timing for now, not its design. With the variable unset, nothing changes.
   takes the first commit whose x64 R0 and R1 are green, stopping at the latest release, at a commit more than 8 hours
   older than the head, or at a revert (a commit before a revert is never released). The candidate must follow the latest
   release (compare `ahead`), no release run is going and no train for it got past the guard (a refused one may go again
-  after an hour); it wakes on its schedule and when CI or Full finishes on main. A train behind the head names the
+  after an hour); it wakes on its schedule and when CI or Full finishes on main. Main's pushed `full.yml` runs stand down
+  for a newer head, so a busy main gives no commit both rings (no train ran Dec 19-21, #9170): with no candidate, it
+  creates `train/<sha>` at the newest commit with R0 green and no R1 verdict and dispatches `full.yml` there (no job waits
+  on it; that run finishing wakes `publish-pending`), counts that run as the commit's R1 (so does the plan guard), and
+  deletes the ref once its FULL failed, its train ran or the walk passed it; a commit with a train ref or R1 run is never
+  started twice. A train behind the head names the
   commit in the train-only `commit` input (a full commit id). The workflow and its guards still run from main's head
   and read the halts there; the code, scripts and actions are checked out at the commit. The plan guard requires the
   head to be ahead of the commit and the commit ahead of the latest release; at publish, under the lock, the commit must
