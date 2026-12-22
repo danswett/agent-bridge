@@ -86,9 +86,10 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
             GiveBackThenRelease(giveBack);
             throw;
         }
-        // Outside the try (#8979 review): a give-back that throws here must not give back and let go a second time.
-        log("the host was not stopped: a delivery or typing is still in progress");
-        GiveBackThenRelease(giveBack);
+        // Outside the try (#8979 review): a give-back that throws here must not give back and let go a second time;
+        // in a finally, so a log that throws still gives back and lets go.
+        try { log("the host was not stopped: a delivery or typing is still in progress"); }
+        finally { GiveBackThenRelease(giveBack); }
         return null;
     }
 

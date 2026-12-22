@@ -373,6 +373,23 @@ public sealed class SettledRestartTests
         Assert.NotNull(after);
     }
 
+    // #8979 review: a refusal whose log throws still gives the holds back and lets the stop go, so later stops are not blocked.
+    [Fact]
+    public async Task An_update_refused_the_fence_whose_log_throws_still_gives_back_and_lets_go()
+    {
+        var gate = new DeliveryGate();
+        var stops = new PlannedStops(gate, Bound, line => { if (line.Contains("not stopped")) { throw new IOException(); } }) { UpdateFence = TimeSpan.FromMilliseconds(50) };
+        var givenBack = 0;
+        Task<IDisposable> Holds(CancellationToken _) => Task.FromResult<IDisposable>(new Released(() => givenBack++));
+
+        using (gate.TryEnterDelivery())
+        {
+            await Assert.ThrowsAsync<IOException>(() => stops.PrepareUpdateStopAsync(Holds, null));
+        }
+        Assert.Equal(1, givenBack);
+        using var after = await stops.PrepareStopAsync();
+        Assert.NotNull(after);
+    }
     [Fact]
     public async Task Without_a_usage_monitor_a_restart_hands_over_then_stops_unless_already_stopping()
     {
