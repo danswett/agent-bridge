@@ -737,6 +737,12 @@ export class SessionCard {
       const at = (n) => n.getBoundingClientRect().top - view + sc.scrollTop;
       const read = follow ? null : [...this.turns.element.children].find((n) => n.getClientRects().length && n.getBoundingClientRect().bottom > view);
       const from = read ? at(read) : 0;
+      // An open question below what is read moves when what changes is between them (#8904).
+      const asked = () => {
+        const q = this.#guarded?.isConnected ? this.#guarded.getBoundingClientRect() : null;
+        return q && (q.top || q.bottom) ? q : null;
+      };
+      const asking = asked();
       change();
       const grew = sc.scrollHeight - before;
       const above = read?.isConnected && read.getClientRects().length ? at(read) - from : grew;
@@ -751,8 +757,14 @@ export class SessionCard {
         };
         if (this.collapse) { this.collapse.appScroll(keep); } else { keep(); }
         this.#follow.remember();
-        // Our own scroll, keeping what is read where it was: not a move under a pointer.
+        // Our own scroll, keeping what is read where it was: not a move under a pointer. The answers
+        // still moved on screen if what changed is below what is read: that is one.
         this.#moves?.settle();
+        const asks = asking && asked();
+        if (asks && Math.abs(asks.top - asking.top) > 1) {
+          const v = sc.getBoundingClientRect();
+          if (Math.max(asking.bottom, asks.bottom) > v.top && Math.min(asking.top, asks.top) < v.bottom) { this.#movedUnder(); }
+        }
       }
     };
     this.turns.onSettled = () => this.#wantEarlier();
