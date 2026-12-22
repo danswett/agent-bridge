@@ -19,8 +19,10 @@ public sealed partial class SessionDriver
 
     void ExpectPrompt(long send, DateTimeOffset now, string? words, string? label)
     {
-        expectedPrompts.RemoveAll(p => now - p.At >= PromptRetention || p.Send == send || (words is null && p.Words is null));
-        if (expectedPrompts.Count >= HistoryLimits.Kept) { throw new InvalidOperationException("Too many pending agent prompt attributions"); }
+        // Only this send's own and expired expectations go: another send whose words are still to come keeps its own (Expect(text, send)).
+        expectedPrompts.RemoveAll(p => now - p.At >= PromptRetention || p.Send == send);
+        // Attribution is presentation only and fails closed: a full queue drops its oldest, which then claims nothing, never failing the arm.
+        if (expectedPrompts.Count >= HistoryLimits.Kept) { expectedPrompts.RemoveRange(0, expectedPrompts.Count - HistoryLimits.Kept + 1); }
         expectedPrompts.Add(new(send, now, words, label));
     }
 

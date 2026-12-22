@@ -633,6 +633,29 @@ public class DriverTests
         Assert.Equal([("t1", Principal), ("t2", "newer")], driver.AttributePrompts(prompts, Fixture.T0));
     }
 
+    // Two presses whose words are both still to come keep separate expectations: the second must not drop the first.
+    [Fact]
+    public void A_second_press_with_words_to_come_keeps_the_first_presses_expectation()
+    {
+        var driver = new SessionDrivers().For(Id);
+        var first = driver.ArmDriver("agent", Fixture.T0, Principal, wordsToCome: true, label: "first");
+        var second = driver.ArmDriver("agent", Fixture.T0, Principal, wordsToCome: true, label: "second");
+        driver.Expect("one", first);
+        driver.Expect("two", second);
+        DriverPrompt[] prompts = [new("t1", "one", null), new("t2", "two", null)];
+        Assert.Equal([("t1", "first"), ("t2", "second")], driver.AttributePrompts(prompts, Fixture.T0));
+    }
+
+    // A full queue never fails an arm: the oldest expectation goes, and its words then claim nothing.
+    [Fact]
+    public void A_full_attribution_queue_evicts_its_oldest_rather_than_failing_the_arm()
+    {
+        var driver = new SessionDrivers().For(Id);
+        for (var i = 0; i <= HistoryLimits.Kept; i++) { driver.ArmDriver("agent", Fixture.T0, Principal, words: "w" + i, label: "l" + i); }
+        Assert.Empty(driver.AttributePrompts([new("t0", "w0", null)], Fixture.T0));
+        Assert.Equal(("t1", "l1"), Assert.Single(driver.AttributePrompts([new("t1", "w1", null)], Fixture.T0)));
+    }
+
     // A send that failed leaves no words behind to stand beside its retry's.
     [Fact]
     public void A_retired_send_leaves_its_retry_unambiguous()
