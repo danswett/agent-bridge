@@ -124,6 +124,9 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
         Assert.Equal("write", machine.Effects.Last());
         // The record still says current, the release stays named as pending, and the count is what the planner reads.
         Assert.Equal((N, Old, X, 1), (machine.Record.Current, machine.Record.Previous, machine.Record.Pending, machine.Record.FailedProofsOf("0.1.5", machine.Time.GetUtcNow())));
+        // It is tried again a minute after (#8403 C1), not on the very next look.
+        Assert.Equal(machine.Time.GetUtcNow() + InstallState.FailedProofBackoff[0], Assert.IsType<Step.Nothing>(Reconcile.Next(machine.Seen(P, X, N, X))).LookAgainAt);
+        machine.Time.Advance(InstallState.FailedProofBackoff[0]);
         Assert.Equal(new Step.Switch(P, X, Assert.Single(machine.AliveNow).Seen), Reconcile.Next(machine.Seen(P, X, N, X)));
     }
 

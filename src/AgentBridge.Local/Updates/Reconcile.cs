@@ -20,7 +20,11 @@ public sealed record HostSeen(string Profile, int Pid, long Started, string? Ver
 // Pointer is what active-slot.json names (InstallStateFile.PointerNames), PointerLooked whether it was looked at.
 public sealed record Observed(StateRead Read, InstallState? State, InstallState? Adoptable, IReadOnlyList<FolderSeen> Folders,
     IReadOnlyList<string> Profiles, IReadOnlyList<HostSeen> Hosts, VersionRef? Offered, DateTimeOffset Now,
-    InstallState? Pointer = null, bool PointerLooked = false);
+    InstallState? Pointer = null, bool PointerLooked = false, IReadOnlyList<Halt>? Halted = null);
+
+// #8403 C4: a release that must not be switched to on this machine (the service pulled it, or a person stopped the
+// rollout), why, and until when; null Until is until it leaves the list.
+public sealed record Halt(string Version, string Why, DateTimeOffset? Until);
 
 public abstract record Step
 {
@@ -76,14 +80,16 @@ public static class Reconcile
                 : new Step.Nothing("there is no record, no pointer and no verified version folder: this installation has not been converted and still runs from current\\");
         }
         var current = state.Current;
-        var previous = state.Previous is { } p && Verifies(seen, p) ? p : null;
+        // A halted release is never a target (#8403 C4): not gone back to, not repaired, and no host is moved or started onto it.
+        var stop = Halted(seen, current);
+        var previous = state.Previous is { } p && Verifies(seen, p) && Halted(seen, p) is null ? p : null;
 
         // A current version that cannot be run is left at once when there is one to go back to. Without one it is
         // repaired where it stands, and is still what runs.
         if (!Verifies(seen, current))
         {
             return previous is not null ? new Step.ReturnToPrevious($"the folder of {current.Version} is missing or fails verification")
-                : new Step.Prepare(current);
+                : stop is not null ? Stopped(stop, current) : new Step.Prepare(current);
         }
         if (previous is not null && HeldUntil(seen, state, current) is not null)
         {
@@ -91,22 +97,32 @@ public static class Reconcile
         }
 
         // The release to be on: the newest offered, else whatever the record already has on trial. Never an older one.
-        var wanted = new[] { seen.Offered, state.Pending }.OfType<VersionRef>()
-            .Where(v => VersionRef.Order(v.Version, current.Version) > 0)
-            .MaxBy(v => v, Comparer<VersionRef>.Create((a, b) => VersionRef.Order(a.Version, b.Version) ?? 0));
+        // A halted release is passed over for the newest one that is not (#8403 C4).
+        var newer = new[] { seen.Offered, state.Pending }.OfType<VersionRef>().Where(v => VersionRef.Order(v.Version, current.Version) > 0).ToList();
+        var halt = newer.Select(v => Halted(seen, v)).OfType<Halt>().MaxBy(h => h.Version, Newest);
+        var wanted = newer.Where(v => Halted(seen, v) is null).MaxBy(v => v.Version, Newest);
         DateTimeOffset? held = null;
         var prepared = wanted is not null && Verifies(seen, wanted);
         if (wanted is not null && prepared)
         {
-            held = HeldUntil(seen, state, wanted);
+            held = state.RetryAt(wanted.Version, seen.Now);
             // The record moves with the first host that proves the release; the rest are then hosts not on current.
             if (held is null && seen.Profiles.Count > 0) { return new Step.Switch(seen.Profiles[0], wanted, Host(seen, seen.Profiles[0])); }
+        }
+        // A halted current is not stayed on while the newer release waits out its failed proofs: it is left for the
+        // previous one, and with none it is still what runs, said as halted.
+        if (stop is not null && wanted is not null && held is { } wait)
+        {
+            return previous is not null ? new Step.ReturnToPrevious($"{current.Version} is halted ({stop.Why}) and {wanted.Version} is not tried again before {wait:u}")
+                : new Step.Nothing($"{current.Version} is halted ({stop.Why}) and is the only version here that runs; {wanted.Version} failed its proof and is tried again after {wait:u}", wait);
         }
 
         Step.Nothing? left = null;
         foreach (var profile in seen.Profiles)
         {
             var host = Host(seen, profile);
+            // Halted is said even when every host already runs from it (#8835).
+            if (stop is not null) { left ??= Stopped(stop, current); continue; }
             if (host is not null && SameFolder(host.Folder, current.Folder)) { continue; }
             // A held current with nothing to go back to is still the only version there is: a missing host is
             // started from it, and a host running from somewhere else is left serving until the hold ends. That one
@@ -122,8 +138,17 @@ public static class Reconcile
 
         if (wanted is not null && held is { } again)
         {
-            return new Step.Nothing($"{wanted.Version} failed its proof {InstallState.FailedProofLimit} times on this machine, so it stays on {current.Version}, "
-                + $"which works; {wanted.Version} is tried again after {again:u} or when a newer release is prepared", again);
+            var failed = state.FailedProofsOf(wanted.Version, seen.Now);
+            return new Step.Nothing($"{wanted.Version} failed its proof {(failed >= InstallState.FailedProofLimit ? $"{failed} times" : $"{failed} of {InstallState.FailedProofLimit} times")} "
+                + $"on this machine, so it stays on {current.Version}, which works; {wanted.Version} is tried again after {again:u} or when a newer release is prepared", again);
+        }
+        if (wanted is null && halt is not null)
+        {
+            // Looked at again when the first halt ends, not the newest one's: an older release halted for less time
+            // is planned once its halt is over (#8835).
+            var first = newer.Select(v => Halted(seen, v)?.Until).Min();
+            return new Step.Nothing($"{halt.Version} is halted ({halt.Why}), so it stays on {current.Version}"
+                + (halt.Until is { } until ? $"; the halt ends at {until:u}" : "; until the halt is lifted"), first);
         }
         if (wanted is not null)
         {
@@ -141,6 +166,14 @@ public static class Reconcile
     // clock alone, and before that when a newer release is prepared: that release is then the one wanted, and going
     // on trial it takes the older counts out of the record (InstallState.OnTrial).
     static DateTimeOffset? HeldUntil(Observed seen, InstallState state, VersionRef version) => state.HeldUntil(version.Version, seen.Now);
+
+    static Step.Nothing Stopped(Halt halt, VersionRef current) =>
+        new($"{current.Version} is halted ({halt.Why}), so no host is moved onto it" + (halt.Until is { } until ? $"; the halt ends at {until:u}" : "; until the halt is lifted"), halt.Until);
+
+    static Halt? Halted(Observed seen, VersionRef version) =>
+        seen.Halted?.FirstOrDefault(h => h.Version == version.Version && (h.Until is not { } until || until > seen.Now));
+
+    static readonly Comparer<string> Newest = Comparer<string>.Create((a, b) => VersionRef.Order(a, b) ?? 0);
 
     static bool Verifies(Observed seen, VersionRef version) => seen.Folders.Any(f => f.Verifies && SameFolder(f.Version.Folder, version.Folder));
 

@@ -181,4 +181,88 @@ public sealed class ReconcileTests
         Assert.Equal(State(N, null, X), Reconcile.Returned(State(X, N, Y)));
         Assert.Equal(State(X), Reconcile.Returned(State(X)));
     }
+
+    // #8403 C1: a release that failed its proof once is tried again a minute after, twice five minutes after; the third
+    // failure is the 24 h hold. Until then the machine stays on what works, and a host that is down is still started.
+    [Theory]
+    [InlineData(1, 30, false)]
+    [InlineData(1, 61, true)]
+    [InlineData(2, 61, false)]
+    [InlineData(2, 301, true)]
+    public void A_release_that_failed_its_proof_is_tried_again_only_after_a_backoff(int failed, int secondsAgo, bool tried)
+    {
+        var state = Failed(State(N, Old, X), X, failed, Now.AddSeconds(-secondsAgo));
+        var step = Reconcile.Next(See(state, offered: X, hosts: [HostOnN]));
+        if (tried) { Assert.Equal(new Step.Switch(P, X, HostOnN), step); return; }
+        var nothing = Assert.IsType<Step.Nothing>(step);
+        Assert.Equal(Now.AddSeconds(-secondsAgo) + (failed == 1 ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(5)), nothing.LookAgainAt);
+        Assert.Contains($"0.1.5 failed its proof {failed} of 3 times", nothing.Why);
+        Assert.Equal(new Step.Switch(P, N, null), Reconcile.Next(See(state, offered: X, hosts: [])));
+    }
+
+    // #8403 C4: a release on the halt list is not switched to, the reason and the time it comes off are said, and an
+    // older release that is not halted is still gone forward to.
+    [Fact]
+    public void A_halted_release_is_not_planned_and_the_halt_is_said()
+    {
+        var halted = See(State(N, Old), offered: X, hosts: [HostOnN]) with { Halted = [new("0.1.5", "pulled by the service", Now.AddHours(2))] };
+        var nothing = Assert.IsType<Step.Nothing>(Reconcile.Next(halted));
+        Assert.Contains("0.1.5 is halted (pulled by the service)", nothing.Why);
+        Assert.Equal(Now.AddHours(2), nothing.LookAgainAt);
+        Assert.Equal(new Step.Switch(P, X, HostOnN), Reconcile.Next(halted with { Now = Now.AddHours(3) }));
+        Assert.Equal(new Step.Switch(P, X, HostOnN), Reconcile.Next(halted with { State = State(N, Old, X), Offered = Y, Folders = [.. halted.Folders, new(Y, true)],
+            Halted = [new("0.1.6", "pulled", null)] }));
+    }
+
+    // #8403 C4 (Q16 P2): a halted release is never a target from any direction: a profile left on the older release is
+    // not moved up onto it, a host that is down is not started on it, it is not gone back to, and it is not repaired.
+    [Fact]
+    public void A_halted_release_is_never_a_target_even_once_the_record_is_on_it()
+    {
+        Halt[] haltX = [new("0.1.5", "pulled", null)];
+        var older = See(State(X, N), profiles: [P, Q], hosts: [On(X), On(N, Q, 42)]) with { Halted = haltX };
+        Assert.Contains("0.1.5 is halted (pulled), so no host is moved onto it", Assert.IsType<Step.Nothing>(Reconcile.Next(older)).Why);
+        Assert.IsType<Step.Nothing>(Reconcile.Next(older with { Hosts = [On(X)] }));
+        Assert.IsType<Step.Nothing>(Reconcile.Next(See(State(X), broken: [X], hosts: []) with { Halted = haltX }));
+
+        Halt[] haltN = [new("0.1.4", "pulled", null)];
+        Assert.Equal(new Step.Prepare(X), Reconcile.Next(See(State(X, N), broken: [X]) with { Halted = haltN }));
+        Assert.IsNotType<Step.ReturnToPrevious>(Reconcile.Next(See(Failed(State(X, N), X, 3), hosts: [HostOnN]) with { Halted = haltN }));
+    }
+
+    // #8403 C4 (Q16 delta): a halted current is not kept because the newer release waits out its failed proofs. It is
+    // left for the previous one, and with none it is said to be halted, not to be a version that works.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void A_halted_current_is_left_while_the_newer_release_waits_out_its_failed_proofs(int failures)
+    {
+        var waiting = See(Failed(State(N, Old), X, failures, Now.AddSeconds(-10)), offered: X) with { Halted = [new("0.1.4", "pulled", null)] };
+        Assert.IsType<Step.ReturnToPrevious>(Reconcile.Next(waiting));
+        var only = Assert.IsType<Step.Nothing>(Reconcile.Next(waiting with { State = waiting.State! with { Previous = null } }));
+        Assert.Contains("0.1.4 is halted (pulled)", only.Why);
+        Assert.DoesNotContain("which works", only.Why);
+        Assert.NotNull(only.LookAgainAt);
+    }
+
+    // #8835: with every newer release halted, the look comes back at the first halt to end, not the newest one's: an
+    // older release whose halt ends sooner is not left unplanned behind one halted for good. The newest is still said.
+    [Fact]
+    public void With_every_newer_release_halted_the_next_look_is_at_the_first_halt_to_end()
+    {
+        var both = See(State(N, Old, X), offered: Y, hosts: [HostOnN]) with { Folders = [.. See(State(N, Old, X), offered: Y).Folders, new(Y, true)],
+            Halted = [new("0.1.6", "pulled", null), new("0.1.5", "held back", Now.AddHours(2))] };
+        var nothing = Assert.IsType<Step.Nothing>(Reconcile.Next(both));
+        Assert.Contains("0.1.6 is halted (pulled)", nothing.Why);
+        Assert.Equal(Now.AddHours(2), nothing.LookAgainAt);
+    }
+
+    // #8835: a halted current is said to be halted even when every host already runs from it and nothing is to move.
+    [Fact]
+    public void A_halted_current_every_host_runs_from_is_said_to_be_halted_not_up_to_date()
+    {
+        var nothing = Assert.IsType<Step.Nothing>(Reconcile.Next(See(State(N), hosts: [HostOnN]) with { Halted = [new("0.1.4", "pulled", null)] }));
+        Assert.Contains("0.1.4 is halted (pulled)", nothing.Why);
+        Assert.DoesNotContain("up to date", nothing.Why);
+    }
 }

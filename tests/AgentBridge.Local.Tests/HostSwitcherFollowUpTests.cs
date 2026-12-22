@@ -33,6 +33,7 @@ public sealed class HostSwitcherFollowUpTests
         machine.ProofOf["0.1.5"] = _ => Task.FromResult<Proof?>(null);
         for (var failed = 1; failed <= InstallState.FailedProofLimit; failed++)
         {
+            if (failed > 1) { machine.Time.Advance(InstallState.FailedProofBackoff[failed - 2]); }
             var step = Assert.IsType<Step.Switch>(Reconcile.Next(machine.Seen(P, X, N, X)));
             Assert.EndsWith($"(failed proof {failed} of 3)", Switch(step.Old, step.To).Said);
         }
