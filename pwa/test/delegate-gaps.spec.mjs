@@ -170,3 +170,43 @@ test('a focused name in a shared Earlier line keeps focus when loading earlier m
   await expect(moved).toBeVisible();
   await expect(moved).toBeFocused();
 });
+
+test('a delegate line drawn below what is being read but above an open question guards the answers it moved', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 1100 });
+  const early = { id: 'early', name: 'Early run', status: 'idle', outcome: 'done', startedAt: 200, endedAt: 199 };
+  const v = await gapped(page, 30, [early]);
+  await page.evaluate(({ id }) => {
+    const d = window.agentBridgeDemo;
+    d.upsert({ ...d.host.get(id), status: 'waiting', question: { id: 'q-gap', kind: 'form', message: 'Which?', askedAt: new Date().toISOString(),
+      fields: [{ name: 'answer', type: 'choice', required: true, options: [{ value: 'a', label: 'First' }] }] } });
+  }, { id: ID });
+  const choice = v.locator('.question-slot .choice');
+  await expect(choice).toHaveCount(1);
+  await v.locator('.stream-scroll').evaluate((sc) => { sc.scrollTop = sc.scrollHeight - sc.clientHeight - 60; });
+  await expect(v.locator('.question-slot .question[data-arriving]')).toHaveCount(0);
+  await page.waitForTimeout(1100);
+  await expect(choice, 'the answer is on screen to be clicked').toBeInViewport();
+  await expect(v.locator('.history > [data-turn="t28"]'), 'what is being read is on screen').toBeInViewport();
+  // The line goes in t28's gap: below t28, which is read and stays put, and above the question, which it moves down.
+  expect(await page.evaluate(({ id, early }) => new Promise((resolve) => {
+    const d = window.agentBridgeDemo;
+    const ago = (m) => new Date(Date.now() - m * 60000).toISOString();
+    const q = document.querySelector('.session-view[data-id="gapped"] .question-slot .question');
+    const read = document.querySelector('.session-view[data-id="gapped"] .history > [data-turn="t28"]');
+    const at = read.getBoundingClientRect().top;
+    const was = q.querySelector('.choice').getBoundingClientRect().top;
+    d.upsert({ ...d.host.get(id), subagents: [{ kind: 'background', shells: 0, ...early, startedAt: ago(early.startedAt), endedAt: ago(early.endedAt) }, { kind: 'background', shells: 0, id: 'late', name: 'Late run', status: 'idle', outcome: 'done', startedAt: ago(15), endedAt: ago(14) }] });
+    const tick = () => {
+      if (!read.parentElement.querySelector('[data-turn="t28"] + .delegate-events li.delegate-event')) { requestAnimationFrame(tick); return; }
+      const c = q.querySelector('.choice');
+      const r = c.getBoundingClientRect();
+      const kept = Math.abs(read.getBoundingClientRect().top - at) < 2;
+      const moved = r.top - was > 1;
+      c.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1, clientX: r.left + 2, clientY: r.top + 2 }));
+      resolve({ kept, moved, guarded: q.hasAttribute('data-arriving'), answers: d.host.answerLog.length });
+    };
+    tick();
+  }), { id: ID, early })).toEqual({ kept: true, moved: true, guarded: true, answers: 0 });
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => window.agentBridgeDemo.host.answerLog.length), 'the click on the moved answer is not taken').toBe(0);
+});
