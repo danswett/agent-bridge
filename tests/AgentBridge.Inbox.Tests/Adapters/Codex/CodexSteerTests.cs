@@ -33,9 +33,10 @@ public sealed class CodexSteerTests
     }
     readonly FakeServer server = new();
     readonly CodexAppServerAdapter adapter;
-    public CodexSteerTests() => adapter = new(new CodexClient(server), @"C:\work");
+    public CodexSteerTests() : this(CodexAppServerAdapter.Capacity) { }
+    CodexSteerTests(int capacity) => adapter = new(new CodexClient(server), @"C:\work", capacity: capacity);
 
-    static Envelope Append(string text) => Encoding.UTF8.GetBytes(text) is var bytes ? Envelope.Create(new(1, Guid.NewGuid(), "acct",
+    static Envelope Append(string text, Guid? op = null) => Encoding.UTF8.GetBytes(text) is var bytes ? Envelope.Create(new(1, op ?? Guid.NewGuid(), "acct",
         new("ls", AddressMode.SuccessorAllowed, null), Guid.Empty, 1, 1, Verb.Append, MessageClass.Normal, Schedule.NextTurn, null, null, null, "text/plain", bytes.Length,
         Convert.ToHexString(SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "corr", null, null), new(OriginKind.Person, "pc", null)) : null!;
     // The keeper's steer: an urgent append's payload with the turn it read from the adapter.
@@ -236,10 +237,12 @@ public sealed class CodexSteerTests
         Assert.Equal(["steered", "ingested", "processed"], kinds);
     }
 
+    // Admission is not ingestion: with no item naming it, even a completed turn does not make it processed.
     [Theory]
+    [InlineData("completed")]
     [InlineData("interrupted")]
     [InlineData("failed")]
-    public async Task A_steered_message_whose_turn_did_not_complete_is_never_processed(string status)
+    public async Task A_steered_message_with_no_item_naming_it_is_never_processed_whatever_its_turns_end(string status)
     {
         await InTurn();
         var envelope = Steer("stop after step two");
@@ -262,7 +265,7 @@ public sealed class CodexSteerTests
         var envelope = Steer("just too late");
 
         var steering = Steered(envelope);
-        server.Fail(await server.NextLine(), -32600, "expected turn is not active");
+        server.Fail(await server.NextLine(), -32600, "expected active turn id `turn_1` but found `turn_2`");
         var result = await steering;
 
         Assert.Equal((Outcome.Refused, "codex:turn-steer-refused:-32600", true), (result.Outcome, result.Reason, result.ProvenNoEffect));
@@ -270,6 +273,85 @@ public sealed class CodexSteerTests
         var again = Steered(envelope);
         server.Reply(await server.NextLine(), """{"turnId":"turn_1"}""");
         Assert.Equal(Outcome.Admitted, (await again).Outcome);
+    }
+
+    // Any other error does not prove the message missed the turn (an internal error may follow queueing): unknown, kept, never sent again.
+    [Theory]
+    [InlineData(-32603, "failed to steer turn: boom")]
+    [InlineData(-32600, "something else")]
+    public async Task A_steer_failing_with_any_other_error_is_unknown_and_is_not_written_again(int code, string message)
+    {
+        await InTurn();
+        var envelope = Steer("did it land");
+
+        var steering = Steered(envelope);
+        server.Fail(await server.NextLine(), code, message);
+        var result = await steering;
+
+        Assert.Equal((Outcome.Unknown, $"outcome-unknown:turn-steer-error:{code}", false), (result.Outcome, result.Reason, result.ProvenNoEffect));
+        Assert.Equal(Outcome.Unknown, (await Steered(envelope)).Outcome);
+        Assert.True(await server.Silent());
+        Assert.Equal(Outcome.Unknown, (await adapter.QueryOutcomeAsync(envelope.Fields.OperationId, default)).Outcome);
+    }
+
+    // One operation, one door: an id a steer holds cannot then be sent as an ordinary message.
+    [Fact]
+    public async Task A_steers_id_sent_again_as_a_message_is_an_identity_conflict_and_writes_nothing()
+    {
+        await InTurn();
+        var op = Guid.NewGuid();
+        var steering = Steered(Steer("once", op: op));
+        server.Reply(await server.NextLine(), """{"turnId":"turn_1"}""");
+        await steering;
+
+        var send = await adapter.SendAsync(Append("once", op), default).WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal((Outcome.Refused, "identity-conflict"), (send.Outcome, send.Reason));
+        server.Completed("turn_1", "completed");
+        Assert.True(await server.Silent());
+    }
+
+    // The item naming it is evidence even while the turn/steer answer has not come.
+    [Fact]
+    public async Task A_steers_evidence_is_reported_before_its_answer_comes()
+    {
+        await InTurn();
+        var envelope = Steer("stop after step two");
+        _ = adapter.SteerAsync(envelope, default);
+        await server.NextLine();
+
+        server.Say("""{"method":"item/completed","params":{"threadId":"thr_1","turnId":"turn_1","item":{"type":"userMessage","id":"u3","clientId":"ID"}}}""".Replace("ID", envelope.Fields.OperationId.ToString("D")));
+        await Task.Delay(60);
+
+        Assert.Equal((Outcome.Evidence, S.RuntimeIngested), (await adapter.QueryOutcomeAsync(envelope.Fields.OperationId, default)) is var q ? (q.Outcome, q.State) : default);
+    }
+
+    // At capacity only a settled steer (admitted, its turn over) is reclaimed: one still in its turn, or unknown, is kept and the new one waits.
+    [Fact]
+    public async Task At_capacity_an_unsettled_steer_is_kept_and_the_new_one_is_backpressure()
+    {
+        var small = new CodexSteerTests(2);
+        await small.InTurn();
+        small.server.FailWrites = true;
+        var lost = Steer("lost");
+        Assert.Equal(Outcome.Unknown, (await small.Steered(lost)).Outcome);
+        small.server.FailWrites = false;
+        var first = small.Steered(Steer("one"));
+        small.server.Reply(await small.server.NextLine(), """{"turnId":"turn_1"}""");
+        Assert.Equal(Outcome.Admitted, (await first).Outcome);
+
+        Assert.Equal("backpressure:adapter-capacity", (await small.Steered(Steer("two"))).Reason);
+        Assert.True(await small.server.Silent());
+        small.server.Completed("turn_1", "completed");
+        var send = small.adapter.SendAsync(Append("next"), default);
+        small.server.Reply(await small.server.NextLine(), """{"turn":{"id":"turn_2"}}""");
+        await send;
+        var third = small.Steered(Steer("three", "turn_2"));
+        small.server.Reply(await small.server.NextLine(), """{"turnId":"turn_2"}""");
+        Assert.Equal(Outcome.Admitted, (await third).Outcome);
+
+        Assert.Equal("backpressure:adapter-capacity", (await small.Steered(Steer("four", "turn_2"))).Reason);
+        Assert.Equal(Outcome.Unknown, (await small.adapter.QueryOutcomeAsync(lost.Fields.OperationId, default)).Outcome);
     }
 
     [Fact]

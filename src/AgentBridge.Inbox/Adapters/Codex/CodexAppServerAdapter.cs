@@ -53,6 +53,9 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         public readonly string Fingerprint = fingerprint, Turn = turn;
         public readonly TaskCompletionSource<AdapterResult> Attempt = attempt;
         public ReceiptState? Now;
+        // Admitted and its turn over: its receipt can no longer advance, so only now may the record be reclaimed. An unknown or
+        // still-active steer is never reclaimed (a retry must find it, and its evidence must still correlate): capacity refuses instead.
+        public bool Settled;
     }
     readonly Dictionary<Guid, Steered> steers = [];
     // Answered requests awaiting the server's serverRequest/resolved for that request id: the correlated evidence that it took the answer.
@@ -172,6 +175,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         lock (gate)
         {
             if (ops.TryGetValue(f.OperationId, out var old)) { return old.Key.Fingerprint == envelope.Fingerprint ? old.Admission.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
+            // One operation, one door: an id a steer or an answer holds is never sent again here (§5a).
+            if (steers.ContainsKey(f.OperationId) || answers.ContainsKey(f.OperationId)) { return Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
             if (lost || threadId is null) { return Done(Outcome.Refused, lost ? "codex:transport-closed" : "codex:not-negotiated"); }
             if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
@@ -201,7 +206,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             if (ops.ContainsKey(f.OperationId) || answers.ContainsKey(f.OperationId)) { return Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
             if (lost || threadId is null) { return Done(Outcome.Refused, lost ? "codex:transport-closed" : "codex:not-negotiated"); }
             if (string.IsNullOrEmpty(turn) || current?.Id != turn) { return Done(Outcome.Stale, "stale:turn", RejectedStale); }
-            if (steers.Count >= capacity && steers.FirstOrDefault(s => s.Value.Attempt.Task.IsCompleted) is { Value: not null } done) { steers.Remove(done.Key); }
+            if (steers.Count >= capacity && steers.FirstOrDefault(s => s.Value.Settled) is { Value: not null } done) { steers.Remove(done.Key); }
             if (steers.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
             steers[f.OperationId] = steer = new(envelope.Fingerprint, turn, new(TaskCreationOptions.RunContinuationsAsynchronously));
             call = new(threadId, [new("text", Encoding.UTF8.GetString(f.Payload.Span))], turn, f.OperationId.ToString("D"));
@@ -217,9 +222,11 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
                 // An answer naming another turn than the one asked for would be the server steering somewhere this adapter did not mean.
                 result = turn == steer.Turn ? new(Outcome.Admitted, turn, State: ProviderAdmitted) : new(Outcome.Unknown, turn, "outcome-unknown:another-turn");
             }
-            // The server answered with an error: the request failed, and by its own contract it fails when expectedTurnId is not the
-            // active turn. Nothing was steered, so the keeper may send the message by the other door.
-            catch (CodexException e) { result = new(Outcome.Refused, steer.Turn, $"codex:turn-steer-refused:{e.Code}", ProvenNoEffect: true); }
+            // Only the server's named refusals before submission prove nothing was steered (turn_processor.rs, SteerSubmission::NotSubmitted:
+            // the expected turn is not the active one, or no turn is active); then the keeper may send by the other door.
+            catch (CodexException e) when (NotSteered(e)) { result = new(Outcome.Refused, steer.Turn, $"codex:turn-steer-refused:{e.Code}", ProvenNoEffect: true); }
+            // Any other error (an internal one may follow queueing) does not show whether it reached the turn: unknown, never sent again.
+            catch (CodexException e) { result = new(Outcome.Unknown, steer.Turn, $"outcome-unknown:turn-steer-error:{e.Code}"); }
             // No answer, or one that cannot be read: it may have reached the turn. Never sent again.
             catch (Exception e) when (e is not OutOfMemoryException) { result = new(Outcome.Unknown, steer.Turn, "outcome-unknown:" + e.GetType().Name); }
             lock (gate)
@@ -228,6 +235,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
                 {
                     // Its item may have been read before this answer was; then it is already further on.
                     steer.Now ??= ProviderAdmitted;
+                    steer.Settled = ended.ContainsKey(steer.Turn);
                     Emit("steered", null, ProviderAdmitted, null, f.OperationId, steer.Turn);
                 }
                 else if (result.Outcome == Outcome.Refused) { steers.Remove(f.OperationId); }
@@ -237,6 +245,9 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             return result;
         }
     }
+    // -32600 is Codex's invalid_request; these two messages are its turn/steer NotSubmitted reasons for the turn fence.
+    static bool NotSteered(CodexException e) => e.Code == -32600
+        && (e.Message.StartsWith("expected active turn id `", StringComparison.Ordinal) || e.Message == "no active turn to steer");
     // X3 user input, second part (#7947): the answer is the request's own JSON-RPC response, { answers: { <question id>: { answers: [ <string> ] } } }.
     // No key is typed and no screen read. The payload is a JSON object naming every question of the request, and no other, each with one
     // string: a label the question offered, or words of the person's own where the question takes them (isOther, or no options at all).
@@ -252,7 +263,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         lock (gate)
         {
             if (answers.TryGetValue(op, out var known)) { return known.Fingerprint == envelope.Fingerprint ? known.Result : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
-            if (ops.ContainsKey(op)) { return Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
+            if (ops.ContainsKey(op) || steers.ContainsKey(op)) { return Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
             if (envelope.Origin.Kind != OriginKind.Person) { return Done(Outcome.Refused, "answer-requires-person"); }
             if (envelope.Fields.QuestionId != questionId || !questions.TryGetValue(questionId, out asked!)) { return Done(Outcome.Stale, "stale:question", RejectedStale); }
             if (lost) { return Done(Outcome.Refused, "codex:transport-closed"); }
@@ -369,10 +380,12 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             if (endedOrder.Count > capacity && endedOrder.Dequeue() is var old) { ended.Remove(old); cancels.Remove(old); }
             Emit("turn-end:" + status, t.Op, status == "completed" ? Processed : null);
             CloseQuestions(id);
-            // A steered message was consumed by this turn: processed only if the turn completed, as for the send that started it.
+            // A steered message this turn took in (its item named it) is processed only if the turn completed; admission alone is not
+            // ingestion. An admitted steer is settled now, whatever the end; one whose answer has not come is settled when it does.
             foreach (var (steered, s) in steers.Where(s => s.Value.Turn == id && s.Value.Now is not null).ToArray())
             {
-                if (status == "completed") { s.Now = Processed; Emit("processed", null, Processed, null, steered, id); }
+                if (status == "completed" && s.Now == RuntimeIngested) { s.Now = Processed; Emit("processed", null, Processed, null, steered, id); }
+                s.Settled = s.Attempt.Task.IsCompleted && s.Attempt.Task.Result.Outcome == Outcome.Admitted;
             }
         }
         t.End.TrySetResult(status);
@@ -415,7 +428,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         }
     }
     public Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct) { lock (gate) { return Task.FromResult(steers.TryGetValue(operationId, out var steered)
-        ? !steered.Attempt.Task.IsCompleted ? new AdapterResult(Outcome.Unknown, Reason: "reconciling") : steered.Now is { } at ? new(Outcome.Evidence, steered.Turn, State: at) : steered.Attempt.Task.Result
+        // Correlated evidence first: a steer's item can be read, and its turn end, while the turn/steer answer never comes.
+        ? steered.Now is { } at ? new AdapterResult(Outcome.Evidence, steered.Turn, State: at) : !steered.Attempt.Task.IsCompleted ? new(Outcome.Unknown, Reason: "reconciling") : steered.Attempt.Task.Result
         : answers.TryGetValue(operationId, out var answer)
         ? !answer.Result.IsCompleted ? new AdapterResult(Outcome.Unknown, Reason: "reconciling") : answer.Result.Result.Outcome != Outcome.Answered ? answer.Result.Result
             : new(Outcome.Evidence, answer.Result.Result.NativeId, State: answerResolved.Contains(operationId) ? AnswerResolved : ProviderAdmitted)
