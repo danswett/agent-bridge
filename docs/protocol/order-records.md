@@ -6,16 +6,24 @@ offline cache and pending-edit queue; collapse stays per device. Sync stays off 
 enforcement and the [account key](account-key.md) activation prerequisites. What roams is in
 [session-order-roaming.md](../design/session-order-roaming.md) §§2-5 and §9; this file is the byte
 level. The relay's store for these records is slice S3 (#3044), the epoch key and its wrap are K1
-([account-key.md](account-key.md)), and sealing and opening them in code is K2. **This slice holds no relay
-code and no key code.** The worked examples are [vectors/order-records.json](vectors/order-records.json).
+([account-key.md](account-key.md)), and sealing and opening them in code is K2 (RecordSeal and
+OrderSealer in apple/Sources/AgentBridgeAppleCore). The worked examples are [vectors/order-records.json](vectors/order-records.json).
 
 The relay sees ciphertext, a size, a version and a time, nothing else. Hosts never hold the key.
+
+**Phase 1 admission (grantless, Dec 16, 2026).** Until the account's device roster is in Enforce
+mode, the relay lets any person socket (app, PWA, phone) signed in to the account read and write that
+account's records; hosts and other kinds are still refused, and one account never reaches another's.
+The records stay sealed end to end. Once the roster is enforced the strict check (an approved person
+device) applies with no other change; a roster the relay cannot read refuses. Enforce latches: once the
+relay has seen the account in Enforce, a roster that goes missing or back to Observe refuses rather than
+reopening records, and a socket tagged pending is always refused.
 
 ## 1. Records
 
 | Kind | Id | Holds | Written |
 |---|---|---|---|
-| `order` | `yours` (Your order); a named order is `o-` and 16 lowercase hex characters (later, at most 8) | the order record (§3) | rarely, coalesced |
+| `order` | `p1` (Your order; earlier drafts said `yours`); a named order is `o-` and 16 lowercase hex characters (later, at most 8) | the order record (§3) | rarely, coalesced |
 | `marker` | `all` | the marker record (§4) | in batches |
 
 A relay name is `records/<account>/<kind>/<id>`; the id is `[a-z0-9-]`, at most 32 characters. This
