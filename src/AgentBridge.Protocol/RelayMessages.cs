@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace AgentBridge.Protocol;
 
@@ -7,7 +8,9 @@ public abstract record RelayMessageReceipt(RelayMessageCorrelation Correlation)
 {
     // O3: the handoff may have typed (sticky history on host custody), and the target host's outcome after expiry.
     // Either means the message may have arrived: never resend it.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool Uncertain { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Late { get; init; }
 }
 public sealed record RelayMessageQueued(RelayMessageCorrelation Correlation) : RelayMessageReceipt(Correlation);
