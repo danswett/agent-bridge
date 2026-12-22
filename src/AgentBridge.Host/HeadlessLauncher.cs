@@ -788,6 +788,23 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         return changed;
     }
 
+    // #8644: one keeper-release tick. The refresh and the re-show each get their own try, so a refresh that throws does not hold back that
+    // tick's changed keepers from their rows, and one row that throws does not hold back the rest. Only the host's stop ends it.
+    public static async Task KeeperTickAsync(Func<Task> refresh, Func<IReadOnlyList<string>> changed, Action<string> show, Action<string> log, CancellationToken stop)
+    {
+        try { await refresh(); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { throw; }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"[keeper-release] a keeper refresh stopped: {e.GetType().Name}"); }
+        IReadOnlyList<string> ids;
+        try { ids = changed(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"[keeper-release] the keepers could not be read: {e.GetType().Name}"); return; }
+        foreach (var id in ids)
+        {
+            try { show(id); }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"[keeper-release] a keeper row could not be shown again: {e.GetType().Name}"); }
+        }
+    }
+
     Dictionary<Guid, string> Connected(InboxStore current) => Channels.Connected()
         .Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: not null } ? (r, k) : default)
         .Where(k => k.k is not null).ToDictionary(k => k.r, k => k.k);

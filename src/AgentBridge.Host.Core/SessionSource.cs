@@ -86,7 +86,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // session's ACP Copilot takes no --name), so it reads as its fleet name and not its first prompt.
     public Func<string, string?>? FleetTitle { get; set; }
     // #8439 part 4: a headless session's keeper (its release, and whether it waits for idle to be refreshed); the host shows a change
-    // again through DisplayTitleChangedAsync.
+    // again through KeeperChangedAsync (#8644: host-only, so no revision).
     public Func<string, SessionKeeper?>? Keeper { get; set; }
     // Whether the inbox owns a session (headless). Its ACP prompt stays open while background agents work, so mail waits on
     // that turn: such a session reads Working from when its turn started, not idle as an interactive one (which can be typed to) does.
@@ -1351,6 +1351,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // it is something a client shows.
     void OnDriverChanged(string id) => _ = RecommitDriverAsync(id);
     public Task DisplayTitleChangedAsync(string id) => RecommitDriverAsync(id);
+    // #8644: a keeper-only change is host-only (Keeper is never sent), so it is recommitted without touching the session: the client form
+    // is unchanged, there is no revision, and the Home Assistant row hears it through UnbudgetedChanged.
+    public Task KeeperChangedAsync(string id) => RecommitDriverAsync(id, touch: false);
     public Task KeeperAttentionChangedAsync(string id) => RecommitDriverAsync(id);
 
     public async Task SetSignInRecoveryAsync(string id, DateTimeOffset errorAt, string generation, RecoveryState state, bool begin = false, CancellationToken cancellationToken = default)
@@ -1450,7 +1453,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         _ = Task.Run(() => RecommitDriverAsync(id));
     }
 
-    async Task RecommitDriverAsync(string id)
+    async Task RecommitDriverAsync(string id, bool touch = true)
     {
         try
         {
@@ -1463,7 +1466,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             lock (_gate)
             {
                 if (!_entries.TryGetValue(id, out entry)) { return; }
-                entry.Touched = _time.GetUtcNow();
+                if (touch) { entry.Touched = _time.GetUtcNow(); }
             }
             Commit(entry, entry.Full);
         }
