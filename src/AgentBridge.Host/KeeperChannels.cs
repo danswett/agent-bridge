@@ -18,6 +18,16 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     // The session of each launch with a turn open, resolved once from the store when its keeper first reports it (Fable's read of #8463: the
     // fleet row reads turns from memory alone, never the store); forgotten with the turn.
     readonly ConcurrentDictionary<string, Guid> open = new(StringComparer.Ordinal);
+    // open's reverse (launch -> session), so remembering and forgetting a turn never scan it; and, for a launch whose session the store
+    // could not name yet, when it is asked again (a keeper reports every few seconds; the store is not read on each).
+    readonly ConcurrentDictionary<Guid, string> named = new();
+    readonly ConcurrentDictionary<Guid, DateTimeOffset> retryAt = new();
+    // A launch whose session the store is being asked for now: one lookup at a time, and one a Forget meanwhile cancels is never installed.
+    readonly Dictionary<Guid, object> asking = [];
+    // Registration, a connection's close, a report's state and Remember/Forget change channels, turns, named, open and asking together
+    // (#8555 review: a reconnect, a turn ending or a second report interleaving left them out of step); the store is read outside it.
+    readonly Lock gate = new();
+    public static readonly TimeSpan SessionRetry = TimeSpan.FromSeconds(30);
     public Action<string> Log { get; init; } = _ => { };
 
     // Each connected keeper's release as the host read it at registration (KeeperRegisterOp.PipeRelease); null when it could not be read.
@@ -34,10 +44,15 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
 
     void Register(Guid request, IProtocolChannel channel, string? release)
     {
-        channels[request] = channel;
-        releases[request] = release;
-        _ = channel.Closed.ContinueWith(_ => { if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); releases.TryRemove(request, out var _); Forget(request); } }, CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        lock (gate)
+        {
+            channels[request] = channel;
+            releases[request] = release;
+        }
+        _ = channel.Closed.ContinueWith(_ =>
+        {
+            lock (gate) { if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); releases.TryRemove(request, out var _); Forget(request); } }
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     // FABLE-TURNS-REVIEW step 1: a keeper's report of its session's turn (KeeperTurnReport), taken only over the connection that keeper
@@ -62,24 +77,29 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         {
             return Refused("bad-argument", "keeper.turn needs a request, a turn and its start (both null or absent between turns), held and urgent counts, and an optional runtime epoch");
         }
-        if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
-        { return Refused("not-registered", "no keeper is registered for that request on this connection"); }
-        turns.TryGetValue(request, out var was);
-        if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
+        object? claim;
+        lock (gate)
         {
-            if (turns.TryRemove(request, out var ended)) { Log($"[keeper-turn] launch {request:D} turn {ended.Turn.Turn} ended"); }
-            Forget(request);
-            return new { result = "reported" };
+            if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
+            { return Refused("not-registered", "no keeper is registered for that request on this connection"); }
+            turns.TryGetValue(request, out var was);
+            if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
+            {
+                if (turns.TryRemove(request, out var ended)) { Log($"[keeper-turn] launch {request:D} turn {ended.Turn.Turn} ended"); }
+                Forget(request);
+                return new { result = "reported" };
+            }
+            var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent, epoch == Guid.Empty ? null : epoch);
+            turns[request] = (turn, now);
+            claim = Claim(request, now);
+            if (was.Turn?.Turn != id)
+            {
+                if (was.Turn is { } previous) { Log($"[keeper-turn] launch {request:D} turn {previous.Turn} ended"); }
+                Log($"[keeper-turn] launch {request:D} turn {id} opened {turn.Since.UtcDateTime:HH:mm:ss}Z, {held} held ({urgent} urgent)");
+            }
+            else if (was.Turn.Held != held || was.Turn.Urgent != urgent) { Log($"[keeper-turn] launch {request:D} turn {id}: {held} held ({urgent} urgent)"); }
         }
-        var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent, epoch == Guid.Empty ? null : epoch);
-        turns[request] = (turn, now);
-        Remember(request);
-        if (was.Turn?.Turn != id)
-        {
-            if (was.Turn is { } previous) { Log($"[keeper-turn] launch {request:D} turn {previous.Turn} ended"); }
-            Log($"[keeper-turn] launch {request:D} turn {id} opened {turn.Since.UtcDateTime:HH:mm:ss}Z, {held} held ({urgent} urgent)");
-        }
-        else if (was.Turn.Held != held || was.Turn.Urgent != urgent) { Log($"[keeper-turn] launch {request:D} turn {id}: {held} held ({urgent} urgent)"); }
+        if (claim is not null) { Remember(request, claim, now); }
         return new { result = "reported" };
     }
 
@@ -94,19 +114,40 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     public DateTimeOffset? OpenTurnSince(string session, DateTimeOffset now) =>
         open.TryGetValue(session, out var request) && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Turn.Since : null;
 
-    // Once per open turn (a later report retries one the store could not name yet); a store fault never refuses the keeper's report.
-    void Remember(Guid request)
+    // Once per open turn (a report at least SessionRetry later retries one the store could not name yet); a store fault never refuses the
+    // keeper's report. Claimed under gate, so a launch's store is asked once at a time.
+    object? Claim(Guid request, DateTimeOffset now)
     {
-        if (sessionOf is null || open.Values.Contains(request)) { return; }
-        string? session;
-        try { session = sessionOf(request); }
-        catch (Exception e) when (e is not OutOfMemoryException) { Log($"[keeper-turn] launch {request:D}: its session could not be read ({e.GetType().Name})"); return; }
-        if (session is not null) { open[session] = request; }
+        if (sessionOf is null || named.ContainsKey(request) || asking.ContainsKey(request) || retryAt.TryGetValue(request, out var at) && now < at) { return null; }
+        var claim = new object();
+        asking[request] = claim;
+        return claim;
     }
 
+    void Remember(Guid request, object claim, DateTimeOffset now)
+    {
+        string? session;
+        try { session = sessionOf!(request); }
+        catch (Exception e) when (e is not OutOfMemoryException) { session = null; Log($"[keeper-turn] launch {request:D}: its session could not be read ({e.GetType().Name})"); }
+        lock (gate)
+        {
+            // Forgotten while the store was read (its turn ended, its connection closed): nothing is installed.
+            if (!asking.TryGetValue(request, out var mine) || !ReferenceEquals(mine, claim)) { return; }
+            asking.Remove(request);
+            if (session is null) { retryAt[request] = now + SessionRetry; return; }
+            retryAt.TryRemove(request, out _);
+            named[request] = session;
+            open[session] = request;
+        }
+    }
+
+    // Under gate.
     void Forget(Guid request)
     {
-        foreach (var entry in open) { if (entry.Value == request) { open.TryRemove(entry); } }
+        asking.Remove(request);
+        retryAt.TryRemove(request, out _);
+        // Only this launch's entry: a newer launch that has taken the session over keeps its own.
+        if (named.TryRemove(request, out var session)) { open.TryRemove(new(session, request)); }
     }
 
     // StopOptions.InboxEnd: true once the keeper was asked to end its runtime.

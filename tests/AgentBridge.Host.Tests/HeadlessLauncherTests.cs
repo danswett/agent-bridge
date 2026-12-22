@@ -917,12 +917,29 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(["its keeper could not be reached to end it"], failed);
         Assert.Equal([(session, "its keeper could not be reached to end it")], notices);
 
+        // Tried again after the watch's backoff and still unreached: failed is told each time, the person once per stuck turn (#8458 read, P3).
+        Assert.Null(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, failed: failed.Add));
+        Assert.Equal(2, failed.Count);
+        Assert.Single(notices);
+
         channel.Fails = null;
         File.Delete(Path.Combine(root, "launches", key.ToString("N") + ".json"));
         Assert.Null(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, failed: failed.Add));
         Assert.Equal((true, false), (Store()!.Launch(key)!.Registered, Store()!.Launch(key)!.ResumeFailed));
         Assert.Empty(channel.Sent);
         Assert.Equal("its spawn settings were not kept", failed[^1]);
+    }
+
+    // #8555 review: retries racing on one stuck turn notice it once; a new stuck turn is noticed again.
+    [Fact]
+    public void Racing_retries_notice_one_stuck_turn_once()
+    {
+        var noticed = new System.Collections.Concurrent.ConcurrentDictionary<string, (Guid Request, string Turn, DateTimeOffset Since)>(StringComparer.Ordinal);
+        var stuck = (Guid.NewGuid(), "acp-turn-7", DateTimeOffset.Parse("2026-12-16T18:00:00Z"));
+        var first = 0;
+        Parallel.For(0, 16, _ => { if (HeadlessLauncher.FirstNotice(noticed, "s", stuck)) { Interlocked.Increment(ref first); } });
+        Assert.Equal(1, first);
+        Assert.True(HeadlessLauncher.FirstNotice(noticed, "s", stuck with { Item2 = "acp-turn-8" }));
     }
 
     // A keeper asked to end for a stuck turn is never ended by its pid, however long it takes: a hard end would leave what it held behind

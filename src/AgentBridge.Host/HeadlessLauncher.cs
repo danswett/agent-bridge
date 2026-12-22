@@ -614,6 +614,21 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // was told to end and may exit at any moment). Raised to the person; never words from the session.
     public Action<string, string>? StuckNotice { get; set; }
 
+    // The stuck turn (launch, turn, start) each session was last told its keeper could not be reached for.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, (Guid Request, string Turn, DateTimeOffset Since)> unreachedNoticed = new(StringComparer.Ordinal);
+
+    // True for the one caller that first records this stuck turn for its session (#8555 review: concurrent retries both noticed it).
+    internal static bool FirstNotice(System.Collections.Concurrent.ConcurrentDictionary<string, (Guid Request, string Turn, DateTimeOffset Since)> noticed,
+        string session, (Guid Request, string Turn, DateTimeOffset Since) stuck)
+    {
+        while (true)
+        {
+            if (!noticed.TryGetValue(session, out var was)) { if (noticed.TryAdd(session, stuck)) { return true; } }
+            else if (was == stuck) { return false; }
+            else if (noticed.TryUpdate(session, stuck, was)) { return true; }
+        }
+    }
+
     void Notice(string session, string why)
     {
         try { StuckNotice?.Invoke(session, why); }
@@ -662,10 +677,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             const string Unreached = "its keeper could not be reached to end it";
             var undone = current.Unsuspend(request, keeper, was, suspended);
             log($"launch {tag}: {(undone ? "registered to its keeper again" : "its suspension had already changed")}; its stuck turn {turn} is tried again later");
+            // Raised once per stuck turn, not on every retry after the watch's backoff (#8458 read, P3).
+            var stuck = (request, turn, since);
+            if (!FirstNotice(unreachedNoticed, session, stuck)) { failed?.Invoke(Unreached); return null; }
             Notice(session, Unreached);
             failed?.Invoke(Unreached);
             return null;
         }
+        unreachedNoticed.TryRemove(session, out _);
         // Never ended by its pid: only its own graceful end withdraws what it held behind the turn as proven no-effect; a hard end would
         // leave those keeper:submitting, never sent again. Like an update's KeepersEndedAsync, it is waited for however long that takes.
         if (Process(keeper) is { } process && alive is not null)
