@@ -335,8 +335,8 @@ public sealed class GroupMenuTests
         var main = Show(local, "a");
         main.CreateGroup("Work");
         var row = Card(main, "a").Row!;
-        Assert.False(string.IsNullOrEmpty(row.NewGroupProblem(name)));
-        Assert.Throws<ArgumentException>(() => row.NewGroup(name));
+        Assert.False(string.IsNullOrEmpty(row.NewGroupProblem(name, row.OrderAccount)));
+        Assert.Throws<ArgumentException>(() => row.NewGroup(name, row.OrderAccount));
         Assert.Equal("Work", Assert.Single(main.Groups).Name);
         Assert.False(row.InGroup);
     }
@@ -348,8 +348,8 @@ public sealed class GroupMenuTests
         var main = Show(local, "a", "b");
         var row = Card(main, "b").Row!;
         Assert.Empty(row.GroupChoices);
-        Assert.Null(row.NewGroupProblem(" Ideas "));
-        var id = row.NewGroup(" Ideas ");
+        Assert.Null(row.NewGroupProblem(" Ideas ", row.OrderAccount));
+        var id = row.NewGroup(" Ideas ", row.OrderAccount);
         Assert.Equal("Ideas", Assert.Single(main.Groups).Name);
         Assert.Equal(id, main.Order.Groups.GroupOf(main.KeyOf(Card(main, "b"))));
         Assert.Equal(1, main.GroupCounts[id]);
@@ -371,12 +371,12 @@ public sealed class GroupMenuTests
         var localCard = main.AllCards.Single(c => main.KeyOf(c) == SessionOrder.KeyOf(Machine.LocalKey, "a"));
         var remoteCard = main.AllCards.Single(c => main.KeyOf(c) == SessionOrder.KeyOf("remote", "a"));
         var row = remoteCard.Row!;
-        Assert.Null(row.NewGroupProblem("Ideas"));
+        Assert.Null(row.NewGroupProblem("Ideas", row.OrderAccount));
         var dialog = new TaskCompletionSource<string>();
         async Task CreateFromDialog()
         {
             var name = await dialog.Task;
-            if (row.NewGroupProblem(name) is null) { row.NewGroup(name); }
+            if (row.NewGroupProblem(name, row.OrderAccount) is null) { row.NewGroup(name, row.OrderAccount); }
         }
         var creation = CreateFromDialog();
         Assert.False(creation.IsCompleted);
@@ -390,9 +390,28 @@ public sealed class GroupMenuTests
         Assert.Null(main.Order.Groups.GroupOf(SessionOrder.KeyOf("remote", "a")));
         Assert.Empty(main.Groups);
         Assert.Equal(localRows, main.Sessions);
-        Assert.False(string.IsNullOrEmpty(row.NewGroupProblem("Ideas")));
-        Assert.Throws<ArgumentException>(() => row.NewGroup("Ideas"));
+        Assert.False(string.IsNullOrEmpty(row.NewGroupProblem("Ideas", row.OrderAccount)));
+        Assert.Throws<ArgumentException>(() => row.NewGroup("Ideas", row.OrderAccount));
         Assert.Empty(main.Groups);
+    }
+
+    // #8242 review: a New group dialog opened under one account and still open across a switch makes nothing in the next
+    // account's order, so it cannot roam there.
+    [Fact]
+    public async Task A_new_group_dialog_an_account_switch_overtook_makes_no_group()
+    {
+        await using var local = Host();
+        var main = Show(local, "a", "b");
+        main.Order.UseAccount("A");
+        var row = Card(main, "b").Row!;
+        var opened = row.OrderAccount;
+        Assert.Null(row.NewGroupProblem("Ideas", opened));
+        main.Order.UseAccount("B");
+        Assert.False(string.IsNullOrEmpty(row.NewGroupProblem("Ideas", opened)));
+        Assert.Throws<ArgumentException>(() => row.NewGroup("Ideas", opened));
+        Assert.Empty(main.Order.Groups.Items);
+        main.Order.UseAccount("A");
+        Assert.Empty(main.Order.Groups.Items);
     }
 
     [Fact]
@@ -419,8 +438,8 @@ public sealed class GroupMenuTests
         var main = Show(local, "a");
         for (var i = 0; i < 32; i++) { main.CreateGroup($"G{i}"); }
         var row = Card(main, "a").Row!;
-        Assert.Contains("32", row.NewGroupProblem("One more"));
-        Assert.Throws<ArgumentException>(() => row.NewGroup("One more"));
+        Assert.Contains("32", row.NewGroupProblem("One more", row.OrderAccount));
+        Assert.Throws<ArgumentException>(() => row.NewGroup("One more", row.OrderAccount));
         Assert.Equal(32, main.Groups.Count);
         Assert.False(row.InGroup);
     }

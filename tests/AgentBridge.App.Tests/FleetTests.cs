@@ -145,6 +145,25 @@ public sealed class FleetTests : IAsyncLifetime
         Assert.False(TestUi.Read(() => main.Order.IsPinned(SessionOrder.KeyOf("remote-id", "there"))));
     }
 
+    // #8242 review: turning sync off and on switches the order's slot under the same account, which drops the role holders;
+    // the seats are read again, so the role's place comes back without waiting for another session change.
+    [Fact]
+    public async Task Switching_the_orders_slot_reads_the_role_seats_again()
+    {
+        const string role = "0f9c2b0e-7d1a-4c55-9a3e-1b2c3d4e5f60";
+        var successor = Guid.NewGuid().ToString();
+        remoteHost.Sessions.Add(Make.Session(successor, updated: Make.T0));
+        TestUi.Read(() => { main.Order.SetPinned(SessionOrder.KeyOf(RoleSeats.RoleHost, role), true); return 0; });
+        link.Seats = JsonDocument.Parse($$"""[{ "roleId": "{{role}}", "binding": { "state": "active", "holderSessionId": "{{successor}}" } }]""").RootElement;
+        await BothMachinesAsync();
+        bool Held() => TestUi.Read(() => main.Order.IsPinned(SessionOrder.KeyOf("remote-id", successor)));
+        await Wait.UntilAsync(() => { clock.Advance(Fleet.SeatsDelay); return Held(); }, "the successor in its role's pin");
+        var reads = link.SeatReads;
+        TestUi.Read(() => { main.Order.UseAccount("12345"); main.Order.UseAccount(null); return 0; });
+        Assert.False(Held());
+        await Wait.UntilAsync(() => { clock.Advance(Fleet.SeatsDelay); return link.SeatReads > reads && Held(); }, "the seats read again");
+    }
+
     // #8242 review: a seat read that an account switch overtook is the account before's, so its holders are not taken.
     [Fact]
     public async Task A_seat_read_an_account_switch_overtook_is_not_applied()

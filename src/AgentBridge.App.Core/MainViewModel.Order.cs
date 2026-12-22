@@ -525,16 +525,18 @@ public sealed class RowActions(MainViewModel main, SessionCardViewModel card)
         return main.Refocus(card, $"Moved to {main.Groups.FirstOrDefault(g => g.Id == id)?.Name}");
     }
     public void RemoveFromGroup() => main.RemoveFromGroup(card);
+    // The order account a New group dialog opened under (SessionOrder.Account); NewGroupProblem and NewGroup take it back.
+    public string? OrderAccount => main.Order.Account;
     // Why a new group can't be made with this name, in words for the dialog; null when it can.
-    public string? NewGroupProblem(string name)
+    public string? NewGroupProblem(string name, string? account)
     {
         if (!main.AllCards.Contains(card)) { return "This session is no longer available."; }
         return main.Groups.Count >= 32 ? "At most 32 groups can be kept." : main.GroupNameProblem(name);
     }
     // Makes the group and moves this session into it; throws ArgumentException for a name NewGroupProblem refuses.
-    public string NewGroup(string name)
+    public string NewGroup(string name, string? account)
     {
-        if (NewGroupProblem(name) is { } problem) { throw new ArgumentException(problem, nameof(name)); }
+        if (NewGroupProblem(name, account) is { } problem) { throw new ArgumentException(problem, nameof(name)); }
         var id = main.CreateGroup(name);
         main.MoveToGroup(card, id);
         return id;

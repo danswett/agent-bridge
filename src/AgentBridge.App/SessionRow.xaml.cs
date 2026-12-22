@@ -317,6 +317,7 @@ public sealed partial class SessionRow : UserControl
     async void OnNewGroup(object sender, RoutedEventArgs e)
     {
         if (Card is not { Row: { } row } c) { return; }
+        var account = row.OrderAccount;
         var box = new TextBox { PlaceholderText = "Group name", AcceptsReturn = false };
         AutomationProperties.SetName(box, "Group name");
         var note = new TextBlock { TextWrapping = TextWrapping.Wrap };
@@ -328,15 +329,15 @@ public sealed partial class SessionRow : UserControl
         };
         void Validate()
         {
-            var problem = row.NewGroupProblem(box.Text);
+            var problem = row.NewGroupProblem(box.Text, account);
             note.Text = problem ?? "";
             dialog.IsPrimaryButtonEnabled = problem is null;
         }
         box.TextChanged += (_, _) => Validate();
         Validate();
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary || row.NewGroupProblem(box.Text) is not null) { return; }
+        if (await dialog.ShowAsync() != ContentDialogResult.Primary || row.NewGroupProblem(box.Text, account) is not null) { return; }
         c.WantsRowFocus = true;
-        row.NewGroup(box.Text);
+        row.NewGroup(box.Text, account);
         Say($"Moved to new group {box.Text.Trim()}");
     }
 
