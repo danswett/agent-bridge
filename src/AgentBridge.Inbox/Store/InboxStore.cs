@@ -218,7 +218,7 @@ public sealed partial class InboxStore : IDisposable
 
     // §2 admission: dedup first, then bounds and the a1 sequence rules, then the §4 reservations (InboxStore.Budget.cs), in one transaction
     // under the host gate.
-    public (Receipt? Receipt, string? Refused) Admit(Envelope env)
+    public (Receipt? Receipt, string? Refused) Admit(Envelope env, bool owned = false)
     {
         var (f, id) = (env.Fields, env.Fields.OperationId);
         using (new HostGate(host))
@@ -236,9 +236,10 @@ public sealed partial class InboxStore : IDisposable
             if (f.Verb == Verb.CancelTurn && f.Payload.Length > 0) { return (null, "cancel-body"); }
             if (Sequence(env) is { } closed) { return (null, closed); }
             // #7791: an append that saw the session inbox-owned before its keeper's end committed is refused as a send to it now is (HostInboxDelivery),
-            // never queued with no keeper to settle it. A retry of one admitted before the end found its receipt above.
+            // never queued with no keeper to settle it. A retry of one admitted before the end found its receipt above. An owned admission
+            // (a reply's append, InboxReplies) needs the session inbox-owned now, so it holds after the bounded ended memory evicts the session.
             if (OwnerOf(f.Destination.LogicalSessionId) != InputOwner.Inbox
-                && (Scalar<long>("SELECT count(*) FROM launches WHERE keeper = $0", $"{LaunchRow.EndedMark} {f.Destination.LogicalSessionId}") > 0
+                && (owned || Scalar<long>("SELECT count(*) FROM launches WHERE keeper = $0", $"{LaunchRow.EndedMark} {f.Destination.LogicalSessionId}") > 0
                     || Scalar<long>("SELECT count(*) FROM ended WHERE session = $0", f.Destination.LogicalSessionId) > 0))
             { return (null, NotOwned); }
             var body = f.Verb == Verb.CancelTurn ? [] : Crypt(id, f.Payload.Span, true, 0); // §4: a cancel is a metadata-only record

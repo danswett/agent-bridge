@@ -47,7 +47,7 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
         // §4, as for answers: this host is the append's sender and its custody is this store, so a session's settled appends are acknowledged
         // before the next is admitted, and a long-lived session's replies never fill its live/unacknowledged record slots.
         inbox.AckSettled(request.Id, Verb.Append);
-        var (receipt, refused) = inbox.Admit(envelope);
+        var (receipt, refused) = inbox.Admit(envelope, owned: true);
         // The store's own refusals (backpressure, its gate) take no custody and are retried.
         if (receipt is null) { return new(AnswerOutcome.Busy, refused ?? "inbox:refused"); }
         // A retry of this key finds the first operation: its later envelope only conflicts. Anything else under a reused key is refused
@@ -95,7 +95,7 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
         // §4: this host is the answer's sender and its custody is this store, so a session's settled answers are acknowledged before the next
         // is admitted; sequential questions reuse the session's two protected answer slots.
         inbox.AckSettled(request.Id, Verb.Answer);
-        var (receipt, refused) = inbox.Admit(envelope);
+        var (receipt, refused) = inbox.Admit(envelope, owned: true);
         if (receipt is null) { return new(AnswerOutcome.Busy, refused ?? "inbox:refused"); }
         if (receipt.State == IdentityConflict && !IsRetry(inbox, envelope)) { return new(AnswerOutcome.Refused, "identity-conflict"); }
         wake(request.Id);
@@ -163,7 +163,7 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
             Schedule.NextTurn, turn, 0, null, "text/plain", 0, Convert.ToHexStringLower(SHA256.HashData([])), ReadOnlyMemory<byte>.Empty, now, null,
             key.ToString("D"), null, null), origin);
         if (Envelope.Validate(envelope, account, now) is { } invalid) { return Refused(invalid); }
-        var (receipt, refused) = inbox.Admit(envelope);
+        var (receipt, refused) = inbox.Admit(envelope, owned: true);
         if (receipt is null) { return new(AnswerOutcome.Busy, refused ?? "inbox:refused"); }
         if (receipt.State == IdentityConflict && !IsRetry(inbox, envelope)) { return Refused("identity-conflict"); }
         wake(session);

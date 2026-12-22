@@ -680,6 +680,7 @@ public sealed class KeeperDrainTests : IDisposable
         using var drain = Drain(Store(), runtime: live)!;
         await drain.StartAsync(); // an empty store: start reconciles nothing
         using var replies = Store();
+        Assert.Null(replies.SetOwner("ls", InputOwner.Legacy, InputOwner.Inbox));
         var reply = new InboxReplies("acct", () => replies, _ => { }, () => now);
         var request = new AgentBridge.Protocol.ReplyRequest { Id = "ls", Request = Guid.NewGuid().ToString(), Text = "hello" };
         Assert.Equal(AgentBridge.Protocol.AnswerOutcome.Queued, (await reply.ReplyAsync(request, null, default)).Outcome);

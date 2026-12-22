@@ -13,7 +13,7 @@ public sealed class EndSessionTests : IDisposable
     readonly string root = Path.Combine(AppContext.BaseDirectory, "end-session-tests", Guid.NewGuid().ToString("N"));
     readonly Guid request = Guid.NewGuid(), nonce = Guid.NewGuid(), stream = Guid.NewGuid();
     readonly string session = Guid.NewGuid().ToString("D");
-    readonly DateTimeOffset now = new(2026, 12, 16, 12, 0, 0, TimeSpan.Zero);
+    DateTimeOffset now = new(2026, 12, 16, 12, 0, 0, TimeSpan.Zero);
     InboxStore? store;
     long seq;
 
@@ -78,6 +78,28 @@ public sealed class EndSessionTests : IDisposable
         Assert.Null(s.Launch(request));
         Assert.Equal((null, InboxStore.NotOwned), s.Admit(Mail()));
         Assert.Equal((null, InboxStore.NotOwned), Open().Admit(Mail()));
+    }
+
+    // A reply's append (InboxReplies) needs the session inbox-owned when it commits, so a late one is refused even once the bounded
+    // ended memory has dropped the session: MaxLaunches later ends evict it.
+    [Fact]
+    public void A_late_reply_append_is_refused_after_the_ended_memory_evicts_its_session()
+    {
+        var s = Named();
+        Assert.Equal(0, s.EndSession(request, "keeper-1"));
+        for (var i = 0; i <= InboxStore.MaxLaunches; i++)
+        {
+            var (r, n) = (Guid.NewGuid(), Guid.NewGuid());
+            now = now.AddSeconds(1); // rows prune oldest first, so this session's is the first one remembered and the first one evicted
+            Assert.Null(s.BeginLaunch(r, n));
+            Assert.Null(s.Register(r, n, "k"));
+            Assert.Null(s.NameSession(r, "k", Guid.NewGuid().ToString("D")));
+            Assert.Equal(0, s.EndSession(r, "k"));
+        }
+        for (var i = 0; i < InboxStore.MaxLaunches; i++) { now = now.AddSeconds(1); Assert.Null(s.BeginLaunch(Guid.NewGuid(), Guid.NewGuid())); }
+        var late = Mail();
+        Assert.Equal((null, InboxStore.NotOwned), s.Admit(late, owned: true));
+        Assert.Null(s.Outcome(late.Fields.OperationId));
     }
 
     [Fact]
