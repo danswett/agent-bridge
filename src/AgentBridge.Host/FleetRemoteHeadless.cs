@@ -65,17 +65,30 @@ public sealed class FleetRemoteHeadless(SessionService sessions, AgentAuditLog? 
             || a != action.Account || h != action.SourceDevice || h != channel.PeerId
             || FleetActionEnvelope.SubjectDigest(a, h, se, c, pi.Pid, pi.StartedAt.UtcTicks) != action.Subject)
         { return Reject("scope", input); }
+        // A verified request the session refuses (in-turn, asking, own session) is metered too, so a peer cannot loop it; a conversion is refunded.
+        if (!rates.TryAllow(channel.PeerId, Op, out var token)) { return Refused("policy"); }
         var result = await sessions.ConvertToHeadlessAsync(input.Session, audit, "in", AgentProtocol.Principal(h, se), [], self: se, agent: true,
             request: input.Request.ToString("D"));
-        return result.Outcome == ToHeadlessOutcome.Converted ? result : Refused(Code(result.Reason));
+        if (result.Outcome == ToHeadlessOutcome.Converted) { rates.Refund(channel.PeerId, Op, token); return result; }
+        return Refused(Code(result.Reason));
     }
 
-    // Only a reason code crosses back to the other host; the two free-text refusals have codes of their own.
+    // The codes that may cross between hosts, either way: this host's refusals and the conversion's own (LaunchService, StopService,
+    // Discovery's holder check). Anything else, a new code included, is "refused" until it is listed here.
+    internal static readonly IReadOnlySet<string> Codes = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "kill-switch", "policy", "bad-argument", "warming-up", "scope", "no-session", "headless-unavailable", "own-session",
+        "reply-path-not-ready", "session-ended", "folder-unknown", "console-did-not-exit", "already-headless", "in-turn", "lane-error",
+        "asking", "not-ready", "busy", "composer-busy", "other-holder", "holders-unknown", "exit-not-typed", "host-stopping",
+        "not-copilot", "process-unknown", "unsupported-platform", "refused",
+    };
+
+    // Only a listed code crosses back to the other host; the two free-text refusals have codes of their own.
     internal static string Code(string? reason) => reason switch
     {
         "no such session" => "no-session",
         "this host cannot convert sessions to headless" => "headless-unavailable",
-        { } code when SessionService.ReasonCode().IsMatch(code) => code,
+        { } code when Codes.Contains(code) => code,
         _ => "refused",
     };
 
