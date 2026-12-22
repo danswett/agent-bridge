@@ -24,8 +24,10 @@ public sealed class HeadlessLauncherTests : IDisposable
 
     HeadlessLauncher Open(TimeSpan? wait = null, Func<KeeperProcess, bool>? alive = null, Func<int, AgentBridge.Local.ProcessAncestry>? ancestry = null,
         Func<KeeperProcess>? starts = null, bool composed = true, Func<DateTimeOffset>? clock = null) => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, clock: clock, alive: alive, ancestry: ancestry)
+        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, clock: clock, alive: alive, ancestry: ancestry, log: logged.Enqueue)
     { CommitWait = wait ?? TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) }, composed);
+
+    readonly System.Collections.Concurrent.ConcurrentQueue<string> logged = new();
 
     static HeadlessStart Start(Guid key, Action<string>? committed = null, Action? ended = null) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
         key, "phone", @"C:\work", @"C:\fake\copilot.exe", "gpt-6.1-sol", true, new Dictionary<string, string?> { ["COPILOT_GITHUB_TOKEN"] = "pat", ["AGENT_BRIDGE_TOKEN"] = "agent-token" }) { Committed = committed, Ended = ended };
@@ -831,6 +833,66 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Null(await resuming);
         Assert.Equal(key, Store()!.LaunchOf(session));
         Assert.Empty(Store()!.SuspendedLaunches());
+    }
+
+    // #8288 headless parity: an adopted session's effort and context are kept with its spawn settings and read back for its resume; a file
+    // from before them reads as none. A blank or non-string one also reads as none, logged, and the session still resumes (Fable: an
+    // optional field must not cost the session, since a given-up resume is never cleared).
+    [Theory]
+    [InlineData(null, null, null, null)]
+    [InlineData("\"high\"", "\"long_context\"", "high", "long_context")]
+    [InlineData("\" \"", null, null, null)]
+    [InlineData("5", "\"\"", null, null)]
+    public void A_suspended_launch_keeps_its_effort_and_context(string? effortJson, string? contextJson, string? effort, string? context)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var settings = new HeadlessSuspended(Guid.NewGuid(), Guid.NewGuid().ToString("D"), @"C:\typed", "claude-haiku-4.5", false, 1);
+        Assert.Null(headless.Adopt(settings));
+        var file = Path.Combine(root, "launches", settings.Key.ToString("N") + ".json");
+        Assert.DoesNotContain("effort", File.ReadAllText(file));
+        var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsObject();
+        if (effortJson is not null) { json["effort"] = System.Text.Json.Nodes.JsonNode.Parse(effortJson); }
+        if (contextJson is not null) { json["context"] = System.Text.Json.Nodes.JsonNode.Parse(contextJson); }
+        File.WriteAllText(file, json.ToJsonString());
+        var failed = new List<string>();
+        var reopened = Open();
+        reopened.ResumeFailed = (s, _) => failed.Add(s);
+        Assert.Equal(settings with { Effort = effort, Context = context }, Assert.Single(reopened.Suspended()));
+        Assert.Empty(failed);
+        var unread = (effortJson is not null && effort is null ? 1 : 0) + (contextJson is not null && context is null ? 1 : 0);
+        Assert.Equal(unread, logged.Count(l => l.StartsWith($"launch {settings.Key.ToString("D")[..8]}: its kept") && l.EndsWith("resumes with the default")));
+    }
+
+    // #8447 review HnR09: an adopted session's tuning is written with its spawn settings, so it survives the host restart of an app update.
+    [Fact]
+    public void An_adopted_session_writes_its_effort_and_context()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var settings = new HeadlessSuspended(Guid.NewGuid(), Guid.NewGuid().ToString("D"), @"C:\typed", "claude-haiku-4.5", false, 1)
+        {
+            Effort = "high",
+            Context = "long_context",
+        };
+        Assert.Null(headless.Adopt(settings));
+        var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(Path.Combine(root, "launches", settings.Key.ToString("N") + ".json")))!;
+        Assert.Equal(("high", "long_context"), ((string?)json["effort"], (string?)json["context"]));
+        Assert.Equal(settings, Assert.Single(Open().Suspended()));
+    }
+
+    [Fact]
+    public async Task A_headless_launch_hands_its_effort_and_context_to_the_keeper()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var key = Guid.NewGuid();
+        _ = headless.LaunchAsync(Start(key) with { Effort = "xhigh", Context = "long_context" }, CancellationToken.None);
+        var arguments = spawned[^1].Arguments;
+        Assert.Equal(("xhigh", "long_context"), (Value(arguments, "--effort"), Value(arguments, "--context")));
+        _ = headless.LaunchAsync(Start(Guid.NewGuid()), CancellationToken.None);
+        Assert.DoesNotContain("--effort", spawned[^1].Arguments);
+        Assert.DoesNotContain("--context", spawned[^1].Arguments);
     }
 
     // A suspended launch whose spawn settings were not kept cannot be resumed as it was: it is given up at once.
