@@ -10,7 +10,9 @@ name: Publish pending release
 # to open. The schedule stays for main idle after a deferral.
 # On the release train (vars.AB_CI_RELEASE_TRAIN, docs/design/validation-rings-and-release-train.md §3.10) a push publishes
 # nothing; instead this dispatches ci.yml's release=train run of main's head once the newest release is 4 hours old and that
-# head's R0 and R1 passed. Full finishing on main wakes it too, so a head is dispatched when its R1 turns green.
+# head's R0 and R1 passed. Full finishing on main wakes it too, so a head is dispatched when its R1 turns green. When no commit has
+# both (main's pushed FULL runs stand down for a newer head), it creates train/<sha> for the newest FAST-green commit and dispatches
+# FULL there; that run finishing wakes it, and it deletes the ref once FULL failed, the train ran, or the commit is too old (#9170).
 on:
   schedule:
     - cron: '*/5 * * * *'
@@ -18,7 +20,7 @@ on:
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [CI, Full]
     types: [completed]
-    branches: [main]
+    branches: [main, 'train/**']
   workflow_dispatch:
 
 permissions:
@@ -30,12 +32,14 @@ concurrency:
 
 jobs:
   pending:
-    if: github.repository == 'danswett/agent-bridge' && (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push')
+    if: >-
+      github.repository == 'danswett/agent-bridge' && (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push' ||
+      (github.event.workflow_run.event == 'workflow_dispatch' && startsWith(github.event.workflow_run.head_branch, 'train/')))
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
-      contents: read
-      actions: write # re-running one publish job, or dispatching the release train
+      contents: write # creating and deleting the train's train/<sha> refs, at commits already on main; nothing else
+      actions: write # re-running one publish job, or dispatching the release train or its FULL run
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
