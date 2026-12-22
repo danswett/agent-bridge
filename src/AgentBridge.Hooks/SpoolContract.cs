@@ -359,41 +359,45 @@ public static class SpoolContract
         return false;
     }
 
-    // An expired note is moved out of its slot under a name only this call uses, and judged again there: between the look
-    // and the move the host may have taken it and another hook put a fresh note in the slot, which a delete by the slot's
-    // name would have lost. A fresh one taken by mistake goes back to a free slot, or to a free claim name for the host to
-    // journal. A prune name left behind is a .json.tmp, which the host removes once it is an hour old.
+    // An expired note moves to its slot's own claim name, so the slot stays taken, and is judged again there: between the
+    // look and the move the host may have taken it and another hook put a fresh note in the slot, which a delete by the
+    // slot's name would have lost. A fresh one taken by mistake stays a claim for the host to journal. A prune name left
+    // behind is a .json.tmp, which the host removes once it is an hour old.
     static bool Prune(string directory, int slot, DateTimeOffset now, int pid)
     {
         var path = FailureSlot(directory, slot);
-        if (new FileInfo(path) is not { Exists: true } old || !FailureExpired(old.LastWriteTimeUtc, now)) { return false; }
+        var claim = FailureClaim(directory, slot);
+        // A claim an interrupted host left past its age: the host would drop it unjournaled, so it holds no slot.
+        if (Expired(claim, now)) { return Drop(directory, claim, now, pid); }
+        if (!Expired(path, now)) { return false; }
         BeforePrune?.Invoke(path);
+        // Under the slot's own claim name, so the slot stays taken throughout and no hook refills it meanwhile.
+        File.Move(path, claim, overwrite: false);
+        AfterPruneMove?.Invoke(path);
+        return Drop(directory, claim, now, pid);
+    }
+
+    static bool Expired(string path, DateTimeOffset now) => new FileInfo(path) is { Exists: true } f && FailureExpired(f.LastWriteTimeUtc, now);
+
+    // An expired claim is moved under a name only this call uses and judged again there. A fresh one (the host took the
+    // old note and another hook's took its place) stays a claim, which the host journals as one it had taken.
+    static bool Drop(string directory, string claim, DateTimeOffset now, int pid)
+    {
+        if (!Expired(claim, now)) { return false; }
         Span<byte> suffix = stackalloc byte[4];
         RandomNumberGenerator.Fill(suffix);
         var pruning = Path.Combine(directory, FileName(now, pid, suffix) + ".tmp");
-        File.Move(path, pruning, overwrite: false);
-        AfterPruneMove?.Invoke(path);
-        if (FailureExpired(File.GetLastWriteTimeUtc(pruning), now))
+        File.Move(claim, pruning, overwrite: false);
+        var expired = FailureExpired(File.GetLastWriteTimeUtc(pruning), now);
+        if (!expired)
         {
-            try { File.Delete(pruning); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-            return true;
-        }
-        for (var free = 0; free < MaxFailures; free++)
-        {
-            if (File.Exists(FailureClaim(directory, free))) { continue; }
-            try { File.Move(pruning, FailureSlot(directory, free), overwrite: false); return false; }
+            try { File.Move(pruning, claim, overwrite: false); return false; }
+            // Its claim name refilled meanwhile: it fits nowhere, as if it had come last.
             catch (IOException) when (File.Exists(pruning)) { }
         }
-        // Every slot taken since: hand the note to the host under a free claim name, which its next pass journals as one it
-        // had taken. Only with every claim name taken too does it fit nowhere, as if it had come last.
-        for (var free = 0; free < MaxFailures; free++)
-        {
-            try { File.Move(pruning, FailureClaim(directory, free), overwrite: false); return false; }
-            catch (IOException) when (File.Exists(pruning)) { }
-        }
-        File.Delete(pruning);
-        return false;
+        try { File.Delete(pruning); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        return expired;
     }
 
     // A test's way into the moment between finding a note expired and moving it.

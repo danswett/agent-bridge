@@ -524,10 +524,10 @@ public sealed class HookRunnerTests : IDisposable
         Assert.Contains(notes, n => File.ReadAllText(n).Contains("System.TimeoutException", StringComparison.Ordinal));
     }
 
-    // Review on #8183: the fresh note moved out by mistake found its slot filled again by another hook before it went back,
-    // and every other slot taken. It is handed to the host under a claim name rather than deleted.
+    // Review on #8183: the fresh note taken by mistake keeps its slot while it is judged, so a hook failing meanwhile finds
+    // no room rather than refilling that slot, and notes and claims together never exceed MaxFailures.
     [Fact]
-    public void A_fresh_note_moved_out_by_mistake_is_kept_for_the_host_when_every_slot_is_taken_again()
+    public void A_fresh_note_taken_by_mistake_keeps_its_slot_from_a_hook_failing_meanwhile()
     {
         var folder = SpoolContract.FailureDirectory(Runtime);
         for (var i = 0; i < SpoolContract.MaxFailures; i++) { Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, i)); }
@@ -538,13 +538,41 @@ public sealed class HookRunnerTests : IDisposable
             File.WriteAllText(path, """{"v":1,"type":"System.TimeoutException"}""");
             File.SetLastWriteTimeUtc(path, _now.UtcDateTime);
         };
-        SpoolContract.AfterPruneMove = path => File.WriteAllText(path, """{"v":1,"type":"System.InvalidOperationException"}""");
+        bool? meanwhile = null;
+        SpoolContract.AfterPruneMove = _ =>
+        {
+            SpoolContract.AfterPruneMove = null;
+            meanwhile = SpoolContract.RecordFailure(Runtime, "9.9.9", "System.InvalidOperationException", _now, 10);
+        };
         try { Assert.False(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 9, out _)); }
         finally { (SpoolContract.BeforePrune, SpoolContract.AfterPruneMove) = (null, null); }
 
-        var kept = Enumerable.Range(0, SpoolContract.MaxFailures).Select(slot => SpoolContract.FailureClaim(folder, slot)).Where(File.Exists).ToArray();
-        Assert.Single(kept);
-        Assert.Contains("System.TimeoutException", File.ReadAllText(kept[0]), StringComparison.Ordinal);
+        Assert.False(meanwhile);
+        Assert.Equal(SpoolContract.MaxFailures, Directory.GetFiles(folder).Length);
+        Assert.Contains("System.TimeoutException", File.ReadAllText(SpoolContract.FailureClaim(folder, 1)), StringComparison.Ordinal);
+        Assert.DoesNotContain(Directory.GetFiles(folder), n => File.ReadAllText(n).Contains("InvalidOperation", StringComparison.Ordinal));
+    }
+
+    // Review on #8183: a claim an interrupted host left past its age holds no slot. A new failure takes it back rather
+    // than finding the folder full, and counts it expired.
+    [Fact]
+    public void An_expired_claim_an_interrupted_host_left_frees_its_slot()
+    {
+        var folder = SpoolContract.FailureDirectory(Runtime);
+        Directory.CreateDirectory(folder);
+        var claim = SpoolContract.FailureClaim(folder, 0);
+        File.WriteAllText(claim, """{"v":1,"type":"System.TimeoutException"}""");
+        File.SetLastWriteTimeUtc(claim, (_now - TimeSpan.FromDays(8)).UtcDateTime);
+        foreach (var slot in new[] { 1, 2 })
+        {
+            File.WriteAllText(SpoolContract.FailureSlot(folder, slot), """{"v":1,"type":"System.Exception"}""");
+            File.SetLastWriteTimeUtc(SpoolContract.FailureSlot(folder, slot), _now.UtcDateTime);
+        }
+
+        Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 3, out var expired));
+        Assert.Equal(1, expired);
+        Assert.False(File.Exists(claim));
+        Assert.Equal(SpoolContract.MaxFailures, Directory.GetFiles(folder).Length);
         Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
     }
 
