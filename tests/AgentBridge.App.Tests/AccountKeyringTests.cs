@@ -189,6 +189,25 @@ public sealed class AccountKeyringTests
         Assert.Equal(key.EpochKey, (await a.Ring.PullAsync()).Key!.EpochKey);
     }
 
+    // #9055 review: a keyring that confirmed its own wrap for one epoch still repairs it for the next.
+    [Fact]
+    public async Task A_keyring_whose_own_wrap_was_confirmed_for_an_old_epoch_repairs_it_for_a_new_one()
+    {
+        var records = new Records();
+        var a = Make(records);
+        await a.Ring.PullAsync();
+        records.Rows.Clear();
+        var fail = true;
+        records.OnPut = (kind, commit) => { if (kind == "keywrap" && fail) { fail = false; return Lost; } return commit(); };
+        var tab = new AccountKeyring(records, new(a.Id, a.Key), Account, a.Store);
+        var key = (await tab.PullAsync()).Key!;
+        Assert.False(records.Rows.ContainsKey($"keywrap/{a.Id}"));
+        Assert.Equal(AccountKeyringState.Ready, (await a.Ring.PullAsync()).State);
+        Assert.True(records.Rows.ContainsKey($"keywrap/{a.Id}"));
+        a.Store.Values.Clear();
+        Assert.Equal(key.EpochKey, (await a.Ring.PullAsync()).Key!.EpochKey);
+    }
+
     [Fact]
     public async Task Two_first_pulls_sharing_one_store_whose_winning_manifest_write_lost_its_reply_keep_the_winning_key()
     {

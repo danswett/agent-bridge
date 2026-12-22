@@ -117,13 +117,13 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         var hash = ManifestHash(m);
         var listed = m.Holders.Contains(Me) || m.Pending.Any(p => p.Id == Me);
         var key = await KeptAsync(m);
-        if (key is null && listed && (key = await UnwrapAsync(m, hash)) is not null) selfWrapped = true;
+        if (key is null && listed && (key = await UnwrapAsync(m, hash)) is not null) selfWrapped = m.Epoch;
         if (key is null)
         {
             if (!listed) await AskAsync(m, got.Version);
             return new(AccountKeyringState.Waiting);
         }
-        if (m.Holders.Contains(Me) && !selfWrapped) selfWrapped = await EnsureSelfWrapAsync(m, hash, key.EpochKey);
+        if (m.Holders.Contains(Me) && selfWrapped != m.Epoch && await EnsureSelfWrapAsync(m, hash, key.EpochKey)) selfWrapped = m.Epoch;
         if (m.Holders.Contains(Me) && (m.Pending.Count > 0 || m.Dropped > 0)) await ServeAsync(m, hash, got.Version, key.EpochKey);
         return new(AccountKeyringState.Ready, key);
     }
@@ -177,13 +177,13 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         if (put.Error is not null) return Unavailable(put.Error);
         await Keep(epoch, epochKey);
         // Its own wrap (§4), so it can recover the key if this device's storage is cleared.
-        selfWrapped = await WrapToAsync(m, ManifestHash(m), epochKey, new(Me, Codec.Base64Url(Point)));
+        if (await WrapToAsync(m, ManifestHash(m), epochKey, new(Me, Codec.Base64Url(Point)))) selfWrapped = epoch;
         return new(AccountKeyringState.Ready, new(epochKey, epoch));
     }
 
-    // A holder's own wrap, checked once per keyring and repaired until it is in place, so a failed first
+    // A holder's own wrap, checked once per epoch and repaired until it is in place, so a failed first
     // wrap does not leave the only holder unable to recover after its kept key goes.
-    bool selfWrapped;
+    string? selfWrapped;
     async Task<bool> EnsureSelfWrapAsync(P1Manifest m, string hash, byte[] epochKey)
     {
         var wrap = await records.GetAsync(KeywrapKind, Me);
