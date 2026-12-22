@@ -137,4 +137,18 @@ public sealed class RoleOrderTests : IDisposable
         Assert.Equal([C, B], Ids(drawn.Sessions));
         Assert.True(edits > 0);
     }
+
+    // #8242 review: the role seats read are one account's, so a pin under the next account is its session's, not that role's.
+    [Fact]
+    public void An_account_switch_drops_the_role_holders_read_for_the_account_before()
+    {
+        var order = new SessionOrder(null);
+        order.UseAccount("1");
+        order.SetHolders(Holds(A));
+        order.UseAccount("2");
+        order.SetPinned(K(A), true);
+        order.SetHolders(new Dictionary<string, string>());
+        Assert.True(order.IsPinned(K(A)));
+        Assert.False(order.IsPinned(SessionOrder.KeyOf(RoleSeats.RoleHost, Role)));
+    }
 }

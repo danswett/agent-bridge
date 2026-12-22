@@ -312,6 +312,8 @@ public sealed class SessionOrder
         }
         state.GroupListed.Clear();
         foreach (var (k, v) in next.GroupListed ?? []) { state.GroupListed[k] = v; }
+        // The role seats read were the account before's; the next account's are read anew.
+        holders = new Dictionary<string, string>(StringComparer.Ordinal);
         (shownPinned, shownSessions, pending) = ([], [], new(StringComparer.Ordinal));
         Save();
         return true;

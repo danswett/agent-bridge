@@ -145,6 +145,25 @@ public sealed class FleetTests : IAsyncLifetime
         Assert.False(TestUi.Read(() => main.Order.IsPinned(SessionOrder.KeyOf("remote-id", "there"))));
     }
 
+    // #8242 review: a seat read that an account switch overtook is the account before's, so its holders are not taken.
+    [Fact]
+    public async Task A_seat_read_an_account_switch_overtook_is_not_applied()
+    {
+        const string role = "0f9c2b0e-7d1a-4c55-9a3e-1b2c3d4e5f60";
+        var successor = Guid.NewGuid().ToString();
+        TestUi.Read(() => { main.Order.SetPinned(SessionOrder.KeyOf(RoleSeats.RoleHost, role), true); return 0; });
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        link.SeatsHeld = held;
+        link.Seats = JsonDocument.Parse($$"""[{ "roleId": "{{role}}", "binding": { "state": "active", "holderSessionId": "{{successor}}" } }]""").RootElement;
+        await BothMachinesAsync();
+        await Wait.UntilAsync(() => { clock.Advance(Fleet.SeatsDelay); return link.SeatReads > 0; }, "the seats asked");
+        link.Switch();
+        held.SetResult();
+        await Wait.UntilAsync(() => link.SeatsReplied > 0, "the seats replied");
+        await Task.Delay(250);
+        Assert.False(TestUi.Read(() => main.Order.IsPinned(SessionOrder.KeyOf("remote-id", successor))));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1947,10 +1966,16 @@ public sealed class FleetTests : IAsyncLifetime
         public JsonElement? Seats { get; set; }
         int seatReads;
         public int SeatReads => Volatile.Read(ref seatReads);
-        public Task<JsonElement?> SeatsAsync(CancellationToken ct)
+        // While set, a seat read waits for it; SeatsReplied counts reads that have returned.
+        public TaskCompletionSource? SeatsHeld { get; set; }
+        int seatsReplied;
+        public int SeatsReplied => Volatile.Read(ref seatsReplied);
+        public async Task<JsonElement?> SeatsAsync(CancellationToken ct)
         {
             Interlocked.Increment(ref seatReads);
-            return Task.FromResult(Seats);
+            if (SeatsHeld is { } held) { await held.Task; }
+            Interlocked.Increment(ref seatsReplied);
+            return Seats;
         }
 
         public Task<string?> ForgetAsync(string machineId, CancellationToken ct)
