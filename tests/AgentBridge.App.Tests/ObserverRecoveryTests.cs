@@ -274,6 +274,18 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Empty(starts);
     }
 
+    // A root alias that launched the previous pair and exited while the lock was awaited: the pair is seen again under
+    // it, so that start is done and no second one is made (7Hh2ZY).
+    [Fact]
+    public void A_previous_pair_started_while_the_lock_is_awaited_is_done_and_not_started_again()
+    {
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => true, starts.Add, (pid, _) => table.ContainsKey(pid)) { Time = new Ending(() => Pair(100, 101, "current", alias: 2)) }.Actions;
+
+        Assert.True(actions.StartPreviousPair(Record));
+        Assert.Empty(starts);
+    }
+
     // A start that fails (the image gone, access refused) leaves the step pending for the next pass, never escapes it.
     [Fact]
     public void A_start_that_fails_leaves_the_step_pending()

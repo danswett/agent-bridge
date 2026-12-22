@@ -141,6 +141,8 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         if (held is null || Time.GetUtcNow() >= UpdateTransaction.Deadline(record)) { return false; }
         // Proven again under the lock: a pair that ended while it was awaited is not done; the next look takes the start path.
         if (running && install.PairIn(previous) is null) { return false; }
+        // A root alias that launched the previous pair and exited meanwhile (7Hh2ZY): that pair is started, not a second.
+        if (!running && install.PairIn(previous) is not null) { running = true; }
         // And a root alias that came up meanwhile (a person's, or the launcher restarting) is not started a second time.
         if (!running && install.RootAliasMayRun(control)) { return false; }
         var marker = Path.Combine(profileFolder, HostLauncherContract.StopMarker);
