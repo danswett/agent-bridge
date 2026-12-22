@@ -839,8 +839,9 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
 
     // followSuccessor (owner S54): an exact full id proven ended or absent is answered by the one session that declares it replaced
     // it (roster replaces), hop by hop through ended successors. Only rows from covering machines count, never a name or short id;
-    // two successors of one id are ambiguous, and a cycle or a chain past the hop cap keeps the original notFound. Slice D: a row
-    // succeeds every id in its replacesChain, and only the nearest count, so a live Y still answers before the Z that replaced it.
+    // two successors of one id are ambiguous, and a cycle (through any live row a candidate's lineage names) or a chain past the
+    // hop cap keeps the original notFound. Slice D: a row succeeds every id in its replacesChain, and only the nearest count, so a
+    // live Y still answers before the Z that replaced it.
     static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine, DateTimeOffset now, out string outcome, bool followSuccessor)
     {
         var answer = FindExact(snapshot, sessionId, machine, now, out outcome);
@@ -854,7 +855,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             var all = covering.SelectMany(x => x.Sessions.Where(s => s.Lineage.Contains(from) && !FleetSessionMatch.IsStale(s))
                 .Select(s => (Machine: x, Session: s, Id: FleetSessionId.ForNode(s.SessionId, s.Node)))).Where(r => r.Id is not null).ToList();
             var ids = all.Select(r => r.Id!).ToHashSet(StringComparer.Ordinal);
-            if (LineagesCycle(all.Select(r => (r.Id!, r.Session.Lineage)), ids)) { return answer; }
+            if (LineagesCycle(LineageClosure(covering, all.Select(r => (r.Id!, r.Session.Lineage))), null)) { return answer; }
             var next = all.Where(r => !r.Session.Lineage.Any(o => o != r.Id && ids.Contains(o))).ToList();
             if (next.Count == 0) { return answer; }
             if (next.Select(r => r.Id).Distinct(StringComparer.Ordinal).Count() >= 2)
@@ -889,12 +890,34 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         return answer;
     }
 
-    // True when the candidates' lineages, restricted to the candidates themselves, contain a cycle (including a row naming itself).
-    // Kahn's traversal from the queue of rows naming no other candidate: each row and lineage edge is visited once.
-    internal static bool LineagesCycle(IEnumerable<(string Id, IReadOnlyList<string> Lineage)> rows, HashSet<string> ids)
+    // The candidates plus every live covering row their lineages name, transitively: a cycle through a row that does not itself
+    // name `from` (Z replaces Y and X, Y replaces Z) is still a cycle. Each row is added once.
+    static List<(string Id, IReadOnlyList<string> Lineage)> LineageClosure(List<FleetMachine> covering, IEnumerable<(string Id, IReadOnlyList<string> Lineage)> start)
     {
+        var byId = covering.SelectMany(x => x.Sessions).Where(s => !FleetSessionMatch.IsStale(s))
+            .Select(s => (Id: FleetSessionId.ForNode(s.SessionId, s.Node), s.Lineage)).Where(r => r.Id is not null)
+            .ToLookup(r => r.Id!, r => r.Lineage, StringComparer.Ordinal);
+        var rows = start.ToList();
+        var seen = rows.Select(r => r.Id).ToHashSet(StringComparer.Ordinal);
+        for (var i = 0; i < rows.Count; i++)
+        {
+            foreach (var named in rows[i].Lineage)
+            {
+                if (!seen.Add(named)) { continue; }
+                foreach (var lineage in byId[named]) { rows.Add((named, lineage)); }
+            }
+        }
+        return rows;
+    }
+
+    // True when the rows' lineages, restricted to `ids` (default: the rows themselves), contain a cycle (including a row naming itself).
+    // Kahn's traversal from the queue of rows naming no other row: each row and lineage edge is visited once.
+    internal static bool LineagesCycle(IEnumerable<(string Id, IReadOnlyList<string> Lineage)> rows, HashSet<string>? ids)
+    {
+        var list = rows as IReadOnlyCollection<(string Id, IReadOnlyList<string> Lineage)> ?? rows.ToList();
+        ids ??= list.Select(r => r.Id).ToHashSet(StringComparer.Ordinal);
         var edges = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
-        foreach (var (id, lineage) in rows)
+        foreach (var (id, lineage) in list)
         {
             if (!edges.TryGetValue(id, out var set)) { edges[id] = set = new(StringComparer.Ordinal); }
             set.UnionWith(lineage.Where(ids.Contains));

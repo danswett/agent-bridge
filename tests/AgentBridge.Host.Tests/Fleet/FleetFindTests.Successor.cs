@@ -71,6 +71,8 @@ public sealed partial class FleetFindTests
     {
         if (!OperatingSystem.IsWindows()) { return; }
         Assert.Equal("notFound", Text(await Follow(Op(On(Row(Y, "idle", Z, Z, X), Row(Z, "idle", Y, Y, X), Row(W, "idle", X))), X), "result"));
+        // A live row a candidate's chain names is in the graph even when it does not succeed X itself: Y replaces Z replaces Y.
+        Assert.Equal("notFound", Text(await Follow(Op(On(Row(Z, "idle", Y, Y, X), Row(Y, "idle", Z))), X), "result"));
         static string S(int n) => $"{n:x8}-0000-4000-8000-000000000000";
         FleetSession Last(int hops) => Row(S(hops), "idle", S(hops - 1), [.. Enumerable.Range(1, hops - 1).Reverse().Select(S)]);
         Assert.Equal("notFound", Text(await Follow(Op(On(Row(S(1), "ended", X), Last(9))), X), "result"));
