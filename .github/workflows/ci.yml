@@ -2172,15 +2172,24 @@ jobs:
           Copy-Item -LiteralPath $package $handoff.FullName
           $copy = Join-Path $handoff.FullName (Split-Path $package -Leaf)
           New-Item -ItemType Directory -Force "$root/packages" | Out-Null
-          $p = Start-Process "$root/Update.exe" -ArgumentList '--silent', 'apply', '--package', "`"$copy`"", '--norestart', '--rootDir', "`"$root`"", '--packageDir', "`"$root\packages`"" -PassThru
-          if (-not $p.WaitForExit(300000)) { Stop-Process -Id $p.Id; Write-Error 'apply did not finish'; exit 1 }
-          $manifest = Get-Content "$root/current/sq.version" -Raw
-          Write-Output $manifest
-          if ($p.ExitCode -or $manifest -cnotmatch "<version>$([regex]::Escape($env:APP_VERSION))</version>") {
+          $p = $null
+          # Every failure (timeout, a bad exit, a missing or wrong manifest, the PE check, any exception) ends here:
+          # a still-running Update.exe is stopped and waited for, then the logs it left are dumped.
+          function Fail([string] $why) {
+            if ($p -and -not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; $null = $p.WaitForExit(30000) }
             Get-ChildItem $root, "$env:LOCALAPPDATA/velopack" -Filter *.log -Recurse -ErrorAction SilentlyContinue | ForEach-Object { Write-Output "== $($_.FullName)"; Get-Content $_.FullName -Tail 80 }
-            Write-Error "$env:PREVIOUS's Update.exe did not apply $env:APP_VERSION (exit $($p.ExitCode))"; exit 1
+            Write-Output "::error::$why"; exit 1
           }
-          if ((Get-PeMachine ([IO.File]::ReadAllBytes("$root/current/AgentBridge.exe"))) -ne 'x64') { Write-Error 'the applied AgentBridge.exe is not x64'; exit 1 }
+          try {
+            $p = Start-Process "$root/Update.exe" -ArgumentList '--silent', 'apply', '--package', "`"$copy`"", '--norestart', '--rootDir', "`"$root`"", '--packageDir', "`"$root\packages`"" -PassThru
+            if (-not $p.WaitForExit(300000)) { Fail "$env:PREVIOUS's Update.exe did not finish applying $env:APP_VERSION in 5 minutes" }
+            if ($p.ExitCode) { Fail "$env:PREVIOUS's Update.exe did not apply $env:APP_VERSION (exit $($p.ExitCode))" }
+            if (-not (Test-Path -LiteralPath "$root/current/sq.version")) { Fail "$env:PREVIOUS's Update.exe left no current/sq.version" }
+            $manifest = Get-Content "$root/current/sq.version" -Raw
+            Write-Output $manifest
+            if ($manifest -cnotmatch "<version>$([regex]::Escape($env:APP_VERSION))</version>") { Fail "$env:PREVIOUS's Update.exe did not apply $env:APP_VERSION (current is not it)" }
+            if ((Get-PeMachine ([IO.File]::ReadAllBytes("$root/current/AgentBridge.exe"))) -ne 'x64') { Fail 'the applied AgentBridge.exe is not x64' }
+          } catch { Fail "applying $env:APP_VERSION with $env:PREVIOUS's Update.exe failed: $_" }
           Write-Output "$env:PREVIOUS's Update.exe applied $env:APP_VERSION in place"
 
   publish-gate:
