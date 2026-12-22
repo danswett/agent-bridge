@@ -9,8 +9,10 @@ namespace AgentBridge.Host;
 
 internal static class ManagedBundleCommands
 {
+    // A person at this machine's own terminal: on Windows a scheduled task or a service (no interactive session) is nobody (#6112 Hp1J-).
     public static CallerGuard Guard(Func<IReadOnlyList<AgentBridge.Local.KnownProcess>> known, Func<string?> processPath) =>
-        new(known, null, hostImage: processPath());
+        new(known, null, hostImage: processPath(),
+            sessionOf: OperatingSystem.IsWindows() ? CallerGuard.SessionOf : null, scheduler: CallerGuard.SchedulerProcess);
 
     sealed record Manifest(string Repository, string Commit, string InstallPath);
     sealed record Version(string Repository, string Commit, string Slot);
