@@ -29,7 +29,7 @@ static partial class CiPlan
     const string BuildOnceRestore = "dotnet restore AgentBridge.slnx --nologo";
     const string BuildOnceShares = BuildOnceHosted + " && steps.take-build.outputs.taken != 'true' && (matrix.os == 'windows-latest' && matrix.shard == '2' || matrix.os == 'ubuntu-latest' && matrix.shard == '1')";
     // The look, unpack and stage scripts, whole: the manifest check (commit, system, SHA-256) before the unpack is in them.
-    const string BuildOnceScripts = "B39F3D965942056FF9322277903FB51D9889530F833E8FB8AE94E86879DDE74F";
+    const string BuildOnceScripts = "E0CC0F49C26BEE1DC07DCB5906296E869256E77ED64527D12D18281CDDC4C71F";
     const string PublishGate = "publish-gate";
     // The output the plan job sets, outside the selector, when the whole ring must run: it gates
     // nothing by its own name.
@@ -273,7 +273,8 @@ static partial class CiPlan
             {
                 var shards = matrix is null ? null : Child(matrix, "shard") as YamlSequenceNode;
                 var excluded = matrix is null ? null : Child(matrix, "exclude") as YamlSequenceNode;
-                if (matrix?.Children.Count != 3 || shards is null || !shards.Children.Select(n => n.ToString()).SequenceEqual(["1", "2", "3", "4", "5", "6", "7", "8", "9"])
+                if (matrix?.Children.Count != 3 || shards is null || !shards.Children.Select(n => n.ToString()).SequenceEqual(["5", "6", "7", "8", "9", "1", "2", "3", "4"])
+                    || matrix.Children.Keys.First().ToString() != "shard"
                     || Normalize(Scalar(product, "name") ?? "") != ProductShardName || excluded?.Children.Count != 13
                     || !excluded.Children.OfType<YamlMappingNode>().All(e => e.Children.Count == 2)
                     || !excluded.Children.OfType<YamlMappingNode>().Select(e => $"{Scalar(e, "os")}/{Scalar(e, "shard")}").SequenceEqual(["windows-11-arm/2", "windows-11-arm/3", "windows-11-arm/4", "windows-11-arm/5", "windows-11-arm/6", "windows-11-arm/7", "windows-11-arm/8", "windows-11-arm/9", "ubuntu-latest/5", "ubuntu-latest/6", "ubuntu-latest/7", "ubuntu-latest/8", "ubuntu-latest/9"]))
