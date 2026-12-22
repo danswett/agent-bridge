@@ -59,7 +59,7 @@ const REDUCED = '(prefers-reduced-motion: reduce)';
 const FOCUSABLE = 'textarea, input, button, select, a[href], [tabindex]:not([tabindex="-1"])';
 
 export class CollapsingFoot {
-  #view; #slot; #bar; #copy; #scroller; #win; #doc; #reduced;
+  #view; #slot; #bar; #copy; #scroller; #win; #doc; #reduced; #onCoverage;
   #fold = new Fold();
   #on = false;
   #focusInside = false;
@@ -74,12 +74,13 @@ export class CollapsingFoot {
 
   // view: the session's view, which carries the properties the CSS reads. slot: the reply area.
   // bar: the pinned bar, and copy, the drawn copy of the box it holds. scroller: the conversation.
-  constructor({ view, slot, bar, copy, scroller, win = globalThis.window }) {
+  constructor({ view, slot, bar, copy, scroller, onCoverage = () => {}, win = globalThis.window }) {
     this.#view = view;
     this.#slot = slot;
     this.#bar = bar;
     this.#copy = copy;
     this.#scroller = scroller;
+    this.#onCoverage = onCoverage;
     this.#win = win;
     this.#doc = view.ownerDocument;
     this.#reduced = win.matchMedia(REDUCED);
@@ -113,6 +114,7 @@ export class CollapsingFoot {
     v.style.removeProperty('--foot-h');
     this.#slot.style.removeProperty('--fy');
     this.#scroller.style.removeProperty('--fcovered');
+    this.#onCoverage(0);
     for (const a of ['data-fsolid', 'data-foot']) { v.removeAttribute(a); }
     v.classList.remove('fanimating', 'ffading');
   }
@@ -213,7 +215,9 @@ export class CollapsingFoot {
     const fy = paused ? 0 : this.#hidden();
     const p = footParts(fy, this.#room, paused ? 0 : this.#fold.last);
     this.#set('--fy', `${fy}px`, this.#slot);
-    this.#set('--fcovered', `${this.#footH > 0 ? Math.max(this.#barH, this.#footH - fy) : 0}px`, this.#scroller);
+    const covered = this.#footH > 0 ? Math.max(this.#barH, this.#footH - fy) : 0;
+    this.#set('--fcovered', `${covered}px`, this.#scroller);
+    this.#onCoverage(covered);
     if (this.#shown.solid !== p.solid) { this.#shown.solid = p.solid; v.toggleAttribute('data-fsolid', p.solid); }
     if (this.#shown.state !== p.state) { this.#shown.state = p.state; v.dataset.foot = p.state; }
     if (p.solid) { this.#drawCopy(); }

@@ -34,6 +34,11 @@ without private Project access.
 
 ## Claiming work
 
+**Exception:** @welshofer and his agents have standing accepted scope for all of
+agent-bridge (owner decision, Dec 20, 2026). They skip the claiming steps below and
+need no Quality push go; they push their own branches and open their own PRs. Merging
+still goes through the merge rule. See [AGENTS.md, Collaborators](../AGENTS.md).
+
 Before editing, read the canonical issue, recent comments, dependencies and linked
 open PRs. Record the contributor or agent accepting a bounded scope and the next
 deliverable there. If a scope has an accepted owner already, obtain their explicit
@@ -87,6 +92,7 @@ changed lines in either repo, including docs, tests and carried changes; sensiti
 PRs as classified by `quality/merge-rule.yml` stay at 400 WHOLE, with review fixes
 up to 460; larger cuts need written exact-head Chief authority.
 Quality opens PRs/edits bodies, alone gates/arms; GitHub merges on required checks.
+(@welshofer and his agents open and edit their own PRs; see Claiming work.)
 General per-push admission is lifted, not specific held-head/sensitive-cut orders.
 Builders/reviewers never poll: at most one conditional own-PR failure-evidence read
 per 10 minutes. Ready cap 95, plain-English comments <=8 lines; conserve Fleet
@@ -238,6 +244,10 @@ pattern; do not assume load is the cause or raise a bound to make a test pass. C
   Owner-exception candidates, seen failing under load and left as they are: the reply wait in
   `AnswerFlowTests.A_pre_filled_default_kept_is_delivered_once_however_often_the_request_is_resent` (the default 15 s) and in
   `RemoteAuthorizationTests.Relay_answers_audit_the_channel_device_and_relay_origin_not_payload_claims` (`Patience`, 10 s).
+- **A deadlock guard alone** (the independent wall-clock bound on a wait that an event or a fake clock already drives) only reports
+  a stalled test; it does not decide pass or fail. Size it for a loaded shared runner: 30 s to 120 s. Raising a guard below 30 s into
+  that range is not "raising a bound to make a test pass", provided the wait itself stays event- or fake-clock-driven and the guard
+  still fails fast with a message naming what it waited for. Never raise a product timeout or a fake-clock bound this way.
 
 The family to move to these patterns instead of fixing one flake at a time: the per-class `Patience` (10 s, and 90 s in the migration
 tests) in the Host.Tests and App.Tests classes, `SecureChannel.RequestAsync`'s default 15 s timeout, and literal `WaitAsync` bounds
