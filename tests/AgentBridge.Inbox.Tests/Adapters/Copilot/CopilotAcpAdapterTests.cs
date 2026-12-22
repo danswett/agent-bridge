@@ -1451,6 +1451,41 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
     }
 
+    // A real idle read with no turn content yet (while the write completes, before the malformed answer, or after it but before it is
+    // handled) is kept, not dropped: once the answer is seen malformed it settles the turn, so held mail never waits for ever (#8461 HWVaw).
+    [Theory, InlineData("writing"), InlineData("before"), InlineData("after")]
+    public async Task A_real_idle_with_no_turn_content_settles_the_turn_once_its_answer_is_seen_malformed(string when)
+    {
+        Clocked();
+        await Ready();
+        if (when == "writing") { agent.OnPrompt = () => { Runtime("assistant.idle"); agent.Say("""{"jsonrpc":"2.0","method":"_ping"}"""); }; }
+        await adapter.SendAsync(Env("first"), default);
+        var malformed = $$$"""{"jsonrpc":"2.0","id":{{{(await Prompted("first")).GetProperty("id").GetInt64()}}}}""";
+        var held = adapter.SendAsync(Env("second"), default);
+        if (when == "before") { Runtime("assistant.idle"); }
+        agent.Say(malformed);
+        if (when == "after") { Runtime("assistant.idle"); }
+        (await clock.Pending(CopilotAcpAdapter.IdleSettleAfter)).SetResult();
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal<string>(["negotiated", "turn-start", "unknown", "turn-end:idle-unanswered", "turn-start"], await Events(5));
+    }
+
+    [Fact]
+    public async Task A_kept_idle_is_superseded_by_a_later_model_turn()
+    {
+        Clocked();
+        await Ready();
+        await adapter.SendAsync(Env("first"), default);
+        var malformed = $$$"""{"jsonrpc":"2.0","id":{{{(await Prompted("first")).GetProperty("id").GetInt64()}}}}""";
+        Runtime("assistant.idle");
+        Runtime("assistant.turn_start", """{"turnId":"1"}""");
+        agent.Say(malformed);
+        Assert.Equal("unknown", (await Events(3))[^1]);
+        Assert.True(await agent.Silent());
+        Assert.False(clock.Armed(CopilotAcpAdapter.IdleSettleAfter));
+    }
+
     [Fact]
     public async Task A_question_asked_in_a_runtime_turn_is_answerable_in_it_and_closed_when_it_settles()
     {

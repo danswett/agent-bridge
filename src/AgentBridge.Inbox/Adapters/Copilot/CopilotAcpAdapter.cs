@@ -87,9 +87,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // Done: cancelled at its end. Quiet: how long it has gone without runtime activity (any session/update or session event for our session),
     // summed over the silent checks (Checked: when the last one ran). Silent: it has faulted turn-silent, until its next activity. Running: its
     // tool calls not yet completed or failed. Answered: its prompt's answer came malformed, so it ends at its next idle whatever it showed.
-    // Ending: its last top-level model event was its assistant.idle, so SettleAsync may end it at any moment.
+    // Ending: its last top-level model event was its assistant.idle, so SettleAsync may end it at any moment. Kept: a real idle read before
+    // any turn content (its aborted flag and the generation it was read in), for a malformed answer to settle on unless a model turn followed.
     sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End)
     {
+        public (bool Aborted, int Idles)? Kept;
         public readonly CancellationTokenSource Stall = new(), Done = new();
         public bool Acted, Claimed, Ending, Silent, Answered;
         public int Idles;
@@ -146,6 +148,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     string? Live => (current ?? writing)?.Id ?? runtime?.Id; // under gate: the turn a question or tool call now belongs to
     bool early, quiesced, lost, retrying; // early: turn content arrived for `writing` before its write completed
     bool? earlyIdle; // under gate: `writing`'s top-level assistant.idle after its early content (its aborted flag), applied once the write completes
+    bool? keptIdle; // under gate: `writing`'s top-level assistant.idle with no early content, kept on its turn once the write completes
     bool steering; // under gate: a steer is out (marked, written or awaiting its answer); no other is chosen until it settles
     int failures; // prompt errors since the last turn that ended normally
     object? backoff; // the backoff holding `retrying`, so only it, or a withdraw of its prompt, releases it
@@ -543,7 +546,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         {
             if (writing is not null || current is not null || runtime is not null || steering || holdPrompts > 0 || quiesced || lost || retrying || held.Count == 0) { return; }
             // A prompt going again after an error answer keeps its turn id: its admission, receipt and any cancel all name that one.
-            (writing, early, earlyIdle) = (turn = new(held[0].Now.Turn ?? $"acp-turn-{++turns}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously)), false, null);
+            (writing, early, earlyIdle, keptIdle) = (turn = new(held[0].Now.Turn ?? $"acp-turn-{++turns}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously)), false, null, null);
             held[0].Withdrawal.Unregister(); held[0].Cancel = default;
             held.RemoveAt(0);
             (turn.Op.Now.Turn, body, session, turn.Op.Prompt) = (turn.Id, turn.Op.Prompt!, sessionId!, null);
@@ -573,6 +576,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             ArmSteer();
             // Its idle read while the write was completing (#8442): the turn settles as it would have had the idle come after.
             if (earlyIdle is { } idled) { earlyIdle = null; Idled(turn, idled); }
+            else if (keptIdle is { } kept) { (keptIdle, turn.Kept) = (null, (kept, turn.Idles)); }
         }
         turn.Op.Admission.TrySetResult(new(Outcome.Admitted, turn.Id, State: ProviderAdmitted));
         _ = Watch(turn);
@@ -594,6 +598,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 if (turn.Claimed) { return; }
                 Lose(turn);
                 turn.Answered = true;
+                // A real idle read before this answer was handled is the turn's idle, unless a later model turn started (HWVaw on #8461).
+                if (turn.Kept is (var aborted, var at) && at == turn.Idles) { Idled(turn, aborted); }
             }
             return;
         }
@@ -855,8 +861,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (writing is not null)
             {
                 if (sub) { return; }
-                if (Text(p, "type") == "assistant.turn_start") { earlyIdle = null; }
+                if (Text(p, "type") == "assistant.turn_start") { earlyIdle = keptIdle = null; }
                 else if (Text(p, "type") == "assistant.idle" && early) { earlyIdle = Aborted(data); }
+                else if (Text(p, "type") == "assistant.idle") { keptIdle = Aborted(data); }
                 return;
             }
             if (current is { } mine) { Heard(mine); if (!sub) { Settling(mine, Text(p, "type"), data); } return; }
@@ -888,7 +895,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     void Settling(Turn turn, string? type, JsonElement data)
     {
         if (type == "assistant.turn_start") { turn.Idles++; turn.Ending = false; return; }
-        if (type != "assistant.idle" || turn.Op.Now.State < RuntimeIngested && !turn.Answered) { return; }
+        if (type != "assistant.idle") { return; }
+        if (turn.Op.Now.State < RuntimeIngested && !turn.Answered) { turn.Kept = (Aborted(data), turn.Idles); return; }
         Idled(turn, Aborted(data));
     }
     static bool Aborted(JsonElement data) => data.ValueKind == JsonValueKind.Object && data.TryGetProperty("aborted", out var a) && a.ValueKind == JsonValueKind.True;
