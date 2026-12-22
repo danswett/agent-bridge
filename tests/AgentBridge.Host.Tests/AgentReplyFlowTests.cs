@@ -1408,6 +1408,51 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.True(result.ResumeHandoff is null || await result.ResumeHandoff() != ReplyResult.ResumeCleared);
     }
 
+    // #8504 item 3: a person who begins typing into the empty box between the handoff's two looks gets nothing typed on
+    // the end of their words; nothing is reserved, and the lane keeps the mail queued (Busy).
+    [Theory]
+    [InlineData(ClaudeId)]
+    [InlineData(CodexId)]
+    public async Task A_lane_handoff_types_nothing_when_someone_begins_typing_between_its_two_looks(string id)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        List<string> Shows(string typed) => id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed.Length == 0 ? null : typed);
+        console.Rows = Shows("");
+        console.AfterRead = _ => { console.Rows = Shows("why aren't"); console.AfterRead = null; };
+        var frame = "journal envelope q1 " + new string('x', 110);
+        var reserved = false;
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => { reserved = true; return frame; } }, Peer);
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.Equal(ReplyRefusal.Busy, result.Refusal);
+        Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        Assert.False(reserved);
+        Assert.Empty(console.Plans);
+        Assert.Contains(logged, l => l.Contains("changed between two looks (check=typed)", StringComparison.Ordinal));
+    }
+
+    // #8537 review (CCR r4987201999): the quiet look's wait and second read can outlast the lane's screen evidence, which the
+    // fence would then read as stale on every retry; the evidence is refreshed after the look, before the fence is checked.
+    [Theory]
+    [InlineData(ClaudeId)]
+    [InlineData(CodexId)]
+    public async Task A_lane_handoff_refreshes_its_screen_evidence_after_the_quiet_look(string id)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle(null);
+        var refreshed = clock.GetTimestamp();
+        var reserved = false;
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "journal envelope q1 short",
+            RequireIdle = true, RequireEmptyBox = true,
+            RefreshStillCurrent = () => { refreshed = clock.GetTimestamp(); return Task.CompletedTask; },
+            StillCurrent = () => clock.GetElapsedTime(refreshed) < TimeSpan.FromMilliseconds(500),
+            HandoffText = () => { reserved = true; return "journal envelope q1 short"; } }, Peer);
+        Assert.True(reserved, $"{result.Outcome}: {result.Reason}");
+        Assert.NotEmpty(console.Plans);
+    }
+
     // #8527 review (GsvUR): a box still holding the typed words that the host may not press on (Codex, or a Claude whose
     // fence moved) is read against the transcript first: once that moved past the boundary, the words may have been sent,
     // so the send is never offered again, rather than parked as unverified.
@@ -1763,6 +1808,60 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Contains("Codex takes only images", result.Reason);
         Assert.Empty(console.Plans);
         Assert.Equal(1, store.Count);
+    }
+
+    // #8710: a lite caller reads attachmentFailed from the flag, never from the reason's words.
+    [Fact]
+    public async Task A_Codex_handoff_with_attachments_is_refused_as_an_attachment_failure()
+    {
+        console.Rows = CodexIdle();
+        var result = await Replier().ReplyAsync(new ReplyRequest
+        {
+            Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "see", StillCurrent = () => true, HandoffText = () => "see",
+            Attachments = [new AttachmentRef { Id = Upload(Png(100)) }],
+        }, Peer);
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.True(result.AttachmentFailed);
+        Assert.Empty(console.Plans);
+    }
+
+    // An attachment id no upload ever had: Claim itself fails, and a Claude target has no other file check to refuse it first.
+    [Fact]
+    public async Task A_claim_failure_is_an_attachment_failure()
+    {
+        console.Rows = ClaudeIdle();
+
+        var result = await ReplyAsync(ClaudeId, "read this", Guid.NewGuid().ToString());
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.True(result.AttachmentFailed);
+        Assert.Empty(console.Plans);
+    }
+
+    [Fact]
+    public async Task A_staging_failure_is_an_attachment_failure()
+    {
+        console.Rows = ClaudeIdle();
+        store.Dispose();
+        store = new AttachmentStore(new AttachmentOptions { StagingRoot = Path.Combine(f.Root, "pro file", "attachments") }, sweep: false);
+
+        var result = await ReplyAsync(ClaudeId, "see", Upload(Png(100)));
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.True(result.AttachmentFailed);
+        Assert.Empty(console.Plans);
+    }
+
+    [Fact]
+    public async Task A_refusal_unrelated_to_attachments_is_not_an_attachment_failure()
+    {
+        console.Rows = CodexIdle();
+        var result = await Replier().ReplyAsync(new ReplyRequest
+        { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "next turn", QueueSubmit = true }, Peer);
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.False(result.AttachmentFailed);
     }
 
     // ---- helpers ----
