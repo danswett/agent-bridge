@@ -396,7 +396,16 @@ public sealed partial class MainWindow : Window
     }
     async void OnUpdateAll(object sender, RoutedEventArgs e) => await ViewModel.UpdateAllAsync(ConfirmMachineUpdateAsync);
 
+    // One confirmation at a time (#7774): WinUI shows one ContentDialog per XamlRoot, so a second press's (or a run's) waits for
+    // the first to close, and one withdrawn meanwhile is not shown.
+    readonly SemaphoreSlim confirming = new(1, 1);
     async Task<bool> ConfirmMachineUpdateAsync(MachineUpdateNowPrompt prompt)
+    {
+        await confirming.WaitAsync();
+        try { return !prompt.Cancelled && await ShowMachineUpdateConfirmAsync(prompt); }
+        finally { confirming.Release(); }
+    }
+    async Task<bool> ShowMachineUpdateConfirmAsync(MachineUpdateNowPrompt prompt)
     {
         var sheet = prompt.Sheet ?? throw new InvalidOperationException("The update confirmation is no longer available.");
         var lines = sheet.Sessions.Select(s => $"{s.Name}: {s.State}")
