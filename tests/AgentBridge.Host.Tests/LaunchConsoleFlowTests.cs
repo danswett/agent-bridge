@@ -57,8 +57,9 @@ public sealed class LaunchConsoleFlowTests : LaunchFlowFixture
         }
 
         var spec = Assert.Single(starter.Specs);
+        // The pre-start command names the runtime copy a start uses, not the installation.
         var expected = WindowsCommandLine.For(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe"),
-            ["-ForceNoHandoff", "--", Path.Combine(AppContext.BaseDirectory, "agent-bridge-host.exe"), "--session-console",
+            ["-ForceNoHandoff", "--", SessionConsoleImage.Executable, "--session-console",
                 "AgentBridge.SessionConsole.00000000000000000000000000000000"], out _)!.Value.CommandLine;
         Assert.Equal(expected, Assert.Single(commands.Checked));
         Assert.Equal(app, spec.WorkingDirectory);

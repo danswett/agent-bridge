@@ -9,7 +9,7 @@ public sealed partial class ReplyService
 {
     // `choose` (#6154), given the post-paste box, picks the submit key at this final fence; Idle adds the idle checks to its Enter.
     async Task<InjectionResult> InjectHandoffAsync(string session, int pid, KeyPlan keys, string words, bool requireIdle, bool allowBackgroundWait,
-        Func<CopilotInputBoxState, (SubmitKey Key, bool Idle)?>? choose = null)
+        Func<CopilotInputBoxState, (SubmitKey Key, bool Idle)?>? choose = null, string hint = "")
     {
         keys = keys with { Final = keys.Final ?? keys.Proceed };
         var pasted = await injector.InjectAsync(pid, keys with { Sends = [keys.Sends[0]] });
@@ -25,7 +25,8 @@ public sealed partial class ReplyService
             left = box is not { Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal }
                 || noTurn && box.Working
                 || requireIdle && (source.GetForDelivery(session) is not { } live || !SubmitGuard.Ready(live, box, allowBackgroundWait))
-                ? -1 : Left(box.Content, words);
+                // The CLI's hint, still drawn until the paste's first frame, is words not yet shown; a draft that stays is refused at the deadline.
+                ? -1 : hint.Length > 0 && box.Content == hint ? words.Length : Left(box.Content, words);
             if (left <= 0 || options.Time.GetElapsedTime(started) >= TimeSpan.FromSeconds(2)) { break; }
             await Task.Delay(TimeSpan.FromMilliseconds(50), options.Time);
         }
@@ -78,6 +79,7 @@ public sealed partial class ReplyService
     internal Action? TranscriptOpened;
 
     static readonly TimeSpan RefusalRelog = TimeSpan.FromMinutes(10);
+    internal static readonly TimeSpan SettleTime = TimeSpan.FromSeconds(1);
 
     // #6401: where interrupted pastes' proof is kept across a host restart; null keeps it in memory only.
     public IPasteResidues? Residues { get; set; }
@@ -206,9 +208,22 @@ public sealed partial class ReplyService
         string? refused = null;
         long refusedLogged = 0;
         int? drawing = null;
+        // P0 (Dec 13, host log 20:11): a long paste whose read-back timed out draws over several frames, so a look that already shows the whole
+        // words may come while the agent is still taking the paste in; an Enter then lands inside it. When the whole paste went and only its
+        // Enter was withheld, the recovery Enter needs the same whole box on two looks at least SettleTime apart. And an Enter the transcript never records, with ours still in the box after it,
+        // was absorbed: ours stays owned for one fenced clear at idle, never a second Enter.
+        (string Content, long At)? settled = null;
+        var mustSettle = unrecorded is null && owned == words; // the whole paste went, its Enter withheld when the read-back gave up
+        var absorbed = false;
+        // An absorbed Enter that was let go under a turn (an owner's steer): Copilot may have taken it, recorded only at its next model round,
+        // so ours is taken back out only once no turn runs (by then a taken steer is recorded), never by an owner's preemption under the turn.
+        var absorbedSteer = false;
+        string? sentWords = null;
         string Refuse(string why, bool keep = false, string? shape = null)
         {
             if (!keep) { owned = null; }
+            // Any look that does not see the settled whole box (a frame still drawing, a busy turn, a fence) starts the window over.
+            if (why != "settling") { settled = null; }
             if (why != refused || options.Time.GetElapsedTime(refusedLogged) >= RefusalRelog)
             { log($"lane resume {request.Request} refused={why}{(why == refused ? " still" : "")}{(shape is null ? "" : " " + shape)}"); refusedLogged = options.Time.GetTimestamp(); }
             refused = why; return reason;
@@ -309,9 +324,10 @@ public sealed partial class ReplyService
                     var workingReady = workingSubmit && text == words && Exact(box, words)
                         && !CopilotInputBoxReader.Narrow(new(box.Rows, box.Content));
                     // A partial paste is never a complete message, and a Queue attempt never falls back to Enter.
-                    if (clearOnly || text.Length < words.Length || box.Working && !workingReady || !Current(true, workingReady))
+                    if (clearOnly || absorbed || text.Length < words.Length || box.Working && !workingReady || !Current(true, workingReady))
                     {
-                        var preempt = box.Working && request.OwnerWaiting?.Invoke() == true;
+                        // Words an Enter may have put in under a turn are never preempted: only an idle box (or a background wait) clears them.
+                        var preempt = box.Working && !absorbedSteer && request.OwnerWaiting?.Invoke() == true;
                         // #6199: an interrupted paste left waiting for idle merged with a person's later words. While no turn
                         // generates, or a current owner needs the box, only ours is taken out: one row or soft-wrapped, no Enter,
                         // never ESC. Ctrl+End then Ctrl+U deletes the whole unbroken line, however it wraps (ClearAsync), so a
@@ -346,6 +362,12 @@ public sealed partial class ReplyService
                         takenBack = true;
                         return reason;
                     }
+                    if (mustSettle && (settled is not { } first || first.Content != box.Content || options.Time.GetElapsedTime(first.At) < options.RecoverySettle))
+                    {
+                        if (settled?.Content != box.Content) { settled = (box.Content, options.Time.GetTimestamp()); }
+                        Refuse("settling", keep: true);
+                        return ReplyResult.ResumeSettling;
+                    }
                     // Asked before the worker starts and again by the attached worker just before the Enter (#5993).
                     string? Fence() => !Current(true, workingReady) ? "recovery authority changed" : unrecorded?.Invoke() == false ? "the reply was recorded meanwhile" : null;
                     var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, box.Rows,
@@ -357,6 +379,9 @@ public sealed partial class ReplyService
                         new(box.Rows[1].Row, ScreenCheck.NotStartingWith, CopilotInputBoxReader.Bang),
                     ])]) { Proceed = Fence, Final = Fence };
                     var unsent = owned; owned = null;
+                    sentWords = unsent;
+                    // Only a workingReady Enter goes without the idle footer check, so only it may have gone in under a turn.
+                    absorbedSteer = workingReady;
                     var sent = await injector.InjectAsync(session.ProcessId!.Value, plan);
                     if (sent.Status == InjectionStatus.NothingTyped && workingSubmit) { owned = unsent; return Refuse("fence", keep: true); }
                     if (sent.Status != InjectionStatus.Typed) { return Refuse("fence"); }
@@ -369,6 +394,10 @@ public sealed partial class ReplyService
             var taken = recorded();
             for (var entered = options.Time.GetTimestamp(); taken is null && options.Time.GetElapsedTime(entered) < options.ConfirmTimeout; taken = recorded())
             { await Task.Delay(options.PollInterval, options.Time); }
+            // Not recorded: the Enter may have been absorbed by a paste still arriving. Ours stays owned for one fenced clear at idle (the
+            // clear branch above), never a second Enter; an unrecorded handoff, whose whole Enter already went, keeps its no-clear rule.
+            // An owner's Enter let go under a turn keeps ours too, but only for a clear once no turn runs (absorbedSteer).
+            if (taken != true && unrecorded is null) { (owned, absorbed) = (sentWords, true); }
             return taken == true ? ReplyResult.ResumeDelivered : reason;
         }
     }
@@ -420,7 +449,7 @@ public sealed partial class ReplyService
                     string? Fence() => !Current(true) ? "recovery authority changed" : !unrecorded() ? "the reply was recorded meanwhile" : null;
                     var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = Fence, Final = Fence };
                     owned = null;
-                    if ((await injector.InjectAsync(session.ProcessId!.Value, plan)).Status != InjectionStatus.Typed) { return reason; }
+                    if ((await ResumeKeysAsync(session.ProcessId!.Value, plan)).Status != InjectionStatus.Typed) { return reason; }
                     log($"lane recovered {requestId}");
                 }
                 finally { gate.DoneTyping(); }

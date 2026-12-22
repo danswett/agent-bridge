@@ -42,4 +42,24 @@ public sealed class AuditStreamFaultTests : IDisposable
         Assert.Equal("audit-incomplete", Fault(tornLaunches));
         Assert.Contains("audit-incomplete", GateAuditProjection.Read(profile, run).IncompleteReasons);
     }
+
+    // A break in either stream holds agents retention, including a launches break its head has not stored yet.
+    [Theory]
+    [InlineData(true), InlineData(false)]
+    public void A_coverage_break_in_either_stream_holds_retention(bool brokenLaunches)
+    {
+        for (var i = 0; i < 3; i++) { Assert.True(Append(false)); Assert.True(Append(true)); }
+        // A middle row, so the head's root and tail hashes still match and only the chain shows the break.
+        var broken = Directory.GetFiles(Folder, (brokenLaunches ? "launches" : "agents") + "-*.jsonl").Order().Last();
+        var rows = File.ReadAllText(broken).Split('\n');
+        rows[^3] = rows[^3].Replace("person:local", "person:other");
+        File.WriteAllText(broken, string.Join('\n', rows));
+        Assert.Equal("coverage-break", Fault(brokenLaunches));
+        if (brokenLaunches) { Assert.Equal("none", Stored(true)); }
+        var lines = new List<string>();
+        var id = Guid.NewGuid();
+        Assert.True(new AgentAuditLog(profile, clock, lines.Add).Append(new AgentAuditEntry("local", id.ToString(), "person:local", [], "session.stop",
+            id.ToString(), "reserved", Gate: new GateAuditMetadata(1, id, run, 0, "intent", "local", "person-client", id, "none"))));
+        Assert.Contains("agent audit retention skipped: coverage-break or unverifiable chain", lines);
+    }
 }

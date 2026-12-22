@@ -27,7 +27,7 @@
 import { APP_VERSION, BUILT_AT, FEEDBACK_KEY_ID, FEEDBACK_PUBLIC_KEY, RELAY } from '../config.js';
 import { BRAND, NOTIFICATIONS_BLOCKED } from './brand.js';
 import { fakeMove, moves } from './move.js';
-import { loadIdentity, deviceName, kvGet, kvPut, kvDelete } from './identity.js';
+import { loadIdentity, keepStorage, deviceName, kvGet, kvPut, kvDelete } from './identity.js';
 import { accountStore, startDeviceFlow } from './signin.js';
 import { sentImages } from './sent-images.js';
 import { BridgeConnection } from './connection.js';
@@ -454,6 +454,8 @@ async function startDemo() {
     progress: params.get('progress') !== '0',
     // ?inbox=1: a host that offers each session's inbox to this device (#5891).
     inbox: params.get('inbox') === '1',
+    // ?notice=1: a host that announces each change to what it can launch (#7698).
+    noticing: params.get('notice') === '1',
   });
   if (params.get('signin') === '1') { demoSignIn(host); }
   host.updateStepMs = Number(params.get('updateStep')) || host.updateStepMs;
@@ -674,6 +676,7 @@ $('signin-button').onclick = async () => {
     await accountStore.save(account);
     $('code-box').hidden = true;
     $('signin').hidden = true;
+    void keepStorage();
     begin(account);
   } catch (e) {
     $('code-box').hidden = true;
@@ -1118,6 +1121,7 @@ function begin(account) {
 
   $('signout').onclick = async () => {
     await sentImages.clear();
+    connection.stop();
     earlyLink = null;
     followLink = null;
     setLinked(null);
@@ -1128,7 +1132,6 @@ function begin(account) {
     $('feedback').hidden = true;
     if (feedbackDialog.open) { feedbackDialog.close(); }
     await accountStore.clear();
-    connection.stop();
     // Not for long: signing out must not wait on a service worker that isn't running.
     await Promise.race([Promise.all([notices.forget().catch(() => {}), dropKeptUsage()]), new Promise((r) => { setTimeout(r, 2000); })]);
     location.replace(location.pathname);
@@ -1142,9 +1145,14 @@ function begin(account) {
 }
 
 async function startLive() {
-  identity = await loadIdentity();
+  identity = await loadIdentity({ signedIn: !!accountStore.load() });
+  if (identity.replaced) {
+    reveal($('key-banner'));
+    $('key-banner-ok').onclick = () => conceal($('key-banner'));
+  }
+  // Read after identity is ready: an account cleared or replaced meanwhile must not be used.
   const account = accountStore.load();
-  if (account) { begin(account); } else { showSignIn(); }
+  if (account) { void keepStorage(); begin(account); } else { showSignIn(); }
 }
 
 registerServiceWorker();

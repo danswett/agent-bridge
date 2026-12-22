@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Runtime.InteropServices;
 using AgentBridge.App.Core;
 using AgentBridge.App.Core.Feedback;
+using AgentBridge.App.Core.FleetView;
 using AgentBridge.Protocol;
 using Microsoft.UI;
 using Microsoft.UI.Dispatching;
@@ -98,7 +99,7 @@ public sealed partial class MainWindow : Window
         UsagePane.ViewModel = viewModel.Usage;
         LaunchPane.ViewModel = launch;
         GrantsPane.ViewModel = new GrantListViewModel();
-        GrantsPane.BackRequested += () => { GrantsPane.Visibility = Visibility.Collapsed; MachinesPage.Visibility = Visibility.Visible; FleetGrantsButton.Focus(FocusState.Programmatic); };
+        GrantsPane.BackRequested += () => { GrantsPane.Visibility = Visibility.Collapsed; MachinesPage.Visibility = Visibility.Visible; SyncSessionsOnScreen(); FleetGrantsButton.Focus(FocusState.Programmatic); };
         if (viewModel.Settings is { } s)
         {
             SettingsPane.ViewModel = s;
@@ -318,19 +319,24 @@ public sealed partial class MainWindow : Window
             var dialog = (create ?? CreateFeedbackDialog)?.Invoke() ?? new FeedbackDialog();
             dialog.XamlRoot = root;
             dialog.Opened += (_, _) => opened = true;
+            feedbackDialog = dialog;
+            dialog.OnScreen(open);
             await dialog.ShowAsync();
         }
         catch (Exception e) when (e is COMException or InvalidOperationException)
         {
             AppLog.Write($"feedback: cannot open dialog: {e.Message}");
         }
-        finally { feedbackDialogOpen = false; }
+        finally { feedbackDialogOpen = false; feedbackDialog = null; }
         return opened;
     }
+
+    FeedbackDialog? feedbackDialog;
 
     void OnGrants(object sender, RoutedEventArgs e)
     {
         MachinesPage.Visibility = Visibility.Collapsed;
+        SyncSessionsOnScreen();
         GrantsPane.Visibility = Visibility.Visible;
         GrantsPane.Opened();
     }
@@ -347,9 +353,10 @@ public sealed partial class MainWindow : Window
         GrantsPane.Visibility = Visibility.Collapsed;
         var tag = (args.SelectedItem as NavigationViewItem)?.Tag as string;
         page = tag;
+        Program.Marker?.NotePage(tag);
         SessionsView.Visibility = Ui.Show(tag == "sessions");
-        SyncSessionsOnScreen();
         MachinesPage.Visibility = Ui.Show(tag == "machines");
+        SyncSessionsOnScreen();
         UsagePane.Visibility = Ui.Show(tag == "usage");
         LaunchPane.Visibility = Ui.Show(tag == "launch");
         if (tag == "launch") { Launch.Opened(); } else { Launch.Closed(); }
@@ -357,7 +364,23 @@ public sealed partial class MainWindow : Window
         if (tag == "settings") { SettingsPane.Opened(); }
     }
 
-    // A machine's row on the Machines page: its sessions, on the Sessions page.
+    // The Fleet page's width: under 760 px a new card's Running starts closed (ui.md §6.6.1 rule 10); CardGrid sets the columns.
+    void OnFleetSized(object sender, SizeChangedEventArgs e) => ViewModel.FleetNarrow = FleetLayout.Narrow(e.NewSize.Width);
+
+    void OnShowAllRunning(object sender, RoutedEventArgs e) => ((sender as FrameworkElement)?.Tag as FleetCardViewModel)?.ShowAll();
+
+    // A Needs you row on a Fleet card: its session, opened as the lane opens it (OpenRequested shows the Sessions page).
+    void OnOpenFleetSession(object sender, RoutedEventArgs e)
+    {
+        DependencyObject? at = sender as DependencyObject;
+        while (at is not null and not MachineCardGroup) { at = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(at); }
+        if ((sender as FrameworkElement)?.Tag is FleetSessionRow row && (at as FrameworkElement)?.DataContext is FleetCardViewModel card)
+        {
+            ViewModel.OpenFleetSession(card, row);
+        }
+    }
+
+    // A machine's card on the Fleet page: its sessions, on the Sessions page.
     void OnShowMachineSessions(object sender, RoutedEventArgs e)
     {
         if ((sender as FrameworkElement)?.Tag is not MachineRowViewModel row || ViewModel.Machines.FirstOrDefault(c => c.Key == row.Key) is not { } choice) { return; }
@@ -425,14 +448,13 @@ public sealed partial class MainWindow : Window
         FocusDiagnose(sender);
         diagnosis.Close();
     }
-    // Focus goes back to the row's Diagnose, as the Close button or report that had it goes away:
-    // looked for only within the row (the elements whose item is the same row).
+    // Focus goes back to the card's Diagnose, as the Close button or report that had it goes away:
+    // looked for only within the card that holds them.
     static void FocusDiagnose(object sender)
     {
-        var row = RowOf(sender);
-        DependencyObject? top = null;
-        for (var at = sender as DependencyObject; at is FrameworkElement f && ReferenceEquals(f.DataContext ?? f.Tag, row); at = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(at)) { top = at; }
-        if (row is not null && top is not null && FindDiagnose(top) is { } diagnose) { diagnose.Focus(FocusState.Programmatic); }
+        DependencyObject? at = sender as DependencyObject;
+        while (at is not null && !(at is FrameworkElement f && Microsoft.UI.Xaml.Automation.AutomationProperties.GetAutomationId(f) == "MachineRow")) { at = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(at); }
+        if (RowOf(sender) is not null && at is not null && FindDiagnose(at) is { } diagnose) { diagnose.Focus(FocusState.Programmatic); }
     }
     static Button? FindDiagnose(DependencyObject at)
     {
@@ -451,7 +473,11 @@ public sealed partial class MainWindow : Window
         var update = ViewModel.AppUpdate;
         if (!update.CanRestart) { return; }
         // async void: an escape would end the app, the very thing this must never do unasked.
-        try { await update.RestartAsync(RestartDialog.For(Content.XamlRoot)); }
+        try
+        {
+            if (update.OffersRebootstrap) { await update.RebootstrapAsync(); }
+            else { await update.RestartAsync(RestartDialog.For(Content.XamlRoot)); }
+        }
         catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException) { AppLog.Write($"update: Restart to update: {ex.Message}"); }
     }
 
@@ -459,12 +485,14 @@ public sealed partial class MainWindow : Window
     // question and Needs you under a pointer aimed at what covered it: they wait (AnswerGuard).
     internal void Reactivated() { if (SessionsView.Visibility == Visibility.Visible) { SessionsView.Reactivated(); } }
 
-    // The Sessions page's tool history is asked for only while it is on screen: its page shown, in
-    // a window that is neither hidden in the tray nor minimised.
+    // The Sessions page's tool history, and the Fleet page's roster, are asked for only while on screen: the page
+    // shown, in a window that is neither hidden in the tray nor minimised.
     void SyncSessionsOnScreen()
     {
         var shown = AppWindow.IsVisible && AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized };
         open = shown;
+        ViewModel.FleetShown = MachinesPage.Visibility == Visibility.Visible && shown;
+        feedbackDialog?.OnScreen(shown);
         if (SessionsView.Layout is { } layout)
         {
             layout.OnScreen = SessionsView.Visibility == Visibility.Visible && shown;
@@ -585,30 +613,40 @@ public sealed partial class MainWindow : Window
         if (p.PreferredMinimumHeight != h) { p.PreferredMinimumHeight = h; }
     }
 
-    // A layout cycle in this run (HOME P0, Dec 14): a saved place and size drove one at every start, leaving the window
-    // blank. Once a run, the window goes to the first start's place and size on the display it opens on, which LayoutReset
-    // also gives the next start. Queued, never inside the failed layout pass.
-    bool placedAfterCycle;
-
+    // A layout cycle in this run. The window stays where the person put it (#7529): moving it to the first start's size
+    // here restored a maximised window and resized it from a queued callback, which re-laid out a long conversation inside
+    // that callback, where a second cycle fail-fasts past every guard (HOME, Dec 12-18: each reset followed one survived
+    // cycle and this move). A saved place that cycles at every start is LayoutReset's, at the next start.
     internal void LayoutCycled()
     {
-        if (placedAfterCycle || placementFile is null) { return; }
-        placedAfterCycle = true;
-        DispatcherQueue.TryEnqueueGuarded(DispatcherQueuePriority.Low, () =>
-        {
-            // Never shown or restored for this: a hidden or minimised window waits for a later cycle.
-            if (!AppWindow.IsVisible || AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized })
-            {
-                placedAfterCycle = false;
-                return;
-            }
-            if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Maximized } p) { p.Restore(activateWindow: false); }
-            Place(null);
-            AppLog.Write("layout cycle: the window was placed at its first start's size");
-        });
+        LayoutCycleCapture.Cycled();
+        RelayoutAfterCycle();
     }
 
     void Place() => Place(WindowPlacement.Load(placementFile));
+
+    // MITIGATION (#7529): a cycle abandons the layout pass it was raised in, and may leave nothing to ask for another, so a
+    // window resized in that pass could keep drawing only the part laid out before it (the rest black). Once the failed
+    // pass has gone, the whole window is measured and arranged again. At most RelayoutsAfterCycle times a run, so a cycle
+    // that recurs cannot keep feeding the UI exception guard a fresh layout pass to fail in.
+    const int RelayoutsAfterCycle = 3;
+    bool relayoutQueued;
+    int relayouts;
+
+    void RelayoutAfterCycle()
+    {
+        if (relayoutQueued || relayouts >= RelayoutsAfterCycle) { return; }
+        relayoutQueued = true;
+        relayouts++;
+        DispatcherQueue.TryEnqueueGuarded(DispatcherQueuePriority.Low, () =>
+        {
+            relayoutQueued = false;
+            if (Content is not UIElement root) { return; }
+            root.InvalidateMeasure();
+            root.InvalidateArrange();
+            AppLog.Write($"layout cycle: the window is laid out again ({relayouts} of {RelayoutsAfterCycle})");
+        });
+    }
 
     void Place(WindowPlacement? saved)
     {
