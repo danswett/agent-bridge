@@ -211,6 +211,10 @@ export class BridgeConnection {
   #sleep() {
     clearTimeout(this.#retryTimer);
     this.#unwatch();
+    // Resting ends the connection, and an attempt still being admitted: what the relay said on either (pending, its mode) is not true of
+    // the next one. #dropped cannot clear it, since relay and #connecting are let go first.
+    this.pending = false;
+    this.#setRosterMode(null);
     // Put away while the relay was still admitting it: that attempt goes too, so the return
     // connects afresh rather than waiting on an admission that may never come.
     const c = this.#connecting;

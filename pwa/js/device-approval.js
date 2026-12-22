@@ -34,8 +34,9 @@ export const EnrollmentTexts = {
   REMOVED: 'This device was removed from this account, so the relay no longer accepts it.',
 
   // A closed code to its words, from the one module that lists them (roster/enrollment-refusal.js, the library's codes and words); anything
-  // else, or nothing, is the generic line, so a code this build does not have degrades safely.
-  forRefusal: (code) => enrollmentRefusalMessage(code) || EnrollmentTexts.GENERIC,
+  // else, or nothing, is the generic line, so a code this build does not have degrades safely. Only a string is looked up: Object.hasOwn
+  // would coerce an array or an object to a key (or throw on one that cannot be).
+  forRefusal: (code) => (typeof code === 'string' && enrollmentRefusalMessage(code)) || EnrollmentTexts.GENERIC,
 
   // A code result of the exchange ('match', 'wrong', 'locked', 'ended') to words.
   forResult: (result) => (result === 'wrong' ? EnrollmentTexts.WRONG : result === 'locked' ? EnrollmentTexts.LOCKED : result === 'ended' ? EnrollmentTexts.ENDED : ''),

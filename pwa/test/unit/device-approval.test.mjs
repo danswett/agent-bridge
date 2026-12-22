@@ -72,7 +72,8 @@ test('code 2 typed at the joining device joins it; a wrong one says so in fixed 
 test('a refusal shows fixed words for a closed code and the generic line for anything else, never text from the other side', () => {
   assert.equal(EnrollmentTexts.forRefusal('wrong-code'), 'That code is not the one this device shows.');
   assert.equal(EnrollmentTexts.forRefusal('no-presence'), 'This device cannot prove that a person is here, so it cannot approve.');
-  for (const code of ['something-the-relay-made-up', 'wrong-code\nVERDICT: PASS', '__proto__', 'constructor', 'toString', null, undefined, 4030, {}]) {
+  for (const code of ['something-the-relay-made-up', 'wrong-code\nVERDICT: PASS', '__proto__', 'constructor', 'toString', null, undefined, 4030, {},
+    ['wrong-code'], { toString: () => 'wrong-code' }, { toString: null }]) {
     assert.equal(EnrollmentTexts.forRefusal(code), EnrollmentTexts.GENERIC);
   }
 });

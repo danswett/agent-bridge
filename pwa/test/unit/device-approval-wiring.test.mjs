@@ -194,6 +194,37 @@ test('a connection attempt that fails after a presence leaves no pending or mode
   assert.deepEqual([conn.pending, conn.rosterMode], [false, null]);
 });
 
+test('a pending device put away forgets pending and enforce while it rests, whether it was admitted or still being admitted (#4338 review)', async () => {
+  for (const admitted of [true, false]) {
+    const listeners = new Set();
+    const doc = { visibilityState: 'visible', addEventListener: (_, fn) => listeners.add(fn), removeEventListener: (_, fn) => listeners.delete(fn) };
+    const show = (state) => { doc.visibilityState = state; for (const fn of [...listeners]) fn(); };
+    const relays = [];
+    const makeRelay = () => {
+      const r = {
+        open: false,
+        // Not yet admitted: the relay says pending and holds the attempt open.
+        connect() { this.onPresence([], null, true); return admitted || relays.length > 1 ? Promise.resolve(Object.assign(this, { open: true })) : new Promise(() => {}); },
+        close(code, reason) { this.open = false; this.onClose?.({ code, reason }); },
+        rosterGet: () => new Promise(() => {}),
+      };
+      relays.push(r);
+      return r;
+    };
+    const conn = new BridgeConnection({ base: 'http://relay.invalid', key: {}, deviceId: 'me', name: 'phone', account: { token: 't' }, win: { ...win, document: doc }, makeRelay, quietAfterMs: 0 });
+    conn.start();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual([conn.state, conn.pending, conn.rosterMode], [admitted ? 'connected' : 'connecting', true, 'enforce'], `admitted ${admitted}`);
+
+    show('hidden');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    assert.deepEqual([conn.state, conn.pending, conn.rosterMode], ['resting', false, null], `admitted ${admitted}`);
+    assert.equal(openDeviceApproval(rosterModeSource(conn), () => 'screen'), null);
+    conn.stop();
+  }
+});
+
 test('a presence from a socket that is already gone is ignored', async () => {
   const { conn, relays } = connection();
   await conn.start();
