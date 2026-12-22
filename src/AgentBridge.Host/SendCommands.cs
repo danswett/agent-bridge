@@ -15,6 +15,9 @@ public static class SendCommands
 {
     public const string Usage = "agent-bridge-host send ((--session-id <id> | --role <catalog role>) [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--reply-to <correlation>] [--request-id <id>] [(--urgent | --priority urgent) --reason <text> | --priority normal] [--topic <word>] [--attach <path>]... [--profile <name>]";
 
+    // A send with files to another machine waits while they are sealed into the relay's blob store and the target host fetches them
+    // (AgentLiteSender.StageFor, 20 minutes), then for the usual acknowledgement.
+    internal static readonly TimeSpan AttachTimeout = TimeSpan.FromMinutes(22);
     static readonly TimeSpan[] BusyRetryDelays = [TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(90), TimeSpan.FromSeconds(180)];
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
@@ -166,7 +169,8 @@ public static class SendCommands
                 await using var channel = exchange is null ? await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile))) : null;
                 exchange ??= async (op, data) => op == Ops.Hello
                     ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
-                    : await channel!.CallAsync(op, data, timeout: op == FleetList.FindOp ? FleetList.ClientFindReplyTimeout : null);
+                    : await channel!.CallAsync(op, data, timeout: op == FleetList.FindOp ? FleetList.ClientFindReplyTimeout
+                        : op == LiteAgentSend.Op && attachments is not null ? AttachTimeout : null);
                 // This host's own device id, from hello: a long send goes only to a session on this machine.
                 string? self = null;
                 if (token is not null)

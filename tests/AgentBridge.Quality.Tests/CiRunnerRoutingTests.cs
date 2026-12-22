@@ -406,6 +406,24 @@ public sealed class CiRunnerRoutingTests
         }
     }
 
+    // AB_CI_MAIN_BORROW_PR: a main push's Windows shard on runner-pool's borrow list queues for ab-ci-pr, even under main-spill
+    // (an idle PR runner beats the hosted queue); off the list it keeps main's pool, or hosted on a spill. The list never moves
+    // a Linux shard or a release dispatch, which keeps ab-ci-release.
+    [Theory]
+    [InlineData("push", "windows-latest", true, "", "ab-ci-pr")]
+    [InlineData("push", "windows-latest", true, "true", "ab-ci-pr")]
+    [InlineData("push", "windows-latest", false, "", "ab-ci-main")]
+    [InlineData("push", "windows-latest", false, "true", "windows-latest")]
+    [InlineData("push", "ubuntu-latest", true, "", "ubuntu-latest")]
+    [InlineData("workflow_dispatch", "windows-latest", true, "", "ab-ci-release")]
+    // A runner-pool job that failed after its pool step still carries the borrow output (#8456 Q2): only a successful job lends.
+    [InlineData("push", "windows-latest", true, "", "ab-ci-main", "failure")]
+    [InlineData("push", "windows-latest", true, "true", "windows-latest", "failure")]
+    public void A_borrowed_main_shard_queues_for_the_pr_pool(string eventName, string os, bool borrowed, string spill, string expected, string pool = "success")
+        => Assert.Equal(expected, $"{ProductRoute(eventName, 5, "true", "true", false, os, "true", false, "[]", "",
+            new() { ["github.ref"] = "refs/heads/main", ["inputs.use_ab_ci"] = "true", ["vars.AB_CI_MAIN_PUSH_SHARDS"] = "1,2,3,4,5,6,7,8,9",
+                ["needs.plan.outputs.main-spill"] = spill, ["borrowReady"] = borrowed ? "true" : "false", ["needs.runner-pool.result"] = pool })}");
+
     // ... and no push or pull request reaches the release pool: a PR, same repo or fork, with every switch on.
     [Theory]
     [InlineData("pull_request", false)]
@@ -651,6 +669,7 @@ public sealed class CiRunnerRoutingTests
         var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
         var route = ((YamlMappingNode)jobs["product"])["runs-on"].ToString()[3..^2]
             .Replace("contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard)", "poolReady == 'true'", StringComparison.Ordinal)
+            .Replace("contains(fromJSON(needs.runner-pool.outputs.borrow || '[]'), matrix.shard)", "borrowReady == 'true'", StringComparison.Ordinal)
             .Replace("contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard)", "linuxReady == 'true'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-linux\"]'", "'ab-ci-linux'", StringComparison.Ordinal)
             .Replace("'[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-release\"]'", "'ab-ci-release-linux'", StringComparison.Ordinal)
@@ -667,7 +686,7 @@ public sealed class CiRunnerRoutingTests
             ["matrix.os"] = os, ["vars.AB_CI_SELF_HOSTED"] = enabled, ["vars.AB_CI_PR_SHARDS"] = prShards,
             ["github.repository"] = "owner/repo",
             ["github.event.pull_request.head.repo.full_name"] = eventName == "pull_request" ? (fork ? "fork/repo" : "owner/repo") : null,
-            ["vars.AB_CI_RUNNER_POOLS"] = reserved, ["poolReady"] = idle ? "true" : "false",
+            ["vars.AB_CI_RUNNER_POOLS"] = reserved, ["poolReady"] = idle ? "true" : "false", ["borrowReady"] = "false", ["needs.runner-pool.result"] = "success",
             ["vars.AB_CI_LINUX_PRODUCT"] = linuxEnabled,
             ["linuxReady"] = System.Text.Json.JsonSerializer.Deserialize<int[]>(linux)!.Contains(shard) ? "true" : "false",
         };
