@@ -67,6 +67,24 @@
                        AutomationProperties.LiveSetting="Polite" Foreground="{x:Bind local:Ui.ToneBrush(Card.Window.StatusTone), Mode=OneWay}" />
         </StackPanel>
 
+        <StackPanel Spacing="4" Visibility="{x:Bind local:Ui.Some(Card.Headless), Mode=OneWay, FallbackValue=Collapsed}">
+            <Button x:Name="ToHeadlessButton" Content="Convert to headless" AutomationProperties.AutomationId="ConvertToHeadless"
+                    IsEnabled="{x:Bind Card.Headless.CanPress, Mode=OneWay, FallbackValue=False}">
+                <Button.Flyout>
+                    <Flyout x:Name="ToHeadlessConfirm" Opening="OnToHeadlessOpening">
+                        <StackPanel Spacing="8" MaxWidth="320">
+                            <TextBlock Text="{x:Bind Card.Headless.Confirmation, Mode=OneWay}" TextWrapping="Wrap" />
+                            <Button Content="Convert" Style="{StaticResource AccentButtonStyle}" AutomationProperties.AutomationId="ConfirmConvertToHeadless" Click="OnToHeadless" />
+                        </StackPanel>
+                    </Flyout>
+                </Button.Flyout>
+            </Button>
+            <TextBlock Text="{x:Bind Card.Headless.StatusText, Mode=OneWay}" TextWrapping="Wrap" Style="{StaticResource AbTypeMeta}"
+                       local:ReceiptMarkView.Urgent="{x:Bind Card.Headless.AnnouncementUrgent, Mode=OneWay}"
+                       local:ReceiptMarkView.Announcement="{x:Bind Card.Headless.Announcement, Mode=OneWay}"
+                       AutomationProperties.LiveSetting="Polite" Foreground="{x:Bind local:Ui.ToneBrush(Card.Headless.StatusTone), Mode=OneWay}" />
+        </StackPanel>
+
         <StackPanel Spacing="4" Visibility="{x:Bind local:Ui.Some(Card.ClearInput), Mode=OneWay, FallbackValue=Collapsed}">
             <Button Content="Clear input box" AutomationProperties.AutomationId="ClearSessionInput"
                     IsEnabled="{x:Bind Card.ClearInput.CanPress, Mode=OneWay, FallbackValue=False}" Click="OnClearInput" />

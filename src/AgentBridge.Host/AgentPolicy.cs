@@ -40,6 +40,9 @@ public sealed record AgentPolicy
     // agents.headless.forms (L1, Eng R5 Dec 18): the person's switch for the forms a headless session's agent may open. On unless
     // stated false; set at the machine only (config set), never by manage.agents.set; read at each keeper registration.
     public bool HeadlessForms { get; init; } = true;
+    // agents.roster.shareMetadata (#4972 R4a-0; docs/protocol/fleet-registry-extension.md, consent): the person's consent to publish
+    // session metadata groups. Off unless stated true, whatever agents.restrictions says; read fresh for each publish.
+    public bool RosterShareMetadata { get; init; }
     // agents.headless.cancelStuckTurns (FABLE-TURNS-REVIEW step 9; owner decision 3, Dec 16: on by default): the host cancels a headless
     // turn left open with mail held behind it and nothing running (StuckTurnCancelService). Unstated is on; stated false or null is off.
     public bool? CancelStuckTurns { get; init; }
@@ -116,6 +119,18 @@ public sealed record AgentPolicy
                         else if (h.Name == "cancelStuckTurns") { policy = policy with { CancelStuckTurns = Bool(h.Value, "agents.headless.cancelStuckTurns", problems) }; }
                         else { Unknown($"agents.headless.{h.Name}", problems); }
                     }
+                    break;
+                case "roster":
+                    if (!Object(p.Value, "agents.roster", problems, out var roster)) { return Denied(problems); }
+                    // Consent holds only when the whole section is well formed: any problem in it shares nothing.
+                    var rosterProblems = problems.Count;
+                    var shareMetadata = false;
+                    foreach (var r in roster.EnumerateObject())
+                    {
+                        if (r.Name == "shareMetadata") { shareMetadata = Bool(r.Value, "agents.roster.shareMetadata", problems); }
+                        else { Unknown($"agents.roster.{r.Name}", problems); }
+                    }
+                    policy = policy with { RosterShareMetadata = shareMetadata && problems.Count == rosterProblems };
                     break;
                 case "endWhenIdle":
                     if (!Object(p.Value, "agents.endWhenIdle", problems, out var endWhenIdle)) { return Denied(problems); }
