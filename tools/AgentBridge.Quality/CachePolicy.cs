@@ -41,7 +41,7 @@ static partial class CachePolicy
     // ci.yml plan and gate (quality-gate, app-gate) changes must deliberately re-review this no-build-server contract before updating a fingerprint.
     static readonly HashSet<string> PlanningScripts = [
         "FEB16E24B6125FB814C793300F18C49D237947727DEEFE1059D5F0E920334632", // Git's bash (a release dispatch on ab-ci-release, a pull request on ab-ci-pr-light)
-        "18F03F9A46C183468B2EAA98605DFFFAC629A7DC50B2C59B566B097612EC7303", // Manual admission (bash; gh reads only, the train commit's compares included)
+        "D14F749B3E100EBD07278D34773C70F2F51F076F5BA6F962E911E4C756517141", // Manual admission (bash; gh reads only, the train commit's compares included)
         "6425924A4A446D86B183F99EE9811BDA9A06ACA7B96D2A8C34563E19D2742035", // One release at a time: a waited dispatch that is already out (gh reads only)
         "35EE2A0922839EBE43651863B657B19F1BF5F4702393FDC8C1F9370CB3D0D423", // PR tree equality (bash)
         "04CAAA104AA3E38D1B94033C76BFF204C5E06D39EED3850B156183FF8C9F0498", // Isolation
@@ -66,7 +66,9 @@ static partial class CachePolicy
         "10C508449893FF86EA544720A1AACD017EA7DF792BB338D5A7C8E4D356B52B88", // Gate: win-arm64 waiver
         "56F68AE88620DEBCCEAA6B6A655D15A277D3CE424947F9A8BC6C7411A6E3331D", // Gate: app result
         "CEBEDD3FB497DCBBA76506935B18398A74E9E24F72D6854FC2056391B369ECC3", // Gate: selected jobs passed (with the main-borrow pool advisory)
-        "4F8C2DF851CEAED6A056E7934894BECB3441A561E8E64EE8508C80150AB5A454", // Gate: draft notice (pwsh)
+        "83364AE2F983FD28FF133FDC21C55B070C5703615D8982C5250FED0917D6B595", // Gate: fast-ring notice (pwsh)
+        "82005C0A99157940EF8E61BB98A306C2BF1AC7B844FE191944DBF7367112C1A6", // Review receipts on the head
+        "9511E85E3D14DEC5F51D8FE64FA5276928541520C233F90EBD71EEC14C5BDE9A", // Fast ring until both review receipts land
         "6F80945B09CDF75951E6FB474036B13B1FAD3AA35929925F410CF351C457CDD8", // Light lane wait (AB_CI_PR_LIGHT)
     ];
 

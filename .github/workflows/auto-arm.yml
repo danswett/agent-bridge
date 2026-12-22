@@ -13,8 +13,12 @@ name: Auto arm
 # Safe as a pull_request_target and workflow_run workflow for merge-rule.yml's reasons: it checks
 # out and builds main only, and reads the pull request only through the API, as data. It arms with
 # the App's token so the squash's push to main starts main's CI (GITHUB_TOKEN's events don't).
-#  - pull_request_target: the pull request changed; arm or disarm it.
-#  - workflow_run of Merge rule: a verdict may have turned green; sweep.
+#  - pull_request_target: an armed pull request changed; disarm it if it no longer passes. An unarmed one starts no job
+#    (CI congestion, Dec 18): it can arm only on merge-rule green for its head, and every one of these events starts a
+#    Merge rule run whose completion sweeps here, so a per-pull-request job would only repeat that sweep.
+#  - workflow_run of Merge rule: a verdict may have turned green; sweep. Only a run that concluded success or failure can
+#    have posted one: a skipped run (admission) or a cancelled one (replaced while pending) starts no job (296 of the
+#    last 300 Merge rule runs, Dec 18), and the next sweep or the schedule catches anything they missed.
 #  - schedule, and workflow_dispatch without a number: sweep every open pull request into main.
 
 on:
@@ -42,6 +46,8 @@ jobs:
     if: >-
       vars.AUTO_ARM_ENABLED == 'true' && !(vars.MERGE_STEP == 'on')
       && (github.event_name != 'pull_request_target' || github.event.pull_request.head.repo.full_name == github.repository)
+      && (github.event_name != 'pull_request_target' || github.event.pull_request.auto_merge != null)
+      && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # The environment for the power to merge (merge-rule.yml's merge job names it too, and nothing else): the automation
@@ -58,13 +64,28 @@ jobs:
           # Main's arm-check and rules, whatever the event; never the pull request's.
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
+      - name: Main's commit, which the built evaluator is keyed to
+        id: main
+        run: |
+          set -euo pipefail
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      # merge-rule.yml's built evaluator (it holds arm-check), under merge-rule.yml's own key: main's exact commit and rules,
+      # so a hit is what building main gives. Only main's workflows write main's cache scope. A miss builds and saves it.
+      - name: Restore main's built evaluator
+        id: evaluator
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/merge-rule-evaluator
+          key: merge-rule-evaluator-sc-${{ runner.os }}-${{ steps.main.outputs.sha }}-${{ hashFiles('quality/merge-rule.yml', 'quality/catalog.yml') }}
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: steps.evaluator.outputs.cache-hit != 'true'
         with:
           dotnet-version: '10.0.x'
       - name: Build main's arm-check
+        if: steps.evaluator.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          dotnet build tools/AgentBridge.Quality -c Release --nologo -v q
+          dotnet publish tools/AgentBridge.Quality -c Release -r linux-x64 --self-contained --nologo -v q -o "$RUNNER_TEMP/merge-rule-evaluator"
       # Minted after the build, so nothing the build runs holds it; arming needs exactly these two.
       - name: Mint the automation App's token
         id: app
@@ -216,7 +237,7 @@ jobs:
             elif [ "$(jq -r .data.repository.pullRequest.baseRefName snap.json)" != main ]; then
               return 0
             fi
-            out=$(dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll arm-check --pr-json snap.json --repo . "${stacks[@]}") || rc=$?
+            out=$("$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" arm-check --pr-json snap.json --repo . "${stacks[@]}") || rc=$?
             printf '#%s %s\n' "$pr" "$out"
             [ "$rc" -ne 3 ] || { echo "#$pr is a layer of a native stack: its top enqueues it"; return 0; }
             [ "$rc" -ne 4 ] || { off_top "$(sed -n 's/^arm: layer top=\([0-9]\{1,\}\) dequeue$/\1/p' <<< "$out")" "$pr"; return; }
