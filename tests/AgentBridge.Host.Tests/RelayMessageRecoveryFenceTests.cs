@@ -59,7 +59,10 @@ public sealed class RelayMessageRecoveryFenceTests
         Assert.True(revoked());
         account = "account";
 
-        source.Process = new(42, DateTimeOffset.UnixEpoch.AddSeconds(1));
+        source.Process = new(42, DateTimeOffset.UnixEpoch.AddMilliseconds(400)); // #8927: a restart's re-estimate keeps it
+        Assert.True(current());
+        Assert.False(revoked());
+        source.Process = new(42, DateTimeOffset.UnixEpoch.AddSeconds(2));
         Assert.False(current());
         Assert.True(revoked());
     }
