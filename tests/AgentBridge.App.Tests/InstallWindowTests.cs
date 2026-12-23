@@ -305,6 +305,73 @@ public sealed class InstallWindowTests
         finally { File.Delete(file); }
     }
 
+    // #8782 review: a save that finishes a migration the load could not save writes into the file as it is, so a value this
+    // version does not know (a later whenUpdateReady, a field it has no property for) is kept, as the load's own write keeps it.
+    [WindowsFact("File.Replace sharing semantics are Windows-only")]
+    public void A_save_that_finishes_a_migration_keeps_what_this_version_does_not_know()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(file, """{"whenUpdateReady":"someLaterMode","installHold":true,"laterField":7}""");
+            AppPreferences held;
+            using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read)) { held = AppPreferences.Load(file); }
+            Assert.False(held.UpdateWhenMigrated);
+
+            (held with { Toasts = false }).Save(file);
+            var raw = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsObject();
+            Assert.Equal(("someLaterMode", 7, true, false), ((string?)raw["whenUpdateReady"], (int)raw["laterField"]!, (bool)raw["updateWhenMigrated"]!, (bool)raw["toasts"]!));
+            Assert.False(raw["installHold"] is { } h && (bool)h);
+        }
+        finally { File.Delete(file); }
+    }
+
+    // #8782 review: a save writes what changed since the preferences it started from, so a setting another app session saved
+    // meanwhile, which this one did not change, is kept rather than written over with what this one read before.
+    [Fact]
+    public void A_save_keeps_a_setting_another_session_saved_since_this_one_read()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            var mine = AppPreferences.Load(file);
+            (AppPreferences.Load(file) with { AutoUpdate = false }).Save(file, AppPreferences.Load(file));
+
+            (mine with { Toasts = false }).Save(file, mine);
+            var after = AppPreferences.Load(file);
+            Assert.Equal((false, false, true), (after.AutoUpdate, after.Toasts, after.UpdateWhenMigrated));
+        }
+        finally { File.Delete(file); }
+    }
+
+    // #8782 review: a migration the load could not save is published only once a save has written it, so while the file
+    // cannot be written the hold it holds keeps holding; the edit that failed to save still applies, and the next save writes it.
+    [WindowsFact("File.Replace sharing semantics are Windows-only")]
+    public void A_migration_is_published_only_once_a_save_has_written_it()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(file, """{"whenUpdateReady":"restartToUpdate","installHold":true}""");
+            var log = new List<string>();
+            PreferencesFile store;
+            using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                store = new PreferencesFile(file, AppPreferences.Load(file));
+                store.SaveOrKeep(store.Current with { Toasts = false }, log.Add);
+            }
+            Assert.Equal((true, false, false), (store.Current.InstallHold, store.Current.UpdateWhenMigrated, store.Current.Toasts));
+            Assert.Single(log);
+
+            store.SaveOrKeep(store.Current with { FinishedToasts = false }, log.Add);
+            Assert.Equal((false, true), (store.Current.InstallHold, store.Current.UpdateWhenMigrated));
+            var after = AppPreferences.Load(file);
+            Assert.Equal((false, false, false, true), (after.InstallHold, after.Toasts, after.FinishedToasts, after.UpdateWhenMigrated));
+            Assert.Single(log);
+        }
+        finally { File.Delete(file); }
+    }
+
     // #8782 review: a first start, with no file yet, saves the marker alone, so a hold set before the next start is kept.
     [Fact]
     public void A_start_with_no_preferences_file_saves_the_marker_alone()
@@ -318,6 +385,25 @@ public sealed class InstallWindowTests
 
             File.WriteAllText(file, """{"updateWhenMigrated":true,"installHold":true}""");
             Assert.True(AppPreferences.Load(file).InstallHold);
+        }
+        finally { File.Delete(file); }
+    }
+
+    // #8782 review: the marker a first start saves before anything else still reads as a first run, so a first start that
+    // stopped before saving its guide opens Get started next time. Anything more in the file is an existing install.
+    [Fact]
+    public void A_file_holding_only_the_marker_is_still_a_first_run()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            AppPreferences.Load(file);
+            Assert.True(AppPreferences.IsFirstRun(file));
+
+            File.WriteAllText(file, """{"updateWhenMigrated":true,"toasts":false}""");
+            Assert.False(AppPreferences.IsFirstRun(file));
+            File.WriteAllText(file, """{"updateWhenMigrated":false}""");
+            Assert.False(AppPreferences.IsFirstRun(file));
         }
         finally { File.Delete(file); }
     }

@@ -254,8 +254,21 @@ public sealed record AppPreferences
     // started (#384). Never set for an upgrader, whose file already exists.
     public bool GuidePending { get; init; }
 
-    // A missing file is a first run. An unreadable one is not: it belongs to someone who has used the app.
-    public static bool IsFirstRun(string path) => !File.Exists(path);
+    // A missing file is a first run, and so is one holding only the migration's marker, which a first start saves before
+    // anything else (#8782 review). An unreadable one is not: it belongs to someone who has used the app.
+    public static bool IsFirstRun(string path)
+    {
+        if (!File.Exists(path)) { return true; }
+        try
+        {
+            return JsonNode.Parse(File.ReadAllText(path)) is JsonObject { Count: 1 } file
+                && file.Single() is var only
+                && string.Equals(only.Key, JsonNamingPolicy.CamelCase.ConvertName(nameof(UpdateWhenMigrated)), StringComparison.OrdinalIgnoreCase)
+                && only.Value?.GetValueKind() == JsonValueKind.True;
+        }
+        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or ArgumentException or InvalidOperationException) { return false; }
+    }
+
     // Not now on the card for an agent installed after the bridge (#231): the version each agent
     // was dismissed at, by agent id. A different version is a new offer; the row's own Set up stays.
     public IReadOnlyDictionary<string, string>? AgentOffersDismissed { get; init; }
@@ -320,9 +333,9 @@ public sealed record AppPreferences
         }
     }
 
-    // Only what the migration changed is written into the file as read, so a value this version does not know (a later
-    // whenUpdateReady, which reads as RestartToUpdate, or a field it has no property for) is kept for a version that does
-    // (#8782 review). A file that is not one JSON object with distinct names is written as read by this version.
+    // Only what changed from what was read to what is written goes into the file as read, so a value this version does not
+    // know (a later whenUpdateReady, which reads as RestartToUpdate, or a field it has no property for) is kept for a version
+    // that does (#8782 review). A file that is not one JSON object with distinct names is written as read by this version.
     static byte[] Patched(string text, AppPreferences read, AppPreferences migrated)
     {
         try
@@ -360,12 +373,23 @@ public sealed record AppPreferences
         return saved == JsonNamingPolicy.CamelCase.ConvertName(nameof(UpdateWhenReady.RestartToUpdate));
     }
 
-    // Whole, as settled, and one at a time with every other app session's save and migration (#8782 review).
-    public void Save(string path)
+    // As settled, and one at a time with every other app session's save and migration (#8782 review). Only what this save
+    // changes is written into the file as it is under that lock: what changed since `from`, the preferences as this session
+    // last loaded or saved them, so a setting another session saved meanwhile is kept; without it, what differs from the file.
+    // Either way a value this version does not know is kept (a later whenUpdateReady, which reads as RestartToUpdate, or a
+    // field it has no property for), as the migration's write keeps it.
+    public void Save(string path, AppPreferences? from = null)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(Settled(), Json);
+        var settled = Settled();
         using var exclusive = Exclusive(path);
-        Write(path, bytes);
+        var text = File.Exists(path) ? File.ReadAllText(path) : null;
+        Write(path, text is not null && (from ?? Read(text)) is { } before ? Patched(text, before, settled) : JsonSerializer.SerializeToUtf8Bytes(settled, Json));
+    }
+
+    static AppPreferences? Read(string text)
+    {
+        try { return JsonSerializer.Deserialize<AppPreferences>(text, Json); }
+        catch (JsonException) { return null; }
     }
 
     // One writer of a preferences file at a time, across this person's app sessions (one per Windows session), by a name
@@ -408,5 +432,32 @@ public sealed record AppPreferences
             else { File.Move(temp, path, overwrite: false); }
         }
         finally { File.Delete(temp); }
+    }
+}
+
+// The app's preferences and the file they are saved in (#8782 review). What is published is what was saved: a migration
+// Load could not save is published only once a save has written it, so the hold the file still holds keeps holding while
+// the file cannot be written. Each save writes what changed since the last one, into the file as it is then.
+public sealed class PreferencesFile(string path, AppPreferences loaded)
+{
+    AppPreferences saved = loaded;
+    public AppPreferences Current { get; private set; } = loaded;
+
+    // Throws what the write throws, and publishes nothing then.
+    public void Save(AppPreferences next)
+    {
+        next.Save(path, saved);
+        Current = saved = next.Settled();
+    }
+
+    // A save that fails still publishes the edit, unsettled, and the next save writes it.
+    public void SaveOrKeep(AppPreferences next, Action<string> log)
+    {
+        try { Save(next); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Current = next;
+            log($"settings not saved: {e.Message}");
+        }
     }
 }
