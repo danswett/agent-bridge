@@ -380,10 +380,12 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(() => launch.FleetName = "SG Gone");
         await Wait.UntilAsync(() => launch.FleetNameError.Contains("already named SG Gone"), "the name sent is taken before the roster lists it");
 
+        // The box stays blank while the roster lists and drops the session: the roster's reads free the name, not the box's check.
+        ui.Post(() => launch.FleetName = "");
         await RosterLists(("SG Gone", true));
-        Assert.Contains("already named SG Gone", TestUi.Read(() => launch.FleetNameError));
         await RosterLists();
-        await Wait.UntilAsync(() => launch.FleetNameError == "", "the session gone from the roster frees its name");
+        ui.Post(() => launch.FleetName = "SG Gone");
+        Assert.Equal("", TestUi.Read(() => launch.FleetNameError));
         ui.Post(() => { launch.Prompt = "again"; launch.Launch(); });
         await Wait.UntilAsync(() => Sent().Count() == 2, "second launch");
         Assert.Equal("SG Gone", Sent().Last().GetProperty("fleetName").GetString());
