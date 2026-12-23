@@ -5,6 +5,30 @@ public sealed class AgentPolicyTests
 {
     static HostSettings Parse(string json) => HostSettings.Parse(json, "config.json").Settings;
 
+    // #6840: a bad agents key is said in host.status, naming the key, for the app beside the host.
+    [Fact]
+    public void Host_status_names_a_bad_agents_key_and_says_nothing_when_clean()
+    {
+        var folder = Directory.CreateTempSubdirectory("ab-agentscfg-").FullName;
+        try
+        {
+            var control = new HostControl(new HostControlOptions
+            {
+                Profile = "test", Folder = folder, Version = "0.1.0", Machine = new("test", "Test", "windows", "0.1.0"),
+                Running = new(true), SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => { },
+                Stop = () => { }, Restart = () => { },
+            });
+            File.WriteAllText(Path.Combine(folder, "config.json"), """{ "version": 1, "agents": { "restrictions": "yes" } }""");
+            var said = control.Status().AgentsConfig;
+            Assert.NotNull(said);
+            Assert.Contains("agents.restrictions", said);
+            Assert.Contains("agent-bridge-host config show", said);
+            File.WriteAllText(Path.Combine(folder, "config.json"), """{ "version": 1, "agents": { "restrictions": "off" } }""");
+            Assert.Null(control.Status().AgentsConfig);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     // Phase 1 (owner, Dec 13): a stated switch always stands; with restrictions on, an unstated one is off.
     [Theory]
     [InlineData("""{ "version": 1, "agents": { "chiefRole": "chief" } }""", true, true)]
