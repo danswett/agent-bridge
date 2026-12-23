@@ -37,8 +37,9 @@ public sealed class LaunchIndexPublisher : IDisposable
     string? account;
     bool bound;
 
-    // The account the journal records a new fact under (#9570): the one bound, so a fact and its origin always agree.
-    public string? Account { get { lock (gate) { return account; } } }
+    // The account the journal records a new fact under (#9570): the one bound, so a fact and its origin always agree. Read
+    // without the gate: the journal reads it under its own lock, which Bind's read of the journal takes under the gate (review, #9551).
+    public string? Account => Volatile.Read(ref account);
     // Moves with every account change: a batch built under one account sends nothing after it, and records nothing (review, #9551).
     long generation;
     RelayClient? relay;
@@ -55,7 +56,17 @@ public sealed class LaunchIndexPublisher : IDisposable
         timer = send is null ? this.time.CreateTimer(_ => _ = PublishAsync(), null, Tick, Tick) : null;
     }
 
-    public void Attach(RelayClient? connection) => Volatile.Write(ref relay, connection);
+    // A connection opened for the account before a sign-in and attached after it is never used for the next (review, #9551).
+    public void Attach(RelayClient? connection)
+    {
+        lock (gate)
+        {
+            if (connection is not null && bound && connection.AccountId != account) { return; }
+            Volatile.Write(ref relay, connection);
+        }
+    }
+
+    internal RelayClient? Attached => Volatile.Read(ref relay);
 
     // Program binds the signed-in account at start and again on a sign-in, before the connection starts over: every fact the
     // journal holds then is the account before's (at start, an unknown one's), and what was sent for it is forgotten. The
@@ -71,7 +82,8 @@ public sealed class LaunchIndexPublisher : IDisposable
                 generation++;
                 if (bound) { Volatile.Write(ref relay, null); }
             }
-            (account, bound) = (to, true);
+            bound = true;
+            Volatile.Write(ref account, to);
         }
     }
 

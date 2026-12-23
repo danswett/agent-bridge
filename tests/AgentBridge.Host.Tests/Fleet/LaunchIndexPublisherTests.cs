@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet;
+using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -148,6 +149,42 @@ public sealed class LaunchIndexPublisherTests
         publisher.Bind("account-a");
         await publisher.PublishAsync();
         Assert.Equal(["new", "of-a"], Puts.Select(p => p.GetProperty("principal").GetString()));
+    }
+
+    // Review (#9551): the journal reads the bound account under its own lock while Bind reads the journal under the publisher's,
+    // so the account is read without the publisher's lock.
+    [Fact]
+    public void The_bound_account_is_read_without_waiting_for_a_bind_in_progress()
+    {
+        LaunchIndexPublisher? publisher = null;
+        var unblocked = 0;
+        using var p = publisher = new(() =>
+        {
+            if (publisher is not null && Task.Run(() => publisher.Account).Wait(TimeSpan.FromSeconds(2))) { unblocked++; }
+            return rows;
+        }, () => Me, time, null, (_, _) => Task.FromResult<JsonElement?>(null));
+        p.Bind("account-a");
+        Assert.Equal(1, unblocked);
+    }
+
+    // Review (#9551): a connection opened for the account before and attached after a sign-in is not used for the next.
+    [Fact]
+    public void A_connection_for_another_account_is_not_attached()
+    {
+        static RelayClient For(string account)
+        {
+            var c = (RelayClient)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(RelayClient));
+            typeof(RelayClient).GetProperty(nameof(RelayClient.AccountId))!.SetValue(c, account);
+            return c;
+        }
+        using var publisher = Publisher();
+        publisher.Bind("account-a");
+        publisher.Bind("account-b");
+        publisher.Attach(For("account-a"));
+        Assert.Null(publisher.Attached);
+        var b = For("account-b");
+        publisher.Attach(b);
+        Assert.Same(b, publisher.Attached);
     }
 
     // Review (#9551): puts held behind the two-at-a-time limit are checked again when they go, for the account and the horizon.
