@@ -54,6 +54,16 @@ public sealed class UpdateObserver(string root)
         static Singleton? Dispose(Mutex mutex) { mutex.Dispose(); return null; }
     }
 
+    // The per-user watchdog singleton, as the observer's: one watchdog keeps one observer; a second leaves at once.
+    public Singleton? TakeWatchdog(TimeSpan wait)
+    {
+        var mutex = new Mutex(false, @"Local\AgentBridgeUpdateWatchdog-" + MutexName(root)[@"Local\AgentBridgeUpdateObserver-".Length..]);
+        try { return mutex.WaitOne(wait) ? new(mutex, false) : Dispose(mutex); }
+        catch (AbandonedMutexException) { return new(mutex, true); }
+        catch { mutex.Dispose(); throw; }
+        static Singleton? Dispose(Mutex mutex) { mutex.Dispose(); return null; }
+    }
+
     internal static string MutexName(string root) => @"Local\AgentBridgeUpdateObserver-"
         + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(root).TrimEnd('\\', '/').ToUpperInvariant())))[..16];
 

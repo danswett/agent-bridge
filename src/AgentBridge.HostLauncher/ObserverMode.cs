@@ -1,0 +1,130 @@
+using System.Diagnostics;
+using AgentBridge.App.Core;
+using AgentBridge.Host.Core.Processes;
+using AgentBridge.Transport;
+
+namespace AgentBridge.HostLauncher;
+
+// U4 N1 of #6367 (no-restart-update-architecture.md section 5 step 1, "Gates", and steps 3-7): the launcher image's update
+// watchdog and root observer modes. --update-watchdog-v1 keeps the observer running (UpdateWatchdog: started again at
+// once when it ends, its readiness published while it runs); --update-observer-v1 takes the per-user singleton
+// (UpdateObserver.Take), or leaves at once when another holds it, then runs UpdateObserverLoop with this machine's
+// adapters. Each takes only --profile; the installation is the one this image belongs to, never an argument. No caller
+// yet: what starts the watchdog comes with the switch's trigger.
+internal static class ObserverMode
+{
+    internal const string Watchdog = "--update-watchdog-v1", Observer = "--update-observer-v1";
+
+    internal static bool Requested(string[] args) => args is [Watchdog or Observer, ..];
+
+    // The installation and profile, or null: exactly [mode, --profile, name] with a name the host accepts, from the
+    // installation's root image only (beside Update.exe): never a slot's or legacy current's, whose processes a switch or
+    // its recovery may end.
+    internal static (string Root, string Profile)? Parse(string[] args, string imageFolder)
+    {
+        if (args is not [Watchdog or Observer, "--profile", var profile] || !ProfileFolders.IsValidProfile(profile)) { return null; }
+        try
+        {
+            var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(imageFolder));
+            return File.Exists(Path.Combine(folder, "Update.exe")) && SlotEntry.RootForPayload(folder) is null ? (folder, profile) : null;
+        }
+        // A folder that cannot be told (a link where none may be, an unreadable one) is no installation's.
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { return null; }
+    }
+
+    // The update's own processes on the root image, by pid and exact start: this observer, and the watchdog its readiness
+    // names. Readiness that cannot be read names none (the process then counts as a root alias, and recovery waits).
+    internal static Func<int, long, bool> ControlOf(UpdateObserver.Identity self, Func<UpdateObserver.Readiness?> readiness) => (pid, started) =>
+    {
+        if (pid == self.Pid && started == self.Started) { return true; }
+        UpdateObserver.Readiness? ready;
+        try { ready = readiness(); }
+        catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { return false; }
+        return ready is { Watchdog: { } watchdog } && watchdog.Pid == pid && watchdog.Started == started;
+    };
+
+    internal static async Task<int> RunAsync(string[] args)
+    {
+        if (Parse(args, AppContext.BaseDirectory) is not { } where) { Console.Error.WriteLine("update-mode-arguments-refused"); return 2; }
+        var profileFolder = Path.Combine(ProfileFolders.DefaultRoot, where.Profile);
+        var log = LauncherLog.For(profileFolder);
+        if (args[0] == Watchdog)
+        {
+            var image = Environment.ProcessPath ?? throw new InvalidOperationException("Missing launcher image path.");
+            return await WatchAsync(where.Root, log, CancellationToken.None,
+                () => new Observed(ProcessLaunch.Start(ObserverStart(image, where.Profile)) ?? throw new InvalidOperationException("the update observer did not start")));
+        }
+        return await ObserveAsync(where.Root, profileFolder, where.Profile, log, CancellationToken.None);
+    }
+
+    // The watchdog: its own singleton (one watchdog per user root; a second leaves at once, 0), then it keeps the observer
+    // running until cancelled (or the process ends). On a thread of its own, which takes the singleton and lets it go.
+    internal static Task<int> WatchAsync(string root, Action<string> log, CancellationToken ct, Func<IObservedProcess> start)
+    {
+        var done = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        new Thread(() =>
+        {
+            try
+            {
+                using var singleton = new UpdateObserver(root).TakeWatchdog(TimeSpan.FromSeconds(2));
+                if (singleton is null) { log("update watchdog: another watchdog runs"); done.SetResult(0); return; }
+                UpdateObserver.Identity self;
+                using (var me = Process.GetCurrentProcess()) { self = new(me.Id, me.StartTime.ToUniversalTime().Ticks); }
+                try { UpdateWatchdog.WatchAsync(new UpdateObserver(root), self, start, ct).GetAwaiter().GetResult(); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+                done.SetResult(0);
+            }
+            catch (Exception e) { done.SetException(e); }
+        }) { Name = "update watchdog" }.Start();
+        return done.Task;
+    }
+
+    // The root observer: the singleton, then the loop until cancelled (or the process ends). 0 when another holds it. On a
+    // thread of its own, which takes the singleton, waits on the loop and lets the singleton go: it is that thread's.
+    internal static Task<int> ObserveAsync(string root, string profileFolder, string profile, Action<string> log, CancellationToken ct,
+        Func<UpdateObserverLoop.Adapters>? adapters = null)
+    {
+        var done = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        new Thread(() =>
+        {
+            try { done.SetResult(Observe(root, profileFolder, profile, log, ct, adapters)); }
+            catch (Exception e) { done.SetException(e); }
+        }) { Name = "update observer" }.Start();
+        return done.Task;
+    }
+
+    static int Observe(string root, string profileFolder, string profile, Action<string> log, CancellationToken ct, Func<UpdateObserverLoop.Adapters>? adapters)
+    {
+        using var singleton = new UpdateObserver(root).Take(TimeSpan.FromSeconds(2));
+        if (singleton is null) { log("update observer: another observer runs"); return 0; }
+        var install = InstallProcesses.ForThisMachine(root);
+        var hosts = new ObserverHosts(root, profileFolder, profile, install);
+        // This observer and its watchdog run the root image too; recovery counts neither as a root alias.
+        UpdateObserver.Identity self;
+        using (var me = Process.GetCurrentProcess()) { self = new(me.Id, me.StartTime.ToUniversalTime().Ticks); }
+        var recovery = new ObserverRecovery(root, profileFolder, profile, install, control: ControlOf(self, new UpdateObserver(root).Read)) { Log = log };
+        try
+        {
+            new UpdateObserverLoop(root, profileFolder, TimeProvider.System, log)
+                .RunAsync(adapters?.Invoke() ?? new(hosts.For, WriterIntent.Alive, recovery.Actions, install.LauncherPassesSwitch, WriterIntent.Alive), ct)
+                .GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        return 0;
+    }
+
+    // The observer, from this same image, for the watchdog to keep running.
+    internal static ProcessStartInfo ObserverStart(string image, string profile)
+    {
+        var info = new ProcessStartInfo(image) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(image)! };
+        foreach (var arg in new[] { Observer, "--profile", profile }) { info.ArgumentList.Add(arg); }
+        return info;
+    }
+
+    sealed class Observed(Process process) : IObservedProcess
+    {
+        public UpdateObserver.Identity Identity { get; } = new(process.Id, process.StartTime.ToUniversalTime().Ticks);
+        public Task WaitForExitAsync(CancellationToken cancel) => process.WaitForExitAsync(cancel);
+        public void Dispose() => process.Dispose();
+    }
+}
