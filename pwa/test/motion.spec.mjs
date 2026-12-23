@@ -1169,15 +1169,23 @@ const typedAsItChanged = (page, change) => page.evaluate(async (change) => {
   });
   await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   const question = slot.querySelector('.question:not(.resolved)');
-  return { moved: question.querySelector('button.send').getBoundingClientRect().top - top > 1, armed: question.hasAttribute('data-arriving') };
+  const shift = question.querySelector('button.send').getBoundingClientRect().top - top;
+  return { moved: shift > 1, armed: question.hasAttribute('data-arriving'), shift };
 }, change);
 const notes = (id) => ({ id, kind: 'form', message: 'Notes?', askedAt: new Date().toISOString(), fields: [{ name: 'n', title: 'Notes', type: 'text' }] });
 
-test('the same question drawn again, longer, as the person types in it still takes no click', async ({ page }) => {
+test('the same question drawn again, longer, as the person types in it still takes no click', async ({ page, browserName }) => {
   await openDemo(page);
   await askCodex(page, notes('q-reworded'));
   await open(page, CODEX);
-  expect(await typedAsItChanged(page, 'reword')).toEqual({ moved: true, armed: true });
+  const { moved, armed, shift } = await typedAsItChanged(page, 'reword');
+  if (browserName === 'webkit') {
+    // WebKit has no scroll anchoring, so a redraw at the bottom pins the view there
+    // (session-card.js #drawTurns, after(... || !browserAnchors), #9553): Send stays put.
+    expect({ still: Math.abs(shift) <= 1, armed }).toEqual({ still: true, armed: true });
+  } else {
+    expect({ moved, armed }).toEqual({ moved: true, armed: true });
+  }
 });
 
 test('a receipt above a question whose words grow as the person types below it still holds the question\'s click', async ({ page }) => {
@@ -1194,7 +1202,8 @@ test('a receipt above a question whose words grow as the person types below it s
   await expect(v.locator('.question-slot .question[data-question="q-typed-under"]')).toHaveCount(1);
   await expect(v.locator('.question-slot .question[data-arriving]')).toHaveCount(0);
   // Its answer comes back: the receipt says more than "Sending…", on more lines.
-  expect(await typedAsItChanged(page, 'receipt')).toEqual({ moved: true, armed: true });
+  const { moved, armed } = await typedAsItChanged(page, 'receipt');
+  expect({ moved, armed }).toEqual({ moved: true, armed: true });
 });
 
 test('the person\'s own typing laid out as a read owed since a scroll comes is still theirs: the question takes their click', async ({ page }) => {
