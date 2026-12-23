@@ -327,3 +327,20 @@ test('vacant roles\' rows are bounded too: the oldest go first, so the record ne
   assert.equal(roles[0], roleKey(role(449)), 'the newest stays');
   assert.equal(roles.includes(roleKey(role(349))), false, 'the oldest go');
 });
+
+test('a grouped vacant role that goes past the bound leaves its group too, so group records stay bounded', () => {
+  const storage = new MemoryStorage();
+  const o = new SessionOrder({ storage });
+  const g = o.createGroup('Builders');
+  const role = (i) => `${ACCT}/00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+  for (let i = 0; i < 150; i++) {
+    o.setHolders(new Map([[`x${i}`, role(i)]]));
+    o.arrange([entry(`x${i}`, 1)]);
+    o.setGroup(orderKey('h1', `x${i}`), g);
+  }
+  o.arrange([]);
+  const saved = JSON.parse(storage.getItem('agent-bridge.app.order'));
+  assert.equal(Object.keys(saved.groupListed).filter((k) => k.startsWith('role\n')).length, 100);
+  assert.equal(o.groupFor(roleKey(role(0))), null, 'an evicted role leaves its group');
+  assert.equal(o.groupFor(roleKey(role(149))), g, 'a kept role stays in it');
+});

@@ -327,7 +327,11 @@ export class SessionOrder {
     // Past MAX_ROLES roles' rows, the vacant ones placed lowest go: a role new to the list is placed at the top.
     let roles = s.order.filter((k) => k.startsWith(`${ROLE_HOST}\n`)).length;
     for (let i = s.order.length - 1; i >= 0 && roles > MAX_ROLES; i--) {
-      if (s.order[i].startsWith(`${ROLE_HOST}\n`) && !live.has(s.order[i])) { s.order.splice(i, 1); roles--; changed = true; }
+      if (!s.order[i].startsWith(`${ROLE_HOST}\n`) || live.has(s.order[i])) { continue; }
+      // Its group goes with it, as an aged-out session's does, so group records stay bounded too.
+      if (groupOf(s.groupRecords, s.order[i]) !== null) { this.#writeGroup('membership', s.order[i], null); }
+      delete s.groupListed[s.order[i]];
+      s.order.splice(i, 1); roles--; changed = true;
     }
     // The oldest backups go past the cap, never one of a session shown: its row may yet be its own.
     const backups = Object.keys(s.adopted);
