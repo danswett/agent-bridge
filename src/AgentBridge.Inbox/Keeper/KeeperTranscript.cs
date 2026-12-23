@@ -175,12 +175,18 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
             || lost && Count(saved, HistoryPartKind.Response) >= HistoryLimits.TextsPerTurn
             || saved.Parts.Any(p => p.Kind == HistoryPartKind.Response && p.Truncated == true);
         var toolsMatch = lostTools ? Within(savedTools, replayTools) : savedTools.SequenceEqual(replayTools);
+        // A finished turn's plan is its last, so the replay ends on the same one; only the budget may have dropped it (#8331 review).
+        if (PlanOf(saved) is { } savedPlan ? PlanOf(replay) is not { } replayPlan || !savedPlan.SequenceEqual(replayPlan) : PlanOf(replay) is not null && !fitted)
+        {
+            return false;
+        }
         if (lostSaid)
         {
             return toolsMatch && (said.Length > 0 ? heard.Contains(said, StringComparison.Ordinal) : savedTools.Length > 0 || heard.Length == 0);
         }
         return toolsMatch && said == heard;
     }
+    static IReadOnlyList<PlanEntry>? PlanOf(HistoryTurn turn) => turn.Parts.FirstOrDefault(p => p.Kind == HistoryPartKind.Plan)?.Plan;
     static int Count(HistoryTurn turn, HistoryPartKind kind) => turn.Parts.Count(p => p.Kind == kind);
     static string Said(HistoryTurn turn) => string.Concat(turn.Parts.Where(p => p.Kind == HistoryPartKind.Response).Select(p => p.Text));
     static string[] Tools(HistoryTurn turn) => [.. turn.Parts.Where(p => p.Tool is not null).Select(p => p.Tool!.Id)];
@@ -258,7 +264,8 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
                 }
                 // The turn's one plan part, replaced in place by each update, never appended.
                 var was = turn.Parts.FindIndex(p => p.Kind == HistoryPartKind.Plan);
-                var planned = new HistoryPart { Id = "plan", Kind = HistoryPartKind.Plan, At = was >= 0 ? turn.Parts[was].At : clock(), Plan = plan, Truncated = cut ? true : null };
+                // Its own id, so a tool call named "plan" never shares it (#8331 review).
+                var planned = new HistoryPart { Id = was >= 0 ? turn.Parts[was].Id : Unique(turn, "plan"), Kind = HistoryPartKind.Plan, At = was >= 0 ? turn.Parts[was].At : clock(), Plan = plan, Truncated = cut ? true : null };
                 if (was >= 0) { turn.Parts[was] = planned; } else { turn.Parts.Add(planned); }
                 break;
         }

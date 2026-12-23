@@ -89,6 +89,41 @@ public sealed class KeeperTranscriptPlanTests : IDisposable
     }
 
     [Fact]
+    public void A_plan_never_shares_its_part_id_with_a_tool_call_named_plan()
+    {
+        var kept = new KeeperTranscript(folder, () => now);
+        kept.Begin(TurnKind.User, "plan it");
+        kept.Apply(JsonSerializer.SerializeToElement(new { sessionUpdate = "tool_call", toolCallId = "plan", title = "Plan tool", status = "completed" }));
+        kept.Apply(Plan(("One", "high", "pending")));
+        kept.Apply(Plan(("One", "high", "completed")));
+        kept.End("sess_1");
+        var parts = Assert.Single(Read(kept)).Parts;
+        Assert.Equal<string>(["Tool", "Plan"], parts.Select(p => p.Kind.ToString()));
+        Assert.Equal(parts.Count, parts.Select(p => p.Id).Distinct().Count());
+        Assert.Equal("One:High:Completed", Shown(parts[1]));
+    }
+
+    [Fact]
+    public void A_replayed_plan_only_turn_with_the_same_prompt_but_another_plan_is_not_taken_for_the_saved_one()
+    {
+        var kept = new KeeperTranscript(folder, () => now);
+        kept.Begin(TurnKind.User, "plan it");
+        kept.Apply(Plan(("A", "high", "completed")));
+        kept.End("sess_1");
+        Assert.Single(Read(kept));
+        var resumed = new KeeperTranscript(folder, () => now);
+        resumed.BeginReplay();
+        foreach (var update in new[] { Chunk("user_message_chunk", "plan it"), Plan(("B", "low", "pending")) })
+        {
+            resumed.ApplyReplay(update);
+        }
+        resumed.CommitReplay("sess_1");
+        var turns = Read(resumed);
+        Assert.Equal<string>(["A:High:Completed", "B:Low:Pending"], turns.Select(t => Shown(Assert.Single(t.Parts))));
+        Assert.NotEqual(turns[0].Id, turns[1].Id);
+    }
+
+    [Fact]
     public void A_plan_keeps_its_first_50_entries_and_each_entry_content_start_within_512_bytes_and_says_it_was_cut()
     {
         var kept = new KeeperTranscript(folder, () => now);
