@@ -44,7 +44,7 @@ public sealed class ClaudeApprovalWait
         if (parts is not { } p) { return None("bad-event"); }
         var (session, tool, input, command) = p;
         if (!string.Equals(session, caller.Session, StringComparison.OrdinalIgnoreCase)) { return None("caller"); }
-        var (shown, marks) = ShownText.RevealMarked($"{tool}: {command ?? input}".Replace("\r\n", "\n"), rightToLeft: true);
+        var (shown, marks) = ShownText.RevealMarked(Listed(tool, command ?? input), rightToLeft: true);
         // Cut when shown, so it can never be answered: no wait for an answer that cannot come.
         if (shown.Length > ClaudeApprovalBroker.PreviewMax) { return None("truncated"); }
         var verdict = questions.Register(caller.Session, RequestId(session, tool, input), shown, marks);
@@ -93,6 +93,20 @@ public sealed class ClaudeApprovalWait
             }
         }
         return command;
+    }
+
+    // The text listed (#9707): the host's header naming the tool (its punctuation escaped), then the command or the whole input in a block whose fence is longer
+    // than any run of backticks in it (ApprovalShape.IsFencedCommand), so every card draws it as written. Bare, "Bash: ls | sort" was left to the machine by the
+    // cards' no-block rule. A line of it shaped as a fence still is (ApprovalShape.DrawsAsWritten), and so is the whole past PreviewMax.
+    internal static string Listed(string tool, string what)
+    {
+        what = what.Replace("\r\n", "\n");
+        var longest = 0;
+        for (int i = 0, run = 0; i < what.Length; i++) { run = what[i] == '`' ? run + 1 : 0; longest = Math.Max(longest, run); }
+        var fence = new string('`', Math.Max(3, longest + 1));
+        var name = new StringBuilder();
+        foreach (var c in tool) { if (char.IsAsciiLetterOrDigit(c) || c is < '!' or > '~') { name.Append(c); } else { name.Append('\\').Append(c); } }
+        return $"Allow **{name}**?\n\n{fence}\n{what}\n{fence}";
     }
 
     // 16 hex digits of a hash over the session, tool and input: the hook's own formula (ClaudeApproval.RequestId), so a prompt is named alike on both sides.
