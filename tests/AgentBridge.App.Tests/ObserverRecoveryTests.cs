@@ -500,6 +500,22 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Single(starts);
     }
 
+    // #9651 IHO-D: a root alias recovery started died after starting its launcher, before that launcher held its record or
+    // started a host: the orphaned launcher is no pair, yet serves; no second alias is started beside it.
+    [Fact]
+    public void A_launcher_left_by_a_root_alias_that_died_holds_the_start_back()
+    {
+        table[121] = [new(121, T.AddMinutes(1), Path.Combine(root, "current", Exe("agent-bridge-hostw")))];
+        var actions = Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Empty(starts);
+
+        table.Remove(121);
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Single(starts);
+    }
+
     // The real end: only the exact process (pid and start) is ended; another start under the pid is left alone.
     [Fact]
     [Trait("Category", "Process")]

@@ -171,6 +171,12 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return (false, null); }
     }
 
+    // Whether a launcher of the previous folder runs under no root alias (one whose alias died before that launcher held its
+    // record or started a host: #9651 IHO-D), or might (the folder cannot be told). One under a live alias, another
+    // profile's, holds nothing back.
+    bool Orphaned(string previous) => install.In(previous) is not { } found
+        || found.Where(IsLauncher).Any(l => install.RootAliasAbove(l) is not (true, not null));
+
     // Whether a host holds the profile (HostLauncherContract.HostLockFile), or might: its lock cannot be had for a moment.
     bool HostHoldsProfile()
     {
@@ -233,7 +239,7 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         // launcher saw the stop: Hvexy; a host started outside HostJob that outlived its launcher: #9651 IFXcA), or any host
         // still holds the profile: cleared, the marker would let it serve beside, or block, the root alias's pair.
         if (!running && (live(record.OldPair.LauncherPid, record.OldPair.LauncherStarted) || live(record.OldPair.HostPid, record.OldPair.HostStarted)
-            || HostHoldsProfile()))
+            || HostHoldsProfile() || Orphaned(previous)))
         {
             Log("switch recovery: the old pair or a host of this profile still runs; the previous pair is not started yet");
             return false;
