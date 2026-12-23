@@ -40,9 +40,10 @@ node src/server.mjs        # stdio; started by the agent as a child of its sessi
   host also means: send the same `request` again, never a new one). Offered with the `sessions.launch`
   capability and an accepted agent principal; every rule (the launch record, own session, unpushed work,
   kill switch) is the host's, never this server's. It never sends `session.stop`.
-- The .NET server also offers `convert_to_headless {session_id}`, a wrapper over the host's
+- The .NET server also offers `convert_to_headless {session_id, machine?}`, a wrapper over the host's
   `session.to-headless` ([v1-sessions.md](../docs/protocol/v1-sessions.md#sessionto-headless)):
-  any of the person's sessions on this machine but the caller's own, audited by the host.
+  any of the person's sessions but the caller's own, on this machine or another present one
+  (`machine`, an exact device id), audited by the host that converts it.
   Only `converted` claims success; `unknown` means no answer came back.
 - Not in this slice: the read-only HTTP mode, `ask_via_home_assistant`, other machines.
 

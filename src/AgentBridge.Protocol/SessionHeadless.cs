@@ -9,7 +9,8 @@ public static class SessionHeadless
     public const string Capability = "sessions.to-headless";
 }
 
-public sealed record ToHeadlessRequest(string Id);
+// Target: another host of the account (its device id or node id), for an agent session only; omitted, this host.
+public sealed record ToHeadlessRequest(string Id, string? Target = null);
 public sealed record ToHeadlessResult(ToHeadlessOutcome Outcome, string? Reason = null);
 
 [UnknownAs(Refused)]

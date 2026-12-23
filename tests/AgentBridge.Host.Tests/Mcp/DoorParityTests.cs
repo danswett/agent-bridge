@@ -38,7 +38,7 @@ public sealed partial class DoorParityTests
         ["list_fleet_roles"] = new("fleet roles", "FleetRoleCatalog.cs", new()),
         ["end_agent_session"] = new("fleet end", "FleetEndCommands.cs", new()
         { ["session_id"] = "--session-id", ["machine"] = "--target", ["force"] = "--force", ["request"] = "--request" }),
-        ["convert_to_headless"] = new("fleet headless", "HeadlessCommands.cs", new() { ["session_id"] = "" }),
+        ["convert_to_headless"] = new("fleet headless", "HeadlessCommands.cs", new() { ["session_id"] = "", ["machine"] = "--target" }),
         ["read_inbox"] = new("inbox read", "InboxReadCommand.cs", new() { ["through"] = "--through", ["page"] = "--page", ["session"] = "--session-id" }),
         ["list_fleet_sessions"] = new("fleet list", "FleetListCommands.cs", new()
         { ["include"] = null, ["fresh"] = null, ["page"] = null, ["launchOptions"] = null }),
