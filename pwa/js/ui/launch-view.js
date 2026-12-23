@@ -831,6 +831,8 @@ export class LaunchPanel {
       // An answer pressed here stays in view, with its Try again, while the choices load or
       // fail to: the machine still answers a resend with its first outcome.
       this.#drawTrust();
+      // This machine's outcome, or none: Open session sits outside the form, so the last machine's does not stay.
+      this.#show(this.#target ? this.service.get(this.#target.hostId) : null);
       return;
     }
 
@@ -1216,7 +1218,8 @@ export class LaunchPanel {
   // §6.15 rule 8): the launch itself stays as it came, and only that request's words are put away,
   // so a later redraw of the same outcome does not say them again.
   #settingChanged(ev) {
-    if (ev?.type === 'change' && ev.target === this.els.resume) { this.#refusedResume = null; this.#resumeGone = false; }
+    // On input as well: a pick redraws before its change event, and the guard would erase it.
+    if ((ev?.type === 'change' || ev?.type === 'input') && ev.target === this.els.resume) { this.#refusedResume = null; this.#resumeGone = false; }
     const entry = this.#target ? this.service.get(this.#target.hostId) : null;
     const refusal = entry?.state === 'done' && entry.outcome === 'refused' && entry.request !== this.#dismissed.get(entry.hostId) ? classifyRefusal(entry.reason, entry.detail?.code) : null;
     const named = refusal?.kind === 'notOffered' && ev?.target != null && ev.target === this.els[refusal.control];
