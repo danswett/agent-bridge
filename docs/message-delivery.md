@@ -652,6 +652,9 @@ deferral and since when, with `lane-stopped` outranking `busy`, `composerNotEmpt
 and `lane-parked`, including a parked doorbell ahead of it (audit item 6, [agent-lite.md](protocol/agent-lite.md)).
 That acknowledgement is not delivery: once the lane types the item, host.log gets one line per request,
 `lane deliver: to <session> request <id>: delivered` or `unconfirmed (<reason>)` (#6258).
+A send Claude queued natively (its enqueue row is the receipt) is accepted, not taken, so it logs unconfirmed;
+the lane then watches, read-only and keyless, for a take of the same request id (#3856's taken prompt), and only that
+take upgrades it to delivered and logs a second `delivered` line. No take keeps it unconfirmed; nothing is typed again.
 Removing a session wakes a final dispatch pass to flush `targetEnded` before removing
 pending items. Their authenticated status and same-UUID sender result retain the cause;
 no pending items means no retry timer. Known deferral diagnostics name `noBinding`,

@@ -16,12 +16,38 @@ public static class ClaudeQueue
     public static long Mark(string path) => Jsonl.Length(path);
 
     // Whether a prompt carrying this request id was recorded at or after the offset. A missing or unreadable transcript is never "taken".
-    public static bool Taken(string path, long from, string requestId)
+    public static bool Taken(string path, long from, string requestId) => Scan(path, from, requestId).Found;
+
+    // #6258: the lane's keyless watch for the take of a relay prompt Claude queued: true once a prompt carrying the enqueued prompt's
+    // own request id is taken, null until then (never false: the lane's watch ends it). Each read resumes where the last stopped.
+    // A queued prompt with no relay frame has no id to match, so it has no probe and stays unconfirmed.
+    public static Func<bool?>? TakeProbe(string path, long from, string enqueued)
+    {
+        if (RelayPrompt(enqueued) is not { } prompt) { return null; }
+        var start = from;
+        var taken = false;
+        var gate = new object();
+        return () =>
+        {
+            lock (gate)
+            {
+                if (!taken)
+                {
+                    var (found, to) = Scan(path, start, prompt.Request);
+                    taken = found;
+                    if (to is { } end) { start = end; }
+                }
+                return taken ? true : null;
+            }
+        };
+    }
+
+    static (bool Found, long? To) Scan(string path, long from, string requestId)
     {
         var needle = Encoding.UTF8.GetBytes(requestId);
         var found = false;
-        if (Jsonl.Lines(path, from, skipFirst: false, Line) is null) { return false; }
-        return found;
+        var to = Jsonl.Lines(path, from, skipFirst: false, Line);
+        return (found && to is not null, to);
 
         void Line(ReadOnlySpan<byte> bytes, long start)
         {
