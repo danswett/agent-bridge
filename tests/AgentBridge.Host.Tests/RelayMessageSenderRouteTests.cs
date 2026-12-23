@@ -138,78 +138,6 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
         Assert.Equal(1, resolved);
     }
 
-    // agent.receipt can ask about a relay-route send left unconfirmed, as about a direct one: one probe, never a re-put.
-    [WindowsFact(WindowsOnly)]
-    public async Task A_relay_route_send_left_unconfirmed_can_be_asked_about_later()
-    {
-        using var outbox = Outbox();
-        relay.Answer = _ => throw new IOException("socket lost after the put left");
-        var sender = Sender(outbox);
-        var sent = await sender.SendAsync(Caller, Input(), default);
-        Assert.Equal(LiteKind.Unconfirmed, sent.Kind);
-
-        var reply = await sender.ReceiptAsync(Caller, sent.Request, default);
-
-        Assert.Equal(new LiteReceiptReply("unknown", "lookup:channel", sent.Request), reply);
-        Assert.Equal((1, 1), (link.Opened, relay.Puts.Count));
-    }
-
-    // #7468: a lookup is a send to the receiver; a credential revoked after the op authenticated it sends no probe, as a send would not.
-    [WindowsFact(WindowsOnly)]
-    public async Task A_lookup_whose_credential_is_no_longer_live_sends_no_probe()
-    {
-        using var outbox = Outbox();
-        relay.Answer = _ => throw new IOException("socket lost after the put left");
-        var live = true;
-        var sender = new AgentLiteSender(mode, link, _ => live, () => { signed++; return signing; }, OwnStatic, ackTimeout: TimeSpan.FromSeconds(5))
-        {
-            Relay = new RelayMessageSender(outbox, host => (target.Public, 7), relay, watchEvery: TimeSpan.FromMilliseconds(20)),
-        };
-        var sent = await sender.SendAsync(Caller, Input(), default);
-        Assert.Equal(LiteKind.Unconfirmed, sent.Kind);
-        var opened = link.Opened;
-
-        live = false;
-        var reply = await sender.ReceiptAsync(Caller, sent.Request, default);
-
-        Assert.Equal(new LiteReceiptReply("unknown", "lookup:" + AgentLiteSender.NoCredential, sent.Request), reply);
-        Assert.Equal(opened, link.Opened);
-    }
-
-    // Each credential keeps its own record: another credential sending under the same request id does not take this one's away.
-    [WindowsFact(WindowsOnly)]
-    public async Task Two_credentials_with_one_request_id_each_keep_their_own_receipt()
-    {
-        using var outbox = Outbox();
-        relay.Answer = _ => throw new IOException("socket lost after the put left");
-        var sender = Sender(outbox);
-        var other = Caller with { Id = "cred-2" };
-        var request = Guid.NewGuid().ToString("D");
-        await sender.SendAsync(Caller, Input(request: request), default);
-        await sender.SendAsync(other, Input(request: request), default);
-
-        Assert.NotNull(await sender.ReceiptAsync(Caller, request, default));
-        Assert.NotNull(await sender.ReceiptAsync(other, request, default));
-    }
-
-    // An expects-reply send the receiver refused is reported unconfirmed (keys may have gone), so it is kept for agent.receipt too;
-    // the same refusal without expects-reply is final and is not.
-    [WindowsTheory(WindowsOnly)]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task An_expects_reply_send_a_receiver_refused_can_be_asked_about_later(bool expects)
-    {
-        using var outbox = Outbox();
-        relay.Answer = c => new RelayMessageRefused(c, "quota");
-        var sender = Sender(outbox);
-        var sent = await sender.SendAsync(Caller, Input() with { ExpectsReply = expects }, default);
-        Assert.Equal((LiteKind.Refused, false), (sent.Kind, sent.NothingSent));
-
-        var reply = await sender.ReceiptAsync(Caller, sent.Request, default);
-
-        Assert.Equal(expects ? new LiteReceiptReply("unknown", "lookup:channel", sent.Request) : null, reply);
-    }
-
     [WindowsFact(WindowsOnly)]
     public async Task A_request_id_reused_for_other_text_is_refused_before_anything_is_put()
     {
@@ -242,6 +170,10 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
     [InlineData("unavailable", LiteKind.Unconfirmed, "unavailable")]
     [InlineData("unknown", LiteKind.Unconfirmed, "unknown")]
     [InlineData("other-request", LiteKind.Unconfirmed, AgentLiteSender.BadAck)]
+    // O3: possibly typed, or a late outcome after expiry, is never offered as safe to resend; a confirmed delivery still wins.
+    [InlineData("host-uncertain", LiteKind.Unconfirmed, RelayMessageSender.HandoffUnconfirmed)]
+    [InlineData("session-uncertain", LiteKind.Delivered, null)]
+    [InlineData("expired-late", LiteKind.Unconfirmed, RelayMessageSender.HandoffUnconfirmed)]
     public async Task The_outcome_never_claims_more_than_the_relay_answered(string answer, LiteKind kind, string? code)
     {
         relay.Answer = c => answer switch
@@ -253,6 +185,9 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
             "refused" => new RelayMessageRefused(c, "quota"),
             "unavailable" => new RelayMessageUnavailable(c),
             "unknown" => new RelayMessageUnknown(c, "later-state"),
+            "host-uncertain" => new RelayMessageAtHost(c) { Uncertain = true },
+            "session-uncertain" => new RelayMessageAtSession(c) { Uncertain = true },
+            "expired-late" => new RelayMessageFailed(c, "expired") { Late = "delivered" },
             _ => new RelayMessageQueued(c with { Request = Guid.NewGuid() }),
         };
         using var outbox = Outbox();

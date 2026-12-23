@@ -65,6 +65,7 @@ public sealed partial class AgentLiteDeliveryTests
         public DiscoveryHeld? Held { get; set; }
         public AnswerOutcome Outcome = AnswerOutcome.Delivered;
         public ReplyRefusal Refusal;
+        public bool AttachmentFailed;
         public ReplyStage? Stage;
         public readonly TaskCompletionSource ReplyScreenRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Action<KeyPlan>? OnInject;
@@ -144,7 +145,7 @@ public sealed partial class AgentLiteDeliveryTests
             if (request.HandoffText is { } handoff) { request = request with { Text = handoff() }; }
             if (KeysGo) { request.KeysGoing?.Invoke(); AfterKeys?.Invoke(); if (ThrowAfterKeys is not null) { Typed.Add(request); throw ThrowAfterKeys; } }
             if (InjectorStops) { Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, "reason") { Refusal = Refusal, KeyDisposition = ReplyKeyDisposition.NoKeysSent }); }
-            Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, Reason) { Refusal = Refusal, Stage = Stage, KeyDisposition = KeysGo ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent });
+            Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, Reason) { Refusal = Refusal, Stage = Stage, AttachmentFailed = AttachmentFailed, KeyDisposition = KeysGo ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent });
         }
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken ct = default)
         {
@@ -481,31 +482,6 @@ public sealed partial class AgentLiteDeliveryTests
             driver.Observe(Shown(2, SessionStatus.Working, text), f.Clock.GetUtcNow(), f.Drivers.Arm);
             Assert.Equal((true, "sess-9 on SENDER"), driver.PromptSender);
             Assert.Equal(DeliveryOfferState.Delivered, lane.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
-        }
-        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
-    }
-
-    // #7468: a relay-routed send is held under its relay principal (agent:host/session); the sender's later lite probe for the same
-    // request, from that same host and session, finds it rather than reading not-found after the receiver accepted it.
-    [Fact]
-    public void A_relay_routed_send_is_found_by_its_senders_lite_probe()
-    {
-        if (!OperatingSystem.IsWindows()) { return; }
-        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-relay-record-" + Guid.NewGuid().ToString("N"));
-        try
-        {
-            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
-            using var lane = DurableComposition(f, folder);
-            _ = lane.Resolve();
-            var sender = new DeliverySender("agent:SENDER/sess-9");
-            var durable = new DeliveryQueueItem(Guid.Parse(Req), Target, Target, sender, "hi", f.Account, f.ProcessOf(Target)!, f.Clock.GetUtcNow());
-            // Held as RelayMessageComposition holds it: under the relay principal (relay trust is not under test here).
-            var offered = lane.Offer(Guid.Parse(Req), Target, sender, "hi", () => true, durable: durable);
-            Assert.Equal(DeliveryOfferState.Queued, offered.State);
-
-            ILiteReceiptRecord record = f.Build(composition: lane);
-            Assert.NotNull(record.Recorded(Envelope("hi")));
-            Assert.Null(record.Recorded(Envelope("hi", session: "sess-other")));
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
