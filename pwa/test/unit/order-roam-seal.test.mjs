@@ -288,9 +288,50 @@ test('a same-window stop that completes while start reads its last stop mark lea
   a.floors.get = async () => { const v = await read(); if (++n === reads) { last.reached(); await last.held; } return v; };
   const starting = a.start();
   await last.arrived;
-  await stopOrderRoam(a);
+  // The stop forgets the key under the floor lock, which that last read now holds.
+  const stopping = stopOrderRoam(a);
   last.open();
+  await stopping;
   assert.notEqual((await starting).state, 'ready', 'a start whose key the stop forgot does not come up');
+});
+
+test('another window\'s stop that lands while start reads its last stop mark never leaves a ready engine without its key (#9559 review)', async () => {
+  const other = await import('../../js/order-roam.js?ctx2');
+  const counting = await device(relayRecords());
+  let reads = 0;
+  const count = counting.floors.get;
+  counting.floors.get = () => { reads++; return count(); };
+  assert.equal((await counting.start()).state, 'ready');
+  const a = await device(relayRecords()), last = gate(), read = a.floors.get;
+  let n = 0;
+  a.floors.get = async () => { const v = await read(); if (++n === reads) { last.reached(); await last.held; } return v; };
+  const starting = a.start();
+  await last.arrived;
+  // The other window's stop reads slowly, so a stop that waits for the handoff forgets the key only after it.
+  const slow = { get: async () => { await new Promise((r) => setTimeout(r, 20)); return read(); }, put: (x) => a.floors.put(x) };
+  const stopping = other.stopOrderRoam({ account: ACCOUNT, kept: a.kept, floors: slow }).catch(() => {});
+  await Promise.race([stopping, new Promise((r) => setTimeout(r, 100))]);
+  last.open();
+  const started = await starting;
+  const key = await a.kept.get();
+  await stopping;
+  assert.ok(started.state !== 'ready' || key !== null, 'a ready start still held its key when it came up');
+});
+
+test('an off, on, off in quick turn leaves roaming off (#9559 review)', async () => {
+  const records = relayRecords(), a = await device(records), deleted = gate();
+  assert.equal((await a.start()).state, 'ready');
+  const forget = a.kept.delete;
+  let first = true;
+  a.kept.delete = async () => { if (first) { first = false; deleted.reached(); await deleted.held; } return forget(); };
+  const off = stopOrderRoam(a);
+  await deleted.arrived;
+  const on = a.start();
+  const offAgain = stopOrderRoam(a);
+  deleted.open();
+  await off; await offAgain;
+  assert.notEqual((await on).state, 'ready', 'the last off wins');
+  assert.equal(await a.kept.get(), null);
 });
 
 test('a seal that a stop overtakes while it encrypts returns nothing (#8193 review)', async () => {
