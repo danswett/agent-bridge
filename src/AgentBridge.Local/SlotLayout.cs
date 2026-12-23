@@ -48,11 +48,7 @@ public static class SlotLayout
     {
         try
         {
-            payload = Path.TrimEndingDirectorySeparator(Path.GetFullPath(payload));
-            var parent = Path.GetDirectoryName(payload);
-            var root = string.Equals(Path.GetFileName(payload), "current", StringComparison.OrdinalIgnoreCase) ? parent
-                : parent is not null && string.Equals(Path.GetFileName(parent), "slots", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(parent) : null;
-            if (root is null || !File.Exists(Path.Combine(root, "Update.exe"))) { return null; }
+            if (RootOf(payload) is not { } root) { return null; }
             var pointer = Path.Combine(root, "active-slot.json");
             NoLinks(pointer);
             using var file = new FileStream(pointer, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
@@ -71,6 +67,30 @@ public static class SlotLayout
             return File.Exists(executable) ? executable : null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or ArgumentException or InvalidOperationException) { return null; }
+    }
+
+    // An image at the installation's root (agent-bridge-hostw.exe, say) for a payload folder of it; null when the folder is
+    // not a payload of an installation, the image is missing, or the path is a reparse point or unreadable.
+    public static string? RootImage(string payload, string image)
+    {
+        try
+        {
+            if (RootOf(payload) is not { } root) { return null; }
+            var path = Path.Combine(root, image);
+            NoLinks(path);
+            return File.Exists(path) ? path : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { return null; }
+    }
+
+    // The installation root of a payload folder (root\current or root\slots\<name>, beside Update.exe), or null.
+    static string? RootOf(string payload)
+    {
+        payload = Path.TrimEndingDirectorySeparator(Path.GetFullPath(payload));
+        var parent = Path.GetDirectoryName(payload);
+        var root = string.Equals(Path.GetFileName(payload), "current", StringComparison.OrdinalIgnoreCase) ? parent
+            : parent is not null && string.Equals(Path.GetFileName(parent), "slots", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(parent) : null;
+        return root is not null && File.Exists(Path.Combine(root, "Update.exe")) ? root : null;
     }
 
     static void NoLinks(string path)

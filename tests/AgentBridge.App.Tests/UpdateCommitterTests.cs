@@ -10,6 +10,8 @@ public sealed partial class SlotPreparationTests
 
     UpdateCommitter.Request Admitted(SlotPointer.Target next, long generation, long? oldGeneration, bool handoff = true)
     {
+        Directory.CreateDirectory(Root);
+        if (!SlotActivation.IsOn(Root)) { Assert.Null(SlotActivation.Set(Root, true, () => null)); }
         using (var self = System.Diagnostics.Process.GetCurrentProcess())
         {
             var identity = new UpdateObserver.Identity(self.Id, self.StartTime.ToUniversalTime().Ticks);
@@ -55,6 +57,36 @@ public sealed partial class SlotPreparationTests
             (committed.Phase, committed.Generation, committed.Previous, committed.Next, committed.OldPair));
         using var active = new SlotPointer(Root).Read()!;
         Assert.Equal((next, (long?)7), (active.Target, active.Generation));
+    }
+
+    // Slots turned off between staging and publication: nothing is published, the old pointer stands (#7330).
+    [Fact]
+    public void Slots_turned_off_before_the_record_publish_nothing()
+    {
+        var old = PointerTarget("old");
+        new SlotPointer(Root).Publish(old);
+        var request = Admitted(PointerTarget("new"), 7, 1);
+        Assert.Null(SlotActivation.Set(Root, false, () => null));
+        var asked = false;
+
+        Assert.Equal("slots-off", new UpdateCommitter(Root, commitTime).Commit(request, _ => { asked = true; return Acknowledger; }, Running));
+        Assert.False(asked);
+        Assert.Null(Transaction);
+        Assert.Equal(1, new SlotPointer(Root).Generation());
+    }
+
+    // Turning slots off holds the install lock: while it (or an install) does, nothing is published (#7330).
+    [Fact]
+    public void A_held_install_lock_publishes_nothing()
+    {
+        new SlotPointer(Root).Publish(PointerTarget("old"));
+        var request = Admitted(PointerTarget("new"), 7, 1);
+        using var installing = File.Open(Path.Combine(Directory.CreateDirectory(Path.Combine(Root, "packages")).FullName, ".velopack_lock"),
+            FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+        Assert.Equal("install-lock-held", new UpdateCommitter(Root, commitTime).Commit(request, _ => Acknowledger, Running));
+        Assert.Null(Transaction);
+        Assert.Equal(1, new SlotPointer(Root).Generation());
     }
 
     [Fact]

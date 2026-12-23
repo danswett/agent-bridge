@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using AgentBridge.App.Core;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 public sealed partial class SlotPreparationTests
@@ -8,6 +9,7 @@ public sealed partial class SlotPreparationTests
     // Turned on as a person would first: SlotMigration.Activate publishes nothing while slots are off (#7820).
     SlotMigration Migration(string? description = EntryDescription)
     {
+        Directory.CreateDirectory(Root);
         if (!SlotActivation.IsOn(Root)) { Assert.Null(SlotActivation.Set(Root, true, () => null)); }
         return new(Root, HostwBundleTests.Target, _ => description);
     }
@@ -122,4 +124,76 @@ public sealed partial class SlotPreparationTests
         Assert.Equal("unexpected existing helper", File.ReadAllText(Path.Combine(Root, "agent-bridge-hostw.exe")));
         Assert.False(File.Exists(PointerFile));
     }
+
+    // U4 staging: deferred, before any extraction, while a writer intent or a transaction is pending or another writer
+    // holds the lock; otherwise prepared, with the writer's lock let go before the switch is asked for.
+    [Theory]
+    [InlineData("writer-intent.json")]
+    [InlineData("update-txn.json")]
+    [InlineData(null)]
+    public void Staging_defers_to_a_pending_update_or_another_writer(string? pending)
+    {
+        var package = MigrationPackage("new");
+        Directory.CreateDirectory(Root);
+        if (pending is not null) { File.WriteAllText(Path.Combine(Root, pending), "{}"); }
+        using var other = new HeldElsewhere(pending is null ? Root : null);
+
+        Assert.Throws<StagingDeferredException>(() => Migration().Stage(package.File, Version, package.Digest, TimeSpan.Zero));
+        Assert.False(Directory.Exists(Path.Combine(Root, "slots")));
+    }
+
+    [Fact]
+    public void Staging_prepares_the_slot_and_lets_the_writers_lock_go()
+    {
+        var package = MigrationPackage("new");
+
+        using var staged = Migration().Stage(package.File, Version, package.Digest, TimeSpan.Zero);
+        var target = staged.Target;
+
+        Assert.True(File.Exists(Path.Combine(Root, target.Slot.RelativePath, "agent-bridge-hostw.exe")));
+        Assert.False(File.Exists(PointerFile));
+        using var free = new WriterIntent(Root).Lock(TimeSpan.Zero);
+        Assert.NotNull(free);
+    }
+
+    // Refused while slots are off, before any extraction, as Activate is (#7820).
+    [Fact]
+    public void Staging_is_refused_while_slots_are_off()
+    {
+        var package = MigrationPackage("new");
+        var migration = Migration();
+        Assert.Null(SlotActivation.Set(Root, false, () => null));
+
+        Assert.Throws<InvalidOperationException>(() => migration.Stage(package.File, Version, package.Digest, TimeSpan.Zero));
+        Assert.False(Directory.Exists(Path.Combine(Root, "slots")));
+    }
+
+    // The staged slot comes back pinned: its folder cannot be deleted (as SlotPrune would) until the pin is let go.
+    [WindowsFact("a leased file cannot be deleted on Windows")]
+    public void The_staged_slot_is_pinned_until_it_is_let_go()
+    {
+        var package = MigrationPackage("new");
+        var staged = Migration().Stage(package.File, Version, package.Digest, TimeSpan.Zero);
+        var folder = Path.Combine(Root, staged.Target.Slot.RelativePath);
+
+        Assert.ThrowsAny<IOException>(() => File.Delete(Path.Combine(folder, "agent-bridge-hostw.exe")));
+        staged.Dispose();
+        Directory.Delete(folder, recursive: true);
+    }
+
+    // The writer's lock held by another thread for the test's length (the mutex is thread-owned).
+    sealed class HeldElsewhere : IDisposable
+    {
+        readonly ManualResetEventSlim taken = new(), release = new();
+        readonly Thread? thread;
+        public HeldElsewhere(string? root)
+        {
+            if (root is null) { return; }
+            thread = new Thread(() => { using var held = new WriterIntent(root).Lock(TimeSpan.FromSeconds(5)); taken.Set(); release.Wait(); });
+            thread.Start();
+            taken.Wait();
+        }
+        public void Dispose() { release.Set(); thread?.Join(); }
+    }
 }
+

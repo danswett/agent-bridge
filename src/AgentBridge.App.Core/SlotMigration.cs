@@ -32,6 +32,34 @@ public sealed class SlotMigration
         return target;
     }
 
+    // Staging for a host-only switch (U4): under the package writer's lock and Velopack's install lock, deferred while a
+    // writer intent or a transaction is pending (WriterIntent.StagerMustYield); both are let go before the switch is asked
+    // for, since the observer takes the writer's lock to admit it. Refused while slots are off, checked under the install
+    // lock that turning slots off also holds (#7820), as Activate does. The staged slot comes back pinned (its package and
+    // payload leased), so SlotPrune cannot delete it once the locks are let go; the caller holds it until the switch ends.
+    public Staged Stage(string package, string version, PackageDigest digest, TimeSpan wait)
+    {
+        var intents = new WriterIntent(root);
+        using var held = intents.Lock(wait) ?? throw new StagingDeferredException("the package lock is held");
+        if (intents.StagerMustYield(held)) { throw new StagingDeferredException("an update is pending"); }
+        var packages = Path.Combine(root, "packages");
+        SlotPreparation.NoLinks(packages);
+        Directory.CreateDirectory(packages);
+        var gate = Path.Combine(packages, ".velopack_lock");
+        SlotPreparation.NoLinks(gate);
+        using var installer = File.Open(gate, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        if (!SlotActivation.IsOn(root)) { throw new InvalidOperationException("slots were turned off; no slot is staged"); }
+        var target = Prepare(package, version, digest);
+        return new(target, new SlotPointer(root).Pin(target));
+    }
+
+    // A staged slot and the pin that keeps it from being pruned; disposing lets the pin go.
+    public sealed class Staged(SlotPointer.Target target, IDisposable pin) : IDisposable
+    {
+        public SlotPointer.Target Target { get; } = target;
+        public void Dispose() => pin.Dispose();
+    }
+
     public SlotPointer.Target Prepare(string package, string version, PackageDigest digest, Action<string>? checkpoint = null)
     {
         if (digest is not { Hex: not null } || digest.Hex.Length != (digest.Algorithm switch
@@ -460,3 +488,5 @@ public sealed class SlotMigration
         finally { File.Delete(staging); }
     }
 }
+
+public sealed class StagingDeferredException(string message) : IOException("staging-deferred: " + message);

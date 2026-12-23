@@ -22,8 +22,16 @@ public sealed partial class SlotPreparationTests
         new(101, PairStart, Path.Combine(Root, "current", OperatingSystem.IsWindows() ? "agent-bridge-hostw.exe" : "agent-bridge-hostw")),
     ]);
 
+    // Slots turned on, as a person would first: the committer publishes nothing while they are off (#7330).
+    void SlotsOn()
+    {
+        Directory.CreateDirectory(Root);
+        if (!SlotActivation.IsOn(Root)) { Assert.Null(SlotActivation.Set(Root, true, () => null)); }
+    }
+
     CommitHelper.Ask Admit(SlotPointer.Target next, long generation)
     {
+        SlotsOn();
         new UpdateObserver(Root).Ready(Me(), Me());
         using (var held = new WriterIntent(Root, commitTime).Lock(TimeSpan.FromSeconds(5))!)
         {
@@ -130,6 +138,7 @@ public sealed partial class SlotPreparationTests
         new SlotPointer(Root).Publish(old);
         var next = PointerTarget("new");
         var time = new Stepped(DateTimeOffset.UtcNow);
+        SlotsOn();
         new UpdateObserver(Root).Ready(Me(), Me());
         var slot = old.Slot.RelativePath;
         var serving = new InstallProcesses(Root, () => [100], _ =>
@@ -160,6 +169,7 @@ public sealed partial class SlotPreparationTests
     {
         var next = PointerTarget("new");
         var time = new Stepped(DateTimeOffset.UtcNow);
+        SlotsOn();
         new UpdateObserver(Root).Ready(Me(), Me());
         using (var held = new WriterIntent(Root, time).Lock(TimeSpan.FromSeconds(5))!)
         {

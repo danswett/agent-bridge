@@ -72,7 +72,21 @@ public sealed class UpdateCommitter(string root, TimeProvider? time = null)
         if (transactions.Read() is not null) { return "transaction-pending"; }
         // Waiting for the lock and verifying the old slot spend the helper's budget too: an expired handoff publishes nothing.
         if (time.GetUtcNow() >= intent.WriterDeadline) { return "writer-deadline-passed"; }
-        transactions.Publish(held, intent, record);
+        // Slots on, checked and the record published under the install lock that turning slots off holds (#7330): turned
+        // off first, nothing is published; published first, turning off refuses while the record stands.
+        var packages = Path.Combine(root, "packages");
+        SlotPreparation.NoLinks(packages);
+        Directory.CreateDirectory(packages);
+        var gate = Path.Combine(packages, ".velopack_lock");
+        SlotPreparation.NoLinks(gate);
+        FileStream installer;
+        try { installer = new FileStream(gate, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch (IOException) { return "install-lock-held"; }
+        using (installer)
+        {
+            if (!SlotActivation.IsOn(root)) { return "slots-off"; }
+            transactions.Publish(held, intent, record);
+        }
 
         string? Abort(string why)
         {
