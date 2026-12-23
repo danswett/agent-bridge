@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.App.Core.Feedback;
 using AgentBridge.Local;
@@ -47,6 +47,9 @@ public partial class App : Application
     EventWaitHandle? updateQuit;
     LaunchViewModel? launch;
     RegisteredWaitHandle? updateQuitWait;
+    EventWaitHandle? takeOverReady;
+    RegisteredWaitHandle? takeOverWait;
+    bool tookOver = true;
     bool quitting;
     readonly UiExceptionGuard uiGuard = new(TimeProvider.System);
     readonly HttpClient feedbackHttp = BlobHttp.CreateClient();
@@ -388,7 +391,6 @@ public partial class App : Application
 
         // A toast click: open its session, or answer it without opening anything.
         ToastActivator.Attach((arguments, inputs) => queue.TryEnqueueGuarded(() => _ = responder.HandleAsync(arguments, inputs)));
-        showWait = ThreadPool.RegisterWaitForSingleObject(single.Show, (_, _) => queue.TryEnqueueGuarded(() => ShowWindow(null, null)), null, Timeout.Infinite, executeOnlyOnce: false);
         // Another same-account profile's update asks this app to quit (#7004): answered on the UI thread.
         if (manager.ProfileApps is not null)
         {
@@ -397,7 +399,14 @@ public partial class App : Application
             updateQuitWait = ThreadPool.RegisterWaitForSingleObject(updateQuit, (_, _) => queue.TryEnqueue(AnswerUpdateQuit), null, Timeout.Infinite, executeOnlyOnce: false);
         }
 
-        if (!options.Background && !options.ToastActivated) { window.Activate(); }
+        if (options.TakeOver)
+        {
+            if (!TakeOver(appData)) { return; }
+        }
+        else if (!options.Background && !options.ToastActivated) { window.Activate(); }
+        // Only once this app owns the window: a take-over still waiting must leave .show to the old app, which may yet keep it.
+        showWait = ThreadPool.RegisterWaitForSingleObject(single.Show, (_, _) => queue.TryEnqueueGuarded(() => ShowWindow(null, null)), null, Timeout.Infinite, executeOnlyOnce: false);
+        ListenForTakeOver(appData);
         // Asked for now, though it runs after the setup: a Stop pressed meanwhile cancels it (StartAsync(stopsSeen)).
         var stopsSeen = manager.Stops;
         _ = StartupChores.RunAsync(setUp, options.Demo ? null : () => StartHostAsync(stopsSeen), AppLog.Write);
@@ -644,6 +653,51 @@ public partial class App : Application
         if (why is null) { Program.EndingForUpdate(); Quit(); }
     }
 
+    // #8404: started to replace this profile's window, this one loads hidden beside it and shows once it lets go,
+    // as it left it (placement, shown or in the tray). Any other outcome leaves the old window up and this app quits.
+    bool TakeOver(string appData)
+    {
+        using var signals = new NamedHandoverSignals(single.Name, single.Main);
+        var outcome = WindowHandover.TakeOver(signals, () => window is not null, () =>
+        {
+            window!.Place();
+            if (WindowView.Take(ViewFile(appData))?.Shown != false) { window.Activate(); }
+        }, AppLog.Write);
+        if (outcome == HandoverOutcome.Shown) { return true; }
+        tookOver = false;
+        Quit();
+        return false;
+    }
+
+    // The old window's side: once a take-over says it is ready, the window keeps its place and lets go, then quits.
+    // Heard each time until this window quits; it acts only on an offer it accepts, so a take-over that gave up
+    // meanwhile leaves this window as it is, and one that accepted cannot give up.
+    void ListenForTakeOver(string appData)
+    {
+        takeOverReady = new EventWaitHandle(false, EventResetMode.AutoReset, NamedHandoverSignals.ReadyName(single.Name));
+        var queue = window!.DispatcherQueue;
+        // Unguarded on purpose, as the update quit: a hand-over that fails midway must end this process, never strand two.
+        takeOverWait = ThreadPool.RegisterWaitForSingleObject(takeOverReady,
+            (_, _) => queue.TryEnqueue(() => AnswerTakeOver(appData)), null, Timeout.Infinite, executeOnlyOnce: false);
+    }
+
+    void AnswerTakeOver(string appData)
+    {
+        if (quitting || !NamedHandoverSignals.Accept(single.Name)) { return; }
+        AppLog.Write("window hand-over: a take-over is ready; letting go");
+        WindowHandover.HandOver(() =>
+        {
+            window?.SavePlacement();
+            new WindowView(window?.IsShown == true).Save(ViewFile(appData));
+        }, single.ReleaseMain, Quit, AppLog.Write);
+    }
+
+    string ViewFile(string appData)
+    {
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        return WindowView.PathFor(appData, options.Profile, self.SessionId);
+    }
+
     void Quit()
     {
         if (quitting) { return; }
@@ -652,7 +706,8 @@ public partial class App : Application
         autoUpdater?.StopClock();
         // What was seen since the last tick's flush (SessionOrder.MarkSeen).
         main?.Order.Flush();
-        window?.SavePlacement();
+        // A take-over that never showed keeps the old window's place, not its own hidden one's.
+        if (tookOver) { window?.SavePlacement(); }
         // Quit while an update stops the host, or before it is applied: the host comes back now, not
         // at the next sign-in, and no update stops it from here on. (Killed instead, the app's next
         // start does it.)
@@ -660,6 +715,8 @@ public partial class App : Application
         showWait?.Unregister(null);
         updateQuitWait?.Unregister(null);
         updateQuit?.Dispose();
+        takeOverWait?.Unregister(null);
+        takeOverReady?.Dispose();
         tray?.Dispose();
         tray = null;
         var c = connection;
