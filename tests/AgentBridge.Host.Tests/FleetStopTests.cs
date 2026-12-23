@@ -1202,7 +1202,8 @@ public sealed partial class FleetStopTests : IDisposable
         StopService? stopper = null, Func<string, bool>? oneShot = null, Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null, List<string>? logs = null) => new(Folder, key, () => "123", Device, credentials,
         new(source, new(Device, "fixture", "windows", "1"), stops: stopper ?? stops, launcher: launcher ?? new Worker(fleetWorker)), source, stopper ?? stops,
         inspect: pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
-        stopAudit: auditFailure ? new(Folder, maxBytes: 0) : null, log: logs is null ? null : logs.Add)
+        // #9506: concurrent batch rows contend for the audit lock; a deadline that never expires keeps a slow runner from refusing audit-unavailable.
+        stopAudit: auditFailure ? new(Folder, maxBytes: 0) : new(Folder) { LockTiming = new AuditLockTiming(() => 0, () => Thread.Sleep(20)) }, log: logs is null ? null : logs.Add)
         { IsRemote = remote is null ? null : target => target is not null && target != Device, RemoteEnd = remote };
     Task<FleetStopReceipt> EndByRecord(FleetStopCommands handler, string? session = null, string? target = null, bool force = false) => handler.HandleAsync(caller,
         JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, session ?? id, target, Force: force ? true : null), ProtocolJson.Options));
@@ -1269,6 +1270,17 @@ public sealed partial class FleetStopTests : IDisposable
     {
         Own();
         var receipt = await Open().HandleAsync(caller, JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), grant.Id, id, Force: true), ProtocolJson.Options));
+        Assert.Equal(("refused", "bad-argument", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+    // The stop journal reads a refusal whose target is its own request as unbound, so a request may not be its session's id (#7409).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_request_id_equal_to_its_session_is_refused(bool shortForm)
+    {
+        Own();
+        var session = shortForm ? id.Replace("-", "")[..16] : id;
+        var receipt = await Open().HandleAsync(caller, JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.Parse(id), grant.Id, session), ProtocolJson.Options));
         Assert.Equal(("refused", "bad-argument", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
     }
     // #7512: --target names this host by its device id or its node id (agent_bridge_ + the id's first 16 hex); any other host is scope.
@@ -1382,18 +1394,21 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal((outcome, reason, reason is null ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
         Assert.Equal(why is null ? Array.Empty<string>() : [$"fleet end {id[..8]}: refused policy ({why})"], logs);
     }
-    // #9129: an end by the record refused out of reach stays "scope" on the wire; the host log names the check that refused it.
+    // #9129: a discovery hold (an unrecognised claude process, as on one VM) refuses only a target the host cannot place, as "scope" on the
+    // wire with the check in the host log; a session whose process the host knows is ended through it, as a person's end is.
     [Theory]
-    [InlineData("held", "discovery-held")]
-    [InlineData("unknown", "no-process")]
-    public async Task A_record_end_out_of_reach_logs_its_check_and_keeps_scope_on_the_wire(string state, string why)
+    [InlineData(true, "discovery-held")]
+    [InlineData(false, "no-process")]
+    public async Task A_discovery_hold_refuses_only_an_unknown_target(bool held, string why)
     {
-        if (state == "held") { source.Held = new("an unrecognised claude process (pid 1)", [AgentKind.Claude]); }
-        var session = state == "unknown" ? Guid.NewGuid().ToString() : id;
+        if (held) { source.Held = new("an unrecognised claude process (pid 1)", [AgentKind.Claude, AgentKind.Copilot]); }
+        var unknown = Guid.NewGuid().ToString();
         var logs = new List<string>();
-        var receipt = await EndByRecord(Provenance((_, _) => false, logs: logs), session);
+        var receipt = await EndByRecord(Provenance((_, _) => false, logs: logs), unknown);
         Assert.Equal(("refused", "scope", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
-        Assert.Equal([$"fleet end {session[..8]}: refused scope ({why})"], logs);
+        Assert.Equal([$"fleet end {unknown[..8]}: refused scope ({why})"], logs);
+        var known = await EndByRecord(Provenance((_, _) => false));
+        Assert.Equal(("ended", null, 1), (known.Outcome, known.Reason, injector.Calls));
     }
     [Fact]
     public async Task A_session_a_person_started_or_with_an_unreadable_launch_record_is_ended_too()
@@ -1726,6 +1741,28 @@ public sealed partial class FleetStopTests : IDisposable
         var receipt = await EndByRecord(Provenance((_, process) => expect != "person" && process is { Id: 700 }));
         // One with no launch record (owner, Dec 15) is ended as a forced end: terminated, nothing typed, no recovery hold.
         Assert.Equal(expect == "person" ? ("ended", null, 0, 0) : ("ended", null, 1, injector.Calls), (receipt.Outcome, receipt.Reason, control.Trees, injector.Calls));
+    }
+    // #9141 review: a discovery hold does not stop the record recovery of a known hung or errored worker either.
+    [Theory]
+    [InlineData(AttentionKind.NotResponding)]
+    [InlineData(AttentionKind.Error)]
+    public async Task A_discovery_hold_does_not_stop_a_record_recovery_of_a_known_hung_or_errored_worker(AttentionKind kind)
+    {
+        Own(); Hung(kind);
+        control.ExitOnTyping = false;
+        source.Held = new("an unrecognised claude process (pid 1)", [AgentKind.Claude, AgentKind.Copilot]);
+        var receipt = await EndByRecord(Provenance((_, process) => process is { Id: 700 }));
+        Assert.Equal(("ended", null, 1), (receipt.Outcome, receipt.Reason, control.Trees));
+    }
+    // #9141 review: only the record's provenance (byRecord) passes a discovery hold; agentEnd alone, a direct end, stays held.
+    [Fact]
+    public async Task A_discovery_hold_still_holds_a_direct_agent_end_that_is_not_by_the_record()
+    {
+        Own();
+        source.Held = new("an unrecognised claude process (pid 1)", [AgentKind.Claude, AgentKind.Copilot]);
+        var result = await stops.StopAuditedAsync(new() { Id = id, Request = Guid.NewGuid().ToString() }, null, personConfirmation: false, agentEnd: true);
+        Assert.Equal((StopOutcome.Confirm, "person-required"), (result.Outcome, result.Reason));
+        Assert.Equal((0, 0, 0), (control.Trees, control.Terminations, injector.Calls));
     }
     [Theory]
     [InlineData("recovered")]

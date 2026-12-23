@@ -1089,7 +1089,8 @@ owner changes them too.
   ("Waiting on you", "Delegate *name* asks"), and the question is in the conversation (#253).
 - **Native lane warning:** `queueDeferral.laneError` adds "Delivery lane parked; clear the input
   box at the machine" to the header, Details and accessible status, independently of the
-  queued count or draft-blocking reason. It never replaces the actual session state or glyph.
+  queued count or draft-blocking reason; with reason `doorbell-parked` (no draft to clear) it says
+  "Delivery held until the session takes its notification" instead. It never replaces the actual session state or glyph.
 - **Native queue figure (#6853):** a `queueDeferral.pendingCount` above zero adds the phone's
   words, "15 waiting to be typed, oldest 25m" (no age when the host sends none), before the lane
   or draft fact. Both apps read the host's own count, in the same words. Neither shows a figure
@@ -1141,9 +1142,11 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
 - **Title:** the session name.
 - **One meta line:** glyph · status text (rule set §2.2) · machine · repo. A phone's is
   shorter (below).
-- **Actions:** icon buttons with tooltips: Pin, Details (everything removed from rows),
-  and toggle inspector. End session lives in Details on desktop, and in the overflow menu
-  on phones.
+- **Actions:** icon buttons with tooltips: Pin, then Details (everything removed from rows)
+  at two panes, or at three panes one inspector toggle in its place, as on Windows: "Hide the
+  inspector" or "Show the inspector", with whether it is open (#1247). Details is in the
+  inspector there, so no second button stands for it. End session lives in Details on
+  desktop, and in the overflow menu on phones.
 - **Phone:** Back (to the list) leads the header, and Pin, Details and End session are in its
   overflow menu.
 - **Phone: at rest (#620; the owner, 2026-11-05).** The title, one meta line and the tabs: 152
@@ -1825,8 +1828,19 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   The accepted #2144/#2146 rules also require no automatic view movement or collapse of an
   unread answer, "N new · Jump to first unread", an owner's "Waiting" or "Queued" with
   "Starts after the current run" until its own reply, and "Reply not shown. Retry" with a
-  44 px Retry button instead of a gap. Remaining unread/queue/missing-reply UX is C2, not
-  implemented or declared complete by C1; these rules supersede the older H3 wording for C2.
+  44 px Retry button instead of a gap. C2 now marks the first deferred reply turn while the
+  person is scrolled back and offers "N new · Jump to first unread". It counts reply turns
+  once, not streaming updates or prompts without replies, and jumps to the first in transcript
+  order without rejoining the latest. Reaching the bottom clears the marker and count.
+  A prompt already drawn without a reply, such as a carried notice, counts as unread when its
+  first reply arrives after the scroll back, and stays where it was drawn. The button stands
+  above Jump to latest or Question waiting, whichever shows, and like Jump to latest is lifted
+  clear of a question's options or approval buttons, or hidden if nowhere clear is left.
+  Deferred replies announce politely once per turn: "New reply" for the person's answer,
+  "Scheduled run replied" for scheduled and notification replies, with the unread count.
+  This does not complete turn-specific unread persistence, queued-owner states, missing-reply
+  UX, delivery receipts or physical installed-device verification; C1 did not declare those complete.
+  These rules supersede the older H3 wording for C2.
   It opens at the end, on the latest reply, and stays there as replies arrive until the person
   scrolls; once they scroll, a new reply never moves the view (#1635, #1646).
   In the Windows app a new reply that arrives whole and does not fit the view, from its first
@@ -2411,22 +2425,29 @@ machine, online ones first, then the account's offline machines (#213):
          (the host's working-set sum, labelled "memory in use", not unique RAM). Fewer than three: show
          those; none: "No session to pause." and no Relieve (rule 7).
        - A change of the Health word is announced once, politely; refreshed figures are not announced.
-       - **PWA card (#7658):** the owner's roster-only rule (Dec 15) overrides the load channel here:
-         the PWA shows the roster's word and its age, "Updated 12 s ago" or "Last measured 4 min ago",
-         from `measuredAt`, never a new timer, and no CPU or Memory figures, bars or heaviest sessions.
-         Until the roster publishes the band, Health says "Not measured yet"; offline says "Offline".
+       - **PWA card (#7658, #8903):** Health is the roster's word and its age, "Updated 12 s ago" or
+         "Last measured 4 min ago", from `measuredAt`, never a new timer. Until the roster publishes the
+         band, Health says "Not measured yet"; offline says "Offline". The owner's decision (2026-12-19 15:58 PT, #8903)
+         brings CPU and Memory back beside it, from each online host's own load channel (`load.get`
+         and `load.subscribe`, as `read_machine_load` reads it), never the roster or Home Assistant:
+         fixed label/bar/value columns, whole percentages, free GB on Memory, and each bar's own
+         freshness mark and word. A host without the load capability, or that refuses it, draws no
+         bars; an offline machine draws none. The bars' place is kept on an online tile whether they are
+         drawn or not, so bars arriving or going never move a button under a press. No heaviest sessions.
     4. **Can run.** Collapsed line "2 agents · 6 models". Open: each agent with its models, efforts and
        contexts exactly as the host lists them. Not reported: the section is hidden.
     5. **Running.** Collapsed line with counts by state, "3 working · 5 idle · 1 needs you", zero
        counts left out. Open: one session row per session (the §5.1 row: title, state; line 2 "model ·
        effort · context"), the first five, then "Show all N" in place. Not reported: the count from
        line 2 only. "Needs you" rows open the session as in the lane (§6.1).
-       The PWA (#7658) draws these rows and counts from the sessions held in the existing
-       per-machine store, in a stable order; its rows do not open a session yet.
-       Names are available only for already-held links (All machines or the chosen machine);
-       other machines keep their reported count until selected. It opens no new link or request.
-       Empty or missing data produces no list. Last-reported names stay through the reconnect grace
-       (#950), then a still-stale machine's list is hidden. **View sessions** and **Show sessions**
+       The PWA (#7658) draws these rows and counts from each machine's live roster record
+       (`sessions[]`: id, name, state, model, effort, context tier), in a stable order; its rows do
+       not open a session yet. Every machine has names, chosen or not, with no new link or request.
+       Empty or missing data, or no live record, produces no list. A complete live record with no
+       sessions reads "No sessions running", never the host's own count. A partial one (`truncated`, the
+       legacy companion or a discovery hold, roster.md Dual view) says so: "64 idle · partial, 64 of
+       100" and "Show 64 of 100", or "partial" and "Show 64 listed" with no `total`; with no rows,
+       "100 sessions · none listed" or "Partial · none listed". **View sessions** and **Show sessions**
        keep the existing machine callback. Can run stays absent when unreported.
     6. **Launch here.** In Actions when the machine is Online and not View only. Opens the New
        session flow (§6.15) with this machine chosen. Offline, View only and "Discovery held" hide it, and a
@@ -3806,8 +3827,10 @@ slice lands in both. #7717's CI gallery shows each state from fake hosts. Apple 
 only, the same fields and rules; the native form is that track's decision.
 
 1. **The short form** (Q1, #7719). In this order: **Machine**, **Agent**, **Workspace**,
-   **First message**, **Fleet name**, then **More options** and **Launch**. Today all twelve
-   or more fields show at once.
+   **First message**, **Fleet name**, then **More options** and **Launch**. **Today** both
+   clients draw this form, the summary line and the Resume a session link (#7781, #7786, #8455);
+   More options still holds Profile until #7720 (Account), and the PWA's has no May start agents
+   or Role until #7713.
    - **More options** is one disclosure holding, in this order: **Resume**, **Account**,
      **Model**, **Effort**, **Context**, **Permissions**, **Headless**, **May start agents**
      and **Role**. A control that does not apply (rules 4 to 6) is absent, not dimmed.
@@ -3875,6 +3898,8 @@ only, the same fields and rules; the native form is that track's decision.
    - **Not remembered:** First message, attachments, the Resume or transfer pick and Fleet name
      (rule 5 suggests a fresh one). Headless and May start agents follow their own rules below,
      not this memory.
+   - **Today** the app remembers all of these but Account, which waits for #7720; the PWA, the
+     host default and Approve a folder follow under #7711.
    - **Permissions defaults to Allow all** (Q5, Phase 1 grantless) when nothing is remembered,
      in both clients, and the host's `launch.permissions` default becomes `allowAll` with #7711
      ([host-config.md](../host-config.md)). **Ask for permissions** stays offered, and a person's
@@ -3946,7 +3971,7 @@ only, the same fields and rules; the native form is that track's decision.
 
    | Outcome | Line | Next |
    |---|---|---|
-   | `started` | none: the new session opens | The session's page, focus on its reply box (A4). Not listed yet: "Session started." with **Open session**, which opens it once it is listed (§7, late registration) |
+   | `started` | none: the new session opens | The session's page, focus on its reply box (A4). Not listed yet: "Session started." with **Open session**, which opens it once it is listed (§7, late registration). **Today** both clients open the new session; the app does not yet focus its reply box (its launch path calls `MainViewModel.Open` without `focus`) |
    | `unconfirmed`, or an outcome the client doesn't know | "Started, but not confirmed: *reason*. Check *machine* before launching again." | None. Never retried, and Launch never offers to send it again; a session that registers later reads "Session started." (§7) |
    | `busy` | The host's words, then "Try again in a moment" | Launch comes back after 2 s (§7) |
    | `refused`, no approved folder | "Not launched: no approved folder on *machine*." | **Approve a folder** (rule 7) |

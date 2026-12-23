@@ -147,7 +147,9 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 || input.Force is not null && (input.Force != true || input.Grant != Guid.Empty)
                 || input.Grant == Guid.Empty && !FleetSessionId.IsCanonical(input.Session)
                 || !(FleetSessionId.IsCanonical(input.Session) || input.Session is { Length: 16 }
-                    && input.Session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f')))
+                    && input.Session.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f'))
+                // The stop journal reads a refusal naming its own request as its target as unbound (SessionReaperStopIntents).
+                || input.Request.ToString("N").StartsWith(input.Session.Replace("-", ""), StringComparison.OrdinalIgnoreCase))
             { input = null; return Refused("bad-argument"); }
             // Owner (Dec 15): another host of this account is sent the end, signed by this host for its caller; the target's own rule (the
             // same as here: any session, only a working one needs force), switches and audit then decide.
@@ -183,7 +185,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 if (byRecord && settings.Agents.Restrictions && caller.Credential is { } c && (c.Depth != 0 || c.LaunchId == AgentCredentials.AdoptedLaunch)) { return Policy("restrictions-caller"); }
                 return settings.ReadOnly || sessions.ReadOnly?.Invoke() is not null || !settings.Agents.Enabled || !settings.Launch.Enabled ? "kill-switch" : null;
             }
-            var (rows, complete) = GateAuditProjection.Load(folder);
+            var (rows, complete) = GateAuditProjection.Load(folder, lockTiming: audit.LockTiming);
             if (!complete) { return Refused("audit-unavailable"); }
             // The request id is bound by its durable intent row, so a restart (an empty in-memory memory) never
             // dispatches it again, and a retry after the stop ended returns what was recorded instead of
@@ -263,9 +265,10 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             {
                 // A held tree's recovery whose root has exited (proven on its held handle) keeps the exact target it bound.
                 var found = sessions.GrantTarget(selected) ?? (rootExited && intent is not null ? target : null);
-                if (found is null) { return Scope("no-process"); }
+                // #9129: a discovery hold (an unrecognised process somewhere on this machine) refuses only a target the host cannot place;
+                // one whose process the host knows is ended as a person's end is, StopService checking its process again before dispatch.
+                if (found is null) { return Scope(source.Held is not null ? "discovery-held" : "no-process"); }
                 if (target is not null && target != found) { return Scope("process-changed"); }
-                if (source.Held is not null) { return Scope("discovery-held"); }
                 if (string.Equals(found.Session, subject.Session, StringComparison.OrdinalIgnoreCase)) { return Scope("self"); }
                 if (!FleetGrantLaunch.Local(input.Target, device)) { return Scope("not-local"); }
                 target = found;
@@ -367,7 +370,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             }
             var result = await stops.StopAuditedAsync(new() { Id = target!.Session, Request = input.Request.ToString() },
                 (pid, at) => Dispatch(pid, at, false), principal: principal, onReplay: () => replayed = true,
-                personConfirmation: false, fleetRecovery: recovery, beforeTreeDispatch: (pid, at) => Dispatch(pid, at, true), voidDispatch: Void, force: forced, agentEnd: byRecord && !recovery);
+                personConfirmation: false, fleetRecovery: recovery, beforeTreeDispatch: (pid, at) => Dispatch(pid, at, true), voidDispatch: Void, force: forced, agentEnd: byRecord && !recovery, byRecord: byRecord);
             var uncertainRecovery = recovery && intent is not null && result.Outcome != StopOutcome.Ended;
             var reason = uncertainRecovery ? denial == "audit-unavailable" ? denial : "still-running"
                 : denial ?? (result.Outcome == StopOutcome.Confirm || result.Reason == StopService.ComposerRefusal ? "person-required"
