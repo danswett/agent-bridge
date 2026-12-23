@@ -467,6 +467,10 @@ test.describe('on a phone', () => {
     await openPanel(page);
     const tick = field(page, 'headless');
     await expect(tick).toBeHidden();
+    await expect(panel(page).locator('.launch-headless-absent')).toHaveText("Headless isn't available on Demo machine");
+    // Nor May start agents, as the machine's agent launch switch is off.
+    await expect(field(page, 'mayStartAgents')).toBeHidden();
+    await expect(panel(page).locator('.launch-may-start-absent')).toBeHidden();
   });
 
   // Owner decision (Dec 15): headless by default. The tick shows only while the machine admits it, for a new Copilot session in a plain
@@ -527,6 +531,8 @@ test.describe('on a phone', () => {
     await field(page, 'permissions').selectOption({ label: 'Ask permission' });
     await expect(tick).toBeHidden();
     await expect(needs).toBeVisible();
+    // The Allow all note is its line: no second one.
+    await expect(panel(page).locator('.launch-headless-absent')).toBeHidden();
     await field(page, 'permissions').selectOption({ label: 'Allow all' });
     await expect(tick).toBeVisible();
     await expect(tick).toBeChecked();
@@ -591,6 +597,110 @@ test.describe('on a phone', () => {
     await expect(plan).toBeHidden();
     await field(page, 'agent').selectOption('copilot');
     await expect(tick).toBeChecked();
+  });
+
+  // ui.md 6.15 rule 4 (#7713 L9c): where the tick cannot apply, one line says why where it would be; a host restriction is never overridden.
+  test('where Headless cannot apply, one line in More options says why', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true }; });
+    await openPanel(page);
+    const absent = panel(page).locator('.launch-headless-absent');
+    await expect(absent).toHaveText("Headless isn't available for an isolated workspace");
+    await field(page, 'workspace').selectOption('notes');
+    await expect(absent).toBeHidden();
+    await expect(field(page, 'headless')).toBeVisible();
+    await field(page, 'agent').selectOption('codex');
+    await expect(absent).toHaveText("Headless isn't available for Codex");
+    await field(page, 'agent').selectOption('copilot');
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await expect(absent).toHaveText("Headless isn't available for a resumed session");
+  });
+
+  // The agent launch scope (v1-launch.md agentScope), as the desktop form has it: ticked by default, and sent only while shown and ticked.
+  test('May start agents shows with the machine\'s agent launch switch, ticked, and sends agentScope only while shown and ticked', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, agentLaunch: true }; });
+    await openPanel(page);
+    const tick = field(page, 'mayStartAgents');
+    await expect(tick).toBeVisible();
+    await expect(tick).toBeChecked();
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page))[0].agentScope).toBe('read+reply+launch');
+    await openPanel(page);
+    await tick.uncheck();
+    await panel(page).locator('.launch-more > summary').tap();
+    await expect(panel(page).locator('.launch-more-summary')).toContainText('May not start agents');
+    await panel(page).locator('.launch-more > summary').tap();
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page))[1].agentScope).toBeUndefined();
+    // Ticked again once a launch starts, unless changed since it went.
+    await openPanel(page);
+    await expect(tick).toBeChecked();
+    // Not for Codex, or for a resume.
+    await field(page, 'agent').selectOption('codex');
+    await expect(tick).toBeHidden();
+    await field(page, 'prompt').fill('Go.');
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page))[2].agentScope).toBeUndefined();
+    await openPanel(page);
+    await field(page, 'agent').selectOption('copilot');
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await expect(tick).toBeHidden();
+    await expect(field(page, 'coordinatorRole')).toBeHidden();
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page))[3].agentScope).toBeUndefined();
+  });
+
+  test('ticking Headless takes May start agents away, with "Not with Headless", and its launch carries no agentScope', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true, agentLaunch: true }; });
+    await openPanel(page);
+    const tick = field(page, 'mayStartAgents');
+    const notWith = panel(page).locator('.launch-may-start-absent');
+    await expect(tick).toBeVisible();
+    await expect(notWith).toBeHidden();
+    await field(page, 'workspace').selectOption('notes');
+    await expect(field(page, 'headless')).toBeChecked();
+    await expect(tick).toBeHidden();
+    await expect(notWith).toHaveText('Not with Headless');
+    await field(page, 'headless').uncheck();
+    await expect(tick).toBeVisible();
+    await expect(tick).toBeChecked();
+    await expect(notWith).toBeHidden();
+    await field(page, 'headless').check();
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [sent] = await log(page);
+    expect(sent.headless).toBe(true);
+    expect(sent.agentScope).toBeUndefined();
+  });
+
+  // The Role box (#4318): a coordinator's role, for a new session; never a worker role. It goes with the prompt it was sent with.
+  test('Role sends coordinatorRole as typed less its ends, never role, and is blank once its launch starts', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    const role = field(page, 'coordinatorRole');
+    await expect(role).toBeVisible();
+    await expect(role).toHaveAttribute('placeholder', 'Leave blank for a worker. A lead, Quality or SRE session: its role name');
+    await role.fill('  Lead ');
+    await panel(page).locator('.launch-more > summary').tap();
+    await expect(panel(page).locator('.launch-more-summary')).toContainText('Role Lead');
+    await panel(page).locator('.launch-more > summary').tap();
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [sent] = await log(page);
+    expect(sent.coordinatorRole).toBe('Lead');
+    expect(sent.role).toBeUndefined();
+    await openPanel(page);
+    await expect(role).toHaveValue('');
+    await role.fill('   ');
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page))[1].coordinatorRole).toBeUndefined();
   });
 
   test('a ticked launch whose send fails leaves Headless unticked, and Try again resends it headless', async ({ page }) => {
