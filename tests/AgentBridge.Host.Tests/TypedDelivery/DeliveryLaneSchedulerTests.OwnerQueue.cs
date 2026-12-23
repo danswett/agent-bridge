@@ -15,6 +15,8 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData(true, "pin")]
     [InlineData(true, "account")]
     [InlineData(true, "process")]
+    [InlineData(true, "reestimate")]
+    [InlineData(false, "reestimate")]
     [InlineData(false, "working")]
     [InlineData(false, "idle")]
     [InlineData(false, "disconnect")]
@@ -86,6 +88,8 @@ public sealed partial class DeliveryLaneSchedulerTests
             if (revoke == "pin") { authorized = false; }
             if (revoke == "account") { account = "another-account"; }
             if (revoke == "process") { fixture.Processes.Run(AgentKind.Copilot, 100, startedAt: Fixture.T0.AddSeconds(1)); await source.RefreshAsync(); }
+            // #8939: a restarted host re-estimates the same process's start within SessionProcess.StartSlack; the reply still types.
+            if (revoke == "reestimate") { fixture.Processes.Run(AgentKind.Copilot, 100, startedAt: Fixture.T0.AddHours(-1).AddMilliseconds(400)); await source.RefreshAsync(); }
             Fixture.Append(events, Copilot.TurnEnd(3)); await source.RefreshAsync();
             console.Footer = null;
             if (revoke == "draft") { console.Text = "new person's draft"; }
