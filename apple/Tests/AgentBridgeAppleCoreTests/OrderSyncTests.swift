@@ -42,6 +42,48 @@ private actor Relay: AccountRecords {
     }
 }
 
+/// A relay whose first GET waits for release(), counting GETs in flight at once.
+private actor GatedRelay: AccountRecords {
+    let inner = Relay()
+    private var hold = true
+    private var held: CheckedContinuation<Void, Never>?
+    private var watchers: [CheckedContinuation<Void, Never>] = []
+    private var active = 0
+    private(set) var most = 0
+
+    func recordGet(kind: String, id: String) async -> AccountRecordResult {
+        active += 1
+        most = max(most, active)
+        if hold {
+            hold = false
+            await withCheckedContinuation { (gate: CheckedContinuation<Void, Never>) in
+                held = gate
+                for watcher in watchers {
+                    watcher.resume()
+                }
+                watchers = []
+            }
+        }
+        let got = await inner.recordGet(kind: kind, id: id)
+        active -= 1
+        return got
+    }
+
+    func recordPut(kind: String, id: String, expectedVersion: Int64, body: Data) async -> AccountRecordResult {
+        await inner.recordPut(kind: kind, id: id, expectedVersion: expectedVersion, body: body)
+    }
+
+    func untilHeld() async {
+        if held != nil { return }
+        await withCheckedContinuation { watchers.append($0) }
+    }
+
+    func release() {
+        held?.resume()
+        held = nil
+    }
+}
+
 private let epoch = String(repeating: "ab", count: 16)
 
 private let list = [("a", 3), ("b", 2), ("c", 1)].map { (pair: (String, Int)) -> SessionOrderEntry in
@@ -68,7 +110,7 @@ private func device() -> SessionOrder {
 
 /// A device's engine over `order`: its own writer, sealing with the account's epoch key.
 @MainActor
-private func sync(_ order: SessionOrder, _ relay: Relay, key epochKey: UInt8 = 1,
+private func sync(_ order: SessionOrder, _ relay: any AccountRecords, key epochKey: UInt8 = 1,
                   clock: @escaping () -> Double = { 1000 }) throws -> OrderSync
 {
     let context = AccountKeyContext(account: "12345", generation: AccountKeyP1.generation, epoch: epoch)
@@ -161,4 +203,27 @@ private func sync(_ order: SessionOrder, _ relay: Relay, key epochKey: UInt8 = 1
     now += 1
     #expect(await engine.pull() == .notFullySynced("retry-limit"))
     #expect(await relay.puts == 33)
+}
+
+@MainActor @Test func overlappingPullsShareOneCycleAndRunExactlyOneFollowUp() async throws {
+    let relay = GatedRelay()
+    let order = device()
+    order.setPinned(key("a"), true)
+    let engine = try sync(order, relay)
+    let first = Task { await engine.pull() }
+    await relay.untilHeld()
+    let later = (0 ..< 3).map { _ in Task { await engine.pull() } }
+    for _ in 0 ..< 20 {
+        await Task.yield()
+    }
+    await relay.release()
+    #expect(await first.value == .synced)
+    for pull in later {
+        #expect(await pull.value == .synced)
+    }
+    #expect(await relay.most == 1, "cycles never overlap")
+    #expect(await relay.inner.gets == 2, "one cycle, then one follow-up for all three")
+    #expect(await relay.inner.puts == 1, "the follow-up finds the record current")
+    #expect(await engine.pull() == .synced)
+    #expect(await relay.inner.gets == 3, "the flight is cleared once its follow-up ends")
 }
