@@ -1714,6 +1714,25 @@ export class SessionCard {
     return shown;
   }
 
+  // Without scroll anchoring (WebKit), what is at the top of a reader's view is kept there across
+  // change(), wherever the change was; a follower, or a browser that anchors, is left alone.
+  #pinRead(change) {
+    const sc = this.els.scroll;
+    const doc = sc.ownerDocument;
+    if (this.#sticking() || browserAnchors(doc) || !sc.getClientRects().length) { change(); return; }
+    const box = sc.getBoundingClientRect();
+    const probe = (doc.elementsFromPoint?.(box.left + box.width / 2, box.top + 1) ?? []).find((el) => el !== sc && sc.contains(el));
+    const at = probe?.getBoundingClientRect().top;
+    change();
+    if (!probe?.isConnected || !sc.contains(probe)) { return; }
+    const moved = probe.getBoundingClientRect().top - at;
+    if (Math.abs(moved) < 1) { return; }
+    const was = sc.scrollTop;
+    const keep = () => { sc.scrollTop = was + moved; };
+    if (this.collapse) { this.collapse.appScroll(keep); } else { keep(); }
+    this.#follow.remember();
+    this.#moves?.settle();
+  }
   #drawTurns() {
     const full = this.historyStore.get(this.hostId, this.#s.id);
     const kept = this.#trimClosed(full.turns);
@@ -1735,18 +1754,22 @@ export class SessionCard {
     const records = new Map(this.#closed.map((r) => [r.questionId, r.element]));
     if (this.#receipt && this.#s.question && this.#receipt.questionId !== this.#s.question.id) { records.set(this.#receipt.questionId, this.#receipt.element); }
     const inline = { slot, questionId: this.#slotQuestion, activeId: this.#s.question?.id, records, kept };
-    const current = this.#follow.snapshot({ ...full, turns }, inline);
-    const snapshot = current.more && this.#atCap(full) ? { ...current, more: false, start: { limited: true } } : current;
-    // A scrolled reader keeps frozen message content, but not a stale question placement.
-    const shown = snapshot.turns.map((t) => {
-      const source = turns.find((x) => x.id === t.id);
-      const wanted = source?.parts.filter((p) => p.kind === 'question' && local.some((r) => r.questionId === p.question?.id)) ?? [];
-      const parts = t.parts.filter((p) => p.kind !== 'question' || !local.some((r) => r.questionId === p.question?.id)
-        || wanted.some((q) => q.question.id === p.question.id));
-      parts.push(...wanted.filter((p) => !parts.some((q) => q.kind === 'question' && q.question?.id === p.question.id)));
-      return this.#withQuestionParts(t, parts);
+    // WebKit doesn't anchor: what a reader has at the top stays there while the live exchange and history redraw.
+    let drawn = false;
+    this.#pinRead(() => {
+      const current = this.#follow.snapshot({ ...full, turns }, inline);
+      const snapshot = current.more && this.#atCap(full) ? { ...current, more: false, start: { limited: true } } : current;
+      // A scrolled reader keeps frozen message content, but not a stale question placement.
+      const shown = snapshot.turns.map((t) => {
+        const source = turns.find((x) => x.id === t.id);
+        const wanted = source?.parts.filter((p) => p.kind === 'question' && local.some((r) => r.questionId === p.question?.id)) ?? [];
+        const parts = t.parts.filter((p) => p.kind !== 'question' || !local.some((r) => r.questionId === p.question?.id)
+          || wanted.some((q) => q.question.id === p.question.id));
+        parts.push(...wanted.filter((p) => !parts.some((q) => q.kind === 'question' && q.question?.id === p.question.id)));
+        return this.#withQuestionParts(t, parts);
+      });
+      drawn = this.turns.render({ ...snapshot, turns: shown }, this.#follow.shown?.activity.turn ?? null, inline);
     });
-    const drawn = this.turns.render({ ...snapshot, turns: shown }, this.#follow.shown?.activity.turn ?? null, inline);
     this.#syncStoredLatest();
     // Not in a turn (none holds it, or the history is not drawn): back where the live exchange ends.
     const questionHost = this.#follow.questionHost ?? this.els.stream;
@@ -1779,7 +1802,7 @@ export class SessionCard {
     // a pressed mouse or one resting on the view (ui.md §5.3): the view stays put.
     const held = this.#placed && (this.#touches || this.#pressing || this.#hovering);
     if (this.#sticking() && drawn && sc.getClientRects().length && !held) {
-      this.#follow.after(!this.#placed);
+      this.#follow.after(!this.#placed || !browserAnchors(sc.ownerDocument));
       if (full.phase !== 'loading' || full.turns.length) { this.#placed = true; }
     }
     // Replacement can move the question after the history anchor aimed its smooth scroll.
