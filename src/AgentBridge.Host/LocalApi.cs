@@ -683,7 +683,7 @@ public sealed class HostLock : IDisposable
 
     HostLock(FileStream file) { this.file = file; }
 
-    public static HostLock? TryAcquire(string folder, TimeSpan wait, string name = "host.lock")
+    public static HostLock? TryAcquire(string folder, TimeSpan wait, string name = HostLauncherContract.HostLockFile)
     {
         var path = Path.Combine(folder, name);
         var deadline = DateTime.UtcNow + wait;
