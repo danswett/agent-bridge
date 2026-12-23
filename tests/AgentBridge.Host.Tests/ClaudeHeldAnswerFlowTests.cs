@@ -18,7 +18,7 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
 
     readonly Fixture f = new();
     readonly ClaudeApprovalBroker broker = new(wait: TimeSpan.FromMinutes(5));
-    readonly Keys keys = new();
+    readonly Typist typist = new();
     string? readOnly;
     TestRelay relay = null!;
     SessionSource source = null!;
@@ -51,7 +51,7 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
     void Serve(long maxBytes = AgentAuditLog.MaxBytes)
     {
         var audit = new AgentAuditLog(Profile, maxBytes: maxBytes);
-        var service = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), answers: new AnswerService(source, f.Processes, new NoProbe(), new NoGuard(), keys, new AnswerOptions
+        var service = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), answers: new AnswerService(source, f.Processes, new NoProbe(), new NoGuard(), typist, new AnswerOptions
         {
             CopilotHome = f.CopilotHome, PlatformSupported = true, AttemptLedgerPath = Path.Combine(f.Root, "profile", "answer-attempts.json"),
         }))
@@ -101,7 +101,7 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
         var rows = Rows();
         Assert.Equal(new[] { "intent", "terminal" }, rows.Select(r => r.Gate!.Phase));
         Assert.Equal(("delivered", "relay"), (rows[1].Outcome, rows[1].Gate!.Path));
-        Assert.Equal(0, keys.Typed);
+        Assert.Equal(0, typist.Calls);
     }
 
     [Fact]
@@ -117,7 +117,7 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
         Assert.False(verdict.IsCompleted);
         Assert.NotNull(broker.Held(Id));
         Assert.Empty(Rows());
-        Assert.Equal(0, keys.Typed);
+        Assert.Equal(0, typist.Calls);
     }
 
     [Fact]
@@ -133,7 +133,7 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
         Assert.StartsWith("auditUnwritable", reason);
         Assert.False(verdict.IsCompleted);
         Assert.NotNull(broker.Held(Id));
-        Assert.Equal(0, keys.Typed);
+        Assert.Equal(0, typist.Calls);
     }
 
     // #9516 P2b (docs/host-answers.md step 3): a phone that resends the answer, under its UUID or a new one, gets the first outcome and
@@ -150,7 +150,7 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
 
         Assert.Equal(("delivered", (string?)null), await AnswerAsync(ch, question, "approve", request));
         Assert.Equal(("delivered", (string?)null), await AnswerAsync(ch, question, "approve", Guid.NewGuid().ToString()));
-        Assert.Equal(0, keys.Typed);
+        Assert.Equal(0, typist.Calls);
         Assert.Equal(2, Rows().Count);
 
         Assert.Equal("stale", (await AnswerAsync(ch, question, "deny", Guid.NewGuid().ToString())).Outcome);
@@ -158,17 +158,17 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
         await laptop.Relay.WaitForPeerAsync(p => p.Id == host.Id, Patience);
         var other = await laptop.Hub.OpenAsync(host.Id);
         Assert.Equal("stale", (await AnswerAsync(other, question, "approve", request)).Outcome);
-        Assert.Equal(0, keys.Typed);
+        Assert.Equal(0, typist.Calls);
         Assert.Equal(2, Rows().Count);
     }
 
     // The console nothing may be typed into: an answer the host settles itself types nothing, and neither does a resend.
-    sealed class Keys : IConsoleInjector
+    sealed class Typist : IConsoleInjector
     {
-        public int Typed;
+        public int Calls;
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
-            Interlocked.Increment(ref Typed);
+            Interlocked.Increment(ref Calls);
             return Task.FromResult(new InjectionResult(InjectionStatus.Typed, "ok"));
         }
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) => Task.FromResult(new ConsoleScreen([], null));
