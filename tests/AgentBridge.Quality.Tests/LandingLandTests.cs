@@ -20,9 +20,9 @@ public sealed class LandingLandTests : IDisposable
     // change edits member N's snapshot. squash: the tree GitHub's squash of #7 and #8 gets. racedAfter: the member after
     // whose merge something else writes main. failing: a call kind, or "merge8", that GitHub refuses. built: the members
     // the candidate's commits name, where they are not the ones asked for. madeOn: the parent of #7's squash, where it
-    // is not main.
+    // is not main. later edits #8's snapshot as it is read again after #7 has merged.
     (int Exit, string Log, string Calls) Run(Action<int, JsonNode, JsonNode>? change = null, string gates = "3 quality-gate=completed=success app-gate=completed=success", string? squash = null, int racedAfter = 0,
-        string failing = "", string? tipParents = null, string mainNow = Main + " SUCCESS " + Generation, string members = "7@" + Head + ",8@" + Head, string? built = null, string? madeOn = null)
+        string failing = "", string? tipParents = null, string mainNow = Main + " SUCCESS " + Generation, string members = "7@" + Head + ",8@" + Head, string? built = null, string? madeOn = null, Action<JsonNode>? later = null)
     {
         var main = Main;
         var trees = (squash ?? $"{T1} {T2}").Split(' ');
@@ -54,8 +54,10 @@ public sealed class LandingLandTests : IDisposable
                     var pr = JsonNode.Parse(File.ReadAllText(Path.Combine(Root, "tests", "AgentBridge.Quality.Tests", "Fixtures", "arm-check-clear.json")))!;
                     pr["id"] = "PR_" + number; pr["mergeStateStatus"] = "CLEAN"; pr["autoMergeRequest"] = null;
                     pr["commits"]!["nodes"]![0]!["commit"]!["status"]!["contexts"]!.AsArray().First(s => (string?)s!["context"] == "merge-rule")!["targetUrl"] = "https://run/1?generation=" + Generation[..16];
-                    var target = new JsonObject { ["oid"] = Main, ["status"] = new JsonObject { ["context"] = new JsonObject { ["state"] = "SUCCESS", ["description"] = Generation, ["creator"] = new JsonObject { ["login"] = Poster } } } };
-                    change?.Invoke(number, pr, target);
+                    // After a merge main is the commit that merge made, which has no checkpoint yet.
+                    var target = main != Main ? new JsonObject { ["oid"] = main, ["status"] = null }
+                        : new JsonObject { ["oid"] = Main, ["status"] = new JsonObject { ["context"] = new JsonObject { ["state"] = "SUCCESS", ["description"] = Generation, ["creator"] = new JsonObject { ["login"] = Poster } } } };
+                    if (main == Main) change?.Invoke(number, pr, target); else later?.Invoke(pr);
                     return (0, new JsonObject { ["data"] = new JsonObject { ["repository"] = new JsonObject { ["pullRequest"] = pr, ["main"] = new JsonObject { ["target"] = target } } } }.ToJsonString(), "");
                 default:
                     Assert.Contains("head=" + Head, a);
@@ -84,8 +86,10 @@ public sealed class LandingLandTests : IDisposable
     {
         var run = Run();
 
-        Assert.Equal((0, "commit commit pull main commit runs gates runs snapshot snapshot still merge7 main commit merge8 main commit"), (run.Exit, run.Calls));
-        Assert.EndsWith($"landing: landed #7 at {Head} as {M7}\nlanding: landed #8 at {Head} as {M8}\nlanding: complete main={M8} tree={T2}\n", run.Log, StringComparison.Ordinal);
+        Assert.Equal((0, "commit commit pull main commit runs gates runs snapshot snapshot still merge7 main commit snapshot merge8 main commit"), (run.Exit, run.Calls));
+        // Between the two, #8 is judged again: arm-check's only objection is that main, now #7's merge, has no checkpoint.
+        Assert.Contains($"landing: landed #7 at {Head} as {M7}\n#8 arm: no reason=merge-rule main's merge-rule-generation checkpoint is missing or unreadable", run.Log, StringComparison.Ordinal);
+        Assert.EndsWith($"\nlanding: landed #8 at {Head} as {M8}\nlanding: complete main={M8} tree={T2}\n", run.Log, StringComparison.Ordinal);
         Assert.Equal((Facts(true, "7=" + M7, "8=" + M8) + Generation + "\n", $"- landing: complete main={M8} tree={T2}\n"), (File.ReadAllText(outputs), File.ReadAllText(summary)));
     }
 
@@ -188,6 +192,37 @@ public sealed class LandingLandTests : IDisposable
         Assert.Contains($"landing: stopped after 0 of {(tipParents == "one-member" ? 1 : 2)}: {reason}", run.Log, StringComparison.Ordinal);
         Assert.DoesNotContain("merge", run.Calls, StringComparison.Ordinal);
         Assert.StartsWith("landed=[]\ncomplete=false\n", File.ReadAllText(outputs), StringComparison.Ordinal);
+    }
+
+    // #9748: a later member is judged again just before its merge, on an unchanged head. A guard that changed while the
+    // first member landed stops the landing there; main having moved inside the batch, and GitHub still computing, do not.
+    [Theory]
+    [InlineData("draft", "arm-check now says: ")]
+    [InlineData("armed", "it is now armed for GitHub's auto-merge")]
+    [InlineData("BLOCKED", "GitHub's merge state is now BLOCKED")]
+    [InlineData("head", "its head is now 9999999999999999999999999999999999999999")]
+    public void A_later_member_whose_guards_changed_while_an_earlier_one_landed_is_not_merged(string what, string reason)
+    {
+        var run = Run(later: pr =>
+        {
+            if (what == "draft") pr["isDraft"] = true;
+            else if (what == "armed") pr["autoMergeRequest"] = new JsonObject();
+            else if (what == "head") pr["headRefOid"] = Hex('9');
+            else pr["mergeStateStatus"] = what;
+        });
+
+        Assert.Equal((0, Facts(false, "7=" + M7) + Generation + "\n"), (run.Exit, File.ReadAllText(outputs)));
+        Assert.Contains($"landing: stopped after 1 of 2: #8: {reason}", run.Log, StringComparison.Ordinal);
+        Assert.DoesNotContain("merge8", run.Calls, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_later_member_GitHub_is_still_computing_is_merged()
+    {
+        var run = Run(later: pr => pr["mergeStateStatus"] = "UNKNOWN");
+
+        Assert.Equal(0, run.Exit);
+        Assert.EndsWith($"landing: complete main={M8} tree={T2}\n", run.Log, StringComparison.Ordinal);
     }
 
     [Fact]
