@@ -53,6 +53,8 @@ test('keyBetween is strictly between its bounds, at most 32 digits, or null', ()
   assert.equal(keyBetween('a', 'a'), null);
   assert.equal(keyBetween('b', 'a'), null);
   assert.equal(keyBetween('a', 'a0'), null, 'nothing sorts between a key and itself plus 0');
+  const a31 = 'a'.repeat(31);
+  assert.equal(keyBetween(a31, `${a31}1`), `${a31}0`, 'the 32nd digit can still split them');
   assert.equal(keyBetween('z'.repeat(32), null), null);
   let lo = '';
   for (let i = 0; i < 40; i += 1) { const k = keyBetween(lo, 'b'); if (k === null) { break; } assert.ok(k > lo); lo = k; }
