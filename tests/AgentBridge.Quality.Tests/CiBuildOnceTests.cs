@@ -123,6 +123,12 @@ public sealed class CiBuildOnceTests
             var built = Path.Combine(work, "src", "A", "bin", "Release", "net10.0", "a.dll");
             Directory.CreateDirectory(Path.GetDirectoryName(built)!);
             File.WriteAllBytes(built, [1, 2, 3]);
+            // The compiler's copy, which the build copied to bin with its time; tar has bin's first.
+            var compiled = Path.Combine(work, "src", "A", "obj", "Release", "net10.0", "a.dll");
+            Directory.CreateDirectory(Path.GetDirectoryName(compiled)!);
+            File.WriteAllBytes(compiled, [1, 2, 3]);
+            // Built before the taker's checkout, as every shared build is.
+            foreach (var file in new[] { built, compiled }) File.SetLastWriteTimeUtc(file, new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc));
 
             Assert.Equal(0, Script("stage-build", work, temp, output, "windows-latest").Exit);
             var (tar, manifest) = (Path.Combine(temp, "product-build", "build.tar"), Path.Combine(temp, "product-build", "manifest.json"));
@@ -154,6 +160,11 @@ public sealed class CiBuildOnceTests
             Assert.Equal(taken, File.Exists(output) && File.ReadAllText(output).Contains("taken=true", StringComparison.Ordinal));
             Assert.Equal(taken, File.Exists(built));
             Assert.True(!taken || File.ReadAllBytes(built).SequenceEqual(new byte[] { 1, 2, 3 }));
+            // Older than the checkout's sources, a taken build is stale to MSBuild: a later dotnet run or build in the shard
+            // rebuilds it over the assemblies its test host holds open (MSB3026).
+            Assert.True(!taken || File.GetLastWriteTimeUtc(built) >= File.GetLastWriteTimeUtc(Path.Combine(work, "tracked.cs")), $"{File.GetLastWriteTimeUtc(built):O}");
+            // And bin's copy the same time as obj's, or the build's output copy (same size, other time) overwrites it all the same.
+            Assert.True(!taken || File.GetLastWriteTimeUtc(built) == File.GetLastWriteTimeUtc(compiled), $"bin {File.GetLastWriteTimeUtc(built):O}, obj {File.GetLastWriteTimeUtc(compiled):O}");
             Assert.Equal(!taken, take.Output.Contains("::warning title=product-build::the shared build was not taken", StringComparison.Ordinal));
             Assert.False(Directory.Exists(Path.Combine(temp, "product-build")));
         }
@@ -185,6 +196,16 @@ public sealed class CiBuildOnceTests
         return (process.ExitCode, stdout.Result + stderr.Result);
     }
 
+    // The rule reads ci.yml alone; these composite actions are all another job may call, so none may touch an artifact.
+    [Fact]
+    public void Every_local_action_another_job_may_call_touches_no_artifact()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        Assert.NotEmpty(CiPlan.BuildOnceSafeActions);
+        foreach (var action in CiPlan.BuildOnceSafeActions)
+            foreach (var file in Directory.EnumerateFiles(Path.Combine(root, action[2..].Replace('/', Path.DirectorySeparatorChar)), "*", SearchOption.AllDirectories))
+                Assert.DoesNotMatch(@"(?i)artifact|gh\s+run|actions/runs", File.ReadAllText(file));
+    }
     [Theory]
     // Another job touches the build: one that signs, self-tests the package or attests, by name, by pattern or by taking every artifact.
     [InlineData("          name: ${{ matrix.artifact }}-publish-${{ env.APP_VERSION }}\n", "          name: product-build-windows-latest\n")]
@@ -193,6 +214,20 @@ public sealed class CiBuildOnceTests
     [InlineData("          pattern: product-result-*\n", "          pattern: product-*-ubuntu-latest\n")]
     [InlineData("          pattern: product-result-*\n", "          pattern: product-?uild-[u-w]*\n")]
     [InlineData("          pattern: product-result-*\n", "          pattern: product-{result,build}-*\n")]
+    // A glob inside an expression's string, a negated pattern, an escaped character, or a step the rule cannot see into.
+    [InlineData("          pattern: product-result-*\n", "          pattern: ${{ 'product-*-ubuntu-latest' }}\n")]
+    [InlineData("          pattern: product-result-*\n", "          pattern: ${{ 'product-?uild-*' }}\n")]
+    [InlineData("          pattern: product-result-*\n", "          pattern: '!product-result-*'\n")]
+    [InlineData("          pattern: product-result-*\n", "          pattern: product\\-build-*\n")]
+    [InlineData("      - run: echo \"::notice::main's CI passed", "      - run: curl -sL \"$API/repos/$REPO/actions/artifacts/$ID/zip\" -o b.zip\n      - run: echo \"::notice::main's CI passed")]
+    [InlineData("      - uses: ./.github/actions/arm64-foreground\n", "      - uses: ./.github/actions/quality-tool\n")]
+    [InlineData("    needs: [quality-gate, app-gate]\n", "    needs: [quality-gate, app-gate]\n    uses: ./.github/workflows/lab-release-verify.yml\n")]
+    // look-build cannot list the run's artifacts, or a taker no longer restores, may skip a failed restore, or restores after the build.
+    [InlineData("    permissions:\n      actions: read\n      contents: read\n    env:\n      SUITES:", "    env:\n      SUITES:")]
+    [InlineData("    permissions:\n      actions: read\n      contents: read\n    env:\n      SUITES:", "    permissions:\n      actions: read\n      contents: write\n    env:\n      SUITES:")]
+    [InlineData("      - run: dotnet restore AgentBridge.slnx --nologo\n        if: steps.take-build.outputs.taken == 'true'\n        timeout-minutes: 5\n", "")]
+    [InlineData("        if: steps.take-build.outputs.taken == 'true'\n        timeout-minutes: 5\n", "        if: steps.take-build.outputs.taken == 'true'\n        continue-on-error: true\n        timeout-minutes: 5\n")]
+    [InlineData("        if: steps.take-build.outputs.taken == 'true'\n        timeout-minutes: 5\n", "        if: steps.take-build.outputs.taken != 'true'\n        timeout-minutes: 5\n")]
     [InlineData("          name: relay-image-sarif\n          path: ${{ runner.temp }}/sarif\n", "          name: ${{ matrix.artifact }}\n          path: ${{ runner.temp }}/sarif\n")]
     [InlineData("          name: ${{ env.APP_SIGNING == 'true' && 'agent-bridge-windows-signed' || 'agent-bridge-windows' }}-${{ env.APP_VERSION }}\n", "          name: ${{ env.APP_SIGNING == 'true' && 'agent-bridge-windows-signed' || 'product-b' }}uild-${{ env.APP_VERSION }}\n")]
     [InlineData("      - run: echo \"::notice::main's CI passed", "      - run: gh run download \"$RUN_ID\"\n      - run: echo \"::notice::main's CI passed")]

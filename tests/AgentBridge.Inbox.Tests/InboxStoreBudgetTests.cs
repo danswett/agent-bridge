@@ -137,6 +137,28 @@ public sealed partial class InboxStoreTests
     }
 
     [Fact]
+    // A steer settled at its turn's end stays provider-admitted (never claimed ingested) but is final: its body goes, it leaves the session's
+    // quota, it can be acknowledged and collected, so a session steered many times never refuses ordinary mail.
+    public void Settled_steers_release_their_body_and_quota_and_can_be_acknowledged_and_collected()
+    {
+        using var s = Open();
+        var steered = new List<Envelope>();
+        for (var seq = 1L; seq <= 100; seq++)
+        {
+            var e = E(seq);
+            steered.Add(e);
+            Assert.Equal("ok", R(s, e));
+            Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+            Assert.Null(s.Transition(e.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted, false, AgentBridge.Inbox.Host.InboxHost.SteerSettled)));
+            Assert.Null(s.Load(e.Fields.OperationId));
+        }
+        Assert.Equal("illegal-transition", s.Transition(steered[0].Fields.OperationId, 3, new Receipt(S.ProviderAdmitted).Move(S.Processed)));
+        Assert.Equal(100, s.AckSettled("ls", Verb.Append));
+        now += InboxStore.Retention;
+        Assert.Equal(100, s.Collect());
+    }
+
+    [Fact]
     public void Settled_mail_growing_host_metadata_raises_one_alarm_before_the_cap_backpressures()
     {
         using var s = Open(limits: StoreLimits.Default with { Metadata = 40 * InboxStore.MetaPerOp });
@@ -161,6 +183,7 @@ public sealed partial class InboxStoreTests
         using (var s = Open()) { s.Admit(E(1, origin: agent)); }
         var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
         var before = new FileInfo(file).Length;
+        long charged;
         using (var s = Open())
         {
             for (var i = 0; i < n; i++)
@@ -173,8 +196,32 @@ public sealed partial class InboxStoreTests
                 Assert.Null(s.Transition(id, InboxStore.MaxRevisions - 1, new Receipt(S.Processed, false, reason)));
                 Assert.Equal("illegal-transition", s.Transition(id, InboxStore.MaxRevisions, new Receipt(S.Processed, false, reason)));
             }
+            charged = s.Usage().Metadata - InboxStore.MetaPerOp; // #8568: the settled rows' real-size charge still covers their pages
         }
-        Assert.InRange(new FileInfo(file).Length - before, 1, n * InboxStore.MetaPerOp);
+        Assert.InRange(new FileInfo(file).Length - before, 1, charged);
+    }
+
+    // #8568: the real-size charge covers the pages of short settled mail too, the common case it reprices.
+    [Fact]
+    public void The_real_size_charge_covers_the_pages_short_settled_mail_writes()
+    {
+        using (var s = Open()) { s.Admit(E(1)); }
+        var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
+        var before = new FileInfo(file).Length;
+        long charged;
+        using (var s = Open(limits: StoreLimits.Default with { Wal = 1L << 30, WalBackpressure = 1L << 30, CheckpointAbove = 1L << 30, SessionBytes = 64L << 20 }))
+        {
+            for (var i = 0; i < 600; i++)
+            {
+                var e = E(i + 2, session: $"s{i % 7}");
+                Assert.Equal("ok", R(s, e));
+                Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+                Assert.Null(s.Transition(e.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted).Move(S.Processed)));
+            }
+            charged = s.Usage().Metadata - InboxStore.MetaPerOp;
+            s.Pragma("wal_checkpoint(TRUNCATE)");
+        }
+        Assert.InRange(new FileInfo(file).Length - before, 1, charged);
     }
 
     [Fact]

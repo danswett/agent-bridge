@@ -552,6 +552,36 @@ public class CiPlanTests
         Assert.Contains(jobs.Split(';')[0].Replace("=", ": ", StringComparison.Ordinal), log, StringComparison.Ordinal);
     }
 
+    // SRE read of #8456: on a main push with static lists (POOL_ADVISORY) runner-pool only decides borrowing, so its failure
+    // is a warning, not a gate failure; a cancelled pool job, or any failure elsewhere, still fails the gate.
+    [Theory]
+    [Trait("Category", "Process")]
+    [InlineData("true", "plan=success;runner-pool=failure;product=success;product-complete=success;light-node=success", "")]
+    [InlineData("true", "plan=success;runner-pool=failure;product=failure;product-complete=success;light-node=success", "failed or cancelled: product")]
+    [InlineData("true", "plan=success;runner-pool=cancelled;product=success;product-complete=success;light-node=success", "failed or cancelled: runner-pool")]
+    [InlineData("", "plan=success;runner-pool=failure;product=success;product-complete=success;light-node=success", "failed or cancelled: runner-pool")]
+    public void A_failed_borrow_check_on_a_static_main_push_only_warns(string advisory, string jobs, string error)
+    {
+        var (exit, log, _) = RunGateStep("Every job the plan selected passed, and none failed", GateNeeds(jobs, Planned),
+            env: new() { ["POOL_ADVISORY"] = advisory });
+
+        Assert.True((exit == 0) == (error.Length == 0), log);
+        if (error.Length > 0) Assert.Contains("::error title=quality-gate::" + error, log, StringComparison.Ordinal);
+        Assert.Equal(advisory == "true" && jobs.Contains("runner-pool=failure", StringComparison.Ordinal),
+            log.Contains("::warning title=quality-gate::runner-pool failed on a main push with static lists", StringComparison.Ordinal));
+        Assert.Contains("runner-pool: " + (jobs.Contains("runner-pool=failure", StringComparison.Ordinal) ? "failure" : "cancelled"), log, StringComparison.Ordinal);
+    }
+
+    // The gate's POOL_ADVISORY is exactly the case in which product runs after a failed runner-pool.
+    [Fact]
+    public void The_gate_treats_the_pool_as_advisory_exactly_where_product_runs_after_its_failure()
+    {
+        const string Case = "github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != ''";
+        var ci = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"));
+        Assert.Contains("needs.runner-pool.result == 'failure' && " + Case + ")", ci, StringComparison.Ordinal);
+        Assert.Contains("POOL_ADVISORY: ${{ " + Case + " && 'true' || '' }}", ci, StringComparison.Ordinal);
+    }
+
     [Theory]
     [Trait("Category", "Process")]
     [InlineData("plan=success;app=failure", "result=failure")]
