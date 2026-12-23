@@ -46,14 +46,21 @@ The name is not a secret. What keeps others out:
   elevated.
 * The host creates the first instance with `FILE_FLAG_FIRST_PIPE_INSTANCE`. If something
   already holds the name, the host exits rather than share it.
-* The client connects with `PipeOptions.CurrentUserOnly`, which checks that the pipe's
-  owner is the client's own token owner: another user's pipe fails, and so does a host at
-  a different elevation. While no host is listening it looks for the pipe again every
+* The client connects, then reads the process serving the pipe
+  (`GetNamedPipeServerProcessId`) and talks to it only if it runs as the client's own user,
+  elevated or not (#9085). Not `CurrentUserOnly`: it compares the pipe's owner with the
+  token's owner, which is Administrators in an elevated shell. While no host is listening it looks for the pipe again every
   25 ms until its timeout, holding no thread in between (`ConnectAsync` would spin on a
   thread-pool thread for the whole wait).
 * For each connection the host reads the client's process (`GetNamedPipeClientProcessId`)
-  and refuses it unless the process runs as the same user, at the same elevation as the
-  host. A process it cannot identify is refused.
+  and refuses it unless the process runs as the same user. An elevated process of that user
+  is served; an unelevated one is refused by an elevated host. A process it cannot identify
+  is refused.
+* Every refusal is typed (#9085): `unverified` (the process could not be identified),
+  `other-user`, `elevation-mismatch` (an unelevated process against an elevated host) and, client-side,
+  `pipe-owner` (the pipe is served by another user, the serving user could not be read, or
+  the connect was denied, as when an unelevated command line meets an elevated host). `send` prints
+  `send: not sent; refused <code>: <reason>`; nothing left the caller.
 
 One host runs per profile: `serve` holds `<profile>/host.lock`, and a second one exits
 with code 3. On macOS and Linux a stopping host removes its socket file before it stops
@@ -125,7 +132,7 @@ A refused client receives one event, then an error response to its first request
 the connection closes:
 
 ```json
-{ "ev": "local.refused", "seq": 1, "data": { "reason": "the app runs elevated and the host does not" } }
+{ "ev": "local.refused", "seq": 1, "data": { "reason": "the host runs as administrator and this process does not; ...", "code": "elevation-mismatch" } }
 ```
 
 ## Who may manage the host
@@ -729,7 +736,9 @@ CLI `--priority normal|urgent` (legacy `--urgent` remains),
 `--reason`, `--expects-reply`, `--session-id` and `--role` correspond to MCP `priority`,
 `reason`, `expects_reply`, `session_id` and `role` (exactly one of `session_id` and `role`); CLI `--attach <path>` (repeatable,
 resolved to a full path) corresponds to MCP `attachments` and the pipe's `attachments` array of full paths, at most 10
-([attachments](agent-lite.md#attachments-additive-no-version-change)). MCP's optional `machine` is an exact
+([attachments](agent-lite.md#attachments-additive-no-version-change)). CLI `--request-id` and `--reply-to` correspond to
+MCP `request_id` and `reply_to` (each a lowercase nonzero UUID; anything else is refused `invalidArgument` with nothing sent).
+MCP's optional `machine` is an exact
 device-id pin. UUID/short-id and reply-requested sends resolve and freshly
 recheck the target through `fleet.find`; legacy machine-plus-node sends stay direct.
 Both preserve `correlation`, `nothingSent`, `attention` and the request id.
