@@ -692,7 +692,12 @@ public sealed class SessionService
         var request = data.Deserialize<AnswerRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.answer needs an id, a question and a request");
         var (watch, progress) = Watch(request.Progress);
         if (answers is null) { return new AnswerResult(AnswerOutcome.Refused, "this host does not take answers; answer at the machine"); }
-        // A Claude permission prompt the host holds (#1003 C1) is settled by the broker, never typed: only a person's device through the relay may.
+        // A Claude permission prompt the host holds (#1003 C1) is settled by the broker, never typed: only a person's device through the relay may,
+        // and only while the answer service would deliver anything (G5, read-only, platform).
+        if (ClaudeApprovals is not null && request.Question.StartsWith(ClaudeApprovalQuestions.IdPrefix, StringComparison.Ordinal) && answers.Blocked() is { } blocked)
+        {
+            return new AnswerResult(AnswerOutcome.Refused, blocked) { Code = AnswerReasons.Code(blocked) };
+        }
         if (ClaudeApprovals?.Answer(ClaudeApprovalQuestions.PrincipalOf(channel), request,
             channel is SecureChannel held && EscapedApprovals is { } escapes ? escapes.For(held.PeerId, request) : null) is { } claude)
         {
