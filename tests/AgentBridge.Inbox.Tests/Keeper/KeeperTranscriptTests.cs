@@ -585,6 +585,53 @@ public sealed class KeeperTranscriptTests
         finally { Directory.Delete(folder, true); }
     }
 
+    // A fitted turn that kept no tool call cannot say whether the budget dropped tools or only reasoning, so a replay calling one more is
+    // a different turn (#9599 review: 5 thoughts and 5 responses of 4096 chars, the budget drops one thought).
+    [Fact]
+    public void A_fitted_turn_that_kept_no_tool_needs_the_same_tool_calls()
+    {
+        var folder = Folder();
+        try
+        {
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            void Speak(Action<JsonElement> apply, bool skipFirstThought = false)
+            {
+                for (var i = 0; i < 5; i++)
+                {
+                    if (i > 0 || !skipFirstThought) { apply(Update("agent_thought_chunk", new string('t', 4096))); }
+                    apply(Update("agent_message_chunk", new string('a', 4096)));
+                }
+            }
+            var kept = new KeeperTranscript(folder);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "x");
+            Speak(u => kept.Apply(u));
+            kept.End("sess_1");
+            kept.Flush();
+            var before = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.Equal(1, before[0].PartsMore);
+            Assert.Equal(4, before[0].Parts.Count(p => p.Kind == AgentBridge.Protocol.HistoryPartKind.Reasoning));
+            var resumed = new KeeperTranscript(folder);
+            resumed.BeginReplay();
+            resumed.ApplyReplay(Update("user_message_chunk", "x"));
+            Speak(resumed.ApplyReplay, skipFirstThought: true);
+            resumed.ApplyReplay(JsonSerializer.SerializeToElement(new { sessionUpdate = "tool_call", toolCallId = "t1", title = "t", status = "completed" }));
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            var after = new List<AgentBridge.Protocol.HistoryTurn>();
+            for (string? cursor = null; ;)
+            {
+                var page = KeeperTranscript.Read(folder, "sess_1", cursor, 50);
+                after.InsertRange(0, page.Turns!);
+                if ((cursor = page.Before) is null) { break; }
+            }
+            Assert.Equal(2, after.Count);
+            Assert.Equal(before[0].Id, after[0].Id);
+            Assert.DoesNotContain(after[0].Parts, p => p.Tool is not null);
+            Assert.Equal("t1", after[1].Parts.Single(p => p.Tool is not null).Tool!.Id);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     // A transcript that cannot be read now (not one that is gone) is never taken for an empty one, so a new turn never overwrites it (#9599 review).
     [Fact]
     public void An_unreadable_transcript_is_never_overwritten()
