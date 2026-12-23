@@ -112,6 +112,8 @@ public sealed class LaunchTests : IAsyncLifetime
         // The card arrives after the outcome, and is opened then.
         await host.SendAsync(Events.SessionUpsert, Make.Session("new-1", updated: Make.T0.AddMinutes(10)));
         await Wait.UntilAsync(() => opened.Contains("new-1"), "the new session's card to open");
+        // With keyboard focus, so the reply box takes it (ui.md 6.15 started, A4; #7719).
+        Assert.True(TestUi.Read(() => main.Selected is { Id: "new-1", WantsFocus: true }));
     }
 
     // The Headless tick shows only while the host offers it, for a new Copilot session in a plain workspace: a new worktree hides it and is
@@ -1124,6 +1126,7 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal(Tone.Ok, launch.StatusTone);
         Assert.Equal("", launch.Prompt);
         await Wait.UntilAsync(() => opened.Contains("new-1") && launch.Busy == "", "its card to open, and the busy to go");
+        Assert.True(TestUi.Read(() => main.Selected is { Id: "new-1", WantsFocus: true }));
         Assert.Single(Sent());
         Assert.True(launch.MayStartAgents);
         ui.Post(() => { launch.Prompt = "next"; launch.Launch(); });
