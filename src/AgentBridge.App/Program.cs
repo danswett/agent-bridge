@@ -226,7 +226,6 @@ sealed class SingleInstance : IDisposable
         mutex.Dispose();
         Show.Dispose();
     }
-    bool disposed;
 }
 
 // What installing, updating and uninstalling do beyond Velopack's own copying.
