@@ -110,7 +110,8 @@ public sealed partial class AgentAuditLog
                 }
             }
             // A partial scan answers this append only: left uncached, retention keeps evidence as reserved.
-            if (partial) { return Unresolved(found, incoming); }
+            // Drop the older cache too, so RememberReservation cannot stamp it as current.
+            if (partial) { reservations = null; return Unresolved(found, incoming); }
             reservations = found; reservationStamp = stamp; grantHistory = grants; gatedDays = gated;
         }
         return Unresolved(reservations, incoming);
@@ -118,10 +119,12 @@ public sealed partial class AgentAuditLog
 
     // A non-launch append never spends launch reservations, so a launches day held open elsewhere (a sharing violation) does not
     // refuse it; Continuity and Retain still report that stream as unreadable. A launch append still refuses.
+    // On Unix the same unreadable stream shows as a permission denial rather than a sharing violation.
     static IEnumerable<string> ReadReservationLines(string file, bool skipLocked, ref bool partial)
     {
         try { return File.ReadLines(file); }
-        catch (IOException e) when (skipLocked && OperatingSystem.IsWindows() && (e.HResult & 0xffff) is 32 or 33)
+        catch (Exception e) when (skipLocked && (e is UnauthorizedAccessException
+            || e is IOException && OperatingSystem.IsWindows() && (e.HResult & 0xffff) is 32 or 33))
         { partial = true; return []; }
     }
 
