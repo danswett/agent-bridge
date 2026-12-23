@@ -44,8 +44,8 @@ function fixture() {
   };
 }
 
-test('#6850: a reply keeps its urgency through a reload, and one saved before urgent was a choice steers', async () => {
-  for (const [urgent, saved, mode] of [[true, true, 'steer'], [false, false, 'queue'], [false, undefined, 'steer']]) {
+test('#6850: a reply keeps its urgency through a reload, and one saved before urgent was a choice steers with no mode, as first sent', async () => {
+  for (const [urgent, saved, mode] of [[true, true, 'steer'], [false, false, 'queue'], [false, undefined, undefined]]) {
     const f = fixture(), first = f.make();
     await first.submit({ ...slot, text: 'once', urgent });
     await flush();
@@ -56,7 +56,8 @@ test('#6850: a reply keeps its urgency through a reload, and one saved before ur
     const reloaded = f.make();
     reloaded.ready();
     await flush();
-    assert.deepEqual([f.calls[0].mode, f.calls.at(-1).mode, reloaded.get('h1', 's1').answer.urgent], [urgent ? 'steer' : 'queue', mode, mode === 'steer'], `${saved}`);
+    assert.deepEqual([f.calls[0].mode, f.calls.at(-1).mode, reloaded.get('h1', 's1').answer.urgent], [urgent ? 'steer' : 'queue', mode, saved !== false], `${saved}`);
+    if (saved === undefined) { assert.equal('mode' in f.calls.at(-1), false); }
   }
 });
 

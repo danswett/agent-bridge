@@ -89,8 +89,9 @@ export class ReplyService extends AnswerService {
         }
       },
       payload: (e) => ({
-        // #6850: normal waits for the session's turn (queue); urgent goes now (steer).
-        id: e.sessionId, request: e.request, text: e.answer.text, mode: e.answer.urgent ? 'steer' : 'queue',
+        // #6850: normal waits for the session's turn (queue); urgent goes now (steer). A reply saved before that choice
+        // goes again as it first went, with no mode: the host's reply history binds the request to its mode.
+        id: e.sessionId, request: e.request, text: e.answer.text, ...(e.answer.modeless ? {} : { mode: e.answer.urgent ? 'steer' : 'queue' }),
         ...(e.answer.attachments?.length ? { attachments: e.answer.attachments.map((f) => ({ id: f.id })) } : {}),
       }),
       final: () => false,
@@ -115,7 +116,7 @@ export class ReplyService extends AnswerService {
     // A reply the host said was not confirmed is shown so again, files or not, and nothing is sent (#5796).
     const terminal = !reason && record.unconfirmed !== undefined;
     const entry = super.restore({
-      ...record, answer: { text: record.text, attachments: [], urgent: record.urgent !== false },
+      ...record, answer: { text: record.text, attachments: [], urgent: record.urgent !== false, ...(record.urgent === undefined ? { modeless: true } : {}) },
       outcome: reason || terminal ? 'unconfirmed' : null, reason: terminal ? record.unconfirmed : reason,
     });
     if (reason) { this.#restoring = this.#state.settle(entry, true); }
