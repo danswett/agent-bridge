@@ -229,8 +229,9 @@ public sealed partial class LaunchViewModel : Observable
     public IReadOnlyList<Choice> PermissionChoices { get; } = [new(LaunchProtocol.Ask, "Ask permission"), new(LaunchProtocol.AllowAll, "Allow all")];
 
     Choice? resume, agent, workspace, profile, model, effort, context, permissions;
-    // Copilot review (#8484): the session a refused resume named, and whether the list reloaded after it has lost it. Resume is then
-    // left unpicked, not quietly New session with the first message still there, until the person picks again.
+    // Copilot review (#8484): the session a resume asked for, from the press (Reload choices may drop it before the refusal comes) or
+    // as a refusal named it, and whether a list has lost it since. Resume is then left unpicked, not quietly New session with the
+    // first message still there, until the person picks again. A resume that started has left the list for that reason, so it ends there.
     string? refusedResume;
     bool resumeGone;
     public Choice? Resume
@@ -839,6 +840,7 @@ public sealed partial class LaunchViewModel : Observable
         }
         SetProblem("");
         lost = null;
+        refusedResume = launch.Resume;
         lastMachine = m;
         lastVia = via;
         lastSource = from;
@@ -930,6 +932,7 @@ public sealed partial class LaunchViewModel : Observable
         // A refusal unticks it as a failed send does (a full headless store refuses until the host's options say so): the next press is typed.
         if (outcome == "refused") { Headless = false; }
         if (outcome == "refused" && m == machine && d.Payload is LaunchRequest { Resume: { } refused }) { refusedResume = refused; }
+        if (outcome is "started" or "unconfirmed" && m == machine && d.Payload is LaunchRequest { Resume: { } resumed } && resumed == refusedResume) { refusedResume = null; resumeGone = false; }
         if (outcome == "started")
         {
             // Only the prompt that went: one typed since for the next launch stays.
