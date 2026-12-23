@@ -1028,8 +1028,10 @@ when a mailbox is wired) tells the pipe when to register again with the pipe eve
 `inbox.register`, which carries no data. It sends that event to a registered pipe that is not
 proven, either because it was refused for a transient reason (`unavailable`, `ancestry-unreadable`,
 `ancestry-ambiguous`) or because its proof was dropped while the process was briefly unknown. It sends it
-when the mailbox opens or the proofs settle, at most once per session incarnation, and again after the
-next register. A permanent refusal or a closed pipe is never signalled. Against such a host the MCP server
+when the mailbox opens or the proofs settle, and only once the pipe's ancestry binds to the session's live
+incarnation, so an ambiguity that clears without a new incarnation is still signalled. It sends it at most
+once per incarnation, and again after the next register or refusal. A permanent refusal or a closed pipe
+is never signalled. Against such a host the MCP server
 registers once per connection, registers again only when it drains that event, and reconciles after a
 same-pipe inbox read only while unacknowledged. Against an older host it retries after 1, 2, 4, 8, 16, then
 at most 30 seconds, and renews acknowledged registrations every 30 seconds until the pipe closes, and a
