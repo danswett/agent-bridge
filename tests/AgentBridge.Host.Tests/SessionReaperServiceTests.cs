@@ -734,6 +734,35 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Stale_health_is_reduced_once_per_cycle_in_one_shared_evidence_snapshot()
+    {
+        var enabled = true;
+        var fail = false;
+        await using var service = Service(_ => fail ? throw new IOException("fixture") : Task.FromResult(Unresponsive()),
+            () => Settings with { StalePolicy = enabled });
+        Assert.Equal(0, service.HealthSnapshot.Tick);
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var receipt = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+
+        var snapshot = service.HealthSnapshot;
+        Assert.Equal(2, snapshot.Tick);
+        var (identity, state) = Assert.Single(snapshot.Sessions);
+        Assert.Equal(Target, identity);
+        Assert.Equal(SessionHealthEvidence.Current, state.Evidence);
+        Assert.Equal(SessionHealthKind.Unresponsive, state.Kind);
+        Assert.Equal(Assert.Single(receipt.Health!).SecondsInState, state.Age!.Value.TotalSeconds);
+        fail = true;
+        await service.CycleAsync();
+        Assert.Equal(2, service.HealthSnapshot.Tick);
+        Assert.Equal(SessionHealthEvidence.Unknown, Assert.Single(service.HealthSnapshot.Sessions).Value.Evidence);
+        (fail, enabled) = (false, false);
+        await service.CycleAsync();
+        Assert.Equal(2, service.HealthSnapshot.Tick);
+        Assert.Null(Assert.Single(service.HealthSnapshot.Sessions).Value.Age);
+    }
+
+    [Fact]
     public async Task Enabled_stale_planning_without_verified_health_evidence_records_a_problem_and_no_intents()
     {
         var result = await Cycle(stale: true, () => Evidence with { Snapshot = Evidence.Snapshot with { At = clock.GetUtcNow() } });
