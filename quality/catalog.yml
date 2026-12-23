@@ -443,6 +443,7 @@ suites:
 
   # #8419: docs/design/update-holds.md is under no_test_paths, and the update-hold tags it checks live in any source file
   # it scans, so neither selects quality-tool. This focused suite runs only its check on those changes (#8720's review).
+  # Any docs Markdown, not just the list: some holds name a doc as their Site (H37, H74, H77; #9178).
   - id: update-holds
     validation_plan: native
     kind: unit
@@ -451,7 +452,7 @@ suites:
     platforms: [win-x64, linux-x64]
     runner: local
     project: tests/AgentBridge.Quality.Tests
-    triggers: [docs/design/update-holds.md, 'src/**/*.cs', 'src/**/*.xaml', 'build/**/*.ps1', 'build/**/*.psm1', 'tools/**/*.cs', 'tools/**/*.ps1', 'tools/**/*.psm1', tests/AgentBridge.Quality.Tests/UpdateHoldsListTests.cs]
+    triggers: ['docs/**/*.md', 'src/**/*.cs', 'src/**/*.xaml', 'build/**/*.ps1', 'build/**/*.psm1', 'tools/**/*.cs', 'tools/**/*.ps1', 'tools/**/*.psm1', tests/AgentBridge.Quality.Tests/UpdateHoldsListTests.cs]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~UpdateHoldsListTests"
     where: ci.yml product
     status: exists
@@ -869,6 +870,17 @@ suites:
     command: gh workflow run beta-acceptance.yml --ref <branch>
     where: beta-acceptance.yml accept, report
     status: partial
+  - id: codex-clear-lab
+    validation_plan: native
+    kind: e2e
+    ring: 4
+    select: always
+    # Codex Clear key (agent-bridge-keys 4) live check on a hosted runner; by hand from main only.
+    platforms: [win-x64]
+    runner: device
+    command: gh workflow run codex-clear-lab.yml --ref main -f ref=<candidate sha>
+    where: codex-clear-lab.yml lab
+    status: exists
   - id: relay-container
     validation_plan: native
     kind: packaging
@@ -876,6 +888,8 @@ suites:
     select: affected
     platforms: [linux-x64]
     runner: hosted
+    # The image builds from the relay's project references (Protocol, Roster); builds follows them, forks included.
+    builds: src/AgentBridge.Relay
     triggers: [src/AgentBridge.Relay/**, src/AgentBridge.Transport/**, .dockerignore]
     command: see ci.yml "Relay container builds and serves"
     where: ci.yml product
@@ -1556,6 +1570,8 @@ suites:
     select: affected
     platforms: [linux-x64]
     runner: hosted
+    # The image builds from the relay's project references (Protocol, Roster); builds follows them, forks included.
+    builds: src/AgentBridge.Relay
     triggers: [src/AgentBridge.Relay/**, src/AgentBridge.Transport/**, nuget.config, .github/actions/install-trivy/**]
     # Blocks on a fixable HIGH or CRITICAL vulnerability (none on main when added, #433); unfixed
     # ones go to code scanning from main only. relay.yml scan holds staging and production back.

@@ -7,6 +7,8 @@ public sealed class CoalescedRetry
     readonly object gate = new();
     bool pending;
 
+    public bool Pending { get { lock (gate) { return pending; } } }
+
     public void Request(TimeSpan delay, Action<TimeSpan, Action> schedule, Action work)
     {
         lock (gate)

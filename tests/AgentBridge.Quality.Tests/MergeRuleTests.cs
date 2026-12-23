@@ -1931,13 +1931,15 @@ public partial class MergeRuleTests
     //   FULL app preparation (uncalled workflow_call only, main-guarded; never gates a merge).
     //   Attest train provenance (dispatch only, by CI's attest job on a release tag: attests a train behind main's head, #9009).
     //   ab-ci smoke (dispatch only: proves an ab-ci runner's environment by hand, judges no pull request, #4104).
+    //   Codex clear lab (dispatch only: presses Clear in a live Codex on a hosted runner, judges no pull request).
     //   Stale PWA alarm (schedule every 4 h and dispatch, on main: reads the served site and main's history, judges no pull request, #4369).
     //   Merge-rule freeze alarm (schedule every 15 min and dispatch, on main: reads merge-rule's own runs, judges no pull request).
     //   Publish pending release (schedule every 5 min, CI-on-main and train/<sha> FULL workflow_run, dispatch: re-runs a deferred publish job of main's, judges no pull
     //   request; docs/app-windows.md, "Spacing").
     static readonly string[] OnlyOnTheDefaultBranchOrByHand =
     [
-        "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Attest train provenance", "Beta acceptance", "Flake hunt", "Lab nightly (held)", "Lab release verification (held)",
+        "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Attest train provenance", "Beta acceptance", "Codex clear lab", "Flake hunt",
+        "Lab nightly (held)", "Lab release verification (held)",
         "FULL app preparation", "Merge rule sweep", "Merge-rule freeze alarm", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
     ];
 
@@ -1972,6 +1974,19 @@ public partial class MergeRuleTests
             .Children[new YamlScalarNode("workflows")]).Children.Select(n => n.ToString()).Order(StringComparer.Ordinal);
 
         Assert.Equal(names, listed);
+    }
+
+    // The Codex clear lab is excluded because it is dispatch only and its one job runs only from the default branch; the
+    // shared loop below accepts schedules too and never reads a job's if, so it is held to both here.
+    [Fact]
+    public void The_codex_clear_lab_is_dispatch_only_and_runs_only_from_the_default_branch()
+    {
+        var workflow = LoadWorkflow(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "codex-clear-lab.yml"));
+        Assert.Equal(["workflow_dispatch"], ((YamlMappingNode)workflow.Children[new YamlScalarNode("on")]).Children.Keys.Select(k => k.ToString()));
+        var jobs = (YamlMappingNode)workflow.Children[new YamlScalarNode("jobs")];
+        Assert.Equal(["lab"], jobs.Children.Keys.Select(k => k.ToString()));
+        Assert.Equal("github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
+            ((YamlMappingNode)jobs.Children[new YamlScalarNode("lab")]).Children[new YamlScalarNode("if")].ToString());
     }
 
     // The exclusions above hold only while each of those workflows still cannot reach a pull request's head.
@@ -4691,11 +4706,12 @@ public partial class MergeRuleTests
                     Assert.Equal(")", tokens[position++]);
                     return Convert.ToString(text, System.Globalization.CultureInfo.InvariantCulture) is { } s && s.EndsWith(suffix, StringComparison.OrdinalIgnoreCase);
                 }
-                if (token is "always" or "cancelled" or "failure")
+                if (token is "always" or "cancelled" or "failure" or "success")
                 {
                     Assert.Equal("(", tokens[position++]);
                     Assert.Equal(")", tokens[position++]);
-                    return token == "always" || context.TryGetValue(token, out var state) && state == "true";
+                    bool Is(string name) => context.TryGetValue(name, out var state) && state == "true";
+                    return token == "always" || (token == "success" ? !Is("failure") && !Is("cancelled") : Is(token));
                 }
                 if (token.StartsWith('\''))
                     return token[1..^1].Replace("''", "'", StringComparison.Ordinal);
@@ -6397,6 +6413,8 @@ public partial class MergeRuleTests
         public Func<string, string>? CommitHistoryFor { get; init; }
         /// <summary>Answers any REST path it returns JSON for (or throws for) before the defaults.</summary>
         public Func<string, string?>? RestFor { get; init; }
+        /// <summary>Fails any GraphQL query it returns an exception for.</summary>
+        public Func<string, Exception?>? GraphQLFails { get; init; }
         /// <summary>quality/merge-rule.yml at a commit (the ref asked for); null, or unset, fails the read; "!base64 " sends the rest as the content.</summary>
         public Func<string, string?>? MergeRuleAt { get; init; }
         public bool RespectLightQueries { get; init; } = true;
@@ -6483,6 +6501,7 @@ public partial class MergeRuleTests
         JsonDocument GraphQLCore(string query, IReadOnlyDictionary<string, object> variables)
         {
             queries.Add(query);
+            if (GraphQLFails?.Invoke(query) is { } boom) throw boom;
             if (failChecks && query.Contains("checkSuites", StringComparison.Ordinal))
                 throw new InvalidOperationException("gh: HTTP 502");
             if (variables.TryGetValue("number", out var number))
