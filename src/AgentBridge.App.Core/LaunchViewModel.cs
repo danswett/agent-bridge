@@ -229,7 +229,19 @@ public sealed partial class LaunchViewModel : Observable
     public IReadOnlyList<Choice> PermissionChoices { get; } = [new(LaunchProtocol.Ask, "Ask permission"), new(LaunchProtocol.AllowAll, "Allow all")];
 
     Choice? resume, agent, workspace, profile, model, effort, context, permissions;
-    public Choice? Resume { get => resume; set => Pick(ref resume, value, redraw: true); }
+    // Copilot review (#8484): the session a refused resume named, and whether the list reloaded after it has lost it. Resume is then
+    // left unpicked, not quietly New session with the first message still there, until the person picks again.
+    string? refusedResume;
+    bool resumeGone;
+    public Choice? Resume
+    {
+        get => resume;
+        set
+        {
+            if (!filling && value is not null) { refusedResume = null; resumeGone = false; }
+            Pick(ref resume, value, redraw: true);
+        }
+    }
     public Choice? Agent { get => agent; set => Pick(ref agent, value, redraw: true); }
     public Choice? Workspace
     {
@@ -445,6 +457,8 @@ public sealed partial class LaunchViewModel : Observable
         sourcesAsked = null;
         error = null;
         SetProblem("");
+        refusedResume = null;
+        resumeGone = false;
         loads++;
         loading = false;
         // Another machine's choices: nothing picked on the last one carries over but the prompt.
@@ -681,7 +695,9 @@ public sealed partial class LaunchViewModel : Observable
                 // session" (and launching one).
                 if (!sourcesKnown && resume is { Value: ['@', ..] } waiting && away.All(c => c.Value != waiting.Value)) { away.Add(waiting); }
                 Resumes = [new Choice("", "New session"), .. o.Resumable.Select(r => new Choice(r.Id, $"{r.Title}{(r.Workspace is { Length: > 0 } w ? $" · {w}" : "")}")), .. away];
-                resume = Keep(Resumes, resume, "");
+                var kept = Keep(Resumes, resume, "");
+                if (refusedResume is { } r && resume?.Value == r && kept?.Value != r) { resumeGone = true; }
+                resume = resumeGone ? null : kept;
                 var resumed = Resumed;
                 var brought = Brought;
                 // A session runs in an agent of its own kind, here as where it was.
@@ -713,7 +729,7 @@ public sealed partial class LaunchViewModel : Observable
                     permissions = PermissionChoices.First(p => p.Value == LaunchProtocol.AllowAll);
                     permissionsSet = true;
                 }
-                ShowResume = o.Resumable.Count > 0 || away.Count > 0;
+                ShowResume = resumeGone || o.Resumable.Count > 0 || away.Count > 0;
                 ShowWorkspace = resumed is null && o.Workspaces.Count > 0;
                 ShowProfile = a?.Profiles is not null;
                 PromptPlaceholder = a?.NeedsPrompt == true && resumed is null && brought is null ? $"{a.Label} starts on a first message: what should it do?" : "What should the session do first? (optional)";
@@ -722,6 +738,7 @@ public sealed partial class LaunchViewModel : Observable
                 NoteWarns = noAgent || noWorkspace;
                 Note = noAgent ? $"No agent is installed on {Name}: install Copilot, Claude or Codex there."
                     : noWorkspace ? $"No folder on {Name} is approved for launching yet. Use {WorkspaceApprovalHint}."
+                    : resumeGone ? "The session picked to resume is no longer offered. Pick New session or another session to resume."
                     : brought is { } b ? $"This copies the session's whole conversation, with its checkpoints and files, from {b.From.MachineName} to {Name}, where it opens as a new session in the workspace picked. It stays on {b.From.MachineName} as it was."
                     : resume is { Value: ['@', ..] } ? "Looking for that session on the account's other machines…"
                     : resumed is not null ? "A resumed session reopens in its own folder." : "";
@@ -781,6 +798,7 @@ public sealed partial class LaunchViewModel : Observable
         var launch = Settings();
         var a = AgentOf(launch.Agent);
         var problem = (launch.Agent is null ? "no agent is installed on this machine" : null)
+            ?? (resumeGone ? "the session picked to resume is no longer offered; pick New session or another session to resume" : null)
             // A session from another machine not found (yet) is never launched as a new one.
             ?? (resume is { Value: ['@', ..] } && launch.Transfer is null ? "the session picked on another machine is still being looked for; try again in a moment" : null)
             ?? (launch.Resume is null && launch.Workspace is null
@@ -911,6 +929,7 @@ public sealed partial class LaunchViewModel : Observable
         if (outcome is "started" or "unconfirmed") { Headless = true; }
         // A refusal unticks it as a failed send does (a full headless store refuses until the host's options say so): the next press is typed.
         if (outcome == "refused") { Headless = false; }
+        if (outcome == "refused" && m == machine && d.Payload is LaunchRequest { Resume: { } refused }) { refusedResume = refused; }
         if (outcome == "started")
         {
             // Only the prompt that went: one typed since for the next launch stays.
