@@ -837,12 +837,16 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
             "actions-off" => () => Acting with { SupervisorActions = false },
             _ => () => Acting,
         });
-        if (missing == "no-hook") service.ReadBacklog = null;
+        var reads = 0;
+        var read = service.ReadBacklog!;
+        service.ReadBacklog = missing == "no-hook" ? null : session => { reads++; return read(session); };
         await service.CycleAsync();
         clock.Advance(TimeSpan.FromMinutes(1));
         await service.CycleAsync();
         Assert.Empty(notices);
         Assert.Empty(audit);
+        // Either switch off means the backlog is never read, not merely that the adapter refuses.
+        if (missing is "stale-off" or "actions-off") Assert.Equal(0, reads);
     }
 
     async Task<SessionReaperReceipt> Cycle(bool stale, Func<SessionReaperEvidence>? evidence = null)
