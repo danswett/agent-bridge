@@ -76,6 +76,10 @@ public sealed class ReplyOptions
     // How long Codex is given to show a pasted image path as "[Image #n]" before the next keys.
     public TimeSpan ImageWait { get; init; } = TimeSpan.FromSeconds(10);
 
+    // #8504 item 3: how far apart a lane handoff's two looks at an empty input box are, so words a person has begun
+    // typing there stop it before anything is reserved or typed. Zero looks once.
+    public TimeSpan QuietLook { get; init; } = TimeSpan.FromMilliseconds(750);
+
     public TimeSpan RememberFor { get; init; } = TimeSpan.FromMinutes(15);
 
     public IReplyHistory? History { get; init; }
@@ -106,7 +110,7 @@ public sealed class ReplyOptions
 //     read just before typing, that is the reply typed, with every file it carried.
 //     Anything else is unconfirmed. Never retyped; for Claude and Codex, Enter alone may be
 //     pressed again while the reply still sits in the input box.
-public sealed partial class ReplyService : ISessionReplier
+public sealed partial class ReplyService : ISessionReplier, IProtectedInputObserver
 {
     readonly ISessionSource source;
     readonly IProcessInspector processes;
@@ -239,6 +243,25 @@ public sealed partial class ReplyService : ISessionReplier
     // Tests: what is kept of a session's transcript.
     internal CopilotInput? InputOf(string sessionId) => inputs.GetValueOrDefault(CopilotTranscript(sessionId));
 
+    public ProtectedInput ObserveProtectedInput(string sessionId, long sourceRevision, SessionProcess process)
+    {
+        bool Current() => process.StartedAt is not null && source.Revision == sourceRevision && source.Held is null
+            && source.GetForDelivery(sessionId) is { Agent: AgentKind.Copilot } session && session.ProcessId == process.Id
+            && source.ProcessOf(sessionId) == process
+            && processes.GetAgentProcesses(AgentKind.Copilot).Any(p => p.Id == process.Id && p.StartedAt == process.StartedAt)
+            && source.Revision == sourceRevision;
+        if (!Guid.TryParseExact(sessionId, "D", out _) || !Current()) { return new(ProtectedInputKind.Unknown); }
+        var path = CopilotTranscript(sessionId);
+        try
+        {
+            var input = inputs.GetOrAdd(path, p => new CopilotInput(p)).Read().ProtectedInput;
+            if (!Current() || input.Kind is (ProtectedInputKind.Form or ProtectedInputKind.Permission or ProtectedInputKind.Competing)
+                && (input.OpenedAt is null || input.OpenedAt < process.StartedAt)) { return new(ProtectedInputKind.Unknown); }
+            return input;
+        }
+        finally { if (source.Get(sessionId) is null) { inputs.TryRemove(path, out _); } }
+    }
+
     public bool Available => options.PlatformSupported && probe.Recent() is null;
 
     // Whether hello offers sessions.attach: replies are on and there is somewhere to stage files.
@@ -254,11 +277,10 @@ public sealed partial class ReplyService : ISessionReplier
         if (request.ClaimGeneration == Guid.Empty) { return Refused("claim generation must be a nonempty UUID"); }
         if (string.IsNullOrWhiteSpace(request.Id) || request.Id.Length > 1024) { return Refused("a canonical session id is required"); }
         // r-0: a session whose input the inbox owns never takes console input (§6 exclusive inputOwner); nothing is read or typed.
-        if (options.InputOwnership?.InboxOwns(request.Id) == true)
-        { return options.InboxReply is { } inbox ? await inbox(request, peer, cancellationToken) : Refused(IInputOwnership.ConsoleRetired); }
+        var inboxOwned = options.InputOwnership?.InboxOwns(request.Id) == true;
         const string Revoked = "the clear authorization changed; no remembered outcome can be disclosed";
         var authority = request.ClearAuthorization;
-        if (authority is not null && !authority.Current()) return Refused(Revoked);
+        if (!inboxOwned && authority is not null && !authority.Current()) return Refused(Revoked);
         // Signed relay redispatches use stable authority, while host-only callers retain
         // callback ownership. Neither path shares escrow with another authorization.
         var person = request.Intent == ReplyIntent.Steer;
@@ -285,9 +307,18 @@ public sealed partial class ReplyService : ISessionReplier
                 return (new(AnswerOutcome.Unconfirmed, $"{store} history could not be checked ({e.GetType().Name}); retry the same UUID to recheck history, not a new reply") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }, false);
             }
         }
+        // Across a conversion to headless (§7.6): a retry of a request the console path remembers or recorded gets that outcome below,
+        // never a second delivery through the inbox; only one it never saw goes to the inbox.
+        if (inboxOwned && !requests.Knows(request.ClaimGeneration ?? key, scope) && Historical() is null)
+        { return options.InboxReply is { } inbox ? await inbox(request, peer, cancellationToken) : Refused(IInputOwnership.ConsoleRetired); }
+        // A remembered or recorded outcome is disclosed only under a clear authorization that still holds, inbox-owned or not.
+        if (inboxOwned && authority is not null && !authority.Current()) return Refused(Revoked);
         DeliveryTimeline? timeline = null;
         var result = await requests.Once(request.ClaimGeneration ?? key, watch, () => timeline = new DeliveryTimeline(options.Time, "reply", key, log),
-            t => options.History is { } history && person && !ReplyMailboxRouter.Internal(request)
+            // An inbox-owned session reaches here only for a request the console path knew; should it be forgotten meanwhile, nothing is typed.
+            // Ownership is asked again: a session converted to headless since the check above is never typed into.
+            t => inboxOwned || options.InputOwnership?.InboxOwns(request.Id) == true ? Task.FromResult(Refused(IInputOwnership.ConsoleRetired))
+                : options.History is { } history && person && !ReplyMailboxRouter.Internal(request)
                 ? history.DeliverAsync(request, peer ?? "", () => DeliverAsync(request, key, peer ?? "", t, person))
                 : DeliverAsync(request, key, peer ?? "", t, person), settled =>
             {
@@ -363,12 +394,12 @@ public sealed partial class ReplyService : ISessionReplier
             if (request.HandoffText is not null && (request.StillCurrent is null || request.ClearConfirmation is not null))
             { return Refused("delivery handoff requires a fenced text-only reply and current queue capability"); }
             var refs = request.Attachments ?? [];
-            if (refs.Count > 0 && attachments is null) { return Refused("this host does not take attachments; send the text alone, or attach at the machine"); }
+            if (refs.Count > 0 && attachments is null) { return FileRefused("this host does not take attachments; send the text alone, or attach at the machine"); }
             var session = source.GetForDelivery(request.Id);
             if (session is null) { return Stale("the session has ended"); }
             // Only Claude's handoff types attachments: their @path mentions are part of the fenced text (#7670 review).
             if (request.HandoffText is not null && refs.Count > 0 && session.Agent != AgentKind.Claude)
-            { return Refused("delivery handoff requires a fenced text-only reply and current queue capability"); }
+            { return FileRefused("delivery handoff requires a fenced text-only reply and current queue capability"); }
             if (request.QueueSubmit && !QueueSubmitPolicy.CanEnqueue(session.Agent, DeliveryTerminalKind.Unknown))
             { return Refused("native queue submission is unverified for this adapter and terminal"); }
             if (request.ClearConfirmation is not null && (request.Intent != ReplyIntent.Steer || session.Agent != AgentKind.Copilot))
@@ -397,7 +428,7 @@ public sealed partial class ReplyService : ISessionReplier
                 if (refs.Count > 0)
                 {
                     (claim, var problem) = attachments!.Claim(peer, refs);
-                    if (problem is not null) { return Refused(problem); }
+                    if (problem is not null) { return FileRefused(problem); }
                 }
                 // The injector proved nothing typed: taken before any fallible log, keeping a cleared composer's evidence.
                 void NothingTyped()
@@ -408,7 +439,7 @@ public sealed partial class ReplyService : ISessionReplier
                 var outcome = session.Agent == AgentKind.Copilot
                     ? await CopilotAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent,
                         request with { KeysGoing = track.Watch(request.KeysGoing) }, value => { cleared = value; track.MayHaveBeenSent = true; }, NothingTyped)
-                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request, NothingTyped, request.LimitHandoff, request.RefreshStillCurrent);
+                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request, NothingTyped, request.LimitHandoff, request.RefreshStillCurrent, person);
                 track.ReplyMayHaveBeenSent = outcome.KeysWent;
                 track.MayHaveBeenSent = outcome.KeysWent || cleared is not null;
                 if (outcome.Result is { } result) { return result with { Cleared = cleared }; }
@@ -559,7 +590,7 @@ public sealed partial class ReplyService : ISessionReplier
             staged = claim.Staged;
             if (CopilotReply.WithAttachments(text, staged) is not { } line)
             {
-                return Done(Refused("an attachment's path has a space in it, which Copilot cannot take as an attachment; attach at the machine"));
+                return Done(FileRefused("an attachment's path has a space in it, which Copilot cannot take as an attachment; attach at the machine"));
             }
             text = line;
         }
@@ -995,7 +1026,7 @@ public sealed partial class ReplyService : ISessionReplier
     // (Composer). Then, as Confirm-DaemonClaudeSubmit did, an Enter the agent took as part of a
     // paste (Claude absorbs it; Codex makes it a new line, seen live) is pressed again, at most
     // twice, and only while the box on screen still holds exactly this reply.
-    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false, string? requestId = null, Action? nothingTyped = null, Func<Func<string, bool>?, bool>? limitHandoff = null, Func<Task>? refreshCurrent = null)
+    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false, string? requestId = null, Action? nothingTyped = null, Func<Func<string, bool>?, bool>? limitHandoff = null, Func<Task>? refreshCurrent = null, bool person = false)
     {
         var agent = session.Agent;
         var submit = queueSubmit ? QueueSubmitPolicy.Inputs[agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : SubmitKey.Enter;
@@ -1046,13 +1077,13 @@ public sealed partial class ReplyService : ISessionReplier
         {
             if (agent == AgentKind.Codex && !AttachmentStore.AllPastableImages(claim))
             {
-                return Done(Refused("Codex takes only images (PNG, JPEG, GIF or WebP) as attachments; send other files at the machine"));
+                return Done(FileRefused("Codex takes only images (PNG, JPEG, GIF or WebP) as attachments; send other files at the machine"));
             }
             if (Stage(claim, name) is { } failed) { return Done(failed); }
             staged = claim.Staged;
         }
         var plan = agent == AgentKind.Claude ? AgentReply.Claude(text, staged) : AgentReply.Codex(text, staged);
-        if (plan is null) { return Done(Refused($"an attachment's path has a space in it, which {name} cannot take as an attachment; attach at the machine")); }
+        if (plan is null) { return Done(FileRefused($"an attachment's path has a space in it, which {name} cannot take as an attachment; attach at the machine")); }
 
         timeline.Checked();
         await gate.WaitToTypeAsync();
@@ -1103,8 +1134,8 @@ public sealed partial class ReplyService : ISessionReplier
                 else { return Done(Refused($"{name}'s input box still holds part of an agent message the host could not take back out; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
             }
             if (agent == AgentKind.Claude && SubmitGuard.ComposerRefusal(agent, box, requireEmptyBox) == ReplyRefusal.Occupied)
-            { return Done(Refused($"something is already typed in {name}'s input box at the machine, or it shows words that cannot be told from a draft; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
-            if (agent == AgentKind.Codex && SubmitGuard.ComposerRefusal(agent, box) == ReplyRefusal.Occupied) { return Done(Refused($"something is already typed in {name}'s input box at the machine; send or clear it there first")); }
+            { return Done(Occupied(person, $"something is already typed in {name}'s input box at the machine, or it shows words that cannot be told from a draft; send or clear it there first", box.Content)); }
+            if (agent == AgentKind.Codex && SubmitGuard.ComposerRefusal(agent, box) == ReplyRefusal.Occupied) { return Done(Occupied(person, $"something is already typed in {name}'s input box at the machine; send or clear it there first", box.Content)); }
             // A box whose words start with / or ! holds a command waiting for Enter, and a reply
             // typed after it would send it, with whatever the reply adds. Claude Code drops
             // invisible characters from what it is given and leaves the rest in its box unsent,
@@ -1133,6 +1164,17 @@ public sealed partial class ReplyService : ISessionReplier
                 var pinned = box.ForHandoff(agent, rows, requireIdle);
                 if (pinned.Checks!.Any(c => !c.Passes(rows, screen.Cursor)))
                 { return Done(Refused($"{name}'s screen still shows a turn or a dialog, so nothing was reserved or typed") with { Refusal = ReplyRefusal.Busy }); }
+                string? busy;
+                try { busy = await QuietAsync(agent, pid, box, pinned); }
+                catch (Exception e) { return Done(Failed(AnswerOutcome.Refused, $"could not read the screen of {name} {Short(session.Id)} a second time before a handoff", e)); }
+                if (busy is not null)
+                {
+                    log($"not typing a lane handoff into {name} {Short(session.Id)}: its input box changed between two looks (check={busy})");
+                    return Done(Refused($"{name}'s input box changed while the host looked, so someone may be using it; nothing was reserved or typed") with { Refusal = ReplyRefusal.Busy });
+                }
+                // The look's wait can outlast the lane's screen evidence; refresh it so the fence judges the screen now.
+                await RefreshFenceAsync(refreshCurrent);
+                if (Fence() is { } moved) { return Done(Stale(moved)); }
                 // #6158: read geometry trims the batch and gates the summary; unlike Copilot's, a false never refuses the head.
                 limitHandoff?.Invoke(box.Fit(agent, rows));
                 text = InjectableText.Collapse(handoff());
@@ -1426,7 +1468,7 @@ public sealed partial class ReplyService : ISessionReplier
         if (Path.GetFullPath(attachments!.StagingRoot).Any(char.IsWhiteSpace))
         {
             log($"cannot stage attachments: the folder {attachments.StagingRoot} has whitespace in its path, which an @ mention cannot carry");
-            return Refused($"the host's attachment folder has a space in its path, which {agent} cannot take as an attachment; attach at the machine");
+            return FileRefused($"the host's attachment folder has a space in its path, which {agent} cannot take as an attachment; attach at the machine");
         }
         try
         {
@@ -1434,10 +1476,10 @@ public sealed partial class ReplyService : ISessionReplier
             log($"staged {paths.Count} attachment(s) ({claim.Bytes / 1024.0:F0} KiB) privately in {attachments.StagingRoot}");
             return null;
         }
-        catch (InvalidDataException e) { return Refused(e.Message); }
+        catch (InvalidDataException e) { return FileRefused(e.Message); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            return Failed(AnswerOutcome.Refused, "could not stage attachments", e);
+            return Failed(AnswerOutcome.Refused, "could not stage attachments", e) with { AttachmentFailed = true };
         }
     }
 
@@ -1529,6 +1571,13 @@ public sealed partial class ReplyService : ISessionReplier
         };
     }
 
+    // A full Claude or Codex box (#5802): a person is shown it, as a Copilot box is; it is never clearable, since the clear is Copilot's only.
+    static ReplyResult Occupied(bool person, string reason, string content) => Refused(reason) with
+    {
+        Refusal = ReplyRefusal.Occupied,
+        Input = person && content.Length > 0 ? ComposerInput.From(content) with { Clearable = false } : null,
+    };
+
     string Logged(string what, Exception e)
     {
         log($"{what}: {e.GetType().Name}: {e.Message}");
@@ -1536,6 +1585,8 @@ public sealed partial class ReplyService : ISessionReplier
     }
 
     static ReplyResult Refused(string reason) => new(AnswerOutcome.Refused, reason);
+    // #8437: a file could not be claimed, staged or mentioned; an agent's send says attachmentFailed from this flag, never from the words.
+    static ReplyResult FileRefused(string reason) => Refused(reason) with { AttachmentFailed = true };
     static ReplyResult Stale(string reason) => new(AnswerOutcome.Stale, reason);
     static ReplyResult Busy() => new(AnswerOutcome.Busy, "another answer or reply to this session is being delivered");
     static ReplyResult Unconfirmed(string reason) => new(AnswerOutcome.Unconfirmed, reason);

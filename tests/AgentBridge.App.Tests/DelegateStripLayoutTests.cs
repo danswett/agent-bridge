@@ -33,4 +33,20 @@ public sealed class DelegateStripLayoutTests
         Assert.Equal("NoWrap", (string?)footer.Attribute("TextWrapping"));
         Assert.Equal("None", (string?)footer.Attribute("TextTrimming"));
     }
+    // "N more" meets A11's size with a pointer (ui.md §6, D3; review on #8893): a 32×32 hit area, its text still small,
+    // and the line keeps the meta style's leading, so the area reaches past the text without growing its row.
+    [Fact]
+    public void N_more_has_a_32_by_32_hit_area_that_keeps_its_lines_leading()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "src", "AgentBridge.App", "SessionView.xaml"))) { dir = dir.Parent; }
+        var more = XDocument.Load(Path.Combine(dir!.FullName, "src", "AgentBridge.App", "SessionView.xaml"))
+            .Descendants().Single(e => (string?)e.Attribute("Click") == "OnDelegateMore");
+        double At(string name) => double.Parse((string?)more.Attribute(name) ?? "0", CultureInfo.InvariantCulture);
+        var margin = Margin((string?)more.Attribute("Margin") ?? "0,0,0,0");
+
+        Assert.True(At("MinWidth") >= 32 && At("MinHeight") >= 32, "N more needs a 32×32 hit area.");
+        Assert.True(At("MinHeight") + margin[1] + margin[3] <= 16, "N more must not grow its line's row.");
+        Assert.Equal("Transparent", (string?)more.Attribute("Background"));
+    }
 }

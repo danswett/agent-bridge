@@ -364,14 +364,19 @@ timing for now, not its design. With the variable unset, nothing changes.
   same publish-gate, sign and publish jobs. It publishes only the commit it validated, re-reads main's head at publish
   and publishes nothing if main moved to an unvalidated tip, refuses a commit already released, and refuses one whose
   x64 R0 or R1 (`full.yml`) isn't green or after a red daily whole ring (a daily ring red only on the waived win-arm64
-  legs, #2454, isn't red: Dec 15 one app-installer (win-arm64) failure held the train 20 hours). `dev` and `critical` count against 4 a day;
+  legs, #2454, isn't red: Dec 15 one app-installer (win-arm64) failure held the train 20 hours). The daily ring is the newest completed run on main of the `schedule` or a `Ring <sha>` dispatch (`release=none`, never publishes), red or green, read by one helper (`DailyRing`) shared by the guard and `publish-pending`; one over 36 hours old waits (Dec 22: a late cron and a stale red schedule held releases 37 hours). `dev` and `critical` count against 4 a day;
   `train`, dispatched by `publish-pending` once the newest release is 4 hours old, doesn't. `publish-pending
   --release-train true` (the variable's value) dispatches it for the **newest fully green main commit**, not the head
   (Fable plan 6.1, owner P0 Dec 18, on Eng R3's Dec 17 conditions): it walks main's first-parent line from the head and
   takes the first commit whose x64 R0 and R1 are green, stopping at the latest release, at a commit more than 8 hours
   older than the head, or at a revert (a commit before a revert is never released). The candidate must follow the latest
   release (compare `ahead`), no release run is going and no train for it got past the guard (a refused one may go again
-  after an hour); it wakes on its schedule and when CI or Full finishes on main. A train behind the head names the
+  after an hour); it wakes on its schedule and when CI or Full finishes on main. Main's pushed `full.yml` runs stand down
+  for a newer head, so a busy main gives no commit both rings (no train ran Dec 19-21, #9170): with no candidate, it
+  creates `train/<sha>` at the newest commit with R0 green and no R1 verdict and dispatches `full.yml` there (no job waits
+  on it; that run finishing wakes `publish-pending`), counts that run as the commit's R1 (so does the plan guard), and
+  deletes the ref once its FULL failed, its train ran or the walk passed it; a commit with a train ref or R1 run is never
+  started twice. A train behind the head names the
   commit in the train-only `commit` input (a full commit id). The workflow and its guards still run from main's head
   and read the halts there; the code, scripts and actions are checked out at the commit. The plan guard requires the
   head to be ahead of the commit and the commit ahead of the latest release; at publish, under the lock, the commit must

@@ -15,6 +15,8 @@ sealed record AppOptions
     public bool Background { get; init; }
     // Windows started this process to deliver a toast click (the activator's command line).
     public bool ToastActivated { get; init; }
+    // Started to replace this profile's running window (#8404): hidden until the old one lets go.
+    public bool TakeOver { get; init; }
     // Started by slots off from the app it replaces (AppHandover), which still holds this profile's lock as it closes.
     public bool Handover { get; init; }
     // A pretend host inside the app, for trying it without agents and for CI.
@@ -39,6 +41,7 @@ sealed record AppOptions
                 case "--profile" when i + 1 < args.Length && Identity.IsValidProfile(args[i + 1]): o = o with { Profile = args[++i] }; break;
                 case "--background": o = o with { Background = true }; break;
                 case "-ToastActivated" or "--toast-activated": o = o with { ToastActivated = true }; break;
+                case "--take-over": o = o with { TakeOver = true }; break;
                 case AppHandover.Argument: o = o with { Handover = true }; break;
                 case "--demo": o = o with { Demo = true }; break;
                 case "--self-test" when i + 1 < args.Length: o = o with { SelfTest = Path.GetFullPath(args[++i]), Demo = true }; break;

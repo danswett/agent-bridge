@@ -29,10 +29,10 @@ public static class ConfigCommands
     [
         "permissions.remoteApproval", "permissions.trustedPeers", "permissions.remoteManage", "permissions.escapedApproval", "permissions.escapedApprovalDevices", "permissions.phoneSignIn", "push.enabled", "delivery.readOnly",
         "sessions.restoreOnStart", "fleet.share", "load.enabled",
-        "agents.fleetRoleLaunch", "agents.headless.copilot",
+        "agents.fleetRoleLaunch", "agents.headless.copilot", "agents.headless.cancelStuckTurns", "agents.roster.shareMetadata",
         "launch.enabled", "launch.hiddenConsole", "launch.defaultWorkspace", "launch.defaultAgent", "launch.permissions",
         "launch.worktrees.root", "launch.worktrees.limit", "launch.worktrees.idleHours",
-        "launch.profiles", "launch.defaultProfile", "launch.resumeCount", "launch.remoteFolderTrust", "launch.remoteFolderTrustDevices",
+        "launch.profiles", "launch.defaultProfile", "launch.resumeCount", "launch.resumableKeep", "launch.resumableMinAgeDays", "launch.remoteFolderTrust", "launch.remoteFolderTrustDevices",
         "launch.queue.maxQueued", "launch.queue.waitSeconds",
         "usage.publish", "usage.intervalSeconds", "usage.idleIntervalSeconds", "usage.copilotAccounts",
         "devBox.keepAwake", "devBox.intervalMinutes", "mcp.shim",
@@ -206,7 +206,9 @@ public static class ConfigCommands
         }
         if (!Save(path, root, error)) { return 1; }
         output.WriteLine($"{(value is null ? "Unset" : "Set")} {key}." + (key.StartsWith("agentMessaging.", StringComparison.Ordinal) ? " It applies from the next message; no restart is needed."
-            : key == "agents.headless.copilot" ? " It applies from the next launch; no restart is needed." : " Restart agent-bridge-host serve to apply it."));
+            : key == "agents.headless.copilot" ? " It applies from the next launch; no restart is needed."
+            : key == "agents.headless.cancelStuckTurns" ? " It applies from the host's next check; no restart is needed."
+            : key == "agents.roster.shareMetadata" ? " It applies from the next roster publish; no restart is needed." : " Restart agent-bridge-host serve to apply it."));
         return 0;
     }
 
@@ -235,7 +237,7 @@ public static class ConfigCommands
         var text = root.ToJsonString(Pretty) + Environment.NewLine;
         var folder = Path.GetDirectoryName(path)!;
         var (settings, problem) = HostSettings.Parse(text, path);
-        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).ToList();
+        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).Concat(settings.Launch.RetentionWarnings).ToList();
         if (problems.Count > 0)
         {
             error.WriteLine("Not written: " + string.Join("; ", problems));

@@ -85,6 +85,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // The host's fleet name for a session: its title while the agent itself names it nothing (a headless
     // session's ACP Copilot takes no --name), so it reads as its fleet name and not its first prompt.
     public Func<string, string?>? FleetTitle { get; set; }
+    // Whether the inbox owns a session (headless). Its ACP prompt stays open while background agents work, so mail waits on
+    // that turn: such a session reads Working from when its turn started, not idle as an interactive one (which can be typed to) does.
+    public Func<string, bool>? Headless { get; set; }
     // A headless session's Error attention its keeper raised (keeper.attention): shown while the transcript names none of its own.
     public Func<string, Attention?>? KeeperAttention { get; set; }
     // The most a Codex nothing accounts for keeps a registration naming no process held, from when
@@ -142,6 +145,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public QueueDeferral? CommittedDeferral;
         public (string? Text, DateTimeOffset At)? CommittedTitle;
         public string? CommittedFleetTitle;
+        public bool CommittedHeldOpen;
         public Attention? CommittedKeeperAttention;
         public (DateTimeOffset? Touched, DateTimeOffset? Ending, DriverKind? Driver, string? Principal, bool AgentsPrompt, string? AgentLabel, SessionRestored? Restored, DateTimeOffset? Boundary, bool Prompted, SessionStatus Turn, bool PhoneSignIn, bool Attempted) CommittedWith;
         // The turns whose prompt the host showed as an agent's (#489), newest last, as many as
@@ -272,6 +276,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     }
 
     public event EventHandler<string>? UnbudgetedChanged;
+    // A member only the fleet roster publishes moved with nothing a client sees (lastActivityAt, a person's NamedTitle): no upsert
+    // and no revision, so the roster's publisher is told here, or it waits for its heartbeat.
+    public event Action? RosterOnlyChanged;
 
     // Tests: how many times a session was fitted and serialised (Commit), and built (its tracker).
     internal int Commits { get; private set; }
@@ -850,6 +857,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
         // Nor is what the classifier takes for a listed parent's search (Claude only; see Classify).
         accounted.UnionWith(observed.SearchHelpers);
+        // #9142: and a helper a session's own Claude process started directly (Claude Code's `rg --ant-search-server`), unless it is a session itself.
+        accounted.UnionWith(observed.ClaudeChildOf.Where(c => pids.Contains(c.Value) && !pids.Contains(c.Key)).Select(c => c.Key));
         // The host's own usage probe is nobody's session (#200), and nor is the `claude auth status`
         // it asks before one, though only when this host started it: a person's own run of it holds
         // as any Claude process does.
@@ -1471,6 +1480,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         catch (Exception) { return false; }
     }
 
+    // A headless session idle between its own turns while background agents work: its ACP prompt is still open.
+    bool HeldOpen(Session full) => full.Status == SessionStatus.Idle && full.Activity.Background is { Agents: > 0 } && Headless?.Invoke(full.Id) == true;
+
     void Commit(Entry entry, Session full)
     {
         entry.Full = full;
@@ -1533,6 +1545,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var deferral = QueueDeferral?.Invoke(full.Id);
         var title = DisplayTitle?.Invoke(full.Id);
         var fleetTitle = full.NamedTitle is null ? FleetTitle?.Invoke(full.Id) : null;
+        var heldOpen = HeldOpen(full);
         var keeperAttention = KeeperAttention?.Invoke(full.Id);
         var inputs = (entry.Touched, endingSince, driver.Kind, driver.Principal, agentsPrompt, agentLabel, restored, boundary, prompted, turn, phoneSignIn, attempted);
         // The tracker hands back the very session it built last when nothing it reads changed.
@@ -1541,7 +1554,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // Pending), and the clearing of one gone stale, is decided below and nowhere else, often
         // with the same session and the same time (#634 review, H2). It is held only while a
         // sign-in is under way.
-        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle && keeperAttention == entry.CommittedKeeperAttention)
+        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle && heldOpen == entry.CommittedHeldOpen && keeperAttention == entry.CommittedKeeperAttention)
         {
             lock (_gate)
             {
@@ -1552,6 +1565,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         shown = shown with { StartedAt = null };
         if (fleetTitle is not null) { shown = shown with { Title = fleetTitle }; }
         entry.CommittedFleetTitle = fleetTitle;
+        if (heldOpen) { shown = shown with { Status = SessionStatus.Working, StatusSince = shown.TurnStartedAt ?? shown.StatusSince }; }
+        entry.CommittedHeldOpen = heldOpen;
         if (title is { } display) { shown = shown with { DisplayTitle = display.Text, UpdatedAt = display.At > shown.UpdatedAt ? display.At : shown.UpdatedAt }; }
         entry.CommittedTitle = title;
         if (keeperAttention is not null && shown.Attention is null) { shown = shown with { Attention = keeperAttention }; }
@@ -1628,6 +1643,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var json = JsonSerializer.Serialize(getForm, ProtocolJson.Options);
         // Only a session Fit trimmed has another form to tell apart.
         var unbudgetedJson = ReferenceEquals(getForm, shown) ? null : JsonSerializer.Serialize(shown, ProtocolJson.Options);
+        bool rosterMoved = false, unbudgetedMoved = false;
         lock (_gate)
         {
             entry.GuardForm = guardForm;
@@ -1635,19 +1651,28 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             {
                 // A host-only member (never sent) can change with nothing a client sees: the model answering in a tool-only
                 // message moves AnsweredAt, the durable-error recovery observation (#6398). Kept current, with no revision.
-                // So can the title a person gave it (NamedTitle, which the fleet roster publishes) when the shown title does not move.
-                if (entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.NamedTitle != shown.NamedTitle)
+                // So can the title a person gave it (NamedTitle, which the fleet roster publishes) when the shown title does not move,
+                // and the roster's lastActivityAt (#5728): a tool result whose call the tracker does not hold moves it alone.
+                // TurnStartedAt (the roster's turn.startedAt) and AnsweredAt (its lastProgressAt) are checked too: a client's own JSON
+                // cannot tell a time that moved alone, and the publisher must still be woken for it (#7589 review).
+                if (entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.NamedTitle != shown.NamedTitle
+                    || entry.ListForm?.LastActivityAt != shown.LastActivityAt || entry.ListForm?.TurnStartedAt != shown.TurnStartedAt)
                 {
+                    rosterMoved = entry.ListForm?.NamedTitle != shown.NamedTitle || entry.ListForm?.LastActivityAt != shown.LastActivityAt
+                        || entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.TurnStartedAt != shown.TurnStartedAt;
                     entry.GetForm = getForm;
                     entry.ListForm = listForm;
                     entry.Unbudgeted = shown;
                 }
-                if (unbudgetedJson == entry.UnbudgetedJson) { return; }
                 // Only what Fit trimmed changed: no client is sent anything new, so no revision and
                 // no upsert (each up to 40 KiB, a byte-identical repeat; found in review). Kept for
                 // GetUnbudgeted, and said to its readers below.
-                entry.Unbudgeted = shown;
-                entry.UnbudgetedJson = unbudgetedJson;
+                if (unbudgetedJson != entry.UnbudgetedJson)
+                {
+                    entry.Unbudgeted = shown;
+                    entry.UnbudgetedJson = unbudgetedJson;
+                    unbudgetedMoved = true;
+                }
             }
             else
             {
@@ -1665,7 +1690,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 return;
             }
         }
-        if (UnbudgetedChanged is not { } handlers) { return; }
+        if (rosterMoved) { try { RosterOnlyChanged?.Invoke(); } catch (Exception) { } }
+        if (!unbudgetedMoved || UnbudgetedChanged is not { } handlers) { return; }
         // Each on its own, as Changed's are: one that throws must not keep the rest from hearing.
         foreach (var handler in handlers.GetInvocationList().Cast<EventHandler<string>>())
         {

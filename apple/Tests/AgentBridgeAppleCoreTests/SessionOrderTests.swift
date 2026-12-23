@@ -17,6 +17,29 @@ private func key(_ id: String, _ machine: String = "local") -> String {
     SessionOrder.key(machine: machine, session: id)
 }
 
+private struct Blocked: Error {}
+
+/// Storage in memory, as the PWA's tests fake localStorage; it can be made to fail either way.
+private final class MemoryStore: SessionOrderStorage {
+    var values: [String: String] = [:]
+    var readFails = false
+    var writeFails = false
+
+    var kept: String? {
+        values[SessionOrder.storageKey]
+    }
+
+    func load(_ key: String) throws -> String? {
+        if readFails { throw Blocked() }
+        return values[key]
+    }
+
+    func save(_ value: String, forKey key: String) throws {
+        if writeFails { throw Blocked() }
+        values[key] = value
+    }
+}
+
 @Test func upsertsNeverReorderRowsInYourOrderAsThreeSessionsUpdateInTurn() {
     let order = SessionOrder()
     var list = [entry("a", 3), entry("b", 2), entry("c", 1)]
@@ -87,7 +110,8 @@ private func key(_ id: String, _ machine: String = "local") -> String {
 }
 
 @Test func pinnedRowsSitAboveTheRestAndAnUnpinnedRowGoesBackToTheTopOfTheRest() {
-    let order = SessionOrder()
+    let store = MemoryStore()
+    let order = SessionOrder(storage: store)
     let list = [entry("a", 3), entry("b", 2), entry("c", 1)]
     _ = order.arrange(list)
     order.setPinned(key("c"), true)
@@ -96,6 +120,8 @@ private func key(_ id: String, _ machine: String = "local") -> String {
     #expect(ids(shown.pinned) == ["c", "b"])
     #expect(ids(shown.sessions) == ["a"])
     #expect(order.isPinned(key("c")))
+    // A pin survives a restart.
+    #expect(ids(SessionOrder(storage: store).arrange(list).pinned) == ["c", "b"])
     // Moves stay within a group.
     #expect(!order.canMove(key("b"), by: 1))
     #expect(order.move(key("b"), by: -1))
@@ -177,4 +203,157 @@ func mostRecentUsesTheSameMeaningfulEventsAsThePWA(change: String, moves: Bool) 
     order.synced(machine: "local", liveIDs: ["b"])
     // a was forgotten, so it comes back as new, at the top; the other machine's row is kept.
     #expect(ids(order.arrange([entry("a", 1), entry("b", 2), entry("x", 0, "m2")]).sessions) == ["a", "b", "x"])
+}
+
+@Test func movesPinsAndTheSortSurviveARestartOfTheApp() {
+    let store = MemoryStore()
+    let list = [entry("a", 3), entry("b", 2), entry("c", 1)]
+    let order = SessionOrder(storage: store)
+    _ = order.arrange(list)
+    #expect(order.move(key("a"), by: 1))
+    #expect(order.place(key("c"), near: key("b")))
+    order.setPinned(key("b"), true)
+    order.sort = .machine
+    let again = SessionOrder(storage: store)
+    #expect(again.sort == .machine)
+    again.sort = .yours
+    let shown = again.arrange(list)
+    #expect(ids(shown.pinned) == ["b"])
+    #expect(ids(shown.sessions) == ["c", "a"])
+}
+
+@Test func movesPersistAcrossAReload() {
+    let store = MemoryStore()
+    let list = [entry("a", 3), entry("b", 2), entry("c", 1)]
+    let order = SessionOrder(storage: store)
+    _ = order.arrange(list)
+    #expect(order.move(key("a"), by: 1))
+    #expect(order.place(key("c"), near: key("b")))
+    #expect(ids(order.arrange(list).sessions) == ["c", "b", "a"])
+    #expect(ids(SessionOrder(storage: store).arrange(list).sessions) == ["c", "b", "a"])
+}
+
+@Test func storageThatCannotBeReadListsSessionsMostRecentFirst() {
+    let store = MemoryStore()
+    store.readFails = true
+    store.writeFails = true
+    let order = SessionOrder(storage: store)
+    #expect(!order.usable)
+    #expect(order.failure == .loadFailed)
+    #expect(order.sort == .recent)
+    #expect(ids(order.arrange([entry("a", 1), entry("b", 2)]).sessions) == ["b", "a"])
+    let working = entry("a", 5, "local", ["status": .string("working")])
+    #expect(ids(order.arrange([working, entry("b", 2)]).sessions) == ["a", "b"])
+}
+
+@Test func anOrderThatCannotBeSavedListsSessionsMostRecentFirst() {
+    // Readable, but full: the first write fails, and the list stops pretending.
+    let store = MemoryStore()
+    store.writeFails = true
+    let order = SessionOrder(storage: store)
+    #expect(order.sort == .yours)
+    #expect(ids(order.arrange([entry("a", 1), entry("b", 2)]).sessions) == ["b", "a"])
+    #expect(!order.usable)
+    #expect(order.failure == .saveFailed)
+    #expect(order.sort == .recent)
+    let working = entry("a", 5, "local", ["status": .string("working")])
+    #expect(ids(order.arrange([working, entry("b", 2)]).sessions) == ["a", "b"])
+}
+
+@Test func aSaveThatWorksAgainKeepsTheOrderWithoutChoosingYourOrder() {
+    let store = MemoryStore()
+    store.writeFails = true
+    let order = SessionOrder(storage: store)
+    _ = order.arrange([entry("a", 1), entry("b", 2)])
+    #expect(order.failure == .saveFailed)
+    store.writeFails = false
+    order.setPinned(key("a"), true)
+    #expect(order.usable)
+    #expect(order.sort == .recent)
+    let again = SessionOrder(storage: store)
+    #expect(again.isPinned(key("a")))
+    #expect(again.sort == .recent)
+}
+
+/// Windows' third case, a flush of seen marks, waits for unread marks; a sort change stands in.
+@Test(arguments: ["discover", "pin", "sort"])
+func aFailedLoadNeverOverwritesTheSavedOrderOnceStorageRecovers(change: String) {
+    let store = MemoryStore()
+    let saved = SessionOrder(storage: store)
+    _ = saved.arrange([entry("a", 2), entry("b", 1)])
+    saved.setPinned(key("b"), true)
+    saved.sort = .machine
+    let original = store.kept
+    store.readFails = true
+    let order = SessionOrder(storage: store)
+    #expect(!order.usable)
+    _ = order.arrange([entry("a", 2)])
+    store.readFails = false
+    switch change {
+    case "discover": _ = order.arrange([entry("a", 2), entry("new", 3)])
+    case "pin": order.setPinned(key("new"), true)
+    default: order.sort = .yours
+    }
+    #expect(store.kept == original)
+    #expect(order.failure == .loadFailed)
+    #expect(order.sort == .recent)
+    let again = SessionOrder(storage: store)
+    #expect(again.usable)
+    #expect(again.isPinned(key("b")))
+    #expect(again.sort == .machine)
+}
+
+@Test func aStoredRecordIsSanitisedAsItLoads() {
+    let store = MemoryStore()
+    store.values[SessionOrder.storageKey] = #"""
+    {"sort":"sideways","pinned":["local\nb","local\nb",3,null],
+     "order":["local\nb","local\nc",{"y":1},"local\nc","local\na"],"extra":true}
+    """#
+    let order = SessionOrder(storage: store)
+    #expect(order.usable)
+    #expect(order.sort == .yours)
+    let shown = order.arrange([entry("a", 1), entry("b", 2), entry("c", 3)])
+    #expect(ids(shown.pinned) == ["b"])
+    #expect(ids(shown.sessions) == ["c", "a"])
+    for broken in ["{not json", "[]", "null"] {
+        store.values[SessionOrder.storageKey] = broken
+        let fresh = SessionOrder(storage: store)
+        #expect(fresh.usable)
+        #expect(fresh.sort == .yours)
+        #expect(ids(fresh.arrange([entry("a", 1), entry("b", 2)]).sessions) == ["b", "a"])
+    }
+}
+
+@Test func aRecordWithFieldsItDoesNotKnowKeepsItsPinsAndOrderOnReload() {
+    let store = MemoryStore()
+    store.values[SessionOrder.storageKey] =
+        #"{"pinned":["local\nb"],"order":["local\na"],"seen":{"local\na":"2026-11-01T12:01:00.000Z"}}"#
+    let list = [entry("a", 2), entry("b", 1)]
+    #expect(ids(SessionOrder(storage: store).arrange(list).pinned) == ["b"])
+    #expect(ids(SessionOrder(storage: store).arrange(list).sessions) == ["a"])
+}
+
+@Test func aMachinesCompleteListForgetsEndedRowsInWhatIsKept() {
+    let store = MemoryStore()
+    let order = SessionOrder(storage: store)
+    _ = order.arrange([entry("a", 3), entry("b", 2), entry("x", 1, "m2")])
+    order.synced(machine: "local", liveIDs: ["b"])
+    let kept = try? JSONSerialization.jsonObject(with: Data((store.kept ?? "").utf8)) as? [String: Any]
+    #expect(kept?["order"] as? [String] == [key("b"), key("x", "m2")])
+}
+
+@Test func aShownRowKnowsItsPlaceAndNeighboursInItsGroup() throws {
+    let order = SessionOrder()
+    let list = [entry("a", 3), entry("b", 2), entry("c", 1)]
+    _ = order.arrange(list)
+    order.setPinned(key("c"), true)
+    _ = order.arrange(list)
+    #expect(order.position(key("b")) == SessionOrderPosition(group: .sessions, at: 2, of: 2))
+    #expect(order.position(key("c")) == SessionOrderPosition(group: .pinned, at: 1, of: 1))
+    #expect(order.position(key("gone")) == nil)
+    let around = try #require(order.neighbours(key("a")))
+    #expect(around.previous == nil)
+    #expect(around.next == key("b"))
+    let goneShown = order.neighbours(key("gone")) != nil
+    #expect(!goneShown)
 }

@@ -199,7 +199,7 @@ public static class SendCommands
                         return new("refused", "noRoleHolder", "");
                     }
                     var result = SessionsFindCommands.Text(found, "result");
-                    if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified")
+                    if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified" or "stale")
                     {
                         error.WriteLine($"send: refused; fleet.find {result}");
                         return new("refused", result, AgentLiteSender.ValidRequest(requestId) ? requestId! : "");
@@ -254,7 +254,7 @@ public static class SendCommands
                             catch (HostErrorException e) when (Unavailable(e) || NoHolder(e)) { again = null; }
                             // A fresh read that could not check the row says nothing about the target: refuse with its own reason, not as a change.
                             if (again is { ValueKind: JsonValueKind.Object } unsure && unsure.TryGetProperty("result", out var code)
-                                && code.ValueKind == JsonValueKind.String && code.GetString() is { } reason && reason is "offline" or "incomplete" or "unverified")
+                                && code.ValueKind == JsonValueKind.String && code.GetString() is { } reason && reason is "offline" or "incomplete" or "unverified" or "stale")
                             {
                                 error.WriteLine($"send: refused; fleet.find {reason} on the fresh re-check");
                                 return new("refused", reason, "");

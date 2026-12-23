@@ -371,6 +371,7 @@ public sealed class PackageProcessesTests
 
     // #9013: an elevated process of the same user opens only for query-limited information, which is enough to say what it is.
     [Fact]
+    [Trait("Category", "Process")]
     public void A_process_open_only_for_query_limited_information_is_still_identified()
     {
         if (!OperatingSystem.IsWindows()) { return; }
@@ -379,7 +380,9 @@ public sealed class PackageProcessesTests
         { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
         try
         {
-            var image = child.MainModule!.FileName;
+            // #9205: MainModule is null until ping's loader has run; its first line says it has.
+            child.StandardOutput.ReadLine();
+            var image = Path.Combine(Environment.SystemDirectory, "ping.exe");
             var started = new DateTimeOffset(child.StartTime.ToUniversalTime(), TimeSpan.Zero);
             QueryLimitedOnly(child.SafeHandle);
             using var seen = System.Diagnostics.Process.GetProcessById(child.Id);

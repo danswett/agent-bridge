@@ -194,6 +194,7 @@ public sealed partial class MainWindow : Window
     }
 
     void OnUpdatingHeadingLostFocus(object sender, RoutedEventArgs e) => UpdatingHeading.IsTabStop = false;
+    void OnSessionNoticeClosed(InfoBar sender, InfoBarClosedEventArgs args) => ViewModel.DismissNotice();
 
     void OnCloseUpdated(InfoBar sender, object args) => ViewModel.AppUpdate.CloseUpdated();
 
@@ -206,6 +207,7 @@ public sealed partial class MainWindow : Window
 
     // In front and visible: a toast would only repeat what the window shows.
     public bool IsInFront => active && AppWindow.IsVisible;
+    public bool IsShown => AppWindow.IsVisible;
 
     internal SessionsPage Sessions => SessionsView;
     internal SettingsView SettingsPage => SettingsPane;
@@ -623,28 +625,32 @@ public sealed partial class MainWindow : Window
         RelayoutAfterCycle();
     }
 
-    void Place() => Place(WindowPlacement.Load(placementFile));
+    // Also as a take-over shows (#8404): the old window saved its place as it let go.
+    internal void Place() => Place(WindowPlacement.Load(placementFile));
 
     // MITIGATION (#7529): a cycle abandons the layout pass it was raised in, and may leave nothing to ask for another, so a
     // window resized in that pass could keep drawing only the part laid out before it (the rest black). Once the failed
-    // pass has gone, the whole window is measured and arranged again. At most RelayoutsAfterCycle times a run, so a cycle
-    // that recurs cannot keep feeding the UI exception guard a fresh layout pass to fail in.
-    const int RelayoutsAfterCycle = 3;
-    bool relayoutQueued;
-    int relayouts;
+    // pass has gone, the whole window is measured and arranged again. CycleRelayout bounds it: a few a run, and none for a
+    // cooldown after one that cycled again, so a cycle that recurs cannot keep feeding the UI exception guard a fresh pass.
+    readonly CycleRelayout cycleRelayout = new();
 
     void RelayoutAfterCycle()
     {
-        if (relayoutQueued || relayouts >= RelayoutsAfterCycle) { return; }
-        relayoutQueued = true;
-        relayouts++;
+        switch (cycleRelayout.Cycled())
+        {
+            case CycleRelayoutStep.Stopped:
+                AppLog.Write($"layout cycle: a relayout cycled again; relayouts hold for {CycleRelayout.Cooldown.TotalSeconds:0} s");
+                return;
+            case CycleRelayoutStep.Skip:
+                return;
+        }
         DispatcherQueue.TryEnqueueGuarded(DispatcherQueuePriority.Low, () =>
         {
-            relayoutQueued = false;
+            cycleRelayout.Relaid();
             if (Content is not UIElement root) { return; }
             root.InvalidateMeasure();
             root.InvalidateArrange();
-            AppLog.Write($"layout cycle: the window is laid out again ({relayouts} of {RelayoutsAfterCycle})");
+            AppLog.Write($"layout cycle: the window is laid out again ({cycleRelayout.Count} of {CycleRelayout.Limit})");
         });
     }
 
