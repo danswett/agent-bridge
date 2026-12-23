@@ -92,7 +92,7 @@ public static class FleetViewModel
     {
         var rows = sessions
             .OrderBy(s => Rank(s.State)).ThenBy(s => s.Name ?? "", StringComparer.CurrentCultureIgnoreCase).ThenBy(s => s.Node, StringComparer.Ordinal)
-            .Select(s => new FleetSessionRow(s.Node, s.Name ?? "Untitled session", StateWord(s.State), Join(s.Model, s.Effort, s.ContextTier), s.SessionId))
+            .Select(s => new FleetSessionRow(s.Node, s.Name ?? "Untitled session", StateWord(s.State), Join(s.Model, s.Effort, s.ContextTier, Doorbell(s)), s.SessionId))
             .ToList();
         if (rows.Count == 0) { return new(NoSessions, rows); }
         // Counts by state from the roster's own decision counts; without them, the count from line 2 only (§6.6.1 rule 5).
@@ -116,6 +116,11 @@ public static class FleetViewModel
         "errored" => "Error",
         _ => NotConfirmed,
     };
+
+    // Why mail to the session rings no doorbell (#8544): a Codex session has none at all (its mailbox never covers it, so its
+    // row carries no code); any other has not proven it reads its inbox.
+    static string? Doorbell(RosterSession s) => s.AgentKind == "codex" ? "doorbell: none (Codex)"
+        : s.Doorbell is null ? null : "doorbell off: reader unproven";
 
     // fleet.list {"canRun":true}'s pages (fleet-launch-offers.md): each machine's agents exactly as its host lists them. An entry
     // that is not that shape is left out, as is a machine listing no agent: its Can run is not reported.

@@ -123,6 +123,7 @@ public sealed class TrustTests : IAsyncLifetime
                 + $"{remoteHost.Channels.Distinct().Count()} connections to its host; the session listed by its host {listed}, in the app's list {there?.Host.Sessions.Get("there-new") is not null}, "
                 + $"a card {main.Sessions.Any(c => c.Id == "there-new")}, opened [{string.Join(", ", opened)}]; the answer {trust?.State} {trust?.Outcome}";
         });
+        Assert.True(TestUi.Read(() => main.Selected is { Id: "there-new", WantsFocus: true }));
     }
 
     // A machine that answers before the press has handed its answer over: the call never waits, so
