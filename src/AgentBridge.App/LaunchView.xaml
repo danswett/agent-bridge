@@ -9,7 +9,11 @@
          the choices that machine offers (launch.options), and the whole prompt. -->
     <UserControl.Resources>
         <DataTemplate x:Key="ChoiceTemplate" x:DataType="core:Choice">
-            <TextBlock Text="{x:Bind Label}" />
+            <StackPanel>
+                <TextBlock Text="{x:Bind Label}" />
+                <!-- A machine that cannot launch now says why (ui.md §6.15 rule 2). -->
+                <TextBlock Style="{StaticResource AbSecondaryText}" Text="{x:Bind Why}" Visibility="{x:Bind local:Ui.Some(Why)}" />
+            </StackPanel>
         </DataTemplate>
         <!-- A launched agent asking whether to trust its folder: the whole path, wrapped and
              selectable, never cut short; its repository root and its own words; Trust and Quit
@@ -74,7 +78,7 @@
         <Grid>
             <StackPanel MaxWidth="720" Padding="24,20,24,24" Spacing="12">
                 <TextBlock Style="{StaticResource AbTypeTitle}" AutomationProperties.HeadingLevel="Level1" AutomationProperties.AutomationId="LaunchTitle" Text="{x:Bind ViewModel.Title, Mode=OneWay}" />
-                <ComboBox
+                <local:ChoiceBox
                     x:Name="MachineBox" Tag="machine" Header="Machine" HorizontalAlignment="Stretch"
                     AutomationProperties.AutomationId="LaunchMachine"
                     ItemTemplate="{StaticResource ChoiceTemplate}"
@@ -112,11 +116,17 @@
                         ItemTemplate="{StaticResource ChoiceTemplate}"
                         ItemsSource="{x:Bind ViewModel.Agents, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Agent, Mode=OneWay}"
                         SelectionChanged="OnPicked" />
+                    <TextBlock
+                        AutomationProperties.AutomationId="LaunchAgentNote" Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                        Text="{x:Bind ViewModel.AgentNote, Mode=OneWay}" Visibility="{x:Bind local:Ui.Some(ViewModel.AgentNote), Mode=OneWay}" />
                     <ComboBox
                         Tag="workspace" Header="Workspace" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchWorkspace"
                         ItemTemplate="{StaticResource ChoiceTemplate}"
                         ItemsSource="{x:Bind ViewModel.Workspaces, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Workspace, Mode=OneWay}"
                         SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowWorkspace), Mode=OneWay}" />
+                    <TextBlock
+                        AutomationProperties.AutomationId="LaunchWorkspaceNote" Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                        Text="{x:Bind ViewModel.WorkspaceNote, Mode=OneWay}" Visibility="{x:Bind local:Ui.Some(ViewModel.WorkspaceNote), Mode=OneWay}" />
                     <!-- Resuming stays one step: opens More options and moves focus to Resume. -->
                     <HyperlinkButton
                         Content="Resume a session" Padding="0" AutomationProperties.AutomationId="LaunchResumeLink"
@@ -181,26 +191,42 @@
                                 ItemTemplate="{StaticResource ChoiceTemplate}"
                                 ItemsSource="{x:Bind ViewModel.Models, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Model, Mode=OneWay}"
                                 SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowModel), Mode=OneWay}" />
+                            <TextBlock
+                                AutomationProperties.AutomationId="LaunchModelNote" Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                                Text="{x:Bind ViewModel.ModelNote, Mode=OneWay}" Visibility="{x:Bind local:Ui.Some(ViewModel.ModelNote), Mode=OneWay}" />
                             <ComboBox
                                 Tag="effort" Header="Effort" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchEffort"
                                 ItemTemplate="{StaticResource ChoiceTemplate}"
                                 ItemsSource="{x:Bind ViewModel.Efforts, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Effort, Mode=OneWay}"
                                 SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowEffort), Mode=OneWay}" />
+                            <TextBlock
+                                AutomationProperties.AutomationId="LaunchEffortNote" Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                                Text="{x:Bind ViewModel.EffortNote, Mode=OneWay}" Visibility="{x:Bind local:Ui.Some(ViewModel.EffortNote), Mode=OneWay}" />
                             <ComboBox
                                 Tag="context" Header="Context" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchContext"
                                 ItemTemplate="{StaticResource ChoiceTemplate}"
                                 ItemsSource="{x:Bind ViewModel.Contexts, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Context, Mode=OneWay}"
                                 SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowContext), Mode=OneWay}" />
+                            <TextBlock
+                                AutomationProperties.AutomationId="LaunchContextNote" Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                                Text="{x:Bind ViewModel.ContextNote, Mode=OneWay}" Visibility="{x:Bind local:Ui.Some(ViewModel.ContextNote), Mode=OneWay}" />
                             <ComboBox
                                 Tag="permissions" Header="Permissions" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchPermissions"
                                 ItemTemplate="{StaticResource ChoiceTemplate}"
                                 ItemsSource="{x:Bind ViewModel.PermissionChoices}" SelectedItem="{x:Bind ViewModel.Permissions, Mode=OneWay}"
                                 SelectionChanged="OnPicked" />
+                            <TextBlock
+                                AutomationProperties.AutomationId="LaunchPermissionsNote" Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                                Text="{x:Bind ViewModel.PermissionsNote, Mode=OneWay}" Visibility="{x:Bind local:Ui.Some(ViewModel.PermissionsNote), Mode=OneWay}" />
                             <CheckBox
                                 Content="Headless (no console: messages go to its inbox)"
                                 AutomationProperties.AutomationId="LaunchHeadless"
                                 Visibility="{x:Bind local:Ui.Show(ViewModel.ShowHeadless), Mode=OneWay}"
                                 IsChecked="{x:Bind ViewModel.Headless, Mode=TwoWay}" />
+                            <TextBlock
+                                Text="Headless needs Allow all: a headless session cannot answer permission prompts, so with Ask it starts in a console."
+                                Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap" AutomationProperties.AutomationId="LaunchHeadlessNeedsAllowAll"
+                                Visibility="{x:Bind local:Ui.Show(ViewModel.ShowHeadlessNeedsAllowAll), Mode=OneWay}" />
                             <CheckBox
                                 Content="May start agents (the session can start more sessions)"
                                 AutomationProperties.AutomationId="LaunchMayStartAgents"

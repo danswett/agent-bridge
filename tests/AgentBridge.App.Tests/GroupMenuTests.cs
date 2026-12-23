@@ -120,6 +120,27 @@ public sealed class GroupMenuTests
     }
 
     [Fact]
+    public async Task Delete_group_asks_first_only_when_rows_would_move_and_names_how_many()
+    {
+        await using var local = Host();
+        var main = Show(local, "a", "b", "c");
+        var work = main.CreateGroup("Work");
+        var empty = main.CreateGroup("Empty");
+        Assert.Null(Header(main, empty).Actions!.DeleteQuestion());  // an empty group goes at once
+        main.MoveToGroup(Card(main, "a"), work);
+        Assert.Equal("Delete Work? Its 1 session moves to Sessions; none end.", Header(main, work).Actions!.DeleteQuestion());
+        main.MoveToGroup(Card(main, "b"), work);
+        main.MoveToGroup(Card(main, "c"), work);
+        main.NeedsYouFilter = true;  // the filter hides the group, not what a delete moves
+        Assert.Equal("Delete Work? Its 3 sessions move to Sessions; none end.", main.DeleteGroupQuestion(work));
+        main.NeedsYouFilter = false;
+        foreach (var id in new[] { "a", "b", "c" }) { main.SetPinned(Card(main, id), true); }
+        Assert.Null(Header(main, work).Actions!.DeleteQuestion());  // pinned rows stay where they are
+        Assert.Equal(3, main.AllCards.Count());  // asking changes nothing
+        Assert.Equal(2, main.Groups.Count);
+    }
+
+    [Fact]
     public async Task Deleting_a_collapsed_group_publishes_its_moved_row_for_scrolling_and_consumes_focus_once_taken()
     {
         await using var local = Host();
@@ -200,11 +221,10 @@ public sealed class GroupMenuTests
     {
         await using var local = Host();
         var main = Show(local);
-        var launch = new LaunchViewModel(main, ui);
-        Assert.False(launch.Available);
         Header(main, main.CreateGroup("Last")).Actions!.Delete();
         List<string> attempts = [];
-        main.FocusNewOrSort(launch.Available,
+        // New hidden: no Launch to reach.
+        main.FocusNewOrSort(false,
             () => { attempts.Add("New"); return false; },
             () => { attempts.Add("Sort"); return sortTakesFocus; });
         Assert.Equal(["Sort"], attempts);

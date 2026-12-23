@@ -25,6 +25,35 @@ public sealed class CrashFramesTests : IDisposable
         throw new InvalidOperationException("the fixture did not fail");
     }
 
+    static string AppSource(string name)
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !Directory.Exists(Path.Combine(dir.FullName, "src", "AgentBridge.App"))) { dir = dir.Parent; }
+        Assert.NotNull(dir);
+        return File.ReadAllText(Path.Combine(dir.FullName, "src", "AgentBridge.App", name));
+    }
+
+    // #5847 P3: the app's own frames are kept only because CrashLog trusts the app assembly before its first write.
+    [Fact]
+    public void The_app_trusts_its_own_assembly_before_the_first_crash_is_logged()
+    {
+        var crashLog = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(AppSource("AppOptions.cs")).GetRoot().DescendantNodes()
+            .OfType<Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax>().Single(c => c.Identifier.Text == "CrashLog");
+        var ctor = crashLog.Members.OfType<Microsoft.CodeAnalysis.CSharp.Syntax.ConstructorDeclarationSyntax>()
+            .Single(c => c.Modifiers.Any(m => m.Text == "static"));
+        Assert.EndsWith("CrashFrames.Trust(typeof(CrashLog).Assembly)", ctor.ExpressionBody?.Expression.ToString() ?? "");
+    }
+
+    // #5847 P3: host and hook reports carry no frames (HostCrashOfferTests), so Settings says method names come only
+    // with the app's own reports.
+    [Fact]
+    public void Settings_says_only_app_reports_name_methods()
+    {
+        var copy = AppSource("SettingsView.xaml");
+        Assert.Contains("for the app, also the names of its own methods the error passed through", copy);
+        Assert.DoesNotContain("when it happened, and the names of the app's own methods", copy);
+    }
+
     static void NoCanary(string text)
     {
         Assert.DoesNotContain(Canary, text, StringComparison.OrdinalIgnoreCase);
@@ -251,5 +280,38 @@ public sealed class CrashFramesTests : IDisposable
             .Where(e => e.Name.LocalName == "NavigationViewItem").Select(e => (string?)e.Attribute("Tag")).OfType<string>();
         Assert.Equal(tags.Order(), CrashPage.Tags.Order());
         Assert.Contains("which page the app was showing", File.ReadAllText(Path.Combine(app, "SettingsView.xaml")), StringComparison.Ordinal);
+    }
+
+    // #7529: each HOME reset followed one survived cycle and the recovery's queued move to the first start's size, which
+    // re-laid out a long conversation inside a queued callback, where a second cycle fail-fasts.
+    [Fact]
+    public void A_layout_cycle_never_moves_resizes_or_restores_the_window()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(dir!.FullName, "AgentBridge.slnx"))) { dir = dir.Parent; }
+        var methods = Directory.GetFiles(Path.Combine(dir.FullName, "src", "AgentBridge.App"), "MainWindow*.cs")
+            .SelectMany(f => Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(File.ReadAllText(f)).GetRoot().DescendantNodes()
+                .OfType<Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax>())
+            .ToLookup(m => m.Identifier.ValueText);
+        var reached = new HashSet<string>();
+        var invoked = new HashSet<string>();
+        var pending = new Stack<string>(["LayoutCycled"]);
+        while (pending.TryPop(out var name))
+        {
+            if (!reached.Add(name)) { continue; }
+            // Called, not merely named: a nameof() or a log line naming the relayout must not satisfy the check below.
+            foreach (var call in methods[name].SelectMany(m => m.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.InvocationExpressionSyntax>()))
+            {
+                if (call.Expression is Microsoft.CodeAnalysis.CSharp.Syntax.IdentifierNameSyntax { Identifier.ValueText: var target } && target != "nameof") { invoked.Add(target); }
+            }
+            // Every name, not just invocations: a method group handed to the dispatcher and `presenter?.Restore()` count too.
+            foreach (var used in methods[name].SelectMany(m => m.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.SimpleNameSyntax>()))
+            {
+                var called = used.Identifier.ValueText;
+                if (methods.Contains(called) || called is "MoveAndResize" or "Move" or "Resize" or "Restore" or "Maximize") { pending.Push(called); }
+            }
+        }
+        Assert.Contains("RelayoutAfterCycle", invoked);
+        Assert.DoesNotContain(reached, n => n is "Place" or "MoveAndResize" or "Move" or "Resize" or "Restore" or "Maximize");
     }
 }

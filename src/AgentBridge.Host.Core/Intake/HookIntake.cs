@@ -446,14 +446,32 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
                     var read = stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
                     if (SpoolContract.ParseFailure(bytes.AsSpan(0, read)) is { } failure)
                     {
-                        journal.Record(JournalContract.Draft(JournalKind.HookFailed, JournalOutcome.Failed, version: failure.Version,
-                            exception: new JournalException(failure.Type, [])));
+                        var draft = JournalContract.Draft(JournalKind.HookFailed, JournalOutcome.Failed, version: failure.Version,
+                            exception: new JournalException(failure.Type, []));
+                        if (FirstHookFailure(JournalContract.Fit(draft) ?? draft)) { journal.Record(draft); }
                     }
                 }
                 File.Delete(note);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
+    }
+
+    // #7449: a hook that fails on every event would fill the journal with the same HookFailed. Each
+    // failure, by the release and type the journal keeps, is journaled once a window; its repeats
+    // are dropped (the entry has no count to carry them in). Kept in memory, for a few at most.
+    internal static readonly TimeSpan HookFailureWindow = TimeSpan.FromMinutes(10);
+    internal const int MaxHookFailureKeys = 64;
+    readonly Dictionary<string, DateTimeOffset> _hookFailures = new(StringComparer.Ordinal);
+
+    bool FirstHookFailure(JournalEntry fit)
+    {
+        var now = _time.GetUtcNow();
+        var key = $"{fit.Version}|{fit.Exception?.Type}";
+        if (_hookFailures.TryGetValue(key, out var since) && now - since < HookFailureWindow && now >= since) { return false; }
+        _hookFailures[key] = now;
+        if (_hookFailures.Count > MaxHookFailureKeys) { _hookFailures.Remove(_hookFailures.MinBy(p => p.Value).Key); }
+        return true;
     }
 
     void StandBack(string why, bool daemon = true)
@@ -906,6 +924,37 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
                     if (!Ours()) { return; }
                     Delete(file);
                 }
+            }
+        }
+        RemovePartials(now);
+    }
+
+    // #7449: a hook killed between writing a .json.tmp and renaming it leaves the partial, which nothing reads or
+    // removes. Once older than any write takes, it is deleted: only that name, never a link or through a linked folder.
+    internal static readonly TimeSpan PartialMaxAge = TimeSpan.FromHours(1);
+
+    void RemovePartials(DateTimeOffset now)
+    {
+        foreach (var folder in new[] { _spool, SpoolContract.FailureDirectory(_options.RuntimeRoot) })
+        {
+            string[] partials;
+            try
+            {
+                if ((File.GetAttributes(folder) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != FileAttributes.Directory) { continue; }
+                partials = Directory.GetFiles(folder, "*.json.tmp");
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
+            foreach (var partial in partials)
+            {
+                try
+                {
+                    var info = new FileInfo(partial);
+                    if (!partial.EndsWith(".json.tmp", StringComparison.Ordinal) || (info.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) { continue; }
+                    if (now.UtcDateTime - info.LastWriteTimeUtc < PartialMaxAge) { continue; }
+                    if (!Ours()) { return; }
+                    File.Delete(partial);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }
         }
     }

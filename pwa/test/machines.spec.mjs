@@ -149,7 +149,8 @@ test.describe('Fleet running sessions', () => {
     await expect(tab(page, LAPTOP)).toHaveAttribute('aria-selected', 'true');
   });
 
-  test('an unchosen Fleet card has no invented names and gains its list when chosen', async ({ page }) => {
+  // The roster names every machine's sessions (#7658): an unchosen card lists them without a link.
+  test('an unchosen Fleet card lists its roster sessions without linking the machine', async ({ page }) => {
     await openDemo(page);
     await go(page, 'machines');
     await page.locator('#machine-list [data-device-id="demo"] .machine-view').click();
@@ -157,16 +158,26 @@ test.describe('Fleet running sessions', () => {
     await go(page, 'machines');
     const laptop = page.locator(`#machine-list [data-device-id="${LAPTOP}"]`);
     await laptop.locator('.tile-running-toggle').click();
-    await expect(laptop.locator('.tile-running-list')).toHaveCount(0);
-    expect(await page.evaluate((id) => window.agentBridgeDemo.hosts.link(id), LAPTOP)).toBeNull();
-    await laptop.locator('.machine-view').click();
-    await expect(tab(page, LAPTOP)).toHaveAttribute('aria-selected', 'true');
-    await go(page, 'machines');
-    if (await laptop.locator('.tile-running-toggle').getAttribute('aria-expanded') === 'false') {
-      await laptop.locator('.tile-running-toggle').click();
-    }
     await expect(laptop.locator('.tile-running-list > li')).toHaveCount(2);
-    await expect(laptop.locator('.tile-running-list')).toBeVisible();
+    expect(await page.evaluate((id) => window.agentBridgeDemo.hosts.link(id), LAPTOP)).toBeNull();
+  });
+
+  // Health is the roster's band and its age, never a figure; an age-only redraw keeps the card.
+  test('a Fleet card reads its roster health band and moves its age on in place', async ({ page }) => {
+    await openDemo(page);
+    await go(page, 'machines');
+    const laptop = page.locator(`#machine-list [data-device-id="${LAPTOP}"]`);
+    await page.evaluate((id) => {
+      const host = window.agentBridgeDemo.machines[id];
+      host.load = { value: 'tight', state: 'fresh', measuredAt: new Date(Date.now() - 5000).toISOString() };
+      host.changed();
+    }, LAPTOP);
+    await expect(laptop.locator('.tile-health-word')).toHaveText('Tight');
+    await expect(laptop.getByText(/^Updated \d+ s ago$/)).toBeVisible();
+    await expect(laptop.getByRole('meter')).toHaveCount(0);
+    const held = await laptop.locator('.tile-health').elementHandle();
+    await page.evaluate(() => window.agentBridgeDemo.page.drawMachines());
+    expect(await held.evaluate((el) => el.isConnected)).toBe(true);
   });
 
   for (const [width, scale] of [[390, 100], [390, 200], [768, 100], [1024, 200]]) {
@@ -463,10 +474,33 @@ test.describe('one truthful update line', () => {
     await expect(update(page).getByRole('button').first()).toBeVisible({ timeout: 15_000 });
     // Each page's timers stop short of its first fleet look (REFRESH_EVERY_MS after it opened).
     await page.clock.pauseAt(new Date(now.getTime() + 30_000));
-    // Drain the subscription's initial reply before seeding a newer event on the same channel.
-    await settle(page, page.evaluate(() => window.agentBridgeDemo.client.request('update.get')));
+    // Drain the subscription's initial reply before seeding a newer event on the same channel: the
+    // demo transport's hops are timers, so the paused clock run on delivers them, with no page
+    // request to wait on whose answer might never come (#5752).
+    await flush(page);
     await set(page, { current: '0.1.4415', available: null, checkedAt: '2026-11-10T17:12:00Z', last: null, ...change });
   }
+
+  // #5752: show() must not wait on a page request's answer once the clock is paused. One that
+  // never comes (a channel the pause left reconnecting) was waited out 1 ms per round trip, its
+  // 15 s timeout 15,000 of them, past the test's own on a loaded WebKit runner (machines:467).
+  test('the update block is shown though no update.get is ever answered', async ({ page }) => {
+    test.setTimeout(20_000);
+    await page.addInitScript(() => {
+      let demo;
+      Object.defineProperty(window, 'agentBridgeDemo', {
+        configurable: true,
+        get: () => demo,
+        set: (d) => {
+          demo = d;
+          const receive = d.host.receive.bind(d.host);
+          d.host.receive = (t, m) => (m.op === 'update.get' ? undefined : receive(t, m));
+        },
+      });
+    });
+    await show(page, { available: '0.1.4448' });
+    await expect(update(page).locator('.machine-update-line')).toHaveText('Update available \u00b7 0.1.4448 (running 0.1.4415)');
+  });
 
   for (const [kind, waiting] of [
     ['Needs you', 'Needs you: restart the app to finish its update.'],

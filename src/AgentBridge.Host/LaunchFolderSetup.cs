@@ -69,9 +69,15 @@ internal static class LaunchFolderSetup
         }
         launch["workspaces"] = entries;
         launch["defaultWorkspace"] = workspace.Label;
+        var created = !Directory.Exists(confirmed.Path);
         Directory.CreateDirectory(confirmed.Path);
-        Check(confirmed.Path, system);
-        if (!ConfigCommands.Save(file, root, new StringWriter())) { throw new InvalidOperationException("The host could not save its launch settings."); }
+        var saved = false;
+        try { Check(confirmed.Path, system); saved = ConfigCommands.Save(file, root, new StringWriter()); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { throw new InvalidOperationException("The host could not save its launch settings.", error); }
+        // A folder this approval created is removed again when the settings naming it were not saved (#5156).
+        finally { if (!saved && created) { try { if (!Directory.EnumerateFileSystemEntries(confirmed.Path).Any()) { Directory.Delete(confirmed.Path); } } catch (IOException) { } catch (UnauthorizedAccessException) { } } }
+        if (!saved) { throw new InvalidOperationException("The host could not save its launch settings."); }
         return workspace;
     }
 }

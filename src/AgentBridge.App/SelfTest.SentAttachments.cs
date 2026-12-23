@@ -38,7 +38,8 @@ static partial class SelfTest
             var thumbnail = bubble is null ? null : ById<Button>(bubble, "SentAttachment");
             var picture = bubble is null ? null : ById<Image>(bubble, "SentImage");
             var text = bubble is null ? "" : string.Join("\n", Find<TextBlock>(bubble).Select(t => t.Text));
-            check(picture is { Width: 1, Height: 1, Source: BitmapImage { PixelWidth: > 0 } } && thumbnail is { ActualWidth: >= 44 and <= 240, ActualHeight: >= 44 and <= 240, CornerRadius.TopLeft: 8 }
+            // The missing image has a box of its own too, so the pasted one is one of two and fills its box.
+            check(picture is { Stretch: Stretch.UniformToFill, Source: BitmapImage { PixelWidth: > 0 } } && thumbnail is { ActualWidth: >= 44 and <= 240, ActualHeight: >= 44 and <= 240, CornerRadius.TopLeft: 8 }
                 && AutomationProperties.GetName(thumbnail).StartsWith("Image, Pasted image,", StringComparison.Ordinal),
                 "renders a disk-backed pasted image as a bounded, rounded, accessible thumbnail");
             check(text.Contains("What is this?", StringComparison.Ordinal) && text.Contains("missing.png", StringComparison.Ordinal) && text.Contains("report.pdf", StringComparison.Ordinal)
@@ -64,16 +65,17 @@ static partial class SelfTest
                 Prompt = new HistoryPrompt { Text = $"@{image}" },
                 Parts = new[] { new HistoryPart { Id = "sent-image-history-reply", Kind = HistoryPartKind.Response, At = DateTimeOffset.UtcNow.AddMinutes(-1), Text = "An earlier image." } },
             });
+            // Alone, the 1x1 image is never drawn larger than its pixels.
             check(await Until(() => Find<Border>(view).Any(b => b.Name == "HistoryYourMessage"
-                && ById<Image>(b, "SentImage")?.Source is BitmapImage { PixelWidth: > 0 }
+                && ById<Image>(b, "SentImage") is { Width: 1, Height: 1, Source: BitmapImage { PixelWidth: > 0 } }
                 && Find<TextBlock>(b).All(t => !t.Text.Contains(folder, StringComparison.Ordinal))), TimeSpan.FromSeconds(10)),
-                "renders an image-only historical sent bubble as a thumbnail without path text");
-            // #7529: chips are drawn with the message, and a bubble loaded again is not rebuilt (no size change in Loaded).
+                "renders an image-only historical sent bubble as a thumbnail at most its own size, without path text");
+            // #7529: chips and image boxes are drawn with the message, and a bubble loaded again is not rebuilt (no size change in Loaded).
             var loose = new SentMessageView { Message = $"@{missing}\n@{document}\nWords", Opacity = 0, IsHitTestVisible = false };
             var before = loose.Children.ToList();
             var chipWords = before.OfType<StackPanel>().SelectMany(p => p.Children.OfType<Border>()).Select(b => (b.Child as TextBlock)?.Text ?? "").ToList();
-            check(chipWords.Count == 2 && chipWords.Any(t => t.Contains("missing.png\nNot available on this device", StringComparison.Ordinal))
-                && chipWords.Any(t => t == "report.pdf"), "draws missing-file and document chips before the bubble is loaded");
+            check(chipWords.SequenceEqual(["report.pdf"]) && before.OfType<StackPanel>().SelectMany(p => p.Children.OfType<Grid>()).Single().Children.Count == 1,
+                "draws a missing image's box and a document chip before the bubble is loaded");
             var root = (Panel)window.RootElement;
             root.Children.Add(loose);
             await Until(() => loose.IsLoaded, TimeSpan.FromSeconds(5));

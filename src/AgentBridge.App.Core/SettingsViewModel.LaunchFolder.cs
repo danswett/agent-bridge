@@ -6,7 +6,7 @@ namespace AgentBridge.App.Core;
 public sealed record LaunchFolderConsent(string Host, string Path, string Baseline)
 {
     public string Text => $"Create and approve {Path} as the default Slipgates launch folder (the worktree parent), then open Copilot CLI there with standard permission prompts? "
-        + "Agents can access this folder and its subfolders. Choose Trust and remember this folder yourself on Launch for one-time trust. "
+        + "Agents can access this folder and its subfolders. Choosing Trust and remember this folder yourself on Launch makes Copilot CLI keep trusting it in future sessions; plain Trust lasts only for that session. "
         + "This does not grant device authorization, change permission defaults, or edit CLI trust. Cancel changes nothing.";
 }
 

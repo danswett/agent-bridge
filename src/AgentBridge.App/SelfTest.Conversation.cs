@@ -104,7 +104,7 @@ static partial class SelfTest
     static async Task LaunchYours(MainWindow window, MainViewModel main, LaunchViewModel launch)
     {
         window.ShowPage("launch");
-        await Until(() => launch.ShowForm && launch.Machines.Count == 2, TimeSpan.FromSeconds(10));
+        await Until(() => launch.ShowForm && launch.Machines.Count(c => c.Why is null) == 2, TimeSpan.FromSeconds(10));
         var before = main.AllCards.Count();
         launch.Prompt = YoursPrompt;
         launch.Launch();

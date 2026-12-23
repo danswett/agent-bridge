@@ -10,7 +10,8 @@ import Testing
 private typealias Codec = DurableMessageClaimBytes
 private typealias Edit = (inout [[UInt8]], inout [[UInt8]], inout [[UInt8]]) -> Void
 
-private func fixture() throws -> [String: Any] {
+/// The shared fixture and claim parser, also replayed by DurableMessageClaimProofTests.swift.
+func fixture() throws -> [String: Any] {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let data = try Data(contentsOf: root.appendingPathComponent("docs/protocol/vectors/durable-message-claim.json"))
     return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
@@ -21,7 +22,7 @@ private func vector(_ name: String) throws -> [String: Any] {
     return try #require(vectors.first { $0["name"] as? String == name })
 }
 
-private func claim(_ json: Any?) throws -> Codec.Claim {
+func claim(_ json: Any?) throws -> DurableMessageClaimBytes.Claim {
     let c = try #require(json as? [String: Any])
     let b = try #require(c["binding"] as? [String: Any])
     let p = try #require(c["principal"] as? [String: Any])
