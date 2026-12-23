@@ -309,6 +309,8 @@ public sealed class DelegatesViewModel : Observable
     string? liveTurn;
     // The gap whose lines are the live exchange's, as last drawn.
     string? liveGap;
+    // How the last SyncEvents filled a gap after a given message, for a gap made since.
+    Action<DelegateLines, string>? fillGap;
     bool start;
 
     public ObservableCollection<DelegateEvent> Events => live.Events;
@@ -577,8 +579,9 @@ public sealed class DelegatesViewModel : Observable
         if (timed.Count == 0)
         {
             liveGap = null;
+            fillGap = (g, _) => g.Sync([], now, _ => false, _ => false);
             live.Sync(mine, now, _ => true, _ => true);
-            foreach (var g in gaps.Values) { g.Sync([], now, _ => false, _ => false); }
+            foreach (var g in gaps.Values) { fillGap(g, ""); }
             Earlier.Sync([], now, _ => false, _ => false);
             return;
         }
@@ -603,8 +606,9 @@ public sealed class DelegatesViewModel : Observable
         }
         liveGap = liveId;
         void Fill(DelegateLines g, string? id) => g.Sync(mine, now, a => where[a].Start == id, a => where[a].Report == id);
+        fillGap = (g, id) => { if (id == liveId) { g.Sync([], now, _ => false, _ => false); } else { Fill(g, id); } };
         Fill(live, liveId);
-        foreach (var (id, g) in gaps) { if (id == liveId) { g.Sync([], now, _ => false, _ => false); } else { Fill(g, id); } }
+        foreach (var (id, g) in gaps) { fillGap(g, id); }
         Fill(Earlier, null);
     }
 
@@ -626,7 +630,10 @@ public sealed class DelegatesViewModel : Observable
         if (!gaps.TryGetValue(turnId, out var g))
         {
             gaps[turnId] = g = new DelegateLines(turnId: turnId);
-            SyncEvents(session.Subagents ?? [], ctx.Time.GetUtcNow());
+            // Only the new gap is filled, by the last pass's placing: each row asks for its gap as
+            // it is drawn, and a whole pass each time cost G²/2 on the UI thread (#9575).
+            if (fillGap is { } fill) { fill(g, turnId); }
+            else { SyncEvents(session.Subagents ?? [], ctx.Time.GetUtcNow()); }
         }
         return g;
     }
