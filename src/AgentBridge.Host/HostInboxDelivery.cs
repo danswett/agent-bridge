@@ -169,9 +169,7 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         try
         {
             if (inbox.OrCreate() is not { } store) { return new(AnswerOutcome.Busy, Unavailable); }
-            if (store.SentOutcome(key) is not ({ Verb: Verb.CancelTurn, ExpectedTurnId: not null, Destination: { RuntimeEpoch: not null } to }, var first, var receipt)
-                || !string.Equals(to.LogicalSessionId, session, StringComparison.OrdinalIgnoreCase) || first != origin) { return null; }
-            return InboxReplies.CancelOutcome(receipt);
+            return InboxReplies.Replay(store, key, session, origin);
         }
         catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
         {
