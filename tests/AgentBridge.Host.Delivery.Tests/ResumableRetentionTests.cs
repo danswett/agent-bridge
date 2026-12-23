@@ -367,7 +367,27 @@ public sealed class ResumableRetentionTests : IDisposable
             Assert.False(Archived(old));
         }
         Assert.Equal(new RetentionResult(3, 1, 2, 0), service.RetainResumable());
-        Assert.False(File.Exists(Path.Combine(home, "agent-bridge-holds", old + ".hold")));
+        // #8678 review: kept after the move, so a sharer that opened it as the move let go is still seen by the next move (flock on Unix).
+        Assert.True(File.Exists(Path.Combine(home, "agent-bridge-holds", old + ".hold")));
+    }
+
+    // #8678 review: a resumer gives up at its deadline, never a whole retry step past it.
+    [Fact]
+    public async Task A_resumer_waiting_out_a_move_gives_up_at_its_deadline()
+    {
+        var id = Guid.NewGuid().ToString("D");
+        using var moving = ResumableHold.Alone(home, id);
+        var waiting = ResumableHold.ShareAsync(home, id, within: TimeSpan.FromMilliseconds(120), time: time);
+        await Task.Delay(400);
+        Assert.False(waiting.IsCompleted);
+        foreach (var step in new[] { 50, 50, 19 })
+        {
+            time.Advance(TimeSpan.FromMilliseconds(step));
+            await Task.Delay(100);
+            Assert.False(waiting.IsCompleted);
+        }
+        time.Advance(TimeSpan.FromMilliseconds(1));
+        Assert.Null(await waiting.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
     [Fact]

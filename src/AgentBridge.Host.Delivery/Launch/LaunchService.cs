@@ -449,11 +449,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             lock (service.pendingGate)
             {
                 if (service.LaunchHolds(seen.Id)) { return false; }
+                // #8678 review: held until the resume list is forgotten, so no one is offered the moved session under a hold.
                 using (var alone = ResumableHold.Alone(service.options.CopilotHome, seen.Id))
                 {
                     if (alone is null || !inner.Archive(seen)) { return false; }
+                    service.resumable.Forget();
                 }
-                service.resumable.Forget();
                 return true;
             }
         }
