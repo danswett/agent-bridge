@@ -197,6 +197,9 @@ public sealed class LaunchServiceOptions
     // Test-only: runs when a pass ends, however it ends.
     internal Action? PassEnded { get; init; }
 
+    // Test-only: runs once a budgeted headless admission has its check, true where it waits on one already running (#9596 review).
+    internal Action<bool>? AdmissionChosen { get; init; }
+
     // Test-only: observes the follower and its decision before LaunchAsync's continuation.
     internal Action<Task, Task<LaunchResult>>? FollowingStarted { get; init; }
 
@@ -831,15 +834,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (!budget.CanBeCanceled) { return headless.Admits() is null; }
         if (budget.IsCancellationRequested) { return false; }
         Task<string?> probe;
+        bool reused;
         lock (admittingGate)
         {
-            if (admitting is not { IsCompleted: false })
+            reused = admitting is { IsCompleted: false };
+            if (!reused)
             {
                 admitting = Task.Run(headless.Admits, CancellationToken.None);
                 _ = admitting.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             }
-            probe = admitting;
+            probe = admitting!;
         }
+        options.AdmissionChosen?.Invoke(reused);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, budget);
         try { return await probe.WaitAsync(stop.Token) is null; }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested) { return false; }
