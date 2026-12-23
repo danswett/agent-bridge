@@ -211,7 +211,13 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
         return new JsonObject { ["tools"] = tools };
     }
 
-    static JsonObject Failure(string text) => new() { ["isError"] = true, ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }) };
+    // #8966: exit_code is the CLI verb's code for the same outcome (DoorOutcomes), when the tool has a row.
+    static JsonObject Failure(string text, int? exitCode = null)
+    {
+        var failure = new JsonObject { ["isError"] = true, ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text }) };
+        if (exitCode is { } code) { failure["structuredContent"] = new JsonObject { ["exit_code"] = code }; }
+        return failure;
+    }
 
     static McpToolException Unrecorded() => new("read_inbox could not record the page before showing it; it was not shown or committed.", McpFailure.Unavailable);
 
@@ -224,17 +230,20 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
 
     async Task<JsonObject> CallAsync(JsonObject? parameters, CancellationToken ct)
     {
+        var name = parameters?["name"] is JsonValue n && n.TryGetValue<string>(out var s) ? s : "";
+        var (validated, sent) = (false, false);
         try
         {
-            var name = parameters?["name"] is JsonValue n && n.TryGetValue<string>(out var s) ? s : "";
             var args = parameters?.ContainsKey("arguments") == true ? parameters["arguments"] : new JsonObject();
             var tool = Tools.FirstOrDefault(t => t.Name == name);
             if (tool.Name is null) { throw new McpToolException($"Unknown tool {name}."); }
             var a = Validate(name, args);
+            validated = true;
             // Resolved before connecting: opening the connection already sends hello and registers the inbox reader (#6862 N8c).
             var role = name == "launch_agent_session" ? Role(a) : null;
             if (await Connect() is not { } conn) { throw new McpToolException($"{Product.Name} is not running on this machine.", McpFailure.Unavailable); }
             if (!Allowed(conn, tool)) { throw new McpToolException($"{name} is not available on this connection.", McpFailure.Refused); }
+            sent = true;
             if (name == "read_inbox")
             {
                 var session = McpInbox.SessionOf(conn.Principal)!;
@@ -278,7 +287,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             };
             return new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = value.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) }), ["structuredContent"] = value };
         }
-        catch (Exception e) when (e is not OperationCanceledException) { return Failure(e.Message); }
+        catch (Exception e) when (e is not OperationCanceledException) { return Failure(e.Message, DoorOutcomes.Code(name, DoorOutcomes.Of(e, validated, sent))); }
     }
 
     // #8969: the catalog as CLI fleet roles --json shows it, without the briefs (a person's prompt text, up to the launch prompt limit each).
