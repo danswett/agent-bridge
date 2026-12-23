@@ -43,6 +43,7 @@ import { UPDATING } from './hold.js';
 import { HistoryStore } from '../history-store.js';
 import { RowMenu } from './row-menu.js';
 import { phoneMedia } from '../phone-viewport.js';
+import { rosterCard } from '../fleet-card.js';
 import { INBOX } from '../inbox.js';
 import { glyph } from './glyph.js';
 import { whileVisible } from './ticker.js';
@@ -1200,6 +1201,8 @@ export class SessionsPage {
   drawMachines() {
     const { hosts, connection, $ } = this;
     const presence = connection.presence;
+    // A card's Running rows and Health come from the roster only (#7658): no session store or load feed.
+    const cards = new Map((connection.registry?.snapshot() ?? []).map((e) => [e.id, rosterCard(e)]));
     // A machine picked on the Machines page shows its sessions.
     const n = renderMachines($('machine-list'), {
       presence, me: this.me, current: hosts.selection,
@@ -1213,10 +1216,9 @@ export class SessionsPage {
       },
       status: (id) => this.status(id),
       facts: this.facts,
-      sessions: (id) => {
-        const stale = hosts.staleOf(id);
-        return stale && !stale.grace ? [] : hosts.link(id)?.store.list() ?? [];
-      },
+      sessions: (id) => cards.get(id)?.sessions ?? [],
+      health: (id) => cards.get(id)?.health ?? null,
+      roster: (id) => { const c = cards.get(id); return c ? { complete: c.complete, total: c.total } : null; },
       known: connection.known ?? null,
       forget: this.forget,
       updates: this.updates,
