@@ -213,6 +213,22 @@ public sealed partial class LaunchFlowTests
         finally { held.Release.Set(); }
     }
 
+    // #9584 review: a resume by id lists only its own session, so its title is the bounded label the list gives, not the raw summary.
+    [Fact]
+    public async Task A_resume_by_ids_refusal_names_the_session_by_its_bounded_title()
+    {
+        const string Long = "44444444-4444-4444-8444-444444444444";
+        Resumable(Long, app, new string('x', 2000), DateTimeOffset.UtcNow.AddHours(-4));
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        var (service, _, _) = await BudgetedAsync(hold: false);
+        var refused = await service.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "claude", Resume = Long, Prompt = "carry on", Permissions = "ask" }, "test").WaitAsync(Patience);
+
+        Assert.Equal(LaunchOutcome.Refused, refused.Outcome);
+        var title = refused.Reason!.Split('\'')[1];
+        Assert.Equal(LaunchProtocol.MaxLabel, title.Length);
+        Assert.EndsWith("...", title);
+    }
+
     // #8484 review: sessions left out at the budget and ones whose ownership could not be read are counted apart, and the log names both.
     [Fact]
     public async Task A_budget_omission_and_an_unreadable_ownership_store_are_both_reported()

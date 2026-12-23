@@ -1871,7 +1871,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     : $"No resumable session '{Limits.KeepStart(resumeId, 64)}' on this machine; it is not on its resume list");
             }
             launcher = Launchers.Find(r.Agent ?? resume.Launcher);
-            var title = o.Resumable.FirstOrDefault(x => x.Id == resume.Id)?.Title ?? resume.Summary;
+            // #9584 review: a resume by id lists only its own session, unlabelled, so the title is the list's bounded label, never the raw summary.
+            var title = o.Resumable.FirstOrDefault(x => x.Id == resume.Id)?.Title ?? Title(resume, prefixed: false);
             if (launcher is null || !resolved.Executables.ContainsKey(launcher.Id))
             {
                 return (null, $"{launcher?.Label ?? r.Agent} is not installed here, so that session can't be resumed");
