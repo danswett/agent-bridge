@@ -98,7 +98,8 @@ One train runs at a time, in the merge step (`merge-step-v1`, environment `merge
    and tests (the `app-pack` and `app` jobs of the `main_green` list); `app-gate` does, with the plan's selection and
    the Arm64 waiver, so neither alone is green. The result is bound to the run, not to "the latest check": a re-run
    keeps the earlier attempt's gates in view until the new attempt makes its own, so while any run of the tip is
-   unfinished the verdict is pending, a gate counts only when it belongs to one of those runs, and the runs are read
+   unfinished the verdict is pending, every run must have made both gates itself (a run that finished with no jobs is
+   red whatever an older run's gates say), and the runs are read
    again after the gates (a run or attempt that changed in between is pending). Before each
    merge it reads main's head and requires its tree to equal the candidate's tree at the step before. That is the
    base fence auto-arm lacks today ("no base-sha fence exists", auto-arm.yml). A member whose head moved, or a main
