@@ -371,7 +371,7 @@ public sealed class PublishPendingCommandTests
     public void The_release_guard_reads_the_same_workflow_changes_as_the_train()
     {
         var ci = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"));
-        Assert.Contains($"--jq '{PublishPendingCommand.WorkflowChanges}'", ci, StringComparison.Ordinal);
+        Assert.Contains($"--jq '.status + \" \" + ({PublishPendingCommand.WorkflowChanges})'", ci, StringComparison.Ordinal);
     }
     // The permanent win-arm64 waiver (#2454): Dec 15, one app-installer (win-arm64) failure in the daily ring held the train 20 hours.
     [Fact]
