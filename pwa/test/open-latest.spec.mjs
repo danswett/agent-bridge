@@ -227,3 +227,54 @@ test('webkit: reasoning opened before placement, then a streamed response back a
   await below(page, id);
   await expect.poll(() => gap(pane)).toBeLessThan(4);
 });
+
+test('webkit: reasoning opened and closed with no scroll back at the bottom keeps what comes after it in sight (#9697)', async ({ page, browserName }) => {
+  test.skip(browserName !== 'webkit', 'Only WebKit re-pins a placed view on redraw.');
+  const id = await reasoningSession(page);
+  const v = await open(page, id);
+  const pane = v.locator('.stream-scroll');
+  await expect.poll(() => gap(pane)).toBeLessThan(4);
+  await motionsDone(page);
+  const top = await pane.evaluate((el) => el.scrollTop);
+  await pane.evaluate((el) => { el.querySelector('details.reasoning').open = true; });
+  await expect(pane).toContainText('Hide reasoning');
+  await motionsDone(page);
+  await pane.evaluate((el) => { el.querySelector('details.reasoning').open = false; });
+  await expect(pane).toContainText('Show reasoning');
+  await motionsDone(page);
+  expect(await pane.evaluate((el) => el.scrollTop)).toBe(top);
+  await below(page, id);
+  await expect.poll(() => gap(pane)).toBeLessThan(4);
+});
+
+test('webkit: stored reasoning opened near the bottom stays put through a machine refresh (#9697)', async ({ page, browserName }) => {
+  test.skip(browserName !== 'webkit', 'Only WebKit re-pins a placed view on redraw.');
+  const id = await reasoningSession(page);
+  const v = await open(page, id);
+  const pane = v.locator('.stream-scroll');
+  await expect.poll(() => gap(pane)).toBeLessThan(4);
+  await motionsDone(page);
+  // A stored disclosure as history-view.js draws one, just above the live turn.
+  await pane.evaluate((el) => {
+    const d = document.createElement('details');
+    d.className = 'history-reasoning';
+    d.innerHTML = '<summary>Show reasoning</summary><p class="plain" style="height:1200px">Stored thought.</p>';
+    el.querySelector('.stream').prepend(d);
+    el.scrollTop = el.scrollHeight;
+  });
+  await expect.poll(() => gap(pane)).toBeLessThan(4);
+  await motionsDone(page);
+  await pane.evaluate((el) => { el.querySelector('details.history-reasoning').open = true; });
+  await expect(pane.locator('details.history-reasoning')).toHaveAttribute('open', '');
+  await motionsDone(page);
+  const held = await pane.evaluate((el) => el.scrollTop);
+  await page.evaluate(() => {
+    const d = window.agentBridgeDemo;
+    const link = d.hosts.link('demo');
+    link.machine = { ...link.machine, name: 'Workstation' };
+    d.page.refresh();
+  });
+  await expect(v).toContainText('Workstation');
+  await motionsDone(page);
+  expect(await pane.evaluate((el) => el.scrollTop)).toBe(held);
+});

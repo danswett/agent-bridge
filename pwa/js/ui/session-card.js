@@ -694,9 +694,6 @@ export class SessionCard {
     e.reasoningText = h('p', { class: 'plain' });
     e.reasoning = h('details', { class: 'reasoning', hidden: true }, h('summary', null, 'Show reasoning'), e.reasoningText);
     e.reasoning.addEventListener('toggle', () => {
-      // Reading a disclosure spends any pending initial-history placement, and moves the view off the pin (#9697).
-      this.#placed = true;
-      this.#bottomed = false;
       e.reasoning.querySelector('summary').textContent = e.reasoning.open ? 'Hide reasoning' : 'Show reasoning';
     });
     e.truncated = h('p', { class: 'note truncated', hidden: true }, 'Earlier text not shown: the response was longer than the machine sends.');
@@ -1664,7 +1661,18 @@ export class SessionCard {
       // A placed view that comes back to the bottom may be pinned there again (#9697).
       if (this.#placed && this.#follow.reading) { this.#bottomed = true; }
       if (performance.now() - gestureAt < 1000) { this.#nearTop(); }
-    }, { passive: true });
+    }, { passive: true });    // Any reasoning disclosure, live or stored, spends a pending initial placement. Opening one moves the
+    // view off the pin; closing one can return it to the bottom with no scroll event (WebKit) (#9697).
+    sc.addEventListener('toggle', (ev) => {
+      if (!ev.target.matches?.('details.reasoning, details.history-reasoning')) { return; }
+      this.#placed = true;
+      this.#bottomed = false;
+      if (!ev.target.open) {
+        this.#follow.read();
+        this.#bottomed = this.#follow.reading;
+      }
+    }, true);
+
     this.#unwatch = this.historyStore.watch(this.hostId, this.#s.id, (_snapshot, change) => {
       if (change.kind === 'newest') { this.#historyPage++; }
       this.#drawTurns();
