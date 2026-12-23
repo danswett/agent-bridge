@@ -255,6 +255,30 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Equal(!accepted, flags.MessagingOn);
     }
 
+    // #8568 item 4: the person's own terminal (no desktop-shell parent, which PersonInvocation would need) may clear; nothing else may.
+    [Theory]
+    [InlineData("hostCli", true)]
+    [InlineData("agent", false)]
+    [InlineData("app", false)]
+    [InlineData("credential", false)]
+    [InlineData("remote", false)]
+    public async Task Clear_ended_is_only_for_the_uncredentialed_host_cli(string reason, bool accepted)
+    {
+        var ancestry = new ProcessAncestry([new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!)], true);
+        var credentials = new AgentCredentials(profile, "machine");
+        var cleared = 0;
+        var kind = reason == "agent" ? CallerKind.Agent : reason == "app" ? CallerKind.App : CallerKind.HostCli;
+        var handler = LocalApi.Handler(service, control, new FixedCallerGuard(new Caller(kind, "fixture")), credentials: credentials,
+            clearEnded: _ => { cleared++; return new object(); });
+        await using var local = PriorityChannel(ancestry);
+        if (reason == "credential") { credentials.Accept(local, credentials.Check(credentials.Mint("fixture", "launch", int.MaxValue, Fixture.T0, AgentProtocol.ScopeRead), ancestry).Accepted!); }
+        IProtocolChannel channel = reason == "remote" ? new OtherPriorityChannel() : local;
+        var body = JsonSerializer.SerializeToElement(new { });
+        if (!accepted) { Assert.StartsWith("refused:", (await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, HostInbox.ClearEndedOp, body))).Message); }
+        else { await handler(channel, HostInbox.ClearEndedOp, body); }
+        Assert.Equal(accepted ? 1 : 0, cleared);
+    }
+
     [DesktopPriorityFact]
     public async Task Priority_mutations_admit_the_uncredentialed_persons_desktop_cli()
     {
@@ -414,6 +438,31 @@ public sealed class LocalApiTests : IAsyncLifetime
 
         Assert.Equal(AnswerOutcome.Refused, result.Outcome);
         Assert.Equal("this host does not take answers; answer at the machine", result.Reason);
+    }
+
+    // Eng R5 ruling 1: an answer from a local caller the host could not trace to a person goes under a sender that says so, which a
+    // headless session's permission prompt refuses (AnswerService.InboxApprovalRefusal); the app's and the host's own command line's do not.
+    [Theory]
+    [InlineData(CallerKind.App, false)]
+    [InlineData(CallerKind.HostCli, false)]
+    [InlineData(CallerKind.Other, true)]
+    public async Task A_local_answer_from_an_untraced_caller_goes_under_a_sender_that_says_so(CallerKind kind, bool untraced)
+    {
+        Fixture.Append(events, AnswerAuditStub.Ask);
+        await source.RefreshAsync();
+        var answers = new AnswerAuditStub(source);
+        var endpoint = LocalEndpoint.For(Path.Combine(profile, "untraced"));
+        Directory.CreateDirectory(Path.Combine(profile, "untraced"));
+        await using var server = LocalServer.Start(endpoint, LocalApi.Handler(
+            new SessionService(source, new MachineInfo("host-id", "Host", "windows", "0.1.0"), answers: answers),
+            control, new FixedCallerGuard(new Caller(kind, "a caller"))));
+        await using var channel = await LocalClient.ConnectAsync(endpoint, Patience);
+
+        await channel.CallAsync<AnswerResult>(Ops.SessionAnswer, new { id = Id, question = "q1", request = Guid.NewGuid().ToString(), text = "yes" });
+
+        var sender = Assert.Single(answers.Senders);
+        Assert.False(string.IsNullOrEmpty(sender));
+        Assert.Equal(untraced, sender!.StartsWith("untraced:", StringComparison.Ordinal));
     }
 
     [Fact]
