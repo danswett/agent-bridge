@@ -196,8 +196,11 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         if (IndexOpen is { } open)
         {
             await open(device, input.Request.ToString("D"), subject.Session, ct);
-            // The open waited: the kill switch is checked again before the envelope goes.
+            // The open waited: the kill switch, the account and the caller are checked again before the envelope goes.
             if (!On()) { return Refuse("kill-switch"); }
+            if (link.Account != account || link.Self != source) { return Refuse("policy"); }
+            try { FleetGrantLaunch.Subject(credentials, account, source, caller, FleetGrantLaunch.Ungranted(input)); }
+            catch (FleetLaunchDenied) { return Refuse("policy"); }
         }
 
         // From here a request may have reached the peer: any failure, a cancel, or a kill while waiting is unconfirmed, never a resend with a fresh nonce.

@@ -11,6 +11,8 @@ public sealed record LaunchStatus(string Request, string Outcome,
     public string? Principal { get; init; }
     public string? Profile { get; init; }
     public IReadOnlyList<string>? McpProfiles { get; init; }
+    // The account the fact was first recorded under (#9570); host-only, never projected onto the wire.
+    public string? Account { get; init; }
 }
 public sealed class LaunchStatusLedger
 {
@@ -20,6 +22,8 @@ public sealed class LaunchStatusLedger
     readonly Action<string> log;
     readonly Lock gate = new();
     List<LaunchStatus> rows = [];
+    // The signed-in account a new fact is recorded under (#9570).
+    public Func<string?>? Account { get; set; }
     public LaunchStatusLedger(string? folder, Action<string> log)
     {
         this.folder = folder;
@@ -57,6 +61,7 @@ public sealed class LaunchStatusLedger
         && r.Permissions is (null or LaunchProtocol.Ask or LaunchProtocol.AllowAll) && r.Time != default
         && (r.SourceRequest is null || Guid.TryParseExact(r.SourceRequest, "D", out _))
         && (r.Principal is null || r.Principal is { Length: > 0 and <= 256 })
+        && (r.Account is null || r.Account is { Length: > 0 and <= 256 } && !r.Account.Any(char.IsControl))
         && (r.Profile is null || System.Text.Encoding.UTF8.GetByteCount(r.Profile) <= LaunchProtocol.MaxName && !r.Profile.Any(char.IsControl))
         && (r.McpProfiles is null || r.McpProfiles.Count > 0 && r.McpProfiles[0] == "fleet-base" && LaunchProtocol.CheckMcpProfiles(r.McpProfiles.Skip(1).ToArray()) is null)
         && (r.Session is null || (wire ? r.Session.Length == 16 && r.Session.All(char.IsAsciiHexDigitLower) : Guid.TryParseExact(r.Session, "D", out _)))
@@ -82,7 +87,9 @@ public sealed class LaunchStatusLedger
             var prior = retained.FirstOrDefault(r => r.Principal == status.Principal
                 && (r.Request == status.Request || r.SourceRequest == status.Request || r.Request == status.SourceRequest));
             if (status.SourceRequest is null && prior?.SourceRequest is not null) { status = status with { Request = prior.Request, SourceRequest = prior.SourceRequest }; }
-            status = status with { Session = status.Session ?? prior?.Session, Permissions = status.Permissions ?? prior?.Permissions, Profile = status.Profile ?? prior?.Profile, McpProfiles = status.McpProfiles ?? prior?.McpProfiles };
+            status = status with { Session = status.Session ?? prior?.Session, Permissions = status.Permissions ?? prior?.Permissions, Profile = status.Profile ?? prior?.Profile, McpProfiles = status.McpProfiles ?? prior?.McpProfiles,
+                // A fact stays with the account it was first recorded under (#9570), even one recorded with none.
+                Account = prior is null ? Account?.Invoke() is { Length: > 0 and <= 256 } a && !a.Any(char.IsControl) ? a : null : prior.Account };
             if (prior?.Outcome is ("started" or "failed") && status.Outcome is ("starting" or "unconfirmed"))
             { status = status with { Outcome = prior.Outcome, Session = prior.Session, Permissions = prior.Permissions, Profile = prior.Profile, McpProfiles = prior.McpProfiles }; }
             var next = retained.Where(r => r.Principal != status.Principal || r.Request != status.Request && r.Request != status.SourceRequest)
