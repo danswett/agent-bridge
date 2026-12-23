@@ -56,6 +56,15 @@ One exception (#6215): a queued owner reply (the app's typed lane path) that the
 `owner` mail when the mailbox covers its session, and after a restart it is judged on the owner reply queue's own fence,
 never a Lite grant. Where the mailbox does not cover the session it is refused at offer (`tooLargeToVerify`, naming about
 how many characters fit now), so the person sees the refusal instead of a queued reply that is refused at handoff.
+The host files its own notice for one session through `SystemNotices.Notify(session, key, text)`: `system` class, normal
+priority, mailbox only and never typed. Its UUID is the journal's keyed derivation of the session and key (no agent can
+predict and take it first), so a repeat is `Known`, not filed twice.
+It is `Ended` only when the session has no process, and otherwise `Unavailable` with a code that writes no journal
+record, so a later try may still file it. The codes: `invalidNotice` (bad session, key or text), `sessionResolutionIncomplete`,
+`incarnationUnknown`, `signedOut`, `uncertain` (a write failed partway; a retry answers `Known` if it filed), `laneStopped`,
+`laneUnavailable`, `noAuthority` (this lane has no restart fence to file under), `deliveryHeld`, `requestReused` (the key
+was filed with other words), `notMailbox`, `journalUncertain`, `mailbox-damaged`, `authorityChanged`, the mailbox's own
+admission codes (`storeFull`, `lowDisk`, ...), and `mailboxUnavailable` (the mailbox neither took nor typed it, with no code).
 Not messages, and unchanged: words a person types at the machine (`console`), answers to an
 agent's question, approvals and trust prompts. Ingress limits do not change: the Lite path stays
 at 4096 characters per message. The mailbox removes only the composer-size bound at delivery.
@@ -122,7 +131,9 @@ Parking follows the pending ring itself: any pending
 ring whose Enter this process never confirmed (refused, a composer call that threw, or one recovered
 after a restart) is parked the same way, and so is a submitted ring still unsighted 10 s after its
 last key (the composer's word is not proof). Parking is computed whenever pending state is read, and
-the lane pump looks once more when that 10 s window closes, since no event marks it. Typed work waiting behind it shows that reason, and a
+the lane pump looks once more when that 10 s window closes, since no event marks it. Inside that window a change of
+the session also reads the ring's transcript, keyless and without a console read, so a prompt the agent took at once
+settles before the window can park it (Chief S54: a ring recorded in 2 s had parked the lane until a later look). Typed work waiting behind it shows that reason, and a
 queued mail receipt says the doorbell is parked. A retired parked ring's state never attaches to its
 replacement. A journal write that fails while the ring is
 checked (for example a revoked message's drop) latches the shared gate's journal uncertainty.

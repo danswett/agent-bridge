@@ -429,6 +429,10 @@ public sealed record Session
     // Host-only, never sent here: when activity.turn's record was written, the fleet roster's turn.startedAt (#5728). Null with no turn id.
     [JsonIgnore]
     public DateTimeOffset? TurnStartedAt { get; init; }
+    // Host-only, never sent here: the newest record of the session's own work (a prompt, a reply, a tool result), the fleet roster's
+    // lastActivityAt (#5728). AnsweredAt is its lastProgressAt.
+    [JsonIgnore]
+    public DateTimeOffset? LastActivityAt { get; init; }
     // Host-only, never sent here: the title a person gave the session (Copilot's workspace.yaml name with user_named: true,
     // Claude's custom title), never one made from the conversation. The fleet roster publishes it as the session's name when
     // no fleet name is set (owner P0, Dec 13 19:05).
@@ -698,6 +702,10 @@ public sealed record Question
     [Strict(Strictness.Security)]
     public IReadOnlyList<Field> Fields { get; init; } = [];
     public required DateTimeOffset AskedAt { get; init; }
+    // Set by the host when the line that asked it carried no time, so AskedAt is only when the host
+    // read it: a healed answer ledger then takes the question as asked by its floor. Never sent.
+    [JsonIgnore]
+    public bool AskedAtGuessed { get; init; }
     // Set when the host had to cut the message or drop the fields to fit the size budget;
     // a client then says to answer at the machine instead.
     [Strict(Strictness.Security)]

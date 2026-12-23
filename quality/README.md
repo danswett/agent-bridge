@@ -904,6 +904,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Lite lanes, replies, submit guard) unless it also changes a test under
      `tests/AgentBridge.Host.Tests/TypedDelivery/` or its description says `no outcome change`.
      An incomplete file list fails closed. Those files are also in `sensitive_paths` and CODEOWNERS.
+   - **Design line (owner order, Dec 17):** `design_line` in [`merge-rule.yml`](merge-rule.yml)
+     fails a fully read pull request created at or after `enforced_from` (Dec 18, 2026, 00:00 PT)
+     unless its description has a `Design:` line naming the governing doc (a `docs/design/` or
+     `docs/protocol/` path or blob URL), an issue (`#123` or its URL), or `no change, <reason>`.
+     A named doc must be at the head (a typo fails) and changed in the diff, unless the line also says
+     `no change, <reason>`, as in `Design: docs/design/x.md - no change, <reason>`. Older pull
+     requests aren't judged, so the open backlog isn't blocked; editing the description re-judges.
    - `merge-rule` is a commit status that main's copy of `.github/workflows/merge-rule.yml` posts
      on each open pull request's head, from `agent-bridge-quality merge-rule` (`MergeRule.cs`) and
      the rules in [`merge-rule.yml`](merge-rule.yml): main green, that is its newest completed
@@ -1464,6 +1471,14 @@ a next-free-worker queue (four hosted processes, the existing share cap self-hos
 must leave complete, correctly attributed TRX and coverage; project coverage merges into the shard's report. Explicit empty shards record no work.
 An empty ring/shard intersection is accepted only with complete zero-result TRX; missing or malformed evidence fails. Exception cleanup kills an owned worker's
 whole process tree; a forced termination of the parent cannot run that cleanup. Each child publishes its summary on completion with synchronized appends, preserving completed retry ledgers if another worker times out. Worker output reaches the job log as it is written, so a job timeout cannot hide a failure line from main's rerun. Native `ProductTestShardsTests` cover execution and refusal parity; the legacy source/offline checks remain for a separate deletion cut. `ProductShardGateCommandTests` cover the unchanged completeness gate and exact Arm64 waiver.
+**Guard classes first.** The reflection guards `QuarantineTests` (App.Tests) and `InjectorArchitectureTests` (Host.Tests) used to fail 15 to 25 minutes into a
+long shard. `product`'s step "Guard classes first, where this shard runs them" calls `product-test-shards` with the main step's plan and filter plus
+`--first-classes QuarantineTests,InjectorArchitectureTests`, right after the build. Membership is the plan's: for each selected project the plan runs in this shard,
+it reads the built assembly's test names from metadata (as `shard-verify` does) and keeps the tests the plan routes here (`RunningShards`) whose class has one of
+those simple names; no shard number is written down, and a shard holding neither is a no-op. Each holding project runs `(filter)&(plan's filter)&(FullyQualifiedName~Class.)`
+once, never retried (they are guards), with TRX and coverage in `TestResults/first-classes`, its own directory (each project's TRX must be its assembly's), which the main
+run merges into the shard's coverage and stage-ci-diagnostics publishes with the rest, so `shard-plan` still sees those classes. Its `test-filter` output, TEST_FILTER
+`&FullyQualifiedName!~Class.` for each class found (at most 2,000 characters), is the main step's TEST_FILTER, so they don't run twice.
 **The typed-delivery contract is required and never retried (#4791).** A failed `TypedDeliveryContractTests` or
 `TypedDeliveryContractGuardTests` case keeps the job red with no retry, and main's known-flake rerun leaves it red
 even when a flake issue names it. A failed or timed-out job whose log is unreadable, or holds a contract failure line
@@ -2093,8 +2108,8 @@ request is otherwise reviewed.
 
 - **What fails over is the reviewer's model quota.** Review sessions run under the
   `dswett_microsoft` (EMU) Copilot entitlement. GitHub refuses that account any write on this
-  repository, so receipts post only through `independent_review.posters` (`danswett`, and the
-  receipts App below), and the EMU account is not on that list.
+  repository, so receipts post only through `independent_review.posters` (`danswett`, the
+  receipts App and the reviewer App below), and the EMU account is not on that list.
 - **A quota stall** is any of: a reviewer session returning a quota, rate-limit, billing, 429 or
   401 error; no receipt on a ready head 20 minutes after it was asked for. An optional Copilot
   review that hasn't completed within 20 minutes is dropped from the wait, never waited for.
@@ -2131,6 +2146,9 @@ and since 2026-11-21 (owner decision, option A) it is also the identity reviewer
 each reader posts its own receipt comment (naming its model family) and sets its own
 `independent-review` or `independent-review-2` status on the exact head, through the approved
 per-command route. Quality spot-checks them and alone gates, arms and merges.
+Since 2026-12-19 (pipeline update, owner option B) the reviewer GitHub App `slipgates-reviewers`
+is a poster too: reviewer readers post their receipt comments and statuses through it once it holds
+Commit statuses (write), and danswett stays the fallback.
 To roll back, revoke the App's key or suspend it in GitHub settings; nothing else depends on it.
 
 The native publisher is `dotnet run --project tools/AgentBridge.Quality --
@@ -2206,6 +2224,13 @@ A native GitHub stack lands by its top only (owner, Dec 17, 2026: "by top only, 
 - **Cost.** One stacks read before and one after, and for each layer one light and one full read plus a compare, per
   judgement of a top; a layer read at a head is not read again in the same run. A scoped run about a pull request into `main`
   makes one stacks read, to learn whether it is a stack's lowest layer.
+- **A sweep that never drains.** While stack tops are judged a sweep makes at most 3 passes. One still not drained then (a
+  re-read that keeps failing, with no problem to stop on) ends incomplete: a warning in the log and the summary, no
+  checkpoint, a non-zero exit, as a sweep with a problem ends; the next event or the cron sweeps again. With the rule off a
+  sweep repeats while main keeps changing under it, as before. With the rule on, heavy traffic on main can therefore end a
+  sweep (`--all`; a scoped run keeps its own bound) after three passes with exit 1 and no checkpoint, where it used to keep
+  going until main was quiet: a delay until the next sweep, not a freeze. The re-read before a post reads only that head's
+  pull requests.
 - **One head's lock.** A run started with `--head-lock` (`MERGE_RULE_HEAD_LOCK`) posts only on the head it locked: an event
   about a layer then leaves the top to the sweep.
 - **Not yet.** `pull_request_target` still starts runs only for pull requests into `main` (it runs the base branch's copy of
