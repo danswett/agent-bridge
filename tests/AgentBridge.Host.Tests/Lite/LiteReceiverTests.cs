@@ -223,6 +223,38 @@ public class LiteReceiverTests
         finally { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
     }
 
+    sealed class Crash : ILiteDeliver
+    {
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => throw new IOException("host died before lane admission");
+    }
+
+    // #6812: the claim is durable but the replay memory is not, so the identical request retried after a restart is the same
+    // operation: it reconciles and is admitted once. Other text under that id is a different operation and stays refused.
+    [Theory]
+    [InlineData("hello", null)]
+    [InlineData("other", "replyMarkerUsed")]
+    public async Task The_same_reply_retried_after_a_restart_before_lane_admission_reconciles_instead_of_being_refused(string retried, string? code)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "ab-replyto-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            Guid marker;
+            using (var markers = new ReplyMarkers(root, () => Account))
+            {
+                marker = markers.Expect(AskerCredential, Peer, Answerer);
+                using var r = new Rig(custom: new Crash(), claimReply: (reply, correlation, replay) => markers.Claim(correlation, reply, _ => AskerProcess, replay));
+                Refused(await r.Send(ReplyTo(r.Request(session: Answerer, targetSession: HaContract.NodeId(Asker)), marker)), "deliveryFailed");
+            }
+            using var restarted = new ReplyMarkers(root, () => Account);
+            using var again = new Rig(claimReply: (reply, correlation, replay) => restarted.Claim(correlation, reply, _ => AskerProcess, replay));
+            var ack = await again.Send(ReplyTo(again.Request(text: retried, session: Answerer, targetSession: HaContract.NodeId(Asker)), marker));
+            Assert.Equal((code is null ? "delivered" : "refused", code), (ack.Status, ack.Code));
+            Assert.Equal(code is null ? 1 : 0, again.Deliver.Calls);
+            if (code is null) { Assert.Equal(marker, ack.ReplyTo); }
+        }
+        finally { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
+    }
+
     [Fact]
     public async Task A_failed_claim_write_refuses_delivery_and_does_not_consume_the_marker()
     {
