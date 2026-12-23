@@ -159,7 +159,9 @@ A signed record with metadata signs `sig` over its base (no session `metadata`,
 `machineMetadata` or `msig`) and `msig` over the whole record under
 `agent-bridge fleet registry metadata v1`; readers list the groups they take whole
 in `hello.registry.metadata`, and the relay serves any other reader the base
-(`rosterMetadataProjectionV1`, [roster.md](roster.md)).
+(`rosterMetadataProjectionV1`, [roster.md](roster.md)). Hosts take every group and
+keep metadata only when `sig` (over the base) and `msig` (over the whole) both verify
+under the publisher's roster key.
 Legacy `rosterSessionRole`, `rosterEvidence`, `rosterSessionId` stay independent;
 `rosterDisplayRole` retains the coexistence rule above.
 Readers must explicitly negotiate the same version/group projection before
@@ -191,15 +193,16 @@ fresh signatures on every run; no private key or host data is persisted.
 The page bound repeats a full signed record inside the machine summary in addition
 to enriched projected rows, with maximum-width paging counters/cursor. It is a
 conservative one-machine sizing envelope, not an admitted future list DTO.
+Record bounds reserve maximum-width `sig` and `msig` (#8996).
 
 | Vector | Rows | Signed record bound | Registry frame bound | Conservative page bound |
 |---|---:|---:|---:|---:|
-| Representative, all groups | 32 | 37,289 | 37,589 | 80,836 |
-| Supported representative density | 13 | 15,572 | 15,872 | 33,583 |
-| One beyond supported density | 14 | 16,715 | 17,015 | 36,070 |
+| Representative, all groups | 32 | 37,395 | 37,695 | 80,942 |
+| Supported representative density | 13 | 15,678 | 15,978 | 33,689 |
+| One beyond supported density | 14 | 16,821 | 17,121 | 36,176 |
 | Legacy maximum names, no new fields | 64 | 12,283 | 12,583 | 37,718 |
-| Legacy plus maximum display role/ID | 64 | 23,099 | 23,399 | 59,350 |
-| Maximum new budgets, all groups | 1 | 1,975 | 2,275 | 3,927 |
+| Legacy plus maximum display role/ID | 64 | 23,205 | 23,505 | 59,456 |
+| Maximum new budgets, all groups | 1 | 2,081 | 2,381 | 4,033 |
 
 Supported density is **13 representative enriched rows**, not 32 or 64. Each uses
 955 new session bytes and 462 new machine bytes; the worst new-budget row fills

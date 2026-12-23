@@ -132,14 +132,15 @@ public sealed partial class FleetPublisherTests
         Assert.All(sent, r => Assert.Equal(3, r.GetProperty("sessions").GetArrayLength()));
     }
     // The serving connection declares shard pages, so a relay streams this host other hosts' shard sets rather than refusing
-    // its reads with update-needed; whether this host publishes shards stays the separate relaySupportsShards flag.
+    // its reads with update-needed; whether this host publishes shards stays the separate relaySupportsShards flag. It takes every
+    // metadata group (#8996), so a projecting relay serves it records whole and it verifies their msig itself.
     [Fact]
     public void Production_host_connection_reads_shard_pages()
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
         var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs"));
-        Assert.Contains("\"host\", current.Token, streamRegistry: true, registryShards: true);", program);
+        Assert.Contains("\"host\", current.Token, streamRegistry: true, registryShards: true,\n                registryMetadata: RosterMetadataSignature.Groups);", program.ReplaceLineEndings("\n"));
     }
 
     // A relay that holds a connection's shard revision refuses its legacy records as stale until it reconnects, so a host that

@@ -82,7 +82,7 @@ public static class FleetRecordSigning
     }
 
     // Schema, roster authority, freshness and replay ordering belong to the reader.
-    public static bool Verify(JsonElement record, byte[] hostSign) => VerifyMember(record, "sig", hostSign, SignedBytes);
+    public static bool Verify(JsonElement record, byte[] hostSign) => VerifyMember(record, "sig", hostSign, BaseBytes);
 
     static bool VerifyMember(JsonElement record, string member, byte[] hostSign, Func<JsonElement, byte[]> signed)
     {

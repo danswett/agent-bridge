@@ -30,7 +30,7 @@ large machine deny all fleet lookups, including matches on other machines.
 The Dec 2 negotiated cap raise (96 KiB records, 128 KiB registry frames) carries
 up to 64 fully enriched rows in one record; above that, legacy page sets (#6394,
 above) will carry the rest once enabled. The v2 sketch below remains deferred.
-The R1 full-enrichment vector needs 73,417 signed bytes reserved at 64 rows, so
+The R1 full-enrichment vector needs 73,523 signed bytes reserved at 64 rows, so
 all 64 rows fit under the negotiated record cap.
 Use capability-negotiated `rosterPages`, with independently signed v2 records:
 `machine`, `epoch`, `seq`, `at`, `page`, `pages`, `sessions` and existing

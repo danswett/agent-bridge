@@ -528,7 +528,10 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   at most 16 unique strings drawn from the group names above; unknown names are ignored and anything
   malformed counts as none. The relay (`rosterMetadataProjectionV1`) serves a record whole, on reads, the
   stream and companions, only to a reader that listed every group it carries; any other reader gets its
-  base. No host advertises yet (#8996 N3).
+  base. A host lists every group and, holding the publisher's roster key, checks `sig` over the base
+  and keeps metadata only when both `sig` and `msig` hold; failing metadata reads as the base, keeping the row and its
+  health. An assembled page set keeps none, since its `msig` covers page 0 alone. A reader without the
+  key verifies nothing and reads metadata as untrusted.
   `o` holds 1..7 `untrusted` observations, each used by at
   least one group; only `usage` takes a `partial` one. `displayRole` needs a person or
   launcher claim and a known value `{role,roleId?}` (including `manual`, with a canonical
@@ -573,8 +576,8 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   has re-encoded measures each metadata budget on the shortest encoding, never more than the relay measured.
   Negotiated record/frame/session limits are unchanged.
   The signed size test measures even 64 nameless rows with the shortest role
-  and a canonical role ID at 17,787 bytes (96-character signature reserve);
-  maximum names/roles need 23,099. Neither fits the legacy 16 KiB budget.
+  and a canonical role ID at 17,893 bytes (96-character `sig` and `msig` reserves);
+  maximum names/roles need 23,205. Neither fits the legacy 16 KiB budget.
   The negotiated 96 KiB cap does not itself enable metadata publication/projection.
   Optional machine `health` is sent only when this connection's `ready` advertises
   `rosterMachineHealthV1` and sharing is on. `hostVersion` and `updateState` each contain
@@ -716,7 +719,7 @@ hosts keep the 16 KiB budget. Absent or malformed advertising must mean exactly 
 read afresh on every connection. R2 adds `RegistryStreamProtocol.RecordBudget` as the shared
 enrichment-selection seam: full enrichment only at the negotiated budget and role-only
 to older relays, never trimming an enriched list to fit. The R1 representative full-enrichment
-vector needs 73,417 signed bytes for 64 rows at maximum signature width,
+vector needs 73,523 signed bytes for 64 rows at maximum signature width,
 so all 64 rows fit under 96 KiB.
 
 A reader advertises the largest registry frame it takes in its `hello`, as

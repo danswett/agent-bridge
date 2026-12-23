@@ -471,7 +471,7 @@ Stage chunks two entities per batch (2.5 MiB) under a new checkpoint offset; the
 invisible until one publish transaction updates the `S` pointer (offset, chunk count,
 SHA-256) under the fence and deletes the previous checkpoint's chunks (at most 6
 entities). A crash between staging and publish leaves unreferenced chunks to delete
-later, never a partial checkpoint. A typical checkpoint (73,417 bytes for 64 fully
+later, never a partial checkpoint. A typical checkpoint (73,523 bytes for 64 fully
 enriched rows, about 1.15 KiB a row; 500 rows is about 560 KiB) is one chunk. Slice 5b's
 legacy baseline manifest (32 pages of 96 KiB) uses the same stage-then-pointer pattern.
 

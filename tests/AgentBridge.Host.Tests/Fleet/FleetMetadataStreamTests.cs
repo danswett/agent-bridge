@@ -22,8 +22,10 @@ public sealed class FleetMetadataStreamTests
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var q = key.ExportParameters(false).Q;
         byte[] point = [4, .. q.X!, .. q.Y!];
-        JsonElement Sign(JsonObject record) => FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(record),
+        JsonElement Sign(JsonObject record) => FleetRecordSigning.SignWithMetadata(JsonSerializer.SerializeToElement(record),
             bytes => P256.FromRaw(key.SignData(bytes, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation)));
+        // #8996: `sig` covers the base and `msig` the whole record; the groups hold only when both do.
+        bool Holds(JsonObject record) => JsonSerializer.SerializeToElement(record) is var e && FleetRecordSigning.Verify(e, point) && FleetRecordSigning.VerifyMetadata(e, point);
         JsonElement Frame(string type, long revision, JsonElement record, bool part = false) => JsonSerializer.SerializeToElement(part
             ? new { t = type, generation = Generation, revision, machine = "M", part = 1, of = 1, online = true, record }
             : (object)new { t = type, generation = Generation, revision, machine = "M", online = true, record });
@@ -32,10 +34,10 @@ public sealed class FleetMetadataStreamTests
         Assert.True(cache.CompleteBaseline(cache.BeginBaseline(), [Frame("registry", 1, Sign(RegistryMetadataStreamTests.Full(1)), part: true),
             JsonSerializer.SerializeToElement(new { t = "registry", generation = Generation, revision = 1, known = Array.Empty<object>() })]));
         JsonObject Retained() => JsonNode.Parse(cache.Snapshot!.Frames.Single().GetProperty("record").GetRawText())!.AsObject();
-        Assert.True(FleetRecordSigning.Verify(JsonSerializer.SerializeToElement(Retained()), point));
+        Assert.True(Holds(Retained()));
         cache.ApplyChanged(Frame("registry-changed", 2, Sign(RegistryMetadataStreamTests.Full(2))));
         var retained = Retained();
-        Assert.True(FleetRecordSigning.Verify(JsonSerializer.SerializeToElement(retained), point));
+        Assert.True(Holds(retained));
         Assert.NotNull(retained["machineMetadata"]);
 
         Action<JsonObject>[] tampering =
@@ -53,7 +55,7 @@ public sealed class FleetMetadataStreamTests
         {
             var forged = retained.DeepClone().AsObject();
             change(forged);
-            Assert.False(FleetRecordSigning.Verify(JsonSerializer.SerializeToElement(forged), point));
+            Assert.False(Holds(forged));
         }
     }
 

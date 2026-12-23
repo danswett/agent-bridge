@@ -18,6 +18,7 @@ using AgentBridge.Host.Delivery.Windows;
 using AgentBridge.Host.SignIn;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Roster;
 using AgentBridge.Transport;
 
 // agent-bridge-host: the Bridge Host. A console front for the read-only core, and the
@@ -1610,7 +1611,9 @@ async Task<int> ServeAsync(HostHandover handover)
             control.SetRelay(RelayState.Connecting, reconnects > 0 ? $"reconnecting (attempt {reconnects})" : null);
             attempt.Restart();
             // Roster cut 6 (#6121): this host assembles shard pages (RelayFleetRoster.Shards), so it says so; publishing stays a separate flag.
-            await using var relay = await RelayClient.ConnectAsync(relayUri, account.Token, identity.Key, name, "host", current.Token, streamRegistry: true, registryShards: true);
+            // #8996: it takes every metadata group, since it verifies msig itself; a relay that does not project ignores the member.
+            await using var relay = await RelayClient.ConnectAsync(relayUri, account.Token, identity.Key, name, "host", current.Token, streamRegistry: true, registryShards: true,
+                registryMetadata: RosterMetadataSignature.Groups);
             diagnosticsJournal.Record(JournalEvents.RelayConnected(attempt.Elapsed, HostVersion()));
             var remote = hostMeter.Counted(trustedPeers.Handler(service, agentAudit));
             var hub = new ChannelHub(relay, identity.Key, name, "host", trustedPeers.Allows)
