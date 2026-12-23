@@ -38,9 +38,16 @@ public sealed class AgentPolicyTests
     [InlineData("""{ "version": 1 }""", true)]
     [InlineData("""{ "agents": { "restrictions": "off" } }""", true)]
     [InlineData("""{ "agents": { "restrictions": "on" } }""", false)]
-    [InlineData("""{ "agents": { "restrictions": "maybe" } }""", false)]
-    [InlineData("""{ "agents": { "credentialDays": 0 } }""", false)]
-    public void Restrictions_default_off_and_any_agents_problem_keeps_them_on(string json, bool off)
+    // #6840: a typo never turns the Phase-2 gates back on. A bad restrictions value reads as the Phase-1 default and is said;
+    // an unknown key or a value read the narrower way leaves them off; an unreadable policy read first is the Phase-1 default too.
+    [InlineData("""{ "agents": { "restrictions": "maybe" } }""", true)]
+    [InlineData("""{ "agents": { "credentialDays": 0 } }""", true)]
+    [InlineData("""{ "agents": { "futureKey": 1 } }""", true)]
+    [InlineData("""{ "agents": { "restrictions": "on", "futureKey": 1 } }""", false)]
+    [InlineData("""{ "agents": { "enabled": "yes" } }""", true)]
+    [InlineData("""{ "agents": 1 }""", true)]
+    [InlineData("""{ "agents": """, true)]
+    public void Restrictions_default_off_and_only_on_turns_them_on(string json, bool off)
     {
         var folder = Directory.CreateTempSubdirectory().FullName;
         try
@@ -48,8 +55,40 @@ public sealed class AgentPolicyTests
             File.WriteAllText(Path.Combine(folder, HostSettings.FileName), json);
             Assert.Equal(off, HostSettings.RestrictionsOff(folder));
             Assert.Equal(off, HostSettings.CurrentAgentMessaging(folder).RestrictionsOff);
+            Assert.Equal(off, HostSettings.LaunchRestrictionsOff(folder));
         }
         finally { Directory.Delete(folder, true); }
+    }
+
+    // #6840 done-when 2: a parse problem keeps the last valid setting and never flips to restricted; the kill switches fail closed on their own.
+    [Theory]
+    [InlineData("off", true)]
+    [InlineData("on", false)]
+    public void An_unreadable_policy_keeps_the_last_valid_restrictions(string last, bool off)
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var path = Path.Combine(folder, HostSettings.FileName);
+            File.WriteAllText(path, $$"""{ "agents": { "restrictions": "{{last}}" } }""");
+            Assert.Equal(off, HostSettings.RestrictionsOff(folder));
+            foreach (var broken in new[] { """{ "agents": """, """{ "agents": 1 }""", """{ "agents": { "enabled": "yes" } }""" })
+            {
+                File.WriteAllText(path, broken);
+                Assert.Equal(off, HostSettings.RestrictionsOff(folder));
+                Assert.Equal(off, HostSettings.LaunchRestrictionsOff(folder));
+                Assert.Equal(off, HostSettings.CurrentAgentMessaging(folder).RestrictionsOff);
+            }
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    [Fact]
+    public void A_bad_restrictions_value_is_said_by_its_key()
+    {
+        var s = Parse("""{ "agents": { "restrictions": "maybe" } }""");
+        Assert.False(s.Agents.Restrictions);
+        Assert.Contains("agents.restrictions is not one of off, on, so it is off", s.AgentsProblems);
     }
 
     [Fact]
