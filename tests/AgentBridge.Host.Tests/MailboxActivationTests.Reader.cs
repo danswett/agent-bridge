@@ -188,6 +188,55 @@ public sealed partial class MailboxActivationTests
         Assert.False(reader.Authorized(owned));
     }
 
+    // #7699: the host asks a waiting MCP server to register once more, at most once for each incarnation it can now bind to.
+    [WindowsFact("mailbox reader composition uses Windows process attribution")]
+    public async Task A_pipe_refused_before_the_mailbox_opens_is_signalled_once_to_register_again()
+    {
+        var wire = new EventWire();
+        await using var pipe = InboxReaderRegistrationTests.Pipe(new([new PeerProcess(42, Started, "node.exe")], true), wire);
+        await ReaderComposition(async (mailbox, inbox) =>
+        {
+            Assert.True(SpinWait.SpinUntil(() => wire.Events(InboxReadOps.Register) == 1, TimeSpan.FromSeconds(5)));
+            source.Change();
+            RegisterReader(inbox, pipe);
+            Assert.Equal(MessageRoute.Mailbox, ReaderRoute(mailbox));
+            source.Change();
+            await Task.Delay(200);
+            Assert.Equal(1, wire.Events(InboxReadOps.Register));
+        }, beforeOpen: inbox => Assert.Equal("unavailable", Assert.IsType<InboxReply>(InboxReadOps.HandleRegister(inbox, pipe,
+            JsonSerializer.SerializeToElement(new { session = S, reader = ProvenReaderGate.Capability, verbs = new[] { "read" } }), S, logs.Add)).Refused));
+    }
+
+    [WindowsFact("mailbox reader composition uses Windows process attribution")]
+    public async Task A_duplicate_register_on_a_live_proof_is_a_no_op_and_a_lost_proof_is_signalled_then_rebound()
+    {
+        var wire = new EventWire();
+        await using var pipe = InboxReaderRegistrationTests.Pipe(new([new PeerProcess(42, Started, "node.exe")], true), wire);
+        InboxReadOps lite = null!;
+        object Register() => InboxReadOps.HandleRegister(lite, pipe,
+            JsonSerializer.SerializeToElement(new { session = S, reader = ProvenReaderGate.Capability, verbs = new[] { "read" } }), S, logs.Add);
+        await ReaderComposition(async (mailbox, inbox) =>
+        {
+            lite = inbox;
+            Assert.Equal("""{"registered":true}""", JsonSerializer.Serialize(Register()));
+            var bound = logs.Count(l => l.StartsWith("inbox reader registered", StringComparison.Ordinal));
+            // An unreadable ancestry would refuse a fresh bind: this acknowledgement proves none was attempted.
+            typeof(LocalChannel).GetProperty(nameof(LocalChannel.Peer))!.SetValue(pipe, new PipePeer(int.MaxValue, "fixture", false, "agent") { Ancestry = ProcessAncestry.Unknown });
+            Assert.Equal("""{"registered":true}""", JsonSerializer.Serialize(Register()));
+            Assert.Equal(bound, logs.Count(l => l.StartsWith("inbox reader registered", StringComparison.Ordinal)));
+            typeof(LocalChannel).GetProperty(nameof(LocalChannel.Peer))!.SetValue(pipe, new PipePeer(int.MaxValue, "fixture", false, "agent") { Ancestry = new([new PeerProcess(42, Started, "node.exe")], true) });
+
+            var process = source.Process;
+            source.Process = null; source.Change();
+            source.Process = process; source.Change();
+            Assert.True(SpinWait.SpinUntil(() => wire.Events(InboxReadOps.Register) == 1, TimeSpan.FromSeconds(5)));
+            Assert.Equal(MessageRoute.Typed, ReaderRoute(mailbox));
+            Assert.Equal("""{"registered":true}""", JsonSerializer.Serialize(Register()));
+            Assert.Equal(bound + 1, logs.Count(l => l.StartsWith("inbox reader registered", StringComparison.Ordinal)));
+            Assert.Equal(MessageRoute.Mailbox, ReaderRoute(mailbox));
+        });
+    }
+
     sealed class WindowsTheoryAttribute : TheoryAttribute
     {
         public WindowsTheoryAttribute(string why)
