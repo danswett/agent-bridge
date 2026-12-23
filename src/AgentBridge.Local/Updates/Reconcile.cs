@@ -17,28 +17,58 @@ public sealed record HostSeen(string Profile, int Pid, long Started, string? Ver
 // Profiles are those whose host is meant to be running: one a person stopped is not listed, and stays stopped.
 // Adoptable is InstallStateFile.Adopt's answer, used only when the record cannot be. Offered is the newest release this
 // machine is offered, null while that is not known (offline is not a reason to do nothing else).
+// Pointer is what active-slot.json names (InstallStateFile.PointerNames), PointerLooked whether it was looked at.
 public sealed record Observed(StateRead Read, InstallState? State, InstallState? Adoptable, IReadOnlyList<FolderSeen> Folders,
-    IReadOnlyList<string> Profiles, IReadOnlyList<HostSeen> Hosts, VersionRef? Offered, DateTimeOffset Now);
+    IReadOnlyList<string> Profiles, IReadOnlyList<HostSeen> Hosts, VersionRef? Offered, DateTimeOffset Now,
+    InstallState? Pointer = null, bool PointerLooked = false);
 
 public abstract record Step
 {
     // Write this record where none can be read.
     public sealed record RebuildState(InstallState State) : Step;
-    // Make the version's folder exist and verify (download, unpack, or unpack again). Never touches a host.
-    public sealed record Prepare(VersionRef Version) : Step;
+    // Make the version's folder exist and verify (download, unpack, or unpack again). Never touches a host. Pointer, when
+    // set, is a pointer repair to try alongside, best effort: a download never waits on it, nor it on a download.
+    public sealed record Prepare(VersionRef Version, MovePointer? Pointer = null) : Step;
     // HostSwitcher's sequence for one profile: Old (if any) leaves, a host from To must prove itself.
     public sealed record Switch(string Profile, VersionRef To, HostSeen? Old) : Step;
     // In the record only: current becomes previous's version, and what was current stays named as pending.
     public sealed record ReturnToPrevious(string Why) : Step;
     // Start a host with no trial, when the version is the only one there is to run.
     public sealed record StartHost(string Profile, VersionRef Version) : Step;
+    // Make active-slot.json name exactly the record's current and previous, through a writer that keeps the pointer's
+    // generation rule. In one direction only: the pointer follows the record.
+    public sealed record MovePointer(VersionRef Current, VersionRef? Previous) : Step;
     // Everything seen is as it should be, or the one thing that is not is said, with when it changes by itself.
     public sealed record Nothing(string Why, DateTimeOffset? LookAgainAt = null) : Step;
 }
 
 public static class Reconcile
 {
+    // The root launchers already on machines, and the host's look for its own app (SlotLayout.ActiveEntry), read only
+    // active-slot.json. Left where it was, it names the record's previous after one switch and a folder the record no
+    // longer names after two, and a damaged record would be rebuilt from it a release back. So a pointer that does not
+    // name the record's current is moved, once nothing else is to be done: it is never what a host that is down or a
+    // switch waits behind, and a pointer that cannot be written holds nothing else up. Previous is compared too: a
+    // publication missed and a second switch made would otherwise leave the pointer's way back on a release the
+    // record no longer names. While offline a newer offer stays a Prepare that cannot finish, so the repair rides with it.
     public static Step Next(Observed seen)
+    {
+        var step = Plan(seen);
+        if (seen is not { Read: StateRead.Ok, State: { } state, PointerLooked: true }
+            || seen.Pointer is { } pointer && SameFolder(pointer.Current.Folder, state.Current.Folder)
+                && (pointer.Previous is null ? state.Previous is null : SameFolder(pointer.Previous.Folder, state.Previous?.Folder)))
+        { return step; }
+        var move = new Step.MovePointer(state.Current, state.Previous);
+        return step switch
+        {
+            Step.Nothing => move,
+            // Never onto a current that is itself being repaired: its folder does not verify yet.
+            Step.Prepare prepare when !SameFolder(prepare.Version.Folder, state.Current.Folder) => prepare with { Pointer = move },
+            _ => step,
+        };
+    }
+
+    static Step Plan(Observed seen)
     {
         if (seen.Read != StateRead.Ok || seen.State is not { } state)
         {
