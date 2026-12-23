@@ -276,7 +276,7 @@ public sealed class PublishPendingCommandTests
         // Main's line: Head, then Sha (the latest release, v0.1.19).
         public string Releases = Release("v0.1.19", minutes: 5 * 60), Dispatches = "", Main = Head, R0 = Ring(Head), Full = PublishPendingCommandTests.Full(Head),
             Daily = Whole(9, "success"), Rings = "", Tagged = Sha, Plan = """{"name":"plan","conclusion":"success"}""", DailyJobs = "", Compare = "ahead", Trains = "",
-            Commits = Commit(Head, Sha) + "\n" + Commit(Sha, Older, 6), Workflows = "";
+            Commits = Commit(Head, Sha) + "\n" + Commit(Sha, Older, 6), Workflows = "", Fresh = "-";
         public List<string[]> Calls = [];
         public string Check(string train = "true")
         {
@@ -288,7 +288,7 @@ public sealed class PublishPendingCommandTests
         {
             Calls.Add(args.ToArray());
             var path = args[1] == "-X" ? args[3] : args[1];
-            return (0, args[^1] == PublishPendingCommand.WorkflowChanges ? Workflows :
+            return (0, args[^1] == PublishPendingCommand.WorkflowChanges ? (path.StartsWith($"repos/o/r/compare/{Fresh}...", StringComparison.Ordinal) ? "" : Workflows) :
                 path.StartsWith("repos/o/r/releases?", StringComparison.Ordinal) ? Releases :
                 path.Contains("event=workflow_dispatch&status=completed", StringComparison.Ordinal) ? Rings :
                 path.Contains("event=workflow_dispatch", StringComparison.Ordinal) ? Dispatches :
@@ -361,6 +361,15 @@ public sealed class PublishPendingCommandTests
         var skewed = new Train { Commits = Line(), R0 = rings, Full = full, Workflows = ".github/workflows/ci.yml" };
         skewed.Waits($"the train waits: main's workflows changed after {Older} (.github/workflows/ci.yml), and a train runs main's workflow on its commit (#9490); it waits for a green commit after them");
         Assert.Contains(skewed.Calls, c => c.SequenceEqual(["api", $"repos/o/r/compare/{Older}...{Head}", "--jq", PublishPendingCommand.WorkflowChanges]));
+        // Q22 on #9546: a newer FAST-green commit after the change (its FULL cancelled) gets the #9170 FULL instead of the train waiting forever.
+        var recover = new Train { Commits = Line(), R0 = Ring(Middle) + "\n" + rings, Full = Full(Head) + "\n" + Full(Middle, "cancelled") + "\n" + Full(Older),
+            Workflows = ".github/workflows/ci.yml", Fresh = Middle };
+        Assert.Equal($"the train waits: main's workflows changed after {Older} (.github/workflows/ci.yml), and a train runs main's workflow on its commit (#9490); it waits for a green commit after them; started FULL (R1) for {Middle} on train/{Middle}", recover.Check());
+        Assert.Equal(["api", "-X", "POST", "repos/o/r/actions/workflows/full.yml/dispatches", "-f", $"ref=train/{Middle}"], recover.Calls[^1]);
+        Assert.DoesNotContain(recover.Calls, c => c.Contains("inputs[release]=train"));
+        // That commit behind the change too: nothing to recover, it waits.
+        new Train { Commits = Line(), R0 = Ring(Middle) + "\n" + rings, Full = Full(Head) + "\n" + Full(Middle, "cancelled") + "\n" + Full(Older), Workflows = ".github/workflows/ci.yml" }
+            .Waits($"the train waits: main's workflows changed after {Older} (.github/workflows/ci.yml), and a train runs main's workflow on its commit (#9490); it waits for a green commit after them");
         var atHead = new Train { Workflows = ".github/workflows/ci.yml" };
         Assert.StartsWith($"dispatched the release train for {Head}", atHead.Check());
         Assert.DoesNotContain(atHead.Calls, c => c[^1] == PublishPendingCommand.WorkflowChanges);
