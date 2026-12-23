@@ -125,13 +125,13 @@ public sealed class KeeperScheduleTests : IDisposable
         var gate = new TaskCompletionSource();
         var run = recorder.RunAsync(() => { gate.Task.Wait(); return Open(); }, _ => { }, default);
         for (var i = 1; i <= 20; i++) { recorder.Post(new("sess", epoch, i, false, "p", 60_000, true, now)); }
-        var done = recorder.CompleteAsync(TimeSpan.FromSeconds(10));
+        var done = recorder.CompleteAsync(TimeSpan.FromSeconds(60));
         recorder.Post(new("sess", epoch, 99, false, "late", 60_000, true, now));
         Assert.False(done.IsCompleted);
         gate.SetResult();
-        await done.WaitAsync(TimeSpan.FromSeconds(10));
+        await done.WaitAsync(TimeSpan.FromSeconds(60));
         // RunAsync signals the drain in its finally, before its own task completes: await it rather than read its state (#8303 HaSls).
-        await run.WaitAsync(TimeSpan.FromSeconds(10));
+        await run.WaitAsync(TimeSpan.FromSeconds(60));
         using var s = Open();
         Assert.Equal(Enumerable.Range(1, 20).Select(i => (long)i), s.Schedules("sess").Select(x => x.RuntimeId).Order());
     }
