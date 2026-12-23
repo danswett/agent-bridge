@@ -891,6 +891,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     [InlineData("pat", """{"permissions":{"remoteApproval":"yes"}}""")]
     [InlineData("pat", """{"launch":false}""")]
     [InlineData("cli", """{"launch":{"copilotAuth":"token"}}""")]
+    [InlineData("cli", """{"launch":{"copilotAuth":null}}""")]
     [InlineData("auto", """{"launch":{"resumeCount":"x"}}""")]
     public async Task An_invalid_copilot_account_choice_or_config_is_refused_without_writing(string auth, string config)
     {
