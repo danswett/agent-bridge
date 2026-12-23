@@ -74,7 +74,7 @@ static partial class CiCluster
     static void Write(string what, Action write, TextWriter output)
     {
         try { write(); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         { output.WriteLine($"::warning::ci-cluster: couldn't write {what} ({CiClusterTrx.Plain(e.Message)})."); }
     }
 

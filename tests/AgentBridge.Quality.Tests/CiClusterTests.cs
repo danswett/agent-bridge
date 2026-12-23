@@ -27,12 +27,14 @@ public sealed class CiClusterTests
     [Fact]
     public void A_summary_that_cannot_be_written_still_leaves_the_json()
     {
-        var f = new CiClusterFixture { SummaryFails = true };
-        f.Prs(f.Failed(1, ["T.X"]), f.Failed(2, ["T.X"]));
-        var output = f.Run();
-        Assert.Contains("::warning::ci-cluster: couldn't write the summary (", output, StringComparison.Ordinal);
-        using var json = JsonDocument.Parse(f.Json);
-        Assert.Equal("T.X", json.RootElement.GetProperty("clusters")[0].GetProperty("test").GetString());
+        foreach (var f in new[] { new CiClusterFixture { SummaryFails = true }, new CiClusterFixture { SummaryInvalid = true } })
+        {
+            f.Prs(f.Failed(1, ["T.X"]), f.Failed(2, ["T.X"]));
+            var output = f.Run();
+            Assert.Contains("::warning::ci-cluster: couldn't write the summary (", output, StringComparison.Ordinal);
+            using var json = JsonDocument.Parse(f.Json);
+            Assert.Equal("T.X", json.RootElement.GetProperty("clusters")[0].GetProperty("test").GetString());
+        }
     }
 
     [Fact]
