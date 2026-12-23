@@ -158,7 +158,8 @@ no producer publishes them until reader negotiation and relay-side omission land
 A signed record with metadata signs `sig` over its base (no session `metadata`,
 `machineMetadata` or `msig`) and `msig` over the whole record under
 `agent-bridge fleet registry metadata v1`; readers list the groups they take whole
-in `hello.registry.metadata` ([roster.md](roster.md)).
+in `hello.registry.metadata`, and the relay serves any other reader the base
+(`rosterMetadataProjectionV1`, [roster.md](roster.md)).
 Legacy `rosterSessionRole`, `rosterEvidence`, `rosterSessionId` stay independent;
 `rosterDisplayRole` retains the coexistence rule above.
 Readers must explicitly negotiate the same version/group projection before

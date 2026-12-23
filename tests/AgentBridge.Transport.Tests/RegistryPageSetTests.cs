@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Protocol;
 using AgentBridge.Relay;
+using AgentBridge.Roster;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -261,7 +262,7 @@ public sealed class RegistryPageSetTests
     {
         var fit = typeof(RelayHub).GetMethod("FitRead", BindingFlags.Static | BindingFlags.NonPublic)!;
         List<byte[]> Read(List<Dictionary<string, object?>> parts, Dictionary<string, string> legacy) =>
-            Assert.IsType<List<byte[]>>(fit.Invoke(null, [parts, legacy, ("generation", 1L), RosterFields.MaxFrameBytes, 64, false]));
+            Assert.IsType<List<byte[]>>(fit.Invoke(null, [parts, legacy, ("generation", 1L), RosterFields.MaxFrameBytes, 64, false, new HashSet<string> { "name" }]));
         static string Of(byte[] frame) => JsonDocument.Parse(frame).RootElement.GetProperty("machine").GetString()!;
         var companion = Companion(1).GetRawText();
         List<Dictionary<string, object?>> Set(string machine, int pages, int bytes) => [.. Enumerable.Range(0, pages).Select(p =>
@@ -272,6 +273,11 @@ public sealed class RegistryPageSetTests
         Assert.Equal(151, frames.Count);
         Assert.Single(frames, f => Of(f) == "m1");
         Assert.Equal(companion, JsonDocument.Parse(frames.Single(f => Of(f) == "m1")).RootElement.GetProperty("record").GetRawText());
+        // #8996: a companion carrying a group the reader did not advertise degrades to its signed base.
+        var full = RegistryMetadataProjectionTests.Signed("m1", 1).ToJsonString();
+        frames = Read([.. Set("m2", 150, 10), .. Set("m1", 150, 10)], new() { ["m1"] = full, ["m2"] = full });
+        Assert.Equal(RosterMetadataSignature.Base(JsonDocument.Parse(full).RootElement).GetRawText(),
+            JsonDocument.Parse(frames.Single(f => Of(f) == "m1")).RootElement.GetProperty("record").GetRawText());
 
         // Bytes: 3 x 30 pages of 95,000 bytes pass 8 MiB; degrading one machine fits, and a machine without a companion keeps its set.
         frames = Read([.. Set("c", 30, 95_000), .. Set("b", 30, 95_000), .. Set("a", 30, 95_000)], new() { ["b"] = companion, ["c"] = companion });

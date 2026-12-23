@@ -93,7 +93,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     // Container Apps) while new devices land on the new one, and neither half sees the other.
     public Task CloseAllAsync() => Task.WhenAll(accounts.Values.SelectMany(a => a.Values).Select(c => c.CloseAsync(CloseCodes.Restarting, "restarting")));
 
-    sealed class Connection(WebSocket ws, Account account, string deviceId, string name, string kind, string site, string? start = null, bool releaseHint = false, int registryFrameMax = Wire.MaxFrame, bool registryStaleAware = false, bool registryPagesAware = false, bool registryShardsAware = false)
+    sealed class Connection(WebSocket ws, Account account, string deviceId, string name, string kind, string site, string? start = null, bool releaseHint = false, int registryFrameMax = Wire.MaxFrame, bool registryStaleAware = false, bool registryPagesAware = false, bool registryShardsAware = false, IReadOnlySet<string>? registryMetadata = null)
     {
         public string? Start => start;
         public bool ReleaseHint => releaseHint;
@@ -102,6 +102,9 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
         public bool RegistryStaleAware => registryStaleAware;
         public bool RegistryPagesAware => registryPagesAware;
         public bool RegistryShardsAware => registryShardsAware;
+        // The metadata groups this reader takes whole (#8996); any record carrying another reaches it as its signed base.
+        public IReadOnlySet<string> RegistryMetadata { get; } = registryMetadata ?? new HashSet<string>();
+        public string RegistryMetadataKey => field ??= string.Join(",", RegistryMetadata.Order(StringComparer.Ordinal));
         // Correlates one socket's log lines. Random and meaningless outside this process, so
         // logs carry no account, device or name (design §5.10).
         public string Tag { get; } = Convert.ToHexString(RandomNumberGenerator.GetBytes(4)).ToLowerInvariant();
@@ -292,7 +295,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             capabilities = new[] { LaunchClaims.ReservationCapability, LaneErrors.RelayCapability, FleetSessionId.RelayCapability, SessionEvidence.RelayCapability, SessionRoles.RelayCapability, DisplayRoles.RelayCapability, RegistryStreamProtocol.RelayCapability, FleetLaunchOffers.RelayCapability, FleetLaunchOffers.SeatRolesCapability, MachineHealth.RelayCapability,
                 RegistryStreamProtocol.MetadataCapability, RegistryStreamProtocol.DisplayRoleCapability,
                 RegistryStreamProtocol.NameCapability, RegistryStreamProtocol.LifecycleCapability, RegistryStreamProtocol.LaunchCapability, RegistryStreamProtocol.AssignmentCapability,
-                RegistryStreamProtocol.QueueCapability, RegistryStreamProtocol.UsageCapability, RegistryStreamProtocol.MachineCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, RosterFieldObservedAt.WidenedCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, MachineHealth.HostBuildCapability, MachineHealth.HostStateCapability, MachineHealth.LoadBandCapability, MachineHealth.RosterStatsCapability, RosterScreenProof.RelayCapability, RegistryStreamProtocol.PagesCapability, RegistryStreamProtocol.DualViewCapability, RosterSessionHealth.RelayCapability, RosterDurableError.RelayCapability, RosterWait.RelayCapability, RegistryStreamProtocol.ShardsCapability, RoleSeatIngress.RelayCapability, RoleSeatIngress.CustodyCapability, RelayMessageIngress.RoleSendCapability, RosterExecutionIdentity.RelayCapability, RosterLaneHold.RelayCapability, RosterLastTool.RelayCapability, RosterTurn.RelayCapability, RosterTurnHold.RelayCapability, RosterReplaces.RelayCapability, RosterDoorbell.RelayCapability, LaunchIndexIngress.RelayCapability, RosterStopIntent.RelayCapability, RosterActivityTimes.RelayCapability }
+                RegistryStreamProtocol.QueueCapability, RegistryStreamProtocol.UsageCapability, RegistryStreamProtocol.MachineCapability, RegistryStreamProtocol.MetadataProjectionCapability, LaunchClaims.RelayCapability, RosterFieldObservedAt.RelayCapability, RosterFieldObservedAt.WidenedCapability, MachineHealth.LaneDeliveryCapability, RegistrySessionStates.RelayCapability, RosterModelContext.RelayCapability, MachineHealth.DevBoxKeepAwakeCapability, MachineHealth.HostBuildCapability, MachineHealth.HostStateCapability, MachineHealth.LoadBandCapability, MachineHealth.RosterStatsCapability, RosterScreenProof.RelayCapability, RegistryStreamProtocol.PagesCapability, RegistryStreamProtocol.DualViewCapability, RosterSessionHealth.RelayCapability, RosterDurableError.RelayCapability, RosterWait.RelayCapability, RegistryStreamProtocol.ShardsCapability, RoleSeatIngress.RelayCapability, RoleSeatIngress.CustodyCapability, RelayMessageIngress.RoleSendCapability, RosterExecutionIdentity.RelayCapability, RosterLaneHold.RelayCapability, RosterLastTool.RelayCapability, RosterTurn.RelayCapability, RosterTurnHold.RelayCapability, RosterReplaces.RelayCapability, RosterDoorbell.RelayCapability, LaunchIndexIngress.RelayCapability, RosterStopIntent.RelayCapability, RosterActivityTimes.RelayCapability }
                 .Where(c => c != RegistryStreamProtocol.RelayCapability || conn.RegistryOffered)
                 .Where(c => c is not (RoleSeatIngress.RelayCapability or RoleSeatIngress.CustodyCapability) || seatBackend.Store is not null)
                 .Where(c => c != LaunchIndexIngress.RelayCapability || seatBackend.LaunchScopeKey is not null)
@@ -367,7 +370,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             await RefuseAsync(ws, CloseCodes.ProofFailed, "proof-failed");
             return null;
         }
-        return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello), RosterFields.ReaderHandlesStale(hello), RosterFields.ReaderHandlesPages(hello), RosterFields.ReaderHandlesShards(hello));
+        return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello), RosterFields.ReaderHandlesStale(hello), RosterFields.ReaderHandlesPages(hello), RosterFields.ReaderHandlesShards(hello), RosterFields.ReaderMetadataGroups(hello));
     }
 
     async Task<string> ForwardAsync(Connection conn, ConcurrentDictionary<string, Connection> devices, RelayMessageSocket messageSocket, CancellationToken aborted)
@@ -653,7 +656,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             });
         }
         var terminal = JsonSerializer.SerializeToUtf8Bytes(new { t = "registry", id, known, generation = watermark.Generation, revision = watermark.Revision }, RegistryJson);
-        var frames = conn.RegistryPagesAware ? FitRead(parts, legacy, watermark, conn.RegistryFrameMax, terminal.Length, conn.RegistryShardsAware)
+        var frames = conn.RegistryPagesAware ? FitRead(parts, legacy, watermark, conn.RegistryFrameMax, terminal.Length, conn.RegistryShardsAware, conn.RegistryMetadata)
             : RegistryFrames(parts, watermark, conn.RegistryFrameMax);
         // A reader that cannot take every frame gets one terminal refusal, never a partial or trimmed read.
         // So do page sets for a reader that cannot assemble them (#6394): one machine, one frame.
@@ -670,7 +673,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     // Past it, paged machines are read as their host-signed legacy companion instead of their set, in machine id order, so
     // every machine still reads, truncated, rather than the whole read failing (#6394). Nothing is re-signed or trimmed.
     static List<byte[]>? FitRead(List<Dictionary<string, object?>> parts, IReadOnlyDictionary<string, string> legacy,
-        (string Generation, long Revision) watermark, int frameMax, int terminal, bool shards = false)
+        (string Generation, long Revision) watermark, int frameMax, int terminal, bool shards = false, IReadOnlySet<string>? metadata = null)
     {
         var frames = RegistryFrames(parts, watermark, frameMax, pages: true, shards: shards);
         if (frames is null) { return null; }
@@ -683,7 +686,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             var set = Enumerable.Range(0, parts.Count).Where(i => Equals(parts[i]["machine"], machine)).ToArray();
             if (set.Length < 2) { continue; }
             // The copy keeps this read's part/of widths; fewer frames only shrink them, so the estimate never undercounts.
-            var swap = new Dictionary<string, object?>(parts[set[0]]) { ["record"] = JsonDocument.Parse(legacy[machine]).RootElement };
+            var swap = new Dictionary<string, object?>(parts[set[0]]) { ["record"] = JsonDocument.Parse(RosterMetadataSignature.Project(legacy[machine], metadata ?? new HashSet<string>())).RootElement };
             count -= set.Length - 1;
             bytes += JsonSerializer.SerializeToUtf8Bytes(swap, RegistryJson).Length - set.Sum(i => (long)frames[i].Length);
             swaps[machine] = swap;
@@ -720,16 +723,35 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     // order frames are queued is the order the registry changed; nothing here waits on a socket.
     void NotifyRegistry(string account, object frame, bool paged = false, bool shard = false, object? legacy = null)
     {
-        var bytes = Stream(account).Changed(frame, RegistryJson, legacy, out var legacyBytes);
+        var whole = Stream(account).Changed(frame, RegistryJson, legacy, out var wholeLegacy);
         if (!accounts.TryGetValue(account, out var devices)) { return; }
+        var views = new Dictionary<string, (byte[], byte[]?)>(StringComparer.Ordinal);
         foreach (var c in devices.Values)
         {
             if (!c.RegistrySubscribed || c.RegistryRefused) { continue; }
+            if (!views.TryGetValue(c.RegistryMetadataKey, out var view))
+            {
+                views[c.RegistryMetadataKey] = view = (ProjectFrame(whole, c.RegistryMetadata), wholeLegacy is null ? null : ProjectFrame(wholeLegacy, c.RegistryMetadata));
+            }
+            var (bytes, legacyBytes) = view;
             if (shard ? c.RegistryShardsAware && bytes.Length <= c.RegistryFrameMax
                 : (!paged || c.RegistryPagesAware) && bytes.Length <= c.RegistryFrameMax) { c.EnqueueRegistry(bytes); }
             else if ((shard ? !c.RegistryShardsAware : paged && !c.RegistryPagesAware) && legacyBytes is not null && legacyBytes.Length <= c.RegistryFrameMax) { c.EnqueueRegistry(legacyBytes); }
             else { c.RefuseRegistry(); }
         }
+    }
+
+    // The frame with its record projected for a reader taking `groups`; the same frame when nothing is withheld (#8996).
+    static byte[] ProjectFrame(byte[] frame, IReadOnlySet<string> groups)
+    {
+        using var doc = JsonDocument.Parse(frame);
+        if (!doc.RootElement.TryGetProperty("record", out var record) || record.ValueKind != JsonValueKind.Object) { return frame; }
+        var raw = record.GetRawText();
+        var served = RosterMetadataSignature.Project(raw, groups);
+        if (ReferenceEquals(served, raw)) { return frame; }
+        var fields = doc.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => (object?)p.Value);
+        fields["record"] = JsonSerializer.Deserialize<JsonElement>(served);
+        return JsonSerializer.SerializeToUtf8Bytes(fields, RegistryJson);
     }
 
     // A reader without registry.pages sees each paged machine as its signed legacy companion (dual view, #6394). A set
@@ -740,9 +762,11 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     {
         var account = conn.Account.Id;
         var held = registry.Read(account);
-        return conn.RegistryPagesAware && conn.RegistryShardsAware ? held : [.. held.GroupBy(r => r.Machine).SelectMany(g =>
+        List<(string Machine, string Json, DateTimeOffset LastSeen, bool Fresh)> rows = conn.RegistryPagesAware && conn.RegistryShardsAware ? held : [.. held.GroupBy(r => r.Machine).SelectMany(g =>
             (conn.RegistryPagesAware || g.Count() == 1) && (conn.RegistryShardsAware || !registry.IsShardView(account, g.Key)) ? g.AsEnumerable()
             : [registry.Legacy(account, g.Key) is { } companion ? g.First() with { Json = companion } : g.First() with { Json = """{"truncated":true}""", Fresh = false }])];
+        // Every row a reader is served, a rehydrated one or a companion included, is projected for its metadata groups (#8996).
+        return [.. rows.Select(r => r with { Json = RosterMetadataSignature.Project(r.Json, conn.RegistryMetadata) })];
     }
 
     // An older reader treats a refused baseline read as a failure and reconnects, so a reader is not

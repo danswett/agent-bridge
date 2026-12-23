@@ -17,6 +17,22 @@ public static class RosterMetadataSignature
         p.NameEquals(RosterMachineMetadata.Member) || p.NameEquals("sessions") && p.Value.ValueKind == JsonValueKind.Array
         && p.Value.EnumerateArray().Any(s => s.ValueKind == JsonValueKind.Object && s.EnumerateObject().Any(m => m.NameEquals(SessionMember))));
 
+    // What a reader that advertised `groups` is served: the record whole when it took every group the record carries, else the
+    // base, which `sig` covers. Parsed, never text-matched, so an escaped member name cannot slip past.
+    public static string Project(string json, IReadOnlySet<string> groups)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var record = doc.RootElement;
+        return !Carries(record) || Covered(record, groups) ? json : Base(record).GetRawText();
+    }
+
+    static bool Covered(JsonElement record, IReadOnlySet<string> groups) => record.EnumerateObject().All(p =>
+        p.NameEquals(RosterMachineMetadata.Member) ? groups.Contains(MachineGroup)
+        : !p.NameEquals("sessions") || p.Value.ValueKind != JsonValueKind.Array || p.Value.EnumerateArray().All(s => s.ValueKind != JsonValueKind.Object
+            // A metadata member that is not an object holds no group a reader could have taken.
+            || s.EnumerateObject().Where(m => m.NameEquals(SessionMember)).All(m => m.Value.ValueKind == JsonValueKind.Object
+                && m.Value.EnumerateObject().All(g => g.NameEquals("o") || groups.Contains(g.Name)))));
+
     // Skips members rather than rebuilding objects, so a duplicate name survives for canonicalization to refuse.
     public static JsonElement Base(JsonElement record)
     {

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Protocol;
+using AgentBridge.Roster;
 using Xunit;
 
 namespace AgentBridge.Transport.Tests;
@@ -153,7 +154,8 @@ public sealed class RegistryMetadataStreamTests
             RegistryStreamProtocol.LifecycleCapability, RegistryStreamProtocol.LaunchCapability, RegistryStreamProtocol.AssignmentCapability,
             RegistryStreamProtocol.QueueCapability, RegistryStreamProtocol.UsageCapability, RegistryStreamProtocol.MachineCapability },
             c => Assert.Contains(c, host.Relay.Capabilities));
-        await using var watcher = await relay.ConnectAsync(token, "watcher", "app");
+        // A reader advertising every group takes the record whole (#8996); one that does not gets its base.
+        await using var watcher = await relay.ConnectAsync(token, "watcher", "app", registryMetadata: [.. RosterMetadataSignature.Groups]);
         watcher.Relay.StartRegistryStream();
         await Wait.UntilAsync(() => watcher.Relay.RegistrySnapshot is not null, "baseline before the put");
         foreach (var record in new[] { Full(1), Bare(2) })

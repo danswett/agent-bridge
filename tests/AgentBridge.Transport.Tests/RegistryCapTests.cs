@@ -213,6 +213,47 @@ public sealed class RegistryCapTests
         Assert.False(reader.Client.Completion.IsCompleted);
     }
 
+    // #8996 N2: a companion carrying metadata reaches a reader that advertised no groups as its signed base, read and streamed.
+    [Fact]
+    public async Task A_legacy_reader_gets_a_metadata_companion_as_its_signed_base()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        await using var host = await relay.ConnectAsync(token, "publisher", "host");
+        JsonObject Companion(int seq)
+        {
+            var record = RegistryMetadataProjectionTests.Signed(host.Id, seq);
+            record["sessions"] = new JsonArray(record["sessions"]![0]!.DeepClone());
+            record["epoch"] = "0123456789abcdef";
+            record["at"] = "2026-12-01T20:00:00Z";
+            record["truncated"] = true;
+            record["total"] = 3;
+            return record;
+        }
+        JsonElement Page(int seq, int page) => JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["v"] = 1, ["machine"] = host.Id, ["epoch"] = "0123456789abcdef", ["seq"] = seq, ["at"] = "2026-12-01T20:00:00Z", ["truncated"] = false,
+            ["page"] = page, ["pages"] = 2, ["sessions"] = new[] { new { id = $"{page + 5}123456789abcdef", node = $"agent_bridge_{page + 5}123456789abcdef", state = "idle", since = "2026-12-01T20:00:00Z" } },
+        });
+        async Task Publish(int seq)
+        {
+            await host.Relay.RegistryPutAsync(Page(seq, 0));
+            await host.Relay.RegistryPutAsync(JsonSerializer.SerializeToElement(Companion(seq)));
+            await host.Relay.RegistryPutAsync(Page(seq, 1));
+        }
+        await Publish(1);
+        await using var reader = await LegacyReader.ConnectAsync(relay, token);
+        RegistryMetadataProjectionTests.Base(Companion(1), Assert.Single(await reader.Client.RegistryGetAsync()).GetProperty("record"));
+        reader.Client.StartRegistryStream();
+        await Wait.UntilAsync(() => reader.Client.RegistrySnapshot is not null, "legacy baseline");
+        await Publish(2);
+        await Wait.UntilAsync(() => reader.Client.RegistrySnapshot?.Frames.SingleOrDefault(f => f.GetProperty("machine").GetString() == host.Id)
+            is { ValueKind: JsonValueKind.Object } f && f.TryGetProperty("record", out var rec) && rec.ValueKind == JsonValueKind.Object && rec.GetProperty("seq").GetInt32() == 2, "companion streamed");
+        RegistryMetadataProjectionTests.Base(Companion(2), reader.Client.RegistrySnapshot!.Frames.Single().GetProperty("record"));
+        Assert.Null(reader.Client.RegistryStreamError);
+        Assert.False(reader.Client.Completion.IsCompleted);
+    }
+
     static JsonElement SmallRecord(string machine, int seq = 1) => JsonSerializer.SerializeToElement(
         new { v = 1, machine, epoch = "0123456789abcdef", seq, at = "2026-12-02T20:00:00Z", truncated = false, sessions = Array.Empty<object>() });
 
