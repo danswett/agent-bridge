@@ -1486,6 +1486,18 @@ public sealed class CopilotAcpAdapterTests
         Assert.False(clock.Armed(CopilotAcpAdapter.IdleSettleAfter));
     }
 
+    // #8442 review (H1w_S): a schedule event for our session is runtime activity like any other top-level event, so it clears turn-silent.
+    [Fact]
+    public async Task A_schedule_event_during_a_silent_turn_clears_its_silence()
+    {
+        await Silenced();
+        await Quiet(CopilotAcpAdapter.SilentAfter);
+        Assert.Equal("turn-silent", Silent());
+        Runtime("session.schedule_created", """{"id":1,"intervalMs":3600000,"prompt":"report","recurring":true}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "fault:turn-silent", "turn-heard"], await Events(5));
+        Assert.Null(Silent());
+    }
+
     // #8288 row 1 (N1b): the runtime's schedules are raised for the ledger, during our own turn as well, and never another session's or a subagent's.
     [Fact]
     public async Task The_runtimes_schedules_and_their_fires_are_raised_for_the_ledger()
