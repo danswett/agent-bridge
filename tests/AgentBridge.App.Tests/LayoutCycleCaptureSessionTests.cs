@@ -35,12 +35,17 @@ public sealed class LayoutCycleCaptureSessionTests
         public readonly Reader Reader;
         public readonly LayoutCycleCaptureSession Session;
 
-        public Rig(bool readerStops = true, int flushBudget = 8, int capacity = 4000, bool resetDone = true)
+        public Rig(bool readerStops = true, int flushBudget = 8, int capacity = 4000, bool resetDone = true, bool firstWriteThrows = false)
         {
             Trace = new(Pid, capacity);
             if (resetDone) { ResetDone.TrySetResult(); }
             Reader = new Reader(readerStops);
-            Session = new LayoutCycleCaptureSession(Trace, Reader, lines => { lock (Writes) { Writes.Add(lines); } },
+            var throws = firstWriteThrows;
+            Session = new LayoutCycleCaptureSession(Trace, Reader, lines =>
+                {
+                    if (throws) { throws = false; throw new IOException("disk full"); }
+                    lock (Writes) { Writes.Add(lines); }
+                },
                 () => { Resets++; return ResetDone.Task; }, Time, ArmedFor, Posted.Enqueue, flushBudget);
         }
 
@@ -231,6 +236,47 @@ public sealed class LayoutCycleCaptureSessionTests
         rig.RunPosted();
         await rig.Session.Stopped.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Contains(rig.Writes.SelectMany(w => w), l => l.StartsWith("layout cycle trace: 3 lines", StringComparison.Ordinal));
+        Assert.Equal("layout cycle trace: disarmed (#7529)", rig.Writes[^1][^1]);
+    }
+
+    // CCR on #8530 (L170): a writer that throws on the requested flush still waits for the reader and the reset and
+    // still writes the final drain and "disarmed".
+    [Fact]
+    public async Task A_throwing_requested_flush_still_drains_and_disarms()
+    {
+        var rig = new Rig(resetDone: false, firstWriteThrows: true);
+        rig.Traced(3);
+        rig.Session.Cycled();
+        rig.Session.Stop();
+        rig.Later(2);
+
+        rig.RunPosted();
+        await Task.Delay(50);
+        Assert.False(rig.Session.Stopped.IsCompleted);
+
+        rig.ResetDone.TrySetResult();
+        await rig.Session.Stopped.WaitAsync(TimeSpan.FromSeconds(5));
+        var lines = rig.Writes.SelectMany(w => w).ToList();
+        Assert.Contains(lines, l => l.StartsWith("layout cycle trace: 2 lines", StringComparison.Ordinal));
+        Assert.Equal("layout cycle trace: disarmed (#7529)", lines[^1]);
+    }
+
+    // CCR on #8530 (L172): the reader's one-second cap does not cap the wait for the level reset.
+    [Fact]
+    public async Task The_reader_timeout_does_not_cut_short_the_reset_wait()
+    {
+        var rig = new Rig(readerStops: false, resetDone: false);
+        rig.Traced();
+        rig.Session.Stop();
+        rig.RunPosted();
+        rig.Time.Advance(TimeSpan.FromSeconds(1));
+        await Task.Delay(50);
+        rig.Time.Advance(TimeSpan.FromSeconds(1));
+        await Task.Delay(50);
+        Assert.False(rig.Session.Stopped.IsCompleted);
+
+        rig.ResetDone.TrySetResult();
+        await rig.Session.Stopped.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal("layout cycle trace: disarmed (#7529)", rig.Writes[^1][^1]);
     }
 }

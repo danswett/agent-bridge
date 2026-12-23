@@ -3,11 +3,12 @@ namespace AgentBridge.App.Core;
 // DIAGNOSTIC (#7529): one armed layout cycle capture. Each caught cycle asks for a flush; the flushes run one at a time
 // off the caller's (UI) thread, a storm of cycles while one runs coalesces into the next, and each writes its summary to
 // app.log in one batch. After flushBudget flushes, or when armedFor runs out on a timer, the capture stops: the reader
-// is told to end and the tracing level reset, and nothing waits for either. The final flush waits (briefly, on the
-// worker) for the reader to go quiet and the level to be reset, so it drains everything the reader handed on and
-// "disarmed" means the level is off. A cycle's flush summarizes the lines held when it asked (CCR on #8530), so newer
-// lines cannot evict them before the worker runs. Cycles flush at most once per
-// flushEvery (Q17 on #8466); the rest stay in the trace for the next flush.
+// is told to end and the tracing level reset, and nothing waits for either. The final flush waits on the worker for the
+// reader to go quiet (up to 1s) and then, separately, for the level to be reset (up to 10s), so it drains everything the
+// reader handed on and "disarmed" means the level is off; a failed requested flush does not skip either wait (CCR on
+// #8530). A cycle's flush summarizes the lines held when it asked (CCR on #8530), so newer lines cannot evict them
+// before the worker runs. Cycles flush at most once per flushEvery (Q17 on #8466); the rest stay in the trace for the
+// next flush.
 public sealed class LayoutCycleCaptureSession
 {
     public interface IReader
@@ -17,6 +18,7 @@ public sealed class LayoutCycleCaptureSession
     }
 
     static readonly TimeSpan ReaderStopWait = TimeSpan.FromSeconds(1);
+    static readonly TimeSpan ResetWait = TimeSpan.FromSeconds(10);
     const string Disarmed = "layout cycle trace: disarmed (#7529)";
 
     readonly LayoutCycleTrace trace;
@@ -167,14 +169,21 @@ public sealed class LayoutCycleCaptureSession
         if (batch is { } asked && LayoutCycleTrace.Summarize(asked) is { Count: > 0 } requested)
         {
             lastSummary = requested;
-            write(requested);
+            try { write(requested); }
+            catch (Exception error) { Log($"layout cycle trace flush failed: {error.GetType().Name} 0x{error.HResult:X8}"); }
         }
-        try { await Task.WhenAll(reader.Stopped, reset).WaitAsync(ReaderStopWait, time).ConfigureAwait(false); }
-        catch (TimeoutException) { }
-        catch (Exception error) { Log($"layout cycle trace stop wait failed: {error.GetType().Name} 0x{error.HResult:X8}"); }
+        await Wait(reader.Stopped, ReaderStopWait, "reader stop").ConfigureAwait(false);
+        await Wait(reset, ResetWait, "level reset").ConfigureAwait(false);
         var summary = trace.Drain();
         if (summary.Count > 0) { lastSummary = summary; }
         write([.. summary, Disarmed]);
+    }
+
+    async Task Wait(Task task, TimeSpan cap, string what)
+    {
+        try { await task.WaitAsync(cap, time).ConfigureAwait(false); }
+        catch (TimeoutException) { }
+        catch (Exception error) { Log($"layout cycle trace {what} wait failed: {error.GetType().Name} 0x{error.HResult:X8}"); }
     }
 
     void Log(string line)
