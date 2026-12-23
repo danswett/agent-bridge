@@ -72,7 +72,8 @@ public sealed partial class SessionView
     {
         var turns = history?.Turns ?? [];
         var liveTurn = Card?.LiveTurn;
-        var key = (history, history?.State, history?.HasOlder, history?.Start, liveTurn, Card?.UserMessage, Card?.MachineNames);
+        // The live turn's time places delegates too (PlaceDelegates), so a refresh that supplies it draws again.
+        var key = (history, history?.State, history?.HasOlder, history?.Start, liveTurn, turns.FirstOrDefault(t => t.Id == liveTurn)?.At, Card?.UserMessage, Card?.MachineNames);
         var retained = turns.Where(t => t.Id != liveTurn).ToArray();
         if (Equals(historyDrawKey, key) && historyDrawn.SequenceEqual(retained)) { return; }
         historyDrawKey = key;
@@ -204,7 +205,8 @@ public sealed partial class SessionView
     {
         if (Card is not { } card) { return; }
         var marks = turns.Skip(from).Select(t => new TurnMark(t.Id, t.At == default ? null : t.At)).ToList();
-        card.Delegates.Place(marks, card.LiveTurn, start: from == 0 && history?.Start is not null);
+        // Only the session's real start ends Earlier: not a limited start, nor one whose oldest turns were trimmed since.
+        card.Delegates.Place(marks, card.LiveTurn, start: from == 0 && history is { Start.Limited: not true, Start: not null, OldestDropped: false });
     }
     (string Id, double Top)? ReadingHistory()
     {

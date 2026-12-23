@@ -104,10 +104,14 @@
                                                 Click="OnDelegateEvent">
                                                 <TextBlock Text="{x:Bind Text}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
                                             </HyperlinkButton>
+                                            <!-- As the live "N more" (SessionView.xaml): a 32x32 hit area past small text (ui.md D3, A11). -->
                                             <HyperlinkButton
                                                 VerticalAlignment="Center"
                                                 Padding="0"
-                                                MinHeight="0"
+                                                MinWidth="32"
+                                                MinHeight="32"
+                                                Margin="0,-8,0,-8"
+                                                Background="Transparent"
                                                 FontSize="12"
                                                 Content="{x:Bind Text}"
                                                 AutomationProperties.Name="{x:Bind Label, Mode=OneWay}"
