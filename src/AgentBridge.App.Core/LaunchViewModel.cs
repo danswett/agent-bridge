@@ -278,14 +278,24 @@ public sealed partial class LaunchViewModel : Observable
     // sends nothing). Ticked by default (owner decision, Dec 15) and ticked again after a launch starts; a failed send leaves it unticked, so
     // the next launch goes as a console session unless the person ticks it again.
     public bool Headless { get => headless; set { if (Set(ref headless, value)) { RaiseHeadless(); } } }
-    void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); Raise(nameof(ShowEffort)); Raise(nameof(ShowContext)); }
-    void RaiseShowHeadless() { Raise(nameof(ShowHeadless)); Raise(nameof(ShowHeadlessNeedsAllowAll)); RaiseHeadless(); }
+    void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); Raise(nameof(ShowMayStartAgentsAbsent)); Raise(nameof(ShowEffort)); Raise(nameof(ShowContext)); }
+    void RaiseShowHeadless() { Raise(nameof(ShowHeadless)); Raise(nameof(ShowHeadlessNeedsAllowAll)); Raise(nameof(HeadlessAbsent)); Raise(nameof(ShowHeadlessAbsent)); RaiseHeadless(); }
     // #8558: a headless session cannot answer permission prompts, so the host refuses a headless Ask launch; the tick shows only with the
     // permissions the machine names (launch.options headlessPermissions), as the PWA reads them. A host that names none holds it to nothing.
     bool HeadlessOffered => options?.Headless == true && Resumed is null && Brought is null && agent?.Value == "copilot"
         && options.Workspaces.FirstOrDefault(w => w.Label == workspace?.Value)?.Isolate != true;
     public bool ShowHeadless => HeadlessOffered && (options?.HeadlessPermissions is not { Length: > 0 } needs || permissions?.Value == needs);
     public bool ShowHeadlessNeedsAllowAll => HeadlessOffered && !ShowHeadless;
+    // ui.md 6.15 rule 4, as the PWA's headlessAbsent: where the tick is absent, why, in its place; "" where it applies or needs Allow all.
+    public string HeadlessAbsent => options is null || agent is null || HeadlessOffered ? ""
+        : Resumed is not null || Brought is not null ? "Headless isn't available for a resumed session"
+        : agent.Value != "copilot" ? $"Headless isn't available for {agent.Label}"
+        : options.Headless != true ? $"Headless isn't available on {Name}"
+        : "Headless isn't available for an isolated workspace";
+    public bool ShowHeadlessAbsent => HeadlessAbsent.Length > 0;
+    // Where May start agents would show but for a ticked Headless: "Not with Headless" in its place.
+    public bool ShowMayStartAgentsAbsent => options?.AgentLaunch == true && Resumed is null && Brought is null && AgentOf(agent?.Value) is { Kind: not AgentKind.Codex }
+        && ShowHeadless && headless;
     public string CountText
     {
         get
@@ -722,7 +732,7 @@ public sealed partial class LaunchViewModel : Observable
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
             nameof(AgentNote), nameof(WorkspaceNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote), nameof(PermissionsNote),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowMayStartAgentsAbsent), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(HeadlessAbsent), nameof(ShowHeadlessAbsent), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);

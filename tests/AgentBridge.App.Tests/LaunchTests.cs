@@ -208,7 +208,7 @@ public sealed class LaunchTests : IAsyncLifetime
         launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
         ui.Post(() => launch.Workspace = Pick(launch.Workspaces, "bridge"));
         Assert.Equal("Headless isn't available for an isolated workspace", launch.HeadlessAbsent);
-        ui.Post(() => launch.Workspace = Pick(launch.Workspaces, "plain"));
+        ui.Post(() => { launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.Ask); });
         Assert.Contains(nameof(launch.HeadlessAbsent), changed);
         Assert.Equal("", launch.HeadlessAbsent); // Ask: it says it needs Allow all instead
         Assert.False(launch.ShowHeadlessAbsent);
