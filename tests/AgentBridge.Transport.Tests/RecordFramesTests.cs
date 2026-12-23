@@ -310,6 +310,24 @@ public sealed class RecordFramesTests
         Assert.Equal("records.put-result", await stray.Task.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
+    // Copilot review (#8197): the deadline covers the send too, so a send held up (here by pacing) still times out.
+    [Fact, Trait("Category", "Network")]
+    public async Task A_record_request_whose_send_is_held_up_times_out_within_its_deadline()
+    {
+        var (relay, client) = await Scripted(async ws => { await Wire.ReceiveAsync(ws, Wire.MaxRecordFrame, default); await Wire.ReceiveAsync(ws, Wire.MaxControl, default); });
+        await using var _ = relay;
+        await using var __ = client;
+        client.MaxFramesPerSecond = 1;
+        client.PaceWindowOverride = TimeSpan.FromHours(1);
+        client.RecordRequestFor = TimeSpan.FromMilliseconds(200);
+        using var stop = new CancellationTokenSource();
+        var hold = client.SendAsync(client.DeviceId, [1], stop.Token);
+        var get = client.RecordGetAsync("order", "default");
+        Assert.Same(get, await Task.WhenAny(get, Task.Delay(TimeSpan.FromSeconds(10))));
+        stop.Cancel();
+        await Assert.ThrowsAsync<TimeoutException>(() => get);
+    }
+
     [Fact, Trait("Category", "Network")]
     public async Task Pending_record_requests_fail_when_the_connection_ends()
     {

@@ -313,16 +313,22 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
     public Task<RecordResult> RecordPutAsync(string kind, string id, long expectedVersion, byte[] body, CancellationToken ct = default) =>
         RecordRequestAsync("records.put-result", request => new { t = "records.put", kind, id, expectedVersion, body = Convert.ToBase64String(body), request }, ct);
 
+    // How long a record request may take, its send included. Test use: shorter.
+    internal TimeSpan RecordRequestFor { get; set; } = TimeSpan.FromSeconds(30);
+
     async Task<RecordResult> RecordRequestAsync(string resultType, Func<long, object> message, CancellationToken ct)
     {
         var id = Interlocked.Increment(ref nextPush);
         var tcs = new TaskCompletionSource<RecordResult>(TaskCreationOptions.RunContinuationsAsynchronously);
         records[id] = (resultType, tcs);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(RecordRequestFor);
         try
         {
-            await SendTextAsync(message(id), ct);
-            return await tcs.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            await SendTextAsync(message(id), deadline.Token);
+            return await tcs.Task.WaitAsync(deadline.Token);
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException($"{resultType} took longer than {RecordRequestFor}"); }
         finally { records.TryRemove(id, out _); }
     }
 
