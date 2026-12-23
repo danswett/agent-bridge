@@ -1419,15 +1419,17 @@ function announceHealth(list, machines, healths) {
   const words = new Map(machines.map((d) => [d.id, healths.get(d.id)?.word ?? 'not-measured']));
   const before = saidMachineHealth.get(list);
   saidMachineHealth.set(list, words);
-  if (!before || !list.parentElement) { return; }
-  const said = machines.filter((d) => before.has(d.id) && before.get(d.id) !== words.get(d.id))
-    .map((d) => `${d.name ?? d.id}: Health ${(HEALTH_WORDS[words.get(d.id)] ?? HEALTH_WORDS['not-measured'])[1]}`);
-  if (!said.length) { return; }
+  if (!list.parentElement) { return; }
+  // Present and empty from the first draw, so a screen reader hears its first words (ui.md A6).
   let region = list.parentElement.querySelector(':scope > .machine-health-announce');
   if (!region) {
     region = h('p', { class: 'sr-only machine-health-announce', 'aria-live': 'polite' });
     list.after(region);
   }
+  if (!before) { return; }
+  const said = machines.filter((d) => before.has(d.id) && before.get(d.id) !== words.get(d.id))
+    .map((d) => `${d.name ?? d.id}: Health ${(HEALTH_WORDS[words.get(d.id)] ?? HEALTH_WORDS['not-measured'])[1]}`);
+  if (!said.length) { return; }
   region.textContent = said.join('. ');
 }
 

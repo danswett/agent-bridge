@@ -505,9 +505,11 @@ test.describe('roster health band', () => {
       p.drawMachines();
     }, { value, id: LAPTOP });
     const region = page.locator('#machine-list ~ .machine-health-announce');
+    // Present and empty from the first draw, before its first words (#8925 review), so the first change is heard.
+    await expect(region).toHaveAttribute('aria-live', 'polite');
+    await expect(region).toHaveText('');
     await band('healthy');
     await band('full');
-    await expect(region).toHaveAttribute('aria-live', 'polite');
     await expect(region).toHaveText(/^.+: Health Full$/);
     await region.evaluate((el) => { el.textContent = ''; });
     await band('full');
