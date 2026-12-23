@@ -132,12 +132,10 @@ public sealed record HostSettings(bool RemoteApproval)
     // with none yet the Phase-1 default "off": a parse problem never flips to restricted. The kill switches fail closed on their own.
     static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> LastRestrictionsOff = new(StringComparer.OrdinalIgnoreCase);
 
-    static bool ReadRestrictionsOff(string folder, HostSettings settings, string? problem)
-    {
-        var key = Path.GetFullPath(folder);
-        if (problem is not null || settings.AgentsProblems.Any(AgentPolicy.Fatal)) { return LastRestrictionsOff.GetValueOrDefault(key, true); }
-        return LastRestrictionsOff[key] = !settings.Agents.Restrictions;
-    }
+    static bool ReadRestrictionsOff(string folder, HostSettings settings, string? problem) =>
+        problem is not null || settings.AgentsProblems.Any(AgentPolicy.Fatal)
+            ? LastRestrictionsOff.GetValueOrDefault(Path.GetFullPath(folder), true)
+            : !settings.Agents.Restrictions;
 
     // What agents may do on this machine (#1295, design/agent-principals.md 5.1): off unless
     // turned on here, and off whenever the section or the file cannot be read, for what reads it: a broken section stops
@@ -237,7 +235,25 @@ public sealed record HostSettings(bool RemoteApproval)
         AgentMessaging = AgentMessagingSettings.Closed, MessageDelivery = MessageDeliverySettings.Closed,
     };
 
+    // Test only: runs after a folder's file is read and before what it says is recorded, with the folder's full path.
+    internal static Action<string>? AfterReadForTest;
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, object> ReadLocks = new(StringComparer.OrdinalIgnoreCase);
+
+    // Every successful read of the folder's file is recorded as its last valid restrictions setting, whichever reader made it (#9679 review).
+    // The read and its record are one step per folder, so two readers never record in the reverse of the order they read in.
     public static (HostSettings Settings, string? Problem) Load(string folder)
+    {
+        var key = Path.GetFullPath(folder);
+        lock (ReadLocks.GetOrAdd(key, _ => new object()))
+        {
+            var read = ReadFile(folder);
+            AfterReadForTest?.Invoke(key);
+            if (read.Problem is null && !read.Settings.AgentsProblems.Any(AgentPolicy.Fatal)) { LastRestrictionsOff[key] = !read.Settings.Agents.Restrictions; }
+            return read;
+        }
+    }
+
+    static (HostSettings Settings, string? Problem) ReadFile(string folder)
     {
         var path = Path.Combine(folder, FileName);
         string text;

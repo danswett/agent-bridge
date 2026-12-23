@@ -83,6 +83,69 @@ public sealed class AgentPolicyTests
         finally { Directory.Delete(folder, true); }
     }
 
+    // #9679 review: every successful read of the folder's file is the last valid setting, whichever reader made it, so a stale "on" never
+    // comes back after another reader saw "off".
+    [Theory]
+    [InlineData("Load")]
+    [InlineData("CurrentAgents")]
+    [InlineData("CurrentLaunchAgents")]
+    public void Any_successful_read_is_the_last_valid_restrictions(string reader)
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var path = Path.Combine(folder, HostSettings.FileName);
+            File.WriteAllText(path, """{ "agents": { "restrictions": "on" } }""");
+            Assert.False(HostSettings.RestrictionsOff(folder));
+            File.WriteAllText(path, """{ "agents": { "restrictions": "off" } }""");
+            _ = reader switch
+            {
+                "Load" => HostSettings.Load(folder).Problem,
+                "CurrentAgents" => HostSettings.CurrentAgents(folder).Problem,
+                _ => HostSettings.CurrentLaunchAgents(folder).Problem,
+            };
+            File.WriteAllText(path, """{ "agents": """);
+            Assert.True(HostSettings.RestrictionsOff(folder));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // #9679 review: a read and its record are one step, so two readers can't record in the reverse of the order they read in.
+    [Fact]
+    public async Task Concurrent_reads_record_in_the_order_they_read()
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        var key = Path.GetFullPath(folder);
+        using var firstRead = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var held = 0;
+        HostSettings.AfterReadForTest = k =>
+        {
+            if (k == key && Interlocked.Exchange(ref held, 1) == 0) { firstRead.Set(); release.Wait(TimeSpan.FromSeconds(30)); }
+        };
+        try
+        {
+            var path = Path.Combine(folder, HostSettings.FileName);
+            File.WriteAllText(path, """{ "agents": { "restrictions": "on" } }""");
+            var first = Task.Run(() => HostSettings.Load(folder));
+            Assert.True(firstRead.Wait(TimeSpan.FromSeconds(30)), "the first read");
+            File.WriteAllText(path, """{ "agents": { "restrictions": "off" } }""");
+            var second = Task.Run(() => HostSettings.Load(folder));
+            // The second read waits for the first to record; if it could not wait it would finish here and be overwritten by the stale "on".
+            await Task.WhenAny(second, Task.Delay(TimeSpan.FromMilliseconds(300)));
+            release.Set();
+            await Task.WhenAll(first, second);
+            File.WriteAllText(path, """{ "agents": """);
+            Assert.True(HostSettings.RestrictionsOff(folder));
+        }
+        finally
+        {
+            HostSettings.AfterReadForTest = null;
+            release.Set();
+            Directory.Delete(folder, true);
+        }
+    }
+
     [Fact]
     public void A_bad_restrictions_value_is_said_by_its_key()
     {
