@@ -177,8 +177,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public AcpLaunchOptions? Options { get; init; }
     // N7b #9730: the launch's Permissions choice (true: allowAll, false: Ask) mirrored onto the session's allow_all option before the other options
     // and before any prompt, as a loaded session may carry it from before and the spawn flag (AcpPermissions) does not reset it. Never widened:
-    // a set the runtime refuses, or does not answer, fails the launch, and so does an Ask launch whose allow_all is not advertised or offers no
-    // off value. An allowAll launch whose runtime does not advertise allow_all keeps the spawn flag alone, logged. Null: left as the runtime has it.
+    // a set the runtime refuses, or does not answer, fails the launch, and so does an Ask launch whose advertised allow_all offers no off value.
+    // A runtime that does not advertise allow_all keeps the spawn flag alone (an Ask spawn has none), logged. Null: left as the runtime has it.
     public bool? AllowAll { get; init; }
     public Action<string>? Log { get; init; }
     // Each set must be answered within this, or it is refused as a timeout and the next option is sent; the launch is not failed for it.
@@ -331,9 +331,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         var (found, current, value) = Permission(allow);
         if (!found)
         {
+            // The spawn alone decides (AcpPermissions): an Ask spawn carries no allow flag, and one that would is refused before it starts.
             Refused(AllowAllOption, wanted, "acp:config-not-offered");
-            // Ask cannot confirm approvals are off; allowAll keeps the spawn flag.
-            if (!allow) { throw new InvalidOperationException("acp:permissions-unconfirmed: allow_all is not advertised"); }
             return;
         }
         if (current == allow) { return; }
