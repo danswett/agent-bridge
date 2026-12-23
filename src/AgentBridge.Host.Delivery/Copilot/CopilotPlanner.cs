@@ -229,6 +229,10 @@ public static class CopilotPlanner
         // Copilot trims what it is given, and an empty submit closes Other and leaves the
         // caret on the last option: nothing would be answered.
         if (string.IsNullOrWhiteSpace(words)) { return (null, $"\"{field.Name}\": the other answer is empty"); }
+        // Copilot's answer box draws words cut short with a closing "…", so words that end in one could never be read back as
+        // typed, and their Enter would never go: refused before any key.
+        if (InjectableText.Flatten(words).TrimEnd().EndsWith('…'))
+        { return (null, $"\"{field.Name}\": an answer of your own cannot end in \"…\" (Copilot's answer box shows that for cut-short words); answer at the machine"); }
         var n = field.Options.Count;
         var walk = string.Concat(Enumerable.Repeat(KeyPlan.Up, n - 1)) + string.Concat(Enumerable.Repeat(KeyPlan.Down, n));
         var keys = new KeyPlan([new KeySend(walk, false, 0, OtherOpenDelayMs), new KeySend(words, true, ReplyEnterDelayMs, 0)]);

@@ -379,4 +379,28 @@ public sealed class LaneCompositionTests : IDisposable
         Assert.Null(refusal);
         hold!.Dispose();
     }
+
+    // #8020 review: after a restart with the lane off nothing is built, but the last run's saved mail may still wait; a conversion that
+    // cannot count it refuses, and with nothing saved it goes.
+    [Fact]
+    public void A_conversion_to_headless_after_a_restart_with_the_lane_off_refuses_while_saved_mail_waits()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var saved = new DeliveryQueueItem(Guid.NewGuid(), "t", "t", new("user"), "body", "account", new(42, DateTimeOffset.UnixEpoch), clock.GetUtcNow());
+        using (var original = Create(recover: true))
+        {
+            Assert.Equal(DeliveryOfferState.Queued, original.Offer(saved.Request, "t", saved.Sender, saved.Body, () => true, durable: saved).State);
+        }
+        flag = false;
+        using (var restarted = Create(recover: true))
+        {
+            var (refusal, hold) = restarted.HoldForHeadless("t");
+            Assert.Equal(("console mail saved before the host restarted still waits while lane delivery is off; turn lane delivery on to deliver it, then try again", null), (refusal, hold));
+        }
+        File.Delete(Path.Combine(root, "delivery-queue", saved.Request.ToString("N") + ".bin"));
+        using var cleared = Create(recover: true);
+        var (none, held) = cleared.HoldForHeadless("t");
+        Assert.Null(none);
+        held?.Dispose();
+    }
 }
