@@ -164,6 +164,8 @@ A session that was not launched into its role (a person-started coordinator) cla
 
 `agent-bridge-host fleet assign claim --project <name> --repo <owner/name> [--item <n>]... [--pr <n>]...` or `fleet assign release`, run inside the session, changes the committed assignment of that session's own activation (roster-anchor.md B2). Only these three properties are accepted: `action`, which is `claim` with an `assignment` (ids only, as `session.launch` takes) or `release` without one, and an optional `session`. For a session, the activation is the one this host saved for the connection's live `session` agent credential's proven process (at least `read+reply`; a script credential is refused). The host never mints one here, so a session process the host has not published is refused with `has no activation on this host`. A session naming another session is refused with `a session changes only its own assignment`. The person, in the app or at the host command line outside any agent, names the session with `session` (`--session <id>`, without `agent.hello`) and writes as `person`. Any other caller is refused. Nothing is written when the assignment store is unusable (`the assignment store is unusable`). The answer is `{ "action", "session" }`.
 
+A fleet launch (`fleet launch --json`, granted or not) can carry the same `assignment` member, only beside a `claim` and never with `resume`. A missing claim or a malformed assignment is refused with field `assignment`. The launch records it with the request, so the launched session's activation starts with that assignment. A plain `session.launch` from an agent still refuses the member.
+
 ### Subject custody holder (#6865)
 
 ```json
