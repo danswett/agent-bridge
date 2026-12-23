@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBridge.Inbox.Store;
 
 namespace AgentBridge.Host;
@@ -92,13 +93,13 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
     public InboxStore? OrCreate() => Open(account());
 
     // One sweep: ack every settled row, collect what retention permits, then check a new session's first append still fits. Every other
-    // account's store under root is swept too (#8585): each still charges the host-wide caps, and its keepers may be gone.
+    // account's store under root is swept too (#8585): each still charges the host-wide caps, and its keepers may be gone. The others go
+    // first, and a refused signed-in store only raises the stuck attention (#8585 GdKt2): sweeping the others is what frees the caps.
     internal void Sweep()
     {
         var now = account();
-        var store = Open(now);
         var mine = string.IsNullOrEmpty(now) ? null : Path.GetFileName(Path.GetDirectoryName(InboxStore.FileOf(root, now)));
-        var (acked, collected) = store is null ? (0, 0) : (store.AckAllSettled(), store.Collect());
+        var (acked, collected) = (0, 0);
         string[] others = [];
         try { others = [.. Directory.GetDirectories(root).Select(Path.GetFileName).OfType<string>().Where(InboxStore.IsStoreFolder)
             .Where(f => !string.Equals(f, mine, StringComparison.OrdinalIgnoreCase))]; }
@@ -108,7 +109,57 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
             try { var (a, c) = InboxStore.Maintain(root, folder, clock, Limits); (acked, collected) = (acked + a, collected + c); }
             catch (Exception e) when (e is not ObjectDisposedException) { log?.Invoke($"inbox: sweep of another account's store failed ({e.GetType().Name}: {e.Message})"); }
         }
+        InboxStore? store;
+        try { store = Open(now); }
+        catch (StoreBackpressureException e)
+        {
+            Raise(ref stuck, $"Inbox store for the signed-in account is refused at the host-wide cap ({e.Message}): inbox delivery is stuck");
+            store = null;
+        }
+        if (store is not null) { var (a, c) = (store.AckAllSettled(), store.Collect()); (acked, collected) = (acked + a, collected + c); }
         if (acked > 0 || collected > 0) { log?.Invoke($"inbox: sweep acknowledged {acked} settled and collected {collected} retained operations"); }
+        if (store is not null || string.IsNullOrEmpty(now)) { Restuck(store); }
+    }
+
+    // #8568 item 4, the person's `inbox clear-ended` (inbox.clear-ended): {} previews the signed-in store's sessions that have ended (live says
+    // which have not) with their operations and a digest of the account and every operation id; {apply: true, expect: <digest>} clears exactly
+    // those operations, only while that digest still names the ended set (#8593: a count alone accepts a different set of the same size).
+    internal const string ClearEndedOp = "inbox.clear-ended";
+
+    // live: discovery's word; connected: the keepers connected now, whose names are read from the store being cleared (never reopened
+    // through this class, whose lock an account switch may hold while it waits on this store's).
+    internal object ClearEnded(JsonElement data, Func<string, bool> live, Func<IReadOnlyList<Guid>>? connected = null)
+    {
+        if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any(p => p.Name is not ("apply" or "expect"))
+            || data.TryGetProperty("apply", out var a) && a.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || data.TryGetProperty("expect", out var e) && e.ValueKind != JsonValueKind.String)
+        { throw new ArgumentException("inbox.clear-ended takes {} to preview or {apply: true, expect: <digest previewed>}"); }
+        var who = account();
+        var store = Open(who) ?? throw new InvalidOperationException("refused: no account is signed in, so there is no inbox store");
+        // Gdnac: a suspended launch's session (an update stopped its keeper; a resume loads it again) has no keeper and is not discovered,
+        // but its mail waits for the resume, so it has not ended; re-read per check, as ClearSessions re-checks per batch.
+        bool kept(string s) => live(s) || connected?.Invoke().Any(k => store.Launch(k)?.Session == s) == true
+            || store.LaunchOf(s) is { } r && store.Launch(r) is { Suspended: true };
+        var ended = store.HeldSessions().Where(s => !kept(s.Session)).Select(s => (s.Session, Ops: store.OpsOf(s.Session))).ToList();
+        var ops = ended.Sum(s => s.Ops.Count);
+        var digest = ClearDigest(who, ended);
+        var list = ended.Select(s => new { session = s.Session, ops = s.Ops.Count }).ToList();
+        if (!data.TryGetProperty("apply", out a) || !a.GetBoolean()) { return new { sessions = list, ops, expect = digest }; }
+        if (!data.TryGetProperty("expect", out e) || e.GetString() != digest)
+        { throw new InvalidOperationException("refused: the ended sessions' mail changed since the preview; preview again"); }
+        var cleared = store.ClearSessions(ended, s => !kept(s));
+        log?.Invoke($"inbox: the person cleared {cleared} of {ops} operations of {ended.Count} ended sessions");
+        Restuck(store);
+        return new { sessions = list, ops, cleared };
+    }
+
+    // The digest hashes a structured value, so no session name can make one ended set encode as another.
+    internal static string ClearDigest(string? who, IEnumerable<(string Session, IReadOnlyList<Guid> Ops)> ended) =>
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+            new { account = who, sessions = ended.Select(s => new { session = s.Session, ops = s.Ops }).ToArray() })));
+
+    void Restuck(InboxStore? store)
+    {
         if (store is null) { Raise(ref stuck, null); return; }
         Raise(ref stuck, store.Headroom(0) is { } why
             ? $"Inbox store is stuck at its cap after GC ({why}): new mail and headless launches are refused until settled mail ages out"
