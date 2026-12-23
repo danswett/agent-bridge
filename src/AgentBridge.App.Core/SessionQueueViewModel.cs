@@ -31,7 +31,7 @@ public sealed class SessionQueueViewModel(
     public IReadOnlyList<QueueMessageRow> Messages => messages;
     public bool ShowBadge => !disposed && (current?.Invoke() ?? true) && snapshotConnection == Version && snapshot is { Available: true, Count: > 0 };
     public string Badge => ShowBadge ? snapshot!.Count.ToString(CultureInfo.CurrentCulture) : "";
-    public string BadgeLabel => ShowBadge ? Words.Plural(snapshot!.Count, "queued message", "queued messages") : "";
+    public string BadgeLabel => ShowBadge ? $"{snapshot!.Count} waiting to be typed" : "";
     string note = "Queue not loaded.";
     public string Note => note;
     long Version => connection?.Invoke() ?? 0;
@@ -80,9 +80,9 @@ public sealed class SessionQueueViewModel(
                     note = !Current || Version != version ? "Queue unavailable: the connection changed."
                         : failure ?? (snapshot is null ? "Queue not supported by this host."
                         : !snapshot.Available ? "Queue unavailable on this host."
-                        : snapshot.Truncated ? $"{snapshot.Count} queued messages. Some entries were omitted."
+                        : snapshot.Truncated ? $"{snapshot.Count} waiting to be typed. Some entries were omitted."
                         : snapshot.Count == 0 ? "No queued messages in the host lane."
-                        : Words.Plural(snapshot.Count, "queued message", "queued messages"));
+                        : $"{snapshot.Count} waiting to be typed");
                     pending = null;
                     RefreshAvailability();
                     RaiseAll();

@@ -96,15 +96,7 @@ static class SentThumbnails
     {
         try
         {
-            if (!Directory.Exists(Folder)) { return; }
-            var cutoff = DateTime.UtcNow - KeepFor;
-            var files = new DirectoryInfo(Folder).GetFiles("*.png*").OrderByDescending(f => f.LastWriteTimeUtc).ToList();
-            var removed = 0;
-            for (var i = 0; i < files.Count; i++)
-            {
-                if (i < Keep && files[i].LastWriteTimeUtc >= cutoff && files[i].Extension == ".png") { continue; }
-                try { files[i].Delete(); removed++; } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-            }
+            var removed = SentThumbnailFetcher.Prune(Folder, DateTime.UtcNow, Keep, KeepFor);
             if (removed > 0) { AppLog.Write($"sent thumbnails removed: {removed}"); }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppLog.Write($"sent thumbnails not pruned: {e.GetType().Name}"); }

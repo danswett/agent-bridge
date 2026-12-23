@@ -26,14 +26,28 @@ public sealed class UiCallbacksSourceTests
     public void Every_queued_callback_and_timer_tick_runs_inside_the_guard()
     {
         var all = AppLines().ToList();
-        // The quit's close and the update's quit are the exceptions: a quit that fails midway must still end the process.
+        // The quit's close, the update's quit and the window hand-over's answer are the exceptions: a quit that fails midway
+        // must still end the process.
         var raw = all.Where(l => l.Text.Contains(".TryEnqueue(", StringComparison.Ordinal) && !l.Text.Contains("Guarded(", StringComparison.Ordinal)
-            && !l.Text.Contains("closing.DispatcherQueue.TryEnqueue(", StringComparison.Ordinal) && !l.Text.Contains("queue.TryEnqueue(AnswerUpdateQuit)", StringComparison.Ordinal));
+            && !l.Text.Contains("closing.DispatcherQueue.TryEnqueue(", StringComparison.Ordinal) && !l.Text.Contains("queue.TryEnqueue(AnswerUpdateQuit)", StringComparison.Ordinal)
+            && !l.Text.Contains("queue.TryEnqueue(() => AnswerTakeOver(appData))", StringComparison.Ordinal));
         var ticks = all.Where(l => Regex.IsMatch(l.Text, @"\.Tick \+= (?!UiCallbacks\.(Timer)?Ticks\()") && !l.Text.Contains("Tick += OnSaveSoon;", StringComparison.Ordinal));
         Assert.Empty(raw.Concat(ticks).Select(l => $"{l.File}:{l.Line}: {l.Text.Trim()}"));
         // The one tick handler kept by name (it is removed and added again) guards its own body.
         Assert.Contains(all, l => l.Text.Contains("void OnSaveSoon(DispatcherQueueTimer sender, object args) => UiCallbacks.Guard.Run(", StringComparison.Ordinal));
         Assert.True(all.Count(l => l.Text.Contains("TryEnqueueGuarded(", StringComparison.Ordinal)) > 40);
+    }
+
+    // #8992 (one VM, Dec 19 and again Dec 20): the update tick's XAML DispatcherTimer stopped firing after a layout cycle the app survived,
+    // and with it every check until a restart. The tick is the updater's own clock (AutoUpdater.StartClock), never a XAML timer.
+    [Fact]
+    public void The_update_tick_is_never_a_XAML_DispatcherTimer()
+    {
+        var app = AppLines().Where(l => l.File == "App.xaml.cs").ToList();
+        Assert.DoesNotContain(app, l => Regex.IsMatch(l.Text, @"autoUpdater\.TickAsync\(\)") && l.Text.Contains(".Tick +=", StringComparison.Ordinal));
+        Assert.DoesNotContain(app, l => l.Text.Contains("updateTimer", StringComparison.Ordinal));
+        Assert.Contains(app, l => l.Text.Contains("autoUpdater.StartClock();", StringComparison.Ordinal));
+        Assert.Contains(app, l => l.Text.Contains("autoUpdater?.StopClock();", StringComparison.Ordinal));
     }
 
     // #7605 (7 crash reports, 0x88000FA8 from SettingsView.AnnounceOffers): Settings' announcements wait for their list's own layout pass and
