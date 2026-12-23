@@ -2365,7 +2365,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
     (FleetRemoteLaunchSender Sender, Link Link, Pipe Pipe, GrantDocument Grant, AgentCredential Caller) OpenSender(P256KeyPair key,
         Func<JsonElement, Task<JsonElement>>? serve = null, bool present = true, ILiteMode? mode = null, bool audited = false,
         Action<AgentCredentials, AgentCredential>? duringSign = null, Func<JsonElement, CancellationToken, Task<JsonElement>>? serveCt = null,
-        FleetPublisherTests.Source? source = null, TimeProvider? clock = null, DateTimeOffset? startedAt = null, Action<string>? log = null)
+        FleetPublisherTests.Source? source = null, TimeProvider? clock = null, DateTimeOffset? startedAt = null, Action<string>? log = null,
+        Action<AgentCredentials, AgentCredential, Link>? duringIndexOpen = null)
     {
         var statik = RandomNumberGenerator.GetBytes(32);
         var self = Wire.DeviceId(statik);
@@ -2386,7 +2387,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
             JsonSerializer.SerializeToElement(await receiver.ReceiveAsync(channel, data), ProtocolJson.Options)));
         link.ServeCt = serveCt;
         var sender = new FleetRemoteLaunchSender(link, pipe.Credentials, mode ?? new Mode(true), () => { duringSign?.Invoke(pipe.Credentials, caller); return (new EcdsaEnvelopeSigner(sign), [4, .. q.X!, .. q.Y!]); },
-            clock, audited ? new AgentAuditLog(folder) { DeviceKey = key } : null, watchEvery: TimeSpan.FromMilliseconds(20)) { Log = log };
+            clock, audited ? new AgentAuditLog(folder) { DeviceKey = key } : null, watchEvery: TimeSpan.FromMilliseconds(20))
+        { Log = log, IndexOpen = duringIndexOpen is null ? null : (_, _, _, _, _) => { duringIndexOpen(pipe.Credentials, caller, link); return Task.CompletedTask; } };
         return (sender, link, pipe, grant, caller);
     }
     FleetLaunchInput SenderInput(GrantDocument grant, string? target = null) => new(1, Guid.Parse(request), grant.Id, "SG Builder 266", "App",
@@ -2500,8 +2502,12 @@ public sealed class AgentPipeLaunchTests : IDisposable
             return Task.FromResult(JsonSerializer.SerializeToElement(
                 FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, "scope"), ProtocolJson.Options));
         });
-        var sender = new FleetRemoteLaunchSender(link, credentials, new Mode(true), () => (new EcdsaEnvelopeSigner(sign), [4, .. q.X!, .. q.Y!]));
-        var pipe = Open(session: Guid.NewGuid().ToString(), grantKey: key, grantOnly: true, credentials: credentials, remoteLaunch: sender);
+        // L2: the launch-request index row is opened before the envelope goes (link.Calls still 0), for the target, request and caller session.
+        var opens = new List<(string Device, string Request, string Session, int CallsBefore)>();
+        var sender = new FleetRemoteLaunchSender(link, credentials, new Mode(true), () => (new EcdsaEnvelopeSigner(sign), [4, .. q.X!, .. q.Y!]))
+        { IndexOpen = (device, req, session, _, _) => { opens.Add((device, req, session, link.Calls)); return Task.CompletedTask; } };
+        var callerSession = Guid.NewGuid().ToString();
+        var pipe = Open(session: callerSession, grantKey: key, grantOnly: true, credentials: credentials, remoteLaunch: sender);
         var body = JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.NewGuid(), "SG Builder 266", "App", "claude",
             Target: remote ? new string('b', 32) : null, Model: "small", Effort: "medium", Context: "default", Permissions: "ask", Prompt: "hello"), ProtocolJson.Options);
 
@@ -2510,6 +2516,29 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(remote ? 1 : 0, link.Calls);
         Assert.Equal(0, launcher.Launches);
         if (remote) { Assert.Equal("scope", receipt.Reason); }
+        Assert.Equal(remote ? [(new string('b', 32), request, callerSession, 0)] : [], opens);
+    }
+
+    // L2 review: the kill switch thrown while the index open waits refuses the launch before the envelope goes.
+    [Fact]
+    public async Task A_kill_during_the_index_open_sends_nothing()
+    {
+        using var key = P256KeyPair.Generate();
+        var credentials = new AgentCredentials(folder, "machine");
+        var sign = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var q = sign.ExportParameters(false).Q;
+        var link = new Link(Wire.DeviceId(RandomNumberGenerator.GetBytes(32)), [new(new('b', 32), "Target", "host", DateTimeOffset.UtcNow)],
+            _ => throw new InvalidOperationException("never sent"));
+        var mode = new Mode(true);
+        var sender = new FleetRemoteLaunchSender(link, credentials, mode, () => (new EcdsaEnvelopeSigner(sign), [4, .. q.X!, .. q.Y!]))
+        { IndexOpen = (_, _, _, _, _) => { mode.On = false; return Task.CompletedTask; } };
+        var pipe = Open(session: Guid.NewGuid().ToString(), grantKey: key, grantOnly: true, credentials: credentials, remoteLaunch: sender);
+        var body = JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.NewGuid(), "SG Builder 266", "App", "claude",
+            Target: new string('b', 32), Model: "small", Effort: "medium", Context: "default", Permissions: "ask", Prompt: "hello"), ProtocolJson.Options);
+
+        var receipt = await GrantedLaunch(pipe, body);
+
+        Assert.Equal((0, "kill-switch"), (link.Calls, receipt.Reason));
     }
 
     // Chief P0 (Dec 14): a fleet launch, targeted or local, from a caller the grant paths do not take (not seen as an agent with a live
@@ -2727,6 +2756,21 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var receipt = await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
         Assert.Equal((LaunchOutcome.Refused, change == "credential" ? "policy" : "kill-switch", 0), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
         Assert.Contains(AuditRows(), row => row.Contains(request));
+    }
+
+    // Review (#7270): a caller revoked, or an account changed, while the index open waits sends nothing.
+    [Theory]
+    [InlineData("credential")]
+    [InlineData("account")]
+    public async Task A_lapsed_caller_or_a_changed_account_during_the_index_open_sends_nothing(string change)
+    {
+        using var key = P256KeyPair.Generate();
+        var s = OpenSender(key, duringIndexOpen: (credentials, caller, link) =>
+        {
+            if (change == "credential") { credentials.Revoke(caller.Session, "test"); } else { link.Account = "456"; }
+        });
+        var receipt = await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
+        Assert.Equal((LaunchOutcome.Refused, "policy", 0), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
     }
 
     [Fact]
