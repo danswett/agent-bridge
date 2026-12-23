@@ -1089,7 +1089,8 @@ owner changes them too.
   ("Waiting on you", "Delegate *name* asks"), and the question is in the conversation (#253).
 - **Native lane warning:** `queueDeferral.laneError` adds "Delivery lane parked; clear the input
   box at the machine" to the header, Details and accessible status, independently of the
-  queued count or draft-blocking reason. It never replaces the actual session state or glyph.
+  queued count or draft-blocking reason; with reason `doorbell-parked` (no draft to clear) it says
+  "Delivery held until the session takes its notification" instead. It never replaces the actual session state or glyph.
 - **Native queue figure (#6853):** a `queueDeferral.pendingCount` above zero adds the phone's
   words, "15 waiting to be typed, oldest 25m" (no age when the host sends none), before the lane
   or draft fact. Both apps read the host's own count, in the same words. Neither shows a figure

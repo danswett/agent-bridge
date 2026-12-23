@@ -872,6 +872,8 @@ export class SessionsPage {
     this.notice?.remove();
     for (const m of [this.wide, this.phone]) { m.removeEventListener?.('change', this.#onResize); }
     this.phone.destroy?.();
+    clearTimeout(this.bandTimer);
+    this.bandTimer = null;
     const loads = this.#loads;
     this.#loads = null;
     if (loads) {
@@ -1234,6 +1236,10 @@ export class SessionsPage {
     const presence = connection.presence;
     // A card's Running rows and Health come from the roster only (#7658): no session store or load feed.
     const cards = new Map((connection.registry?.snapshot() ?? []).map((e) => [e.id, rosterCard(e)]));
+    // A record leaves its live window with no frame to say so: drawn again when it would read differently.
+    if (this.bandTimer) { clearTimeout(this.bandTimer); }
+    const expiry = connection.registry?.nextExpiry?.() ?? Infinity;
+    this.bandTimer = Number.isFinite(expiry) ? setTimeout(() => this.drawMachines(), Math.max(0, expiry)) : null;
     // A machine picked on the Machines page shows its sessions.
     const n = renderMachines($('machine-list'), {
       presence, me: this.me, current: hosts.selection,

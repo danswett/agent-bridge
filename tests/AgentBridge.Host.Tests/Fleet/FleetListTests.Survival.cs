@@ -31,6 +31,7 @@ public sealed partial class FleetListTests
         ["agentKind"] = "dark: published only to a relay offering rosterExecutionIdentityV1, which production does not yet send (cut 7)",
         ["hostVersion"] = "dark: published only to a relay offering rosterExecutionIdentityV1, which production does not yet send (cut 7)",
         ["cliVersion"] = "dark: its producer is cut 7b (#7361), behind the same rosterExecutionIdentityV1 flag",
+        ["stopIntent"] = "dark: published only to a relay offering rosterStopIntentV1, which production does not yet send (cut 16a)",
     };
 
     static readonly Dictionary<string, string> NotListedRecord = new(StringComparer.Ordinal)
@@ -48,6 +49,7 @@ public sealed partial class FleetListTests
         ["manifest"] = "R2 shard envelope; no FleetPublisher producer (roster-r2-transport.md)",
         ["shards"] = "R2 shard envelope; no FleetPublisher producer (roster-r2-transport.md)",
         ["health"] = "listed only from a pinned serving host's verified signature (MachineHealthTests)",
+        ["machineMetadata"] = "TODO #6398: no FleetPublisher producer for the R2 machine-metadata groups (#4969)",
     };
 
     static HashSet<string> Admitted(string field) =>
@@ -59,7 +61,7 @@ public sealed partial class FleetListTests
         Session Full(int i) => FleetPublisherTests.NewSession(i) with
         {
             Id = $"{i:x8}-0000-4000-8000-000000000000", Status = SessionStatus.Working, StatusSince = Started, Model = "gpt-6.1-sol", Effort = "high", Context = "long",
-            ContextUse = new(200000, 50000, 25, "complete"), TurnStartedAt = Started, Activity = new Activity { Compactions = 2, Turn = "AbCdEfGhIjKlMn_-", CurrentTool = new() { Id = "t1", Name = "powershell", Status = ToolStatus.Done, StartedAt = Started, EndedAt = Started.AddSeconds(3) } }, WaitingOn = "helper",
+            ContextUse = new(200000, 50000, 25, "complete"), TurnStartedAt = Started, LastActivityAt = Started.AddSeconds(3), AnsweredAt = Started.AddSeconds(2), Activity = new Activity { Compactions = 2, Turn = "AbCdEfGhIjKlMn_-", CurrentTool = new() { Id = "t1", Name = "powershell", Status = ToolStatus.Done, StartedAt = Started, EndedAt = Started.AddSeconds(3) } }, WaitingOn = "helper",
             QueueDeferral = new("lane-parked", Started, Started, 0, false) { LaneError = "composer-unverified" },
             Owner = new() { State = SessionEvidenceState.Known, Principal = "owner@fixture" },
             Pr = new() { State = SessionEvidenceState.Known, Number = 42 },
@@ -82,7 +84,7 @@ public sealed partial class FleetListTests
         Assert.True(await publisher.PublishAsync((r, _) => { sent.Add(r); return Task.CompletedTask; }, relaySupportsSessionId: true, relaySupportsEvidence: true,
             relaySupportsSessionRole: true, relaySupportsLaunchOffers: true, relaySupportsDisplayRole: true, relaySupportsHealth: true, relaySupportsLaneErrors: true,
             relaySupportsFieldObservedAt: true, relaySupportsLaneDelivery: true, relaySupportsAwaitingAnswer: true, relaySupportsModelContext: true,
-            relaySupportsDevBoxKeepAwake: true, relaySupportsScreenProof: true, relaySupportsSessionHealth: true, relaySupportsPages: true, relaySupportsWait: true, relaySupportsLaneHold: true, relaySupportsLastTool: true, relaySupportsTurn: true, relaySupportsTurnHold: true, relaySupportsReplaces: true));
+            relaySupportsDevBoxKeepAwake: true, relaySupportsScreenProof: true, relaySupportsSessionHealth: true, relaySupportsPages: true, relaySupportsWait: true, relaySupportsLaneHold: true, relaySupportsLastTool: true, relaySupportsTurn: true, relaySupportsTurnHold: true, relaySupportsReplaces: true, relaySupportsActivityTimes: true));
         var record = Assert.Single(sent);
         Assert.Null(RosterFields.Check(record, Device, out _, out _, out _));
 
