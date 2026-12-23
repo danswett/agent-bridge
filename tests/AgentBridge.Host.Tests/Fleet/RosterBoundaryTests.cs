@@ -78,7 +78,7 @@ public sealed class RosterBoundaryTests : IDisposable
         foreach (var other in Views.Where(v => v != view)) { Assert.DoesNotContain(prefix + other, answer); }
     }
 
-    [Theory]
+    [WindowsTheory("Fleet reads use Windows credential attribution")]
     [InlineData("{}")]
     [InlineData("""{"page":{}}""")]
     [InlineData("""{"include":"content"}""")]
@@ -112,5 +112,13 @@ public sealed class RosterBoundaryTests : IDisposable
         { await job.CycleAsync(); }
         FromOnly("scoped", File.ReadAllText(Path.Combine(root, "roster-snapshot.json")), "host-");
         Assert.Equal(["scoped"], views.Reads);
+    }
+
+    sealed class WindowsTheoryAttribute : TheoryAttribute
+    {
+        public WindowsTheoryAttribute(string why)
+        {
+            if (!OperatingSystem.IsWindows()) { Skip = why; }
+        }
     }
 }
