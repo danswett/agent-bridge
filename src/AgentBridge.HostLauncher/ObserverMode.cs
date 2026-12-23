@@ -13,9 +13,9 @@ namespace AgentBridge.HostLauncher;
 // yet: what starts the watchdog comes with the switch's trigger.
 internal static class ObserverMode
 {
-    internal const string Watchdog = "--update-watchdog-v1", Observer = "--update-observer-v1";
+    internal const string Watchdog = "--update-watchdog-v1", Observer = "--update-observer-v1", Commit = "--update-commit-v1";
 
-    internal static bool Requested(string[] args) => args is [Watchdog or Observer, ..];
+    internal static bool Requested(string[] args) => args is [Watchdog or Observer or Commit, ..];
 
     // The installation and profile, or null: exactly [mode, --profile, name] with a name the host accepts, from the
     // installation's root image only (beside Update.exe): never a slot's or legacy current's, whose processes a switch or
@@ -32,6 +32,11 @@ internal static class ObserverMode
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException) { return null; }
     }
 
+    // The committer helper's arguments: [--update-commit-v1, --profile, name, --ask, encoded], from the root image only.
+    internal static (string Root, string Profile, CommitHelper.Ask Ask)? ParseCommit(string[] args, string imageFolder) =>
+        args is [Commit, "--profile", var profile, "--ask", var encoded] && Parse([Observer, "--profile", profile], imageFolder) is { } where
+            && CommitHelper.Decode(encoded) is { } ask ? (where.Root, where.Profile, ask) : null;
+
     // The update's own processes on the root image, by pid and exact start: this observer, and the watchdog its readiness
     // names. Readiness that cannot be read names none (the process then counts as a root alias, and recovery waits).
     internal static Func<int, long, bool> ControlOf(UpdateObserver.Identity self, Func<UpdateObserver.Readiness?> readiness) => (pid, started) =>
@@ -45,6 +50,22 @@ internal static class ObserverMode
 
     internal static async Task<int> RunAsync(string[] args)
     {
+        if (args is [Commit, ..])
+        {
+            if (ParseCommit(args, AppContext.BaseDirectory) is not { } commit) { Console.Error.WriteLine("update-mode-arguments-refused"); return 2; }
+            var commitLog = LauncherLog.For(Path.Combine(ProfileFolders.DefaultRoot, commit.Profile));
+            UpdateObserver.Identity me;
+            using (var self = Process.GetCurrentProcess()) { me = new(self.Id, self.StartTime.ToUniversalTime().Ticks); }
+            string? refused;
+            // Whatever the files did, it is said and the exit is a failure; the durable records are the observer's to reconcile.
+            try { refused = await new CommitHelper(commit.Root, InstallProcesses.ForThisMachine(commit.Root)).RunAsync(commit.Ask, me); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or System.Text.Json.JsonException)
+            {
+                refused = $"{e.GetType().Name}: {e.Message}";
+            }
+            commitLog(refused is null ? $"update commit: generation {commit.Ask.Generation} published" : $"update commit: not published: {refused}");
+            return refused is null ? 0 : 1;
+        }
         if (Parse(args, AppContext.BaseDirectory) is not { } where) { Console.Error.WriteLine("update-mode-arguments-refused"); return 2; }
         var profileFolder = Path.Combine(ProfileFolders.DefaultRoot, where.Profile);
         var log = LauncherLog.For(profileFolder);

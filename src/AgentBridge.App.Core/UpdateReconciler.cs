@@ -8,13 +8,15 @@ namespace AgentBridge.App.Core;
 // unpublished switch. A published switch (the pointer carries the transaction's generation) is recovery's, never an
 // abort. Restoring the old host and clearing the records after its acknowledgment come with their own slices. No
 // caller yet.
-public sealed class UpdateReconciler(string root, TimeProvider? time = null, Func<int, long, bool>? running = null)
+public sealed class UpdateReconciler(string root, TimeProvider? time = null, Func<int, long, bool>? running = null,
+    Func<int, long, bool>? helperMayRun = null)
 {
     readonly string root = Path.GetFullPath(root);
     readonly TimeProvider time = time ?? TimeProvider.System;
     readonly Func<int, long, bool> running = running ?? UpdateObserver.Running;
-    // Clearing an intent needs its helper proven gone: a process that cannot be inspected may still run.
-    readonly Func<int, long, bool> helperMayRun = running ?? WriterIntent.Alive;
+    // Clearing an intent needs its helper proven gone: a process that cannot be inspected may still run. A caller whose
+    // running is positive proof (the observer loop) passes its may-run probe separately.
+    readonly Func<int, long, bool> helperMayRun = helperMayRun ?? running ?? WriterIntent.Alive;
 
     // What it found or did: idle, intent-cleared (a lone writer intent whose helper exited), owner-live, published,
     // pointer-changed, no-handoff, mismatch, aborted (abort intent now durable) or unreadable. Everything but aborted and
