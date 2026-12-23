@@ -31,6 +31,7 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
     List<HistoryTurn> kept = [];
     int first; // kept[0]'s position in the session, for turn ids
     string? owner; // the session kept is loaded for
+    string? unreadable; // a session whose file could not be read, so never written over
     bool limited, replayLimited;
     Building? running;
     DateTimeOffset shown;
@@ -93,8 +94,10 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
     void Own(string session)
     {
         if (owner == session) { return; }
-        var file = Load(folder, session, out _);
-        (owner, kept, first, limited) = (session, file?.Turns ?? [], file?.First ?? 0, file?.Limited ?? false);
+        var file = Load(folder, session, out var failed);
+        // A file there but unreadable now is never taken for an empty one: nothing is written over it, and the next turn reads it again (#9599 review).
+        if (file is null && !ReferenceEquals(failed, HistoryResult.Gone)) { (owner, unreadable, kept, first, limited) = (null, session, [], 0, false); return; }
+        (owner, unreadable, kept, first, limited) = (session, null, file?.Turns ?? [], file?.First ?? 0, file?.Limited ?? false);
     }
     public void BeginReplay() => (replayed, replaying) = ([], null);
     public void ApplyReplay(JsonElement update)
@@ -149,7 +152,9 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         // Lost parts relax only what may be among them: tools or responses at their cap, or what the byte budget dropped from a turn big
         // enough to be fitted. The budget drops the oldest tools, then reasoning, then earlier responses, so a kept tool or reasoning part
         // means every response is whole. Lost reasoning alone relaxes nothing, so "NOT OK" still never replaces "OK" (#9599 review).
-        var lost = saved.Truncated == true || saved.PartsMore > 0;
+        // Truncated also marks a turn whose prompt or a part was only cut; that alone loses no part.
+        var cutOnly = saved.Parts.Any(p => p.Truncated == true) || saved.Prompt?.Truncated == true;
+        var lost = saved.PartsMore > 0 || saved.Truncated == true && (!cutOnly || ProtocolJson.ByteCount(saved) * 2 >= HistoryLimits.MaxTurnBytes);
         var fitted = lost && ProtocolJson.ByteCount(saved) * 2 >= HistoryLimits.MaxTurnBytes;
         var lostTools = fitted || lost && savedTools.Length >= HistoryLimits.ToolsPerTurn;
         var lostSaid = fitted && savedTools.Length == 0 && Count(saved, HistoryPartKind.Reasoning) == 0
@@ -179,7 +184,7 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
     {
         lock (writes)
         {
-            if (Interlocked.Exchange(ref pending, null) is not { } p || !Named(p.Session)) { return; }
+            if (Interlocked.Exchange(ref pending, null) is not { } p || !Named(p.Session) || p.Session == unreadable) { return; }
             var path = Path.Combine(folder, p.Session + ".json");
             var temp = path + ".tmp";
             try
@@ -287,10 +292,13 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
             while (parts.Count(p => p.Kind == kind) > cap) { parts.RemoveAt(parts.FindIndex(p => p.Kind == kind)); dropped++; }
         }
         var prompt = turn.Prompt is { } words ? Limits.KeepStart(words, HistoryLimits.Prompt)! : null;
+        var promptCut = prompt is not null && (turn.PromptCut || prompt.Length < turn.Prompt!.Length);
+        // A turn missing any of its text is truncated, not only one that lost parts (v1-history; #9599 review).
+        var truncated = dropped > 0 || promptCut || parts.Any(p => p.Truncated == true);
         return HistoryBudget.Fit(new HistoryTurn
         {
-            Kind = turn.Kind, Id = IdOf(ordinal, prompt), At = turn.At, Parts = parts, PartsMore = dropped > 0 ? dropped : null, Truncated = dropped > 0 ? true : null,
-            Prompt = prompt is null ? null : new() { Text = prompt, Truncated = turn.PromptCut || prompt.Length < turn.Prompt!.Length ? true : null, From = turn.From },
+            Kind = turn.Kind, Id = IdOf(ordinal, prompt), At = turn.At, Parts = parts, PartsMore = dropped > 0 ? dropped : null, Truncated = truncated ? true : null,
+            Prompt = prompt is null ? null : new() { Text = prompt, Truncated = promptCut ? true : null, From = turn.From },
         });
     }
     void Keep(List<HistoryTurn> turns, HistoryTurn turn)
@@ -312,8 +320,10 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         if (end < 0) { return HistoryResult.StaleCursor; }
         var newestFirst = all.Take(end).Reverse().Take(Math.Clamp(limit, 1, HistoryLimits.MaxTurns)).ToList();
         var page = newestFirst.Take(newestFirst.Count == 0 ? 0 : HistoryBudget.FitsInPage(newestFirst)).Reverse().ToList();
-        return end - page.Count > 0 ? new() { Turns = page, Before = page[0].Id }
-            : new() { Turns = page, Start = new() { At = all.FirstOrDefault()?.At, Limited = file.Limited ? true : null } };
+        // Partial: a turn on the page is missing some of its text, as HistoryReader marks it.
+        bool? partial = page.Any(t => t.Truncated == true || t.Unreadable == true) ? true : null;
+        return end - page.Count > 0 ? new() { Turns = page, Before = page[0].Id, Partial = partial }
+            : new() { Turns = page, Start = new() { At = all.FirstOrDefault()?.At, Limited = file.Limited ? true : null }, Partial = partial };
     }
     static TranscriptFile? Load(string folder, string session, out HistoryResult? failed)
     {

@@ -454,4 +454,53 @@ public sealed class KeeperTranscriptTests
         }
         finally { Directory.Delete(folder, true); }
     }
+
+    // A transcript that cannot be read now (not one that is gone) is never taken for an empty one, so a new turn never overwrites it (#9599 review).
+    [Fact]
+    public void An_unreadable_transcript_is_never_overwritten()
+    {
+        var folder = Folder();
+        try
+        {
+            Directory.CreateDirectory(folder);
+            var path = Path.Combine(folder, "sess_1.json");
+            File.WriteAllText(path, "{ not json");
+            var kept = new KeeperTranscript(folder);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            kept.Apply(JsonSerializer.SerializeToElement(new { sessionUpdate = "agent_message_chunk", content = new { type = "text", text = "r" } }));
+            kept.End("sess_1");
+            kept.Flush();
+            Assert.Equal("{ not json", File.ReadAllText(path));
+            File.Delete(path);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "q");
+            kept.End("sess_1");
+            kept.Flush();
+            Assert.Equal<string>(["q"], KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Prompt!.Text));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // A turn missing any of its text (a cut prompt or a cut part) is marked truncated, and a page holding one is partial (#9599 review).
+    [Fact]
+    public void A_cut_turn_is_truncated_and_its_page_partial()
+    {
+        var folder = Folder();
+        try
+        {
+            var kept = new KeeperTranscript(folder);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            kept.Apply(JsonSerializer.SerializeToElement(new { sessionUpdate = "agent_message_chunk", content = new { type = "text", text = new string('x', AgentBridge.Protocol.HistoryLimits.Response + 1) } }));
+            kept.End("sess_1");
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, new string('y', AgentBridge.Protocol.HistoryLimits.Prompt + 1));
+            kept.End("sess_1");
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "whole");
+            kept.End("sess_1");
+            kept.Flush();
+            var page = KeeperTranscript.Read(folder, "sess_1", null, 50);
+            Assert.Equal<bool?>([true, true, null], page.Turns!.Select(t => t.Truncated));
+            Assert.True(page.Partial);
+            Assert.Null(KeeperTranscript.Read(folder, "sess_1", null, 1).Partial);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
 }
