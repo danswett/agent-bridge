@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -220,9 +221,13 @@ public static partial class InstallStateFile
     // Writes the next record over the one the caller read: `expected` is that record, or null when the caller found
     // none it could use. Written is null, with the reason, when the record on disk is no longer that one or the write
     // failed; nothing is thrown and the old record is whole, so the caller looks again. The generation rises by one.
-    // Members this release does not know are kept. beforeReplace runs with the new bytes durable and the old record
-    // still in place (tests stop there).
-    public static (InstallState? Written, string? Why) Write(string root, InstallState? expected, InstallState next, Action? beforeReplace = null)
+    // Members this release does not know are kept. `at` is told each point a power cut could fall at (tests take the
+    // disk there): "staging" before the new bytes, "staged" with them durable beside the old record, "marked" with the
+    // generation kept in the lock too, "replaced" after the one rename. Whichever it falls at, the record still loads,
+    // the generation never goes back, and the next write tries to clear what a cut left. A staged file it cannot delete (one
+    // held open by a scanner, say) is only clutter: it is never read, and the write goes ahead rather than every later write
+    // failing on it until a person clears it (#8828 review).
+    public static (InstallState? Written, string? Why) Write(string root, InstallState? expected, InstallState next, Action<string>? at = null)
     {
         var path = Path.Combine(root, FileName);
         var staging = Path.Combine(root, $".state-{Guid.NewGuid():N}.tmp");
@@ -230,11 +235,16 @@ public static partial class InstallStateFile
         {
             if ((next.Current.Invalid ?? next.Previous?.Invalid ?? next.Pending?.Invalid) is { } bad) { return (null, $"the next record names a version that cannot be used: {bad}"); }
             if (Linked(path)) { return (null, "a link is in the record's path"); }
-            using var writer = Lock(root);
+            using var writer = Lock(root, out var created);
             if (writer is null) { return (null, "another writer holds the record"); }
+            // The lock's name is durable before the high-water it holds is relied on (#8828 review).
+            if (created) { SyncDirectory(root); }
             var disk = Read(root);
             if (expected is null ? disk.Read == StateRead.Ok : disk.State != expected) { return (null, "the record changed since it was read"); }
-            var written = next with { Generation = Math.Max(disk.State?.Generation ?? 0, next.Generation - 1) + 1 };
+            long generation;
+            try { generation = checked(Math.Max(Math.Max(disk.State?.Generation ?? 0, HighWater(writer)), next.Generation - 1) + 1); }
+            catch (OverflowException) { return (null, "the generation can go no higher"); }
+            var written = next with { Generation = generation };
             var json = Kept(path);
             json["Current"] = Node(written.Current);
             json["Previous"] = Node(written.Previous);
@@ -244,11 +254,25 @@ public static partial class InstallStateFile
                 { ["Version"] = p.Version, ["Count"] = p.Count, ["LastAt"] = p.LastAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture) })]);
             var bytes = JsonSerializer.SerializeToUtf8Bytes(json);
             if (bytes.Length > Limit) { return (null, "the next record is larger than a record may be"); }
+            // With the lock held no other write is under way, so a staged record here is one a cut left; one that will not go
+            // is left for the next write.
+            foreach (var left in Directory.GetFiles(root, ".state-*.tmp"))
+            {
+                try { File.Delete(left); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+            at?.Invoke("staging");
             using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             { file.Write(bytes); file.Flush(flushToDisk: true); }
-            beforeReplace?.Invoke();
+            at?.Invoke("staged");
+            HighWater(writer, written.Generation);
+            at?.Invoke("marked");
             // One rename: a reader sees the old record or the new one, and a power cut leaves one of them whole.
-            File.Move(staging, path, overwrite: true);
+            // On Windows the rename is written through (#8828 review): it is on the disk, not only in the cache, before "replaced".
+            // Elsewhere the rename is durable once the folder holding it is synced (#8828 review).
+            if (!OperatingSystem.IsWindows()) { File.Move(staging, path, overwrite: true); SyncDirectory(root); }
+            else if (!MoveFileEx(staging, path, 0x9)) { throw new IOException("write-through replace failed", Marshal.GetHRForLastWin32Error()); } // REPLACE_EXISTING | WRITE_THROUGH
+            at?.Invoke("replaced");
             return (written, null);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or NotSupportedException or System.Security.SecurityException)
@@ -260,17 +284,69 @@ public static partial class InstallStateFile
         }
     }
 
+    [DllImport("kernel32", EntryPoint = "MoveFileExW", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool MoveFileEx(string from, string to, int flags);
+
+    // Unix makes a create or rename durable only once its directory is fsynced. Windows has no managed directory flush;
+    // the record's replace is written through there instead.
+    static void SyncDirectory(string directory)
+    {
+        if (OperatingSystem.IsWindows()) { return; }
+        var closeOnExec = OperatingSystem.IsLinux() ? 0x80000 : OperatingSystem.IsMacOS() ? 0x1000000 : 0;
+        using var handle = new Microsoft.Win32.SafeHandles.SafeFileHandle((nint)OpenUnix(directory, closeOnExec), ownsHandle: true);
+        if (handle.IsInvalid || SyncUnix(handle) != 0) { throw new IOException($"record directory sync failed ({Marshal.GetLastPInvokeError()})"); }
+    }
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)] static extern int OpenUnix(string path, int flags);
+    [DllImport("libc", EntryPoint = "fsync", SetLastError = true)] static extern int SyncUnix(Microsoft.Win32.SafeHandles.SafeFileHandle handle);
+
     // A handle, so a writer that dies lets go by itself. Tried for a second and then given up: a hung writer delays
     // this look, and the next look tries again.
-    static FileStream? Lock(string root)
+    static FileStream? Lock(string root, out bool created)
     {
+        var path = Path.Combine(root, ".state.lock");
         for (var tries = 0; ; tries++)
         {
-            try { return new(Path.Combine(root, ".state.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None); }
+            created = !File.Exists(path);
+            try { return new(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None); }
             catch (DirectoryNotFoundException) { return null; }
             catch (IOException) when (tries < 20) { Thread.Sleep(50); }
             catch (IOException) { return null; }
         }
+    }
+
+    // The highest generation written here (#8403 C6), kept in the lock before the record it names: a record rebuilt
+    // from damage carries on above it, so no copy read before the damage matches one written after. Two slots, each
+    // 19 digits, a space and 8 hex digits of their SHA-256; a write goes over the lower or unreadable one only, so a
+    // power cut tearing it leaves the higher whole, and a torn slot fails its check rather than reading lower (#8828).
+    const int MarkSlot = 28;
+
+    static long HighWater(FileStream held) => HighWater(held, out _);
+
+    static long HighWater(FileStream held, out int lower)
+    {
+        var bytes = new byte[MarkSlot * 2];
+        held.Position = 0;
+        var read = held.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+        var first = Kept(bytes.AsSpan(0, Math.Min(read, MarkSlot)));
+        var second = read > MarkSlot ? Kept(bytes.AsSpan(MarkSlot, read - MarkSlot)) : 0;
+        lower = first <= second ? 0 : 1;
+        return Math.Max(first, second);
+    }
+
+    static long Kept(ReadOnlySpan<byte> slot) =>
+        slot.Length == MarkSlot && slot[19] == (byte)' ' && slot[20..].SequenceEqual(Check(slot[..19]))
+        && long.TryParse(slot[..19], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var high) ? high : 0;
+
+    static byte[] Check(ReadOnlySpan<byte> digits) =>
+        System.Text.Encoding.ASCII.GetBytes(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(digits), 0, 4));
+
+    static void HighWater(FileStream held, long generation)
+    {
+        HighWater(held, out var lower);
+        var digits = System.Text.Encoding.ASCII.GetBytes(generation.ToString("D19", System.Globalization.CultureInfo.InvariantCulture));
+        held.Position = lower * MarkSlot;
+        held.Write([.. digits, (byte)' ', .. Check(digits)]);
+        held.Flush(flushToDisk: true);
     }
 
     // What is on disk now, to carry the members this release does not know into the next record.
