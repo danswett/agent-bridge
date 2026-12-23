@@ -19,7 +19,7 @@ public sealed class LandingLandTests : IDisposable
 
     // change edits member N's snapshot. squash: the tree GitHub's squash of #7 and #8 gets. racedAfter: the member after
     // whose merge something else writes main. failing: a call kind, or "merge8", that GitHub refuses.
-    (int Exit, string Log, string Calls) Run(Action<int, JsonNode, JsonNode>? change = null, string gates = "completed=success", string? squash = null, int racedAfter = 0,
+    (int Exit, string Log, string Calls) Run(Action<int, JsonNode, JsonNode>? change = null, string gates = "completed=success@1", string? squash = null, int racedAfter = 0,
         string failing = "", string? tipParents = null, string mainNow = Main + " SUCCESS " + Generation, string members = "7@" + Head + ",8@" + Head)
     {
         var main = Main;
@@ -31,7 +31,8 @@ public sealed class LandingLandTests : IDisposable
             var path = a[1].StartsWith("repos/o/r/", StringComparison.Ordinal) ? a[1]["repos/o/r/".Length..] : "";
             var kind = all.Contains("query=@") ? "snapshot" : all.Contains("mergePullRequest(") ? "merge" + a.First(x => x.StartsWith("id=PR_", StringComparison.Ordinal))[6..]
                 : all.Contains("merge-rule-generation") ? "still" : path == "pulls/9" ? "pull" : path == "git/ref/heads/main" ? "main"
-                : path.StartsWith("git/commits/", StringComparison.Ordinal) ? "commit" : path.StartsWith($"commits/{Tip}/check-runs?", StringComparison.Ordinal) ? "gates" : "other";
+                : path.StartsWith("git/commits/", StringComparison.Ordinal) ? "commit" : path.StartsWith($"commits/{Tip}/check-runs?", StringComparison.Ordinal) ? "gates"
+                : path.StartsWith($"actions/workflows/ci.yml/runs?head_sha={Tip}&", StringComparison.Ordinal) ? "runs" : "other";
             calls.Add(kind);
             if (kind == "other" || failing.Split(' ').Contains(kind) || (kind == "main" && failing == "main-after" && main != Main)) return (1, "", "gh: refused (HTTP 500)\nmore");
             switch (kind)
@@ -39,6 +40,7 @@ public sealed class LandingLandTests : IDisposable
                 case "pull": return (0, $"open landing/abc-1 {Tip} main o/r {Tested}\n", "");
                 case "main": return (0, main + "\n", "");
                 case "gates": return (0, gates + "\n", "");
+                case "runs": return (0, "1:1:completed\n", "");
                 case "commit": return (0, (a[3].Contains("parents", StringComparison.Ordinal) ? commits[path[12..]] : commits[path[12..]].Split(' ')[0]) + "\n", "");
                 case "still":
                     var now = mainNow.Split(' ');
@@ -79,7 +81,7 @@ public sealed class LandingLandTests : IDisposable
     {
         var run = Run();
 
-        Assert.Equal((0, "commit commit pull main commit gates snapshot snapshot still merge7 main commit merge8 main commit"), (run.Exit, run.Calls));
+        Assert.Equal((0, "commit commit pull main commit runs gates gates runs snapshot snapshot still merge7 main commit merge8 main commit"), (run.Exit, run.Calls));
         Assert.EndsWith($"landing: landed #7 at {Head} as {M7}\nlanding: landed #8 at {Head} as {M8}\nlanding: complete main={M8} tree={T2}\n", run.Log, StringComparison.Ordinal);
         Assert.Equal((Facts(true, "7=" + M7, "8=" + M8) + Generation + "\n", $"- landing: complete main={M8} tree={T2}\n"), (File.ReadAllText(outputs), File.ReadAllText(summary)));
     }
@@ -123,14 +125,14 @@ public sealed class LandingLandTests : IDisposable
 
     public static TheoryData<string, Action<int, JsonNode, JsonNode>?, string, string?, string> Refusals => new()
     {
-        { "the verdict is not green", null, "completed=failure", null, Main + " SUCCESS " + Generation },
-        { $"#8: arm-check did not say yes at {Head}", (n, pr, _) => { if (n == 8) pr["isDraft"] = true; }, "completed=success", null, Main + " SUCCESS " + Generation },
-        { "#7: it is armed for GitHub's auto-merge", (n, pr, _) => { if (n == 7) pr["autoMergeRequest"] = new JsonObject(); }, "completed=success", null, Main + " SUCCESS " + Generation },
-        { "#8: GitHub's merge state is BLOCKED", (n, pr, _) => { if (n == 8) pr["mergeStateStatus"] = "BLOCKED"; }, "completed=success", null, Main + " SUCCESS " + Generation },
-        { $"#8: its snapshot read main at {Hex('e')}", (n, _, target) => { if (n == 8) target["oid"] = Hex('e'); }, "completed=success", null, Main + " SUCCESS " + Generation },
-        { $"the candidate's commit {Hex('3')} is not a single-parent commit", null, "completed=success", $"{Hex('2')},{Hex('9')}", Main + " SUCCESS " + Generation },
-        { $"the candidate's commits lead to {Hex('2')}, not to main at {Main}, in 1 steps", null, "completed=success", "one-member", Main + " SUCCESS " + Generation },
-        { "main or its generation moved since the verdict was read (", null, "completed=success", null, Main + " FAILURE " + Generation },
+        { "the verdict is not green", null, "completed=failure@1", null, Main + " SUCCESS " + Generation },
+        { $"#8: arm-check did not say yes at {Head}", (n, pr, _) => { if (n == 8) pr["isDraft"] = true; }, "completed=success@1", null, Main + " SUCCESS " + Generation },
+        { "#7: it is armed for GitHub's auto-merge", (n, pr, _) => { if (n == 7) pr["autoMergeRequest"] = new JsonObject(); }, "completed=success@1", null, Main + " SUCCESS " + Generation },
+        { "#8: GitHub's merge state is BLOCKED", (n, pr, _) => { if (n == 8) pr["mergeStateStatus"] = "BLOCKED"; }, "completed=success@1", null, Main + " SUCCESS " + Generation },
+        { $"#8: its snapshot read main at {Hex('e')}", (n, _, target) => { if (n == 8) target["oid"] = Hex('e'); }, "completed=success@1", null, Main + " SUCCESS " + Generation },
+        { $"the candidate's commit {Hex('3')} is not a single-parent commit", null, "completed=success@1", $"{Hex('2')},{Hex('9')}", Main + " SUCCESS " + Generation },
+        { $"the candidate's commits lead to {Hex('2')}, not to main at {Main}, in 1 steps", null, "completed=success@1", "one-member", Main + " SUCCESS " + Generation },
+        { "main or its generation moved since the verdict was read (", null, "completed=success@1", null, Main + " FAILURE " + Generation },
     };
 
     [Theory]
