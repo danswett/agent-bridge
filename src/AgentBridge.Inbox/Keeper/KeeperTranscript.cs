@@ -113,8 +113,8 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
     {
         if (replayed is null) { return; }
         var kind = Text(update, "sessionUpdate");
-        // Only history content makes a turn: a load's commands or usage update never saves an empty one (#9600 review).
-        if (kind is not ("user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk" or "tool_call" or "tool_call_update")) { return; }
+        // Only history content (a plan included, N16b) makes a turn: a load's commands or usage update never saves an empty one (#9600 review).
+        if (kind is not ("user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk" or "tool_call" or "tool_call_update" or "plan")) { return; }
         if (replaying is null || kind == "user_message_chunk" && replaying.Parts.Count > 0)
         {
             if (replaying is not null) { Keep(replayed, Finish(replaying, replayed.Count)); }
