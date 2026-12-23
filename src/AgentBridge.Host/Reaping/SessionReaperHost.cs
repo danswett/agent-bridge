@@ -12,7 +12,7 @@ public static class SessionReaperHost
         // Native evidence provides guarded quiescence only; durable stop observations are deny-only and cannot prove coverage.
         // Roles, custody/completion, git/PR state and verdicts remain unproved.
         SessionReaperService service = new(folder, machine, (config, ct) => SessionReaperNativeEvidence.ReadAsync(machine, source, TimeProvider.System, ct,
-            config.StalePolicy ? health : null), () => Settings(folder), log, stopping: stopping);
+            config.StalePolicy ? health : null, config), () => Settings(folder), log, stopping: stopping);
         EventHandler<SessionChange> changed = (_, _) => service.Nudge();
         source.Changed += changed;
         service.Subscription = new Unsubscribe(() => source.Changed -= changed);

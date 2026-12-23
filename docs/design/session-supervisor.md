@@ -212,6 +212,15 @@ process, never the host run or host entry time, so after a restart the lane jour
 keyed notice id answers Known instead of sending again. Without a native start no
 notice is sent. Other planners remain dry-run; authority checks and
 immediate-completion migration remain separately reviewed work.
+**Unresponsive evidence (G4a):** with stalePolicy and `reaper.unresponsiveEvidence`
+(default off) both on, the native producer marks a Working turn Unresponsive when
+neither its last progress nor its newest transcript record has moved for
+`reaper.unresponsiveQuietMinutes` (whole minutes 1-1440, default 10), it has no running
+tool, background work, question or error, and the next reaper pass, within 20 minutes,
+finds the same PID, process start and transcript times. That unchanged reconfirmation is
+the bounded probe: nothing is typed or sent. The state starts at the stalled transcript
+time, so a host restart reconfirms once and names the same episode. The mark only feeds
+the G2 notice; it never ends or kills a session.
 
 Recovery/probing has bounded attempts, concurrency and backoff per episode.
 The initial proposal is one probe, at most ten seconds, after 60 seconds of
