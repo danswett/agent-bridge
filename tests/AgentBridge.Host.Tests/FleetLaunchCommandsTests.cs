@@ -214,7 +214,14 @@ public sealed class FleetLaunchCommandsTests
             if (op == LaunchProtocol.Launch) { sent = Assert.IsType<FleetLaunchInput>(data); }
             return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)(Receipt(true) with { Grant = Guid.Empty, Generation = 0, Caps = null, Usage = null }) : new { }, ProtocolJson.Options));
         });
-        if (withWorkspace) { Assert.Equal((2, (FleetLaunchInput?)null), (result.Exit, sent)); return; }
+        if (withWorkspace)
+        {
+            Assert.Equal((2, (FleetLaunchInput?)null), (result.Exit, sent));
+            // #8247 review: a resume-rule refusal names resume, as the equivalent JSON input does.
+            Assert.Equal("resume", result.Json.GetProperty("field").GetString());
+            Assert.Contains("fleet launch: bad field resume", result.Error);
+            return;
+        }
         Assert.Equal((resumed, "", "resume " + resumed), (sent!.Resume, sent.Workspace, sent.Name));
     }
 
@@ -387,6 +394,25 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, FleetLaunchCommands.WatchOp }, channels[1].Calls);
         Assert.True(channels.All(c => c.Disposed));
         Assert.Contains("resolving by request id", error.ToString());
+    }
+
+    // #9072: fleet launch --help (or -h) prints the usage, exits 0 and sends nothing.
+    [Theory]
+    [InlineData("--help")]
+    [InlineData("-h")]
+    public async Task Help_prints_the_usage_and_sends_nothing(string flag)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, await FleetLaunchCommands.RunAsync(["fleet", "launch", flag], "unused", output, error, "fixture",
+            (_, _) => throw new InvalidOperationException("sent"), new StringReader("")));
+        Assert.StartsWith("usage: fleet launch ", output.ToString());
+        Assert.Contains("--request", output.ToString());
+        // #9080 review: the exclusive modes are alternatives, not one combined synopsis.
+        Assert.Contains("(--name <name> --workspace <name|path> | --resume <session id> [--name <name>])", output.ToString());
+        Assert.Contains("or: fleet launch --json <file|-> [--profile <name>] [--wait [seconds]]", output.ToString());
+        Assert.DoesNotContain("[--resume", output.ToString());
+        Assert.Empty(error.ToString());
     }
 
     sealed class LostReplyChannel(bool loses) : IClientChannel
@@ -887,6 +913,14 @@ public sealed class FleetLaunchCommandsTests
         Assert.Contains("\"headless\":false", JsonSerializer.Serialize(sent, ProtocolJson.Options));
     }
 
+    [Fact]
+    public async Task Typed_then_headless_refuses_naming_headless()
+    {
+        var result = await Run([.. HeadlessFlags[..^1], "--typed", "--headless"], (_, _) => throw new Exception("must not connect"));
+        Assert.Equal((2, "headless"), (result.Exit, result.Json.GetProperty("field").GetString()));
+        Assert.Contains("fleet launch: bad field headless", result.Error);
+    }
+
     [Theory]
     [InlineData("--headless")]
     [InlineData("--typed")]
@@ -899,6 +933,12 @@ public sealed class FleetLaunchCommandsTests
         var result = await Run([.. HeadlessFlags, .. extra.Split(' ')], (_, _) => throw new Exception("must not connect"));
         Assert.Equal(2, result.Exit);
         Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
+        // #8247 review: the flag refusal names headless, as the equivalent JSON input does.
+        if (extra.Split(' ')[0] is "--effort" or "--context" or "--typed")
+        {
+            Assert.Equal("headless", result.Json.GetProperty("field").GetString());
+            Assert.Contains("fleet launch: bad field headless", result.Error);
+        }
     }
 
     [Theory]
@@ -962,6 +1002,9 @@ public sealed class FleetLaunchCommandsTests
         Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
         Assert.False(result.Json.TryGetProperty("remaining", out _));
         Assert.Equal(0, calls);
+        // #8247 review: a NUL path is refused as --json before File.OpenText, so the refusal names it.
+        Assert.Equal("--json", result.Json.GetProperty("field").GetString());
+        Assert.Contains("fleet launch: bad field --json", result.Error);
     }
 
     [Theory]
@@ -1039,6 +1082,69 @@ public sealed class FleetLaunchCommandsTests
             input: json.ToJsonString());
         Assert.Equal(2, result.Exit);
         Assert.False(result.Json.GetProperty("uncertain").GetBoolean());
+        Assert.Equal(field, result.Json.GetProperty("field").GetString());
+        Assert.Contains($"fleet launch: bad field {field}", result.Error);
+    }
+
+    [Theory]
+    [InlineData("""{"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","workspace":"repo","agent":"claude"}""", "name")]
+    [InlineData("""{"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","name":"n","workspace":"repo","agent":"claude","agent":"copilot"}""", "agent")]
+    [InlineData("""{"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","name":"n","workspace":"repo","agent":"copilot","headless":true,"effort":"high"}""", "headless")]
+    [InlineData("""{"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","name":"n","workspace":"repo","agent":"claude","isolated":"yes"}""", "isolated")]
+    [InlineData("""{"request":""", "--json")]
+    [InlineData("""[1]""", "launch")]
+    public async Task Bad_json_names_its_field_without_serializer_text(string json, string field)
+    {
+        var result = await Run(["fleet", "launch", "--json", "-"], (_, _) => throw new Exception("must not connect"), input: json);
+        Assert.Equal((2, "bad-argument", field), (result.Exit, result.Json.GetProperty("reason").GetString(),
+            result.Json.GetProperty("field").GetString()));
+        Assert.Contains($"fleet launch: bad field {field}", result.Error);
+        Assert.DoesNotContain("Path:", result.Error);
+    }
+
+    [Theory]
+    [InlineData(new[] { "--wait", "0" }, "--wait")]
+    [InlineData(new[] { "--bogus", "x" }, "--bogus")]
+    [InlineData(new[] { "--target", "nowhere" }, "target")]
+    // #8247 review: a known hyphenated flag is named by its trusted field name, which the sanitizer keeps.
+    [InlineData(new[] { "--launch-profile", "a", "--launch-profile", "b" }, "launchProfile")]
+    [InlineData(new[] { "--display-role", "a", "--display-role", "b" }, "displayRole")]
+    [InlineData(new[] { "--prompt-file", "" }, "promptFile")]
+    public async Task Bad_flags_name_their_flag(string[] extra, string field)
+    {
+        var result = await Run([.. Flags, .. extra], (_, _) => throw new Exception("must not connect"));
+        Assert.Equal((2, field), (result.Exit, result.Json.GetProperty("field").GetString()));
+        Assert.Contains($"fleet launch: bad field {field}", result.Error);
+    }
+
+    [Fact]
+    public async Task A_field_name_from_input_is_kept_only_when_short_and_plain()
+    {
+        var result = await Run(["fleet", "launch", "--json", "-"], (_, _) => throw new Exception("must not connect"),
+            input: """{"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","name":"n","workspace":"repo","agent":"claude","bad field\n":1,"bad field\n":2}""");
+        Assert.Equal(2, result.Exit);
+        Assert.False(result.Json.TryGetProperty("field", out _));
+        Assert.DoesNotContain("bad field", result.Error);
+    }
+
+    [Fact]
+    public async Task Json_without_grant_or_version_launches_grantless_version_1()
+    {
+        var expected = Input with { Grant = Guid.Empty };
+        var launches = 0;
+        var result = await Run(["fleet", "launch", "--json", "-"], (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch)
+            {
+                launches++;
+                Assert.Equal(expected, Assert.IsType<FleetLaunchInput>(data));
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)(Receipt(true) with { Grant = Guid.Empty }) : new { }, ProtocolJson.Options));
+        }, input: $$"""{"request":"{{Request}}","name":"{{Input.Name}}","workspace":"repo","agent":"claude"}""");
+        Assert.Equal(0, result.Exit);
+        Assert.Equal(1, launches);
+        Assert.False(result.Json.TryGetProperty("field", out _));
     }
 
     [Theory]

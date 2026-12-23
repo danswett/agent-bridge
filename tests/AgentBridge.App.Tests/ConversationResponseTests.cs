@@ -27,13 +27,18 @@ public sealed class ConversationResponseTests
     [Fact]
     public void Only_another_turns_reply_under_a_followed_end_is_an_arrival_and_the_shown_reply_growing_is_not() => RunProbe("Arrival");
 
+    [Fact]
+    public void A_turns_reply_times_arriving_with_the_same_words_redraw_the_earlier_replys_end() => RunProbe("Times");
+
     static void RunProbe(string run, string? anchor = null)
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (root is not null && !File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent; }
         Assert.NotNull(root);
-        var method = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionView.Conversation.cs")))
-            .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "ShowResponse");
+        var conversation = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionView.Conversation.cs")))
+            .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().ToList();
+        var method = conversation.Single(m => m.Identifier.ValueText == "ShowResponse");
+        var readReplies = conversation.Single(m => m.Identifier.ValueText == "ReadReplies");
         var correction = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionView.Recovery.cs")))
             .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "CorrectAfterLayout");
         var preserve = run == "QueuedUpdate"
@@ -57,7 +62,9 @@ public sealed class ConversationResponseTests
             public sealed class Block : FrameworkElement { }
             public sealed class TurnData { public string? ResponseTurn, Turn; }
             public sealed class SessionData { public TurnData Activity = new(); }
-            public sealed class CardData { public bool HasVoice => true; public string Response = "First response."; public SessionData Session = new(); }
+            public sealed class CardData { public bool HasVoice => true; public string Response = "First response."; public SessionData Session = new();
+                public IReadOnlyList<(string Text, DateTimeOffset? At)>? Parts;
+                public IReadOnlyList<(string Text, DateTimeOffset? At)> Replies => Parts ?? [(Response, null)]; }
             public sealed class Queue {
                 readonly Queue<Action> pending = new();
                 public bool TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority priority, Action action) { pending.Enqueue(action); return true; }
@@ -72,6 +79,7 @@ public sealed class ConversationResponseTests
             public sealed class Probe {
                 ConversationItems blocks = [];
                 readonly MarkdownModel.Growing reply = new();
+                readonly Dictionary<string, IReadOnlyList<MdBlock>> earlier = [];
                 CardData? blocksOf;
                 string? blocksFrom;
                 string? replyTurn;
@@ -103,6 +111,8 @@ public sealed class ConversationResponseTests
                 void EndKeepDone() => endKeepsQueued--;
                 bool UpdateConversationLayout(FrameworkElement content) { content.UpdateLayout(); return true; }
                 bool HistoryAtEnd() => atEnd;
+                bool startShown;
+                bool ReplyStartShown() => startShown;
                 (string Id, double Top)? ReadingHistory() => reading;
                 double Top(FrameworkElement row, Scroll scroll) => row is Block ? scroll.ScrollableHeight - scroll.VerticalOffset : 0;
                 void Anchoring(Scroll scroll, double target) { anchoring = target; scroll.Targets.Add(target); }
@@ -118,6 +128,7 @@ public sealed class ConversationResponseTests
                 }
                 int kept;
                 {{preserve}}
+                {{readReplies}}
                 {{method}}
                 {{correction}}
                 public static void WidthPending() {
@@ -142,6 +153,10 @@ public sealed class ConversationResponseTests
                     Show("First reply.", "t1"); Expect(false, "the first reply shown for a card");
                     Show("A wholly different second reply.", "t2"); Expect(true, "another turn's reply");
                     Show("A wholly different second reply.\n\nAnd a line more.", "t2"); Expect(false, "the same turn growing");
+                    // #7937: the same turn growing with its start in view is held there, as an arrival is, once it outgrows the view.
+                    pane.startShown = true;
+                    Show("A wholly different second reply.\n\nAnd a line more.\n\nAnd another.", "t2"); Expect(true, "the same turn growing, its start in view");
+                    pane.startShown = false;
                     // The same reply redrawn from its stored copy keeps nothing of what was shown, and is no arrival.
                     Show("The second reply as its stored copy words it.", "t2"); Expect(false, "the same turn redrawn whole");
                     Show("A third.", null); Expect(false, "no turn to go by, nothing kept");
@@ -152,6 +167,25 @@ public sealed class ConversationResponseTests
                     Show("", "t4"); Show("The reply the fourth turn ends in.", "t4"); Expect(true, "the reply of a turn first seen empty");
                     pane.atEnd = false; pane.reading = ("row", 10);
                     Show("A fifth, while the reader is back.", "t5"); Expect(false, "a reader not at the end");
+                }
+                // #4581: the replies' times arriving from the stored history, their words unchanged, redraw the earlier reply's end.
+                public static void Times() {
+                    var pane = new Probe();
+                    pane.Card.Response = "First.\n\nSecond.";
+                    pane.Card.Parts = [("First.", null), ("Second.", null)];
+                    pane.ShowResponse(reset: false);
+                    if (pane.blocks.Single(b => b.IsEnd).End is not null) throw new InvalidOperationException("An earlier reply with no time was not ended by a bare rule.");
+                    var sent = new DateTimeOffset(2026, 12, 19, 9, 0, 0, TimeSpan.Zero);
+                    pane.Card.Parts = [("First.", sent), ("Second.", null)];
+                    pane.ShowResponse(reset: false);
+                    if (pane.blocks.Single(b => b.IsEnd).End is null) throw new InvalidOperationException("The earlier reply's time, once known, was never drawn.");
+                    // The same words split elsewhere (count, times and joined text unchanged) move the end.
+                    pane.Card.Response = "First.\n\nMore.\n\nSecond.";
+                    pane.Card.Parts = [("First.\n\nMore.", sent), ("Second.", null)];
+                    pane.ShowResponse(reset: false);
+                    pane.Card.Parts = [("First.", sent), ("More.\n\nSecond.", null)];
+                    pane.ShowResponse(reset: false);
+                    if (pane.blocks.IndexOf(pane.blocks.Single(b => b.IsEnd)) != 1) throw new InvalidOperationException("A reply boundary moving within the same words was not redrawn.");
                 }
                 public static void Run() {
                     var pane = new Probe();

@@ -91,13 +91,19 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     // Mailbox-default PR2: the probe line under a ring's claim, typing slot and doubt fences, but with no ring record, so it owes no
     // sighting and never parks the lane. A probe left whole in the box with no Enter is submitted first, as a ring's own prefix is;
     // only a `fresh` probe pastes. Chief S54 P0 (Dec 16): a recovery (not fresh) that finds only a start of the probe, or a probe whose
-    // Enter was not taken, clears the composer's own probe words (Cleared). Null: busy, or refused before any key.
+    // Enter was not taken, clears the composer's own probe words (Cleared). #8543 review: an agent has no own-text clear, so its
+    // probe whose Enter went is entered once more on an exact read instead. Null: busy, or refused before any key.
     internal DoorbellKeys? Probe(string session, string text, Func<bool> still, Func<bool> enter, bool fresh = true) => InboxOwns(session) ? null : Claimed<DoorbellKeys?>(session, null, sound =>
         composer.SubmitOwnPrefix(session, text, () => enter() && sound()) switch
         {
             true => DoorbellKeys.Submitted,
             null => DoorbellKeys.Uncertain,
-            false when !fresh => composer.ClearOwn(session, text, () => enter() && sound()) switch { true => DoorbellKeys.Cleared, null => DoorbellKeys.Uncertain, false => null },
+            false when !fresh => composer.ClearOwn(session, text, () => enter() && sound()) switch
+            {
+                true => DoorbellKeys.Cleared,
+                null => DoorbellKeys.Uncertain,
+                false => composer.ReenterOwn(session, text, () => enter() && sound()) switch { true => DoorbellKeys.Submitted, null => DoorbellKeys.Uncertain, false => null },
+            },
             false => composer.CanType(session, text) && still() && sound() ? composer.Type(session, text, () => still() && sound(), () => enter() && sound()) : null,
         });
 
@@ -170,6 +176,16 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             if (journal.Rings(session).FirstOrDefault(r => r.Pending) is not { } ring || lastKey.GetValueOrDefault(ring.Id) is var key && key == DateTimeOffset.MaxValue) { return null; }
             if (!submitted.ContainsKey(ring.Id)) { return (ring.Id, key > ring.At ? key : ring.At); }
             return time.GetUtcNow() - key >= SubmitProof ? (ring.Id, key + SubmitProof) : null;
+        }
+    }
+
+    // A Submitted ring whose keys are done and whose proof window is still open: the pump reads its transcript on a session change.
+    internal bool AwaitingSighting(string session)
+    {
+        lock (store.SessionLock(session))
+        {
+            return journal.Rings(session).FirstOrDefault(r => r.Pending) is { } ring && submitted.ContainsKey(ring.Id) &&
+                lastKey.TryGetValue(ring.Id, out var key) && key != DateTimeOffset.MaxValue && time.GetUtcNow() - key < SubmitProof;
         }
     }
 
