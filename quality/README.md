@@ -2314,14 +2314,15 @@ request or touches main, it needs a token that may write contents, and no workfl
 `agent-bridge-quality landing-verdict` (slice T5) reads what the pull request ring said about a candidate, which is tested
 as a pull request from `landing/NAME` into main. It is `green` only when that pull request is open at the candidate's tip,
 main has not moved, GitHub's test merge of it has main and the tip as parents and the candidate's own tree (so the tree the
-ring tested is the tree landing will put on main), every CI pull request run of the tip is finished, and each latest
-`quality-gate` and `app-gate` check run those runs made succeeded: `quality-gate` leaves the app's packaging and tests to
-`app-gate`, so neither alone is the ring's answer. While a run of the tip is unfinished the verdict is `pending` and the gates
-are not read, since a re-run keeps the earlier attempt's gates in view until the new attempt makes its own; the runs are read
+ring tested is the tree landing will put on main), every CI pull request run of the tip is finished, and each of
+those runs made a `quality-gate` and an `app-gate` check run that succeeded: `quality-gate` leaves the app's packaging and
+tests to `app-gate`, so neither alone is the ring's answer, and a run answers only for itself (one that finished with no jobs
+is `red` whatever an older run's gates say). While a run of the tip is unfinished the verdict is `pending` and the gates are
+not read, since a re-run keeps the earlier attempt's gates in view until the new attempt makes its own; the runs are read
 again after the gates, and a run that changed in between is `pending` too. A test merge GitHub has not rebuilt yet is
 `pending`; a gate that finished otherwise, or a finished run with no such gate, is `red`; anything that is not this candidate
-on this main is `void`. An unreadable answer is exit 1 and no verdict. It only reads, and no workflow runs it yet
-(`LandingVerdictTests`).
+on this main is `void`. An unreadable answer, a full page of runs or gates included (one page is read), is exit 1 and no
+verdict. It only reads, and no workflow runs it yet (`LandingVerdictTests`).
 `agent-bridge-quality landing-land` (slice T5) lands a candidate: it squash-merges the members in order, each with
 `expectedHeadOid`. Before the first merge it reads the candidate's commits from the tip back to main (one single-parent
 commit a member, so it knows the tree main must have after each merge), requires `landing-verdict`'s green, judges every
