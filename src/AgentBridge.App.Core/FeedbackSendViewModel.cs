@@ -19,6 +19,7 @@ public sealed class FeedbackSendViewModel : Observable
     readonly IFeedbackSender sender;
     readonly IUiDispatcher ui;
     readonly Func<DateTimeOffset> now;
+    readonly Func<TimeSpan> elapsed;
     readonly Action<string, bool>? announce;
     readonly object gate = new();
     CancellationTokenSource? running;
@@ -28,6 +29,8 @@ public sealed class FeedbackSendViewModel : Observable
     Tone tone = Tone.Progress;
     FeedbackRetry? retry;
     DateTimeOffset? retryAt;
+    // When the AfterDelay wait ends, on the elapsed clock.
+    TimeSpan? retryDue;
     bool closed;
     // Bumped on every send, edit and close, so a result that arrives late is recognised and dropped.
     int generation;
@@ -35,11 +38,13 @@ public sealed class FeedbackSendViewModel : Observable
 
     // announce(speech, urgent) is the live-region hook, like Receipt's: urgent for a failure or refusal
     // (said assertively), polite otherwise. It is called on the UI for each change of the line.
-    public FeedbackSendViewModel(IFeedbackSender sender, IUiDispatcher? ui = null, Func<DateTimeOffset>? now = null, Action<string, bool>? announce = null)
+    // elapsed is a monotonic clock (default: time since boot), which an AfterDelay wait is timed on; now only says when, in words.
+    public FeedbackSendViewModel(IFeedbackSender sender, IUiDispatcher? ui = null, Func<DateTimeOffset>? now = null, Action<string, bool>? announce = null, Func<TimeSpan>? elapsed = null)
     {
         this.sender = sender;
         this.ui = ui ?? InlineDispatcher.Instance;
         this.now = now ?? (() => DateTimeOffset.UtcNow);
+        this.elapsed = elapsed ?? (() => TimeSpan.FromMilliseconds(Environment.TickCount64));
         this.announce = announce;
     }
 
@@ -57,19 +62,26 @@ public sealed class FeedbackSendViewModel : Observable
     public bool CanSend => !closed && bundle is not null && state == FeedbackSendState.Ready;
 
     // What the sender said Try again does: Never hides it; Now and WhenOnline allow it; AfterDelay allows
-    // it once RetryAt has passed. Nothing retries by itself; call RefreshRetry from a timer to update it.
+    // it once RetryAt has passed. Nothing retries by itself; call RefreshRetry when RetryDueIn has run to update it.
     public bool CanRetry => !closed && bundle is not null && state == FeedbackSendState.Failed && retry switch
     {
         FeedbackRetry.Now or FeedbackRetry.WhenOnline => true,
-        FeedbackRetry.AfterDelay => retryAt is null || now() >= retryAt,
+        FeedbackRetry.AfterDelay => !Waiting,
         _ => false,
     };
 
     // Set for AfterDelay only; the screen shows "You can try again at {time}" from RetryHint.
     public DateTimeOffset? RetryAt => retryAt;
-    public string RetryHint => state == FeedbackSendState.Failed && retry == FeedbackRetry.AfterDelay && retryAt is { } at && now() < at
+    public string RetryHint => state == FeedbackSendState.Failed && retry == FeedbackRetry.AfterDelay && retryAt is { } at && Waiting
         ? $"You can try again at {at.ToLocalTime().ToString("t", CultureInfo.CurrentCulture)}."
         : "";
+
+    // #7700: how long until CanRetry and RetryHint next change by time alone (an AfterDelay wait still to run), else null.
+    // Timed on the elapsed clock, so a wall clock moved either way changes neither it nor them.
+    public TimeSpan? RetryDueIn => !closed && state == FeedbackSendState.Failed && retry == FeedbackRetry.AfterDelay && retryDue is { } due && elapsed() is var e && e < due
+        ? due - e : null;
+
+    bool Waiting => retryDue is { } due && elapsed() < due;
 
     // The failure line is the one thing the "Report this" link sits beside.
     public bool Failed => state is FeedbackSendState.Failed or FeedbackSendState.TooLarge or FeedbackSendState.Refused;
@@ -230,7 +242,7 @@ public sealed class FeedbackSendViewModel : Observable
             case FeedbackSendResult.Failed f:
                 Apply(FeedbackSendState.Failed, f.Reason == FeedbackFailureReason.Unconfirmed
                     ? "The upload could not be confirmed. The report is retained and will not be sent again automatically." : FailedText,
-                    Tone.Bad, f.Retry, f.Reason, f.After is { } after ? now() + after : null, true);
+                    Tone.Bad, f.Retry, f.Reason, f.After, true);
                 break;
             case FeedbackSendResult.TooLarge t:
                 Apply(FeedbackSendState.TooLarge, $"Not sent: the report is {Words.Size(t.Bytes)}, over the {Words.Size(t.Max)} limit. Turn off the screenshot or the session turns and send again.", Tone.Bad, null, null, null, true);
@@ -244,10 +256,11 @@ public sealed class FeedbackSendViewModel : Observable
         }
     }
 
-    void Apply(FeedbackSendState s, string text, Tone t, FeedbackRetry? retryKind, FeedbackFailureReason? reason, DateTimeOffset? at, bool urgent)
+    void Apply(FeedbackSendState s, string text, Tone t, FeedbackRetry? retryKind, FeedbackFailureReason? reason, TimeSpan? after, bool urgent)
     {
         retry = retryKind;
-        retryAt = at;
+        retryAt = after is { } a ? now() + a : null;
+        retryDue = after is { } d ? elapsed() + d : null;
         FailureReason = reason;
         Message = text;
         Tone = t;

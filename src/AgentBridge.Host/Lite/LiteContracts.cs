@@ -13,6 +13,8 @@ public sealed record LiteOutcome(LiteKind Kind, string? Code, string Request, st
     public Guid? ReplyTo { get; init; }
     // e-s: whole seconds until the target's update deadline, only on a send held pending host-updating (inbox-contract §7.2).
     public int? RetryAfter { get; init; }
+    // The files the sending host read and hashed for this send, for its audit row only; never on the wire.
+    [System.Text.Json.Serialization.JsonIgnore] public IReadOnlyList<LiteFile>? Files { get; init; }
 }
 public sealed record LiteSendInput(string Machine, string Session, string Text, long? SentAt = null, string Priority = "normal", string? Reason = null, string? Request = null, string? Topic = null, Guid? ReplyTo = null) // Text max 4096 chars
 {
@@ -20,6 +22,8 @@ public sealed record LiteSendInput(string Machine, string Session, string Text, 
     public RoleSeatPut? Seat { get; init; }
     // Agent attachments (S1, LiteAttachments): full paths of files to send with the text, to a headless session here or on another machine present now.
     public IReadOnlyList<string> Files { get; init; } = [];
+    // agent.send --expects-reply: a receiver refusal then reads unconfirmed to the caller, so its record is kept for a receipt lookup.
+    public bool ExpectsReply { get; init; }
 }
 // Holder: the seat holder's full session id, which the relay admits against; the put still routes to its node.
 public sealed record RoleSeatPut(string RoleId, int Epoch, string Holder);
