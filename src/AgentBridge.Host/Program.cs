@@ -744,7 +744,7 @@ async Task<int> ServeAsync(HostHandover handover)
             : $"{count} Copilot sessions could not be resumed after the app update.", silent: false);
     };
     _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
-        () => source.Held is not null, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
+        () => source.Held is not null, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished } },
         (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token);
     // FABLE-TURNS-REVIEW step 2: the phone hears once when urgent mail is held behind a headless turn past ten minutes.
     if (push is not null)
