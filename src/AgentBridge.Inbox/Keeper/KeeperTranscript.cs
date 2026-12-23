@@ -146,12 +146,14 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         string[] savedTools = Tools(saved), replayTools = Tools(replay);
         string said = Said(saved), heard = Said(replay);
         if (saved.Running == true) { return replayTools.Take(savedTools.Length).SequenceEqual(savedTools) && heard.StartsWith(said, StringComparison.Ordinal); }
-        // Lost parts relax only what may be among them: tools or responses at their cap, or anything in a turn big enough that the byte
-        // budget may have fitted it. Lost reasoning alone relaxes nothing, so "NOT OK" still never replaces "OK" (#9599 review).
+        // Lost parts relax only what may be among them: tools or responses at their cap, or what the byte budget dropped from a turn big
+        // enough to be fitted. The budget drops the oldest tools, then reasoning, then earlier responses, so a kept tool or reasoning part
+        // means every response is whole. Lost reasoning alone relaxes nothing, so "NOT OK" still never replaces "OK" (#9599 review).
         var lost = saved.Truncated == true || saved.PartsMore > 0;
         var fitted = lost && ProtocolJson.ByteCount(saved) * 2 >= HistoryLimits.MaxTurnBytes;
         var lostTools = fitted || lost && savedTools.Length >= HistoryLimits.ToolsPerTurn;
-        var lostSaid = fitted || lost && Count(saved, HistoryPartKind.Response) >= HistoryLimits.TextsPerTurn
+        var lostSaid = fitted && savedTools.Length == 0 && Count(saved, HistoryPartKind.Reasoning) == 0
+            || lost && Count(saved, HistoryPartKind.Response) >= HistoryLimits.TextsPerTurn
             || saved.Parts.Any(p => p.Kind == HistoryPartKind.Response && p.Truncated == true);
         var toolsMatch = lostTools ? Within(savedTools, replayTools) : savedTools.SequenceEqual(replayTools);
         if (lostSaid)
