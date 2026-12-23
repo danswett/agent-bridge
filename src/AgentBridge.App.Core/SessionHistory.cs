@@ -90,16 +90,28 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
         lock (gate) { return held.Find(t => t.Id == id)?.Parts.LastOrDefault(p => p.Kind == HistoryPartKind.Response && !string.IsNullOrEmpty(p.Text)); }
     }
 
-    // A turn changed is a new record in its place, so its replies are joined once for each (#7703 P8):
+    // A turn changed is a new record in its place, so its replies are read once for each (#7703 P8):
     // the card reads them for several properties on every update.
-    // A ref-only reply stops at the last part made under its ref: a page may store replies the live session has not reached.
-    // An identified reply stops at its own part, which carries its id, whether or not a ref was kept for it (refs are kept only while a reply grows).
     internal string RepliesFor(string? id, string? reference = null, string? replyId = null)
     {
         lock (gate)
         {
+            var parts = ReplyPartsFor(id, reference, replyId);
+            return ReferenceEquals(parts, joinedOf) ? joined : joined = string.Join("\n\n", (joinedOf = parts).Select(p => p.Text));
+        }
+    }
+    IReadOnlyList<HistoryPart>? joinedOf;
+    string joined = "";
+
+    // The turn's replies, each with when it was sent, so the live turn draws them apart (#4581).
+    // A ref-only reply stops at the last part made under its ref: a page may store replies the live session has not reached.
+    // An identified reply stops at its own part, which carries its id, whether or not a ref was kept for it (refs are kept only while a reply grows).
+    internal IReadOnlyList<HistoryPart> ReplyPartsFor(string? id, string? reference = null, string? replyId = null)
+    {
+        lock (gate)
+        {
             var turn = held.Find(t => t.Id == id);
-            if (turn is null) { return ""; }
+            if (turn is null) { return []; }
             if (!ReferenceEquals(turn, repliesOf) || reference != repliesRef || replyId != repliesId)
             {
                 var shown = turn.Parts.Where(p => p.Kind == HistoryPartKind.Response && !string.IsNullOrEmpty(p.Text)).ToList();
@@ -108,7 +120,7 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
                     : refs is null ? -1 : shown.FindLastIndex(p => refs.GetValueOrDefault(p.Id) == reference);
                 var marked = !string.IsNullOrEmpty(replyId) || !string.IsNullOrEmpty(reference);
                 // A ref or id no stored part holds says nothing of where the live reply is: the card shows the live words instead.
-                replies = marked && cut < 0 ? "" : string.Join("\n\n", shown.Take(cut < 0 ? shown.Count : cut + 1).Select(p => p.Text));
+                replies = marked && cut < 0 ? [] : [.. shown.Take(cut < 0 ? shown.Count : cut + 1)];
                 repliesOf = turn;
                 repliesRef = reference;
                 repliesId = replyId;
@@ -119,7 +131,7 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
     HistoryTurn? repliesOf;
     string? repliesRef;
     string? repliesId;
-    string replies = "";
+    IReadOnlyList<HistoryPart> replies = [];
 
     internal HistoryPrompt? PromptFor(string? id)
     {
