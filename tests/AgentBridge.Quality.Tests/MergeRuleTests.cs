@@ -1936,9 +1936,11 @@ public partial class MergeRuleTests
     //   Merge-rule freeze alarm (schedule every 15 min and dispatch, on main: reads merge-rule's own runs, judges no pull request).
     //   Publish pending release (schedule every 5 min, CI-on-main and train/<sha> FULL workflow_run, dispatch: re-runs a deferred publish job of main's, judges no pull
     //   request; docs/app-windows.md, "Spacing").
+    //   CI cluster (schedule every 30 min, workflow_run of CI, dispatch: a workflow_run run sits on the default branch's tip
+    //   whichever branch CI ran; it only reads and writes its summary, judges no pull request; quality/README.md §5).
     static readonly string[] OnlyOnTheDefaultBranchOrByHand =
     [
-        "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Attest train provenance", "Beta acceptance", "Codex clear lab", "Flake hunt",
+        "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Attest train provenance", "Beta acceptance", "CI cluster", "Codex clear lab", "Flake hunt",
         "Lab nightly (held)", "Lab release verification (held)",
         "FULL app preparation", "Merge rule sweep", "Merge-rule freeze alarm", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
     ];
@@ -2042,7 +2044,8 @@ public partial class MergeRuleTests
             var triggers = on.Children.Keys.Select(k => k.ToString()).ToArray();
             // No trigger that runs on a pull request's head; workflow_run only for CI finishing on main.
             Assert.All(triggers, t => Assert.Contains(t, new[] { "schedule", "workflow_dispatch", "workflow_call", "workflow_run" }));
-            if (on.Children.TryGetValue(new YamlScalarNode("workflow_run"), out var run))
+            // CI cluster wakes on CI finishing on any branch; a workflow_run run still sits on the default branch's tip.
+            if (name != "CI cluster" && on.Children.TryGetValue(new YamlScalarNode("workflow_run"), out var run))
             {
                 var branches = ((YamlSequenceNode)((YamlMappingNode)run).Children[new YamlScalarNode("branches")]).Children.Select(n => n.ToString());
                 // publish-pending also wakes on the train's FULL run by hand on train/<sha>, a ref it makes at a main commit; its job
