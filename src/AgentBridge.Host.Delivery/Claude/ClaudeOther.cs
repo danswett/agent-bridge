@@ -203,11 +203,13 @@ public static partial class ClaudeOther
     {
         var fields = new List<(string, string)>();
         var ambiguous = new HashSet<string>(StringComparer.Ordinal);
+        var headers = new HashSet<string>(StringComparer.Ordinal);
         foreach (var field in form.Fields)
         {
             var (ticked, words, problem) = Part(field, answer);
             if (problem is not null) { return (null, problem); }
-            if (field.Header is not { Length: > 0 }) { return (null, $"\"{field.Name}\": Claude's question has no header to read its answer back by; answer at the machine"); }
+            if (string.IsNullOrWhiteSpace(field.Header)) { return (null, $"\"{field.Name}\": Claude's question has no header to read its answer back by; answer at the machine"); }
+            if (!headers.Add(field.Header.Trim())) { return (null, $"\"{field.Name}\": two of Claude's questions have the same header, so their answers cannot be told apart; answer at the machine"); }
             var recorded = Recorded(field, ticked, words, new KeyPlan([]));
             fields.AddRange(recorded.Fields);
             if (recorded.Ambiguous is { } a) { ambiguous.UnionWith(a); }
@@ -219,6 +221,7 @@ public static partial class ClaudeOther
     // after the last question is not submitted from here yet (#42 part b-2), so that step types nothing.
     public static (KeyPlan? Keys, string? Problem) Step(ClaudeForm form, AnswerRequest answer, int step, IReadOnlyList<string> rows)
     {
+        if (step < 0 || step > form.Fields.Count) { return (null, $"Claude's form has no step {step.ToString(CultureInfo.InvariantCulture)}; answer at the machine"); }
         var (plan, refused) = Form(form, answer);
         if (plan is null) { return (null, refused); }
         if (step == form.Fields.Count) { return (null, "Claude's review of the answers is not submitted from here; finish it at the machine"); }
