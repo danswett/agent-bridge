@@ -2377,7 +2377,12 @@ until `on`. What it knows of a candidate (its
 main, members and tree) it reads from the candidate's own commits, never from a title or body, and `landing-land` judges
 every member again, at the head the verdict was read on. It does not rebuild a failing set for ever: after a red candidate
 on the same main the next batch is the first half of its members, a member that was red alone is left out until main moves
-or its head changes, and a batch that was already green on this main is not tested again. A landing that stops part way
+or its head changes, and a batch that was already green on this main is not tested again. The members left out are named
+to `landing-plan` (`--except N@HEAD,...`), so they take no place in the batch it fills. A main's candidates are named
+`landing/MAIN8-1`, `-2`, and so on, and each earlier one is asked for by that branch name until one has no pull request, so
+none is forgotten however many pull requests the repository closes; a main gets at most 100 and then waits to move. Before
+it builds, the train deletes a `landing/` or `landing-scratch/` branch of the next name: with no candidate open it can only
+be what a run that died before opening its pull request left. A landing that stops part way
 leaves the rest to the merge step's one merge a run. No workflow runs it yet (`LandingTrainTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
