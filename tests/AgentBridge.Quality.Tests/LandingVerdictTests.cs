@@ -68,11 +68,11 @@ public sealed class LandingVerdictTests : IDisposable
     [InlineData("completed=success@1", "completed=failure@1", "app-gate failure")]
     [InlineData("completed=failure@1", "completed=cancelled@1", "quality-gate failure, app-gate cancelled")]
     // A finished run that made no such gate (a fast ring's gate has another name) tested less than landing needs.
-    [InlineData("", "completed=success@1", "no quality-gate")]
-    [InlineData("completed=success@1", "", "no app-gate")]
+    [InlineData("", "completed=success@1", "no quality-gate in run 1")]
+    [InlineData("completed=success@1", "", "no app-gate in run 1")]
     // A gate of a run that is not one of the tip's pull request runs is no gate.
-    [InlineData("completed=success@9", "completed=success@1", "no quality-gate")]
-    [InlineData("completed=success@1", "completed=success@0", "no app-gate")]
+    [InlineData("completed=success@9", "completed=success@1", "no quality-gate in run 1")]
+    [InlineData("completed=success@1", "completed=success@0", "no app-gate in run 1")]
     public void A_finished_run_whose_gates_did_not_both_succeed_is_red(string gates, string app, string ended) =>
         Says("red", "CI on the tip ended " + ended, Run(gates: gates, app: app));
 
@@ -108,11 +108,32 @@ public sealed class LandingVerdictTests : IDisposable
         Says("pending", "CI was run again on the tip while its result was read", Run(rerun: rerun, gates: "completed=failure@1"));
     }
 
+    // Every run answers for itself: an older run's gates never stand in for a newer run that made none, as one that
+    // ended in a startup failure with no jobs does.
+    [Theory]
+    [InlineData("completed=success@1", "completed=success@1", "no quality-gate in run 2, no app-gate in run 2")]
+    [InlineData("completed=success@1 completed=success@2", "completed=success@1", "no app-gate in run 2")]
+    [InlineData("completed=success@2", "completed=success@1 completed=success@2", "no quality-gate in run 1")]
+    [InlineData("completed=success@1 completed=success@2", "completed=success@1 completed=failure@2", "app-gate failure")]
+    public void A_run_without_its_own_gates_is_red_whatever_another_runs_gates_say(string gates, string app, string ended) =>
+        Says("red", "CI on the tip ended " + ended, Run(runs: "2:1:completed 1:3:completed", gates: gates, app: app));
+
     [Fact]
-    public void Every_run_of_the_tip_counts_and_each_ones_gates()
+    public void Two_finished_runs_that_each_made_both_gates_are_green() =>
+        Says("green", "quality-gate and app-gate succeeded on the tip",
+            Run(runs: "2:1:completed 1:3:completed", gates: "completed=success@1 completed=success@2", app: "completed=success@2 completed=success@1"));
+
+    // One page of each list is read, so a full page may be a cut one: no verdict from it.
+    [Theory]
+    [InlineData("runs")]
+    [InlineData("gates")]
+    [InlineData("app")]
+    public void A_full_page_of_runs_or_gates_is_exit_1_and_no_verdict(string list)
     {
-        Says("green", "quality-gate and app-gate succeeded on the tip", Run(runs: "2:1:completed 1:3:completed", gates: "completed=success@2", app: "completed=success@1 completed=success@2"));
-        Says("red", "CI on the tip ended app-gate failure", Run(runs: "2:1:completed 1:3:completed", app: "completed=success@1 completed=failure@2"));
+        var page = string.Join(' ', Enumerable.Repeat(list == "runs" ? "1:1:completed" : "completed=success@1", 100));
+        var run = list == "runs" ? Run(runs: page) : list == "gates" ? Run(gates: page) : Run(app: page);
+
+        Assert.Equal((1, "::error::landing-verdict: CI's result on the tip could not be read; no verdict\n", ""), (run.Exit, run.Log, File.ReadAllText(outputs)));
     }
 
     [Fact]
