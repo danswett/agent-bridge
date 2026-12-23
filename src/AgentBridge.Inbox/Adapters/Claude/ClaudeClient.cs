@@ -8,6 +8,7 @@ namespace AgentBridge.Inbox.Adapters.Claude;
 
 // A control request answered with a subtype other than "success".
 public sealed class ClaudeException(string subtype) : Exception("claude:control-" + subtype) { public string Subtype => subtype; }
+public sealed class ClaudeClosedException() : IOException("claude transport closed");
 
 // `claude -p --input-format stream-json --output-format stream-json --verbose --replay-user-messages --session-id <ours>
 // --permission-prompt-tool stdio` over stdio: one JSON object per line each way. The wire is not documented; every shape here is from the
@@ -30,6 +31,7 @@ public sealed class ClaudeClient(IAcpLines lines)
     public event Action<string>? Withdrawn;
     public event Action<ClaudeToolResult>? ToolResult;
     public event Action? Closed;
+    public event Action? WriteFailed { add { } remove { } }
     public Task RunAsync() => Task.Run(async () =>
     {
         try

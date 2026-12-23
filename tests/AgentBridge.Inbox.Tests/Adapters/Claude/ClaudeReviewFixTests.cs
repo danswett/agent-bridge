@@ -28,6 +28,7 @@ public sealed class ClaudeReviewFixTests
         catch (OperationCanceledException) { }
         return all;
     }
+    Task<AdapterResult> Cancel(string turn, CancellationToken ct = default) => adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Turn, ct);
 
     [Fact]
     public async Task Questions_past_the_cap_over_many_turns_all_open_and_one_repeated_in_its_turn_does_not_reopen()
@@ -153,6 +154,228 @@ public sealed class ClaudeReviewFixTests
         await InATurn(adapter, claude);
         claude.Say(CanUseWrite.Replace("\"content\":\"hi\"", "\"content\":\r\"hi\""));
         Assert.Equal((0, 1), (await Now() is var s ? (s.OpenQuestions.Count, s.Unshown) : default));
+    }
+
+    [Fact] // #8377 review: a held interrupt write that fails after its caller stopped waiting takes the transport down, as any failed write does.
+    public async Task A_held_interrupt_write_that_fails_after_its_cancel_ended_takes_the_adapter_down_at_once()
+    {
+        var client = new ClaudeClient(claude);
+        adapter = new(client, Session);
+        var turn = await InATurn(adapter, claude);
+        var failed = new TaskCompletionSource();
+        client.WriteFailed += () => failed.TrySetResult(); // after the adapter's own handler
+        var hold = new TaskCompletionSource();
+        claude.Hold = hold.Task;
+        using var stop = new CancellationTokenSource();
+        var cancel = Cancel(turn, stop.Token);
+        await claude.Reached.Task.WaitAsync(Within);
+        stop.Cancel();
+        Assert.Equal(Outcome.CancelUnknown, (await cancel.WaitAsync(Within)).Outcome);
+        claude.Hold = null;
+        hold.TrySetException(new IOException("the pipe broke part-way"));
+        await failed.Task.WaitAsync(Within);
+        claude.Say(Ask(Colour, request: "asked-after-the-failure"));
+        Assert.Empty((await Now()).OpenQuestions); // down before anything else is sent: nothing could answer it
+        var later = await adapter.SendAsync(Mail("after"), default).WaitAsync(Within);
+        Assert.Equal((Outcome.Refused, "claude:write-failed", true), (later.Outcome, later.Reason, later.ProvenNoEffect));
+        Assert.DoesNotContain(claude.Written, l => l.Contains("after"));
+    }
+
+    [Theory] // #8377 review: a send whose write began and blocks when the stream closes is unknown at once, not left waiting for evidence;
+    // and its write failing after that says "unknown" no second time.
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_send_whose_write_began_and_blocks_is_unknown_when_the_stream_closes_and_unknown_is_said_once(bool writeFails)
+    {
+        await InATurn(adapter, claude);
+        var hold = new TaskCompletionSource();
+        claude.Hold = hold.Task;
+        var mail = Mail("blocked");
+        var send = adapter.SendAsync(mail, default);
+        await claude.Reached.Task.WaitAsync(Within);
+        claude.Close();
+        var result = await send.WaitAsync(Within);
+        Assert.Equal(Outcome.Unknown, result.Outcome);
+        Assert.NotEqual(Outcome.Evidence, (await adapter.QueryOutcomeAsync(mail.Fields.OperationId, default).WaitAsync(Within)).Outcome);
+        claude.Hold = null;
+        if (writeFails) { hold.TrySetException(new IOException("the pipe broke part-way")); } else { hold.TrySetResult(); }
+        await Task.Delay(100);
+        Assert.Single(await Events(), e => e.Kind == "unknown");
+    }
+
+    [Fact] // #8377 review: a send that waited behind that held write was never written, so it is refused with no effect, not unknown.
+    public async Task A_send_waiting_behind_a_held_write_that_fails_is_refused_with_no_effect()
+    {
+        var turn = await InATurn(adapter, claude);
+        var hold = new TaskCompletionSource();
+        claude.Hold = hold.Task;
+        using var stop = new CancellationTokenSource();
+        var cancel = Cancel(turn, stop.Token);
+        await claude.Reached.Task.WaitAsync(Within);
+        stop.Cancel();
+        await cancel.WaitAsync(Within);
+        var send = adapter.SendAsync(Mail("after"), default);
+        claude.Hold = null;
+        hold.TrySetException(new IOException("the pipe broke part-way"));
+        var later = await send.WaitAsync(Within);
+        Assert.Equal((Outcome.Refused, "claude:write-failed", true), (later.Outcome, later.Reason, later.ProvenNoEffect));
+        Assert.DoesNotContain(claude.Written, l => l.Contains("after"));
+    }
+
+    [Fact] // #8377 review: process exit is terminal; a request read after it opens nothing and no turn is still reported.
+    public async Task A_request_read_after_the_process_exited_opens_no_question_and_no_turn_is_reported()
+    {
+        await InATurn(adapter, claude);
+        adapter.ProcessExited();
+        claude.Say(Ask(Colour, request: "read-after-exit"));
+        Assert.Empty((await Now()).OpenQuestions);
+        Assert.Equal((null, null), (adapter.Running, adapter.TurnReport));
+    }
+
+    [Fact]
+    public async Task A_process_that_exited_closes_its_open_questions_once_and_a_second_way_down_says_nothing_new()
+    {
+        var turn = await InATurn(adapter, claude);
+        claude.Say(CanUseWrite);
+        var id = Assert.Single((await Now()).OpenQuestions);
+        adapter.ProcessExited();
+        adapter.ProcessExited();
+        Assert.Empty((await Now()).OpenQuestions);
+        var events = await Events();
+        Assert.Equal([("ended", null), ("question-closed", turn), ("ended", null)], events.Where(e => e.Kind is "ended" or "question-closed").Select(e => (e.Kind, e.Turn)));
+        Assert.Equal((Guid?)id, events.Single(e => e.Kind == "question-closed").Question);
+        // Down for a turn that never declared msg_lifecycle_v1, and then the stream closes: one unknown event, as the contract says.
+        var other = new FakeClaude();
+        var peer = new ClaudeStreamJsonAdapter(new ClaudeClient(other), Session);
+        await InATurn(peer, other);
+        other.TurnInit("""["interrupt_receipt_v1"]""");
+        await other.Handled();
+        Assert.Single(await Events(peer, other), x => x.Kind == "unknown");
+        other.Close();
+        await Task.Delay(200);
+        Assert.Single(await Events(peer, other), x => x.Kind == "unknown");
+    }
+
+    // Until the adapter has gone down on a closed stream ("unknown" is said once).
+    async Task WentDown() { for (var i = 0; i < 40 && !(await Events()).Any(x => x.Kind == "unknown"); i++) { } }
+
+    [Fact] // #8377 review: a WriteFailed handler that threw left the line held, and every later write waited for good.
+    public async Task A_write_failed_handler_that_throws_still_releases_the_line()
+    {
+        var raw = new FakeClaude();
+        var client = new ClaudeClient(raw);
+        client.WriteFailed += () => throw new InvalidOperationException("a handler that throws");
+        var hold = new TaskCompletionSource();
+        raw.Hold = hold.Task;
+        using var stop = new CancellationTokenSource();
+        var first = client.RespondAsync("r1", "{}", stop.Token);
+        await raw.Reached.Task.WaitAsync(Within);
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        raw.Hold = null;
+        hold.TrySetException(new IOException("the pipe broke part-way"));
+        await Assert.ThrowsAsync<ClaudeClosedException>(() => client.RespondAsync("r2", "{}", default).WaitAsync(Within));
+    }
+
+    [Fact] // #8377 review: the caller's cancel won, and the write failed before the client looked at it: still a failed write.
+    public async Task A_write_that_fails_after_its_caller_stopped_waiting_but_before_the_client_looked_still_closes_the_client()
+    {
+        var raw = new FakeClaude();
+        var client = new ClaudeClient(raw);
+        var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.WriteFailed += () => failed.TrySetResult();
+        var hold = new TaskCompletionSource();
+        raw.Hold = hold.Task;
+        using var stop = new CancellationTokenSource();
+        var context = new LastFirst();
+        Task first;
+        var prior = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(context);
+        try { first = client.RespondAsync("r1", "{}", stop.Token); }
+        finally { SynchronizationContext.SetSynchronizationContext(prior); }
+        Assert.True(raw.Holding);
+        stop.Cancel(); // the caller's wait ends; the client's look at the write is queued
+        raw.Hold = null;
+        hold.TrySetException(new IOException("the pipe broke part-way")); // and the write fails, queued after it
+        context.Run(); // the write fails first, then the client looks: it finds it already over
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        await failed.Task.WaitAsync(Within);
+        await Assert.ThrowsAsync<ClaudeClosedException>(() => client.RespondAsync("r2", "{}", default).WaitAsync(Within));
+    }
+
+    [Fact] // #8377 review: a send waiting for the line behind an interrupt that never finishes was neither held nor written when the stream closed.
+    public async Task A_send_waiting_for_the_line_when_the_stream_closes_is_refused_with_no_effect()
+    {
+        var turn = await InATurn(adapter, claude);
+        var hold = new TaskCompletionSource();
+        try
+        {
+            claude.Hold = hold.Task;
+            var cancel = Cancel(turn); // the interrupt holds the line and never finishes
+            for (var i = 0; i < 1000 && !claude.Holding; i++) { await Task.Delay(5); }
+            var send = adapter.SendAsync(Mail("behind"), default); // out of held at once, waiting for the line
+            claude.Close();
+            var refused = await send.WaitAsync(Within);
+            Assert.Equal((Outcome.Refused, "claude:transport-closed", true), (refused.Outcome, refused.Reason, refused.ProvenNoEffect));
+        }
+        finally { (claude.Hold, _) = (null, hold.TrySetResult()); }
+    }
+
+    // Runs what was posted to it, the last first.
+    sealed class LastFirst : SynchronizationContext
+    {
+        readonly Stack<(SendOrPostCallback, object?)> posted = new();
+        public int Count { get { lock (posted) { return posted.Count; } } }
+        public override void Post(SendOrPostCallback d, object? state) { lock (posted) { posted.Push((d, state)); } }
+        public void Run()
+        {
+            while (true)
+            {
+                (SendOrPostCallback d, object? state) next;
+                lock (posted) { if (!posted.TryPop(out next)) { return; } }
+                var prior = Current;
+                SetSynchronizationContext(this);
+                try { next.d(next.state); }
+                finally { SetSynchronizationContext(prior); }
+            }
+        }
+    }
+
+    [Fact] // #8377 review: a snapshot taken once down named the turn that was open, as if it still ran.
+    public async Task A_snapshot_taken_once_down_names_no_turn()
+    {
+        var turn = await InATurn(adapter, claude);
+        Assert.Equal(turn, (await Now()).TurnId);
+        claude.Close();
+        await WentDown();
+        Assert.Null((await Now()).TurnId);
+    }
+
+    [Fact]
+    public async Task Any_failure_of_the_interrupts_write_takes_the_adapter_down_as_a_failed_send_does()
+    {
+        var turn = await InATurn(adapter, claude);
+        claude.Say(CanUseWrite);
+        Assert.Single((await Now()).OpenQuestions);
+        claude.FailWith = new InvalidOperationException("not an IOException");
+        var result = await Cancel(turn).WaitAsync(Within);
+        Assert.Equal((Outcome.CancelUnknown, "outcome-unknown:InvalidOperationException", S.CancelUnknown), (result.Outcome, result.Reason, result.State));
+        claude.FailWith = null;
+        var later = await adapter.SendAsync(Mail("after"), default).WaitAsync(Within);
+        Assert.Equal((Outcome.Refused, "claude:write-failed", true, 0), (later.Outcome, later.Reason, later.ProvenNoEffect, (await Now()).OpenQuestions.Count));
+    }
+
+    [Fact] // Review, Dec 21: a writer's own OperationCanceledException is a failed write, not the caller's cancel.
+    public async Task A_writer_that_throws_a_cancellation_not_the_callers_takes_the_adapter_down()
+    {
+        var turn = await InATurn(adapter, claude);
+        claude.FailWith = new OperationCanceledException("the writer's own");
+        using var caller = new CancellationTokenSource(); // never cancelled
+        var result = await Cancel(turn, caller.Token).WaitAsync(Within);
+        Assert.Equal((Outcome.CancelUnknown, "outcome-unknown:OperationCanceledException", S.CancelUnknown), (result.Outcome, result.Reason, result.State));
+        claude.FailWith = null;
+        var later = await adapter.SendAsync(Mail("after"), default).WaitAsync(Within);
+        Assert.Equal((Outcome.Refused, "claude:write-failed", true), (later.Outcome, later.Reason, later.ProvenNoEffect));
     }
 
     [Fact] // #8377 review: requests not opened past the cap went uncounted, and were said again and never closed.
