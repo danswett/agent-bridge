@@ -189,6 +189,30 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Assert.DoesNotContain(log, line => line.Contains("private", StringComparison.Ordinal) || line.Contains("retention full", StringComparison.Ordinal));
     }
 
+    // #9142: a standing evidence fault is logged once per change and at most every 15 minutes, not on every pass; recovery is said once.
+    [Fact]
+    public async Task A_standing_evidence_fault_is_logged_once_per_change_not_every_pass()
+    {
+        Exception? fault = new InvalidDataException("discovery incomplete or stale");
+        await using var service = Service(_ => fault is { } f ? throw f
+            : Task.FromResult(Evidence with { Snapshot = Evidence.Snapshot with { At = clock.GetUtcNow() } }));
+        int Logged() => log.Count(line => line.Contains("evidence unavailable", StringComparison.Ordinal));
+        for (var pass = 0; pass < 5; pass++) { await service.CycleAsync(); clock.Advance(TimeSpan.FromMinutes(1)); }
+        Assert.Equal(1, Logged());
+        fault = new IOException("private fixture detail");
+        await service.CycleAsync();
+        Assert.Equal(2, Logged());
+        clock.Advance(TimeSpan.FromMinutes(15));
+        await service.CycleAsync();
+        Assert.Equal(3, Logged());
+        fault = null;
+        await service.CycleAsync(); await service.CycleAsync();
+        Assert.Single(log, line => line.Contains("evidence available again", StringComparison.Ordinal));
+        fault = new IOException("private fixture detail");
+        await service.CycleAsync();
+        Assert.Equal(4, Logged());
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
