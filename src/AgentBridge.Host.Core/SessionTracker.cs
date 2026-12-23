@@ -232,7 +232,8 @@ internal sealed class SessionTracker
         // last build SHOWED, as for Stalled above. Against what is shown, not only when something is: a shell dropped for
         // age counts again if the wall clock is put back, and nothing shown would ask for it.
         if (!changed && _built is { } shown
-            && _state.Background.Running(Discovered.ProcessStartedAt, _time).Shells != (shown.Activity.Background?.Shells ?? 0))
+            && _state.Background.Running(Discovered.ProcessStartedAt, _time) is var (agentsNow, shellsNow)
+            && (shellsNow != (shown.Activity.Background?.Shells ?? 0) || agentsNow != (shown.Activity.Background?.Agents ?? 0)))
         {
             changed = true;
         }
@@ -490,6 +491,7 @@ internal sealed class SessionTracker
         {
             BackgroundUnaged = rawShells != shells ? Protocol.Background.Of(agents, rawShells) : null,
             TurnStartedAt = _state.TurnId is null ? null : _state.TurnStartedAt,
+            LastActivityAt = _state.LastActivityAt,
             Id = d.Id,
             Machine = _hostId,
             Owner = _hostId is null ? null : new(),

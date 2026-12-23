@@ -6,15 +6,27 @@ namespace AgentBridge.Inbox.Keeper;
 // host spawned for this request and nonce can register (KeeperRegistration), so a keeper started by anyone else never starts a runtime.
 // Exactly these flags, each once; anything else is refused, never guessed. Resume: the session a keeper spawned again after an app update loads
 // (ACP session/load) instead of starting a new one.
-public sealed record KeeperArguments(Guid RequestId, Guid Nonce, string WorkingDirectory, string Permissions, string? Model, string? Resume = null)
+// Agent (X4): which runtime the keeper runs. Absent on the command line it is Copilot, so a Copilot keeper's command line is exactly
+// what it was. Codex runs `codex app-server`; Plan (`--mode plan`, Codex only) starts its turns in Plan mode, an explicit launch
+// choice (owner-approved Dec 16) because Codex asks its blocking questions only there and works differently in it.
+public sealed record KeeperArguments(Guid RequestId, Guid Nonce, string WorkingDirectory, string Permissions, string? Model, string? Resume = null,
+    string Agent = KeeperArguments.Copilot, bool Plan = false)
 {
+    public const string Copilot = "copilot", Codex = "codex";
     const string Bad = "keeper:bad-arguments";
+    // A Codex keeper asked to "ask": Codex would send approval requests (run this command, change this file) and nothing answers
+    // them yet (approvals as questions is not built), so the turn would wait for ever. Refused by name until it is.
+    public const string CodexNeedsAllowAll = "keeper:codex-needs-allow-all";
+    // No thread/resume yet.
+    public const string CodexResumeUnsupported = "keeper:codex-resume-unsupported";
 
     public IReadOnlyList<string> ToArguments()
     {
         List<string> args = ["--request", RequestId.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", WorkingDirectory, "--permissions", Permissions];
         if (Model is not null) { args.AddRange(["--model", Model]); }
         if (Resume is not null) { args.AddRange(["--resume", Resume]); }
+        if (Agent != Copilot) { args.AddRange(["--agent", Agent]); }
+        if (Plan) { args.AddRange(["--mode", "plan"]); }
         return args;
     }
 
@@ -23,7 +35,7 @@ public sealed record KeeperArguments(Guid RequestId, Guid Nonce, string WorkingD
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < args.Count; i += 2)
         {
-            if (args[i] is not ("--request" or "--nonce" or "--cwd" or "--permissions" or "--model" or "--resume") || i + 1 >= args.Count
+            if (args[i] is not ("--request" or "--nonce" or "--cwd" or "--permissions" or "--model" or "--resume" or "--agent" or "--mode") || i + 1 >= args.Count
                 || !values.TryAdd(args[i], args[i + 1]))
             {
                 throw new ArgumentException(Bad, nameof(args));
@@ -34,11 +46,16 @@ public sealed record KeeperArguments(Guid RequestId, Guid Nonce, string WorkingD
             || !values.TryGetValue("--cwd", out var cwd) || !Path.IsPathFullyQualified(cwd)
             || !values.TryGetValue("--permissions", out var permissions) || permissions is not (AcpPermissions.Ask or AcpPermissions.AllowAll)
             || values.TryGetValue("--model", out var model) && string.IsNullOrWhiteSpace(model)
-            || values.TryGetValue("--resume", out var resume) && (!Guid.TryParseExact(resume, "D", out var session) || session.ToString("D") != resume))
+            || values.TryGetValue("--resume", out var resume) && (!Guid.TryParseExact(resume, "D", out var session) || session.ToString("D") != resume)
+            || values.TryGetValue("--agent", out var agent) && agent is not (Copilot or Codex)
+            // Plan is Codex's alone, and the only mode there is to ask for.
+            || values.TryGetValue("--mode", out var mode) && (mode != "plan" || agent != Codex))
         {
             throw new ArgumentException(Bad, nameof(args));
         }
-        return new(requestId, nonceId, cwd, permissions, model, resume);
+        if (agent == Codex && permissions != AcpPermissions.AllowAll) { throw new ArgumentException(CodexNeedsAllowAll, nameof(args)); }
+        if (agent == Codex && resume is not null) { throw new ArgumentException(CodexResumeUnsupported, nameof(args)); }
+        return new(requestId, nonceId, cwd, permissions, model, resume, agent ?? Copilot, mode is not null);
     }
 }
 
@@ -64,10 +81,36 @@ public static class KeeperMain
         Task<int>? running = null;
         var keeper = new KeeperLaunch(launch.RequestId, launch.Nonce, identity, register, _ =>
         {
-            running = run(AcpPermissions.Apply(runtime(launch), launch.Permissions), ct);
+            // The permissions are applied here, never by the caller, each agent's own way: Copilot's on its command line and
+            // environment; Codex's go to its thread (CodexPermissions.Policy), and its command line must carry nothing of its own.
+            running = run(launch.Agent == KeeperArguments.Codex ? CodexPermissions.Apply(runtime(launch), launch.Permissions) : AcpPermissions.Apply(runtime(launch), launch.Permissions), ct);
             return Task.CompletedTask;
         });
         if (await keeper.RegisterAsync(ct) is not null || running is null) { return Refused; }
         return await running;
     }
+}
+
+// X4: the launch's Permissions choice for a Codex keeper. Codex takes it per thread, not on the command line: "allowAll" is
+// approvalPolicy "never" on thread/start, exactly what a console launch's `--ask-for-approval never` says (Launchers); the sandbox
+// is left as the person's own Codex configuration has it, as there. "ask" is refused until approvals are questions (see
+// KeeperArguments.CodexNeedsAllowAll). The child's command line must be `app-server` and nothing else: a `-c` override, a profile
+// or a sandbox flag preset there would decide without the launch.
+public static class CodexPermissions
+{
+    public static ProcessStartInfo Apply(ProcessStartInfo info, string permissions)
+    {
+        _ = Policy(permissions);
+        if (!string.IsNullOrEmpty(info.Arguments)) { throw new ArgumentException("codex:raw-arguments", nameof(info)); }
+        if (info.ArgumentList is not ["app-server"]) { throw new ArgumentException("codex:arguments-preset", nameof(info)); }
+        return info;
+    }
+
+    // What thread/start is given for approvalPolicy.
+    public static string Policy(string permissions) => permissions switch
+    {
+        AcpPermissions.AllowAll => "never",
+        AcpPermissions.Ask => throw new ArgumentException(KeeperArguments.CodexNeedsAllowAll, nameof(permissions)),
+        _ => throw new ArgumentException("codex:unknown-permissions", nameof(permissions)),
+    };
 }

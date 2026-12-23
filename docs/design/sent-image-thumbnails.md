@@ -26,7 +26,9 @@ reads a staged file back. The host deletes staged copies after `KeepStagedFor` (
    attachment id to its exact `@<staged path>` (`attachments: [{id, ref}]`,
    v1-sessions.md). The app keeps a thumbnail (240 px, PNG) of each image
    it sends, keyed by `(host, ref)`, in its local app data. It keeps at most 200 and none
-   older than 30 days. This needs no host change and covers most of the owner's pastes.
+   older than 30 days. An interrupted write's temporary file goes once it is 10 minutes
+   old, never one a save in this app is still writing or moving, however old (#8393).
+   This needs no host change and covers most of the owner's pastes.
 2. **The host.** For everything else (another device's sends, or a cleared cache) the
    app asks the host, using the new message below.
 

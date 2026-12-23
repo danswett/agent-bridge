@@ -85,6 +85,15 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             if (Clears == true) { Holding = false; }
             return Clears;
         }
+        public bool Reenters; // ReenterOwn: its own line whose Enter went is entered again
+        public int Reentered;
+        public bool? ReenterOwn(string session, string text, Func<bool> enter, (int Pid, long StartedAt)? recovered = null)
+        {
+            Reentered++;
+            if (!Reenters || !Holding || Foreign is not null || !enter()) { return false; }
+            Holding = false;
+            return true;
+        }
     }
 
     // #5968: parked locally as doorbell-parked, and on the fleet wire only as one of LaneErrors' closed reasons.
@@ -256,7 +265,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         var pid = 42;
         switch (why)
         {
-            case "unproven": doors.Close(target); break;
+            case "unproven": doors.Close(target); break; // advertised at construction, then its reader disconnected
             case "codex": agent = AgentKind.Codex; break;
             case "fleet-only": mode = MessageDeliverySettings.Fleet; break;
             default: pid = 43; break;
@@ -310,6 +319,27 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Offer(rig, "words for the new process", pid: 43);
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(3, composer.Typed.Count); Assert.Empty(typed);
+    }
+
+    // #8536: the sender's receipt names why a covered session gets no doorbell: its live incarnation has no proven reader.
+    [Theory]
+    [InlineData("unproven", true)]
+    [InlineData("proven", false)]
+    [InlineData("off", false)]
+    [InlineData("notFleetLaunched", false)]
+    [InlineData("noIncarnation", false)]
+    public void DoorbellOff_names_a_covered_unproven_session_and_nothing_else(string state, bool named)
+    {
+        bound = _ => target;
+        switch (state)
+        {
+            case "unproven": doors.Close(target); break; // advertised at construction, then its reader disconnected
+            case "off": doors.Close(target); mode = MessageDeliverySettings.Off; break;
+            case "notFleetLaunched": doors.Close(target); mode = MessageDeliverySettings.Fleet; break;
+            case "noIncarnation": doors.Close(target); bound = null; break;
+        }
+        var rig = Open();
+        Assert.Equal(named ? LiteDoorbell.Unproven : null, rig.Mail!.DoorbellOff(S));
     }
 
     [Fact]
@@ -464,12 +494,12 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Single(composer.Typed); Assert.Empty(typed);
     }
 
-    [Theory, InlineData("off"), InlineData("fleet-only"), InlineData("claude"), InlineData("proven"), InlineData("no-mailbox")]
-    public async Task Only_a_covered_unproven_Copilot_incarnation_with_a_mailbox_is_probed(string why)
+    [Theory, InlineData("off"), InlineData("fleet-only"), InlineData("codex"), InlineData("proven"), InlineData("no-mailbox")]
+    public async Task Only_a_covered_unproven_Copilot_or_Claude_incarnation_with_a_mailbox_is_probed(string why)
     {
         bound = _ => target;
         if (why != "proven") { doors.Close(target); }
-        (mode, agent) = (why == "off" ? MessageDeliverySettings.Off : why == "fleet-only" ? MessageDeliverySettings.Fleet : mode, why == "claude" ? AgentKind.Claude : agent);
+        (mode, agent) = (why == "off" ? MessageDeliverySettings.Off : why == "fleet-only" ? MessageDeliverySettings.Fleet : mode, why == "codex" ? AgentKind.Codex : agent);
         var rig = Open(withMailbox: why != "no-mailbox");
         Offer(rig);
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
@@ -529,7 +559,8 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     sealed class NoSessions(SessionProcess? process = null) : AgentBridge.Host.Core.ISessionSource
     {
         public long Revision => 0;
-        public event EventHandler<AgentBridge.Host.Core.SessionChange>? Changed { add { } remove { } }
+        public event EventHandler<AgentBridge.Host.Core.SessionChange>? Changed;
+        public void Raise() => Changed?.Invoke(this, new(AgentBridge.Host.Core.SessionChangeKind.Upserted, S, null, 1));
         public IReadOnlyList<Session> Snapshot() => [];
         public Session? Get(string id) => id == S && process is not null ? new() { Id = S, Agent = AgentKind.Copilot,
             ProcessId = process.Id, Status = SessionStatus.Idle, Activity = new(),

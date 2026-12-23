@@ -136,7 +136,7 @@ public sealed class LaunchTests : IAsyncLifetime
 
         var changed = new List<string?>();
         launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
-        ui.Post(() => { launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Effort = Pick(launch.Efforts, "high"); });
+        ui.Post(() => { launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll); launch.Effort = Pick(launch.Efforts, "high"); });
         Assert.Contains(nameof(launch.ShowHeadless), changed);
         // Ticked, the effort is hidden and not sent (the headless runtime applies only the model); unticked, it is back as picked.
         Assert.False(launch.ShowEffort);
@@ -161,9 +161,10 @@ public sealed class LaunchTests : IAsyncLifetime
     [Fact]
     public async Task With_ask_picked_the_headless_tick_hides_and_says_it_needs_allow_all()
     {
-        options = options with { Headless = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        options = options with { Headless = true, HeadlessPermissions = LaunchProtocol.AllowAll, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
         await launch.RefreshAsync();
         ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); });
+        ui.Post(() => launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.Ask));
         Assert.Equal(LaunchProtocol.Ask, launch.Permissions!.Value);
         Assert.False(launch.ShowHeadless);
         Assert.True(launch.ShowHeadlessNeedsAllowAll);
@@ -175,6 +176,20 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(() => launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll));
         Assert.Contains(nameof(launch.ShowHeadless), changed);
         Assert.Contains(nameof(launch.ShowHeadlessNeedsAllowAll), changed);
+        Assert.True(launch.ShowHeadless);
+        Assert.False(launch.ShowHeadlessNeedsAllowAll);
+        Assert.True(launch.Settings().Headless);
+    }
+
+    // #8558: the needed permissions are the machine's (launch.options headlessPermissions), as the PWA reads them; a host that names none
+    // (older than #8625) holds the tick to nothing, so it shows with Ask as it did before.
+    [Fact]
+    public async Task The_headless_tick_follows_the_permissions_the_machine_names()
+    {
+        options = options with { Headless = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.Ask); });
+        Assert.Equal(LaunchProtocol.Ask, launch.Permissions!.Value);
         Assert.True(launch.ShowHeadless);
         Assert.False(launch.ShowHeadlessNeedsAllowAll);
         Assert.True(launch.Settings().Headless);
@@ -323,7 +338,7 @@ public sealed class LaunchTests : IAsyncLifetime
     }
 
     // ui.md 6.15 rule 1 (#7719): More options is closed the first time; while closed, what in it differs from the machine's defaults
-    // for the agent is named beside it, and the defaults themselves are not.
+    // for the agent is named beside it, and the defaults themselves (Allow all among them, rule 4) are not.
     [Fact]
     public void More_options_names_what_differs_from_the_defaults_beside_it_while_closed()
     {
@@ -336,22 +351,22 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(() =>
         {
             launch.Model = Pick(launch.Models, "claude-opus-5.5");
-            launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll);
+            launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.Ask);
             launch.CoordinatorRole = "Quality";
         });
         Assert.Contains(nameof(LaunchViewModel.MoreSummary), changed);
-        Assert.Equal("Model claude-opus-5.5 · Allow all · Role Quality", launch.MoreSummary);
+        Assert.Equal("Model claude-opus-5.5 · Ask permission · Role Quality", launch.MoreSummary);
         Assert.True(launch.ShowMoreSummary);
 
         ui.Post(() => launch.Resume = Pick(launch.Resumes, "old-1"));
-        Assert.Equal("Resume: Fix the flaky test · Model claude-opus-5.5 · Allow all", launch.MoreSummary);
+        Assert.Equal("Resume: Fix the flaky test · Model claude-opus-5.5 · Ask permission", launch.MoreSummary);
         ui.Post(() => launch.Model = Pick(launch.Models, "gpt-6.1-sol"));
-        Assert.Equal("Resume: Fix the flaky test · Allow all", launch.MoreSummary);
+        Assert.Equal("Resume: Fix the flaky test · Ask permission", launch.MoreSummary);
 
         ui.Post(launch.ResumeASession);
         Assert.True(launch.MoreOpen);
         Assert.False(launch.ShowMoreSummary);
-        Assert.Equal("Resume: Fix the flaky test · Allow all", launch.MoreDescription);
+        Assert.Equal("Resume: Fix the flaky test · Ask permission", launch.MoreDescription);
 
         Assert.Equal("Model A · and 2 more", LaunchViewModel.Shorten(["Model A", "Effort high", "Context long"], 22));
         Assert.Equal("3 choices differ from the defaults", LaunchViewModel.Shorten(["Resume: a very long title", "Effort high", "Context long"], 10));
@@ -369,6 +384,93 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.True(new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }.MoreOpen);
         first.MoreOpen = false;
         Assert.False(prefs.LaunchMoreOpen);
+    }
+
+    // ui.md 6.15 rule 4 (#7711): what the person picks is remembered on the machine, tuning for each agent, and a page opened
+    // later starts from it; Allow all when nothing is.
+    [Fact]
+    public async Task Launch_remembers_the_choices_picked_on_a_machine_and_each_agents_tuning()
+    {
+        var prefs = new AppPreferences();
+        LaunchViewModel Page() => TestUi.Read(() => { var l = new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }; l.Opened(); return l; });
+        Assert.Equal(LaunchProtocol.AllowAll, launch.Permissions!.Value);
+        var first = Page();
+        await Wait.UntilAsync(() => first.ShowForm, "the choices");
+        ui.Post(() =>
+        {
+            first.Model = Pick(first.Models, "claude-opus-5.5");
+            first.Effort = Pick(first.Efforts, "high");
+            first.Permissions = Pick(first.PermissionChoices, LaunchProtocol.Ask);
+            first.Agent = Pick(first.Agents, "codex");
+        });
+        Assert.Equal("", first.Model!.Value); // Codex starts from its own default
+
+        var again = Page();
+        await Wait.UntilAsync(() => again.ShowForm, "the choices again");
+        Assert.Equal(("codex", LaunchProtocol.Ask), (again.Agent!.Value, again.Permissions!.Value));
+        ui.Post(() => again.Agent = Pick(again.Agents, "copilot"));
+        Assert.Equal(("claude-opus-5.5", "high"), (again.Model!.Value, again.Effort!.Value));
+        Assert.Equal("", again.ModelNote);
+    }
+
+    // A remembered value no longer offered falls back to the default, says so once at its control, and is never sent.
+    [Fact]
+    public async Task A_remembered_choice_no_longer_offered_falls_back_with_a_note_and_is_never_sent()
+    {
+        var prefs = new AppPreferences
+        {
+            LaunchChoices = new Dictionary<string, LaunchMemory>
+            {
+                [Machine.LocalKey] = new() { Agent = "gone", AgentLabel = "Old agent", Workspace = "moved", Permissions = "askFirst", Agents = new Dictionary<string, LaunchAgentMemory> { ["copilot"] = new(Model: "retired-model", Effort: "low") } },
+            },
+        };
+        var page = TestUi.Read(() => { var l = new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }; l.Opened(); return l; });
+        await Wait.UntilAsync(() => page.ShowForm, "the choices");
+        Assert.Equal("Old agent is no longer offered on Test PC. Using the default.", page.AgentNote);
+        Assert.Equal("moved is no longer offered on Test PC. Using the default.", page.WorkspaceNote);
+        Assert.Equal("retired-model is no longer offered on Test PC. Using the default.", page.ModelNote);
+        Assert.Equal("", page.EffortNote);
+        Assert.Equal("askFirst is no longer offered on Test PC. Using the default.", page.PermissionsNote);
+        var s = page.Settings();
+        Assert.Equal(("copilot", "bridge", "gpt-6.1-sol", "low", LaunchProtocol.AllowAll), (s.Agent, s.Workspace, s.Model, s.Effort, s.Permissions));
+
+        ui.Post(() => page.Model = Pick(page.Models, "claude-opus-5.5"));
+        Assert.Equal("", page.ModelNote);
+        Assert.Equal("Old agent is no longer offered on Test PC. Using the default.", page.AgentNote);
+        Assert.Equal("claude-opus-5.5", prefs.LaunchChoices![Machine.LocalKey].Agents!["copilot"].Model);
+        ui.Post(() => page.Permissions = Pick(page.PermissionChoices, LaunchProtocol.Ask));
+        Assert.Equal("", page.PermissionsNote);
+    }
+
+    // ui.md 6.15 rules 3 and 4: checked every time the form is drawn, so a pick that survived an earlier draw and that a
+    // later answer drops falls back with its note too.
+    [Fact]
+    public async Task A_pick_a_later_answer_no_longer_offers_falls_back_with_a_note()
+    {
+        options = options with { Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Model = Pick(launch.Models, "claude-opus-5.5"); });
+        await launch.RefreshAsync();
+        Assert.Equal(("", ""), (launch.WorkspaceNote, launch.ModelNote));
+
+        options = Options() with { Agents = [Options().Agents[0] with { Models = ["gpt-6.1-sol"] }, .. Options().Agents.Skip(1)] };
+        await launch.RefreshAsync();
+        Assert.Equal("plain is no longer offered on Test PC. Using the default.", launch.WorkspaceNote);
+        Assert.Equal("claude-opus-5.5 is no longer offered on Test PC. Using the default.", launch.ModelNote);
+        var s = launch.Settings();
+        Assert.Equal(("bridge", "gpt-6.1-sol"), (s.Workspace, s.Model));
+    }
+
+    // #7952: an agent that stops offering a whole tuning axis still names the picked value that won't be sent.
+    [Fact]
+    public async Task A_pick_on_a_tuning_axis_the_agent_stops_offering_falls_back_with_a_note()
+    {
+        ui.Post(() => launch.Effort = Pick(launch.Efforts, "high"));
+        options = Options() with { Agents = [Options().Agents[0] with { Efforts = [] }, .. Options().Agents.Skip(1)] };
+        await launch.RefreshAsync();
+        Assert.False(launch.ShowEffort);
+        Assert.Equal("high is no longer offered on Test PC. Using the default.", launch.EffortNote);
+        Assert.Null(launch.Settings().Effort);
     }
 
     [Fact]
@@ -460,6 +562,72 @@ public sealed class LaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.State == "busy", "busy");
         Assert.Equal(expected, launch.StatusText);
         Assert.Equal(Tone.Warn, launch.StatusTone);
+    }
+
+    // Chief S54 (Dec 18, owner P1): plain words in place of the code, and the session to open; a host from before sends the code alone.
+    [Theory]
+    [InlineData(true, "This session is still running headless. Open it instead.")]
+    // #8484 review: an older host sent the code alone for a stale row or an unreadable store too, so it does not say the session runs.
+    [InlineData(false, "Couldn't resume this session. If it's still in the session list, open it from there.")]
+    public async Task A_resume_of_a_session_still_running_headless_says_so_and_offers_to_open_it(bool current, string expected)
+    {
+        outcome = _ => current
+            ? new LaunchResult(LaunchOutcome.Refused, "This session is still running headless. Open it instead.") { Code = "unsupported:console-retired", Session = "headless-1" }
+            : new LaunchResult(LaunchOutcome.Refused, "unsupported:console-retired");
+        ui.Post(launch.Launch);
+
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        Assert.Equal((expected, Tone.Warn, current), (launch.StatusText, launch.StatusTone, launch.ShowOpen));
+    }
+
+    // #8484 review: the refusal means the Resume list was stale, so the choices reload and the session drops off it.
+    [Fact]
+    public async Task A_still_headless_refusal_reloads_the_choices()
+    {
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > 0 && launch.CanReload, "first choices");
+        var asked = Volatile.Read(ref optionsAsked);
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "This session is still running headless. Open it instead.") { Code = "unsupported:console-retired", Session = "headless-1" };
+        ui.Post(launch.Launch);
+
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > asked, "choices reloaded");
+    }
+
+    // #8484 review: any refused resume may mean the list offered a session it should not have (an unreadable store, a stale keeper row).
+    [Fact]
+    public async Task A_refused_resume_reloads_the_choices()
+    {
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > 0 && launch.CanReload, "first choices");
+        var asked = Volatile.Read(ref optionsAsked);
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "Can't check running sessions: IOException");
+        ui.Post(() => { launch.Resume = Pick(launch.Resumes, "old-1"); launch.Launch(); });
+
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > asked, "choices reloaded");
+    }
+
+    // Copilot review (#8484): the session a refused resume named, gone from the reloaded list, is not quietly swapped for New session
+    // with its first message still there: Launch sends nothing until New session or another session is picked.
+    [Fact]
+    public async Task A_refused_resume_whose_session_leaves_the_list_waits_for_a_pick_before_launching_again()
+    {
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > 0 && launch.CanReload, "first choices");
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "This session is still running headless. Open it instead.") { Code = "unsupported:console-retired", Session = "headless-1" };
+        options = options with { Resumable = [] };
+        ui.Post(() => { launch.Prompt = "Carry on with the flaky test"; launch.Resume = Pick(launch.Resumes, "old-1"); launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        await Wait.UntilAsync(() => launch.Resumes.Count == 1, "the session gone from the list");
+
+        Assert.Null(launch.Resume);
+        ui.Post(launch.Launch);
+        await Wait.UntilAsync(() => launch.Problem.Length > 0, "not launched");
+        Assert.Equal("Not launched: the session picked to resume is no longer offered; pick New session or another session to resume.", launch.Problem);
+        Assert.Single(Sent());
+
+        outcome = _ => new LaunchResult(LaunchOutcome.Started) { Session = "new-1" };
+        ui.Post(() => { launch.Resume = Pick(launch.Resumes, ""); launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.Equal("Carry on with the flaky test", Sent()[1].GetProperty("prompt").GetString());
     }
 
     [Fact]
@@ -579,6 +747,21 @@ public sealed class LaunchTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task An_unreadable_ownership_store_says_running_sessions_could_not_be_checked()
+    {
+        options = options with { Resumable = [], ResumableIncomplete = new(2, "unreadable: IOException") };
+        await launch.RefreshAsync();
+
+        Assert.True(launch.ShowResumeIncomplete);
+        Assert.Equal("Can't check running sessions: IOException. Reload choices to try again.", launch.ResumeIncompleteText);
+        // #8484 review: a cause that is not a bare type name may carry a path or message, so it is never shown.
+        Assert.Equal(LaunchViewModel.ResumeIncomplete("deadline"), LaunchViewModel.ResumeIncomplete(@"unreadable: C:\Users\me\inbox.db is locked"));
+        // #8484 review: a bare type name of any length is shown, as the host sends it uncut.
+        var longName = string.Concat(Enumerable.Repeat("Long", 30)) + "Exception";
+        Assert.Equal($"Can't check running sessions: {longName}. Reload choices to try again.", LaunchViewModel.ResumeIncomplete($"unreadable: {longName}"));
+    }
+
+    [Fact]
     public async Task A_clean_reload_clears_the_incomplete_resume_notice_and_notifies_the_view()
     {
         options = options with { ResumableIncomplete = new(1, "deadline") };
@@ -622,7 +805,7 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(() => { launch.Agent = Pick(launch.Agents, "codex"); launch.Prompt = ""; launch.Launch(); });
         // Said apart: the failure, and what Try again would send, stay as they were.
         Assert.StartsWith("Not launched: Codex", launch.Problem);
-        Assert.Contains("Try again sends that same launch to Test PC: copilot in bridge, ask permission.", launch.StatusText);
+        Assert.Contains("Try again sends that same launch to Test PC: copilot in bridge, allow all.", launch.StatusText);
 
         fail = false;
         ui.Post(launch.Resend);
@@ -1173,6 +1356,37 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.False(launch.ShowResumeIncomplete);
     }
 
+    // #7952: switching away and back keeps a pick's checking and its note, so a later answer that drops it still says so.
+    [Fact]
+    public async Task A_pick_kept_across_a_machine_switch_still_falls_back_with_its_note()
+    {
+        var two = true;
+        localHost.On(LaunchProtocol.Options, _ => new LaunchOptions
+        {
+            Agents = [new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }],
+            Workspaces = two ? [new LaunchWorkspace { Label = "here", Path = "/here" }, new LaunchWorkspace { Label = "here-2", Path = "/here-2" }] : [new LaunchWorkspace { Label = "here", Path = "/here" }],
+            Defaults = new LaunchDefaults { Agent = "claude", Workspace = "here", Permissions = LaunchProtocol.Ask },
+        });
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        async Task AwayAndBack()
+        {
+            ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+            await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
+            ui.Post(() => launch.SelectedMachine = launch.Machines[0]);
+            await Wait.UntilAsync(() => launch.Workspace?.Value is "here" or "here-2", "this machine's choices");
+        }
+        ui.Post(() => launch.Workspace = launch.Workspaces.Single(w => w.Value == "here-2"));
+        await AwayAndBack();
+        Assert.Equal("here-2", launch.Workspace!.Value);
+
+        two = false;
+        await launch.RefreshAsync();
+        Assert.StartsWith("here-2 is no longer offered on ", launch.WorkspaceNote);
+        await AwayAndBack();
+        Assert.StartsWith("here-2 is no longer offered on ", launch.WorkspaceNote);
+    }
+
     [Fact]
     public async Task A_launch_still_opens_its_session_after_switching_to_another_machine()
     {
@@ -1229,7 +1443,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
-        ui.Post(() => { launch.Workspace = launch.Workspaces.Single(w => w.Value == "there-2"); launch.Permissions = launch.PermissionChoices.Single(c => c.Value == LaunchProtocol.AllowAll); });
+        ui.Post(() => { launch.Workspace = launch.Workspaces.Single(w => w.Value == "there-2"); launch.Permissions = launch.PermissionChoices.Single(c => c.Value == LaunchProtocol.Ask); });
 
         link.Set(FleetState.Connected);
         await Wait.UntilAsync(() => launch.Machines[1].Why?.StartsWith("Offline · last seen") == true, "the machine to leave");
@@ -1238,7 +1452,27 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         link.Set(FleetState.Connected, ("remote-id", "Build server"));
 
         await Wait.UntilAsync(() => launch.SelectedMachine?.Value == "remote-id" && launch.ShowForm, "the machine to come back");
-        Assert.Equal(("there-2", LaunchProtocol.AllowAll), (launch.Workspace!.Value, launch.Permissions!.Value));
+        Assert.Equal(("there-2", LaunchProtocol.Ask), (launch.Workspace!.Value, launch.Permissions!.Value));
+    }
+
+    // One machine's remembered choices are never another's (rule 4).
+    [Fact]
+    public async Task What_is_remembered_on_one_machine_is_not_used_on_another()
+    {
+        var prefs = new AppPreferences();
+        LaunchViewModel Page() => TestUi.Read(() => { var l = new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }; l.Opened(); return l; });
+        var launch = Page();
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
+        ui.Post(() => { launch.Workspace = launch.Workspaces.Single(w => w.Value == "there-2"); launch.Permissions = launch.PermissionChoices.Single(c => c.Value == LaunchProtocol.Ask); });
+
+        var again = Page();
+        await Wait.UntilAsync(() => again.ShowForm && again.Workspace is not null, "this machine's choices");
+        Assert.Equal(("here", LaunchProtocol.AllowAll, ""), (again.Workspace!.Value, again.Permissions!.Value, again.WorkspaceNote));
+        ui.Post(() => again.SelectedMachine = again.Machines[1]);
+        await Wait.UntilAsync(() => again.Workspace?.Value?.StartsWith("there") == true, "the other machine's choices again");
+        Assert.Equal(("there-2", LaunchProtocol.Ask), (again.Workspace!.Value, again.Permissions!.Value));
     }
 
     [Fact]
