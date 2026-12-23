@@ -9,7 +9,8 @@
 // new-activity dot does. The model, SHA and pid are in Details.
 //
 // The view: a header (title; one meta line of glyph · status · machine · repository; Pin,
-// Details, and the inspector's toggle, or on a phone Back and an overflow menu), then the
+// Details, or at three panes the inspector's toggle in its place (#1247), or on a phone Back and
+// an overflow menu), then the
 // conversation (your last message as a bubble, or a prompt you didn't type as a collapsed line in
 // agent colour (#489), the main agent's label and reply with its
 // reasoning behind "Show reasoning", the question as a Needs you card) over the reply box; and
@@ -28,7 +29,7 @@ import { h } from './dom.js';
 import { displayName } from '../protocol.js';
 import { designIcon, drivenBadge, glyph, setGlyph } from './glyph.js';
 import { ago, localTime } from './time.js';
-import { copyText, renderMarkdown } from '../markdown.js';
+import { copyText } from '../markdown.js';
 import { copyFeedback } from './copy-feedback.js';
 import { ATTENTION_RULES, queueSummary, rowAt, sessionStatus, statusLabel, statusWithoutQueue } from '../status.js';
 import { awayWords, compactionText, detailRows } from '../details-rows.js';
@@ -55,7 +56,7 @@ import { UNSUPPORTED_SESSIONS } from '../brand.js';
 import { PromptMemory, disclosureName, promptOrigin } from '../prompt-origin.js';
 import { holdKey } from './hold.js';
 import { CONNECTION_CHANGED } from '../channels.js';
-import { HistoryView, currentReply, liveMessageTimes } from './history-view.js';
+import { HistoryView, currentReplies, drawReplies, liveMessageTimes } from './history-view.js';
 import { holdTimeFocus, setTime, timeRow, timeTicker } from './message-time-view.js';
 import { sentMessage, setSentMessage } from './sent-message.js';
 import { HISTORY, closedQuestionIds } from '../history.js';
@@ -561,7 +562,7 @@ export class SessionCard {
     Object.assign(this, { hostId, historyStore: history, fetchDetail, fetchDelegate, machineName, machineNameOf, labelled, answering, onSelect, onPin, onBack, layout, viewing });
     this.#stale = stale;
     const n = ++seq;
-    this.ids = { row: `s${n}-row`, glyph: `s${n}-glyph`, unread: `s${n}-unread`, title: `s${n}-title`, conversation: `s${n}-conversation`, tools: `s${n}-tools`, details: `s${n}-details`, tabC: `s${n}-tab-c`, tabD: `s${n}-tab-d`, tabT: `s${n}-tab-t`, delegates: `s${n}-delegates`, delegate: `s${n}-delegate`, prompt: `s${n}-prompt`, events: `s${n}-events` };
+    this.ids = { row: `s${n}-row`, glyph: `s${n}-glyph`, unread: `s${n}-unread`, title: `s${n}-title`, conversation: `s${n}-conversation`, tools: `s${n}-tools`, details: `s${n}-details`, tabC: `s${n}-tab-c`, tabD: `s${n}-tab-d`, tabT: `s${n}-tab-t`, delegates: `s${n}-delegates`, delegate: `s${n}-delegate`, inspector: `s${n}-inspector`, prompt: `s${n}-prompt`, events: `s${n}-events` };
     this.#buildRow();
     this.#buildView();
     this.#stopSpinners = pauseCardSpinners(this.view.ownerDocument, [this.element, this.view]);
@@ -609,7 +610,7 @@ export class SessionCard {
     e.statusLine = h('p', { class: 'status-line' }, e.glyph, e.meta);
     e.pin = h('button', { type: 'button', class: 'icon-button pin', 'aria-pressed': 'false', 'aria-label': 'Pin', title: 'Pin', onclick: () => this.onPin(this, !this.#pinned) }, designIcon('pin', { cls: 'ab-icon-20' }));
     e.detailsButton = h('button', { type: 'button', class: 'icon-button details-button', 'aria-pressed': 'false', 'aria-controls': this.ids.details, 'aria-label': 'Details', title: 'Details', onclick: () => this.showDetails() }, designIcon('inspector', { cls: 'ab-icon-20' }));
-    e.inspectorButton = h('button', { type: 'button', class: 'icon-button inspector-button', 'aria-label': 'Hide inspector', title: 'Hide inspector', onclick: () => this.onInspector?.() }, designIcon('sidebar', { cls: 'ab-icon-20' }));
+    e.inspectorButton = h('button', { type: 'button', class: 'icon-button inspector-button', 'aria-label': 'Hide the inspector', title: 'Hide the inspector', 'aria-expanded': 'true', 'aria-controls': this.ids.inspector, onclick: () => this.onInspector?.() }, designIcon('sidebar', { cls: 'ab-icon-20' }));
     e.more = h('button', { type: 'button', class: 'icon-button more', 'aria-haspopup': 'menu', 'aria-label': 'More', title: 'More', onclick: () => this.#openMore() }, designIcon('more', { cls: 'ab-icon-20' }));
     e.actions = h('div', { class: 'header-actions' }, e.pin, e.detailsButton, e.inspectorButton);
     e.header = h('header', { class: 'session-header' }, h('div', { class: 'header-main' }, e.titleText, e.statusLine), e.actions);
@@ -810,7 +811,7 @@ export class SessionCard {
       idBase: this.ids.delegate,
     });
     // The delegate's pane is in the document only while one is open.
-    e.inspector = h('aside', { class: 'inspector', 'aria-label': 'Inspector' }, e.details, e.delegates, e.tools);
+    e.inspector = h('aside', { class: 'inspector', id: this.ids.inspector, 'aria-label': 'Inspector' }, e.details, e.delegates, e.tools);
 
     // The header floats over the conversation on a phone (CollapsingHeader); the bar first, so Back and
     // More come before the tabs.
@@ -858,6 +859,8 @@ export class SessionCard {
       canDefer: () => !!this.historyStore && (!e.user.hidden || !e.prompt.hidden || !e.agentBlock.hidden),
       onFollow: () => this.update(this.#s),
       onPosition: (state) => this.#syncLatest(state),
+      // Drawn mid-render: placed clear of the answers and the pills under it before the next paint.
+      onUnread: (button) => { this.#unread = button; if (button) { cancelAnimationFrame(this.#jumpFrame); this.#jumpFrame = requestAnimationFrame(() => this.#placeJump()); } },
     });
     const foot = new CollapsingFoot({ view: this.view, slot: e.reply, bar: e.replyBar, copy: e.replyCopy, scroller: e.scroll, onCoverage: (height) => { const covered = `${height}px`; if (e.jumpRow.style.getPropertyValue('--jump-covered') !== covered) { e.jumpRow.style.setProperty('--jump-covered', covered); this.#placeJump(); } } });
     this.collapse = new CollapsingHeader({ view: this.view, head: e.head, top: e.top, bar: e.bar, scroller: e.scroll, foot });
@@ -1015,7 +1018,7 @@ export class SessionCard {
     this.#renderStop(s);
     // The main agent's own words only (ui.md §1 principle 3); a delegate's are on its own row.
     const voice = liveVoice(displayed);
-    const response = currentReply(this.historyStore?.get(this.hostId, displayed.id), displayed);
+    const response = currentReplies(this.historyStore?.get(this.hostId, displayed.id), displayed);
     this.#drawResponse(response, false, replyTurn(displayed));
     e.response.hidden = !voice.response;
     e.truncated.hidden = !voice.responseTruncated;
@@ -1455,7 +1458,7 @@ export class SessionCard {
     this.view.hidden = !selected;
     if (selected && this.#s) {
       const s = this.#follow.shown ?? this.#s;
-      this.#drawResponse(currentReply(this.historyStore?.get(this.hostId, s.id), s), true, replyTurn(s));
+      this.#drawResponse(currentReplies(this.historyStore?.get(this.hostId, s.id), s), true, replyTurn(s));
     }
     if (selected) {
       if (this.#fromRow) {
@@ -1497,8 +1500,11 @@ export class SessionCard {
     if (this.#delegate && this.#wasInspector && !inspector && !this.layout().wide && this.#tab !== 'delegates') { this.setTab('delegates'); }
     this.#wasInspector = inspector;
     this.#linkDelegatesTab();
-    this.els.inspectorButton.setAttribute('aria-label', inspector ? 'Hide inspector' : 'Show inspector');
-    this.els.inspectorButton.title = this.els.inspectorButton.getAttribute('aria-label');
+    // Named for what it does, as the Windows app's is; expanded says whether the pane is open.
+    const toggle = this.els.inspectorButton;
+    toggle.setAttribute('aria-label', inspector ? 'Hide the inspector' : 'Show the inspector');
+    toggle.title = toggle.getAttribute('aria-label');
+    toggle.setAttribute('aria-expanded', inspector ? 'true' : 'false');
     this.#revealTools();
     this.detail.shown();
   }
@@ -1544,16 +1550,9 @@ export class SessionCard {
     this.collapse?.setPaused(this.#tab !== 'conversation');
   }
 
-  // Details: in the inspector, where it is a pane (shown, if it was hidden); otherwise in place
-  // of the conversation, and the button again goes back.
+  // Details in place of the conversation, and the button again goes back. Only below three panes:
+  // there Details is in the inspector, and the header has only its toggle (#1247).
   showDetails() {
-    if (this.layout().inspector) {
-      // A delegate open holds the inspector in Details' place: it gives way.
-      if (this.#delegate) { this.closeDelegate(); }
-      this.els.details.scrollIntoView({ block: 'nearest' });
-      this.focusDetails();
-      return;
-    }
     const opening = this.#tab !== 'details';
     this.setTab(opening ? 'details' : 'conversation');
     if (opening) { this.focusDetails(); }
@@ -1799,11 +1798,16 @@ export class SessionCard {
   // drawn at once, so its prompt is never shown beside the last turn's reply.
   #drawResponse(response, now, turn) {
     if (!this.#selected) { return; }
+    // The replies are a new list on every render: an equal one is the drawn one, so it neither draws nor holds back the next change.
+    const key = JSON.stringify(response);
+    if (key === this.#replies.key) { response = this.#replies.value; } else { this.#replies = { key, value: response }; }
     if (now) { this.#response.flush(response, turn); } else { this.#response.set(response, turn); }
   }
+  #replies = { key: null, value: null };
   #response = new Coalesced((response) => {
     if (!this.#selected || !this.#changed('response', response)) { return; }
-    this.els.response.replaceChildren(renderMarkdown(response));
+    drawReplies(this.els.response, response);
+    this.#messageTimes.refresh();
     // A paced draw can land after a question was revealed, and its taller reply push it back out of sight.
     this.#keepRevealed();
   });
@@ -1815,8 +1819,11 @@ export class SessionCard {
     const s = this.#follow.shown ?? this.#s;
     const t = this.turns.latest;
     const focus = [e.userTime, e.promptAge, e.agentAge].map(holdTimeFocus);
+    // A focused time between two live replies: the stored reply sent then takes it if the live ones hide.
+    const active = e.response.ownerDocument.activeElement;
+    const replyAt = e.response.contains(active) ? active.closest('.reply-break .msg-time')?.dataset.at ?? null : null;
     const voice = liveVoice(s);
-    const response = currentReply(this.historyStore?.get(this.hostId, s.id), s);
+    const response = currentReplies(this.historyStore?.get(this.hostId, s.id), s);
     this.#drawResponse(response, false, replyTurn(s));
     const recorded = (kind) => t?.parts.filter((p) => p.kind === kind && p.text).at(-1)?.text;
     e.user.hidden = !!t || !s.activity.userMessage || !!promptOrigin(s);
@@ -1827,8 +1834,14 @@ export class SessionCard {
     e.dropped.hidden = !voice.responseDropped;
     e.agentBlock.hidden = e.response.hidden && e.reasoning.hidden && !voice.responseDropped && !s.activity.currentTool && e.events.hidden;
     e.speaker.hidden = e.agentBlock.hidden;
-    if (t && focus.some(Boolean)) {
-      const stored = [...this.turns.element.children].find((n) => n.dataset.turn === t.id) ?? this.turns.element;
+    const stored = t ? [...this.turns.element.children].find((n) => n.dataset.turn === t.id) ?? this.turns.element : null;
+    if (stored && replyAt && e.response.hidden) {
+      const target = [...stored.querySelectorAll('.history-block .msg-time[data-at]')].find((b) => b.dataset.at === replyAt)
+        ?? [...stored.querySelectorAll('.history-block')].at(-1) ?? stored;
+      if (!target.matches('.msg-time')) { target.tabIndex = -1; }
+      target.focus({ preventScroll: true });
+    }
+    if (stored && focus.some(Boolean)) {
       const prompt = stored.querySelector('.history-prompt, .prompt-origin') ?? stored;
       focus[0]?.(prompt);
       focus[1]?.(prompt);
@@ -2081,25 +2094,40 @@ export class SessionCard {
 
   #placeJump() {
     cancelAnimationFrame(this.#jumpFrame);
-    const e = this.els, jump = e.jump;
-    if (jump.hidden) { return; }
-    const rect = jump.getBoundingClientRect(), base = rect.bottom + (parseFloat(jump.style.marginBottom) || 0);
-    let bottom = base;
-    const controls = [...e.question.querySelectorAll(`${QUESTION_CONTROLS}, textarea`)].map((el) => el.getBoundingClientRect())
-      .filter((r) => r.width && r.height && r.left < rect.right && r.right > rect.left).sort((a, b) => b.top - a.top);
-    for (const r of controls) { if (r.top < bottom && r.bottom > bottom - rect.height) { bottom = r.top - 8; } }
-    jump.style.marginBottom = `${base - bottom}px`;
-    // A tall question can fill every safe position; its answers take precedence.
-    const hidden = bottom - rect.height < e.scroll.getBoundingClientRect().top + (this.collapse?.covered() ?? 0);
-    if (hidden && jump === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
-    jump.style.visibility = hidden ? 'hidden' : '';
+    const e = this.els;
+    // Each pill keeps clear of the question's answers; the unread button also of the pills under it.
+    let floor = (e.jump.hidden ? null : this.#clearOfAnswers(e.jump)) ?? Infinity;
+    if (this.#unread?.isConnected) {
+      if (!e.waiting.hidden) { floor = Math.min(floor, e.waiting.getBoundingClientRect().top - 8); }
+      this.#clearOfAnswers(this.#unread, floor);
+    }
     // Footer motion changes position, not size: keep checking until it settles.
     if (this.view.classList.contains('fanimating')) { this.#jumpFrame = requestAnimationFrame(() => this.#placeJump()); }
   }
 
+  // Where the pill ends at or under floor, lifted above any answer it would cover; then where a pill over it must end, or null if hidden.
+  #clearOfAnswers(pill, floor = Infinity) {
+    const e = this.els;
+    const rect = pill.getBoundingClientRect(), base = rect.bottom + (parseFloat(pill.style.marginBottom) || 0);
+    let bottom = Math.min(base, floor);
+    const controls = [...e.question.querySelectorAll(`${QUESTION_CONTROLS}, textarea`)].map((el) => el.getBoundingClientRect())
+      .filter((r) => r.width && r.height && r.left < rect.right && r.right > rect.left).sort((a, b) => b.top - a.top);
+    for (const r of controls) { if (r.top < bottom && r.bottom > bottom - rect.height) { bottom = r.top - 8; } }
+    pill.style.marginBottom = `${base - bottom}px`;
+    // A tall question can fill every safe position; its answers take precedence.
+    const hidden = bottom - rect.height < e.scroll.getBoundingClientRect().top + (this.collapse?.covered() ?? 0);
+    if (hidden && pill === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+    pill.style.visibility = hidden ? 'hidden' : '';
+    return hidden ? null : bottom - rect.height - 8;
+  }
+
+  #unread = null;
+
   #syncWaiting() {
     const e = this.els, hidden = !this.#s?.question || this.#questionSeen || !e.jump.hidden;
     if (hidden && e.waiting === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+    // Watched, not measured (see the observer): the unread button is placed over it in the next frame.
+    if (e.waiting.hidden !== hidden && this.#unread) { cancelAnimationFrame(this.#jumpFrame); this.#jumpFrame = requestAnimationFrame(() => this.#placeJump()); }
     e.waiting.hidden = hidden;
   }
 
