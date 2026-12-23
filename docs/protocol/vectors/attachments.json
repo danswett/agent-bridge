@@ -539,6 +539,33 @@
         }
       ]
     },
+    "AttachmentFacts": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "one",
+          "json": {
+            "name": "screenshot.png",
+            "size": 1024,
+            "sha256": "LPJNul-wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ"
+          }
+        },
+        {
+          "name": "wrong-type-name",
+          "json": {
+            "name": 42,
+            "size": 1024,
+            "sha256": "LPJNul-wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ"
+          },
+          "reads": {
+            "name": "",
+            "size": 1024,
+            "sha256": "LPJNul-wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ"
+          }
+        }
+      ],
+      "refused": []
+    },
     "BlobRef": {
       "direction": "client",
       "valid": [
