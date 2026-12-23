@@ -1153,7 +1153,7 @@ public sealed class HeadlessLauncherTests : IDisposable
     }
 
     [Fact]
-    public async Task A_headless_launch_hands_its_effort_and_context_to_the_keeper()
+    public void A_headless_launch_hands_its_effort_and_context_to_the_keeper()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var headless = Open();
