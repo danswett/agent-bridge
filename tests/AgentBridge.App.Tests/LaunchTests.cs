@@ -606,6 +606,30 @@ public sealed class LaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > asked, "choices reloaded");
     }
 
+    // Copilot review (#8484): the session a refused resume named, gone from the reloaded list, is not quietly swapped for New session
+    // with its first message still there: Launch sends nothing until New session or another session is picked.
+    [Fact]
+    public async Task A_refused_resume_whose_session_leaves_the_list_waits_for_a_pick_before_launching_again()
+    {
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > 0 && launch.CanReload, "first choices");
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "This session is still running headless. Open it instead.") { Code = "unsupported:console-retired", Session = "headless-1" };
+        options = options with { Resumable = [] };
+        ui.Post(() => { launch.Prompt = "Carry on with the flaky test"; launch.Resume = Pick(launch.Resumes, "old-1"); launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        await Wait.UntilAsync(() => launch.Resumes.Count == 1, "the session gone from the list");
+
+        Assert.Null(launch.Resume);
+        ui.Post(launch.Launch);
+        await Wait.UntilAsync(() => launch.Problem.Length > 0, "not launched");
+        Assert.Equal("Not launched: the session picked to resume is no longer offered; pick New session or another session to resume.", launch.Problem);
+        Assert.Single(Sent());
+
+        outcome = _ => new LaunchResult(LaunchOutcome.Started) { Session = "new-1" };
+        ui.Post(() => { launch.Resume = Pick(launch.Resumes, ""); launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.Equal("Carry on with the flaky test", Sent()[1].GetProperty("prompt").GetString());
+    }
+
     [Fact]
     public async Task A_launch_whose_response_is_lost_is_sent_again_with_the_same_request_and_starts_once()
     {
