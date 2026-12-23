@@ -159,6 +159,11 @@ size_cap:
     - { pr: 8730, head: ad5ffe48443aff5fe43cf399db7ab20a31ccc263, reason: "QL R12 Dec 22 size grant for the exact head: 641 WHOLE sensitive, needs two-family reads, exact head only, void on growth" }
     - { pr: 8832, head: 1583826f7e11e5a1e60043fc9d518fb09add0010, reason: "QL R12 Dec 22 re-point of the QL R11b grant to a main merge: 684 WHOLE sensitive (+644/-40), needs two-family security reads, exact head only, void on growth" }
     - { pr: 8353, head: 9b1d618ef2668e70af0d4e1908bbe38bd231d161, reason: "QL R12 Dec 22 size grant carried (was 451 at 0f4fc73e via #9415): 449 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8048, head: 874fba352b9ed633df09460913925b1894cc3c53, reason: "QL R13 Dec 23 written size grant for the exact head: 499 S, exact head only, void on growth" }
+    - { pr: 5156, head: bb333eb84cfc608ad6dbc93a8cf16d2d3a1f1e1e, reason: "QL R13 Dec 23 written size grant for the exact head: 519 S, exact head only, void on growth" }
+    - { pr: 8259, head: 8a16aaf716741777dd9b6a95a6d3c90d5047fce4, reason: "QL R13 Dec 23 written size grant for the exact head: 503, exact head only, void on growth" }
+    - { pr: 8260, head: 254e538f067f313538049316d1507d5df5161518, reason: "QL R13 Dec 23 written size grant for the exact head: 502, exact head only, void on growth" }
+    - { pr: 8451, head: 024693fc679fcccfd688fd6e4c9669377322e24d, reason: "QL R13 Dec 23 re-point of the QL R11b grant to the exact head, exact head only, void on growth" }
 
 # Who posts merge-rule, as GraphQL names it (without REST's "[bot]"): the merge-rule GitHub App
 # (docs/merge-rule-app.md, App ID 5607979), so the evaluator recognises its own earlier post and
