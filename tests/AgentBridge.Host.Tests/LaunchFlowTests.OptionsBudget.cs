@@ -1,4 +1,4 @@
-using AgentBridge.Host.Delivery;
+﻿using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
@@ -141,6 +141,33 @@ public sealed partial class LaunchFlowTests
         var resolved = await service.OptionsResolvedAsync();
 
         Assert.Equal([Free], resolved.Options.Resumable.Select(r => r.Id));
+    }
+
+    // #8484 review: a session already live when the pass starts is never offered, so its ownership is not read and cannot use up the budget.
+    [Fact]
+    public async Task A_live_sessions_ownership_is_not_read_by_the_options_pass()
+    {
+        Live(Newest, 901);
+        AskedOwnership? owners = null;
+        var (service, _, _) = await BudgetedAsync(hold: false, ownership: _ => owners = new AskedOwnership());
+
+        var resolved = await service.OptionsResolvedAsync();
+
+        Assert.Equal([Stuck, Oldest], resolved.Options.Resumable.Select(r => r.Id));
+        Assert.Equal([Stuck, Oldest], owners!.Asked);
+    }
+
+    // #8484 review: a resume of a session its keeper holds is refused before any folder is checked for the resume list.
+    [Fact]
+    public async Task A_resume_of_an_owned_session_is_refused_before_any_folder_check()
+    {
+        var (service, _, held) = await BudgetedAsync(hold: false, ownership: _ => new OwnsAllBut(Newest, Oldest));
+
+        var refused = await service.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Stuck, Prompt = "carry on", Permissions = "ask" }, "test").WaitAsync(Patience);
+
+        Assert.Equal((LaunchOutcome.Refused, LaunchService.HeadlessUnavailableReason), (refused.Outcome, refused.Reason));
+        Assert.Empty(held.Checked);
+        Assert.Empty(starter.Specs);
     }
 
     // #8484 review: sessions left out at the budget and ones whose ownership could not be read are counted apart, and the log names both.
