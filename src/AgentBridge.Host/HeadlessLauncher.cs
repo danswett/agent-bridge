@@ -548,13 +548,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         List<KeeperHold> holds = [];
         try
         {
+            // Holds an earlier refused update kept are given back first, before the keepers are listed (Q23): this stop suspends every
+            // keeper itself, and a keeper still held then would be left out of it.
+            if (held is null && Interlocked.Exchange(ref carried, null) is { } carry) { GiveBack(carry.Store, carry.Holds); }
             if (Existing() is not { } current) { return new([], true); }
             var keepers = Connected(current);
             IReadOnlyList<Guid> suspended;
             if (held is null)
             {
-                // Holds an earlier refused update kept are given back first: this stop suspends every keeper itself.
-                if (Interlocked.Exchange(ref carried, null) is { } carry) { GiveBack(carry.Store, carry.Holds); }
                 if (keepers.Count == 0) { return new([], true); }
                 var (busy, all) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
                 if (busy is not null)
