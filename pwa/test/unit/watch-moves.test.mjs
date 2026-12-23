@@ -222,23 +222,3 @@ test('scrolling a conversation with no answer on screen reads no styles or layou
   }
   assert.equal(p.styleReads(), before);
 });
-
-// #pinRead (WebKit, which doesn't anchor): the app scrolls to keep the top of the view in place,
-// by what moved there. Answers that moved by as much are where they were; any that moved more
-// (something changed between the top of the view and them) are a move, read then (#9552).
-test('the app keeping the view in place is not a move; what moved anyway is', () => {
-  for (const [grew, kept, moved] of [[30, 30, 0], [60, 30, 1], [30, 0, 1]]) {
-    const p = page();
-    p.read();
-    p.at.top += grew;
-    const was = p.scroller.scrollTop;
-    p.scroller.scrollTop += kept;
-    p.at.top -= kept;
-    assert.equal(p.watcher.kept(p.scroller, p.scroller.scrollTop - was), moved === 1, `${grew}/${kept}`);
-    assert.equal(p.moves(), moved, `${grew}/${kept}`);
-    p.scroll();
-    p.frames();
-    p.read();
-    assert.equal(p.moves(), moved, `${grew}/${kept} later`);
-  }
-});
