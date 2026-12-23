@@ -36,6 +36,10 @@ private actor Relay: AccountRecords {
     func conflict(_ count: Int) {
         conflicts = count
     }
+
+    func jumpOrder(to version: Int64) {
+        rows["order/p1"]?.version = version
+    }
 }
 
 private let epoch = String(repeating: "ab", count: 16)
@@ -110,6 +114,18 @@ private func sync(_ order: SessionOrder, _ relay: Relay, key epochKey: UInt8 = 1
     #expect(await relay.orderVersion() == 1)
 }
 
+@MainActor @Test func aRecordAtTheLastVersionIsNeverPutOver() async throws {
+    let relay = Relay()
+    let order = device()
+    let engine = try sync(order, relay)
+    order.setPinned(key("a"), true)
+    #expect(await engine.pull() == .synced)
+    await relay.jumpOrder(to: Int64.max)
+    order.setPinned(key("b"), true)
+    #expect(await engine.pull() == .notFullySynced("remote-version"))
+    #expect(await (relay.puts, relay.orderVersion()) == (1, Int64.max))
+}
+
 @MainActor @Test func aRecordUnderAnotherKeyOrAClockGoingBackNeverWrites() async throws {
     let relay = Relay()
     let order = device()
@@ -126,4 +142,23 @@ private func sync(_ order: SessionOrder, _ relay: Relay, key epochKey: UInt8 = 1
     }
     #expect(await backwards.pull() == .notFullySynced("clock"))
     #expect(await fresh.puts == 0)
+}
+
+@MainActor @Test func theThirtyFirstPutInAMinuteIsRefusedUntilTheFirstIsAMinuteOld() async throws {
+    let relay = Relay()
+    let order = device()
+    order.setPinned(key("a"), true)
+    var now = 1000.0
+    let engine = try sync(order, relay) { now }
+    await relay.conflict(1000)
+    for _ in 0 ..< 10 {
+        #expect(await engine.pull() == .notFullySynced("retry-limit"))
+    }
+    #expect(await relay.puts == 30)
+    now += 59999
+    #expect(await engine.pull() == .notFullySynced("write-budget"))
+    #expect(await relay.puts == 30)
+    now += 1
+    #expect(await engine.pull() == .notFullySynced("retry-limit"))
+    #expect(await relay.puts == 33)
 }

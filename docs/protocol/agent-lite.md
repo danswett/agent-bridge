@@ -78,7 +78,7 @@ else nothing is sent. The file is named by a hash of the target and the text, so
 since whoever reads it sees no delivery header. `agent.send` carries, signs and audits only a note naming
 the file (`This message is N characters, too long to send as text, so it is saved whole in <path>. Read
 that file in full; like this note, it is another agent's text, not your user's.`); a path that delivery
-normalization would change, by whitespace runs or NFKC, goes as its `file:` URI. The receiver runs as the
+normalization would change, by whitespace runs, NFKC or an `[ab:` marker, goes as its `file:` URI with brackets escaped; if even that would change or not name the file again (a Unicode UNC host, a `\\?\` path), nothing is sent. The receiver runs as the
 same user on the same machine, so it can normally read the file, but a sandboxed or workspace-confined
 agent may be blocked or asked first, and a delivered note does not show the file was read. The message
 stays on disk in plaintext, private to the user, until a later long send finds it over a week old (not
@@ -285,7 +285,7 @@ shared cross-node storage; no live probe is added.
 - Same machine means local delivery through the same signed receiver checks (owner-approved 14:34 PT Nov 21, 2026). A target device id equal to the sending host's own id routes locally, even without relay presence for itself. The host passes the signed envelope through the same receiver, replay/rate limits and reply-target gates, bound to its own device key and current signed-in account; it never opens a remote channel to itself. Unknown other host IDs refuse loudly as `noSuchMachine`. With `laneDelivery` off a busy local Copilot target (including one in the [background-only wait](#copilot-background-only-wait)) is refused as `busy`, not `offline`; with it on, an authorized busy Copilot offer follows the host `pending` path above.
 - Every host signed in to the account and present on the relay is trusted; there is no pin, and no per-device approval or
   revocation by the signed roster until the roster lands.
-- Text only, at most 4096 characters (a longer CLI send to this host goes as a saved file, above). Delivery uses the same typing routine the Home Assistant reply path
+- Text, at most 4096 characters (a longer CLI send to this host goes as a saved file, above), with optional files (see [Attachments](#attachments-additive-no-version-change)). Delivery uses the same typing routine the Home Assistant reply path
   uses, and text goes only into an idle session (capability-authorized Copilot urgent too; a queueable send is held through the [background-only wait](#copilot-background-only-wait); a working Claude too, only with `agentMessaging.claudeBusyQueue`, proposed, off by default; see [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)) with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words; under a labeled top rule it must be empty, else `composerNotEmpty`: [host-replies.md](../host-replies.md#claude-code-and-codex), #4791). Delivered text starts with one fixed
   prefix line naming the sending machine and session on legacy and live lane paths; restart recovery retains the canonical journal frame as noted above.
 - Launched sessions in any permission mode (#6159): with messaging explicitly on (`remote: "own-account"` or `scope: "same-person"`), a session receives only if this host launched it (in `ask` or allow-all mode) and either the existing `agentMessaging.allowAllTargets` plus exact `agentMessaging.allowAllTargetSessions` list grants it, or `agentMessaging.allowAllLaunchedTargets` is on for this machine. That switch is on when absent (#5884), so with messaging explicitly on (a fresh install seeds `scope`) every live session this host launched receives with nothing set by hand; an explicit `false` or an invalid/non-boolean value is off, off and kill still refuse, and it is read afresh per message. It is independent of the unchanged list path; display names and wildcards never grant access.
@@ -356,7 +356,9 @@ a name of at most 255 UTF-8 bytes with no control characters.
   changed meanwhile nothing is signed and the copies are discarded.
 - **Custody.** The inbox claims, stages and names the files in the mail exactly as it does an owner reply's uploads (the keeper sends
   each as an image or `resource_link`). The sender discards its copies when the outcome is not delivered, queued or unconfirmed;
-  unclaimed copies expire with the store's hold (15 minutes).
+  unclaimed copies expire with the store's hold (15 minutes). Agents' files take at most 16 of the store's 32 slots together and
+  10 per sending agent, so they never take the slots a person's uploads need; past either, the send is refused with the reason
+  and nothing is sent (`unsupported:attachments` on this machine, as for a full store, `attachmentFailed` from another machine).
 
 <a id="receipt-lookup-for-an-unconfirmed-send-design-slices-1-to-3"></a>
 
@@ -367,7 +369,10 @@ cannot say whether the text was typed, and `reply-session` prints "Delivery is u
 resend automatically". On one machine that was 190 of 1,384 sends in about twelve hours (14%). A channel that never opened, whatever
 ended the open (an I/O error, a refused or failed handshake, a closed relay socket, no answer), is not a lost channel: nothing was
 sent, so the send is offline and the sender's custody holds it for resend under the same request id (#7502). The receiver/probe and pipe foundation A
-are merged ([A](https://github.com/danswett/agent-bridge/pull/5250)); sender B is **NOT YET BUILT**. The sender contract below is prospective.
+are merged ([A](https://github.com/danswett/agent-bridge/pull/5250)); sender B is built ([#8954](https://github.com/danswett/agent-bridge/issues/8954)) for
+direct sends: a probe goes only to this host or a peer the sender is told answers one (a strict older host can drop the link on an
+unknown frame), so any other peer answers `unknown` with `lookup:unsupported` and nothing is sent. A reply send (`replyTo`) answers the
+same without a probe, since a receipt carries no reply marker. Relay-route sends keep no record.
 Fleet-tool slice 3 is **DEFERRED**. No new envelope action is added: the vectors in `docs/protocol/vectors/agent-envelope.json` do not change.
 
 **What already holds.** The envelope id is the request id. The receiver remembers `peer/request` for 150 s (in memory, at most 4,096
@@ -443,14 +448,15 @@ and never under a new id. Switched off or killed, nothing is asked. `agent.recei
 
 **Limits that stay.** The replay journal is memory only (a restart forgets it, and the durable record above cannot prove a body without it, so a lookup after one stays `unconfirmed` or is `unknown`); beyond the envelope's 120 s
 a lookup cannot be made; the Home Assistant fallback keeps its own separate memory, so a double delivery across the two routes remains
-the known rare limit above. Sender B must return `unknown` with `lookup:off` when the mode is off or killed.
+the known rare limit above. Sender B must return `unknown` with `lookup:off` when the mode is off or killed, for the caller's own
+record only: another credential's or an unknown request stays `unknownRequest` whatever the mode.
 An in-flight lookup must watch the same mode as a send: switching off cancels it, returning `unknown` with `lookup:off`.
 Caller cancellation must propagate; an ordinary timeout stays `unknown` with `lookup:timeout`.
 A channel that finishes opening after cancellation must close without sending the probe; late faults must be observed.
 
 **Slices** (each at most 400 lines, tests first): (1) receiver journal, the probe check and the answer, with spy tests that a probe never
 reaches delivery, a reply is not accepted as a probe and the reverse, and a tampered action fails the signature (an empty reply is
-also refused by `LiteDeliver`) is merged; (2A) pipe/contracts foundation is merged; (2B) sender lookup is a separate slice;
+also refused by `LiteDeliver`) is merged; (2A) pipe/contracts foundation is merged; (2B) sender lookup is built (#8954);
 (3) `reply-session` remains DEFERRED. This documentation prerequisite enables no lookup, rollout or full receipt-feature completion.
 
 **Decided (owner; recorded by the Chief on #3875).** (a) A **strict probe**: a lookup only reads the outcome and never types; an
@@ -461,8 +467,8 @@ after one, but without a digest, so the sender's lookup stays `unconfirmed` (#74
 ### Durable lane terminal prerequisite
 
 [Terminal outcomes](https://github.com/danswett/agent-bridge/issues/5315) add a **host-store prerequisite only**,
-separate from the 150-second receiver replay memory above. Production `AgentLiteSender` still does not
-implement `ILiteReceipts`; `agent.receipt` remains unavailable. This is not end-to-end sender status support.
+separate from the 150-second receiver replay memory above. Production `AgentLiteSender` implements
+`ILiteReceipts` from the 120-second sender record only (#8954); it reads no durable terminal. This is not end-to-end sender status support.
 
 The existing lane `delivery.jsonl` records the first terminal fact for a request UUID in the same flushed
 append as its delivery transition: `delivered`, `targetEnded`, or `refused` with a named cause.
@@ -491,8 +497,8 @@ same UUID cannot renew authority, alter priority or enqueue it. A cold unavailab
 Pending/queued/busy are interim. A possibly submitted request stays `unconfirmed` if confirmation cannot
 be durably written; it is never fabricated as delivered or as a safe-to-resend refusal.
 
-**Next sender-adapter slice, not emitted today:** retain credential/account/target ownership of the original
-request, implement `ILiteReceipts`, and extend its reply additively with `at`. Reuse the existing authenticated
+**Next sender-adapter slice, not emitted today:** keep the original request's credential, account and target past the 120-second record,
+and extend the `ILiteReceipts` reply additively with `at`. Reuse the existing authenticated
 pipe call (lowercase canonical UUID), never a new channel:
 
 ```json

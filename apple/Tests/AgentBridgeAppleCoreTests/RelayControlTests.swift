@@ -16,6 +16,7 @@ private actor ControlRelay: RelaySocket {
     private(set) var texts: [String] = []
     private var records: [String: (version: Int64, body: Data)] = [:]
     private var corruptBodies = false
+    private var bareResults = false
     private(set) var closed = false
     private let ephemeral = NoiseKeyPair()
     private var clientPublicKey = Data()
@@ -88,6 +89,8 @@ private actor ControlRelay: RelaySocket {
     }
 
     func setCorruptBodies() { corruptBodies = true }
+    /// Answers records with neither version nor body, as a malformed relay might.
+    func setBareResults() { bareResults = true }
     /// Stores a record as the relay would hold it, past any bound the client enforces on put.
     func seed(kind: String, id: String, body: Data) { records[kind + "/" + id] = (1, body) }
 
@@ -103,6 +106,7 @@ private actor ControlRelay: RelaySocket {
             records[key] = ((current?.version ?? 0) + 1, Data(base64Encoded: control["body"]!.string!)!)
             fields = ",\"version\":\(records[key]!.version)"
         }
+        if bareResults { fields = "" }
         let message = RelaySocketMessage.text("{\"t\":\"\(type)\",\"request\":\(Int64(control["request"]!.number!))\(fields)}")
         if let waiter { self.waiter = nil; waiter.resume(returning: message) } else { incoming.append(message) }
     }
@@ -319,6 +323,17 @@ private let fullSeats = JSONValue.array((0 ..< 64).map { (index: Int) -> JSONVal
     #expect(try await relay.recordGet(kind: "keywrap", id: "a") == AccountRecordResult(error: "bad-response", version: 0, body: nil))
     await socket.seed(kind: "keywrap", id: "b", body: Data(repeating: 0xA5, count: RelayBridge.maximumRecordBody))
     #expect(try await relay.recordGet(kind: "keywrap", id: "b").body?.count == RelayBridge.maximumRecordBody)
+    #expect(await socket.closed == false)
+    withExtendedLifetime(events) {}
+    await relay.disconnect()
+}
+
+@Test func aSuccessfulRecordResultWithoutItsVersionOrBodyIsABadResponseNotAMissingRecord() async throws {
+    let socket = ControlRelay(), relay = controlFixture(socket), events = try await relay.connect()
+    await socket.setBareResults()
+    let bad = AccountRecordResult(error: "bad-response", version: 0, body: nil)
+    #expect(try await relay.recordGet(kind: "manifest", id: "p1") == bad)
+    #expect(try await relay.recordPut(kind: "manifest", id: "p1", expectedVersion: 0, body: Data("one".utf8)) == bad)
     #expect(await socket.closed == false)
     withExtendedLifetime(events) {}
     await relay.disconnect()

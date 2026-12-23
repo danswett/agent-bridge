@@ -4,6 +4,7 @@
 // wording, so a launch the machine would refuse is never sent.
 import { readAgent } from './protocol.js';
 import { INVISIBLE } from './answers.js';
+import { BRAND } from './brand.js';
 
 export const LAUNCH = Object.freeze({
   capability: 'sessions.launch',
@@ -18,6 +19,25 @@ export const LAUNCHERS = Object.freeze(['agency', 'copilot', 'claude', 'codex'])
 export const ASK = 'ask';
 export const ALLOW_ALL = 'allowAll';
 export const MAX_PROMPT = 16 * 1024;
+// ui.md 6.15 rule 7: where a machine's folders are approved. No client approves one remotely: a
+// Windows host's in its app's Settings, any other at its terminal.
+export const approveRoute = (name, os) => (os === 'windows'
+  ? `approve a folder at ${name}, in the ${BRAND.name} app's Settings`
+  : `at ${name}, run: agent-bridge-host workspace add <folder>`);
+// ui.md 6.15 rule 8 (#7712): what a refusal is, read from the host's code where it gives one, else
+// its fixed phrasing; anything else is 'other', shown in the host's words. control: the picker named.
+// A workspace refusal names no value; any other always quotes one after the machine's name, which
+// may itself say " for ", so the value is required there, never optional.
+const NOT_OFFERED = /^(agent|profile|model|effort|context) not offered by .*: '([^']*)'(?: for [^;]*)?; it offers/;
+const NO_WORKSPACE = /^(workspace) not offered by [^;]*; it offers/;
+const UNKNOWN = /^Unknown (agent|workspace|profile|model|effort|context) '([^']*)'/;
+export function classifyRefusal(reason, code) {
+  if (code === 'kill-switch' || /^(launching is turned off|agent launch is off)/.test(reason ?? '')) { return { kind: 'off' }; }
+  if (!reason) { return { kind: 'other' }; }
+  if (reason.startsWith('no workspace is approved')) { return { kind: 'noFolder', control: 'workspace' }; }
+  const m = NOT_OFFERED.exec(reason) ?? NO_WORKSPACE.exec(reason) ?? UNKNOWN.exec(reason);
+  return m ? { kind: 'notOffered', control: m[1], value: m[1] === 'workspace' ? null : m[2] || null } : { kind: 'other' };
+}
 const MAX_NAME = 256;
 const MAX_ATTACHMENTS = 10;
 const MAX_COMMAND_BODY = 2048;
@@ -162,6 +182,7 @@ export function readLaunchResult(raw) {
   return {
     outcome: readLaunchOutcome(r.outcome),
     reason: str(r.reason),
+    code: str(r.code),
     session: str(r.session),
     launched: l ? {
       agent: str(l.agent), workspace: str(l.workspace), resume: str(l.resume), cwd: str(l.cwd), worktree: l.worktree === true, permissions: str(l.permissions),
