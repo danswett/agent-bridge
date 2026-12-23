@@ -187,3 +187,4 @@ public sealed class ObserverModeTests : IDisposable
         Assert.Equal(0, await run.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 }
+
