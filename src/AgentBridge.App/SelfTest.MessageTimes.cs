@@ -21,7 +21,8 @@ static partial class SelfTest
             Parts = new[] { new HistoryPart { Id = "message-clock-reply", Kind = HistoryPartKind.Response, At = sent, Text = "A dated reply." } },
         });
         MessageTimeView? time = null;
-        await Until(() => (time = Find<MessageTimeView>(view).FirstOrDefault(t => t.Stamp?.At == sent)) is not null, TimeSpan.FromSeconds(5));
+        // The history list is virtualised: the new row may be past the realised range, so bring it into view first (#9491).
+        await Until(() => { BringRowIntoView(view, "message-clock"); return (time = Find<MessageTimeView>(view).FirstOrDefault(t => t.Stamp?.At == sent)) is not null; }, TimeSpan.FromSeconds(5));
         if (time is null) { check(false, "draws stored stamps as refreshable time buttons"); return; }
         var now = sent.AddSeconds(9);
         time.ReadClock = () => new MessageClock(now, TimeZoneInfo.Utc, System.Globalization.CultureInfo.InvariantCulture);
@@ -66,5 +67,18 @@ static partial class SelfTest
         }
         time.ReadClock = () => MessageClock.Local;
         time.Refresh();
+    }
+
+    static void BringRowIntoView(SessionView view, string id)
+    {
+        if (ById<ItemsRepeater>(view, "History") is not { ItemsSourceView: { } items } rows) { return; }
+        for (var i = 0; i < items.Count; i++)
+        {
+            if (items.GetAt(i) is HistoryRow row && row.Id == id && rows.GetOrCreateElement(i) is FrameworkElement element)
+            {
+                element.StartBringIntoView(new BringIntoViewOptions { AnimationDesired = false });
+                return;
+            }
+        }
     }
 }
