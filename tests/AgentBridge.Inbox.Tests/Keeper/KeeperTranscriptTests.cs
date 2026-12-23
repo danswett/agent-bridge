@@ -293,11 +293,13 @@ public sealed class KeeperTranscriptTests
     }
 
     // #8316 review: a cut reasoning part leaves the response whole, so the saved answer must equal the replayed one ("NOT OK" holding "OK" is
-    // still a different turn). Reasoning parts dropped past their cap leave it whole too, though the turn reads as truncated (#9599 review).
+    // still a different turn). Reasoning parts dropped past their cap leave it whole too, though the turn reads as truncated, even in a turn
+    // over half the byte budget (#9599 review: 51 thoughts of 256 chars and 50 tools).
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void A_cut_reasoning_part_still_needs_the_same_answer(bool dropped)
+    [InlineData(false, 1)]
+    [InlineData(true, 1)]
+    [InlineData(true, 256)]
+    public void A_cut_reasoning_part_still_needs_the_same_answer(bool dropped, int size)
     {
         var folder = Folder();
         try
@@ -309,7 +311,7 @@ public sealed class KeeperTranscriptTests
                 if (!dropped) { apply(Update("agent_thought_chunk", thought)); return; }
                 for (var i = 0; i <= AgentBridge.Protocol.HistoryLimits.TextsPerTurn; i++)
                 {
-                    apply(Update("agent_thought_chunk", "r"));
+                    apply(Update("agent_thought_chunk", new string('r', size)));
                     if (i < 50) { apply(JsonSerializer.SerializeToElement(new { sessionUpdate = "tool_call", toolCallId = $"t{i}", title = "t", status = "completed" })); }
                 }
             }
@@ -331,7 +333,14 @@ public sealed class KeeperTranscriptTests
             resumed.ApplyReplay(Update("agent_message_chunk", "NOT OK"));
             resumed.CommitReplay("sess_1");
             resumed.Flush();
-            var after = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            // Two big turns need more than one page.
+            var after = new List<AgentBridge.Protocol.HistoryTurn>();
+            for (string? cursor = null; ;)
+            {
+                var page = KeeperTranscript.Read(folder, "sess_1", cursor, 50);
+                after.InsertRange(0, page.Turns!);
+                if ((cursor = page.Before) is null) { break; }
+            }
             Assert.Equal<string>(["p0:a", "p1:b", "x:OK", "x:NOT OK"], after.Select(t => t.Prompt!.Text + ":" + t.Parts[^1].Text));
             Assert.Equal(before.Select(t => t.Id), after.Take(3).Select(t => t.Id));
             Assert.Equal(AgentBridge.Protocol.UserMessageFrom.Other, after[^1].Prompt!.From);
