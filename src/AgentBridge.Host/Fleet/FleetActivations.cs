@@ -83,6 +83,17 @@ public sealed class FleetActivations
         lock (gate) { return entries.TryGetValue(sessionId, out var e) && e.ActivationId == activationId ? e.ErrorGeneration : null; }
     }
 
+    // #9062 B2d: the saved activation of this session, and with a process only that exact process (pid and start); never mints.
+    public string? Current(string sessionId, SessionProcess? process = null)
+    {
+        var start = process is { StartedAt: { } started } ? Stamp(started) : null;
+        if (process is not null && (process.Id <= 0 || start is null)) { return null; }
+        lock (gate)
+        {
+            return entries.TryGetValue(sessionId, out var e) && (process is null || e.Pid == process.Id && e.StartedAt == start) ? e.ActivationId : null;
+        }
+    }
+
     // Drops the records of sessions the host no longer lists.
     public void Retain(IReadOnlySet<string> present)
     {

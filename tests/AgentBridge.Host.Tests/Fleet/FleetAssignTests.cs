@@ -1,0 +1,144 @@
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Fleet;
+using AgentBridge.Local;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using Xunit;
+
+// #9062 B2d: fleet.assign claims or releases a committed assignment for the caller's own activation, or for a person any session's.
+public sealed class FleetAssignTests : IDisposable
+{
+    readonly string root = Path.Combine(Path.GetTempPath(), "abassign-" + Guid.NewGuid().ToString("N")[..8]);
+    static readonly DateTimeOffset Started = new(2026, 11, 7, 12, 0, 0, TimeSpan.Zero);
+    readonly AgentCredentials store;
+    readonly FleetActivations activations;
+    readonly FleetAssignments assignments;
+    readonly string own;
+
+    public FleetAssignTests()
+    {
+        Directory.CreateDirectory(root);
+        store = new AgentCredentials(root, "machine1");
+        activations = new FleetActivations(root, TimeProvider.System);
+        assignments = new FleetAssignments(root, TimeProvider.System);
+        own = activations.Get("sess-1", new SessionProcess(100, Started));
+        activations.Get("sess-2", new SessionProcess(200, Started));
+        activations.Get("sess-4", new SessionProcess(400, Started));
+    }
+
+    public void Dispose() { try { Directory.Delete(root, true); } catch (IOException) { } }
+
+    sealed class Chan : IProtocolChannel
+    {
+        public string PeerId => "fixture";
+        public string PeerName => "fixture";
+        public string PeerKind => "fixture";
+        public bool IsOpen => true;
+        public Task Closed => Task.Delay(Timeout.Infinite);
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
+    }
+
+    Chan Hello(string scope, string session = "sess-1", int pid = 100)
+    {
+        var chan = new Chan();
+        var token = store.Mint(session, "launch-" + session, pid, Started, scope);
+        store.Accept(chan, store.Check(token, new ProcessAncestry([new PeerProcess(pid, Started, "agent.exe")], true)).Accepted!);
+        return chan;
+    }
+
+    FleetAssign Op(FleetAssignments? into = null) => new(store, activations, into ?? assignments, audit: new AgentAuditLog(root));
+
+    static JsonElement Body(object o) => JsonSerializer.SerializeToElement(o, ProtocolJson.Options);
+
+    static readonly object Work = new { project = "agent-bridge", repository = "danswett/agent-bridge", workItems = new[] { 9062 }, prs = new[] { 9663 } };
+
+    [Fact]
+    public void A_session_claims_then_releases_the_assignment_of_its_own_activation()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var chan = Hello(AgentProtocol.ScopeReadReply);
+
+        Op().Handle(chan, Body(new { action = "claim", assignment = Work }));
+        var claimed = assignments.Read(own)!;
+        Op().Handle(chan, Body(new { action = "release" }));
+
+        Assert.Equal(("agent-bridge", "danswett/agent-bridge", own), (claimed.Assignment!.Project, claimed.Assignment.Repository, claimed.By));
+        Assert.Equal([9062], claimed.Assignment.WorkItems);
+        Assert.Equal([9663], claimed.Assignment.Prs);
+        Assert.Equal((null, own), (assignments.Read(own)!.Assignment, assignments.Read(own)!.By));
+    }
+
+    [Fact]
+    public void A_person_names_the_session_and_writes_its_activation_as_the_person()
+    {
+        var other = activations.Get("sess-2", new SessionProcess(200, Started));
+
+        Op().Handle(new Chan(), Body(new { action = "claim", session = "sess-2", assignment = Work }), person: true);
+
+        Assert.Equal(FleetAssignments.Person, assignments.Read(other)!.By);
+        var refused = Assert.Throws<InvalidOperationException>(() => Op().Handle(new Chan(), Body(new { action = "release" }), person: true));
+        Assert.Contains("a person names the session", refused.Message);
+        Assert.Contains("has no activation on this host", Assert.Throws<InvalidOperationException>(
+            () => Op().Handle(new Chan(), Body(new { action = "release", session = "sess-9" }), person: true)).Message);
+    }
+
+    [Fact]
+    public void Another_session_a_restarted_process_or_a_bad_request_writes_nothing()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var reply = Hello(AgentProtocol.ScopeReadReply);
+        var cases = new (Chan Chan, object Data, string Says)[]
+        {
+            (new Chan(), new { action = "release" }, "is for a session's own agent connection or the person"),
+            (Hello(AgentProtocol.ScopeRead, "sess-2", 200), new { action = "release" }, "needs at least 'read+reply'"),
+            (reply, new { action = "release", session = "sess-2" }, "a session changes only its own assignment"),
+            // A process the session's activation was not minted for (a restart): the host never mints one here.
+            (Hello(AgentProtocol.ScopeReadReply, "sess-4", 401), new { action = "release" }, "has no activation on this host"),
+            (Hello(AgentProtocol.ScopeReadReply, "sess-3", 300), new { action = "release" }, "has no activation on this host"),
+            (reply, new { action = "claim" }, "needs action claim with an assignment"),
+            (reply, new { action = "release", assignment = Work }, "needs action claim with an assignment"),
+            (reply, new { action = "claim", assignment = new { project = "p", repository = "not a repo" } }, "an assignment holds ids only"),
+            (reply, new { action = "take", assignment = Work }, "needs action claim with an assignment"),
+        };
+        foreach (var (chan, data, says) in cases)
+        {
+            var refused = Assert.Throws<InvalidOperationException>(() => Op().Handle(chan, Body(data)));
+            Assert.StartsWith("refused: fleet.assign", refused.Message);
+            Assert.Contains(says, refused.Message);
+        }
+        Assert.Null(assignments.Read(own));
+        Directory.CreateDirectory(Path.Combine(root, "bad"));
+        File.WriteAllText(Path.Combine(root, "bad", FleetAssignments.FileName), "{");
+        var unusable = Assert.Throws<InvalidOperationException>(() => Op(new FleetAssignments(Path.Combine(root, "bad"), TimeProvider.System)).Handle(reply, Body(new { action = "release" })));
+        Assert.Equal("refused: fleet.assign: the assignment store is unusable; nothing was written", unusable.Message);
+    }
+
+    [Fact]
+    public async Task The_command_says_hello_with_the_session_token_or_as_the_person_naming_a_session()
+    {
+        var calls = new List<(string Op, string Data)>();
+        Task<JsonElement> Request(string op, object? data)
+        {
+            calls.Add((op, JsonSerializer.Serialize(data, ProtocolJson.Options)));
+            return Task.FromResult(Body(new { }));
+        }
+        var output = new StringWriter();
+        var error = new StringWriter();
+        string[] claim = ["fleet", "assign", "claim", "--project", "agent-bridge", "--repo", "danswett/agent-bridge", "--item", "9062", "--pr", "9663"];
+
+        Assert.Equal(5, await FleetAssignCommands.ExecuteAsync(FleetAssignCommands.Parse(claim)!, output, error, null, Request));
+        Assert.Contains("no session credential in AGENT_BRIDGE_TOKEN", error.ToString());
+        calls.Clear();
+        Assert.Equal(0, await FleetAssignCommands.ExecuteAsync(FleetAssignCommands.Parse(claim)!, output, error, "tok", Request));
+        Assert.Equal([Ops.Hello, AgentProtocol.Hello, FleetAssign.Op], calls.Select(c => c.Op));
+        Assert.Equal("""{"action":"claim","assignment":{"project":"agent-bridge","repository":"danswett/agent-bridge","workItems":[9062],"prs":[9663]}}""", calls[2].Data);
+        calls.Clear();
+        Assert.Equal(0, await FleetAssignCommands.ExecuteAsync(FleetAssignCommands.Parse(["fleet", "assign", "release", "--session", "sess-2"])!, output, error, "tok", Request));
+        Assert.Equal([Ops.Hello, FleetAssign.Op], calls.Select(c => c.Op));
+        Assert.Equal("""{"action":"release","session":"sess-2"}""", calls[1].Data);
+        Assert.Null(FleetAssignCommands.Parse(["fleet", "assign", "release", "--project", "p"]));
+        Assert.Null(FleetAssignCommands.Parse(["fleet", "assign", "claim", "--repo", "danswett/agent-bridge"]));
+    }
+}

@@ -891,6 +891,9 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     // fleet.seat-claim: a person-started session claims its own catalog role's seat (RoleSeatSelfClaim); null refuses it.
     internal RoleSeatSelfClaim? SeatClaim { get; init; }
 
+    // fleet.assign (#9062 B2d): a session's own, or the person's, claim or release of a committed assignment; null refuses it.
+    internal FleetAssign? Assign { get; init; }
+
     // fleet.find { role }: the catalog role's seat holder now, which is then found as by its session ID. Only the holder's session
     // ID comes from the seat; where it runs is the registry's, as for any ID. A role is never mixed with another selector.
     static string RoleSelector(JsonElement data, JsonElement role)
