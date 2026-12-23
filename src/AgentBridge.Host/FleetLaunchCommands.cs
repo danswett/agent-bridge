@@ -36,7 +36,7 @@ public static class FleetLaunchCommands
         "name-gate", "duplicate-id", "duplicate-store-full", "target-offline", "kill-switch", "peer-not-trusted",
         "person-required", "audit-unavailable", "policy", "settings", "account", "bad-argument", "unavailable", "diskLow", "warming-up", "queue-full", "queue-timeout",
         "caller-ended", "workspace", LaunchService.WorkspaceUnknownCode, "roster-unavailable", LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, "unconfirmed", LaunchService.StartingCode,
-        LaunchService.BusyCode, LaunchService.StartFailedCode, LaunchService.CredentialCode];
+        LaunchService.BusyCode, LaunchService.StartFailedCode, LaunchService.CredentialCode, LaunchService.CopilotAccountCode];
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
         RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null, Console.In,

@@ -136,6 +136,9 @@ public sealed class FleetLaunchGrantTests : IDisposable
         Assert.Equal("target-not-registered", FleetGrantLaunch.Reason(new(LaunchOutcome.Unconfirmed, "Copilot started, but its session had not appeared") { Code = "target-not-registered" }));
         Assert.Equal("unconfirmed", FleetGrantLaunch.Reason(new(LaunchOutcome.Unconfirmed, "session started, but its fleet name was not saved")));
         Assert.Equal("policy", FleetGrantLaunch.Reason(new(LaunchOutcome.Refused, "some gate said no")));
+        // #9088: a refused Copilot account check keeps its own code on the receipt, and the CLI accepts it.
+        Assert.Equal("copilot-account", FleetGrantLaunch.Reason(new(LaunchOutcome.Refused, "COPILOT_GITHUB_TOKEN on VM7 was rejected by GitHub (401)") { Code = "copilot-account" }));
+        Assert.Contains("copilot-account", FleetLaunchCommands.Reasons);
     }
 
     [Theory]

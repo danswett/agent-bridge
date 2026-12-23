@@ -1338,7 +1338,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
         if (dispatch?.Invoke() is { } denied) { return Refused(denied); }
         var account = await CheckAccount(key, ct);
-        if (account.Refusal is { } why) { return Refused(why); }
+        if (account.Refusal is { } why) { return AccountRefused(key, why); }
         // A remote launch's slot proof (#7338 follow-up), as StartAsync runs it: once, after every awaited check above and before anything is
         // prepared or started; a refusal or a throw starts nothing, and an agent's is audited. Its freshness is asked again at the keeper's
         // spawn (HeadlessStart.StillFresh). This path takes no queue turn, so the proof is bounded only by the caller's cancellation.
@@ -1915,6 +1915,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
+    // #9088: a Copilot account refusal carries its own code and is logged with its cause, never "policy" with none.
+    // The cause is the account check's fixed text, which never carries the token.
+    LaunchResult AccountRefused(Guid key, string why)
+    {
+        log($"launch {Short(key)}: refused reason={CopilotAccountCode} cause={why}");
+        return Refused(why, CopilotAccountCode);
+    }
+
     LaunchResult RefuseAgentWorktree(Guid key, string principal, string reason)
     {
         log($"launch {Short(key)}: agent worktree refused: {reason}");
@@ -2129,7 +2137,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (plan.Launcher.Kind == AgentKind.Copilot)
             {
                 var account = await CheckAccount(key, ct);
-                if (account.Refusal is { } why) { return Refused(why); }
+                if (account.Refusal is { } why) { return AccountRefused(key, why); }
                 copilotToken = account.Token;
             }
 
@@ -3475,6 +3483,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // An ungranted launch naming a workspace that is neither a listed label nor an existing folder by full path (#9067).
     public const string WorkspaceUnknownCode = "workspace-unknown";
     public const string BadArgumentCode = "bad-argument";
+    // The Copilot account check refused the launch (#9088): the token was rejected, the account is unsigned or unreachable.
+    public const string CopilotAccountCode = "copilot-account";
 
     // Needs-you text: Set up registers the hook; Codex then asks once for its hooks to be trusted, which
     // the host cannot read, so that is only a hint here and never a refusal.

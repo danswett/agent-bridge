@@ -370,7 +370,7 @@ public sealed class AgentPipeLaunch
 
     // A launch service refusal's fixed code, kept on the request's record so a repeat of it is told the same code.
     static readonly string[] KeptCodes = [LaunchService.StartFailedCode, LaunchService.CredentialCode, LaunchService.KillSwitchCode,
-        LaunchService.WorkspaceCode, LaunchService.WorkspaceUnknownCode, LaunchService.BadArgumentCode];
+        LaunchService.WorkspaceCode, LaunchService.WorkspaceUnknownCode, LaunchService.BadArgumentCode, LaunchService.CopilotAccountCode];
     // #7799: an unfinished record this host is still queueing, starting or following is said to be starting, so a caller follows it
     // by its id instead of launching again under a new one. One left launching by a restart reads failed ("restarted") on load.
     LaunchResult Told(LaunchRequestRecord r, Guid id)

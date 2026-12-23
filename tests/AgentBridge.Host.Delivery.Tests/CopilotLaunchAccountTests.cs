@@ -30,7 +30,7 @@ public sealed class CopilotLaunchAccountTests
     // cli is the CLI's lastLoggedInUser login; stored is the token its /login stored, under that login only.
     static CopilotLaunchAccount Account(Http http, string? token = Token, List<string>? log = null, string? cli = null, string? host = "https://github.com",
         string? stored = Stored, Func<string?>? read = null) =>
-        new(http, read ?? (() => token), log is null ? null : log.Add, () => cli is null ? null : (cli, host), login => login == cli ? stored : null);
+        new(http, read ?? (() => token), log is null ? null : log.Add, () => cli is null ? null : (cli, host), login => login == cli ? stored : null, machine: "VM7");
 
     // #6893: auto spends the PAT when it is set and the CLI's own sign-in when it is not; cli ignores the PAT. Either token
     // is checked with GitHub the same way and handed to the child as COPILOT_GITHUB_TOKEN; neither is logged.
@@ -73,7 +73,7 @@ public sealed class CopilotLaunchAccountTests
 
         var result = await Account(http, cli: "octo-pat").CheckAsync(null, CopilotAuth.Auto, CancellationToken.None);
 
-        Assert.Contains("GitHub refused COPILOT_GITHUB_TOKEN (401)", result.Refusal);
+        Assert.Contains("COPILOT_GITHUB_TOKEN on VM7 was rejected by GitHub (401)", result.Refusal);
         Assert.All(http.Calls, c => Assert.Equal($"token {Token}", c.Authorization));
     }
 
@@ -120,7 +120,7 @@ public sealed class CopilotLaunchAccountTests
         Assert.Contains(said, result.Refusal);
         Assert.Empty(http.Calls);
         var refused = await Account(new Http(_ => new(401, "{}")), token: null, cli: "octo-pat").CheckAsync(null, CopilotAuth.Auto, CancellationToken.None);
-        Assert.Contains("GitHub refused the Copilot CLI's sign-in (401)", refused.Refusal);
+        Assert.Contains("the Copilot CLI's sign-in on VM7 was rejected by GitHub (401)", refused.Refusal);
     }
 
     // Q6: the pin names a github.com account. A GHE sign-in with the same login, or one whose host is not named, is refused
@@ -209,10 +209,14 @@ public sealed class CopilotLaunchAccountTests
     public async Task A_rejected_token_refuses_and_never_falls_back(int status)
     {
         var http = new Http(_ => new UsageHttpResponse(status, ""));
+        var log = new List<string>();
 
-        var result = await Account(http).CheckAsync(null, CancellationToken.None);
+        var result = await Account(http, log: log).CheckAsync(null, CancellationToken.None);
 
-        Assert.Contains("GitHub refused COPILOT_GITHUB_TOKEN", result.Refusal);
+        // #9088: the refusal names the credential, the host and GitHub's answer, so the sender knows what to fix; never the token.
+        Assert.Contains($"COPILOT_GITHUB_TOKEN on VM7 was rejected by GitHub ({status})", result.Refusal);
+        Assert.DoesNotContain(Token, result.Refusal);
+        Assert.DoesNotContain(log, l => l.Contains(Token));
         Assert.Single(http.Calls);
     }
 

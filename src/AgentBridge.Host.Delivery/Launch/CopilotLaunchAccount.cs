@@ -13,12 +13,14 @@ namespace AgentBridge.Host.Delivery;
 // for a github.com sign-in, so the launch.copilotAccount pin names one account, never a GHE namesake. That token is
 // checked like the PAT and handed to the child as the same variable, so GH_TOKEN or gh never picks the account.
 public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readToken = null, Action<string>? log = null,
-    Func<(string Login, string? Host)?>? signedIn = null, Func<string, string?>? stored = null) : ILaunchAccount
+    Func<(string Login, string? Host)?>? signedIn = null, Func<string, string?>? stored = null, string? machine = null) : ILaunchAccount
 {
     public const string Variable = "COPILOT_GITHUB_TOKEN";
 
     static readonly Uri Who = new("https://api.github.com/user");
     static readonly Uri Quota = new("https://api.github.com/copilot_internal/user");
+
+    readonly string host = string.IsNullOrWhiteSpace(machine) ? Environment.MachineName : machine;
 
     readonly Func<string?> read = readToken ?? UserToken;
     readonly Action<string> say = log ?? (_ => { });
@@ -131,7 +133,8 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         }
         if (response.Status is 401 or 403)
         {
-            return (null, $"GitHub refused {source} ({response.Status}): it is expired or revoked, or the account has no Copilot access; no Copilot session was started");
+            // #9088: name the credential, the host and GitHub's answer, so the sender knows what to fix.
+            return (null, $"{source} on {host} was rejected by GitHub ({response.Status}): it is expired or revoked, or the account has no Copilot access; no Copilot session was started");
         }
         if (response.Status == 404 && uri == Quota)
         {

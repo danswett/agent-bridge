@@ -350,7 +350,8 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         : result.Reason?.Contains("fleetName", StringComparison.Ordinal) == true ? "name-gate"
         : result.Outcome == LaunchOutcome.Unconfirmed ? "unconfirmed" : "policy";
     static readonly string[] ServiceCodes = [LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, LaunchService.StartingCode,
-        LaunchService.StartFailedCode, LaunchService.CredentialCode, LaunchService.KillSwitchCode, LaunchService.WorkspaceCode, LaunchService.WorkspaceUnknownCode, LaunchService.BadArgumentCode];
+        LaunchService.StartFailedCode, LaunchService.CredentialCode, LaunchService.KillSwitchCode, LaunchService.WorkspaceCode, LaunchService.WorkspaceUnknownCode, LaunchService.BadArgumentCode,
+        LaunchService.CopilotAccountCode];
     static string CounterReason(GrantCounterResult result) => result.Problem switch
     { GrantCounterProblem.Full => "duplicate-store-full", GrantCounterProblem.Binding => "duplicate-id",
         GrantCounterProblem.Hourly or GrantCounterProblem.Daily or GrantCounterProblem.Live => "grant-exhausted",
