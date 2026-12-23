@@ -137,4 +137,13 @@ public class ApnsTransportTests
         Assert.Equal(new ApnsDelivery(ApnsDelivery.Configuration, "no APNs signing key is configured"), await transport.SendAsync(Prepared));
         Assert.Empty(apns.Seen);
     }
+
+    [Fact]
+    public async Task A_collapse_id_over_64_bytes_is_refused_before_anything_is_sent()
+    {
+        var (transport, apns, _, _) = Make();
+        Assert.Equal(ApnsDelivery.Accepted, (await transport.SendAsync(Prepared, new ApnsNotice(new string('c', 64)))).Status);
+        Assert.Equal(new ApnsDelivery(ApnsDelivery.Rejected, "collapse id over 64 bytes"), await transport.SendAsync(Prepared, new ApnsNotice(new string('é', 33))));
+        Assert.Single(apns.Seen);
+    }
 }
