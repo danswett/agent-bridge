@@ -95,8 +95,40 @@ public sealed class LiteLaunchLogTests : IDisposable
         using var current = System.Diagnostics.Process.GetCurrentProcess();
         var bound = new SessionProcess(current.Id, new DateTimeOffset(current.StartTime.ToUniversalTime()));
         Assert.False(LiteComposition.ProcessEnded(bound));
-        Assert.True(LiteComposition.ProcessEnded(bound with { StartedAt = bound.StartedAt!.Value.AddTicks(1) }));
+        // #8939: a restarted host's re-estimate of the same start is within SessionProcess.StartSlack; reuse is outside it.
+        Assert.False(LiteComposition.ProcessEnded(bound with { StartedAt = bound.StartedAt!.Value.AddMilliseconds(400) }));
+        Assert.False(LiteComposition.ProcessEnded(bound with { StartedAt = bound.StartedAt!.Value.AddMilliseconds(-400) }));
+        Assert.True(LiteComposition.ProcessEnded(bound with { StartedAt = bound.StartedAt!.Value.AddMilliseconds(1500) }));
         Assert.True(LiteComposition.ProcessEnded(bound with { Id = int.MaxValue }));
+    }
+
+    // #8939: on Linux a restarted host re-estimates a live process's start up to about a second off. The persisted grant
+    // still names that process, so it stays a reply target, and a relaunch record for it never makes the capture ambiguous.
+    [Theory]
+    [InlineData(400)]
+    [InlineData(-400)]
+    public void A_host_restart_that_re_estimates_the_same_process_start_within_a_second_keeps_its_launch_grant(int offsetMs)
+    {
+        Launch(Open(), LaunchProtocol.AllowAll);
+        process = process! with { StartedAt = process.StartedAt!.Value.AddMilliseconds(offsetMs) };
+        var launches = Open();
+        Assert.Equal(LaunchProtocol.AllowAll, launches.PermissionsOf(Id));
+        Assert.True(LiteComposition.TargetFence(launches, () => Enabled, () => true)(Id)());
+        Launch(launches, LaunchProtocol.AllowAll);
+        Assert.Equal(LaunchProtocol.AllowAll, Open().PermissionsOf(Id));
+        Assert.Equal(Id, Open().LaunchSessionOf(Id));
+    }
+
+    [Theory]
+    [InlineData(1500)]
+    [InlineData(-1500)]
+    public void A_reused_pid_whose_start_is_outside_the_slack_never_inherits_the_launch_grant(int offsetMs)
+    {
+        Launch(Open(), LaunchProtocol.AllowAll);
+        process = process! with { StartedAt = process.StartedAt!.Value.AddMilliseconds(offsetMs) };
+        var launches = Open();
+        Assert.Null(launches.PermissionsOf(Id));
+        Assert.False(LiteComposition.TargetFence(launches, () => Enabled, () => true)(Id)());
     }
 
     [Theory]
@@ -106,7 +138,7 @@ public sealed class LiteLaunchLogTests : IDisposable
     {
         var launches = Open(); Launch(launches);
         var original = process;
-        process = reuse ? process! with { StartedAt = process.StartedAt!.Value.AddTicks(1) } : process! with { Id = 43 };
+        process = reuse ? process! with { StartedAt = process.StartedAt!.Value.AddMilliseconds(1500) } : process! with { Id = 43 };
         ended = true;
         Assert.Null(launches.PermissionsOf(Id));
         Assert.Null(Open().PermissionsOf(Id));
@@ -200,7 +232,7 @@ public sealed class LiteLaunchLogTests : IDisposable
             case "unknown": process = null; break;
             case "unknown-start": process = process! with { StartedAt = null }; break;
             case "pid": process = process! with { Id = 43 }; break;
-            case "start": process = process! with { StartedAt = process.StartedAt!.Value.AddTicks(1) }; break;
+            case "start": process = process! with { StartedAt = process.StartedAt!.Value.AddMilliseconds(1500) }; break;
             case "ended": ended = true; break;
             case "ambiguous": launches.Launched(current, new LaunchedWith { Agent = "copilot", Permissions = LaunchProtocol.AllowAll }); break;
         }
