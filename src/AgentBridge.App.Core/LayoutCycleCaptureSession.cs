@@ -4,7 +4,9 @@ namespace AgentBridge.App.Core;
 // off the caller's (UI) thread, a storm of cycles while one runs coalesces into the next, and each writes its summary to
 // app.log in one batch. After flushBudget flushes, or when armedFor runs out on a timer, the capture stops: the reader
 // is told to end and the tracing level reset, and nothing waits for either. The final flush waits (briefly, on the
-// worker) for the reader to go quiet, so it drains everything the reader handed on. Cycles flush at most once per
+// worker) for the reader to go quiet and the level to be reset, so it drains everything the reader handed on and
+// "disarmed" means the level is off. A cycle's flush summarizes the lines held when it asked (CCR on #8530), so newer
+// lines cannot evict them before the worker runs. Cycles flush at most once per
 // flushEvery (Q17 on #8466); the rest stay in the trace for the next flush.
 public sealed class LayoutCycleCaptureSession
 {
@@ -20,7 +22,7 @@ public sealed class LayoutCycleCaptureSession
     readonly LayoutCycleTrace trace;
     readonly IReader reader;
     readonly Action<IReadOnlyList<string>> write;
-    readonly Action resetLevel;
+    readonly Func<Task> resetLevel;
     readonly TimeProvider time;
     readonly Action<Action> post;
     readonly int flushBudget;
@@ -30,10 +32,12 @@ public sealed class LayoutCycleCaptureSession
     readonly TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     TaskCompletionSource idle = Completed();
     bool running, flushWanted, finalWanted, stopping;
+    LayoutCycleTrace.Batch? pending;
+    Task levelReset = Task.CompletedTask;
     int flushes;
     volatile IReadOnlyList<string> lastSummary = [];
 
-    public LayoutCycleCaptureSession(LayoutCycleTrace trace, IReader reader, Action<IReadOnlyList<string>> write, Action resetLevel,
+    public LayoutCycleCaptureSession(LayoutCycleTrace trace, IReader reader, Action<IReadOnlyList<string>> write, Func<Task> resetLevel,
         TimeProvider time, TimeSpan armedFor, Action<Action>? post = null, int flushBudget = 8, TimeSpan? flushEvery = null)
     {
         this.trace = trace;
@@ -65,6 +69,7 @@ public sealed class LayoutCycleCaptureSession
         lock (gate)
         {
             if (stopping || !pace.Due(time.GetUtcNow())) { return; }
+            if (!flushWanted) { pending = trace.Take(); }
             flushWanted = true;
             Kick();
         }
@@ -86,10 +91,16 @@ public sealed class LayoutCycleCaptureSession
         catch (Exception error) { Log($"layout cycle trace reader not stopped: {error.GetType().Name} 0x{error.HResult:X8}"); }
         finally
         {
-            try { resetLevel(); }
-            catch (Exception error) { Log($"layout cycle trace level not reset: {error.GetType().Name} 0x{error.HResult:X8}"); }
+            Task reset;
+            try { reset = resetLevel(); }
+            catch (Exception error)
+            {
+                Log($"layout cycle trace level not reset: {error.GetType().Name} 0x{error.HResult:X8}");
+                reset = Task.CompletedTask;
+            }
             lock (gate)
             {
+                levelReset = reset;
                 finalWanted = true;
                 Kick();
             }
@@ -110,10 +121,15 @@ public sealed class LayoutCycleCaptureSession
         while (true)
         {
             bool flush, final;
+            LayoutCycleTrace.Batch? batch;
+            Task reset;
             lock (gate)
             {
                 flush = flushWanted && !finalWanted;
                 final = finalWanted;
+                batch = pending;
+                pending = null;
+                reset = levelReset;
                 flushWanted = finalWanted = false;
                 if (!flush && !final)
                 {
@@ -124,17 +140,17 @@ public sealed class LayoutCycleCaptureSession
             }
             try
             {
-                if (final) { await Final().ConfigureAwait(false); }
-                else { Flush(); }
+                if (final) { await Final(batch, reset).ConfigureAwait(false); }
+                else { Flush(batch); }
             }
             catch (Exception error) { Log($"layout cycle trace flush failed: {error.GetType().Name} 0x{error.HResult:X8}"); }
             if (final) { stopped.TrySetResult(); }
         }
     }
 
-    void Flush()
+    void Flush(LayoutCycleTrace.Batch? batch)
     {
-        var summary = trace.Drain();
+        var summary = batch is { } asked ? LayoutCycleTrace.Summarize(asked) : trace.Drain();
         if (summary.Count == 0) { summary = ["layout cycle trace: nothing traced at this cycle (#7529)"]; }
         lastSummary = summary;
         if (++flushes < flushBudget)
@@ -146,10 +162,16 @@ public sealed class LayoutCycleCaptureSession
         Stop();
     }
 
-    async Task Final()
+    async Task Final(LayoutCycleTrace.Batch? batch, Task reset)
     {
-        try { await reader.Stopped.WaitAsync(ReaderStopWait, time).ConfigureAwait(false); }
+        if (batch is { } asked && LayoutCycleTrace.Summarize(asked) is { Count: > 0 } requested)
+        {
+            lastSummary = requested;
+            write(requested);
+        }
+        try { await Task.WhenAll(reader.Stopped, reset).WaitAsync(ReaderStopWait, time).ConfigureAwait(false); }
         catch (TimeoutException) { }
+        catch (Exception error) { Log($"layout cycle trace stop wait failed: {error.GetType().Name} 0x{error.HResult:X8}"); }
         var summary = trace.Drain();
         if (summary.Count > 0) { lastSummary = summary; }
         write([.. summary, Disarmed]);

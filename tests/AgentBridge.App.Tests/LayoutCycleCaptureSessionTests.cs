@@ -26,19 +26,22 @@ public sealed class LayoutCycleCaptureSessionTests
 
     sealed class Rig
     {
-        public readonly LayoutCycleTrace Trace = new(Pid);
+        public readonly LayoutCycleTrace Trace;
         public readonly Queue<Action> Posted = new();
         public readonly List<IReadOnlyList<string>> Writes = [];
         public readonly FakeTimeProvider Time = new();
         public int Resets;
+        public readonly TaskCompletionSource ResetDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly Reader Reader;
         public readonly LayoutCycleCaptureSession Session;
 
-        public Rig(bool readerStops = true, int flushBudget = 8)
+        public Rig(bool readerStops = true, int flushBudget = 8, int capacity = 4000, bool resetDone = true)
         {
+            Trace = new(Pid, capacity);
+            if (resetDone) { ResetDone.TrySetResult(); }
             Reader = new Reader(readerStops);
             Session = new LayoutCycleCaptureSession(Trace, Reader, lines => { lock (Writes) { Writes.Add(lines); } },
-                () => Resets++, Time, ArmedFor, Posted.Enqueue, flushBudget);
+                () => { Resets++; return ResetDone.Task; }, Time, ArmedFor, Posted.Enqueue, flushBudget);
         }
 
         public void Traced(int lines = 3)
@@ -47,6 +50,11 @@ public sealed class LayoutCycleCaptureSessionTests
             {
                 Trace.Add(Pid, $"[LayoutCycleTracing] \"SetValue(Width={10 + i % 2})\",\"LayoutCycleCountdown: {i}\",\"ClassName: Border\",\"Name: Probe\",\"Instance: 0x1\",\"TypeIndex: 7\"");
             }
+        }
+
+        public void Later(int lines)
+        {
+            for (var i = 0; i < lines; i++) { Trace.Add(Pid, "[LayoutCycleTracing] \"ClassName: Grid\",\"Name: Later\",\"Instance: 0x2\""); }
         }
 
         public void RunPosted()
@@ -176,5 +184,53 @@ public sealed class LayoutCycleCaptureSessionTests
         await idle.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(["layout cycle trace: nothing traced at this cycle (#7529)"], Assert.Single(rig.Writes));
         Assert.True(rig.Session.WhenIdle().IsCompleted);
+    }
+
+    // CCR on #8530 (L75): "disarmed" means the tracing level is off, not only that its reset was queued.
+    [Fact]
+    public async Task Disarmed_waits_for_the_level_reset_to_finish()
+    {
+        var rig = new Rig(resetDone: false);
+        rig.Traced();
+        rig.Session.Stop();
+        rig.RunPosted();
+        await Task.Delay(50);
+        Assert.False(rig.Session.Stopped.IsCompleted);
+        Assert.Empty(rig.Writes);
+
+        rig.ResetDone.TrySetResult();
+        await rig.Session.Stopped.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("layout cycle trace: disarmed (#7529)", Assert.Single(rig.Writes)[^1]);
+    }
+
+    // CCR on #8530 (L137): a late worker writes the lines of the cycle that asked, not what newer lines left of them.
+    [Fact]
+    public void A_late_flush_writes_the_requesting_cycles_lines()
+    {
+        var rig = new Rig(capacity: 5);
+        rig.Traced(3);
+        rig.Session.Cycled();
+        rig.Later(5);
+
+        rig.RunPosted();
+        var write = Assert.Single(rig.Writes);
+        Assert.StartsWith("layout cycle trace: 3 lines", write[0], StringComparison.Ordinal);
+        Assert.Contains(write, l => l.Contains("'Probe'", StringComparison.Ordinal));
+        Assert.Equal(5, rig.Trace.Count);
+    }
+
+    [Fact]
+    public async Task A_requested_flush_is_written_even_when_the_capture_stops_first()
+    {
+        var rig = new Rig(capacity: 5);
+        rig.Traced(3);
+        rig.Session.Cycled();
+        rig.Session.Stop();
+        rig.Later(5);
+
+        rig.RunPosted();
+        await rig.Session.Stopped.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Contains(rig.Writes.SelectMany(w => w), l => l.StartsWith("layout cycle trace: 3 lines", StringComparison.Ordinal));
+        Assert.Equal("layout cycle trace: disarmed (#7529)", rig.Writes[^1][^1]);
     }
 }

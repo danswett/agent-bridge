@@ -13,6 +13,8 @@ static class LayoutCycleCapture
     static readonly TimeSpan ArmedFor = TimeSpan.FromMinutes(15);
     static LayoutCycleCaptureSession? session;
     static bool armed;
+    // Bumped at each arm: a reset queued by an older capture must not turn off a newer capture's level (CCR on #8530).
+    static int generation;
 
     // For the self-test: whether a capture runs, why one did not start, and what the last flush wrote.
     internal static bool Armed => session is { Stopped.IsCompleted: false };
@@ -50,10 +52,20 @@ static class LayoutCycleCapture
                 return;
             }
             var ui = DispatcherQueue.GetForCurrentThread();
-            try { Application.Current.DebugSettings.LayoutCycleTracingLevel = LayoutCycleTracingLevel.High; }
-            catch (Exception) { reader.Dispose(); throw; }
+            var gen = ++generation;
+            try
+            {
+                Application.Current.DebugSettings.LayoutCycleTracingLevel = LayoutCycleTracingLevel.High;
+                session = new LayoutCycleCaptureSession(trace, reader, AppLog.WriteLines, () => ResetLevel(ui, gen), TimeProvider.System, ArmedFor);
+            }
+            catch (Exception)
+            {
+                // Nothing owns the reader or the level yet, so this undoes both (CCR on #8530).
+                reader.Dispose();
+                _ = ResetLevel(ui, gen);
+                throw;
+            }
             NotArmed = null;
-            session = new LayoutCycleCaptureSession(trace, reader, AppLog.WriteLines, () => ResetLevel(ui), TimeProvider.System, ArmedFor);
             AppLog.Write($"layout cycle trace: armed for {ArmedFor.TotalMinutes:0} minutes; a later cycle in this run names its elements (#7529)");
         }
         catch (Exception error)
@@ -64,14 +76,25 @@ static class LayoutCycleCapture
     }
 
     // The capture may stop on the thread pool (its timer); the level belongs to the UI thread.
-    static void ResetLevel(DispatcherQueue ui)
+    // The task completes once the level is reset (or cannot be), so the capture reports "disarmed" only after it.
+    static Task ResetLevel(DispatcherQueue ui, int gen)
     {
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         void Reset()
         {
-            try { Application.Current.DebugSettings.LayoutCycleTracingLevel = LayoutCycleTracingLevel.None; }
+            try
+            {
+                if (gen == generation) { Application.Current.DebugSettings.LayoutCycleTracingLevel = LayoutCycleTracingLevel.None; }
+            }
             catch (Exception error) { AppLog.Write($"layout cycle trace level not reset: {error.GetType().Name} 0x{error.HResult:X8}"); }
+            finally { done.TrySetResult(); }
         }
         if (ui.HasThreadAccess) { Reset(); }
-        else if (!ui.TryEnqueueGuarded(Reset)) { AppLog.Write("layout cycle trace level not reset: the UI thread has shut down"); }
+        else if (!ui.TryEnqueueGuarded(Reset))
+        {
+            AppLog.Write("layout cycle trace level not reset: the UI thread has shut down");
+            done.TrySetResult();
+        }
+        return done.Task;
     }
 }
