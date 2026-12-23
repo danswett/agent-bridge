@@ -133,6 +133,7 @@ test('content growing below is not 32 up: the reply area stays as it was', () =>
 // CollapsingFoot on a stand-in page: the conversation, the reply area, its bar and copy.
 function page({ top = MAX, slotH = 73, reduced = false, value = '' } = {}) {
   const on = {};
+  const coverage = [];
   const doc = { activeElement: null };
   const props = new Map();
   const attrs = new Set();
@@ -157,7 +158,7 @@ function page({ top = MAX, slotH = 73, reduced = false, value = '' } = {}) {
   };
   const scroller = { style, scrollTop: top, scrollHeight: MAX + 700, clientHeight: 700, contains: () => false, getBoundingClientRect: () => ({ top: 0, bottom: 700 }) };
   const win = { matchMedia: () => ({ matches: reduced }) };
-  const foot = new CollapsingFoot({ view, slot, bar: { offsetHeight: 48 }, copy, scroller, win });
+  const foot = new CollapsingFoot({ view, slot, bar: { offsetHeight: 48 }, copy, scroller, win, onCoverage: (px) => coverage.push(px) });
   const ctl = new AbortController();
   foot.enable(ctl.signal);
   foot.measure(false);
@@ -165,7 +166,7 @@ function page({ top = MAX, slotH = 73, reduced = false, value = '' } = {}) {
   const fy = () => parseFloat(props.get('--fy'));
   // The person scrolls to `y` from the top.
   const scroll = (y) => { scroller.scrollTop = y; foot.scroll(); foot.render(false); };
-  return { foot, fy, scroll, scroller, textarea, span, copyClasses, classes, props, attrs, view, on, doc };
+  return { foot, fy, scroll, scroller, textarea, span, copyClasses, classes, props, attrs, view, on, doc, slot, coverage };
 }
 
 test('a tap on the copy brings the box back in full and focuses it; focus in it brings it back at once', () => {
@@ -272,4 +273,21 @@ test('disabled, it leaves nothing behind', () => {
   assert.equal(p.classes.size, 0);
   assert.equal(p.view.dataset.foot, undefined);
   assert.equal(p.foot.covered(), 0);
+});
+
+// The jump-to-latest button sits above what the reply area covers (#8891): it is told each change.
+test('it reports what it covers: whole, compact, resized, and 0 once disabled', () => {
+  const p = page();
+  assert.equal(p.coverage.at(-1), 73);
+  p.scroll(MAX - 400);
+  assert.equal(p.coverage.at(-1), 48);
+  assert.equal(p.coverage.at(-1), p.foot.covered());
+  p.scroll(MAX);
+  assert.equal(p.coverage.at(-1), 73);
+  p.slot.offsetHeight = 147;
+  p.foot.measure(false);
+  p.foot.render(false);
+  assert.equal(p.coverage.at(-1), 147);
+  p.foot.disable();
+  assert.equal(p.coverage.at(-1), 0);
 });
