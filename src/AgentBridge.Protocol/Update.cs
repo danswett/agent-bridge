@@ -243,6 +243,8 @@ public sealed record UpdateState
     public UpdateMode? Mode { get; init; }
     public DateTimeOffset? ChecksHeldUntil { get; init; }
     public UpdatePolicy? Policy { get; init; }
+    // #8408, the host's own: the one line every device shows for this state; absent from older hosts.
+    public UpdateStatusLine? Status { get; init; }
 }
 
 // update.check and update.install: Request is the device's UUID for this press. For Update now,
