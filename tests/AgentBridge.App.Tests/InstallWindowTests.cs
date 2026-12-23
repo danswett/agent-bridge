@@ -344,6 +344,34 @@ public sealed class InstallWindowTests
         finally { File.Delete(file); }
     }
 
+    // #8782 review: a migration the load could not save is published only once a save has written it, so while the file
+    // cannot be written the hold it holds keeps holding; the edit that failed to save still applies, and the next save writes it.
+    [WindowsFact("File.Replace sharing semantics are Windows-only")]
+    public void A_migration_is_published_only_once_a_save_has_written_it()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(file, """{"whenUpdateReady":"restartToUpdate","installHold":true}""");
+            var log = new List<string>();
+            PreferencesFile store;
+            using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                store = new PreferencesFile(file, AppPreferences.Load(file));
+                store.SaveOrKeep(store.Current with { Toasts = false }, log.Add);
+            }
+            Assert.Equal((true, false, false), (store.Current.InstallHold, store.Current.UpdateWhenMigrated, store.Current.Toasts));
+            Assert.Single(log);
+
+            store.SaveOrKeep(store.Current with { FinishedToasts = false }, log.Add);
+            Assert.Equal((false, true), (store.Current.InstallHold, store.Current.UpdateWhenMigrated));
+            var after = AppPreferences.Load(file);
+            Assert.Equal((false, false, false, true), (after.InstallHold, after.Toasts, after.FinishedToasts, after.UpdateWhenMigrated));
+            Assert.Single(log);
+        }
+        finally { File.Delete(file); }
+    }
+
     // #8782 review: a first start, with no file yet, saves the marker alone, so a hold set before the next start is kept.
     [Fact]
     public void A_start_with_no_preferences_file_saves_the_marker_alone()

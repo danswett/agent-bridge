@@ -137,21 +137,21 @@ public partial class App : Application
         // Before anything loads the saved layout: one a layout cycle ended the last run with would crash every start (#3782).
         if (options.SelfTest is null && !options.Demo && Program.Marker?.Previous is { } lastRun) { LayoutReset.Apply(lastRun, appData, options.Profile, AppLog.Write); }
         var firstInstall = installed && !options.Demo && options.SelfTest is null && AppPreferences.IsFirstRun(prefsFile);
-        var prefs = AppPreferences.Load(prefsFile);
+        var prefsStore = new PreferencesFile(prefsFile, AppPreferences.Load(prefsFile));
+        var prefs = prefsStore.Current;
         if (firstInstall) { prefs = prefs with { GuidePending = true }; }
         AppPreferences Prefs() => prefs;
         void SavePrefs(AppPreferences next)
         {
-            // As saved: a migration the load could not save is finished by this one (#8782 review).
-            next = next.Settled();
+            // Published as saved, and a migration the load could not save only once this save has written it (#8782 review).
             if (next.UpdateDownloadTarget != prefs.UpdateDownloadTarget)
             {
-                next.Save(prefsFile);
-                prefs = next;
+                prefsStore.Save(next);
+                prefs = prefsStore.Current;
                 return;
             }
-            prefs = next;
-            try { next.Save(prefsFile); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { AppLog.Write($"settings not saved: {e.Message}"); }
+            prefsStore.SaveOrKeep(next, AppLog.Write);
+            prefs = prefsStore.Current;
         }
         if (firstInstall) { SavePrefs(prefs); }
 
@@ -429,7 +429,7 @@ public partial class App : Application
                 WindowOpen = () => shownIn.IsOpen,
                 ClientsEnded = most => PackageProcesses.ClientsEndedAsync(most),
                 Journal = CrashLog.Journal.Value,
-                SaveTaken = next => { next.Save(prefsFile); prefs = next.Settled(); },
+                SaveTaken = next => { prefsStore.Save(next); prefs = prefsStore.Current; },
                 // After an update that took, the new host is watched for ten minutes (#1308).
                 Watch = announced is { Took: true }
                     ? new HostWatch(() => connection.Status?.Relay.State, () => manager.StartFailures,

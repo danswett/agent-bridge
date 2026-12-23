@@ -434,3 +434,30 @@ public sealed record AppPreferences
         finally { File.Delete(temp); }
     }
 }
+
+// The app's preferences and the file they are saved in (#8782 review). What is published is what was saved: a migration
+// Load could not save is published only once a save has written it, so the hold the file still holds keeps holding while
+// the file cannot be written. Each save writes what changed since the last one, into the file as it is then.
+public sealed class PreferencesFile(string path, AppPreferences loaded)
+{
+    AppPreferences saved = loaded;
+    public AppPreferences Current { get; private set; } = loaded;
+
+    // Throws what the write throws, and publishes nothing then.
+    public void Save(AppPreferences next)
+    {
+        next.Save(path, saved);
+        Current = saved = next.Settled();
+    }
+
+    // A save that fails still publishes the edit, unsettled, and the next save writes it.
+    public void SaveOrKeep(AppPreferences next, Action<string> log)
+    {
+        try { Save(next); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Current = next;
+            log($"settings not saved: {e.Message}");
+        }
+    }
+}
