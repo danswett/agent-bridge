@@ -215,6 +215,36 @@ public sealed class CopilotAcpAdapterTests
         Assert.True(await agent.Silent());
     }
 
+    // #9322: a mode the runtime does not offer is not run in another: the session is never named and the options after it are not sent.
+    [Fact]
+    public async Task A_new_session_whose_mode_is_not_offered_is_never_named()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work") { Options = new(Mode: "plan", Context: "long_context") };
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1",""" + Configs(Option("mode", Agent, Agent), Option("contextTier", "default", "default", "long_context"))[1..]);
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Null(adapter.SessionId);
+        Assert.Equal("mode=plan: acp:config-not-offered", adapter.ModeRefusal);
+        Assert.True(await agent.Silent());
+    }
+
+    // #9322: a mode the runtime refuses fails a loaded session the same way.
+    [Fact]
+    public async Task A_loaded_session_whose_mode_is_refused_is_never_named()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", resume: "sess_1") { Options = new(Mode: "plan") };
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+        agent.Reply(await agent.Next(), Configs(Option("mode", Agent, Agent, Plan)));
+        var id = (await Set("mode", Plan)).GetProperty("id").GetInt64();
+        agent.Say($$"""{"jsonrpc":"2.0","id":{{id}},"error":{"code":-32603,"message":"no"}""" + "}");
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Null(adapter.SessionId);
+        Assert.Equal("mode=plan: acp:config-refused: code -32603", adapter.ModeRefusal);
+        Assert.Null(adapter.ResumeFailure);
+    }
+
     // #8308 review: a runtime turn and its permission request read while a set is in flight are neither dropped nor answered early: they are
     // reported once negotiation is done, in order, after "negotiated".
     [Fact]
