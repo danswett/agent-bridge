@@ -293,6 +293,52 @@ public class IdleDiscoveryTests
         Assert.Single(exits.Asked);
     }
 
+    // #7705 gap (b): a process exit or a watcher Error resets the settled backoff from 60 s and discovers at once.
+    [Theory]
+    [InlineData("exit")]
+    [InlineData("watcher error")]
+    public async Task An_exit_or_watcher_error_resets_the_settled_back_off(string wake)
+    {
+        using var f = new Fixture();
+        var (source, time, watch, queries) = await Settled(f);
+        await using var _ = source;
+        foreach (var wait in new[] { 15, 30 })
+        {
+            Assert.Equal(TimeSpan.FromSeconds(wait), await time.NextTimer());
+            time.Advance(TimeSpan.FromSeconds(wait));
+        }
+        Assert.Equal(TimeSpan.FromSeconds(60), await time.NextTimer());
+        var passes = Volatile.Read(ref queries.Value);
+        if (wake == "exit") { watch.Fire(); } else { WatcherError(source); }
+        var next = await time.NextTimer();
+        while (next <= TimeSpan.FromSeconds(1))
+        {
+            time.Advance(next);
+            next = await time.NextTimer();
+        }
+        Assert.True(next <= TimeSpan.FromSeconds(15), $"next settled reconcile in {next}");
+        Assert.True(Volatile.Read(ref queries.Value) > passes);
+    }
+
+    sealed class Count { public int Value; }
+
+    static async Task<(SessionSource, CountingClock, Watch, Count)> Settled(Fixture f)
+    {
+        Fixture.Append(f.CopilotSession(Id, 100), Copilot.User("go", 3600), Copilot.TurnStart(3600), Copilot.TurnEnd(3601));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        var exits = new ExitWatches();
+        var queries = new Count();
+        f.Processes.Queried = _ => Interlocked.Increment(ref queries.Value);
+        var time = new CountingClock();
+        var source = Source(f, time, watchExit: exits.Watch);
+        await source.StartAsync();
+        Assert.Equal(SessionStatus.Idle, source.Get(Id)!.Status);
+        return (source, time, Assert.Single(exits.Asked).Handle, queries);
+    }
+
+    static void WatcherError(SessionSource source) =>
+        typeof(SessionSource).GetMethod("OnWatcherError", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(source, [source, new ErrorEventArgs(new InternalBufferOverflowException())]);
     sealed class ExitWatches
     {
         public bool Refuse { get; init; }

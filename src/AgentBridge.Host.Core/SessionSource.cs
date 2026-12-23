@@ -1813,11 +1813,18 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             watcher.Created += OnFileEvent;
             watcher.Deleted += OnFileEvent;
             watcher.Renamed += OnFileEvent;
-            watcher.Error += (_, _) => { _discoverRequested = true; Wake(activity: true); };
+            watcher.Error += OnWatcherError;
             watcher.EnableRaisingEvents = true;
             lock (_gate) { _watchers.Add(watcher); }
         }
         catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException or PlatformNotSupportedException) { }
+    }
+
+    // A lost event (buffer overflow) asks for discovery at once, which also resets the settled backoff.
+    void OnWatcherError(object sender, ErrorEventArgs e)
+    {
+        _discoverRequested = true;
+        Wake(activity: true);
     }
 
     void OnFileEvent(object sender, FileSystemEventArgs e)
