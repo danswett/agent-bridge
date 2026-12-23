@@ -409,6 +409,13 @@ public class ClaudeOtherTests
         Assert.False(Held(tops[5], Topping(r => { r[4] = "    1. [ ] Cheese"; r[6] = "    2. [√] Ham"; r[8] = "    3. [√] Olives"; r[11] = "  >    Next"; r[13] = Confirming; })));
         Assert.False(Held(tops[5], Topping(r => { r[4] = "    1. [ ] Cheese"; r[6] = "    2. [√] Ham"; r[10] = "    4. [√] Type something else"; r[11] = "  >    Next"; r[13] = Confirming; })));
         Assert.Contains("no header", ClaudeOther.Form(new([Size, Toppings with { Header = null }]), answer).Problem);
+        // A header of only spaces reads back as nothing, and two questions with one header read back as each other (#9124 review).
+        Assert.Contains("no header", ClaudeOther.Form(new([Size, Toppings with { Header = "   " }]), answer).Problem);
+        Assert.Contains("same header", ClaudeOther.Form(new([Size, Toppings with { Header = Size.Header }]), answer).Problem);
+        Assert.Contains("same header", ClaudeOther.Form(new([Size, Toppings with { Header = " " + Size.Header + " " }]), answer).Problem);
+        // A step outside the form is refused before a key, never thrown.
+        Assert.Contains("no step", ClaudeOther.Step(Pizza, answer, -1, Sizing()).Problem);
+        Assert.Contains("no step", ClaudeOther.Step(Pizza, answer, 3, Sizing()).Problem);
         Assert.Contains("at least one", ClaudeOther.Form(Pizza, Ordered(new { other = "medium-ish" }, Array.Empty<object>())).Problem);
         Assert.Contains("unanswered", ClaudeOther.Form(Pizza, Own("medium-ish", Size.Name)).Problem);
         Assert.Contains("not one of the choices", ClaudeOther.Form(Pizza, Ordered("Huge", new object[] { new { other = "basil" } })).Problem);
