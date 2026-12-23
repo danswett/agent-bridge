@@ -909,7 +909,7 @@ public sealed partial class LaunchViewModel : Observable
 
     void Open(Machine m, Delivery e)
     {
-        if (Result(e)?.Session is { } id) { main.Open(m.Key, id, untilItArrives: true); }
+        if (Result(e)?.Session is { } id) { main.Open(m.Key, id, untilItArrives: true, focus: true); }
     }
 
     // via: the Deliveries it came from, when not m's own (this machine's loopback).
