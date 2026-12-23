@@ -6,7 +6,7 @@ using AgentBridge.Host.Delivery.Staging;
 
 namespace AgentBridge.Host;
 
-// #8623: a stopped Claude/Codex handoff's occupied mark (FragmentMark), one file per session under <host>\handoff-marks, so a
+// #8623: a stopped Claude/Codex handoff's occupied mark (FragmentMark), one file per session and process under <host>\handoff-marks, so a
 // restart still refuses replies onto words it could not take out of the same process's box. It holds no message text, only the
 // session, process id and start time, so it is not encrypted. Written through a temp file and a move; a mark that cannot be read
 // is removed and never restored. Copilot review (#9132): no mark expires by age, since its process may still hold the words; the
@@ -31,12 +31,13 @@ internal sealed class FragmentMarkStore : IFragmentMarks
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"stopped-handoff marks are kept in memory only: {e.Message}"); return null; }
     }
 
-    static string NameOf(string session) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(session)))[..32];
-    string FileOf(string session) => Path.Combine(folder, NameOf(session) + ".json");
+    // Copilot review (#9132): by session and process, so another process's mark for the same session is never overwritten or removed.
+    static string NameOf(string session, int processId) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{session}\n{processId}")))[..32];
+    string FileOf(string session, int processId) => Path.Combine(folder, NameOf(session, processId) + ".json");
 
     public void Save(FragmentMark mark)
     {
-        var file = FileOf(mark.Session);
+        var file = FileOf(mark.Session, mark.ProcessId);
         // #9132 review: a fresh private staging file, never an existing path (one that is a reparse point would write through it).
         var temp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
@@ -51,7 +52,7 @@ internal sealed class FragmentMarkStore : IFragmentMarks
         catch { try { File.Delete(temp); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } throw; }
     }
 
-    public void Drop(string session) => File.Delete(FileOf(session));
+    public void Drop(string session, int processId) => File.Delete(FileOf(session, processId));
 
     public IReadOnlyList<FragmentMark> All()
     {
@@ -62,7 +63,7 @@ internal sealed class FragmentMarkStore : IFragmentMarks
             Saved? saved;
             try { saved = Read(file); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"stopped-handoff marks: skipped a mark that could not be opened: {e.GetType().Name}"); continue; }
-            if (saved is null || Path.GetFileNameWithoutExtension(file) != NameOf(saved.Session))
+            if (saved is null || Path.GetFileNameWithoutExtension(file) != NameOf(saved.Session, saved.ProcessId))
             {
                 var why = saved is null ? "could not be read" : "did not match its file";
                 try { File.Delete(file); log($"stopped-handoff marks: removed a mark that {why}"); }

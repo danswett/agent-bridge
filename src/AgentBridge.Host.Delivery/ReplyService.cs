@@ -1055,10 +1055,10 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
             // P1: the box emptied without a press from the host, so its words may have been sent: never offered again.
             if (left == EmptiedUnpressed)
             {
-                Unmark(session.Id);
+                Unmark(session.Id, pid);
                 return new Attempt(Unconfirmed("the input box no longer proves the reserved text, and it emptied without the host taking anything out, so what was typed may have been sent; it is not offered again"), null, KeysWent: true);
             }
-            if (left is null) { Unmark(session.Id); } else { Mark(session.Id, pid, words, process); }
+            if (left is null) { Unmark(session.Id, pid); } else { Mark(session.Id, pid, words, process); }
             // #8527: the transcript moved past the handoff's boundary, so what was typed may have been sent: never offered again.
             if (left == TranscriptAdvanced)
             {
@@ -1134,7 +1134,7 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
             if (boundNow is { Id: var rebound } && rebound != pid) { return Done(Stale("the session's process changed while the reply waited")); }
             if (Marked(session.Id, pid, agent, boundNow))
             {
-                if (box.Empty) { Unmark(session.Id); }
+                if (box.Empty) { Unmark(session.Id, pid); }
                 else { return Done(Refused($"{name}'s input box still holds part of an agent message the host could not take back out; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
             }
             if (agent == AgentKind.Claude && SubmitGuard.ComposerRefusal(agent, box, requireEmptyBox) == ReplyRefusal.Occupied)

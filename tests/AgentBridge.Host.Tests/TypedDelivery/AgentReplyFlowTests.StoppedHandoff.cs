@@ -138,13 +138,14 @@ public sealed partial class AgentReplyFlowTests
     sealed class Rebound(ISessionSource inner) : ISessionSource
     {
         public Func<string, SessionProcess?>? Process;
+        public int? Pid;
         public SessionProcess? ProcessOf(string id) => Process is { } p ? p(id) : inner.ProcessOf(id);
         public long Revision => inner.Revision;
         public event EventHandler<SessionChange>? Changed { add => inner.Changed += value; remove => inner.Changed -= value; }
         public IReadOnlyList<Session> Snapshot() => inner.Snapshot();
         public SessionList List(string? cursor = null) => inner.List(cursor);
         public Session? Get(string id) => inner.Get(id);
-        public Session? GetForDelivery(string id) => inner.GetForDelivery(id);
+        public Session? GetForDelivery(string id) => inner.GetForDelivery(id) is { } s && Pid is { } p ? s with { ProcessId = p } : inner.GetForDelivery(id);
         public Session? GetForStop(string id) => inner.GetForStop(id);
         public (Session Budgeted, Session Unbudgeted)? GetForms(string id) => inner.GetForms(id);
         public SessionFiles? Files(string id) => inner.Files(id);
@@ -307,6 +308,33 @@ public sealed partial class AgentReplyFlowTests
         Assert.Single(marks.Kept.Values);
     }
 
+    // Copilot review (#9132): a session rebound to another process while the first still runs keeps both processes' marks; the box
+    // of the second reading empty clears only its own, so a reply after discovery switches back is still refused onto the first's words.
+    [Fact]
+    public async Task Clearing_a_rebound_processes_mark_keeps_the_first_processes_mark()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        var fenced = source.ProcessOf(CodexId)!;
+        var newer = fenced with { Id = 401, StartedAt = fenced.StartedAt!.Value.AddHours(1) };
+        f.Processes.Run(AgentKind.Codex, newer.Id, startedAt: newer.StartedAt);
+        var marks = new MemoryMarks();
+        marks.Save(new FragmentMark(CodexId, fenced.Id, fenced.StartedAt!.Value));
+        marks.Save(new FragmentMark(CodexId, newer.Id, newer.StartedAt!.Value));
+        var rebound = new Rebound(source) { Process = _ => newer, Pid = newer.Id };
+        var service = Replier(over: rebound);
+        service.UseMarks(marks);
+        console.Rows = CodexIdle();
+
+        await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Equal(fenced.Id, Assert.Single(marks.Kept.Values).ProcessId);
+
+        (rebound.Process, rebound.Pid) = (null, null);
+        console.Rows = CodexIdle("journal envelope q1 left");
+        var back = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Contains("could not take back out", back.Reason);
+    }
+
     sealed class WindowsListing(AgentBridge.Host.Core.Processes.IProcessInspector inner) : AgentBridge.Host.Core.Processes.IProcessInspector
     {
         public IReadOnlyList<AgentBridge.Host.Core.Processes.AgentProcess> GetAgentProcesses(AgentKind agent) => inner.GetAgentProcesses(agent);
@@ -315,9 +343,9 @@ public sealed partial class AgentReplyFlowTests
 
     sealed class MemoryMarks : IFragmentMarks
     {
-        public readonly System.Collections.Concurrent.ConcurrentDictionary<string, FragmentMark> Kept = new(StringComparer.Ordinal);
-        public void Save(FragmentMark mark) => Kept[mark.Session] = mark;
-        public void Drop(string session) => Kept.TryRemove(session, out _);
+        public readonly System.Collections.Concurrent.ConcurrentDictionary<(string, int), FragmentMark> Kept = new();
+        public void Save(FragmentMark mark) => Kept[(mark.Session, mark.ProcessId)] = mark;
+        public void Drop(string session, int processId) => Kept.TryRemove((session, processId), out _);
         public IReadOnlyList<FragmentMark> All() => [.. Kept.Values];
     }
 }

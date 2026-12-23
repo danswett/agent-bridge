@@ -20,9 +20,14 @@ public sealed class FragmentMarkStoreTests : IDisposable
         var mark = Mark();
         Open().Save(mark);
         Assert.Equal(mark, Assert.Single(Open().All()));
-        Open().Drop("another-session");
+        Open().Drop("another-session", mark.ProcessId);
         Assert.Single(Open().All());
-        Open().Drop(mark.Session);
+        // Copilot review (#9132): another process's mark for the same session sits beside it and is dropped on its own.
+        Open().Save(mark with { ProcessId = 401 });
+        Assert.Equal(2, Open().All().Count);
+        Open().Drop(mark.Session, 401);
+        Assert.Equal(mark, Assert.Single(Open().All()));
+        Open().Drop(mark.Session, mark.ProcessId);
         Assert.Empty(Open().All());
         // #9132 review: a mark saved before the unused time was dropped still reads back.
         Open().Save(mark);
