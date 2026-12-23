@@ -1,0 +1,10 @@
+{"Order":100,"Args":[],"Code":2,"Text":"landing-plan: usage:","Usage":[
+  "  landing-plan --repository OWNER/REPO --repo DIR [--max K] [--summary FILE]",
+  "      The batch a landing train would take now, and nothing else: no merge, disarm, comment or ref.",
+  "      Candidates are merge-step's (open, same repository, into main, armed or ready with merge-rule",
+  "      green), oldest first. A member needs arm-check's yes, a CLEAN or UNSTABLE merge state, and a",
+  "      snapshot that read the main commit and merge-rule-generation checkpoint the first member's read.",
+  "      At most K members (default 8, 1 to 50). Prints \"landing: batch main=<commit> generation=<16 hex>",
+  "      members=#N@<head>,...\" or \"landing: no batch\", and one line for each candidate left out; FILE",
+  "      (--summary) gets the batch line. Exit 1 if a candidate or the GraphQL budget couldn't be read."
+]}
