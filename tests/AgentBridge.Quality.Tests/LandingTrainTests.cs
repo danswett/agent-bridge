@@ -14,6 +14,8 @@ public sealed class LandingTrainTests
     readonly List<string> ran = [];
     int Ran(string tip) { if (!ran.Contains(tip)) ran.Add(tip); return ran.IndexOf(tip) + 1; }
     readonly List<string> open = [], closed = [], writes = [], steps = [];
+    // Branches a dead run left: any other landing branch the train deletes before it builds does not exist.
+    readonly HashSet<string> left = [];
     int made;
 
     // A candidate on main: one single-parent commit a member, messages as landing-candidate writes them. Returns its tip.
@@ -40,6 +42,8 @@ public sealed class LandingTrainTests
                 : method == "PATCH" && a.Contains("state=closed") ? "close " + path : method == "DELETE" ? "delete " + path
                 : method == "POST" && path.EndsWith("/comments", StringComparison.Ordinal) ? "comment " + path : method == "POST" && path == "pulls" ? "pull " + a.First(x => x.StartsWith("head=", StringComparison.Ordinal)) : "other";
             Assert.NotEqual("other", kind);
+            if (kind.StartsWith("delete git/refs/heads/landing", StringComparison.Ordinal) && !failing.Split(' ').Contains("delete") && !left.Remove(kind[22..]) && !open.Any(o => o.Split(' ')[1] == kind[22..]))
+                return (1, "{\"message\":\"Reference does not exist\"}", "gh: Reference does not exist (HTTP 422)");
             if (method != "GET") writes.Add(kind);
             if (failing.Split(' ').Contains(kind.Split(' ')[0])) return (1, "", "gh: refused (HTTP 500)");
             if (kind is "open" or "closed")
@@ -47,10 +51,12 @@ public sealed class LandingTrainTests
                 // The filter names the train's login and this repository, so nobody else's landing/ branch is a candidate.
                 Assert.Contains($".user.login == \"{Bot}\" and .head.repo.full_name == \"o/r\"", a[^1], StringComparison.Ordinal);
                 Assert.Equal(kind == "open", a.Contains("--paginate"));
+                // A closed candidate is asked for by its own branch, never found in a page of the repository's pull requests.
+                if (kind == "closed") Assert.Matches(@"\Apulls\?base=main&per_page=100&state=closed&head=o:landing/abcdefab-[0-9]+\z", path);
             }
             return (0, kind switch
             {
-                "open" => string.Join('\n', open), "closed" => string.Join('\n', closed), "main" => Main, "commit" => commits[path[12..]], "runs" => $"{Ran(path.Split("head_sha=")[1].Split('&')[0])}:1:completed",
+                "open" => string.Join('\n', open), "closed" => string.Join('\n', closed.Where(c => c.Split(' ')[1] == path.Split("head=o:")[1])), "main" => Main, "commit" => commits[path[12..]], "runs" => $"{Ran(path.Split("head_sha=")[1].Split('&')[0])}:1:completed",
                 "gates" => gates[ran[int.Parse(path.Split('/')[2]) - 1]], _ when kind.StartsWith("pull ", StringComparison.Ordinal) => "40", _ => "",
             } + "\n", "");
         }
@@ -58,6 +64,7 @@ public sealed class LandingTrainTests
         {
             steps.Add(command + " " + string.Join(' ', a));
             if (failing.Split(' ').Contains(command)) return 1;
+            if (command == "landing-candidate") left.Add("landing/" + a[a.ToList().IndexOf("--name") + 1]);
             o.WriteLine(command switch
             {
                 "landing-plan" => plan.Length == 0 ? "landing: no batch" : $"landing: batch main={Main} generation={Generation} members={plan}",
@@ -176,7 +183,7 @@ public sealed class LandingTrainTests
     void Closed(int number, string verdict, params string[] members)
     {
         var tip = Chain(members);
-        closed.Add($"{number} landing/abcdefab-{number} {tip}");
+        closed.Add($"{number} landing/abcdefab-{closed.Count + 1} {tip}");
         gates[tip] = verdict == "red" ? "3 quality-gate=completed=failure app-gate=completed=success" : "3 quality-gate=completed=success app-gate=completed=success";
     }
 
@@ -199,8 +206,8 @@ public sealed class LandingTrainTests
 
         Run(plan: $"#6@{H6},#7@{H7},#8@{Hex('a')}", max: "2");
 
-        // One more is planned for the one left out, and a new head is another member.
-        Assert.Equal(("landing-plan --repository o/r --repo DIR --max 3", true), (steps[0], steps[^1].Contains($" --members 7@{H7},8@{Hex('a')} --name abcdefab-3 ", StringComparison.Ordinal)));
+        // The one left out is named to the planner, so it takes no place in the batch, and a new head is another member.
+        Assert.Equal(($"landing-plan --repository o/r --repo DIR --max 2 --except 6@{H6}", true), (steps[0], steps[^1].Contains($" --members 7@{H7},8@{Hex('a')} --name abcdefab-3 ", StringComparison.Ordinal)));
         closed.Clear();
         Closed(21, "red", "6@" + Hex('b'));
         Assert.Contains($" --members 6@{H6},7@{H7} ", (Run(plan: $"#6@{H6},#7@{H7}"), steps[^1]).Item2, StringComparison.Ordinal);
@@ -217,7 +224,32 @@ public sealed class LandingTrainTests
         Assert.Empty(writes);
     }
 
+    // A run that died between writing a branch and opening its pull request must not block the name for ever.
+    [Fact]
+    public void Branches_a_dead_run_left_under_the_next_name_are_deleted_before_it_is_built()
+    {
+        left.Add("landing-scratch/abcdefab-1");
+
+        var run = Run(plan: $"#7@{H7}");
+
+        Assert.Equal((0, "delete git/refs/heads/landing-scratch/abcdefab-1|pull head=landing/abcdefab-1"), (run.Exit, string.Join('|', writes)));
+        Assert.Contains("landing: deleted landing-scratch/abcdefab-1, left by a run that opened no pull request\n", run.Log, StringComparison.Ordinal);
+    }
+
+    // Each candidate of a main is read again on every run that plans, so one main gets a bounded number of them.
+    [Fact]
+    public void A_main_that_has_had_its_fill_of_candidates_gets_no_more()
+    {
+        for (var n = 0; n < 100; n++) closed.Add($"{200 + n} landing/abcdefab-{n + 1} {Main}");
+
+        var run = Run(plan: $"#7@{H7}");
+
+        Assert.Equal((0, 0, 0), (run.Exit, steps.Count, writes.Count));
+        Assert.EndsWith("landing: no batch: 100 candidates were already built on this main; the train waits for main to move\n", run.Log, StringComparison.Ordinal);
+    }
+
     [Theory]
+    [InlineData("delete", "the branch landing/abcdefab-1, if an earlier run left it, could not be deleted", 1)]
     [InlineData("open", "the open candidates could not be read", 0)]
     [InlineData("closed", "the closed candidates could not be read", 0)]
     [InlineData("main", "main could not be read", 0)]
