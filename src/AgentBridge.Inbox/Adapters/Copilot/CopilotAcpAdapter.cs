@@ -296,6 +296,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (pendingConfig is { } e && e.Of == id) { config = e.Options; }
             pendingConfig = null;
         }
+        await PermitAsync(id);
         if (Options is not { } o) { return; }
         // The model first: what a model offers (its efforts, its context tiers) is read again after it changes.
         foreach (var (configId, wanted) in new[] { ("model", o.Model), ("reasoning_effort", o.Effort), ("mode", o.Mode), ("contextTier", o.Context) })
@@ -320,6 +321,68 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     {
         if (result.ValueKind == JsonValueKind.Object && result.TryGetProperty("configOptions", out var o) && o.ValueKind == JsonValueKind.Array) { lock (gate) { config = o.Clone(); } }
     }
+    public const string AllowAllOption = "allow_all";
+    static readonly string[] AllowAllOn = ["true", "on", "enabled"], AllowAllOff = ["false", "off", "disabled"];
+    // N7b: an exception here fails negotiation (Bounded), so no session is reported and nothing is prompted.
+    async Task PermitAsync(string id)
+    {
+        if (AllowAll is not { } allow) { return; }
+        var wanted = allow ? "on" : "off";
+        var (found, current, value) = Permission(allow);
+        if (!found) { Refused(AllowAllOption, wanted, "acp:config-not-offered"); return; }
+        if (current == allow) { return; }
+        if (value is null)
+        {
+            Refused(AllowAllOption, wanted, "acp:config-not-offered");
+            // Ask is never left on, or at a value this cannot read as off; allowAll without an on value keeps the spawn flag.
+            if (!allow) { throw new InvalidOperationException("acp:permissions-unmatched: allow_all offers no off value"); }
+            return;
+        }
+        using var bound = new CancellationTokenSource(ConfigureWithin, clock);
+        try
+        {
+            var answer = await acp.RequestAsync("session/set_config_option", new(id, AllowAllOption, value), AcpJson.Default.AcpSetConfigOption, bound.Token);
+            lock (gate) { if (updates == updatesAtAnswer) { Advertised(answer); } }
+        }
+        catch (AcpException e)
+        {
+            Refused(AllowAllOption, wanted, $"acp:config-refused: code {e.Code}");
+            throw new InvalidOperationException($"acp:permissions-refused: code {e.Code}");
+        }
+        catch (OperationCanceledException) when (bound.IsCancellationRequested)
+        {
+            Refused(AllowAllOption, wanted, $"acp:config-timeout: no answer within {ConfigureWithin.TotalSeconds:0.###} s");
+            throw new TimeoutException($"acp:permissions-timeout: no answer within {ConfigureWithin.TotalSeconds:0.###} s");
+        }
+    }
+    // Whether allow_all is advertised, what it is now (null: unreadable), and the advertised value that reads as the launch's choice.
+    (bool Found, bool? Current, string? Value) Permission(bool allow)
+    {
+        lock (gate)
+        {
+            if (config is not { } all) { return (false, null, null); }
+            foreach (var option in all.EnumerateArray())
+            {
+                if (Text(option, "id") != AllowAllOption) { continue; }
+                bool? current = option.TryGetProperty("currentValue", out var c) ? c.ValueKind switch
+                {
+                    JsonValueKind.True => true,
+                    JsonValueKind.False => false,
+                    JsonValueKind.String => Reads(c.GetString()),
+                    _ => null,
+                } : null;
+                string? value = null;
+                if (option.TryGetProperty("options", out var values) && values.ValueKind == JsonValueKind.Array)
+                {
+                    value = Values(values).Select(v => Text(v, "value")).FirstOrDefault(v => Reads(v) == allow);
+                }
+                return (true, current, value);
+            }
+            return (false, null, null);
+        }
+    }
+    static bool? Reads(string? value) => value is null ? null
+        : AllowAllOn.Contains(value, StringComparer.OrdinalIgnoreCase) ? true : AllowAllOff.Contains(value, StringComparer.OrdinalIgnoreCase) ? false : null;
     void Refused(string configId, string wanted, string reason)
     {
         var refusal = $"{configId}={wanted}: {reason}";
