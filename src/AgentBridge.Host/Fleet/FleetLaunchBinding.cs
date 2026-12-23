@@ -1,0 +1,24 @@
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Core.Launch;
+
+namespace AgentBridge.Host.Fleet;
+
+// #9062 B2c: a fleet launch's assignment binds, once, to the activation of the process that launch started. The process
+// must have started inside the launch's own window (queued to launched, with the activation skew either side), so a later
+// process of the same session (a resume) is a new activation that inherits nothing. Null when nothing applies.
+public static class FleetLaunchBinding
+{
+    static readonly TimeSpan Skew = TimeSpan.FromMinutes(5);
+
+    public static AssignmentWrite? Bind(FleetAssignments store, IEnumerable<LaunchRequestRecord> launches, string session,
+        SessionProcess process, string activation)
+    {
+        if (process.StartedAt is not { } started) { return null; }
+        var launch = launches.Where(r => r is { State: LaunchRequestState.Launched, Assignment: not null } && r.Session == session
+                && started >= r.QueuedAt - Skew && started <= r.ChangedAt + Skew)
+            .OrderByDescending(r => r.ChangedAt).FirstOrDefault();
+        if (launch?.Assignment is not { Project: { } project, Repository: { } repository } a) { return null; }
+        try { return store.Bind(activation, new FleetAssignment(project, repository, [.. a.WorkItems ?? []], [.. a.Prs ?? []])); }
+        catch (ArgumentException) { return null; }
+    }
+}

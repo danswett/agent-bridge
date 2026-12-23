@@ -196,7 +196,10 @@ Until then each owning host keeps its committed assignments as local execution
 evidence in `fleet-assignments.json` (#9062), keyed by activation: ids only
 (project, owner/name repository, at most four work item and PR numbers), bound
 once from the committed launch claim and changed only by an explicit claim or
-release from the same activation or a person. No record, or an unusable file
+release from the same activation or a person. The bind happens when the
+publisher mints the activation of a process that started inside its launch's
+own window (queued to launched, five minutes' skew); a later process of the
+same session inherits nothing. No record, or an unusable file
 (never overwritten), means unknown, never unassigned. It is capped, oldest
 dropped and counted, publishes and enforces nothing, and is not the shared
 service record.

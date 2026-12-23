@@ -29,11 +29,12 @@ public sealed class FleetPublication
         Func<string, SessionProcess?, string?>? displayRole = null, Func<DateTimeOffset, MachineHealth>? health = null,
         Func<string, SessionProcess?, RosterScreenProof?>? screen = null, FleetActivations? activations = null, DurableSessionErrors? errors = null,
         Func<string, SessionProcess?, string?>? cliVersion = null, Func<string, (DateTimeOffset Since, int Held, int Urgent)?>? turnHold = null,
-        Func<string, SessionProcess?, string?>? replaces = null, Func<(IReadOnlyDictionary<string, RosterStopIntentValue?> Rows, DateTimeOffset At)?>? stopIntents = null)
+        Func<string, SessionProcess?, string?>? replaces = null, Func<(IReadOnlyDictionary<string, RosterStopIntentValue?> Rows, DateTimeOffset At)?>? stopIntents = null,
+        Action<string, SessionProcess, string>? activated = null)
     {
         this.source = source; this.share = share; this.log = log;
         clock = time ?? TimeProvider.System;
-        publisher = new FleetPublisher(source, machine, name, clock, sign, sessionRole, launchOffers, log, displayRole, health, screen, activations, errors, cliVersion, turnHold, replaces, stopIntents);
+        publisher = new FleetPublisher(source, machine, name, clock, sign, sessionRole, launchOffers, log, displayRole, health, screen, activations, errors, cliVersion, turnHold, replaces, stopIntents, activated);
     }
 
     public FleetPublicationStatus Status => Volatile.Read(ref status);

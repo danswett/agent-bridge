@@ -44,6 +44,9 @@ public sealed partial class FleetPublisher
             string activation;
             try { activation = activations.Get(s.Id, process, errors.Generation); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failed = true; continue; }
+            // #9062 B2c: binding a launch's assignment never changes the row; a store that fails leaves it unknown.
+            try { activated?.Invoke(s.Id, process, activation); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log?.Invoke("fleet assignments: bind failed, assignment unknown"); }
             if (process.StartedAt is not { } started) { result[s.Id] = (activation, "unknown", null); continue; }
             try
             {
