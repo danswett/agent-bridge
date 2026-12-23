@@ -47,14 +47,14 @@ public sealed class OrderRoamingTests
         public bool Quiet = true;
         public int Redraws, Asked;
 
-        public Device(TimeProvider time, string? bound = Account)
+        public Device(TimeProvider time, string? bound = Account, Func<IKeyValueStore, IKeyValueStore>? kept = null)
         {
             var key = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
             var p = key.ExportParameters(false);
             Identity = new(Codec.Hex(SHA256.HashData([4, .. p.Q.X!, .. p.Q.Y!]).AsSpan(0, 16)), key);
             Order.UseAccount(bound);
             Order.Arrange(List);
-            Roaming = new(Order, time, () => { Asked++; return Quiet; }, () => Redraws++, kept: Kept);
+            Roaming = new(Order, time, () => { Asked++; return Quiet; }, () => Redraws++, kept: kept?.Invoke(Kept) ?? Kept);
         }
 
         public Task<AccountKeyringPull> Keyring(Records records) => new AccountKeyring(records, Identity, Account, Kept).PullAsync();
@@ -221,6 +221,33 @@ public sealed class OrderRoamingTests
         hold.SetResult();
         await started;
         Assert.Equal((1, 0, false), (records.Calls, records.Rows.Count, a.HoldsKey));
+    }
+
+    // Copilot review (#8427): a key write already under way when roaming ends must not leave the forgotten key kept.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_key_write_under_way_when_roaming_ends_leaves_no_key_kept(bool signOut)
+    {
+        HeldPuts? held = null;
+        var a = new Device(time, kept: k => held = new HeldPuts(k));
+        a.Roaming.SetOptedIn([Account]);
+        a.Connect(records);
+        var started = a.Roaming.Started;
+        await Until(() => held!.Waiting);
+        if (signOut) { a.Roaming.SignedOut(); } else { a.Roaming.Connected(records, a.Identity, "67890"); }
+        held!.Release.SetResult();
+        await started;
+        Assert.False(a.HoldsKey);
+    }
+
+    sealed class HeldPuts(IKeyValueStore inner) : IKeyValueStore
+    {
+        public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Waiting;
+        public Task<byte[]?> GetAsync(string key) => inner.GetAsync(key);
+        public async Task PutAsync(string key, byte[] value) { Waiting = true; await Release.Task; await inner.PutAsync(key, value); }
+        public Task DeleteAsync(string key) => inner.DeleteAsync(key);
     }
 
     // #759 W7: a switch to another opted-in account whose device key is not available yet still leaves the first one's order.

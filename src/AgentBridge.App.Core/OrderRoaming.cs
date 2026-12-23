@@ -343,7 +343,7 @@ public sealed class OrderRoaming
         starting = true;
         // Every relay and storage step checks it is still this start's: one turned off, signed out or switched meanwhile
         // publishes nothing and keeps no key (pwa/js/order-roam-wire.js #begin). The relay link follows the next account.
-        var guarded = new Guarded(this, mine, records);
+        var guarded = new Guarded(this, mine, account, records);
         AccountKeyringPull got;
         try { got = await new AccountKeyring(guarded, identity, account, guarded).PullAsync(); }
         catch (Exception e) when (e is not OutOfMemoryException) { got = new(AccountKeyringState.Unavailable, null, "keyring"); }
@@ -367,7 +367,7 @@ public sealed class OrderRoaming
         serving = true;
         try
         {
-            var guarded = new Guarded(this, mine, records);
+            var guarded = new Guarded(this, mine, account, records);
             await new AccountKeyring(guarded, identity, account, guarded).PullAsync();
         }
         catch (Exception e) when (e is not OutOfMemoryException) { }
@@ -387,7 +387,7 @@ public sealed class OrderRoaming
 
     // One run's records, kept key and order store: once End() moves the run on, a reply still in
     // flight reads as a transport failure and nothing it carries reaches the relay, the key or the list.
-    sealed class Guarded(OrderRoaming owner, int mine, IAccountRecords records) : IAccountRecords, IKeyValueStore, IOrderStore
+    sealed class Guarded(OrderRoaming owner, int mine, string account, IAccountRecords records) : IAccountRecords, IKeyValueStore, IOrderStore
     {
         static readonly RecordResult Gone = new("transport", 0, null);
         readonly IOrderStore store = owner.order.SyncStore();
@@ -414,8 +414,17 @@ public sealed class OrderRoaming
             var kept = await owner.kept.GetAsync(key);
             return Live ? kept : throw new InvalidOperationException("ended");
         }
-        public Task PutAsync(string key, byte[] value) => Live ? owner.kept.PutAsync(key, value) : Task.CompletedTask;
-        public Task DeleteAsync(string key) => Live ? owner.kept.DeleteAsync(key) : Task.CompletedTask;
+        // A write still under way when the start ends is taken back unless a start for the same account runs again,
+        // so turning off or signing out keeps no key; an ended start's write or delete fails as its read does.
+        public async Task PutAsync(string key, byte[] value)
+        {
+            if (!Live) { throw new InvalidOperationException("ended"); }
+            await owner.kept.PutAsync(key, value);
+            if (Live) { return; }
+            if (!(owner.last == account && (owner.starting || owner.sync is not null))) { await owner.kept.DeleteAsync(key); }
+            throw new InvalidOperationException("ended");
+        }
+        public Task DeleteAsync(string key) => Live ? owner.kept.DeleteAsync(key) : throw new InvalidOperationException("ended");
 
         public string Read() => store.Read();
         public bool Staged => store.Staged;
