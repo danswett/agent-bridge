@@ -20,10 +20,11 @@ public sealed partial class LaunchFlowTests
         public readonly ManualResetEventSlim Release = new();
         public readonly System.Collections.Concurrent.ConcurrentQueue<string?> Checked = new();
         public readonly TaskCompletionSource<string> Logged = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly System.Threading.Channels.Channel<bool> Chosen = System.Threading.Channels.Channel.CreateUnbounded<bool>();
     }
 
     // newest first: App (checked), API (the stuck one when hold), App (older).
-    async Task<(LaunchService Service, FakeTimeProvider Time, Held Held)> BudgetedAsync(bool hold, Action? onHeld = null)
+    async Task<(LaunchService Service, FakeTimeProvider Time, Held Held)> BudgetedAsync(bool hold, Action? onHeld = null, Func<Held, IInputOwnership>? ownership = null, int? resumeCount = null, Func<Held, IHeadlessLauncher>? headless = null)
     {
         var now = DateTimeOffset.UtcNow;
         Resumable(Newest, app, "Newest", now.AddHours(-1));
@@ -38,10 +39,14 @@ public sealed partial class LaunchFlowTests
             CopilotHome = f.CopilotHome,
             ClaudeHome = f.ClaudeHome,
             CodexHome = f.CodexHome,
-            Config = Config(),
+            Config = Config(c => resumeCount is { } n ? c with { ResumeCount = n } : c),
             PlatformSupported = true,
             IsSystemDirectory = _ => false,
             PassEnded = () => held.Ended.TrySetResult(),
+            InputOwnership = ownership?.Invoke(held),
+            Headless = headless?.Invoke(held),
+            HeadlessOn = headless is null ? null : () => true,
+            AdmissionChosen = reused => held.Chosen.Writer.TryWrite(reused),
             BeforeFolderCheck = (folder, _) =>
             {
                 held.Checked.Enqueue(folder);
@@ -79,6 +84,111 @@ public sealed partial class LaunchFlowTests
         finally { held.Release.Set(); }
     }
 
+    sealed class OwnsAllBut(params string[] free) : IInputOwnership
+    {
+        public bool InboxOwns(string sessionId) => !free.Contains(sessionId);
+    }
+
+    // #8484 review: inbox-owned sessions among the newest 200 approved do not use up the pass, leaving an older one, here another agent's, unoffered.
+    [Fact]
+    public async Task Owned_sessions_filling_the_newest_200_approved_still_leave_older_ones_offered()
+    {
+        const string Free = "55555555-5555-4555-8555-555555555555";
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        ClaudeResumable(Free, app, "Free");
+        File.SetLastWriteTimeUtc(Path.Combine(f.ClaudeHome, "projects", "-" + Path.GetFileName(app), Free + ".jsonl"), DateTime.UtcNow.AddDays(-1));
+        var (service, _, _) = await BudgetedAsync(hold: false, ownership: _ => new OwnsAllBut(Free));
+        for (var i = 0; i < 200; i++) { Resumable($"44444444-4444-4444-8444-{i:D12}", app, $"Owned {i}", DateTimeOffset.UtcNow.AddMinutes(-10).AddSeconds(-i)); }
+
+        var resolved = await service.OptionsResolvedAsync();
+
+        Assert.Equal([Free], resolved.Options.Resumable.Select(r => r.Id));
+    }
+
+    // #8484 review: unbudgeted (a transfer), an ownership not read is not counted as offerable, so the walk does not stop before a session
+    // launch.options would list.
+    [Fact]
+    public async Task A_transfer_still_finds_an_older_session_behind_200_owned_ones()
+    {
+        const string Free = "55555555-5555-4555-8555-555555555555";
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        ClaudeResumable(Free, app, "Free");
+        File.SetLastWriteTimeUtc(Path.Combine(f.ClaudeHome, "projects", "-" + Path.GetFileName(app), Free + ".jsonl"), DateTime.UtcNow.AddDays(-1));
+        var (service, _, _) = await BudgetedAsync(hold: false, ownership: _ => new OwnsAllBut(Free), resumeCount: 1);
+        for (var i = 0; i < 200; i++) { Resumable($"44444444-4444-4444-8444-{i:D12}", app, $"Owned {i}", DateTimeOffset.UtcNow.AddMinutes(-10).AddSeconds(-i)); }
+
+        var (entry, _, problem) = await service.TransferableAsync(Free).WaitAsync(Patience);
+
+        Assert.Null(problem);
+        Assert.Equal(Free, entry!.Id);
+    }
+
+    // #9595 review: unbudgeted, a transfer's pass still ends once the newest 200 approved hold enough to offer, so an older
+    // folder's stuck check behind them cannot hold it.
+    [Fact]
+    public async Task A_transfer_stops_its_pass_at_the_newest_200_approved_before_an_older_stuck_folder()
+    {
+        var (service, _, held) = await BudgetedAsync(hold: true, resumeCount: 1);
+        try
+        {
+            // Another agent's older session, in the folder whose check never returns, behind Newest and 199 more approved.
+            const string Claude = "55555555-5555-4555-8555-555555555555";
+            locator.Installed["claude"] = @"C:\fake\claude.exe";
+            ClaudeResumable(Claude, api, "Claude");
+            File.SetLastWriteTimeUtc(Path.Combine(f.ClaudeHome, "projects", "-" + Path.GetFileName(api), Claude + ".jsonl"), DateTime.UtcNow.AddDays(-1));
+            for (var i = 0; i < 199; i++) { Resumable($"44444444-4444-4444-8444-{i:D12}", app, $"Recent {i}", DateTimeOffset.UtcNow.AddMinutes(-10).AddSeconds(-i)); }
+            const string Target = "44444444-4444-4444-8444-000000000000";
+
+            var (entry, _, problem) = await service.TransferableAsync(Target).WaitAsync(Patience);
+
+            Assert.Null(problem);
+            Assert.Equal(Target, entry!.Id);
+            Assert.False(held.Reached.Task.IsCompleted);
+        }
+        finally { held.Release.Set(); }
+    }
+
+    // #8484 review: a live session among the newest 200 approved is never offered, so it does not count toward ending the pass either.
+    [Fact]
+    public async Task A_live_session_among_the_newest_200_approved_still_leaves_an_older_one_offered()
+    {
+        const string Free = "55555555-5555-4555-8555-555555555555";
+        const string Running = "33333333-3333-4333-8333-333333333333";
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        ClaudeResumable(Free, app, "Free");
+        File.SetLastWriteTimeUtc(Path.Combine(f.ClaudeHome, "projects", "-" + Path.GetFileName(app), Free + ".jsonl"), DateTime.UtcNow.AddDays(-1));
+        // Live first: its fixture record is of a folder nobody approved, so the session's own record is written back after.
+        Live(Running, 900);
+        Resumable(Running, app, "Running", DateTimeOffset.UtcNow.AddMinutes(-5));
+        var (service, _, _) = await BudgetedAsync(hold: false, ownership: _ => new OwnsAllBut(Free, Running), resumeCount: 1);
+        // With the fixture's two Copilot sessions and Running, 200: all the Copilot store reads.
+        for (var i = 0; i < 197; i++) { Resumable($"44444444-4444-4444-8444-{i:D12}", app, $"Owned {i}", DateTimeOffset.UtcNow.AddMinutes(-10).AddSeconds(-i)); }
+
+        var resolved = await service.OptionsResolvedAsync();
+
+        Assert.Equal([Free], resolved.Options.Resumable.Select(r => r.Id));
+    }
+
+    // #8484 review: sessions left out at the budget and ones whose ownership could not be read are counted apart, and the log names both.
+    [Fact]
+    public async Task A_budget_omission_and_an_unreadable_ownership_store_are_both_reported()
+    {
+        var (service, time, held) = await BudgetedAsync(hold: true, ownership: _ => new AgentBridge.Host.InboxInputOwnership(() => throw new IOException("locked"), _ => { }));
+        try
+        {
+            var call = service.OptionsResolvedAsync();
+            await held.Reached.Task.WaitAsync(Patience);
+            time.Advance(TimeSpan.FromSeconds(60));
+            var resolved = await call.WaitAsync(Patience);
+
+            Assert.Equal(new LaunchService.Omission(3, "unreadable: IOException", 1), resolved.Omitted);
+            var line = await held.Logged.Task.WaitAsync(Patience);
+            Assert.Contains("1 whose input ownership could not be read (IOException)", line);
+            Assert.Contains("2 whose folders were not checked within 60 s", line);
+        }
+        finally { held.Release.Set(); }
+    }
+
     [Fact]
     public async Task A_pass_the_caller_stopped_waiting_for_starts_no_further_folder_check()
     {
@@ -105,6 +215,172 @@ public sealed partial class LaunchFlowTests
         Assert.Null(resolved.Omitted);
         Assert.Null(resolved.Options.ResumableIncomplete);
         Assert.False(held.Logged.Task.IsCompleted);
+    }
+
+    // #8564 (Eng R7b, option c): a session's ownership is read in the approval pass, under the same budget.
+    // InboxOwns stuck on one session (an inbox scan or SQLite under a shared lock) holds it there.
+    sealed class StuckOwnership(Held held, bool watchToken) : IInputOwnership
+    {
+        public readonly System.Collections.Concurrent.ConcurrentQueue<string> Asked = new();
+        public CancellationToken Token;
+
+        public bool InboxOwns(string sessionId)
+        {
+            Asked.Enqueue(sessionId);
+            if (sessionId == Stuck)
+            {
+                held.Reached.TrySetResult();
+                held.Release.Wait();
+            }
+            return false;
+        }
+
+        public OwnershipRead Read(string sessionId, CancellationToken cancellationToken)
+        {
+            if (!watchToken) { return ((IInputOwnership)this).Read(sessionId); }
+            if (sessionId == Stuck) { Token = cancellationToken; }
+            cancellationToken.ThrowIfCancellationRequested();
+            return ((IInputOwnership)this).Read(sessionId);
+        }
+    }
+
+    [Fact]
+    public async Task A_stuck_ownership_read_returns_at_the_budget_with_only_the_fully_checked_sessions()
+    {
+        StuckOwnership? owners = null;
+        var (service, time, held) = await BudgetedAsync(hold: false, ownership: h => owners = new StuckOwnership(h, watchToken: false));
+        try
+        {
+            var call = service.OptionsResolvedAsync();
+            await held.Reached.Task.WaitAsync(Patience);
+            Assert.False(call.IsCompleted);
+
+            time.Advance(TimeSpan.FromSeconds(60));
+            var resolved = await call.WaitAsync(Patience);
+
+            // Newest was approved and read; Stuck's read never finished, so it and Oldest are not offered.
+            Assert.Equal([Newest], resolved.Options.Resumable.Select(r => r.Id));
+            Assert.Equal(new LaunchService.Omission(2, "deadline"), resolved.Omitted);
+            Assert.Equal([Newest, Stuck], owners!.Asked);
+        }
+        finally { held.Release.Set(); }
+    }
+
+    [Fact]
+    public async Task The_ownership_read_is_given_the_budget_token()
+    {
+        StuckOwnership? owners = null;
+        var (service, time, held) = await BudgetedAsync(hold: false, ownership: h => owners = new StuckOwnership(h, watchToken: true));
+        try
+        {
+            var call = service.OptionsResolvedAsync();
+            await held.Reached.Task.WaitAsync(Patience);
+            Assert.False(owners!.Token.IsCancellationRequested);
+
+            time.Advance(TimeSpan.FromSeconds(60));
+            await call.WaitAsync(Patience);
+
+            Assert.True(owners.Token.IsCancellationRequested);
+        }
+        finally { held.Release.Set(); }
+    }
+
+    // #8584 review: an unbudgeted resolve (a transfer, a resume) reads ownership only for the sessions it offers, so a stuck
+    // read past the resume count does not hold it.
+    [Fact]
+    public async Task An_unbudgeted_resolve_reads_no_ownership_past_the_sessions_it_offers()
+    {
+        StuckOwnership? owners = null;
+        var (service, _, held) = await BudgetedAsync(hold: false, ownership: h => owners = new StuckOwnership(h, watchToken: false), resumeCount: 1);
+        try
+        {
+            var (entry, _, problem) = await service.TransferableAsync(Newest).WaitAsync(Patience);
+
+            Assert.Null(problem);
+            Assert.Equal(Newest, entry!.Id);
+            Assert.Equal([Newest], owners!.Asked);
+        }
+        finally { held.Release.Set(); }
+    }
+
+    // #8584 review: the headless admission reads the launch store under the same lock a stuck ownership read waits on.
+    sealed class StuckAdmission(Held held) : IHeadlessLauncher
+    {
+        public readonly TaskCompletionSource Asked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Calls;
+        public bool Composed => true;
+        public string? Admits()
+        {
+            Interlocked.Increment(ref Calls);
+            Asked.TrySetResult();
+            held.Release.Wait();
+            return null;
+        }
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("not launched here");
+    }
+
+    [Fact]
+    public async Task A_headless_admission_behind_the_same_held_lock_does_not_hold_launch_options_past_its_budget()
+    {
+        var (service, time, held) = await BudgetedAsync(hold: false, ownership: h => new StuckOwnership(h, watchToken: false), headless: h => new StuckAdmission(h));
+        try
+        {
+            var call = service.OptionsResolvedAsync();
+            await held.Reached.Task.WaitAsync(Patience);
+            time.Advance(TimeSpan.FromSeconds(60));
+            var resolved = await call.WaitAsync(Patience);
+
+            Assert.Null(resolved.Options.Headless);
+            Assert.Null(resolved.Options.HeadlessPermissions);
+            Assert.Equal([Newest], resolved.Options.Resumable.Select(r => r.Id));
+        }
+        finally { held.Release.Set(); }
+    }
+
+    [Fact]
+    public async Task A_stuck_headless_admission_alone_returns_at_the_budget_with_the_headless_option_hidden()
+    {
+        StuckAdmission? admission = null;
+        var (service, time, held) = await BudgetedAsync(hold: false, headless: h => admission = new StuckAdmission(h));
+        try
+        {
+            var call = service.OptionsResolvedAsync();
+            await admission!.Asked.Task.WaitAsync(Patience);
+            Assert.False(call.IsCompleted);
+
+            time.Advance(TimeSpan.FromSeconds(60));
+            var resolved = await call.WaitAsync(Patience);
+
+            Assert.Null(resolved.Options.Headless);
+            Assert.Equal([Newest, Stuck, Oldest], resolved.Options.Resumable.Select(r => r.Id));
+        }
+        finally { held.Release.Set(); }
+    }
+
+    // #8484 review: a later refresh while the admission is still stuck waits on that same check rather than start another blocked worker.
+    [Fact]
+    public async Task A_refresh_during_a_stuck_headless_admission_starts_no_second_check()
+    {
+        StuckAdmission? admission = null;
+        var (service, time, held) = await BudgetedAsync(hold: false, headless: h => admission = new StuckAdmission(h));
+        try
+        {
+            var first = service.OptionsResolvedAsync();
+            await admission!.Asked.Task.WaitAsync(Patience);
+            Assert.False(await held.Chosen.Reader.ReadAsync().AsTask().WaitAsync(Patience));
+            time.Advance(TimeSpan.FromSeconds(60));
+            await first.WaitAsync(Patience);
+
+            var second = service.OptionsResolvedAsync();
+            // #9596 review: the second refresh has chosen the check still running before its budget is run out.
+            Assert.True(await held.Chosen.Reader.ReadAsync().AsTask().WaitAsync(Patience));
+            time.Advance(TimeSpan.FromSeconds(60));
+            var resolved = await second.WaitAsync(Patience);
+
+            Assert.Null(resolved.Options.Headless);
+            Assert.Equal(1, Volatile.Read(ref admission.Calls));
+        }
+        finally { held.Release.Set(); }
     }
 
     [Fact]

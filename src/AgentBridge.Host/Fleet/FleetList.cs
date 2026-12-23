@@ -68,6 +68,9 @@ public sealed record FleetSession(string Node, string? Name, string State, DateT
     // When it last did its own work, and its agent last made progress (rosterActivityTimesV1, roster cut 14).
     [JsonIgnore] public DateTimeOffset? LastActivityAt { get; init; }
     [JsonIgnore] public DateTimeOffset? LastProgressAt { get; init; }
+    // Which agent it runs (rosterExecutionIdentityV1) and why its mail rings no doorbell (rosterDoorbellV1, #8544).
+    [JsonIgnore] public string? AgentKind { get; init; }
+    [JsonIgnore] public string? Doorbell { get; init; }
 }
 
 public sealed record FleetWait(string Kind, DateTimeOffset Since);
@@ -340,7 +343,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             LastTool = RosterLastTool.Read(s) is { } tool ? new FleetLastTool(tool.Kind, tool.State, tool.StartedAt, tool.EndedAt) : null,
             Turn = RosterTurn.Read(s) is { } turn ? new FleetTurn(turn.Id, turn.StartedAt, turn.Running) : null,
             TurnHold = RosterTurnHold.Read(s) is { } turnHold ? new FleetTurnHold(turnHold.Since, turnHold.Held, turnHold.Urgent) : null,
-            Replaces = RosterReplaces.Read(s),
+            Replaces = RosterReplaces.Read(s), AgentKind = RosterExecutionIdentity.ReadKind(s), Doorbell = RosterDoorbell.Read(s),
             LastActivityAt = RosterActivityTimes.Read(s)?.Activity, LastProgressAt = RosterActivityTimes.Read(s)?.Progress };
     }
 
@@ -435,6 +438,8 @@ public sealed record FleetListSession(string Machine, string Node, string State,
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Replaces { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public DateTimeOffset? LastActivityAt { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public DateTimeOffset? LastProgressAt { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? AgentKind { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Doorbell { get; init; }
 
     // A row from an offline machine is only ever its cached last copy, so it is always stale.
     [JsonExtensionData] public Dictionary<string, JsonElement>? EvidenceFields
@@ -1138,6 +1143,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             // Mail held now: a cached count from a machine that stopped reporting says nothing about now.
             TurnHold = m.Online ? s.TurnHold : null,
             LastActivityAt = s.LastActivityAt, LastProgressAt = s.LastProgressAt,
+            // The doorbell says how the session is reached now, so only a live row carries it.
+            AgentKind = s.AgentKind, Doorbell = m.Online && !FleetSessionMatch.IsStale(s) ? s.Doorbell : null,
         })).ToList(),
         ProjectMachines(machines, now));
 

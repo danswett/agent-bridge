@@ -1033,10 +1033,25 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.True(Store()!.Launch(key)!.Registered);
     }
 
-    // #9368: a refresh that throws while ending (here cancelled while its keeper is still up) gives up its ownership, so the suspended launch
-    // is resumed as any other rather than held until the host restarts.
+    // #9368: a refresh that throws while ending, once its keeper has exited, gives up its ownership, so the suspended launch is resumed as
+    // any other rather than held until the host restarts.
     [Fact]
-    public async Task A_refresh_that_throws_while_ending_leaves_its_launch_to_the_next_resume()
+    public async Task A_refresh_that_throws_once_its_keeper_exited_leaves_its_launch_to_the_next_resume()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open(alive: _ => false);
+        var key = (await Named(headless)).Key;
+        headless.Channels.Registered(key, new KeeperChannelsTests.Chan(), "1.0.0");
+
+        await Assert.ThrowsAnyAsync<InvalidOperationException>(() => headless.RefreshAsync("1.0.1", (_, _) => throw new InvalidOperationException("resumed"), CancellationToken.None));
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.Contains(headless.Suspended(), s => s.Key == key);
+    }
+
+    // #8622 review: a refresh that throws while its keeper is still up (here cancelled while ending) keeps the launch, so a bulk resume
+    // never starts the session beside the live keeper; it resumes at the next host start.
+    [Fact]
+    public async Task A_refresh_that_throws_while_its_keeper_is_up_keeps_its_launch()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var headless = Open(alive: _ => true);
@@ -1045,7 +1060,7 @@ public sealed class HeadlessLauncherTests : IDisposable
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => headless.RefreshAsync("1.0.1", (_, _) => throw new InvalidOperationException("resumed"), new CancellationToken(true)));
         Assert.True(Store()!.Launch(key)!.Suspended);
-        Assert.Contains(headless.Suspended(), s => s.Key == key);
+        Assert.DoesNotContain(headless.Suspended(), s => s.Key == key);
     }
 
     // #9368: a refreshed keeper that never exits is not reported refreshed; the launch stays the refresh's until the next host start.
