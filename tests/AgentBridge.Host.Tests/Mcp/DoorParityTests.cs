@@ -23,8 +23,10 @@ public sealed partial class DoorParityTests
         ["send_to_agent_session"] = new("send", "SendCommands.cs", new()
         {
             ["machine"] = "--machine", ["session_id"] = "--session-id", ["role"] = "--role", ["text"] = "--text", ["priority"] = "--priority",
-            ["reason"] = "--reason", ["expects_reply"] = "--expects-reply", ["attachments"] = "--attach",
+            ["reason"] = "--reason", ["expects_reply"] = "--expects-reply", ["attachments"] = "--attach", ["request_id"] = "--request-id",
+            ["reply_to"] = "--reply-to",
         }),
+        ["read_send_receipt"] = new("send status", "SendStatusCommands.cs", new() { ["request"] = "--request" }),
         ["launch_agent_session"] = new("fleet", "FleetLaunchCommands.cs", new()
         {
             ["machine"] = "--target", ["resume"] = "--resume", ["replaces"] = "--replaces", ["name"] = "--name", ["prompt"] = "--prompt",
@@ -56,7 +58,7 @@ public sealed partial class DoorParityTests
     // Every CLI flag that is about the CLI itself, not the op.
     static readonly HashSet<string> CliPlumbing = ["--json", "--profile", "--help"];
 
-    const int Ceiling = 47;
+    const int Ceiling = 45;
     static readonly HashSet<string> Gaps =
     [
         "read_machine_load:no-cli",
@@ -76,8 +78,6 @@ public sealed partial class DoorParityTests
         "agents claim-seat:no-mcp",
         "watch:no-mcp",
         "meter:no-mcp",
-        "SendCommands.cs --reply-to:no-mcp",
-        "SendCommands.cs --request-id:no-mcp",
         "SendCommands.cs --session:no-mcp",
         "SendCommands.cs --text-file:no-mcp",
         "SendCommands.cs --topic:no-mcp",

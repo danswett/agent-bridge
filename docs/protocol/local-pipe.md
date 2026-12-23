@@ -46,14 +46,21 @@ The name is not a secret. What keeps others out:
   elevated.
 * The host creates the first instance with `FILE_FLAG_FIRST_PIPE_INSTANCE`. If something
   already holds the name, the host exits rather than share it.
-* The client connects with `PipeOptions.CurrentUserOnly`, which checks that the pipe's
-  owner is the client's own token owner: another user's pipe fails, and so does a host at
-  a different elevation. While no host is listening it looks for the pipe again every
+* The client connects, then reads the process serving the pipe
+  (`GetNamedPipeServerProcessId`) and talks to it only if it runs as the client's own user,
+  elevated or not (#9085). Not `CurrentUserOnly`: it compares the pipe's owner with the
+  token's owner, which is Administrators in an elevated shell. While no host is listening it looks for the pipe again every
   25 ms until its timeout, holding no thread in between (`ConnectAsync` would spin on a
   thread-pool thread for the whole wait).
 * For each connection the host reads the client's process (`GetNamedPipeClientProcessId`)
-  and refuses it unless the process runs as the same user, at the same elevation as the
-  host. A process it cannot identify is refused.
+  and refuses it unless the process runs as the same user. An elevated process of that user
+  is served; an unelevated one is refused by an elevated host. A process it cannot identify
+  is refused.
+* Every refusal is typed (#9085): `unverified` (the process could not be identified),
+  `other-user`, `elevation-mismatch` (an unelevated process against an elevated host) and, client-side,
+  `pipe-owner` (the pipe is served by another user, the serving user could not be read, or
+  the connect was denied, as when an unelevated command line meets an elevated host). `send` prints
+  `send: not sent; refused <code>: <reason>`; nothing left the caller.
 
 One host runs per profile: `serve` holds `<profile>/host.lock`, and a second one exits
 with code 3. On macOS and Linux a stopping host removes its socket file before it stops
@@ -109,7 +116,7 @@ The first request must be `hello`. Every v1 op and event works as on a relay cha
 served by the same `SessionService` and `UsageService`, except `push.*`: Web Push is for
 devices that reach the host through the relay (`push` is not in hello's capabilities
 here). Hello's capabilities on the pipe add `host.manage` for the app, and are cut to
-reading for a process inside an agent session ([below](#who-may-manage-the-host)).
+reading for a process inside an agent session ([below](#who-may-manage-the-host)); every caller's also lists `agent.send.attachments` (#7679).
 
 `load.get` `{}` answers only what launch admission reads (#2982): `state`, `ageMs`, `runQueueAvg` and `staleAfterMs` ([MachineLoadFigures](v1-machine-load.md#the-local-pipes-load)). No session list, nothing per session, no CPU or memory totals and no sample time: the full [MachineLoad](v1-machine-load.md#machineload) stays on the relay, where the owner cleared it (#1150). A stale or unavailable sample has no `runQueueAvg`, never a 0. It is read-only, like `sessions.list`, and is served only when `load.enabled` is on. Every caller the pipe admits gets exactly these figures (the app, the host's command line, a process inside an agent session, and anything else of the user's); a script credential is refused it, as it is every op but `fleet.list`, `fleet.find`, `agent.send` and the fleet launch. `load.subscribe`,
 `load.unsubscribe`, `load.update` and the `load` capability remain relay-only.
@@ -125,10 +132,19 @@ A refused client receives one event, then an error response to its first request
 the connection closes:
 
 ```json
-{ "ev": "local.refused", "seq": 1, "data": { "reason": "the app runs elevated and the host does not" } }
+{ "ev": "local.refused", "seq": 1, "data": { "reason": "the host runs as administrator and this process does not; ...", "code": "elevation-mismatch" } }
 ```
 
 ## Who may manage the host
+
+`host.launchFolder` (also its capability) is local-App-only, with fresh caller checks.
+`{}` previews `{ "path", "baseline" }` without writing. Exactly those fields plus
+`"confirmed": true` and a request UUID approve the configured worktree parent as the
+live default workspace and open Copilot there in `ask` mode. Changed settings,
+roots, aliases and links are refused; permission defaults and CLI config stay unchanged.
+The person then answers the CLI's question on Launch: the local-only `"remember"`
+choice of `launch.trust.answer` selects Copilot's persistent option, with the same
+full-screen and fresh-authority checks. Ordinary Trust remains session-only.
 
 `host.agents.fleetRoleLaunch` reads with exactly `{}` or sets with exactly
 `{ "value": { "enabled": bool, "livePerMachine": 1..60,
@@ -219,6 +235,11 @@ exact folder only, never one below it. The result is `{ "result": "removed", "la
 for them to review), `not-approved` (the folder is not on the list), `not-a-path`, `unwritable`, `busy`, `invalid-request` or `config-unreadable`. A
 removal keeps every other setting and folder as written. Nothing is approved, trusted, restarted or launched; a removal applies after a restart. Both are
 a person's act, refused with `person-only` as `host.workspace.add` is, and every `remove` outcome writes one host-log audit line. Capability `host.workspaces`, in hello for the app only.
+
+`launch.trust.answer` is App-only: `{ "request": UUID, "question": id, "choice": "trust" | "remember" | "quit" }`.
+It needs fresh App ancestry with no agent/script credential before every key, never a CLI or agent
+claim. It needs no relay or remote-trust setting; read-only and exact-screen verification remain.
+Only that caller is offered `launch.trust`; see [folder trust](v1-launch.md#folder-trust).
 
 `host.roster.pin` (#3450, same-PC trust) takes exactly `{ "account", "generation",
 "genesis", "heads", "device" }` from the signed-in app's own verified roster and answers
@@ -675,7 +696,7 @@ code in the message:
 | `machine` | exact present host device ID: 32 hex digits, canonical publishers lowercase, ordinal comparison; never a display name or fragment | `badMachine` |
 | `session` | the receiver's roster node id: `agent_bridge_` and exactly 16 lowercase hex digits | `badSession` |
 | `text` | not empty, not blank, no control characters except tab, CR and LF | `badText` |
-| `text` | at most 4096 characters (UTF-16 code units, not bytes) | `textTooLong` |
+| `text` | at most 4096 characters (UTF-16 code units, not bytes); CLI `send` and MCP `send_to_agent_session` send longer text whole as an attached `message.md` instead (below) | `textTooLong` |
 | `roleId`, `epoch` | optional, together (send `--role`, R2b): a lowercase role seat id and an epoch from 1, from `fleet.find`'s `seat`, with `sessionId` the holder's full session id for `session`; not authority, only what the relay route asks the relay to admit the put by | `badRoleSeat` |
 
 A body that isn't an object is refused with `badRequest`. Unknown or offline device IDs return
@@ -715,7 +736,9 @@ CLI `--priority normal|urgent` (legacy `--urgent` remains),
 `--reason`, `--expects-reply`, `--session-id` and `--role` correspond to MCP `priority`,
 `reason`, `expects_reply`, `session_id` and `role` (exactly one of `session_id` and `role`); CLI `--attach <path>` (repeatable,
 resolved to a full path) corresponds to MCP `attachments` and the pipe's `attachments` array of full paths, at most 10
-([attachments](agent-lite.md#attachments-additive-no-version-change)). MCP's optional `machine` is an exact
+([attachments](agent-lite.md#attachments-additive-no-version-change)). CLI `--request-id` and `--reply-to` correspond to
+MCP `request_id` and `reply_to` (each a lowercase nonzero UUID; anything else is refused `invalidArgument` with nothing sent).
+MCP's optional `machine` is an exact
 device-id pin. UUID/short-id and reply-requested sends resolve and freshly
 recheck the target through `fleet.find`; legacy machine-plus-node sends stay direct.
 Both preserve `correlation`, `nothingSent`, `attention` and the request id.
@@ -1030,12 +1053,16 @@ This discovery changes neither plain `hello` nor the host's per-operation author
 Both servers list none when no host answers, so an agent falls back to whatever else it has. A reply or launch the host refuses is
 returned as `outcome: "refused"` with the host's reason. Without an `agent.hello` principal (no
 token) it offers and dispatches the read tools only. Every request has a 15 s timeout; arguments
-are checked (types, 16 KiB text) before any pipe call. This machine only: `machine` arguments
+are checked (types, 16 KiB text; 100 MiB for `send_to_agent_session`) before any pipe call. This machine only: `machine` arguments
 are ignored, except by the .NET server's `send_to_agent_session` (#5882). With an `agent.hello`
 principal (no capability is needed) it takes `machine`, `session_id` and `text` and asks this host
 for [`agent.send`](#agentsend-ap5-lite) with them, so the host signs, judges (same person) and
-audits the send. Text over 4096 characters is refused as `refused: textTooLong: ...` before any
-pipe call. It returns the host's `outcome`, `code` and `request` unchanged, including the lane's
+audits the send. Text has no length limit (owner rule): over 4096 characters, the shared send
+(CLI `send` too, except that to a session on this host it goes as a saved file: agent-lite.md) writes it whole to a private `message.md`, adds it to `attachments` and sends
+the note "This message is N KiB, too long to send as text, so it is attached whole as message.md.
+Read it in full." as the text; the file is deleted once the host has read it. It then goes only where
+attachments go, and with ten attachments already it is refused `textTooLong` before any
+pipe call; to a host whose hello lacks `agent.send.attachments` (#7679) it is refused `unsupported`, nothing sent. It returns the host's `outcome`, `code` and `request` unchanged, including the lane's
 `queued` and `pending` (accepted, may still arrive: never resent). A host error starting
 `refused:` is `refused`, with its code when the words carry one; the terminal `auditUnwritable`
 ("may have been sent"), any other host error, a timeout (45 s here) or a closed pipe is

@@ -1,6 +1,7 @@
 using System.IO.Pipes;
 using System.Net.Sockets;
 using System.Runtime.Versioning;
+using System.Security.Principal;
 using System.Text.Json;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -8,7 +9,11 @@ using AgentBridge.Transport;
 namespace AgentBridge.Local;
 
 // The host refused this process (another user, or a different elevation), and said why.
-public sealed class LocalRefusedException(string reason) : IOException(reason);
+// Code is PeerRefusal's when the host sent one (null from an older host).
+public sealed class LocalRefusedException(string reason, string? code = null) : IOException(reason)
+{
+    public string? Code { get; } = code;
+}
 
 // No host is listening for this profile: it is not running, or is still starting.
 public sealed class HostNotRunningException(string message, Exception? inner = null) : IOException(message, inner);
@@ -35,11 +40,13 @@ public static class LocalClient
         Stream stream;
         if (OperatingSystem.IsWindows())
         {
-            // CurrentUserOnly: the connection fails unless the pipe's owner is this process's
-            // token owner, so a pipe another user created under the name is never talked to. An
-            // elevated administrator's token owner is Administrators, so a host and an app at
-            // different elevations fail here too.
-            var pipe = new NamedPipeClientStream(".", endpoint.Address, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            // Not CurrentUserOnly: it compares the pipe's owner with this token's owner, which is
+            // Administrators in an elevated shell, so the same user elevated was shut out (#9085).
+            // The server process's user is checked after the connect instead.
+            // Identification, not the default Impersonation: a same-user host at medium integrity
+            // must not be able to act with an elevated client's token. The host reads the client's
+            // user from its process, so it never needs to impersonate.
+            var pipe = new NamedPipeClientStream(".", endpoint.Address, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification, HandleInheritability.None);
             try
             {
                 await ConnectPipeAsync(pipe, wait, ct);
@@ -52,7 +59,12 @@ public static class LocalClient
             catch (UnauthorizedAccessException e)
             {
                 await pipe.DisposeAsync();
-                throw new LocalRefusedException($"the host's pipe belongs to another user, or one of the host and this app runs as administrator and the other does not ({e.Message})");
+                throw PipeOwnerRefusal(e);
+            }
+            if (PeerPolicy.RefuseServer(WindowsPeers.ServerUser(pipe), WindowsPeers.CurrentUser()) is { } refused)
+            {
+                await pipe.DisposeAsync();
+                throw new LocalRefusedException(refused.Reason, refused.Code);
             }
             stream = pipe;
         }
@@ -141,14 +153,24 @@ public static class LocalClient
         // Read as any host record is (Received): a machine without a readable id or protocol is
         // refused, any other field it cannot read is absent.
         try { return await channel.ReadAsync<HelloResult>(Ops.Hello, changes ? new { changes = true } : null, ct: ct); }
-        catch (Exception e) when (e is IOException or HostErrorException && Refusal(channel) is { } reason) { throw new LocalRefusedException(reason); }
+        catch (Exception e) when (e is IOException or HostErrorException && Refusal(channel) is { } refused) { throw refused; }
     }
 
-    static string? Refusal(IClientChannel channel)
+    // The pipe's access list refused the connect: another user's pipe, or an unelevated process
+    // reaching an elevated host (#9085).
+    internal static LocalRefusedException PipeOwnerRefusal(UnauthorizedAccessException e) => new(
+        $"the host's pipe belongs to another user, or the host runs as administrator and this process does not; start the host as the signed-in user ({e.Message})",
+        PeerRefusal.PipeOwner);
+
+    static LocalRefusedException? Refusal(IClientChannel channel)
     {
         while (channel.Events.TryRead(out var e))
         {
-            if (e.Name == LocalServer.RefusedEvent && e.Data.ValueKind == JsonValueKind.Object && e.Data.TryGetProperty("reason", out var r)) { return r.GetString(); }
+            if (e.Name == LocalServer.RefusedEvent && e.Data.ValueKind == JsonValueKind.Object && e.Data.TryGetProperty("reason", out var r) && r.GetString() is { } reason)
+            {
+                var code = e.Data.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
+                return new LocalRefusedException(reason, code);
+            }
         }
         return null;
     }
