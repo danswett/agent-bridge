@@ -332,10 +332,13 @@ public sealed class AttemptLedger
         if (agent is null) { return false; }
         var id = session.Agent == AgentKind.Codex ? CodexApprovalId.Parse(question.Id)?.DecisionId : question.Id;
         if (id is null) { return false; }
-        lock (gate) { return Load() is not null || Floored(question.AskedAt) || attempts!.ContainsKey(Key(agent, session.Id, id)); }
+        lock (gate) { return Load() is not null || Floored(Asked(question)) || attempts!.ContainsKey(Key(agent, session.Id, id)); }
     }
 
     // A question asked by the floor may have been claimed in the ledger set aside; one whose time is unknown is treated so too.
+    // When a question was asked, as far as the floor may trust it: null when the host only guessed.
+    internal static DateTimeOffset? Asked(Question question) => question.AskedAtGuessed ? null : question.AskedAt;
+
     bool Floored(DateTimeOffset? asked) => floor is { } f && (asked is not { } at || at <= f);
 
     // Where a ledger that was not JSON was moved this run, for the host to tell the person; null when none was.
