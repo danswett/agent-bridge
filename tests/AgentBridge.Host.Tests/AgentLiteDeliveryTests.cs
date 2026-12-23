@@ -507,6 +507,34 @@ public sealed partial class AgentLiteDeliveryTests
             ILiteReceiptRecord record = f.Build(composition: lane);
             Assert.NotNull(record.Recorded(Envelope("hi")));
             Assert.Null(record.Recorded(Envelope("hi", session: "sess-other")));
+            // A body taken with no relay digest recorded says none, so the sender still fails closed.
+            Assert.Null(record.Recorded(Envelope("hi"))!.DataSha256);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    // #7468 (thread): after a lost relay ack, the sender's direct probe must carry the digest the relay envelope verified with,
+    // or the sender's digest check reads a mismatch for a body the receiver holds.
+    [Fact]
+    public void A_relay_held_body_is_probed_with_its_relay_digest()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-relay-digest-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using var lane = DurableComposition(f, folder);
+            _ = lane.Resolve();
+            var sender = new DeliverySender("agent:SENDER/sess-9");
+            var durable = new DeliveryQueueItem(Guid.Parse(Req), Target, Target, sender, "hi", f.Account, f.ProcessOf(Target)!, f.Clock.GetUtcNow());
+            Assert.Equal(DeliveryOfferState.Queued, lane.Offer(Guid.Parse(Req), Target, sender, "hi", () => true, durable: durable).State);
+            var digest = Envelope("hi").Body.DataSha256;
+            // As LaneCompositionRelayHandoff records it once the lane takes the relay body.
+            lane.RelayDigests.Record(Guid.Parse(Req), sender.Id, Target, digest);
+
+            ILiteReceiptRecord record = f.Build(composition: lane);
+            Assert.Equal(digest, record.Recorded(Envelope("hi"))!.DataSha256);
+            Assert.Null(record.Recorded(Envelope("hi", session: "sess-other")));
         }
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }

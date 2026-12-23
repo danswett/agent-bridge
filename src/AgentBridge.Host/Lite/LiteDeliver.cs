@@ -109,8 +109,11 @@ public sealed class LiteDeliver(
         {
             var sender = new DeliverySender(id);
             var bound = lane.BoundTarget(request, sender);
-            var status = lane.Query(request, bound is not null && (bound == target || NamesNode(bound, target)) ? bound : target, sender);
-            if (status.State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped)) { return FromLane(status); }
+            var at = bound is not null && (bound == target || NamesNode(bound, target)) ? bound : target;
+            var status = lane.Query(request, at, sender);
+            // A relay-held body carries the digest its relay envelope verified with, so the sender can match it after a lost relay ack.
+            if (status.State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped))
+            { return FromLane(status) with { DataSha256 = Composition?.RelayDigests.Find(request, id, at) }; }
         }
         return null;
     }

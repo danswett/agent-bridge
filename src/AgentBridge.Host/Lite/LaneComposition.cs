@@ -100,6 +100,8 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? Recovery => recovery;
     // The same fence for the admission check only, where a displayed question queues the message; unset, it refuses.
     internal Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? RelayAdmission { get; init; }
+    // #7468: the verified body digests of relay messages this lane took, for the sender's later direct probe.
+    internal RelayBodyDigests RelayDigests { get; } = new();
     // #5865: the mailbox route over this run's journal; unset, nothing is mailboxed.
     internal Func<DeliveryJournal, Func<bool>, MailboxDelivery?>? OpenMailbox { get; init; }
     // The mailbox setting read without opening the lane, for a person route asked before the mailbox was ever opened.
