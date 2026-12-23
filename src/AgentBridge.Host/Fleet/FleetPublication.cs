@@ -30,7 +30,7 @@ public sealed class FleetPublication
         Func<string, SessionProcess?, RosterScreenProof?>? screen = null, FleetActivations? activations = null, DurableSessionErrors? errors = null,
         Func<string, SessionProcess?, string?>? cliVersion = null, Func<string, (DateTimeOffset Since, int Held, int Urgent)?>? turnHold = null,
         Func<string, SessionProcess?, string?>? replaces = null, Func<(IReadOnlyDictionary<string, RosterStopIntentValue?> Rows, DateTimeOffset At)?>? stopIntents = null,
-        Func<Func<string, RosterLifecycle.Lifecycle?>>? lifecycle = null)
+        Func<Func<string, RosterLifecycleValue?>>? lifecycle = null)
     {
         this.source = source; this.share = share; this.log = log;
         clock = time ?? TimeProvider.System;

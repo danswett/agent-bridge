@@ -10,7 +10,7 @@ namespace AgentBridge.Host.Fleet;
 internal static class FleetLifecycles
 {
     // One publication's lifecycles: the reaper's settings are read once for it, as the reaper reads its own each cycle.
-    internal static Func<string, RosterLifecycle.Lifecycle?> For(LaunchRequestStore? requests, SessionReaperSettings? reaper) =>
+    internal static Func<string, RosterLifecycleValue?> For(LaunchRequestStore? requests, SessionReaperSettings? reaper) =>
         session => Of(requests, reaper, session);
 
     // The reaper's settings from the host config as it is now, or null when the config has a problem (protected is then unknown,
@@ -18,7 +18,7 @@ internal static class FleetLifecycles
     internal static SessionReaperSettings? Reaper(string folder) => HostSettings.Load(folder) is ({ } settings, null) ? settings.Reaper : null;
 
     // reaper: the reaper's settings as read from the host config, or null when they could not be read (protected is then unknown).
-    internal static RosterLifecycle.Lifecycle? Of(LaunchRequestStore? requests, SessionReaperSettings? reaper, string session)
+    internal static RosterLifecycleValue? Of(LaunchRequestStore? requests, SessionReaperSettings? reaper, string session)
     {
         if (FleetStopCommands.Latest(requests, session) is not { } record || !RosterLifecycle.PolicyRef(record.Id)) { return null; }
         // As the stop path reads it (FleetStopCommands.ReviewerRequest): a reviewer that left endWhenIdle unsaid ends when idle.

@@ -1430,6 +1430,49 @@
         }
       ]
     },
+    "RosterLifecycleValue": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "reviewer-once",
+          "json": {
+            "class": "reviewer-once",
+            "policyRef": "launch-1",
+            "endWhenIdle": true,
+            "keepAlive": false
+          }
+        },
+        {
+          "name": "persistent-protected",
+          "json": {
+            "class": "persistent",
+            "policyRef": "launch-2",
+            "endWhenIdle": false,
+            "protected": true
+          }
+        },
+        {
+          "name": "manual",
+          "json": {
+            "class": "manual",
+            "policyRef": "launch-3",
+            "endWhenIdle": false
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-class",
+          "json": {
+            "class": 42,
+            "policyRef": "launch-1",
+            "endWhenIdle": true,
+            "keepAlive": false
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
     "PendingMessage": {
       "direction": "host",
       "valid": [

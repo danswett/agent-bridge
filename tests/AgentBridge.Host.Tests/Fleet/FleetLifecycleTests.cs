@@ -78,7 +78,7 @@ public sealed class FleetLifecycleTests : IDisposable
             return Task.CompletedTask;
         }
         var publisher = new FleetPublisher(source, "machine", time: time,
-            lifecycle: () => _ => new RosterLifecycle.Lifecycle("reviewer-once", "req-1", true, false, true));
+            lifecycle: () => _ => new RosterLifecycleValue("reviewer-once", "req-1", true, false, true));
         Assert.True(await publisher.PublishAsync(Put, force: true, relaySupportsLifecycle: true));
         var lifecycle = sent[^1].GetProperty("sessions")[0].GetProperty("lifecycle");
         Assert.Equal(["class", "policyRef", "endWhenIdle", "keepAlive", "protected"], lifecycle.EnumerateObject().Select(p => p.Name));

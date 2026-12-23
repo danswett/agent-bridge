@@ -364,6 +364,10 @@ public static class ProtocolVectors
         f.Record<RosterStopIntentValue>(HostToHost)
             .Valid("none", RosterStopIntent.None)
             .Valid("attempted", new("attempted", Request, 7));
+        f.Record<RosterLifecycleValue>(HostToHost)
+            .Valid("reviewer-once", new("reviewer-once", "launch-1", true, KeepAlive: false))
+            .Valid("persistent-protected", new("persistent", "launch-2", false, Protected: true))
+            .Valid("manual", new("manual", "launch-3", false));
         f.Record<PendingMessage>(Host)
             .Valid("pending", new PendingMessage(Request, "agent:node/session", T0, 3, "normal", 7, "preview"));
         f.Record<SessionQueue>(Host).Valid("unavailable", SessionQueue.Unavailable);

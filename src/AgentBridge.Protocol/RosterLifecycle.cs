@@ -16,8 +16,6 @@ public static class RosterLifecycle
     static readonly HashSet<string> Classes = ["persistent", "reviewer-once", "builder-assignment", "manual"];
     static readonly HashSet<string> Names = ["class", "policyRef", "endWhenIdle", "keepAlive", "protected"];
 
-    public sealed record Lifecycle(string Class, string PolicyRef, bool EndWhenIdle, bool? KeepAlive = null, bool? Protected = null);
-
     // The launch's class from its record: a lead persists, a reviewer that ends when idle reads once, a builder works an assignment;
     // anything else (no role, a helper, a reviewer kept running) is manual.
     public static string ClassOf(string? displayRole, bool endWhenIdle) => displayRole switch
@@ -46,3 +44,5 @@ public static class RosterLifecycle
             && (!v.TryGetProperty("protected", out var pr) || Bool(pr));
     }
 }
+
+public sealed record RosterLifecycleValue(string Class, string PolicyRef, bool EndWhenIdle, bool? KeepAlive = null, bool? Protected = null);
