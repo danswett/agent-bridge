@@ -302,6 +302,17 @@ session leaves the published snapshot, so in X→Y→Z, once Y is removed a send
 `fieldObservedAt`, `fleet list --json` carries it on the row, and it publishes live; the shard flip's reader floor must
 include this member.
 
+### Activity times
+
+Relays advertise `rosterActivityTimesV1`. Only on that connection does a host add optional session times
+`lastActivityAt` and `lastProgressAt` (roster cut 14, #5728), each the transcript's own event time, never the host's read time
+or a file's modified time. `lastActivityAt` is the newest record of the session's own work: a prompt, a reply or a tool result.
+`lastProgressAt` is the newest time the agent itself answered: its own text, or a tool it asked for (a turn-error notice is not
+one). Either is absent where the host cannot say (an agent whose transcript does not mark its answers leaves `lastProgressAt`
+out), which readers treat as unknown; a malformed time rejects the record. They are evidence only and grant nothing, and like
+`laneHold` they are never stamped in `fieldObservedAt`. `fleet list --json` carries them on the row. Host readers other than
+the dark shard reader ignore members they lack, so they publish live; the shard flip's reader floor must include them.
+
 ### Screen and composer proof
 
 Relays advertise `rosterScreenProofV1`. Only on that connection does a host add
