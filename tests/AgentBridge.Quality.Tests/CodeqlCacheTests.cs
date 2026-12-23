@@ -17,6 +17,9 @@ public class CodeqlCacheTests
     [InlineData("javascript-typescript", "pull_request", "refs/pull/42/merge", "none")]
     [InlineData("actions", "push", "refs/heads/main", "none")]
     [InlineData("actions", "schedule", "refs/heads/main", "none")]
+    // A pull request's one job for every language it picked.
+    [InlineData("csharp,javascript-typescript,actions", "pull_request", "refs/pull/42/merge", "restore")]
+    [InlineData("javascript-typescript,actions", "pull_request", "refs/pull/42/merge", "none")]
     public void Only_a_main_push_populates_CSharp_dependencies_and_other_contexts_only_restore(
         string language, string eventName, string reference, string expected)
     {

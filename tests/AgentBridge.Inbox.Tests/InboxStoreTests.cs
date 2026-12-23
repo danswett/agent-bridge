@@ -12,7 +12,7 @@ public sealed partial class InboxStoreTests : IDisposable
     static readonly Guid E1 = Guid.NewGuid();
     static readonly Origin Person = new(OriginKind.Person, "pc", null);
     readonly string root = Path.Combine(AppContext.BaseDirectory, "inbox-store-tests", Guid.NewGuid().ToString("N"));
-    readonly DateTimeOffset now = new(2026, 12, 11, 12, 0, 0, TimeSpan.Zero);
+    DateTimeOffset now = new(2026, 12, 11, 12, 0, 0, TimeSpan.Zero);
     readonly Guid stream = Guid.NewGuid();
 
     public void Dispose() { if (Directory.Exists(root)) { Directory.Delete(root, true); } }

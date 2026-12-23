@@ -193,5 +193,15 @@ public sealed class CoordinatorHandoff
             target.Dispose();
             image.Dispose();
         }
+
+        // A copy no coordinator was started on is this process's own: released and deleted, so a deferred install
+        // (low-disk, #6842) leaves nothing behind to fill the disk again at every try. Best effort.
+        public void Discard()
+        {
+            Dispose();
+            try { if (System.IO.Directory.Exists(Directory)) { System.IO.Directory.Delete(Directory, recursive: true); } }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 }

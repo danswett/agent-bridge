@@ -36,10 +36,21 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Assert.Empty(result.Ended);
     }
 
+    [Fact]
+    public async Task Host_adapter_wakes_on_session_changes_and_stops_listening_when_disposed()
+    {
+        await using var source = new Source();
+        var service = SessionReaperHost.Create(folder, "fixture-vm", source, log.Add);
+        Assert.True(source.Watched);
+        await service.DisposeAsync();
+        Assert.False(source.Watched);
+    }
+
     sealed class Source : ISessionSource
     {
         public long Revision => 0;
-        public event EventHandler<SessionChange>? Changed { add { } remove { } }
+        public event EventHandler<SessionChange>? Changed;
+        public bool Watched => Changed is not null;
         readonly Session session = new()
         {
             Id = SessionReaperPolicyTests.Builder().Id, Title = "SG Builder", Agent = AgentKind.Copilot,
@@ -236,7 +247,7 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Host_lifetime_starts_once_ticks_at_one_minute_and_cancels_pending_reads()
+    public async Task Host_lifetime_starts_once_waits_for_a_change_after_the_one_minute_floor_and_cancels_pending_reads()
     {
         using var stop = new CancellationTokenSource();
         var receipts = Channel.CreateUnbounded<SessionReaperReceipt>();
@@ -254,15 +265,67 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         service.Completed += receipt => receipts.Writer.TryWrite(receipt);
         service.Start(); service.Start();
         await receipts.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        service.Nudge();
         clock.Advance(TimeSpan.FromSeconds(59));
+        await Task.Delay(100);
         Assert.Equal(1, calls);
-        clock.Advance(TimeSpan.FromSeconds(1));
-        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Drive(entered.Task);
         await stop.CancelAsync();
         await service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
         Assert.False(receipts.Reader.TryRead(out _));
         clock.Advance(TimeSpan.FromMinutes(15));
         Assert.Equal(2, calls);
+    }
+
+    // Moves fake time in small steps, so a timer registered after a step is still reached.
+    async Task Drive(Task until, int seconds = 1)
+    {
+        for (var i = 0; i < 3600 && !until.IsCompleted; i++)
+        {
+            clock.Advance(TimeSpan.FromSeconds(seconds));
+            await Task.Delay(5);
+        }
+        await until.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [Theory]
+    [InlineData(null, 15)]
+    [InlineData(-25, 5)]
+    [InlineData(-10, 15)]
+    public async Task Settled_pass_sleeps_until_a_threshold_falls_due_or_the_safety_bound(int? idleMinutes, int wakeMinutes)
+    {
+        var reads = Channel.CreateUnbounded<DateTimeOffset>();
+        var start = clock.GetUtcNow();
+        await using var service = Service(_ =>
+        {
+            reads.Writer.TryWrite(clock.GetUtcNow());
+            var now = clock.GetUtcNow();
+            var row = SessionReaperPolicyTests.Builder() with { At = now,
+                IdleSince = idleMinutes is { } minutes ? start.AddMinutes(minutes) : now.AddHours(-2) };
+            return Task.FromResult(Evidence with { Snapshot = Evidence.Snapshot with { At = now, Sessions = [row] } });
+        });
+        service.Start();
+        await reads.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        var second = reads.Reader.ReadAsync().AsTask();
+        await Drive(second);
+        Assert.InRange(await second - start, TimeSpan.FromMinutes(wakeMinutes), TimeSpan.FromMinutes(wakeMinutes).Add(TimeSpan.FromSeconds(2)));
+    }
+
+    [Fact]
+    public async Task Failed_pass_keeps_the_one_minute_retry()
+    {
+        var reads = Channel.CreateUnbounded<DateTimeOffset>();
+        var start = clock.GetUtcNow();
+        await using var service = Service(_ =>
+        {
+            reads.Writer.TryWrite(clock.GetUtcNow());
+            throw new IOException("fixture");
+        });
+        service.Start();
+        await reads.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+        var second = reads.Reader.ReadAsync().AsTask();
+        await Drive(second);
+        Assert.InRange(await second - start, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1).Add(TimeSpan.FromSeconds(2)));
     }
 
     [Fact]

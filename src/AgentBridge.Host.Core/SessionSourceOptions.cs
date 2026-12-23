@@ -28,10 +28,15 @@ public sealed class SessionSourceOptions
     // session where ps has flattened its command line (#200). None: only its exact options tell.
     public IReadOnlyList<string> UsageProbeRoots { get; init; } = [];
 
-    // Active reconciliation: while sessions or discovery holds exist, and for 30 seconds
-    // after a watcher wake or observed process exit. Empty, quiet sources reconcile every
-    // 15 seconds to recover dropped watcher events (including unavailable watchers).
+    // Active reconciliation: while a discovery hold exists, for 30 seconds after a watcher wake
+    // or observed process exit, and while any session is working, has background work, or is
+    // not settled under watch (no file watcher, or its process's exit not heard by WatchExit).
+    // Otherwise, quiet sources reconcile every 15 seconds to recover dropped watcher events.
     public TimeSpan PollInterval { get; init; } = TimeSpan.FromSeconds(1);
+
+    // Hears a session's process (pid, start) end and calls back, returning what stops listening;
+    // null when it cannot. Null itself (off Windows): every session is polled at PollInterval.
+    public Func<int, DateTimeOffset?, Action, IDisposable?>? WatchExit { get; init; } = Processes.ProcessExitWatch.Default;
 
     // At most one upsert per session per interval; the latest state always follows.
     public TimeSpan CoalesceInterval { get; init; } = TimeSpan.FromMilliseconds(250);

@@ -13,11 +13,18 @@ const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 const text = (f, name) => (isObject(f) && typeof f[name] === 'string' ? f[name] : null);
 const flag = (f, name) => isObject(f) && f[name] === true;
 const idOf = (f) => { const id = text(f, 'machine'); return id && id.length <= 64 ? id : null; };
-const ISO = /^(\d{4}-\d{2}-\d{2})(?:T(\d{2}:\d{2}(?::\d{2})?)(\.\d+)?(Z|[+-]\d{2}:\d{2})?)?$/i;
+const ISO = /^(\d{4}-\d{2}-\d{2})(?:T((?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?)(\.\d+)?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?)?$/;
+// Date.parse rolls 2026-02-30 over to March on some engines, so the day must exist in its month.
+const realDate = (ymd) => {
+  const [y, mo, d] = ymd.split('-').map(Number);
+  const t = new Date(0);
+  t.setUTCFullYear(y, mo - 1, d);
+  return t.getUTCFullYear() === y && t.getUTCMonth() === mo - 1 && t.getUTCDate() === d;
+};
 const timeOf = (f, name) => {
   const s = text(f, name);
   const m = s && s.length <= 40 ? ISO.exec(s) : null;
-  if (!m) { return null; }
+  if (!m || !realDate(m[1])) { return null; }
   const t = Date.parse(m[2] ? `${m[1]}T${m[2]}${(m[3] ?? '').slice(0, 4)}${m[4] ?? 'Z'}` : m[1]);
   return Number.isFinite(t) ? t : null;
 };

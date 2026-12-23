@@ -161,6 +161,9 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
 
     public async Task DownloadAsync(UpdateRelease release, Action<int> progress, CancellationToken cancellationToken)
     {
+        // Refused before the download, not only at the install it is for: Velopack's download deletes every other *.nupkg
+        // in its folder, an active slot's cached package among them (Dec 18, 2026), and under slots the app does the installing.
+        RefuseNativeApplyUnderSlots();
         var found = Of(release);
         await found.Manager.DownloadUpdatesAsync(found.Info, progress, cancellationToken);
         found.Downloaded = true;
@@ -257,6 +260,11 @@ static class HostUpdateGate
             if (p.Pid == ownPid) { continue; }
             return p.Image is null ? $"agent-bridge-host (pid {p.Pid}) runs and cannot be looked at"
                 : $"another profile's host (pid {p.Pid}) runs from this installation";
+        }
+        // Only the app waits for keepers to exit after their hosts' update stop (HostManager.KeepersEndedAsync); this install would not.
+        foreach (var p in NativeHostProcesses.Keepers(appFolder, running))
+        {
+            return $"a headless session's keeper (pid {p.Pid}) runs from this installation";
         }
         return null;
     }

@@ -25,8 +25,8 @@ namespace AgentBridge.Host;
 //     minutes for a Codex usage check and up to a minute for the lease, and goes over no busy
 //     session past 15 minutes from its signature (#6507); before then, later activity does not
 //     defer durable acceptance (#6513). After that it keeps the download for the next quiet moment;
-//   * at most 2 committed restarts per machine every 6 hours until the signed roster (#55), counted
-//     together with Update now's, which has an allowance of its own (1 in 6 hours) it spends first;
+//   * at most 2 committed restarts per machine every 6 hours until the signed roster (#55); an Update now spends none
+//     (owner, Dec 14 15:09: updates are taken as often as they are offered);
 //   * a repair only for an agent this installation set up (its ownership record names this
 //     profile), and only ever the Settings repair, never a removal.
 // Stop, config and the Home Assistant token are refused here until #55, before their data is read.
@@ -461,75 +461,13 @@ public sealed class ManageService
         return (left, left == 0 ? saved.Restarts.Min() + window : null);
     }
 
-    // Update now's own allowance (owner, settled Q7 on #1161): one committed restart per machine in
-    // six hours on top of the shared cap, which manage.restart never spends. Under the gate.
-    public const int UpdateNowOwn = 1;
-    public static readonly TimeSpan UpdateNowWindow = TimeSpan.FromHours(6);
-
-    (int Left, DateTimeOffset? NextAt) UpdateNowLeft(DateTimeOffset now)
+    // An Update now's commit under the same lock as the shared restart cap, spending no slot of it: updates are taken as
+    // often as they are offered (owner, Dec 14 15:09), so neither Update now's own allowance (1 in 6 hours, settled Q7 on
+    // #1161) nor the remote-restart cap limits them any more; manage.restart keeps its cap. commit returns null when the
+    // caller's own last checks, made under this lock, refuse it.
+    internal DepartureResult? CommitUpdateNow(Func<DepartureResult?> commit)
     {
-        saved.UpdateNow.RemoveAll(t => now - t >= UpdateNowWindow);
-        var left = Math.Max(0, UpdateNowOwn - saved.UpdateNow.Count);
-        return (left, left == 0 ? saved.UpdateNow.Min() + UpdateNowWindow : null);
-    }
-
-    // Whether an Update now has a restart slot now, its own or the shared cap's, and when the first
-    // frees if not (UpdateState.UpdateNowAt).
-    internal (bool Free, DateTimeOffset? NextAt) UpdateNowSlot()
-    {
-        lock (gate)
-        {
-            var now = time.GetUtcNow();
-            var own = UpdateNowLeft(now);
-            var shared = RestartsLeft(now);
-            if (own.Left > 0 || shared.Left > 0) { return (true, null); }
-            return (false, own.NextAt < shared.NextAt ? own.NextAt : shared.NextAt);
-        }
-    }
-
-    // An Update now's commit, with its slot checked and spent under the same lock as the shared cap
-    // (docs/protocol/v1-update.md, Going, step 3): its own allowance if a slot is free, else one of
-    // the shared cap, else refused restart-cap without committing. So a manage.restart committed
-    // while the update downloaded can't push the shared cap past what it allows. The slot is
-    // written through, flushed, before commit runs: a host that restarts after the departure
-    // (or crashes before it) never finds the slot unspent, and one that can't record it departs
-    // with nothing (Recorded false). commit returns null when the caller's own last checks, made
-    // under this lock, refuse it; then, as for a commit refused, the slot is given back. Should
-    // that write fail, the slot stays spent until its window passes: an unused slot charged is the
-    // safe side of the cap.
-    internal (DepartureResult? Departure, bool Own, bool Recorded) CommitUpdateNow(Func<DepartureResult?> commit)
-    {
-        lock (gate)
-        {
-            var now = time.GetUtcNow();
-            var own = UpdateNowLeft(now).Left > 0;
-            if (!own && RestartsLeft(now).Left == 0) { return (null, false, true); }
-            var slots = own ? saved.UpdateNow : saved.Restarts;
-            slots.Add(now);
-            if (!TrySave())
-            {
-                slots.Remove(now);
-                return (null, own, false);
-            }
-            var departure = commit();
-            if (departure is not { Committed: true })
-            {
-                slots.Remove(now);
-                TrySave();
-            }
-            return (departure, own, true);
-        }
-    }
-
-    // D3c, a slot install: whether CommitUpdateNow would find a slot (its own or the shared cap's), spending none, so a slot
-    // install is refused restart-cap exactly when a departure would be.
-    internal bool UpdateNowSlotLeft()
-    {
-        lock (gate)
-        {
-            var now = time.GetUtcNow();
-            return UpdateNowLeft(now).Left > 0 || RestartsLeft(now).Left > 0;
-        }
+        lock (gate) { return commit(); }
     }
 
     // permissions.remoteManage, and #800's sign-in, as Update now reads them for canUpdateNow.
@@ -741,7 +679,8 @@ public sealed class ManageService
     {
         public int V { get; set; } = 1;
         public List<DateTimeOffset> Restarts { get; set; } = [];
-        // Update now's own allowance, spent (UpdateNowOwn in UpdateNowWindow).
+        // Update now's own allowance as older hosts spent it: no longer read or written (updates are not capped), kept so a
+        // saved file still loads.
         public List<DateTimeOffset> UpdateNow { get; set; } = [];
         public List<Entry> Requests { get; set; } = [];
         public List<string> AppDevices { get; set; } = [];

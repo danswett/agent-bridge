@@ -34,8 +34,8 @@ public static class FleetLaunchCommands
     }
     internal static readonly string[] Reasons = ["grant-missing", "grant-expired", "grant-revoked", "grant-exhausted", "scope",
         "name-gate", "duplicate-id", "duplicate-store-full", "target-offline", "kill-switch", "peer-not-trusted",
-        "person-required", "audit-unavailable", "policy", "bad-argument", "unavailable", "diskLow", "warming-up", "queue-full", "queue-timeout",
-        "caller-ended", "workspace", "roster-unavailable", LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, "unconfirmed", LaunchService.StartingCode,
+        "person-required", "audit-unavailable", "policy", "settings", "account", "bad-argument", "unavailable", "diskLow", "warming-up", "queue-full", "queue-timeout",
+        "caller-ended", "workspace", LaunchService.WorkspaceUnknownCode, "roster-unavailable", LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, "unconfirmed", LaunchService.StartingCode,
         LaunchService.BusyCode, LaunchService.StartFailedCode, LaunchService.CredentialCode];
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
@@ -53,6 +53,8 @@ public static class FleetLaunchCommands
         var sent = false;
         TimeSpan? wait = null;
         IClientChannel? channel = null;
+        // #9072: --help (or -h) right after the command prints the usage, exits 0 and sends nothing.
+        if (args.Count > 2 && args[2] is "--help" or "-h") { output.WriteLine(Usage); return 0; }
         try
         {
             var (launch, profile, requestedWait) = await ParseAsync(args, input, openPromptFile, standardInput, root);
@@ -176,7 +178,15 @@ public static class FleetLaunchCommands
         return exit;
     }
 
-    sealed class ArgumentRefused(string why) : ArgumentException(why);
+    // A refusal before any send that names its argument; fleet end (#9072) uses it too.
+    internal sealed class ArgumentRefused(string why) : ArgumentException(why);
+
+    internal const string Usage = "usage: fleet launch [--grant <uuid>] --request <uuid>"
+        + " (--name <name> --workspace <name|path> | --resume <session id> [--name <name>]) --agent <id>"
+        + " [--target <node id>] [--replaces <session id>] [--role <class>] [--model <id>] [--effort <level>]"
+        + " [--context <tier>] [--permissions <mode>] [--launch-profile <name>] [--display-role <role>] [--claim <text>]"
+        + " [--prompt <text> | --prompt-file <path|->] [--isolated] [--end-when-idle] [--headless | --typed] [--wait [seconds]]"
+        + " [--profile <name>]\n   or: fleet launch --json <file|-> [--profile <name>] [--wait [seconds]]";
 
     static async Task<(FleetLaunchInput Input, string Profile, TimeSpan? Wait)> ParseAsync(IReadOnlyList<string> args, TextReader input,
         Func<string, Stream>? openPromptFile, Func<Stream>? standardInput, string root)
@@ -196,7 +206,9 @@ public static class FleetLaunchCommands
             if (!seen.Add(flag)) { Invalid(); }
             if (flag == "--isolated") { values.Add("isolated", true); continue; }
             if (flag == "--end-when-idle") { values.Add("endWhenIdle", true); continue; }
-            if (flag == "--headless") { values.Add("headless", true); continue; }
+            if (flag == "--headless") { if (!values.TryAdd("headless", true)) { Invalid(); } continue; }
+            // Headless is the default where the host can take it (owner, Dec 15); --typed opts out.
+            if (flag == "--typed") { if (!values.TryAdd("headless", false)) { Invalid(); } continue; }
             if (flag == "--wait")
             {
                 var seconds = 600;
@@ -218,7 +230,7 @@ public static class FleetLaunchCommands
                 if (value.Length == 0 || value.Contains('\0')) { Invalid(); }
                 promptFile = value;
             }
-            else if (flag is "--request" or "--grant" or "--target" or "--name" or "--workspace" or "--agent" or "--resume"
+            else if (flag is "--request" or "--grant" or "--target" or "--name" or "--workspace" or "--agent" or "--resume" or "--replaces"
                 or "--model" or "--launch-profile" or "--effort" or "--context" or "--permissions" or "--prompt" or "--display-role" or "--claim")
             { values.Add(flag switch { "--launch-profile" => "launchProfile", "--display-role" => "displayRole", _ => flag[2..] }, value); }
             else { Invalid(); }
@@ -248,7 +260,7 @@ public static class FleetLaunchCommands
             roleLaunch = settings;
         }
         // The keeper's ACP runtime applies only the model, so an effort or context (given, or from the role) is refused, never dropped.
-        if (values.ContainsKey("headless") && (values.GetValueOrDefault("effort") is not null || values.GetValueOrDefault("context") is not null))
+        if (values.GetValueOrDefault("headless") is true && (values.GetValueOrDefault("effort") is not null || values.GetValueOrDefault("context") is not null))
         { throw new ArgumentRefused("--headless takes no effort or context yet (its ACP runtime applies only the model); drop them, or pick a role entry without them"); }
         if (promptFile is not null)
         {

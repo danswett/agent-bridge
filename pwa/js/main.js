@@ -27,7 +27,7 @@
 import { APP_VERSION, BUILT_AT, FEEDBACK_KEY_ID, FEEDBACK_PUBLIC_KEY, RELAY } from '../config.js';
 import { BRAND, NOTIFICATIONS_BLOCKED } from './brand.js';
 import { fakeMove, moves } from './move.js';
-import { loadIdentity, deviceName, kvGet, kvPut, kvDelete } from './identity.js';
+import { loadIdentity, keepStorage, deviceName, kvGet, kvPut, kvDelete } from './identity.js';
 import { accountStore, startDeviceFlow } from './signin.js';
 import { sentImages } from './sent-images.js';
 import { BridgeConnection } from './connection.js';
@@ -36,7 +36,7 @@ import { ReturnGrace } from './return-grace.js';
 import { Reading } from './reading.js';
 import { HostClient } from './host-client.js';
 import { TRUST } from './launch.js';
-import { TRANSFER, PRESS_LIFETIME_S, collectRemote, collectingRemote, signCommand, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
+import { TRANSFER, PRESS_LIFETIME_S, channelSource, collectRemote, collectingRemote, signCommand, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
 import { pinnedIdsFor } from './push-filters.js';
 import { PushRegistrar, closeMachineNotices, closeNotices, closeReadNotices, closeStaleNotices, fetchVapidKey } from './push.js';
 import { Capabilities, PROTOCOL_VERSION } from './protocol.js';
@@ -454,6 +454,8 @@ async function startDemo() {
     progress: params.get('progress') !== '0',
     // ?inbox=1: a host that offers each session's inbox to this device (#5891).
     inbox: params.get('inbox') === '1',
+    // ?notice=1: a host that announces each change to what it can launch (#7698).
+    noticing: params.get('notice') === '1',
   });
   if (params.get('signin') === '1') { demoSignIn(host); }
   host.updateStepMs = Number(params.get('updateStep')) || host.updateStepMs;
@@ -553,6 +555,7 @@ async function startDemo() {
   demoUpdates.onChange(() => page.drawMachines());
   demoDiagnose?.onChange(() => page.drawMachines());
   fleet.onChange(() => page.drawMachines());
+  connection.on('registry', () => page.drawMachines());
   $('machines').hidden = false;
   hosts.restoreTarget(page.routedHost ?? null);
   fleet.start();
@@ -674,6 +677,7 @@ $('signin-button').onclick = async () => {
     await accountStore.save(account);
     $('code-box').hidden = true;
     $('signin').hidden = true;
+    void keepStorage();
     begin(account);
   } catch (e) {
     $('code-box').hidden = true;
@@ -888,9 +892,13 @@ function begin(account) {
     opened: (open) => reading.open(open),
     blobs: () => (connection.relay ? new RelayBlobs(connection.relay) : null),
     relayMax: () => connection.relay?.blobs?.max ?? 0,
-    // The account's other machines' sessions, each signed for when picked.
+    // The account's other machines' sessions, each signed for when picked: only, one machine's again (null when it hands none on);
+    // kept, from what this page keeps of it, never asked; onUpdate, each answer as it comes.
     transfers: (targetId) => ({
-      remotes: () => collectRemote({ connection, targetId, me: identity.deviceId, makeClient: (ch) => new HostClient(ch) }),
+      remotes: ({ only = null, kept = false, onUpdate } = {}) => {
+        const sources = page.transferSources(targetId, (hostId, machineName) => channelSource({ connection, hostId, machineName, makeClient: (ch) => new HostClient(ch) }), { only, kept });
+        return only && sources.length === 0 ? Promise.resolve(null) : collectRemote({ sources, onUpdate });
+      },
       sign: (remote, session) => signTransfer({ key: identity.key, deviceId: identity.deviceId, machinePublic: remote.key, session, to: targetId }),
     }),    // Folder-trust questions answered from here, each with a command this device signs for the
     // machine on the other end of its channel, whose key the handshake proved, and sent there.
@@ -1045,7 +1053,7 @@ function begin(account) {
   // "last seen 5m ago" moves on with nothing else to redraw the list: every machine may be offline.
   // So does "checked 5m ago" under a machine's updates.
   whileVisible(() => {
-    if (connection.known?.length || connection.presence.some((d) => fleet.update(d.id))) { page.drawMachines(); }
+    if (connection.known?.length || connection.registry?.snapshot().length || connection.presence.some((d) => fleet.update(d.id))) { page.drawMachines(); }
   }, 30000);
 
   connection.on('presence', () => {
@@ -1059,6 +1067,7 @@ function begin(account) {
     forgets.reconcile(now ?? []);
   });
   connection.on('presence', () => page.drawMachines());
+  connection.on('registry', () => page.drawMachines());
   connection.on('log', (line) => {
     const code = line.startsWith('relay message: ') ? 'relay-message-error' : line.startsWith('undeliverable to ') ? 'relay-undeliverable' : 'transport-error';
     feedbackDiagnostics.recordLog(code);
@@ -1142,9 +1151,14 @@ function begin(account) {
 }
 
 async function startLive() {
-  identity = await loadIdentity();
+  identity = await loadIdentity({ signedIn: !!accountStore.load() });
+  if (identity.replaced) {
+    reveal($('key-banner'));
+    $('key-banner-ok').onclick = () => conceal($('key-banner'));
+  }
+  // Read after identity is ready: an account cleared or replaced meanwhile must not be used.
   const account = accountStore.load();
-  if (account) { begin(account); } else { showSignIn(); }
+  if (account) { void keepStorage(); begin(account); } else { showSignIn(); }
 }
 
 registerServiceWorker();

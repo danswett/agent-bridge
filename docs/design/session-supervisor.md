@@ -260,8 +260,10 @@ arming and merges. A docs merge or green dry-run CI is not live activation.
    atomic receipts, two-minute bounded config/snapshot acquisition, non-overlap
    after timeout and shutdown cancellation. It has no stop adapter, leaves native
    roles/stop intents unproved and keeps every real session, even with live set.
-   The former 15-minute prototype cadence is now one minute, sharing the same
-   timer; this establishes a dry-run tick, not end-to-end supervisor acceptance.
+   A settled pass now waits for a session change, the next idle or verdict
+   threshold or a 15-minute bound, never more often than once a minute; failed
+   passes and the stale planner keep the one-minute pass. This establishes a
+   dry-run tick, not end-to-end supervisor acceptance.
 3. **Native evidence and common scheduler:** gather verifiable roles, current
    turn/verdict, custody, git/PR state, launch ownership and durable stop intents.
    Move the prototype policy under one supervisor scheduler; do not retain two

@@ -72,7 +72,9 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
                     composer == "input-repaint" ? "\u276F person's draft" : composer == "mode-repaint" ? "Shell \u00B7 / commands" : composer == "footer-repaint" ? "/ commands \u00B7 ? help" : "Progress frame B";
             }
             var (gate, control, calls, voids) = (new DeliveryGate(), new Control(f), 0, 0);
-            var stopper = new StopService(gate, source, f.Processes, new NoBridge(), injector, control, new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound });
+            // The confirm window is measured on the wall clock between the two presses, which a loaded runner can stretch past the
+            // default 10 s and so ask again (https://github.com/danswett/agent-bridge/issues/8030); lapse is not what this test is about.
+            var stopper = new StopService(gate, source, f.Processes, new NoBridge(), injector, control, new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound, ConfirmWindow = TimeSpan.FromMinutes(5) });
             string? confirm = null;
             Task<StopResult> Stop() => stopper.StopAuditedAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D"), Confirm = confirm }, (_, _) =>
             { if (++calls == (person ? 1 : 2) && composer == "late") { injector.Screen = StalledInjector.Draft; } return true; }, personConfirmation: person, voidDispatch: () => voids++);
@@ -105,6 +107,72 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         var result = await stopper.StopAuditedAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D") }, (_, _) => true,
             personConfirmation: person, voidDispatch: () => voids++);
         Assert.Equal((StopOutcome.Ended, true, 0, 1, 0), (result.Outcome, result.Forced, injector.Writes, control.Terminations, voids));
+    }
+
+    // Chief (Dec 15): an end that leaves a draft untyped keeps its text for the person to recover, never submitted; nothing is kept when the box
+    // could not be read.
+    [Theory, InlineData("draft"), InlineData("unreadable")]
+    public async Task An_end_that_leaves_a_draft_untyped_keeps_its_text(string composer)
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, Pid);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4));
+        f.Processes.Run(AgentKind.Copilot, Pid, startedAt: Started);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var injector = new StalledInjector { Keys = true, Screen = composer == "draft" ? StalledInjector.Draft : null };
+        var drafts = Path.Combine(f.CopilotHome, "ended-drafts");
+        var stopper = new StopService(new DeliveryGate(), source, f.Processes, new NoBridge(), injector, new Control(f),
+            new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound, DraftsFolder = drafts }) { AgentLaunched = id => id == Id };
+        var result = await stopper.StopAuditedAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D") }, (_, _) => true, personConfirmation: true);
+        Assert.Equal((StopOutcome.Ended, 0), (result.Outcome, injector.Writes));
+        var kept = Directory.Exists(drafts) ? Directory.GetFiles(drafts) : [];
+        if (composer == "draft") { Assert.Equal("person's draft", File.ReadAllText(Assert.Single(kept))); Assert.EndsWith($"-{Id}.txt", kept[0]); }
+        else { Assert.Empty(kept); }
+    }
+
+    // Self-review (Dec 15): only the main box over its footer is a draft; a box-shaped block with anything drawn below it may be the agent's output.
+    [Fact]
+    public void Only_the_main_input_box_is_kept_as_a_draft()
+    {
+        Assert.Equal(("person's draft", false), SubmitGuard.Draft(AgentKind.Copilot, StalledInjector.Draft));
+        Assert.Null(SubmitGuard.Draft(AgentKind.Copilot, [.. StalledInjector.Draft, "Allow this tool? (y/n)"]));
+        Assert.Null(SubmitGuard.Draft(AgentKind.Copilot, StalledInjector.Empty));
+    }
+
+    // Quality P2 (Dec 15): keeping a draft never stops the end, whatever it throws (here a folder name the file system refuses outright).
+    [Fact]
+    public async Task A_draft_that_cannot_be_kept_still_ends_the_session()
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, Pid);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4));
+        f.Processes.Run(AgentKind.Copilot, Pid, startedAt: Started);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var injector = new StalledInjector { Keys = true, Screen = StalledInjector.Draft };
+        var control = new Control(f);
+        var stopper = new StopService(new DeliveryGate(), source, f.Processes, new NoBridge(), injector, control,
+            new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound, DraftsFolder = "bad\0folder" }) { AgentLaunched = id => id == Id };
+        var result = await stopper.StopAuditedAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D") }, (_, _) => true, personConfirmation: true);
+        Assert.Equal((StopOutcome.Ended, 0, 1), (result.Outcome, injector.Writes, control.Terminations));
+    }
+
+    [Fact]
+    public void Ended_drafts_keep_only_the_newest_and_mark_a_cut_off_one()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ended-drafts-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var at = DateTimeOffset.Parse("2026-12-15T12:00:00Z");
+            for (var i = 0; i < EndedDrafts.Kept + 2; i++) { EndedDrafts.Save(folder, "s" + i, "text", partial: false, at.AddSeconds(i)); }
+            var last = EndedDrafts.Save(folder, "../evil", "cut", partial: true, at.AddHours(1));
+            Assert.Equal(EndedDrafts.Kept, Directory.GetFiles(folder).Length);
+            Assert.Equal(folder, Path.GetDirectoryName(last));
+            Assert.Equal(EndedDrafts.PartialNote + "\ncut", File.ReadAllText(last));
+            Assert.DoesNotContain(Directory.GetFiles(folder), file => file.EndsWith("-s0.txt") || file.EndsWith("-s1.txt") || file.EndsWith("-s2.txt"));
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
 
     // r-s staging: an inbox-owned session's stop never reads its screen or types /exit; its keeper ends it, and the held process is still

@@ -19,6 +19,35 @@ public sealed class ClaudeQueueTests : IDisposable
     static string QueuedTaken(string request) => Line(new { type = "user", promptSource = "queued", message = new { role = "user", content = Frame(request) } });
     static string Enqueue(string request) => Line(new { type = "queue-operation", operation = "enqueue", content = Frame(request) });
     static string IdlePrompt(string request) => Line(new { type = "user", message = new { role = "user", content = Frame(request) } });
+    // #6061: 2.1.317 writes a prompt taken from the queue while it works as a queued_command attachment and no user entry (ClaudeParser.QueuedPrompt).
+    static string TakenMidTurn(string request, string mode = "prompt", string origin = "human", bool sidechain = false) => Line(new
+    {
+        type = "attachment", isSidechain = sidechain,
+        attachment = new { type = "queued_command", commandMode = mode, origin = new { kind = origin }, prompt = Frame(request) },
+    });
+
+    [Fact]
+    public void A_prompt_taken_mid_turn_as_a_queued_command_attachment_is_taken_and_frees_the_slot()
+    {
+        Append(TakenMidTurn(Req));
+        Assert.True(ClaudeQueue.Taken(path, 0, Req));
+        File.Delete(path);
+        Append(EnqueueAt(Req, "2026-11-23T10:05:00.000Z"), TakenMidTurn(Req));
+        Assert.False(ClaudeQueue.Unconsumed(path, Since));
+    }
+
+    [Theory]
+    [InlineData("task-notification", "human", false)]
+    [InlineData("prompt", "task-notification", false)]
+    [InlineData("prompt", "human", true)]
+    public void A_notice_attachment_or_a_delegates_is_not_a_prompt_taken_and_holds_the_slot(string mode, string origin, bool sidechain)
+    {
+        Append(TakenMidTurn(Req, mode, origin, sidechain));
+        Assert.False(ClaudeQueue.Taken(path, 0, Req));
+        File.Delete(path);
+        Append(EnqueueAt(Req, "2026-11-23T10:05:00.000Z"), TakenMidTurn(Req, mode, origin, sidechain));
+        Assert.True(ClaudeQueue.Unconsumed(path, Since));
+    }
 
     [Fact]
     public void A_queued_user_entry_or_a_plain_user_entry_with_the_request_id_is_a_prompt_taken()

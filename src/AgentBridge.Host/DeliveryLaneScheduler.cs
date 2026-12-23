@@ -7,9 +7,10 @@ namespace AgentBridge.Host;
 internal enum DeliveryClass { Owner, System, Agent }
 internal enum LaneResult { Waiting, HandedOff, Unconfirmed }
 // Why the lane is telling anyone: a closed set, so a consumer never reads the reason text to decide (S5).
-internal enum DeliveryNoticeCause { Unknown, Overflow, LaneFull, DemotedForOwner, Unconfirmed, RevokedAuthority, TargetEnded, TooLargeToVerify, Expired, Superseded }
+internal enum DeliveryNoticeCause { Unknown, Overflow, LaneFull, DemotedForOwner, Unconfirmed, RevokedAuthority, TargetEnded, TooLargeToVerify, Expired, Superseded, Reoffered, RecoveryPending }
 
-internal sealed record LaneNotice(string Target, DeliveryHeader Item, string Reason, DeliveryNoticeCause Cause = DeliveryNoticeCause.Unknown) { public string From => "system"; }
+// Again: the fresh request id a Reoffered item went out under (an id, never message text).
+internal sealed record LaneNotice(string Target, DeliveryHeader Item, string Reason, DeliveryNoticeCause Cause = DeliveryNoticeCause.Unknown) { public string From => "system"; public Guid? Again { get; init; } }
 
 // Host-only scheduler; the dispatch adapter lets ReplyService own its claim and typing slot.
 internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, DeliveryGate gate,
@@ -81,6 +82,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
 
     public async Task<LaneResult> DeliverNextAsync(string session, CancellationToken cancellation = default)
     {
+        if (Flag is not null) { SendFlags(); }
         if (Dispatch is not null) { return await DispatchNextAsync(session, cancellation); }
         using var admission = gate.TryEnterDelivery();
         var claim = Guid.NewGuid();

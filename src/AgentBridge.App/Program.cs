@@ -48,7 +48,7 @@ public static class Program
         // of 49 killed at its 15 s limit). The restarted app starts the host, once (App.StartHostAsync).
         Lifecycle.SlotLocated(VelopackApp.Build())
             .SetAutoApplyOnStartup(false)
-            .OnAfterInstallFastCallback(_ => Lifecycle.RegisterHostPath())
+            .OnAfterInstallFastCallback(_ => Lifecycle.AfterInstall())
             .OnAfterUpdateFastCallback(_ => Lifecycle.RegisterHostPath())
             .OnBeforeUpdateFastCallback(_ => Lifecycle.BeforeUpdate())
             .OnBeforeUninstallFastCallback(_ => Lifecycle.BeforeUninstall())
@@ -98,6 +98,18 @@ public static class Program
             new App(options, single, installed);
         });
         ToastActivator.Stop();
+        // Slots off, an app that did not confirm the handover, one from before #8955 (#8945 d): the lock let go first, then it starts.
+        if (App.RestartWith is { } restart)
+        {
+            single.Dispose();
+            try
+            {
+                var start = new System.Diagnostics.ProcessStartInfo(restart) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(restart)! };
+                foreach (var a in SettingsViewModel.SlotsOffRestartArguments(options.Profile, options.Background)) { start.ArgumentList.Add(a); }
+                System.Diagnostics.Process.Start(start)?.Dispose();
+            }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException or InvalidOperationException) { AppLog.Write($"slots off: {restart} did not start: {e.Message}"); }
+        }
         // Said in the self-test's log: on CI, a run whose result showed no failure once ended with
         // exit code 1, and this tells the app's own code from what happened after it.
         if (options.SelfTest is not null) { AppLog.Write($"self-test: the app ends with exit code {App.ExitCode}"); }
@@ -143,29 +155,44 @@ sealed class SingleInstance : IDisposable
 {
     readonly Mutex mutex;
     public EventWaitHandle Show { get; }
+    public string Name { get; }
+    // The lock itself, for a take-over to wait on (#8404).
+    public Mutex Main => mutex;
 
-    SingleInstance(Mutex mutex, EventWaitHandle show)
+    SingleInstance(Mutex mutex, EventWaitHandle show, string name)
     {
         this.mutex = mutex;
         Show = show;
+        Name = name;
     }
 
     public static SingleInstance? TryClaim(AppOptions options)
     {
         // The self-test runs beside anything, and claims nothing.
         var name = options.SelfTest is not null ? $"AgentBridgeApp.selftest.{Environment.ProcessId}" : options.Demo ? "AgentBridgeApp.demo" : $"AgentBridgeApp.{options.Profile}";
-        var mutex = new Mutex(true, $@"Local\{name}", out var mine);
+        // A take-over (#8404) starts beside the window it replaces and takes the lock once that one lets go (App.TakeOver).
+        var mutex = new Mutex(!options.TakeOver, $@"Local\{name}", out var mine);
+        if (!mine && options.Handover && !options.TakeOver && options.SelfTest is null) { AppHandover.Confirm(options.Profile); mine = AppHandover.Claim(mutex, AppHandover.Wait); }
         var show = new EventWaitHandle(false, EventResetMode.AutoReset, $@"Local\{name}.show");
-        if (mine) { return new SingleInstance(mutex, show); }
+        if (mine || options.TakeOver) { return new SingleInstance(mutex, show, name); }
         if (!options.Background && !options.ToastActivated) { show.Set(); }
         show.Dispose();
         mutex.Dispose();
         return null;
     }
 
-    public void Dispose()
+    // On the thread that took it; again, or never taken, it does nothing.
+    public void ReleaseMain()
     {
         try { mutex.ReleaseMutex(); } catch (ApplicationException) { }
+    }
+
+    bool disposed;
+    public void Dispose()
+    {
+        if (disposed) { return; }
+        disposed = true;
+        ReleaseMain();
         mutex.Dispose();
         Show.Dispose();
     }
@@ -193,6 +220,16 @@ static class Lifecycle
         SetHostPath(true);
     }
 
+    // Setup over an existing install (#8416) replaced the whole root, the root alias D3c routed the logon tasks through
+    // included: each enabled logon task of this install is registered again onto what is there now.
+    public static void AfterInstall()
+    {
+        if (Refused("install")) { return; }
+        SetHostPath(true);
+        try { AppLog.Write($"install: {Manager().RegisterSignInForThisInstall()} logon task(s) registered again"); }
+        catch (Exception e) { AppLog.Write($"install: logon tasks not registered again: {e.Message}"); }
+    }
+
     static void SetHostPath(bool installed)
     {
         try
@@ -201,7 +238,7 @@ static class Lifecycle
             {
                 throw new InvalidOperationException("The installation root is unavailable.");
             }
-            InstalledHostPath.SetForUser(Path.Combine(root, "current"), installed, VelopackLocator.Current.IsPortable);
+            InstalledHostPath.SetForUser(root, installed, VelopackLocator.Current.IsPortable, AppLog.Write);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException
             or ArgumentException or System.Security.SecurityException or System.ComponentModel.Win32Exception
@@ -246,7 +283,8 @@ static class Lifecycle
     }
 
     // Everything the app put outside its folder: owned hooks, the host stopped, its logon task,
-    // the app's Run entry, toast registration and the host's logon marker (#780). The host's profile
+    // the app's Run entry, toast registration, the host's logon marker (#780) and, after the hooks are
+    // gone, the profile's shim and update copies (#8716). The host's profile
     // (key, account, config) stays, like any app's data, so reinstalling picks up where it was;
     // docs/app-windows.md.
     public static void BeforeUninstall()
@@ -266,13 +304,21 @@ static class Lifecycle
         if (stopped)
         {
             using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            try { AppLog.Write($"uninstall: {manager.RemoveOwnedHooksAsync(new CommandRunner(), cleanup.Token).GetAwaiter().GetResult()}"); }
+            try
+            {
+                AppLog.Write($"uninstall: {manager.RemoveOwnedHooksAsync(new CommandRunner(), cleanup.Token).GetAwaiter().GetResult()}");
+                // #8716: nothing registered points at the profile's shim and update copies any more.
+                if (VelopackLocator.IsCurrentSet && VelopackLocator.Current.RootAppDir is { Length: > 0 } root)
+                {
+                    UninstallLeftovers.Remove(manager.Layout.ProfileFolder, root, line => AppLog.Write($"uninstall: {line}"));
+                }
+            }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or TimeoutException or OperationCanceledException)
             {
                 AppLog.Write($"uninstall: hooks were not fully disconnected: {e.Message}");
             }
         }
-        try { manager.SetStartAtSignIn(false); } catch (Exception e) { AppLog.Write($"uninstall: the logon task stays: {e.Message}"); }
+        try { AppLog.Write($"uninstall: {manager.RemoveSignInForThisInstall()} logon task(s) of this install removed"); } catch (Exception e) { AppLog.Write($"uninstall: the logon tasks stay: {e.Message}"); }
         try { new RunKey(Paths.Exe).Set(false); } catch (Exception e) { AppLog.Write($"uninstall: the Run entry stays: {e.Message}"); }
         try { ToastActivator.Unregister(); } catch (Exception e) { AppLog.Write($"uninstall: the toast registration stays: {e.Message}"); }
         try { AgentBridge.Host.Core.Restore.VolatileLogonMarker.RemoveAll(); } catch (Exception e) { AppLog.Write($"uninstall: the host's logon marker stays: {e.Message}"); }

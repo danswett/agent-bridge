@@ -14,6 +14,8 @@ public sealed class LoadService
     readonly TimeProvider clock;
     readonly ConcurrentDictionary<IProtocolChannel, Subscription> subscriptions = new();
     public int Subscribers => subscriptions.Values.Count(s => s.Active);
+    // Which sessions this host would pause (session.pause): marked pausable on the record.
+    public Func<string, bool>? Pausable { get; set; }
 
     public LoadService(ISessionSource source, Func<ProcessLoadReport?> current, Func<bool> enabled, Action<string>? log = null, TimeProvider? time = null)
     {
@@ -25,6 +27,8 @@ public sealed class LoadService
     AgentBridge.Protocol.MachineLoad Current()
     {
         var record = MachineLoadMapper.Map(current(), clock.GetUtcNow(), TimeSpan.FromSeconds(15));
+        if (Pausable is { } pausable)
+        { record = record with { Sessions = [.. record.Sessions.Select(s => pausable(s.Session) ? s with { Pausable = true } : s)] }; }
         // The record's 64 KiB budget must also leave room for the Noise response/event envelope.
         while (ProtocolJson.ByteCount(new { re = long.MaxValue, ok = true, result = record }) > SecureChannel.MaxMessageBytes
             || ProtocolJson.ByteCount(new { ev = "load.update", seq = long.MaxValue, data = record }) > SecureChannel.MaxMessageBytes)
