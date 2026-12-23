@@ -377,7 +377,7 @@ public sealed class AttachmentStoreTests : IDisposable
     [Fact]
     public void Text_that_starts_like_a_gif_is_not_a_pastable_image()
     {
-        Assert.False(AttachmentFiles.IsPastableImage("GIF89a is a format; this message starts with \u00e9"u8[..^1]));
+        Assert.False(AttachmentFiles.IsPastableImage("GIF89a is a format; this message starts with \u00e9"u8));
         Assert.True(AttachmentFiles.IsPastableImage([.. "GIF89a"u8, 1, 0, 1, 0, 0x80]));
     }
 
@@ -488,6 +488,25 @@ public sealed class AttachmentStoreTests : IDisposable
         await FetchedAsync(s, start);
         var (claim, _) = s.Claim(Phone, Refs(start));
         Assert.EndsWith("-message.md", Assert.Single(s.Stage(claim!)));
+    }
+
+    // Review on #9590: a fetched file is text only if all of it is, not just its first 64 bytes.
+    [Fact]
+    public async Task A_fetched_file_with_a_text_head_and_a_binary_tail_is_named_by_its_format_and_a_gif_like_it_is_still_an_image()
+    {
+        var blobs = new FakeBlobs();
+        using var s = WithBlobs(blobs);
+        byte[] pdf = [.. "%PDF-1.7\n"u8, .. System.Text.Encoding.UTF8.GetBytes(new string('x', 100)), 0, 0xFF, 0xFE, .. new byte[5000]];
+        var report = FromBlob(pdf, blobs, "report.txt");
+        await FetchedAsync(s, report);
+        var (claim, _) = s.Claim(Phone, Refs(report));
+        Assert.EndsWith("-report.pdf", Assert.Single(s.Stage(claim!)));
+
+        byte[] gif = [.. "GIF89a  "u8, .. System.Text.Encoding.UTF8.GetBytes(new string('x', 100)), 0, 0x3B, .. new byte[5000]];
+        var image = FromBlob(gif, blobs, "photo.gif");
+        await FetchedAsync(s, image);
+        var (images, _) = s.Claim(Phone, Refs(image));
+        Assert.True(AttachmentStore.AllPastableImages(images!));
     }
 
     [Fact]

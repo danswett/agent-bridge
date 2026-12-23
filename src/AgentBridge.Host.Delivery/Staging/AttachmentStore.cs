@@ -434,7 +434,8 @@ public sealed partial class AttachmentStore : IDisposable
         var names = new List<string>();
         foreach (var h in claim.Items)
         {
-            var (name, problem) = AttachmentFiles.Name(h.Start.Name, h.File is null ? h.Bytes : Head(h.File), head: h.File is not null);
+            var file = h.File;
+            var (name, problem) = file is null ? AttachmentFiles.Name(h.Start.Name, h.Bytes) : AttachmentFiles.Name(h.Start.Name, Head(file), () => AttachmentFiles.IsTextFile(file));
             if (problem is not null) { throw new InvalidDataException(problem); }
             names.Add(name);
         }
@@ -474,7 +475,7 @@ public sealed partial class AttachmentStore : IDisposable
     // Whether every file of a claim is an image Codex attaches when its path is pasted; a file
     // too large for memory is told by its start on disk.
     public static bool AllPastableImages(Claim claim) =>
-        claim.Items.All(h => AttachmentFiles.IsPastableImage(h.File is null ? h.Bytes : Head(h.File)));
+        claim.Items.All(h => h.File is not { } file ? AttachmentFiles.IsPastableImage(h.Bytes) : AttachmentFiles.IsPastableImage(Head(file), () => AttachmentFiles.IsTextFile(file)));
 
     // The reply was typed: the attachments are the agent's now, and leave memory and incoming/.
     // Their staged copies stay until the sweep.
@@ -639,7 +640,9 @@ public static partial class AttachmentFiles
 
     // An image Codex takes in when its path is pasted into its input: it attaches only images,
     // and a path to anything else stays as text in the prompt.
-    public static bool IsPastableImage(ReadOnlySpan<byte> b) => Detect(b) is { } f && (f == Png || f == Jpeg || f == Gif || f == Webp) && !IsText(b, head: true);
+    // `text` tells whether the whole file is text, for a file whose bytes here are only its head.
+    public static bool IsPastableImage(ReadOnlySpan<byte> b, Func<bool>? text = null) =>
+        Detect(b) is { } f && (f == Png || f == Jpeg || f == Gif || f == Webp) && !(text is null ? IsText(b) : text());
 
     public static Format? Detect(ReadOnlySpan<byte> b)
     {
@@ -658,7 +661,7 @@ public static partial class AttachmentFiles
     }
 
     // The staged file's name (without the random prefix), or why the file cannot be handed over.
-    public static (string Name, string? Problem) Name(string given, ReadOnlySpan<byte> bytes, bool head = false)
+    public static (string Name, string? Problem) Name(string given, ReadOnlySpan<byte> bytes, Func<bool>? text = null)
     {
         var leaf = LastSegment().Replace(given, "");
         var extension = Path.GetExtension(leaf);
@@ -677,20 +680,42 @@ public static partial class AttachmentFiles
             }
         }
         // A text file whose words happen to start like a format's magic (a long message opening "GIF89a") stays text.
-        else if (!format.Extensions.Contains(extension) && !(extension is ".md" or ".txt" or ".log" && IsText(bytes, head)))
+        else if (!format.Extensions.Contains(extension) && !(extension is ".md" or ".txt" or ".log" && (text is null ? IsText(bytes) : text())))
         {
             extension = format.Extensions[0];
         }
         return (stem + extension, null);
     }
 
-    // Strict UTF-8 with no control character but tab and line breaks; a file's head may end inside a character.
-    static bool IsText(ReadOnlySpan<byte> bytes, bool head = false)
+    // Strict UTF-8 with no control character but tab and line breaks.
+    static bool IsText(ReadOnlySpan<byte> bytes)
     {
         var chars = new char[bytes.Length];
-        var status = System.Text.Unicode.Utf8.ToUtf16(bytes, chars, out _, out var written, replaceInvalidSequences: false, isFinalBlock: !head);
-        if (status != System.Buffers.OperationStatus.Done && !(head && status == System.Buffers.OperationStatus.NeedMoreData)) { return false; }
-        foreach (var c in chars.AsSpan(0, written)) { if (char.IsControl(c) && c is not ('\t' or '\r' or '\n')) { return false; } }
+        var status = System.Text.Unicode.Utf8.ToUtf16(bytes, chars, out _, out var written, replaceInvalidSequences: false);
+        return status == System.Buffers.OperationStatus.Done && Plain(chars.AsSpan(0, written));
+    }
+
+    // IsText over a whole file on disk, read in chunks (a file too large for memory).
+    public static bool IsTextFile(string path)
+    {
+        var decoder = new System.Text.UTF8Encoding(false, throwOnInvalidBytes: true).GetDecoder();
+        var bytes = new byte[64 * 1024];
+        var chars = new char[bytes.Length + 1];
+        using var s = File.OpenRead(path);
+        try
+        {
+            for (int n; (n = s.Read(bytes)) > 0;)
+            {
+                if (!Plain(chars.AsSpan(0, decoder.GetChars(bytes, 0, n, chars, 0, flush: false)))) { return false; }
+            }
+            return Plain(chars.AsSpan(0, decoder.GetChars(bytes, 0, 0, chars, 0, flush: true)));
+        }
+        catch (System.Text.DecoderFallbackException) { return false; }
+    }
+
+    static bool Plain(ReadOnlySpan<char> chars)
+    {
+        foreach (var c in chars) { if (char.IsControl(c) && c is not ('\t' or '\r' or '\n')) { return false; } }
         return true;
     }
 
