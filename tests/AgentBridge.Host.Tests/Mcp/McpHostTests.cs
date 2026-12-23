@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using AgentBridge.Host.Mcp;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -137,6 +138,32 @@ public sealed class McpHostTests : IDisposable
         Assert.Equal("""{"session":"s","reader":"inbox-reader v1","verbs":["read"]}""", registered);
         Assert.True(host.IsOpen);
         Assert.Equal("agent:m/s", host.Principal);
+    }
+
+    // #7699: a host that signals is registered with once per connection; reads and time do not register again, its signal does.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Against_a_host_that_signals_it_registers_once_and_again_only_when_the_host_asks()
+    {
+        var registers = 0;
+        IProtocolChannel? pipe = null;
+        await using var server = LocalServer.Start(LocalEndpoint.For(root), (ch, op, _) => Task.FromResult<object?>(op switch
+        {
+            "hello" => HelloAnswer("sessions.read", InboxReadOps.SignalCapability),
+            "agent.hello" => new { principal = "agent:m/s", scope = "read" },
+            "inbox.register" => Registered(ch),
+            "inbox.read" => new { page = "p" },
+            _ => throw new InvalidOperationException("refused: not here"),
+        }));
+        object Registered(IProtocolChannel ch) { pipe = ch; Interlocked.Increment(ref registers); return new { registered = true }; }
+        var time = new FakeTimeProvider();
+        await using var host = await McpHost.OpenAsync(server.Endpoint, "test-credential", TimeSpan.FromSeconds(5), time: time);
+        time.Advance(TimeSpan.FromMinutes(10));
+        await host.CallAsync(InboxReadOps.Read);
+        await Task.Delay(100);
+        Assert.Equal(1, registers);
+        await pipe!.SendEventAsync(InboxReadOps.Register);
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref registers) == 2, TimeSpan.FromSeconds(5)));
     }
 
     [Theory]

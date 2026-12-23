@@ -112,6 +112,8 @@ public sealed class LaunchTests : IAsyncLifetime
         // The card arrives after the outcome, and is opened then.
         await host.SendAsync(Events.SessionUpsert, Make.Session("new-1", updated: Make.T0.AddMinutes(10)));
         await Wait.UntilAsync(() => opened.Contains("new-1"), "the new session's card to open");
+        // With keyboard focus, so the reply box takes it (ui.md 6.15 started, A4; #7719).
+        Assert.True(TestUi.Read(() => main.Selected is { Id: "new-1", WantsFocus: true }));
     }
 
     // The Headless tick shows only while the host offers it, for a new Copilot session in a plain workspace: a new worktree hides it and is
@@ -138,17 +140,17 @@ public sealed class LaunchTests : IAsyncLifetime
         launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
         ui.Post(() => { launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll); launch.Effort = Pick(launch.Efforts, "high"); });
         Assert.Contains(nameof(launch.ShowHeadless), changed);
-        // Ticked, the effort is hidden and not sent (the headless runtime applies only the model); unticked, it is back as picked.
-        Assert.False(launch.ShowEffort);
-        Assert.Null(launch.Settings().Effort);
+        // Ticked, the effort stays shown and is sent: a headless start applies it as a console one does (#8288, #8424).
+        Assert.True(launch.ShowEffort);
+        Assert.Equal("high", launch.Settings().Effort);
         ui.Post(() => launch.Headless = false);
         Assert.True(launch.ShowEffort);
         Assert.Equal("high", launch.Settings().Effort);
-        Assert.Contains(nameof(launch.ShowEffort), changed);
         ui.Post(() => { launch.Headless = true; launch.Prompt = "go"; launch.Launch(); });
         await Wait.UntilAsync(() => launch.State == "started", "started");
         var sent = Assert.Single(Sent());
         Assert.True(sent.GetProperty("headless").GetBoolean());
+        Assert.Equal("high", sent.GetProperty("effort").GetString());
         Assert.Equal("plain", sent.GetProperty("workspace").GetString());
         Assert.True(launch.Headless);
         ui.Post(() => launch.Resume = Pick(launch.Resumes, "old-1"));
@@ -318,8 +320,8 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.False(Sent().Last().TryGetProperty("coordinatorRole", out _));
     }
 
-    // The Fleet name box: a typed name goes with a new session, trimmed, and clears once it started; blank sends nothing; one the host
-    // would refuse is not sent.
+    // The Fleet name box: a typed name goes with a new session and clears once it started; blank sends nothing; one the host would refuse,
+    // a space at either end among them (ui.md 6.15 rule 5), is said under the box and not sent.
     [Fact]
     public async Task A_typed_fleet_name_is_sent_with_a_new_session_and_blank_or_invalid_is_not()
     {
@@ -327,14 +329,81 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Contains("fleet name", TestUi.Read(() => launch.Problem));
         Assert.Empty(Sent());
         ui.Post(() => { launch.FleetName = " SG Headless 1 "; launch.Launch(); });
+        Assert.Equal("a fleet name has no space at either end.", TestUi.Read(() => launch.FleetNameError));
+        Assert.Contains("no space at either end", TestUi.Read(() => launch.Problem));
+        Assert.Empty(Sent());
+        ui.Post(() => { launch.FleetName = "SG Headless 1"; launch.Launch(); });
         await Wait.UntilAsync(() => launch.State == "started", "started");
         Assert.Equal("SG Headless 1", Assert.Single(Sent()).GetProperty("fleetName").GetString());
-        await Wait.UntilAsync(() => launch.FleetName == "", "the name cleared, so a second launch is not refused as a duplicate");
-        ui.Post(() => { launch.Prompt = "again"; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.FleetName == "Copilot bridge", "the name sent replaced by a fresh suggestion, so a second launch is not refused as a duplicate");
+        ui.Post(() => { launch.FleetName = ""; launch.Prompt = "again"; launch.Launch(); });
         await Wait.UntilAsync(() => Sent().Count() == 2, "second launch");
         Assert.False(Sent().Last().TryGetProperty("fleetName", out _));
         ui.Post(() => launch.Resume = Pick(launch.Resumes, "old-1"));
         Assert.False(TestUi.Read(() => launch.ShowFleetName));
+    }
+
+    // ui.md 6.15 rule 5 (#7713): this machine's roster, as the Fleet page last read it (no read of its own). Online rows are live; a row
+    // from a machine gone offline is a stale copy, never a live session.
+    async Task RosterLists(params (string Name, bool Online)[] rows)
+    {
+        var sessions = rows.Select((r, i) => new { machine = "m1", node = $"agent_bridge_{i + 1:x16}", state = "idle", name = r.Name, since = "2026-12-15T21:00:00Z", machineOnline = r.Online }).ToArray();
+        host.On("fleet.list", _ => new { machines = new object[] { new { machine = "m1", state = "online", machineName = "Studio", complete = true } }, sessions });
+        await main.ReadRosterAsync();
+    }
+
+    [Fact]
+    public async Task The_fleet_name_is_suggested_from_the_agent_and_workspace_past_a_live_roster_name()
+    {
+        Assert.Equal("Copilot bridge", TestUi.Read(() => launch.FleetName));
+        Assert.False(TestUi.Read(() => launch.HasDraft)); // a suggestion is not a draft
+        await RosterLists(("Copilot bridge", true), ("copilot bridge 2", true), ("Copilot bridge 2", false));
+
+        // The roster arriving keeps the box as it is, and says the name is taken, under the box; Launch sends nothing.
+        Assert.Equal("Copilot bridge", TestUi.Read(() => launch.FleetName));
+        await Wait.UntilAsync(() => launch.FleetNameError.Contains("already named Copilot bridge"), "the duplicate said under the box");
+        ui.Post(() => { launch.Prompt = "go"; launch.Launch(); });
+        Assert.Contains("already named", TestUi.Read(() => launch.Problem));
+        Assert.Empty(Sent());
+
+        // Another agent and back: a fresh suggestion past the live name. Names match as the host's do (ordinal), and a stale copy is no session.
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "codex"); launch.Agent = Pick(launch.Agents, "copilot"); });
+        Assert.Equal("Copilot bridge 2", TestUi.Read(() => launch.FleetName));
+        Assert.Equal("", TestUi.Read(() => launch.FleetNameError));
+        ui.Post(launch.Launch);
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.Equal("Copilot bridge 2", Assert.Single(Sent()).GetProperty("fleetName").GetString());
+        // The name sent is that session's before the roster lists it: the next suggestion goes past it.
+        await Wait.UntilAsync(() => launch.FleetName == "Copilot bridge 3", "a fresh suggestion past the name just taken");
+    }
+
+    [Fact]
+    public async Task An_edited_or_cleared_fleet_name_survives_redraws_and_blank_sends_none()
+    {
+        ui.Post(() => launch.FleetName = "SG Mine");
+        await RosterLists(("Copilot bridge", true));
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "codex"); launch.Agent = Pick(launch.Agents, "copilot"); });
+        Assert.Equal("SG Mine", TestUi.Read(() => launch.FleetName));
+        Assert.True(TestUi.Read(() => launch.HasDraft));
+
+        ui.Post(() => launch.FleetName = "");
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "codex"); launch.Agent = Pick(launch.Agents, "copilot"); });
+        Assert.Equal("", TestUi.Read(() => launch.FleetName));
+        ui.Post(() => { launch.Prompt = "go"; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.False(Assert.Single(Sent()).TryGetProperty("fleetName", out _));
+        // The launch took the clear, as it takes a name: the box, still blank, is suggested again.
+        await Wait.UntilAsync(() => launch.FleetName == "Copilot bridge 2", "a fresh suggestion after the blank launch");
+        Assert.False(TestUi.Read(() => launch.HasDraft));
+
+        // Typed after the launch went, before it started: that stays.
+        held = async _ => { await Task.Delay(200); return outcome(default); };
+        ui.Post(() => { launch.FleetName = ""; launch.Prompt = "again"; launch.Launch(); });
+        ui.Post(() => launch.FleetName = "SG Later");
+        await Wait.UntilAsync(() => Sent().Length == 2 && launch.State == "started", "second started");
+        Assert.Equal("SG Later", TestUi.Read(() => launch.FleetName));
     }
 
     // ui.md 6.15 rule 1 (#7719): More options is closed the first time; while closed, what in it differs from the machine's defaults
@@ -673,6 +742,54 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(() => { launch.Resume = Pick(launch.Resumes, ""); launch.Launch(); });
         await Wait.UntilAsync(() => launch.State == "started", "started");
         Assert.Equal("Carry on with the flaky test", Sent()[1].GetProperty("prompt").GetString());
+    }
+
+    // #8484 review: Reload choices can drop the session while its resume is still on its way. The pick is held from the press, not
+    // only from the refusal, so the refusal arriving after it still leaves Resume unpicked.
+    [Fact]
+    public async Task A_resume_whose_session_leaves_a_list_reloaded_before_its_refusal_waits_for_a_pick()
+    {
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > 0 && launch.CanReload, "first choices");
+        var gate = new TaskCompletionSource();
+        held = async _ =>
+        {
+            await FakeHost.Until(gate.Task);
+            return new LaunchResult(LaunchOutcome.Refused, "This session is still running headless. Open it instead.") { Code = "unsupported:console-retired", Session = "headless-1" };
+        };
+        ui.Post(() => { launch.Prompt = "Carry on with the flaky test"; launch.Resume = Pick(launch.Resumes, "old-1"); launch.Launch(); });
+        await Wait.UntilAsync(() => Sent().Length == 1, "sent");
+        options = options with { Resumable = [] };
+        await launch.RefreshAsync();
+        Assert.Null(launch.Resume);
+
+        gate.SetResult();
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        ui.Post(launch.Launch);
+        await Wait.UntilAsync(() => launch.Problem.Length > 0, "not launched");
+        Assert.Equal("Not launched: the session picked to resume is no longer offered; pick New session or another session to resume.", launch.Problem);
+        Assert.Single(Sent());
+    }
+
+    // A resume that started has left the list for that reason: the next launch is New session again, not held.
+    [Fact]
+    public async Task A_resume_that_started_after_its_session_left_a_reloaded_list_does_not_hold_the_next_launch()
+    {
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > 0 && launch.CanReload, "first choices");
+        var gate = new TaskCompletionSource();
+        held = async _ => { await FakeHost.Until(gate.Task); return new LaunchResult(LaunchOutcome.Started) { Session = "old-1" }; };
+        ui.Post(() => { launch.Resume = Pick(launch.Resumes, "old-1"); launch.Launch(); });
+        await Wait.UntilAsync(() => Sent().Length == 1, "sent");
+        options = options with { Resumable = [] };
+        await launch.RefreshAsync();
+
+        gate.SetResult();
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        await Wait.UntilAsync(() => launch.Resume?.Value == "", "New session");
+        held = null;
+        outcome = _ => new LaunchResult(LaunchOutcome.Started) { Session = "new-1" };
+        ui.Post(launch.Launch);
+        await Wait.UntilAsync(() => Sent().Length == 2, "launched");
+        Assert.Equal("", launch.Problem);
     }
 
     [Fact]
@@ -1121,6 +1238,7 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal(Tone.Ok, launch.StatusTone);
         Assert.Equal("", launch.Prompt);
         await Wait.UntilAsync(() => opened.Contains("new-1") && launch.Busy == "", "its card to open, and the busy to go");
+        Assert.True(TestUi.Read(() => main.Selected is { Id: "new-1", WantsFocus: true }));
         Assert.Single(Sent());
         Assert.True(launch.MayStartAgents);
         ui.Post(() => { launch.Prompt = "next"; launch.Launch(); });
@@ -1146,7 +1264,7 @@ public sealed class LaunchTests : IAsyncLifetime
 
         await Wait.UntilAsync(() => launch.State == "started", "started");
         Assert.Equal("", launch.Prompt);
-        Assert.Equal("", launch.FleetName);
+        Assert.Equal("Copilot bridge", launch.FleetName);
         // A card asked to open before it arrived opens as it arrives: once it is here, it would have.
         await Wait.UntilAsync(() => main.AllCards.Any(c => c.Id == "new-1"), "its card");
         Assert.Empty(opened);
@@ -1695,6 +1813,42 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.True(launch.CanLaunch);
         ui.Post(launch.Resend);
         Assert.Single(localHost.Sent(LaunchProtocol.Launch));
+    }
+
+    // ui.md 6.15 rule 5 (#7713): the roster's names are the account's it was read for. Another account's, read before the switch or
+    // answered after it, take no name in the box.
+    [Fact]
+    public async Task Fleet_names_from_another_accounts_roster_are_not_taken()
+    {
+        var release = new TaskCompletionSource();
+        var hold = false;
+        localHost.OnAsync("fleet.list", async _ =>
+        {
+            if (Volatile.Read(ref hold)) { await release.Task; }
+            return (object)new { machines = new object[] { new { machine = "m1", state = "online", machineName = "Test PC", complete = true } },
+                sessions = new[] { new { machine = "m1", node = "agent_bridge_0000000000000001", state = "idle", name = "Claude here", since = "2026-12-15T21:00:00Z", machineOnline = true } } };
+        });
+        await main.ReadRosterAsync();
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.ShowForm, "the form");
+        ui.Post(() => launch.FleetName = "Claude here");
+        Assert.Contains("already named Claude here", launch.FleetNameError);
+
+        var before = fleet.Account;
+        link.Switch();
+        await Wait.UntilAsync(() => fleet.Account != before, "the switch noticed");
+        Assert.Equal("", launch.FleetNameError);
+
+        // A read asked before another switch and answered after it is the last account's too.
+        Volatile.Write(ref hold, true);
+        var reading = main.ReadRosterAsync();
+        before = fleet.Account;
+        link.Switch();
+        await Wait.UntilAsync(() => fleet.Account != before, "the second switch noticed");
+        Volatile.Write(ref hold, false);
+        release.SetResult();
+        await reading;
+        Assert.Equal("", launch.FleetNameError);
     }
 
     [Fact]
