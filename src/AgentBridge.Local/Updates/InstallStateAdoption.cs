@@ -20,16 +20,40 @@ public static partial class InstallStateFile
     public static InstallState? Adopt(string root, string? runningFolder = null) => Adopt(root, runningFolder, out _);
 
     // `why` says what was left out of the answer or why there is none; null when nothing is to be said.
-    public static InstallState? Adopt(string root, string? runningFolder, out string? why) => Adopt(root, runningFolder, out why, MostListed);
+    public static InstallState? Adopt(string root, string? runningFolder, out string? why) => Adopt(root, runningFolder, false, out why);
+
+    // Adoption never goes back a release. The pointer is moved only by a committed switch, so one a crash or an old
+    // writer left behind would otherwise put a machine that had already moved on back a release, on every profile, and
+    // lose the failed-proof counts. `runningServes` says the host seen in `runningFolder` has proved it is serving (it
+    // answers on its pipe): when that folder is verified and newer than the pointer's current, it is current and the
+    // pointer's is previous. Without that proof the pointer's current stays current, and the newest verified folder
+    // above it is pending, never dropped: nothing proves it ran, and the switch to it is a trial like any other.
+    public static InstallState? Adopt(string root, string? runningFolder, bool runningServes, out string? why) =>
+        Adopt(root, runningFolder, runningServes, out why, MostListed);
 
     // `listed`: how many names in slots\ are read (MostListed; a test asks for fewer).
-    internal static InstallState? Adopt(string root, string? runningFolder, out string? why, int listed)
+    internal static InstallState? Adopt(string root, string? runningFolder, out string? why, int listed) => Adopt(root, runningFolder, false, out why, listed);
+
+    internal static InstallState? Adopt(string root, string? runningFolder, bool runningServes, out string? why, int listed)
     {
         why = null;
         try
         {
             if (SlotsLinked(root)) { why = SlotsAreLinked; return null; }
-            if (Pointer(root) is { } pointed) { return pointed; }
+            if (Pointer(root) is { } pointed)
+            {
+                // A folder scan that fails costs the pending release, never what the pointer names.
+                List<VersionRef> verified;
+                try { verified = VerifiedFolders(root, runningFolder, listed, out why); }
+                catch (Exception e) when (Unreadable(e)) { why = $"the version folders cannot be read ({e.GetType().Name}); the pointer's answer is kept"; verified = []; }
+                var adopted = runningServes && runningFolder is not null
+                    && verified.FirstOrDefault(f => SameFolder(root, f.Folder, runningFolder)) is { } proven
+                    && VersionRef.Order(proven.Version, pointed.Current.Version) > 0
+                    ? pointed with { Current = proven, Previous = pointed.Current }
+                    : pointed;
+                var newer = verified.LastOrDefault(f => VersionRef.Order(f.Version, adopted.Current.Version) > 0);
+                return adopted with { Pending = newer };
+            }
             var folders = VerifiedFolders(root, runningFolder, listed, out why);
             if (folders.Count == 0) { return null; }
             var current = folders.FirstOrDefault(f => runningFolder is not null && SameFolder(root, f.Folder, runningFolder)) ?? folders[^1];
@@ -37,28 +61,45 @@ public static partial class InstallStateFile
             return new(current, folders.LastOrDefault(f => VersionRef.Order(f.Version, current.Version) < 0),
                 VersionRef.Order(newest.Version, current.Version) > 0 ? newest : null);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException
-            or InvalidOperationException or NotSupportedException or System.Security.SecurityException)
+        catch (Exception e) when (Unreadable(e))
         {
             why = $"the version folders cannot be read ({e.GetType().Name})";
             return null;
         }
     }
 
+    static bool Unreadable(Exception e) => e is IOException or UnauthorizedAccessException or JsonException or ArgumentException
+        or InvalidOperationException or NotSupportedException or System.Security.SecurityException;
+
     static bool SameFolder(string root, string folder, string other) => string.Equals(
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(root, folder))),
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(root, other))), StringComparison.OrdinalIgnoreCase);
 
-    // active-slot.json read as SlotLayout.ActiveEntry reads it: only the members needed, whatever else it holds.
-    static InstallState? Pointer(string root)
+    // What active-slot.json names now, for the planner to compare with the record; null when there is none that can be
+    // read, or one SlotPointer would refuse: a pointer is only as good as its writer's next read of it. Never throws.
+    public static InstallState? PointerNames(string root)
     {
-        if (Bytes(Path.Combine(root, PointerFileName), 16 * 1024, out _) is not { } bytes) { return null; }
+        try { return SlotsLinked(root) ? null : Pointer(root, usable: true); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
+        { return null; }
+    }
+
+    // active-slot.json read as SlotLayout.ActiveEntry reads it: only the members needed, whatever else it holds, and
+    // never a member twice. Adoption salvages what a damaged one still names; `usable` takes only what SlotPointer's
+    // LoadState also would (at most 8 KiB, a generation above 0, a previous that is none or a slot).
+    static InstallState? Pointer(string root, bool usable = false)
+    {
+        if (Bytes(Path.Combine(root, PointerFileName), usable ? 8192 : 16 * 1024, out _) is not { } bytes) { return null; }
         try
         {
-            using var document = JsonDocument.Parse(bytes, new() { MaxDepth = 8 });
+            using var document = JsonDocument.Parse(bytes, new() { AllowDuplicateProperties = false, MaxDepth = 8 });
             var json = document.RootElement;
             if (json.ValueKind != JsonValueKind.Object || Slot(json, "Current") is not { } current) { return null; }
-            return new(current, Slot(json, "Previous"), null, Number(json, "Generation") is > 0 and var generation ? generation : 0, []);
+            var previous = Slot(json, "Previous");
+            var generation = Number(json, "Generation") is > 0 and var g ? g : 0;
+            if (usable && (generation == 0 || previous is null && json.TryGetProperty("Previous", out var named) && named.ValueKind != JsonValueKind.Null))
+            { return null; }
+            return new(current, previous, null, generation, []);
         }
         // A damaged pointer is no pointer: the version folders are looked at next.
         catch (JsonException) { return null; }

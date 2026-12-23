@@ -49,10 +49,10 @@ public sealed class InstallStateAdoptionTests : IDisposable
     [Fact]
     public void With_no_record_what_the_old_pointer_names_is_adopted_with_its_generation()
     {
-        Folder(V3);   // a newer folder is not adopted over what the pointer says runs
+        Folder(V3);   // a newer folder is not adopted over what the pointer says runs, nor forgotten: it is pending
         Pointer(V2, V1, generation: 7);
         var adopted = InstallStateFile.Adopt(root);
-        Assert.Equal(new InstallState(V2, V1, null, 7, []), adopted);
+        Assert.Equal(new InstallState(V2, V1, V3, 7, []), adopted);
         Assert.Equal(7, Written(null, adopted!).Generation);
         Assert.True(System.IO.File.Exists(File("active-slot.json")));
     }
@@ -110,6 +110,57 @@ public sealed class InstallStateAdoptionTests : IDisposable
         Assert.Equal([Path.Combine(root, "current")], InstallStateFile.NamedFolders(root));
         Folder(V1);
         Assert.Equal([Full(V1)], InstallStateFile.NamedFolders(root));
+    }
+
+    [Fact]
+    public void Adoption_never_goes_back_a_release_from_a_pointer_left_behind()
+    {
+        Folder(V1);
+        Folder(V2);
+        Folder(V3);
+        Pointer(V2, V1, generation: 7);
+        // A host proved to be serving from a newer verified folder: that is current, and the pointer's is previous.
+        Assert.Equal(new InstallState(V3, V2, null, 7, []), InstallStateFile.Adopt(root, V3.Folder, runningServes: true, out _));
+        // Running is not serving, and an older folder is not newer: the pointer's current stays current, and the newer
+        // verified release is pending, never dropped, so a record rebuilt from this does not go back a release.
+        var pointed = new InstallState(V2, V1, null, 7, []);
+        Assert.Equal(pointed with { Pending = V3 }, InstallStateFile.Adopt(root, V3.Folder, runningServes: false, out _));
+        Assert.Equal(pointed with { Pending = V3 }, InstallStateFile.Adopt(root, V3.Folder));
+        Assert.Equal(pointed with { Pending = V3 }, InstallStateFile.Adopt(root, V1.Folder, runningServes: true, out _));
+        Assert.Equal([Full(V2), Full(V1), Full(V3)], InstallStateFile.NamedFolders(root));
+        // An unverified one is neither adopted nor pending: the pointer wins.
+        System.IO.File.Delete(Full(V3) + ".verified.json");
+        Assert.Equal(pointed, InstallStateFile.Adopt(root, V3.Folder, runningServes: true, out _));
+        Assert.Equal(pointed, InstallStateFile.PointerNames(root));
+        System.IO.File.WriteAllText(File("active-slot.json"), "[1, 2");
+        Assert.Null(InstallStateFile.PointerNames(root));
+    }
+
+    [Fact]
+    public void A_pointer_its_writer_would_refuse_is_salvaged_by_adoption_and_never_counts_as_aligned()
+    {
+        Folder(V1);
+        // No generation, or a previous that names no slot: adoption keeps what it names, the planner sees no pointer.
+        Pointer(V2, null, generation: 0);
+        Assert.Equal(new InstallState(V2, null, null, 0, []), InstallStateFile.Adopt(root));
+        Assert.Null(InstallStateFile.PointerNames(root));
+        var text = System.IO.File.ReadAllText(File("active-slot.json"));
+        System.IO.File.WriteAllText(File("active-slot.json"), text.Replace("\"Generation\":0", "\"Generation\":7").Replace("\"Previous\":null", "\"Previous\":{}"));
+        Assert.Equal(new InstallState(V2, null, null, 7, []), InstallStateFile.Adopt(root));
+        Assert.Null(InstallStateFile.PointerNames(root));
+        // A member twice is damage, as SlotLayout.ActiveEntry and SlotPointer read it: the folders are looked at instead.
+        System.IO.File.WriteAllText(File("active-slot.json"), text.Replace("\"Generation\":0", "\"Generation\":7,\"Generation\":8"));
+        Assert.Equal(new InstallState(V1), InstallStateFile.Adopt(root));
+        Assert.Null(InstallStateFile.PointerNames(root));
+    }
+
+    [Fact]
+    public void A_folder_scan_that_fails_keeps_what_the_pointer_names_and_says_so()
+    {
+        Folder(V1);
+        Pointer(V2, V1, generation: 7);
+        Assert.Equal(new InstallState(V2, V1, null, 7, []), InstallStateFile.Adopt(root, "slots/bad\0name", out var why));
+        Assert.Equal("the version folders cannot be read (ArgumentException); the pointer's answer is kept", why);
     }
 
     [Fact]
