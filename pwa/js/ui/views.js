@@ -1433,10 +1433,11 @@ function announceHealth(list, hosts, healths) {
   spokenHealth.set(list, words);
   const said = hosts.filter((d) => was?.has(d.id) && was.get(d.id) !== words.get(d.id))
     .map((d) => `${d.name || 'A machine'}: Health is ${words.get(d.id)}`).join('. ');
-  if (!said || !list.parentElement) { return; }
+  if (!list.parentElement) { return; }
+  // The region exists, empty, from the first draw so a later change lands in an already-live region.
   let region = list.parentElement.querySelector(':scope > .machine-health-announce');
   if (!region) { region = h('p', { class: 'sr-only machine-health-announce', 'aria-live': 'polite' }); list.after(region); }
-  region.textContent = said;
+  if (said) { region.textContent = said; }
 }
 
 function machineHealth(health) {

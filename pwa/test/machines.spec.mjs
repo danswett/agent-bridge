@@ -168,6 +168,9 @@ test.describe('Fleet running sessions', () => {
     await openDemo(page);
     await go(page, 'machines');
     const laptop = page.locator(`#machine-list [data-device-id="${LAPTOP}"]`);
+    // The live region is in place, empty, before any change, so the first change is heard.
+    await expect(page.locator('.machine-health-announce')).toHaveCount(1);
+    await expect(page.locator('.machine-health-announce')).toHaveText('');
     await page.evaluate((id) => {
       const host = window.agentBridgeDemo.machines[id];
       host.load = { value: 'tight', state: 'fresh', measuredAt: new Date(Date.now() - 5000).toISOString() };
