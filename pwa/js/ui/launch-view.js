@@ -863,6 +863,9 @@ export class LaunchPanel {
       LaunchPanel.#fill(e.profile, [[AGENT_DEFAULT, 'Default profile'], ...agent.profiles.map((p) => [p, p])], [was, agent.defaults.profile ?? AGENT_DEFAULT], agent.id);
       if (was !== undefined) { LaunchPanel.#gone(e.gone.profile, was !== null && e.profile.value !== was ? goneNote(was, name) : ''); }
       else if (held && e.profile.value !== rem) { LaunchPanel.#gone(e.gone.profile, goneNote(rem, name)); }
+    } else {
+      // No profiles here: forget the scope, so returning to the last agent starts from its remembered profile again.
+      e.profile.dataset.scope = '';
     }
     for (const axis of ['model', 'effort', 'context']) {
       const values = tuning(agent?.[`${axis}s`] ?? [], agent?.defaults[axis]);
