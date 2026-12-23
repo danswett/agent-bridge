@@ -1172,6 +1172,25 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal("1 idle with work, 1 missing: aaaaaaaa, bbbbbbbb", Assert.Single(Received()).Notification.GetProperty("body").GetString());
     }
 
+    // #6579 (S5c): a host notice is not about a session, so a rebuilt digest keeps it even after every session part has gone.
+    [Fact]
+    public async Task A_queued_watch_keeps_its_host_notice_when_the_session_part_has_gone()
+    {
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) });
+        Subscribe(Phone);
+        sender.Connected = false;
+        notifier.NotifyWatch("1 session needs you", "x", [new WatchNotice(WatchRule.Missing, "bbbbbbbb-2222", null, TimeSpan.FromMinutes(1), false),
+            new WatchNotice(WatchRule.Host, "", null, TimeSpan.FromMinutes(5), false) { Text = "Host CPU high." }]);
+        source.Sessions.Add(S("bbbbbbbb-2222", SessionStatus.Working));
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+
+        var shown = Assert.Single(Received()).Notification;
+        Assert.Equal("This host needs you", shown.GetProperty("title").GetString());
+        Assert.Equal("Host CPU high.", shown.GetProperty("body").GetString());
+    }
+
     [Fact]
     public async Task A_queued_watch_digest_is_rebuilt_with_only_the_prompts_still_waiting()
     {

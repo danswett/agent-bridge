@@ -747,10 +747,15 @@ async Task<int> ServeAsync(HostHandover handover)
     ownerRecords?.Prune(DateTimeOffset.UtcNow);
     var watchOwners = ownerRecords is null ? null : new WatchOwners(source.ProcessOf, ownerRecords.OwnerOf,
         SessionEnds.For(options), ownerRecords.Ended, () => DateTimeOffset.UtcNow);
+    // R5 (#6579): host CPU, an update left pending and unconfirmed replies, in the same pass and the same digest. The update comes from the
+    // watch's own checks of the updater (set below, no Home Assistant); the replies are counted from ReplyService.Measured.
+    AgentBridge.Host.Core.Updates.UpdateChecks? updateChecks = null;
+    var receiveHealth = new ReceiveHealthCounters();
+    var hostHealth = new HostHealthNotices(() => load.Current, at => updateChecks?.Read(at), receiveHealth);
     _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
         () => source.Held is not null, new WatchSettings { Rules = watchOwners is null ? new HashSet<WatchRule> { WatchRule.Prompt }
             : new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Idle, WatchRule.Missing } },
-        (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token, owners: watchOwners);
+        (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token, owners: watchOwners, host: hostHealth.Evaluate);
     // FABLE-TURNS-REVIEW step 2: the phone hears once when urgent mail is held behind a headless turn past ten minutes.
     if (push is not null)
     {
@@ -898,8 +903,16 @@ async Task<int> ServeAsync(HostHandover handover)
     if (OperatingSystem.IsWindows() && replies is ReplyService deafReplies)
     {
         var deaf = new DeafSessionWatch(source, Fenced(new WorkerInjector(log: Log)), stops, launcher, log: Log);
-        deafReplies.Measured = deaf.NoteReplyAsync;
+        deafReplies.Measured = (id, agent, working, typedAt, outcome) =>
+        {
+            receiveHealth.Note(DateTimeOffset.UtcNow, outcome);
+            return deaf.NoteReplyAsync(id, agent, working, typedAt, outcome);
+        };
         source.Changed += (_, change) => { if (change.Session is { } changed) { _ = deaf.NoteSessionAsync(changed); } };
+    }
+    else if (replies is ReplyService measured)
+    {
+        measured.Measured = (_, _, _, _, outcome) => { receiveHealth.Note(DateTimeOffset.UtcNow, outcome); return Task.CompletedTask; };
     }
     // Folder-trust questions answered by a person from their devices, where config.json allows it.
     var trustAnswers = new FolderTrustAnswers(identity.Key, launcher, Log) { Trust = trustedPeers };
@@ -927,6 +940,7 @@ async Task<int> ServeAsync(HostHandover handover)
             ready: ct => HostUpdateGate.ReadyAsync(HostUpdateGate.OtherHosts, usageMonitor is null ? null : usageMonitor.SettleProbesAsync, ct,
                 ownsProbes: HostUpdateGate.OwnsProbes(Identity.DefaultRoot, identity.Folder, Log)),
             prepareStop: () => PrepareUpdateStop(null, default)));
+    if (hostUpdates is not null) { updateChecks = new(hostUpdates, Log); stop.Token.Register(updateChecks.Dispose); }
     // Home Assistant's refusals of this machine, counted with every other process of this user so a
     // rejected token is never repeated into a ban (#227); the app shows what it says.
     var haAuth = new AgentBridge.HomeAssistant.HaAuthGuard(AgentBridge.HomeAssistant.HaAuthGuard.FileFor(identity.Folder), log: Log);

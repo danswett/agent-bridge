@@ -8,6 +8,7 @@ Part of the fleet-tools-into-Slipgates work (#1232, #1238). Cites
 **Status: S1 (R1 only) runs in the host.** When `sessionWatch.enabled` and push are on, a 60-second loop notifies the person about prompts waiting at least 5 minutes, with the existing dedupe and episode caps. It reads the roster only. R2-R5, owner-agent delivery, the owner record and the remaining persistence/cutover work below are not activated by S1.
 With `sessionWatch.ownerRules` on (off by default, #6584), the same loop also raises R2 and R3 to the person, never to an agent, for sessions
 whose exact process has an owner record.
+Since #6579 the same pass also runs R5 (host CPU, an update left pending, unconfirmed replies) and adds its lines to the same digest, for the person only.
 
 The later [session supervisor proposal](session-supervisor.md) places this
 notification-only work alongside role lifecycle policies, with the dry-run
@@ -107,6 +108,11 @@ no agent's grant.
 - Pending update: `IHostUpdates` (`Host.Core/Updates`); one notice per pending version.
 - Online but not receiving (#4248): no host-level signal exists today (only session-level `DeafSessionWatch`). **Default taken:** notify when
   the host's own delivery counters (`PushNotifier.NoteDeliveryFailure`, `ReplyService.Measured`) show 3 unconfirmed replies in 10 min (S5).
+- Wiring (#6579): HostHealthNotices runs both decisions in the watch pass and returns person-only WatchRule.Host notices; the digest puts
+  their text after the session part, and a queued digest keeps them until the next pass replaces it. The pending release comes from
+  UpdateChecks: the pass starts `IHostUpdates.CheckAsync` every 30 min without waiting on it, one in flight, with no Home Assistant
+  dependency; a failed check means unknown (never a notice), and stopping the host cancels it. The reply counts come from
+  ReplyService.Measured only.
 
 ## Delivery
 
@@ -194,7 +200,7 @@ session; S3 cap raised, fallback removed, 2 min gap dropped; S4 end called by th
 | S3b | Agent digest over `agent.send`: caps, 2 min gap, retry, person fallback |
 | S4 | R3 missing and R4 offer, loop failure notice and heartbeat |
 | #6584 | R2 and R3 to the person behind `sessionWatch.ownerRules`: owner store wired, host-end and clean-exit end sources |
-| S5 | R5 host health |
+| S5 | R5 host health (#6579 wires it into the watch pass and the one digest) |
 
 ## Defaults taken, and the owner decision still needed
 

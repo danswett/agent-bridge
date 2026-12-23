@@ -2,7 +2,8 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Core.Watch;
 
-public enum WatchRule { Prompt, Idle, Missing, Finished }
+// Host is R5 (#6579): about the machine, not a session, so it has no session, no owner and host-built Text.
+public enum WatchRule { Prompt, Idle, Missing, Finished, Host }
 
 // One notice for the person (always) and for Owner (the agent that launched the session), when the host has an owner record.
 // Final is the one last "still stuck, no further reminders" notice after the episode cap.
@@ -10,6 +11,7 @@ public sealed record WatchNotice(WatchRule Rule, string Session, string? Owner, 
 {
     public string? Question { get; init; }
     public DateTimeOffset Since { get; init; }
+    public string? Text { get; init; }
 }
 
 public sealed record WatchSettings
