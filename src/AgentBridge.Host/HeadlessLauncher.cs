@@ -553,6 +553,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             IReadOnlyList<Guid> suspended;
             if (held is null)
             {
+                // Holds an earlier refused update kept are given back first: this stop suspends every keeper itself.
+                if (Interlocked.Exchange(ref carried, null) is { } carry) { GiveBack(carry.Store, carry.Holds); }
                 if (keepers.Count == 0) { return new([], true); }
                 var (busy, all) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
                 if (busy is not null)
@@ -716,11 +718,28 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     // #8864, a person's update, before the delivery fence (so a turn that needs a delivery or a commit to finish is never held up by it): each
     // keeper is held as soon as it is between turns, so no new turn starts there, and the rest are waited for up to the bound; no turn is cut.
-    // Past it, every hold is given back and TurnsBusyException says how many were still in a turn. Disposing the hold gives them back too.
+    // Past it, TurnsBusyException says how many were still in a turn, and the holds are kept (P0, fleet rollout): the update's retry adopts
+    // them, so a host whose sessions are never all idle at once still drains to idle; ones no retry adopts within CarryHolds are given back.
+    // Disposing the hold, or a cancelled wait, gives them back at once.
     public async Task<TurnHold> HoldTurnsAsync(TimeSpan wait, CancellationToken ct = default)
     {
-        if (Existing() is not { } current) { return new(this, null, []); }
+        var carry = Interlocked.Exchange(ref carried, null);
+        if (Existing() is not { } current)
+        {
+            if (carry is not null) { GiveBack(carry.Store, carry.Holds); }
+            return new(this, null, []);
+        }
+        if (carry is not null && carry.Store != current) { GiveBack(carry.Store, carry.Holds); carry = null; }
         List<KeeperHold> holds = [];
+        if (carry is not null)
+        {
+            // One whose link ended since is given back (GiveBack resumes it once its keeper exits); the rest stay held.
+            var open = Channels.Connected();
+            var gone = carry.Holds.Where(h => !open.Contains(h.Request)).ToList();
+            if (gone.Count > 0) { GiveBack(current, gone); }
+            holds.AddRange(carry.Holds.Except(gone));
+            log($"the update's retry keeps {holds.Count} headless session(s) held since its last try");
+        }
         try
         {
             var (until, busy) = (clock() + wait, 0);
@@ -729,7 +748,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 // The bound first (Q17): a last turn that ends only past it still refuses the stop.
                 if (busy > 0 && clock() >= until)
                 {
-                    log($"not stopping for the update: {busy} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted");
+                    log($"not stopping for the update: {busy} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted, "
+                        + $"and the {holds.Count} held stay held for its retry (up to {CarryHolds.TotalMinutes:0.#} min)");
+                    Carry(current, holds);
+                    holds = [];
                     throw new TurnsBusyException(busy, wait);
                 }
                 // Ha3Fr: a launch a refresh owns is left to it (its replacement may be registered but not yet named); the update's own
@@ -771,6 +793,24 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         LinkLost?.Invoke([.. lost.Select(h => Process(h.Keeper)).OfType<KeeperProcess>()]);
     }
     void Holding(IEnumerable<KeeperHold> held) { foreach (var h in held) { holding[h.Request] = 0; } }
+
+    // Holds an update refused past its bound kept for its retry (the app retries within 5 min), so sessions held then start no turn
+    // meanwhile; given back if no retry adopts them within CarryHolds.
+    public TimeSpan CarryHolds { get; set; } = TimeSpan.FromMinutes(10);
+    sealed record Carried(InboxStore Store, List<KeeperHold> Holds);
+    Carried? carried;
+    void Carry(InboxStore current, List<KeeperHold> holds)
+    {
+        if (holds.Count == 0) { return; }
+        var carry = new Carried(current, holds);
+        if (Interlocked.Exchange(ref carried, carry) is { } older) { GiveBack(older.Store, older.Holds); }
+        _ = Task.Delay(CarryHolds).ContinueWith(_ =>
+        {
+            if (Interlocked.CompareExchange(ref carried, null, carry) != carry) { return; }
+            log($"no retry of the update came within {CarryHolds.TotalMinutes:0.#} min; the {carry.Holds.Count} headless session(s) held for it are given back");
+            GiveBack(carry.Store, carry.Holds);
+        }, TaskScheduler.Default);
+    }
     // Given the keepers of sessions left suspended by GiveBack: the host resumes those sessions once they have exited.
     public Action<IReadOnlyList<KeeperProcess>>? LinkLost { get; set; }
 
@@ -843,7 +883,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 // HeadlessLauncher.SuspendForUpdateAsync: the suspended keepers' processes, and whether every one of them was asked to end.
 public sealed record KeeperSuspension(IReadOnlyList<KeeperProcess> Ended, bool Complete);
 
-// HeadlessLauncher.HoldTurnsAsync past its bound (#8864): how many headless sessions were still in a turn; every hold was given back.
+// HeadlessLauncher.HoldTurnsAsync past its bound (#8864): how many headless sessions were still in a turn; the holds are kept for the retry.
 // SuspendForUpdateAsync (#9039): the turn that refused the stop, named, rather than the plain DeliveryBusy.
 public sealed class TurnsBusyException : Exception
 {

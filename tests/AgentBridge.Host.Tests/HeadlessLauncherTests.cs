@@ -639,9 +639,10 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Empty(channel.Sent);
     }
     // #8864: a person's update waits out a turn up to its bound, holding each keeper already between turns so no new turn starts there, and
-    // never cuts one. Past the bound every hold is given back, as it was, and the stop is refused; a turn that ends in time lets it go on.
+    // never cuts one. Past the bound the stop is refused and the holds are kept for its retry, which adopts them (so sessions that are never
+    // all idle at once still drain); ones no retry adopts within CarryHolds are given back. A turn that ends in time lets it go on.
     [Fact]
-    public async Task A_persons_update_holds_idle_keepers_while_a_turn_finishes_and_gives_them_back_past_the_bound()
+    public async Task A_persons_update_holds_idle_keepers_while_a_turn_finishes_and_keeps_them_for_its_retry_past_the_bound()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var now = new DateTimeOffset(2026, 12, 20, 9, 0, 0, TimeSpan.Zero);
@@ -664,17 +665,21 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Registered));
         now = now.AddMinutes(10);
         Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => waiting)).Busy);
-        Assert.Equal(idleKeeper, Store()!.Launch(idle.Key));
+        // The idle keeper stays held for the retry: it starts no turn meanwhile.
+        Assert.True(Store()!.Launch(idle.Key)!.Suspended);
         Assert.Null(headless.TurnWaiting);
         Assert.Empty(idle.Channel.Sent);
         Assert.Empty(busy.Channel.Sent);
-        // Q17: a turn that ends only past the bound still refuses the stop.
+        // Q17: a turn that ends only past the bound still refuses the stop. The retry adopts the kept hold; unadopted, it is given back.
+        headless.CarryHolds = TimeSpan.FromMilliseconds(200);
         waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
         await Until(() => headless.TurnWaiting is not null);
+        Assert.True(Store()!.Launch(idle.Key)!.Suspended);
         now = now.AddMinutes(10).AddSeconds(1);
         Move(AgentBridge.Inbox.Contract.ReceiptState.Processed);
         Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => waiting)).Busy);
-        Assert.Equal(idleKeeper, Store()!.Launch(idle.Key));
+        await Until(() => Equals(idleKeeper, Store()!.Launch(idle.Key)));
+        headless.CarryHolds = TimeSpan.FromMinutes(10);
 
         // A hold the update then does not use (its fence refused) gives every keeper back.
         using (await HoldTurnsAfter(() => { }))
