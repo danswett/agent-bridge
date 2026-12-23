@@ -325,6 +325,17 @@ out), which readers treat as unknown; a malformed time rejects the record. They 
 `laneHold` they are never stamped in `fieldObservedAt`. `fleet list --json` carries them on the row. Host readers other than
 the dark shard reader ignore members they lack, so they publish live; the shard flip's reader floor must include them.
 
+### Doorbell off
+
+Relays advertise `rosterDoorbellV1`. Only on that connection does a host add optional session
+`doorbell: "doorbellOff:readerUnproven"` (#8544) while mail to the session would ring no doorbell because its reader is not
+proven (the code a send receipt already gives, #8536). It is absent when the reader is proven, when mailbox delivery is off or
+does not cover the session, and when the host cannot tell. That one value is the only one; anything else rejects the record.
+A Codex session never carries it (mailbox delivery never covers Codex); a reader says it has no doorbell at all from
+`agentKind`, which stays behind `rosterExecutionIdentityV1` and so appears only after that flip. It is display only, never grants
+or refuses delivery, and is never stamped in `fieldObservedAt`. `fleet list --json` carries it on a live row only (not an
+offline machine's or a `stale` row); the shard flip's reader floor must include this member.
+
 ### Screen and composer proof
 
 Relays advertise `rosterScreenProofV1`. Only on that connection does a host add
