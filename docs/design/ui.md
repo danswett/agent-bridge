@@ -1089,7 +1089,8 @@ owner changes them too.
   ("Waiting on you", "Delegate *name* asks"), and the question is in the conversation (#253).
 - **Native lane warning:** `queueDeferral.laneError` adds "Delivery lane parked; clear the input
   box at the machine" to the header, Details and accessible status, independently of the
-  queued count or draft-blocking reason. It never replaces the actual session state or glyph.
+  queued count or draft-blocking reason; with reason `doorbell-parked` (no draft to clear) it says
+  "Delivery held until the session takes its notification" instead. It never replaces the actual session state or glyph.
 - **Native queue figure (#6853):** a `queueDeferral.pendingCount` above zero adds the phone's
   words, "15 waiting to be typed, oldest 25m" (no age when the host sends none), before the lane
   or draft fact. Both apps read the host's own count, in the same words. Neither shows a figure
@@ -3891,6 +3892,8 @@ only, the same fields and rules; the native form is that track's decision.
    - **Not remembered:** First message, attachments, the Resume or transfer pick and Fleet name
      (rule 5 suggests a fresh one). Headless and May start agents follow their own rules below,
      not this memory.
+   - **Today** the app remembers all of these but Account, which waits for #7720; the PWA, the
+     host default and Approve a folder follow under #7711.
    - **Permissions defaults to Allow all** (Q5, Phase 1 grantless) when nothing is remembered,
      in both clients, and the host's `launch.permissions` default becomes `allowAll` with #7711
      ([host-config.md](../host-config.md)). **Ask for permissions** stays offered, and a person's

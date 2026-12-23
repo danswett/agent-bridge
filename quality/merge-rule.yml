@@ -88,6 +88,11 @@ size_cap:
     - { pr: 9104, head: fba43b16892420d1de06423dd5e855bb9a417893, reason: "QL R11b Dec 22 size grant for the exact head: 528 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8257, head: b531241011c6e1fa2164c19965046610fb544457, reason: "Chief S56 Dec 22 size grant for the exact head: 1249 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 7291, head: 96246237468840bd31c5afe7746bf07a21317cda, reason: "Chief S56 Dec 22 size grant for the exact head: 1832 WHOLE sensitive (vs its stacked base), needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8442, head: c1512de58e7c869835392830381bef54e60cf147, reason: "QL R11b Dec 22 size grant for the exact head: 933 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8242, head: 8721b5bd8aa95a10c8b93b68be6305afd5afe5a5, reason: "Chief S56 Dec 22 size grant for the exact head: 3023 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8730, head: 9bbfad6627f33f65fdf20648b3d5fdb7867768fa, reason: "QL R11b Dec 22 size grant for the exact head: 580 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8451, head: 9d1c7d225ab1fd5a8e7f82e8cfe62d78abca0963, reason: "QL R11b Dec 22 size grant for the exact head: 764 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8316, head: 01a81864105bab1168e4576f6ebc91875dd3a420, reason: "QL R11b Dec 22 size grant for the exact head: 940 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
 
 # Who posts merge-rule, as GraphQL names it (without REST's "[bot]"): the merge-rule GitHub App
 # (docs/merge-rule-app.md, App ID 5607979), so the evaluator recognises its own earlier post and
@@ -125,9 +130,12 @@ auto_arm:
 # the App's key lives on one machine, and a receipt must still be postable when it is down.
 # danswett is also the identity reviewer readers post their own receipts as (owner decision
 # 2026-11-21, option A: through the approved per-command route; Quality only spot-checks).
+# slipgates-reviewers is the reviewer GitHub App (pipeline update 2026-12-19, owner option B, full
+# switch): reviewer readers post their own receipt comments and statuses through it once it holds
+# Commit statuses (write); danswett stays as the fallback.
 independent_review:
   context: independent-review
-  posters: [danswett, agent-bridge-receipts]
+  posters: [danswett, agent-bridge-receipts, slipgates-reviewers]
 
 # A pull request marked as a security change needs the receipt whatever it touches: a title
 # starting with this word (any case), or one of these labels. #549, a fix to how approvals render,
@@ -442,3 +450,10 @@ outcome_guard:
   tests:
     - tests/AgentBridge.Host.Tests/TypedDelivery/**
   statement: no outcome change
+
+# Owner order, Dec 17 (design-first): the description has a "Design:" line naming the governing doc under docs/design/ or
+# docs/protocol/ (a path or a blob URL), an issue (#N or its URL), or "no change, <reason>". A named doc that exists is changed in
+# the diff unless the line also says "no change, <reason>"; a named doc that isn't at the head fails. Read only with the head's
+# checks and files. Pull requests created before enforced_from are not judged, so the open backlog in landing mode isn't blocked.
+design_line:
+  enforced_from: "2026-12-18T08:00:00Z"
