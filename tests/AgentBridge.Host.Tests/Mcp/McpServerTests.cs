@@ -118,6 +118,9 @@ public sealed class McpServerTests
         // agent.send needs no capability, only the accepted principal: a real agent's hello offers sessions.read and usage alone.
         var readOnly = await RunAsync(With(new Conn("agent:m/s", "sessions.read")), List);
         Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "read_machine_load", "list_fleet_roles"], Names(readOnly[0]));
+        // Convert to headless is offered with the host's capability, to a session's own principal only.
+        Assert.Contains("convert_to_headless", Names((await RunAsync(With(new Conn("agent:m/11111111-1111-4111-8111-111111111111", "sessions.read", "sessions.to-headless")), List))[0]));
+        Assert.DoesNotContain("convert_to_headless", Names((await RunAsync(With(new Conn("agent:m/s", "sessions.read")), List))[0]));
     }
 
     // #6401 (F05): agents message through one path, send_to_agent_session (agent.send). The legacy reply tool typed straight into a
@@ -370,6 +373,9 @@ public sealed class McpServerTests
     [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","force":"yes"}""")]
     [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","machine":"EXAMPLE-HOST-2"}""")]
     [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","grant":"x"}""")]
+    [InlineData("convert_to_headless", "{}")]
+    [InlineData("convert_to_headless", """{"session_id":"0123456789abcdef"}""")]
+    [InlineData("convert_to_headless", """{"session_id":"11111111-1111-4111-8111-111111111111","force":true}""")]
     [InlineData("end_agent_session", """{"session_id":"0123456789abcdef"}""")]
     [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111","request":"not-a-uuid"}""")]
     [InlineData("end_agent_session", """{"session_id":"11111111-1111-4111-8111-111111111111 "}""")]
@@ -401,7 +407,7 @@ public sealed class McpServerTests
     [InlineData("find_fleet_session", """{"roleClass":"builder","subject":"lane:roster:seats","machine":"HOST2"}""")]
     public async Task Bad_arguments_are_refused_before_anything_is_sent_to_the_host(string tool, string args)
     {
-        var conn = new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "usage", "fleet.list");
+        var conn = new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "usage", "fleet.list", "sessions.to-headless");
         var replies = await RunAsync(With(conn), Call(1, tool, args));
         Assert.True((bool?)replies[0]["result"]!["isError"]);
         Assert.Empty(conn.Ops);

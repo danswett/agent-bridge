@@ -124,14 +124,15 @@ public sealed class SessionWindowTests
         var hello = Assert.IsType<HelloResult>(await handler(channel, Ops.Hello, JsonSerializer.SerializeToElement(new { changes = true })));
         Assert.Equal(offered, hello.Capabilities.Contains(SessionWindows.Capability));
         Assert.Equal(offered, hello.Capabilities.Contains(SessionInput.Capability));
-        Assert.Equal(offered, hello.Capabilities.Contains(SessionHeadless.Capability));
+        // An agent's hello offers conversion too (Phase 1); the op itself needs the agent's session credential.
+        Assert.Equal(offered || kind == CallerKind.Agent, hello.Capabilities.Contains(SessionHeadless.Capability));
         if (scoped) { credentials.RevokeSession(Id, "fixture"); } else { Scope(); }
         clock.Advance(service.HelloCheck);
         Assert.Equal(local && kind == CallerKind.App, local ? stream.Length > 0 : other.Sent > 0);
         hello = Assert.IsType<HelloResult>(await handler(channel, Ops.Hello, default));
         Assert.Equal(local && kind == CallerKind.App && scoped, hello.Capabilities.Contains(SessionWindows.Capability));
         Assert.Equal(local && kind == CallerKind.App && scoped, hello.Capabilities.Contains(SessionInput.Capability));
-        Assert.Equal(local && kind == CallerKind.App && scoped, hello.Capabilities.Contains(SessionHeadless.Capability));
+        Assert.Equal(local && kind == CallerKind.App && scoped || kind == CallerKind.Agent, hello.Capabilities.Contains(SessionHeadless.Capability));
     }
 
     [Theory, InlineData(SessionWindows.Show), InlineData(SessionInput.Clear), InlineData(SessionHeadless.Op)]
