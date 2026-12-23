@@ -1114,6 +1114,16 @@ even if hello was stale. A host implementing queue delivery supplies it on every
 Slice 1 defines the contract and models only; hosts must not advertise queue support
 until the delivery path implements it.
 
+**Owner normal and urgent (#6850).** On the host's owner reply lane, `mode: "queue"` is
+the owner's normal priority: the reply waits for the running turn to end, as an agent's
+normal send does, and is never typed into a working session. `steer`, or `mode` absent,
+is urgent and joins the running turn, as before. The lane's result `mode` is the lane the
+reply was saved in (`queue` or `steer`); a retry or replay with another `mode` reports the
+original. Paths outside the lane (direct typing, the person mailbox, non-Copilot
+sessions) leave the result `mode` absent, which reads as `steer`. The host still does
+not advertise `sessions.reply.queue`; clients send `queue` for normal regardless, so an
+older host that ignores `mode` keeps steering.
+
 **Host-owned intent (#2568 A-i).** `ReplyRequest.Intent` is an in-process carrier,
 not a wire field or the requested `mode`. It defaults to `Unknown`. Only the host's
 current local App/HostCli classification or a current pinned-person relay lease
