@@ -34,6 +34,8 @@ public sealed record FleetMachine(string Id, bool Online, IReadOnlyList<FleetSes
     [JsonIgnore] public MachineHealth? Health { get => HealthReader is { } read ? read() : health; init => health = value; }
     // The record's validated machineMetadata (#4969 R2), retained internally and untrusted; no legacy reply carries it (R8 owns projection).
     [JsonIgnore] public JsonElement? MachineMetadata { get; init; }
+    // The host key this machine's metadata was trusted under (#8996); null when it was read with none.
+    [JsonIgnore] internal byte[]? MetadataKey { get; init; }
 }
 
 // Where a lookup row came from when no roster record says (Decision 4): it may route a send, which re-fences, but never counts
@@ -172,12 +174,27 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             }
             else if (held is not null)
             {
+                if (!SameKey(held.MetadataKey, m.MetadataKey)) { cache[m.Id] = (held = Rekeyed(held, m), c.Seen); }
                 // A fresh online record refused as out of order is a stale read, not offline history.
                 machines[i] = held with { Online = false, Verified = false, HasRegistryRecord = false, ExpiredRead = m.ExpiredRead || m.Online && m.HasRegistryRecord, Name = m.Name ?? held.Name, LastSeen = m.LastSeen ?? held.LastSeen,
                     Start = m.Start, InPresence = m.InPresence };
             }
         }
         return machines;
+    }
+
+    // #9768: held history was trusted under its own key. Under another it keeps only the metadata that key's read of the same
+    // record kept, and drops the rest; its order and Seen stay, so neither its replay barrier nor its expiry moves.
+    static FleetMachine Rekeyed(FleetMachine held, FleetMachine read)
+    {
+        var same = held.Order is { } order && Equals(read.Order, order) && read.Sessions.Count == held.Sessions.Count
+            && read.Sessions.Zip(held.Sessions).All(p => p.First.Node == p.Second.Node);
+        return held with
+        {
+            MetadataKey = read.MetadataKey,
+            MachineMetadata = same ? read.MachineMetadata : null,
+            Sessions = held.Sessions.Select((s, i) => s with { Metadata = same ? read.Sessions[i].Metadata : null }).ToArray(),
+        };
     }
 
     // Serving host devices; the roster reader holds the verifier's lock while it changes it.
@@ -273,11 +290,16 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
     }
 
     // One registry machine: name, online and lastSeen come from `header`; sessions, order, launch and health from `rec`.
+    // A `vetted` record has already been through TrustMetadata under `key`, so it is not checked again (#9768).
     internal static FleetMachine ReadMachine(string id, JsonElement header, JsonElement? rec, RosterVerifier? healthRoster,
-        Func<RosterVerifier?>? healthSource, Func<int, JsonElement, FleetSession?>? reuse)
+        Func<RosterVerifier?>? healthSource, Func<int, JsonElement, FleetSession?>? reuse, bool vetted = false, byte[]? key = null)
     {
         var name = MachineName(header);
-        rec = TrustMetadata(rec, HostKey(healthSource is null ? healthRoster : healthSource(), id));
+        if (!vetted)
+        {
+            key = HostKey(healthSource is null ? healthRoster : healthSource(), id);
+            rec = TrustMetadata(rec, key);
+        }
         var stale = header.TryGetProperty("stale", out var st) && st.ValueKind == JsonValueKind.True;
         var sessions = new List<FleetSession>();
         var truncated = false;
@@ -318,7 +340,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
                 && new[] { "epoch", "seq", "at" }.All(k => head.TryGetProperty(k, out var x) && r.TryGetProperty(k, out var y) && x.GetRawText() == y.GetRawText()) ? head : r).Clone() : null;
         }
         return new FleetMachine(id, !stale && header.TryGetProperty("online", out var on) && on.ValueKind == JsonValueKind.True, sessions.ToImmutableList(), truncated, Name: name, LastSeen: LastSeen(header), HasRegistryRecord: hasRegistryRecord, Order: order)
-        { Rehydrated = stale, InPresence = header.TryGetProperty("present", out var present) && present.ValueKind == JsonValueKind.True, Start = header.TryGetProperty("start", out var start) && start.ValueKind == JsonValueKind.String ? StartModes.Clean(start.GetString()) : null, Launch = launch, HealthReader = healthRecord is { } record ? () => ReadHealth(healthSource is null ? healthRoster : healthSource(), id, record) : null, PageComplete = pageComplete, MachineMetadata = machineMetadata };
+        { Rehydrated = stale, InPresence = header.TryGetProperty("present", out var present) && present.ValueKind == JsonValueKind.True, Start = header.TryGetProperty("start", out var start) && start.ValueKind == JsonValueKind.String ? StartModes.Clean(start.GetString()) : null, Launch = launch, HealthReader = healthRecord is { } record ? () => ReadHealth(healthSource is null ? healthRoster : healthSource(), id, record) : null, PageComplete = pageComplete, MachineMetadata = machineMetadata, MetadataKey = key };
     }
 
     // The relay's own format (RosterFields): a 16-digit lowercase hex epoch and seq from 1.
@@ -402,9 +424,15 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
 
     // #8996: with the host's key, metadata stands only when `sig` holds over the base and `msig` over the whole; otherwise, or for
     // an assembled page set (whose msig is page 0's alone), the record reads as its base. Without a key nothing is verified and the record reads as it always has.
-    internal static JsonElement? TrustMetadata(JsonElement? rec, byte[]? key) =>
-        rec is { ValueKind: JsonValueKind.Object } r && key is not null && RosterMetadataSignature.Carries(r)
-        && (r.TryGetProperty("head", out _) || !FleetRecordSigning.Verify(r, key) || !FleetRecordSigning.VerifyMetadata(r, key)) ? RosterMetadataSignature.Base(r) : rec;
+    internal static JsonElement? TrustMetadata(JsonElement? rec, byte[]? key)
+    {
+        if (rec is not { ValueKind: JsonValueKind.Object } r || key is null || !RosterMetadataSignature.Carries(r)) { return rec; }
+        MetadataChecks++;
+        return r.TryGetProperty("head", out _) || !FleetRecordSigning.Verify(r, key) || !FleetRecordSigning.VerifyMetadata(r, key) ? RosterMetadataSignature.Base(r) : rec;
+    }
+
+    // Signature checks TrustMetadata ran on this thread; a test reads it to hold the reducer to one check per changed row (#9768).
+    [ThreadStatic] internal static int MetadataChecks;
 
     static DateTimeOffset? LastSeen(JsonElement frame) =>
         frame.TryGetProperty("lastSeen", out var value) && value.ValueKind != JsonValueKind.Null ? value.GetDateTimeOffset() : null;
