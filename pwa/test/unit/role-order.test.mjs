@@ -2,13 +2,22 @@
 // predecessor's role takes its place, pin and group.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { holdersFrom, SeatReader } from '../../js/role-seats.js';
+import { SessionOrder, orderKey } from '../../js/session-order.js';
+import { holdersFrom, roleKey, SeatReader } from '../../js/role-seats.js';
+
+class MemoryStorage {
+  map = new Map();
+  getItem(k) { return this.map.has(k) ? this.map.get(k) : null; }
+  setItem(k, v) { this.map.set(k, String(v)); }
+}
 
 const ACCT = '1234567';
 const ROLE = '0f1e2d3c-4b5a-4978-8a1b-2c3d4e5f6071';
 const PRED = '11111111-1111-4111-8111-111111111111';
 const SUCC = '22222222-2222-4222-8222-222222222222';
 const at = (n) => `2026-12-16T12:00:${String(n).padStart(2, '0')}.000Z`;
+const entry = (id, n, hostId = 'h1') => ({ hostId, session: { id, title: id, updatedAt: at(n) } });
+const ids = (r) => ({ pinned: r.pinned.map((e) => e.session.id), sessions: r.sessions.map((e) => e.session.id) });
 const seat = (holder, roleId = ROLE) => ({ roleId, roleClass: 'builder', state: 'open', holderEpoch: 1, binding: { state: 'active', holderSessionId: holder, activationId: 'x', expiresAt: at(59) } });
 
 test('holdersFrom keeps only active, well-formed seats, and none for a session said to hold two roles', () => {
@@ -29,6 +38,26 @@ test('holdersFrom keeps only active, well-formed seats, and none for a session s
   for (const account of [undefined, '', 'a/b', 'a\nb', 'x'.repeat(65)]) { assert.deepEqual([...holdersFrom([seat(PRED)], account)], [], String(account)); }
 });
 
+test('a role\'s place, pin and group are its account\'s: another account signing in here inherits none of them', () => {
+  const storage = new MemoryStorage();
+  const first = new SessionOrder({ storage });
+  first.setHolders(holdersFrom([seat(PRED)], 'alice'));
+  first.arrange([entry('a', 3), entry(PRED, 1)]);
+  first.setPinned(orderKey('h1', PRED), true);
+  first.setGroup(orderKey('h1', PRED), first.createGroup('Builders'));
+
+  // bob's session holds a role with the same id in his own account.
+  const other = new SessionOrder({ storage });
+  other.setHolders(holdersFrom([seat(SUCC)], 'bob'));
+  assert.deepEqual(ids(other.arrange([entry('a', 3), entry(SUCC, 9)])).pinned, []);
+  assert.equal(other.isPinned(orderKey('h1', SUCC)), false);
+  assert.equal(other.groupFor(orderKey('h1', SUCC)), null);
+
+  // alice's successor still takes the role's place.
+  const again = new SessionOrder({ storage });
+  again.setHolders(holdersFrom([seat(SUCC)], 'alice'));
+  assert.deepEqual(ids(again.arrange([entry('a', 3), entry(SUCC, 9)])).pinned, [SUCC]);
+});
 
 // Timers a test moves by hand.
 class Clock {
@@ -90,4 +119,169 @@ test('a seat claimed after the first read is picked up when a session already se
   assert.deepEqual(applied.at(-1), [seat(PRED)]);
   for (let i = 0; i < 60; i += 1) { reader.later(); await clock.advance(1000); }
   assert.equal(reads, 4, 'a session changing all the time reads its seats once a gap');
+});
+
+test('a successor holding the same role takes its predecessor\'s place, pin and group', () => {
+  const o = new SessionOrder({ storage: new MemoryStorage() });
+  const a = entry('a', 3);
+  const b = entry('b', 2);
+  o.arrange([a, entry(PRED, 1), b]);
+  assert.deepEqual(ids(o.arrange([a, entry(PRED, 1), b])).sessions, ['a', 'b', PRED]);
+  o.place(orderKey('h1', PRED), orderKey('h1', 'b'));
+  const g = o.createGroup('Builders');
+  o.setGroup(orderKey('h1', PRED), g);
+  o.setPinned(orderKey('h1', PRED), true);
+  o.setHolders(holdersFrom([seat(PRED)], ACCT));
+  const pins = [];
+  o.onPinsChange((k) => pins.push(k));
+  assert.deepEqual(ids(o.arrange([a, entry(PRED, 1), b])).pinned, [PRED]);
+
+  // The predecessor ends; its successor, on another machine, holds the role now.
+  o.observe({ type: 'remove', hostId: 'h1', session: { id: PRED } });
+  o.setHolders(holdersFrom([seat(SUCC)], ACCT));
+  const r = o.arrange([a, entry(SUCC, 9, 'h2'), b]);
+  assert.deepEqual(ids(r).pinned, [SUCC]);
+  assert.equal(o.isPinned(orderKey('h2', SUCC)), true);
+  assert.equal(o.groupFor(orderKey('h2', SUCC)), g);
+  assert.deepEqual(o.pinnedKeys, [orderKey('h2', SUCC)]);
+  assert.deepEqual(pins.at(-1), [orderKey('h2', SUCC)]);
+});
+
+test('the place a role keeps is the one moved to while it was held', () => {
+  const o = new SessionOrder({ storage: new MemoryStorage() });
+  o.setHolders(holdersFrom([seat(PRED)], ACCT));
+  const list = [entry('a', 3), entry(PRED, 2), entry('b', 1)];
+  o.arrange(list);
+  o.move(orderKey('h1', PRED), 1);
+  assert.deepEqual(ids(o.arrange(list)).sessions, ['a', 'b', PRED]);
+  o.setHolders(holdersFrom([seat(SUCC)], ACCT));
+  assert.deepEqual(ids(o.arrange([entry('a', 3), entry('b', 1), entry(SUCC, 9)])).sessions, ['a', 'b', SUCC]);
+});
+
+test('a role that already has a row keeps it; the holder\'s own row and group go', () => {
+  const storage = new MemoryStorage();
+  const o = new SessionOrder({ storage });
+  o.setHolders(holdersFrom([seat(PRED)], ACCT));
+  o.arrange([entry('a', 3), entry(PRED, 1)]);
+  o.setHolders(new Map());
+  const list = [entry('a', 3), entry(SUCC, 9)];
+  assert.deepEqual(ids(o.arrange(list)).sessions, [SUCC, 'a']);
+  const g = o.createGroup('Elsewhere');
+  o.setGroup(orderKey('h1', SUCC), g);
+  o.setHolders(holdersFrom([seat(SUCC)], ACCT));
+  assert.deepEqual(ids(o.arrange(list)).sessions, ['a', SUCC]);
+  assert.equal(o.groupFor(orderKey('h1', SUCC)), null);
+  const kept = JSON.parse(storage.getItem('agent-bridge.app.order'));
+  assert.deepEqual(kept.order, ['a', roleKey(`${ACCT}/${ROLE}`)].map((k) => (k.includes('\n') ? k : orderKey('h1', k))));
+});
+
+test('a group a role\'s row joins by Alt+Down or a drag is the role\'s, so its successor keeps it', () => {
+  for (const how of ['alt', 'drag']) {
+    const o = new SessionOrder({ storage: new MemoryStorage() });
+    const g = o.createGroup('Builders');
+    o.setHolders(holdersFrom([seat(PRED)], ACCT));
+    const list = [entry('a', 3), entry(PRED, 2), entry('b', 1)];
+    o.arrange(list);
+    o.setGroup(orderKey('h1', 'a'), g);
+    o.arrange(list);
+    if (how === 'alt') {
+      assert.equal(o.moveAcrossGroups(orderKey('h1', PRED), -1), true);
+    } else {
+      assert.equal(o.place(orderKey('h1', PRED), orderKey('h1', 'a'), true), true);
+    }
+    assert.equal(o.groupFor(orderKey('h1', PRED)), g, how);
+    o.setHolders(holdersFrom([seat(SUCC)], ACCT));
+    o.arrange([entry('a', 3), entry('b', 1), entry(SUCC, 9, 'h2')]);
+    assert.equal(o.groupFor(orderKey('h2', SUCC)), g, how);
+  }
+});
+
+test('a session id shown on two machines is two sessions, so neither adopts the role nor loses its own pin and group', () => {
+  const o = new SessionOrder({ storage: new MemoryStorage() });
+  const list = [entry(PRED, 2, 'h1'), entry(PRED, 1, 'h2')];
+  o.arrange(list);
+  const g = o.createGroup('Mine');
+  o.setGroup(orderKey('h1', PRED), g);
+  o.setPinned(orderKey('h2', PRED), true);
+  o.setHolders(holdersFrom([seat(PRED)], ACCT));
+  const r = o.arrange(list);
+  assert.deepEqual(r.pinned.map((e) => e.hostId), ['h2']);
+  assert.equal(o.groupFor(orderKey('h1', PRED)), g);
+  assert.equal(o.groupFor(orderKey('h2', PRED)), null);
+  assert.equal(o.isPinned(orderKey('h1', PRED)), false);
+  assert.deepEqual(o.pinnedKeys, [orderKey('h2', PRED)]);
+});
+
+test('a row adopted before another machine lists the same session id gets its own pin, group and place back', () => {
+  for (const pinned of [true, false]) {
+    const storage = new MemoryStorage();
+    let o = new SessionOrder({ storage });
+    const a = entry('a', 3);
+    const b = entry('b', 1);
+    const mine = [a, entry(PRED, 2, 'h1'), b];
+    o.arrange(mine);
+    const g = o.createGroup('Mine');
+    o.setGroup(orderKey('h1', PRED), g);
+    if (pinned) { o.setPinned(orderKey('h1', PRED), true); }
+    o.setHolders(holdersFrom([seat(PRED)], ACCT));
+    o.arrange(mine);
+    assert.equal(o.groupFor(orderKey('h1', PRED)), g, 'adopted');
+
+    // Later, h2 lists the same session id: two sessions, so neither row is the role's.
+    o = new SessionOrder({ storage });
+    o.setHolders(holdersFrom([seat(PRED)], ACCT));
+    const r = o.arrange([...mine, entry(PRED, 9, 'h2')]);
+    assert.equal(o.isPinned(orderKey('h1', PRED)), pinned, `pin ${pinned}`);
+    assert.equal(o.groupFor(orderKey('h1', PRED)), g, `group ${pinned}`);
+    assert.equal(o.groupFor(orderKey('h2', PRED)), null);
+    assert.equal(o.isPinned(orderKey('h2', PRED)), false);
+    const row = (e) => `${e.hostId}:${e.session.id}`;
+    if (pinned) {
+      assert.deepEqual(r.pinned.map(row), [`h1:${PRED}`]);
+      assert.deepEqual(o.pinnedKeys, [orderKey('h1', PRED)]);
+    } else {
+      // Joining the group moved it to the top: that is the place it had, and gets back.
+      assert.deepEqual(r.sessions.map(row), [`h2:${PRED}`, `h1:${PRED}`, 'h1:a', 'h1:b']);
+      const kept = JSON.parse(storage.getItem('agent-bridge.app.order')).order;
+      assert.equal(kept.indexOf(orderKey('h1', PRED)) + 1, kept.indexOf(roleKey(`${ACCT}/${ROLE}`)));
+    }
+  }
+});
+
+test('a live holder\'s own pin and group survive another role cycling through 300 successors, and ended ones are forgotten', () => {
+  const storage = new MemoryStorage();
+  const o = new SessionOrder({ storage });
+  const mine = entry(PRED, 2, 'h1');
+  o.arrange([mine]);
+  const g = o.createGroup('Mine');
+  o.setGroup(orderKey('h1', PRED), g);
+  o.setPinned(orderKey('h1', PRED), true);
+  const other = `${ACCT}/33333333-3333-4333-8333-333333333333`;
+  const ended = [];
+  for (let i = 0; i < 450; i++) {
+    const x = entry(`x${i}`, 1);
+    o.setHolders(new Map([[PRED, `${ACCT}/${ROLE}`]]));
+    o.arrange([mine, x]);
+    o.setHolders(new Map([[PRED, `${ACCT}/${ROLE}`], [`x${i}`, other]]));
+    o.arrange([mine, x]);
+    if (i % 3 === 0) { o.observe({ type: 'remove', hostId: 'h1', session: { id: `x${i}` } }); ended.push(orderKey('h1', `x${i}`)); }
+  }
+  const adopted = JSON.parse(storage.getItem('agent-bridge.app.order')).adopted;
+  assert.equal(ended.some((k) => k in adopted), false, 'ended sessions keep no backup');
+  assert.equal(orderKey('h1', PRED) in adopted, true, 'the live holder keeps its backup');
+
+  // Another machine lists the same session id: the live holder's row is its own again.
+  o.arrange([mine, entry(PRED, 9, 'h2')]);
+  assert.equal(o.isPinned(orderKey('h1', PRED)), true);
+  assert.equal(o.groupFor(orderKey('h1', PRED)), g);
+});
+
+test('a role\'s pin is told to no machine while nobody holding it is shown', () => {
+  const o = new SessionOrder({ storage: new MemoryStorage() });
+  o.setHolders(holdersFrom([seat(PRED)], ACCT));
+  o.arrange([entry(PRED, 1)]);
+  o.setPinned(orderKey('h1', PRED), true);
+  assert.deepEqual(o.pinnedKeys, [orderKey('h1', PRED)]);
+  o.arrange([]);
+  assert.deepEqual(o.pinnedKeys, []);
 });
