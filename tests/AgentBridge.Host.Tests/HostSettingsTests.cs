@@ -491,6 +491,19 @@ public sealed class HostSettingsTests : IDisposable
         Assert.Equal(before, File.ReadAllBytes(path));
     }
 
+    // #8731: setting the key itself is refused even to the wrong value it already has.
+    [Fact]
+    public void Setting_a_retention_key_to_the_wrong_value_it_already_has_is_refused()
+    {
+        With("""{"push":{"enabled":false},"launch":{"resumableKeep":10}}""");
+        var path = Path.Combine(folder, HostSettings.FileName);
+        var before = File.ReadAllBytes(path);
+
+        Assert.Equal(1, Run("config", "set", "launch.resumableKeep", "10"));
+        Assert.Contains("Not written: launch.resumableKeep", Said);
+        Assert.Equal(before, File.ReadAllBytes(path));
+    }
+
     [Fact]
     public void The_home_assistant_connector_is_off_by_default_and_a_wrong_section_turns_off_only_it()
     {
