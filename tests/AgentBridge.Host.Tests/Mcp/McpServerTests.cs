@@ -623,6 +623,17 @@ public sealed class McpServerTests
         Assert.Equal("unconfirmed", (string?)unconfirmed["structuredContent"]!["outcome"]);
         Assert.Equal((string?)lost.Data[0]!["request"], (string?)unconfirmed["structuredContent"]!["request"]);
 
+        // A missing or non-object answer is no proof either way: unconfirmed, still naming the key the tool made.
+        foreach (var bad in new JsonNode?[] { null, JsonValue.Create("ok"), new JsonArray() })
+        {
+            var odd = new Conn("agent:m/s", "sessions.read") { Answer = _ => bad?.DeepClone() };
+            var answer = (await RunAsync(With(odd), Call(1, "cancel_turn", "{\"session_id\":\"" + Target + "\"}")))[0]["result"]!;
+            Assert.NotEqual(true, (bool?)answer["isError"]);
+            Assert.Equal("unconfirmed", (string?)answer["structuredContent"]!["outcome"]);
+            Assert.Equal("invalid-answer", (string?)answer["structuredContent"]!["reason"]);
+            Assert.Equal((string?)odd.Data[0]!["request"], (string?)answer["structuredContent"]!["request"]);
+        }
+
         var worker = new Conn("agent:m/w", "sessions.read") { Answer = _ => throw new McpToolException("refused: cancelling another session's turn is for the person or a lead", McpFailure.Refused) };
         var refused = await RunAsync(With(worker), Call(1, "cancel_turn", "{\"session_id\":\"" + Target + "\"}"));
         Assert.True((bool?)refused[0]["result"]!["isError"]);

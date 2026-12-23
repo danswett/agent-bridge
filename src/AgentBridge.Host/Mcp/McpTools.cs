@@ -30,12 +30,14 @@ public static class McpTools
     public static async Task<JsonObject> CancelTurnAsync(IMcpCalls host, string session, string? request, CancellationToken ct = default)
     {
         request ??= Guid.NewGuid().ToString("D");
-        JsonObject answer;
-        try { answer = await PipeAsync(host, TurnCancelOp.Op, new JsonObject { ["request"] = request, ["session"] = session }, ct); }
+        JsonNode? reply;
+        try { reply = Node(await host.CallAsync(TurnCancelOp.Op, new JsonObject { ["request"] = request, ["session"] = session }, ct: ct)); }
         catch (Exception e) when (e is McpToolException { Kind: McpFailure.Unavailable } or JsonException)
         {
             return new JsonObject { ["request"] = request, ["outcome"] = "unconfirmed", ["reason"] = "unavailable" };
         }
+        // A missing or non-object answer proves nothing either way, so it is unconfirmed too, and keeps the key for the resend.
+        if (reply is not JsonObject answer) { return new JsonObject { ["request"] = request, ["outcome"] = "unconfirmed", ["reason"] = "invalid-answer" }; }
         answer["request"] = request;
         return answer;
     }
