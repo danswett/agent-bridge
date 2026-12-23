@@ -195,6 +195,31 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.True(launch.Settings().Headless);
     }
 
+    // ui.md 6.15 rule 4, as the PWA: where the Headless tick is absent one line says why in its place; where it applies, or merely needs
+    // Allow all, there is none. The host restriction itself is never overridden.
+    [Fact]
+    public async Task Where_headless_cannot_apply_one_line_says_why()
+    {
+        Assert.StartsWith("Headless isn't available on ", launch.HeadlessAbsent); // the machine does not offer it
+        Assert.True(launch.ShowHeadlessAbsent);
+        options = options with { Headless = true, HeadlessPermissions = LaunchProtocol.AllowAll, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        await launch.RefreshAsync();
+        var changed = new List<string?>();
+        launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        ui.Post(() => launch.Workspace = Pick(launch.Workspaces, "bridge"));
+        Assert.Equal("Headless isn't available for an isolated workspace", launch.HeadlessAbsent);
+        ui.Post(() => launch.Workspace = Pick(launch.Workspaces, "plain"));
+        Assert.Contains(nameof(launch.HeadlessAbsent), changed);
+        Assert.Equal("", launch.HeadlessAbsent); // Ask: it says it needs Allow all instead
+        Assert.False(launch.ShowHeadlessAbsent);
+        Assert.True(launch.ShowHeadlessNeedsAllowAll);
+        ui.Post(() => launch.Agent = Pick(launch.Agents, "codex"));
+        Assert.Equal("Headless isn't available for Codex", launch.HeadlessAbsent);
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Resume = Pick(launch.Resumes, "old-1"); });
+        Assert.Equal("Headless isn't available for a resumed session", launch.HeadlessAbsent);
+        Assert.False(launch.ShowHeadless);
+    }
+
     // #7218 gpt F2: a headless session takes no agent launch scope (the host refuses one). With both host switches on, Headless (ticked by
     // default, Dec 15) hides the default-ticked May start agents and sends no agentScope; unticking Headless shows it again, still ticked.
     [Fact]
@@ -207,11 +232,14 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll); });
         Assert.True(launch.Headless);
         Assert.False(launch.ShowMayStartAgents);
+        Assert.True(launch.ShowMayStartAgentsAbsent); // "Not with Headless", in its place (ui.md 6.15 rule 4)
         Assert.True(launch.MayStartAgents);
 
         ui.Post(() => launch.Headless = false);
         Assert.Contains(nameof(launch.ShowMayStartAgents), changed);
+        Assert.Contains(nameof(launch.ShowMayStartAgentsAbsent), changed);
         Assert.True(launch.ShowMayStartAgents);
+        Assert.False(launch.ShowMayStartAgentsAbsent);
         Assert.True(launch.MayStartAgents);
 
         ui.Post(() => { launch.Headless = true; launch.Prompt = "go"; launch.Launch(); });
