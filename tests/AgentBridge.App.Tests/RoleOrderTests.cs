@@ -138,6 +138,29 @@ public sealed class RoleOrderTests : IDisposable
         Assert.True(edits > 0);
     }
 
+    // Copilot review (#8448): a role register already staged from another device is the role's; adopting a pinned holder
+    // must not project over it with a newer counter that the batch would then keep.
+    [Fact]
+    public void A_staged_role_register_is_not_overwritten_when_a_pinned_holder_is_adopted()
+    {
+        var other = new SessionOrder(null);
+        other.SetHolders(Holds(A));
+        Line(other, A, B, C);
+        Assert.True(other.Move(K(A), 1));
+        var roamed = other.SyncStore().Read();
+
+        var order = new SessionOrder(null);
+        Line(order, A, B, C);
+        order.SetPinned(K(A), true);
+        order.SyncStore().Write(roamed);
+        order.SetHolders(Holds(A));
+        order.Arrange([E(A), E(B), E(C)]);
+        order.SyncStore().ApplyBatch(roamed);
+        var drawn = order.Arrange([E(A), E(B), E(C)]);
+        Assert.Empty(drawn.Pinned);
+        Assert.Equal([B, A, C], Ids(drawn.Sessions));
+    }
+
     // #8242 review: the role seats read are one account's, so a pin under the next account is its session's, not that role's.
     [Fact]
     public void An_account_switch_drops_the_role_holders_read_for_the_account_before()

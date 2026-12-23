@@ -483,6 +483,8 @@ public sealed class SessionOrder
     // A session seen holding a role: the row it had becomes the role's, once, if the role has none (its first holder
     // seen here). A role that has a row keeps it, and the session's own goes. A row that roamed brings its register to the
     // role's key (#8199), so another device listing the session as the role draws its place and pin without a further edit.
+    static bool Live(JsonNode? r) => r is JsonObject o && o["tombstone"]?.GetValueKind() != JsonValueKind.True;
+
     bool Adopt(string own, string role)
     {
         var had = state.Pinned.Contains(role) || state.Order.Contains(role);
@@ -491,7 +493,9 @@ public sealed class SessionOrder
         if (i >= 0 || j >= 0)
         {
             if (had) { Drop(own); } else if (i >= 0) { state.Pinned[i] = role; } else { state.Order[j] = role; }
-            if (!had && All()["rows"]?[own] is JsonObject r && r["tombstone"]?.GetValueKind() != JsonValueKind.True) { Project(role); }
+            // A role register already held, drawn or staged from another device, is the role's own: it is not projected over.
+            var rows = All()["rows"];
+            if (!had && Live(rows?[own]) && !Live(rows?[role])) { Project(role); }
             changed = true;
         }
         return Groups.Adopt(own, role, had) || changed;
