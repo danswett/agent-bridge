@@ -73,7 +73,9 @@ public static class SendStatusCommands
                 await exchange(Ops.Hello, null);
                 await exchange(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
             }
-            var reply = (await exchange(LiteAgentReceipt.Op, new { request })).Deserialize<LiteReceiptReply>(ProtocolJson.Options);
+            // A success with no result is a default element, which Deserialize would throw on as if the host were unreachable.
+            var answer = await exchange(LiteAgentReceipt.Op, new { request });
+            var reply = answer.ValueKind == JsonValueKind.Object ? answer.Deserialize<LiteReceiptReply>(ProtocolJson.Options) : null;
             if (reply is null || reply.Request != request) { return (new("unknown", AgentLiteSender.LookupBadAnswer, request), 2); }
             return reply.Outcome switch
             {

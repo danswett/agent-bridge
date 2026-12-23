@@ -62,11 +62,19 @@ public sealed class SendStatusCommandsTests
         Assert.Equal((exit, outcome, code, Request), (run.Exit, run.Reply.GetProperty("outcome").GetString(), Code(run.Reply), run.Reply.GetProperty("request").GetString()));
     }
 
-    [Fact]
-    public async Task An_answer_for_another_request_is_unknown()
+    // An answer for another request, or none the host could have meant (a success with no result, or a non-object), is unreadable: unknown.
+    [Theory]
+    [InlineData("another")]
+    [InlineData("missing")]
+    [InlineData("array")]
+    public async Task An_unreadable_answer_is_unknown(string answer)
     {
-        var run = await Run(["send", "status", "--request", Request], (op, _) =>
-            JsonSerializer.SerializeToElement(new LiteReceiptReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        var run = await Run(["send", "status", "--request", Request], (op, _) => op != LiteAgentReceipt.Op ? default : answer switch
+        {
+            "another" => JsonSerializer.SerializeToElement(new LiteReceiptReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options),
+            "missing" => default,
+            _ => JsonSerializer.SerializeToElement(new[] { "delivered" }),
+        });
         Assert.Equal((2, "unknown", AgentLiteSender.LookupBadAnswer), (run.Exit, run.Reply.GetProperty("outcome").GetString(), Code(run.Reply)));
     }
 
