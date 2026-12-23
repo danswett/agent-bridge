@@ -30,15 +30,18 @@ public static class McpTools
     public static async Task<JsonObject> CancelTurnAsync(IMcpCalls host, string session, string? request, CancellationToken ct = default)
     {
         request ??= Guid.NewGuid().ToString("D");
-        JsonObject answer;
-        try { answer = await PipeAsync(host, TurnCancelOp.Op, new JsonObject { ["request"] = request, ["session"] = session }, ct); }
-        catch (Exception e) when (e is McpToolException { Kind: McpFailure.Unavailable } or JsonException)
-        {
-            return new JsonObject { ["request"] = request, ["outcome"] = "unconfirmed", ["reason"] = "unavailable" };
-        }
+        JsonNode? reply;
+        try { reply = Node(await host.CallAsync(TurnCancelOp.Op, new JsonObject { ["request"] = request, ["session"] = session }, ct: ct)); }
+        catch (Exception e) when (e is McpToolException { Kind: McpFailure.Unavailable } or JsonException) { return CancelTurnUnreached(request); }
+        // A missing or non-object answer proves nothing either way, so it is unconfirmed too, and keeps the key for the resend.
+        if (reply is not JsonObject answer) { return new JsonObject { ["request"] = request, ["outcome"] = "unconfirmed", ["reason"] = "invalid-answer" }; }
         answer["request"] = request;
         return answer;
     }
+
+    // No host to ask (it stopped, or never answered): unconfirmed with the key, as a lost answer is, so the resend reuses it.
+    public static JsonObject CancelTurnUnreached(string? request) =>
+        new() { ["request"] = request ?? Guid.NewGuid().ToString("D"), ["outcome"] = "unconfirmed", ["reason"] = "unavailable" };
 
     public static async Task<JsonObject> ResumeAsync(IMcpCalls host, JsonObject data, CancellationToken ct = default)
     {

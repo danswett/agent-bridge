@@ -239,6 +239,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             {
                 // CLI send status answers a host it cannot reach this way; so does its MCP door.
                 if (name == "read_send_receipt") { return Shown(Receipted((new("error", "hostUnavailable", (string)a["request"]!), 3))); }
+                if (name == "cancel_turn") { return Shown(McpTools.CancelTurnUnreached((string?)a["request_id"])); }
                 throw new McpToolException($"{Product.Name} is not running on this machine.", McpFailure.Unavailable);
             }
             if (!Allowed(conn, tool)) { throw new McpToolException($"{name} is not available on this connection.", McpFailure.Refused); }
