@@ -738,6 +738,8 @@ public sealed class DelegatesTests : IAsyncLifetime
 
         var t2 = TestUi.Read(() => d.GapAfter("t2"));
         Assert.Same(shared, TestUi.Read(() => t2.Events[0]));
+        // Each gap is keyed by its message, for ids unique in the window (§9.1 A2, #9576).
+        Assert.Equal(("t1", "t2"), TestUi.Read(() => (d.GapAfter("t1").TurnId, t2.TurnId)));
         Assert.True(TestUi.Read(() => (t2.Open, shared.Expanded)) == (true, true));
         Assert.False(TestUi.Read(() => d.EventsOpen));
     }

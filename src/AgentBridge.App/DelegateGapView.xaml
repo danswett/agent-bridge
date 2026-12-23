@@ -8,7 +8,7 @@
     <!-- The delegate lines in a gap between earlier messages, or the Earlier line above the oldest one shown (ui.md §6.4, #661
          D1/D4): drawn as the live exchange's in SessionView.xaml, each gap folding on its own. Earlier always folds, under its
          counts, with no link. -->
-    <StackPanel Spacing="4" AutomationProperties.AutomationId="{x:Bind local:DelegateGapView.Id(Lines.IsEarlier), Mode=OneWay, FallbackValue=DelegateGap}" Visibility="{x:Bind local:Ui.Show(Lines.HasEvents), Mode=OneWay, FallbackValue=Collapsed}">
+    <StackPanel Spacing="4" AutomationProperties.AutomationId="{x:Bind local:DelegateGapView.Id(Lines.IsEarlier, Lines.TurnId), Mode=OneWay, FallbackValue=DelegateGap}" Visibility="{x:Bind local:Ui.Show(Lines.HasEvents), Mode=OneWay, FallbackValue=Collapsed}">
         <local:FlowPanel Spacing="12" LineSpacing="0" Visibility="{x:Bind local:Ui.Show(Lines.HasFold), Mode=OneWay, FallbackValue=Collapsed}">
             <Grid ColumnSpacing="8">
                 <Grid.ColumnDefinitions>
@@ -27,6 +27,7 @@
                     Foreground="{ThemeResource AbText2}"
                     CornerRadius="{StaticResource AbRadiusControl}"
                     AutomationProperties.Name="{x:Bind Lines.FoldName, Mode=OneWay}"
+                    AutomationProperties.AutomationId="{x:Bind local:DelegateGapView.ToggleId(Lines.IsEarlier, Lines.TurnId), Mode=OneWay, FallbackValue=DelegateGapToggle}"
                     IsExpanded="{x:Bind Lines.Open, Mode=TwoWay}">
                     <Grid ColumnSpacing="4">
                         <Grid.ColumnDefinitions>
@@ -54,6 +55,7 @@
                 FontSize="12"
                 Tag="{x:Bind Lines.FoldWorkingId, Mode=OneWay}"
                 AutomationProperties.Name="{x:Bind Lines.FoldLinkName, Mode=OneWay}"
+                AutomationProperties.AutomationId="{x:Bind local:DelegateGapView.WorkingId(Lines.IsEarlier, Lines.TurnId), Mode=OneWay, FallbackValue=DelegateGapWorking}"
                 ToolTipService.ToolTip="Show this delegate"
                 Visibility="{x:Bind local:Ui.Show(Lines.HasFoldLink), Mode=OneWay, FallbackValue=Collapsed}"
                 Click="OnDelegateEvent">

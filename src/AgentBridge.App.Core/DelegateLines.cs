@@ -32,9 +32,11 @@ public sealed class DelegateLines : Observable
     string foldName = "";
     string? foldWorkingId;
 
-    internal DelegateLines(bool earlier = false) { IsEarlier = earlier; }
+    internal DelegateLines(bool earlier = false, string turnId = "") { IsEarlier = earlier; TurnId = turnId; }
 
     public bool IsEarlier { get; }
+    // The message this gap follows, as its stable key (§9.1 A2): empty for Earlier and the live lines.
+    public string TurnId { get; }
     public ObservableCollection<DelegateEvent> Events { get; } = [];
     public bool HasEvents => Events.Count > 0;
     public bool HasFold => IsEarlier ? Events.Count > 0 : Events.Count >= FoldFrom;

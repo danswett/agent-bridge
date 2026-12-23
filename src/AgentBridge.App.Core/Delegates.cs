@@ -598,7 +598,7 @@ public sealed class DelegatesViewModel : Observable
         var liveId = liveTurn is not null && timed.Any(m => m.Id == liveTurn) ? liveTurn : timed[^1].Id;
         if (liveGap is not null && liveGap != liveId)
         {
-            if (!gaps.TryGetValue(liveGap, out var was)) { gaps[liveGap] = was = new DelegateLines(); }
+            if (!gaps.TryGetValue(liveGap, out var was)) { gaps[liveGap] = was = new DelegateLines(turnId: liveGap); }
             live.HandTo(was);
         }
         liveGap = liveId;
@@ -625,7 +625,7 @@ public sealed class DelegatesViewModel : Observable
     {
         if (!gaps.TryGetValue(turnId, out var g))
         {
-            gaps[turnId] = g = new DelegateLines();
+            gaps[turnId] = g = new DelegateLines(turnId: turnId);
             SyncEvents(session.Subagents ?? [], ctx.Time.GetUtcNow());
         }
         return g;

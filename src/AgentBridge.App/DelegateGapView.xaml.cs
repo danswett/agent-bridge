@@ -29,7 +29,11 @@ public sealed partial class DelegateGapView : UserControl
         set => SetValue(LinesProperty, value);
     }
 
-    public static string Id(bool earlier) => earlier ? "DelegatesEarlier" : "DelegateGap";
+    // Each gap's, and its button's and link's, from the message it follows, unique in the window
+    // (§9.1 A2): repeated on every earlier message, so never shared.
+    public static string Id(bool earlier, string turnId) => earlier ? "DelegatesEarlier" : $"DelegateGap:{turnId}";
+    public static string ToggleId(bool earlier, string turnId) => $"{Id(earlier, turnId)}:Toggle";
+    public static string WorkingId(bool earlier, string turnId) => $"{Id(earlier, turnId)}:Working";
 
     void Changed(DelegateLines? old)
     {
