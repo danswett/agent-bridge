@@ -158,7 +158,7 @@ rules, without rewriting historical launch attribution or inheriting grants.
 |---|---|---|---|
 | `observations` | map of each exact field path to `{observedAt:time,revision:n64,source:host-observed/relay-supplied/person-verified/provider-verified,quality:known/unknown/partial,expiresAt:time}` | H per measurement, R per derived field / respective profile / same gate as field | G: per-field stamps required; use shared bounded group envelopes only when all members were measured together [SE][FP]. |
 | `observedAt` | `time` | H / E / A | Y/W: current publisher sets publication time for attention/open asks, not per-field measurement time [FP]. Keep legacy meaning; do not refresh unrelated evidence. |
-| `lastActivityAt`, `lastReplyAt`, `lastProgressAt` | `time` each | H event intake / E / A | L/W/G: Session.UpdatedAt exists but is not necessarily agent progress; lastReplyAt accepted, not produced by FP [SS][SE][FP]. Actual tool/output/turn progress only. |
+| `lastActivityAt`, `lastReplyAt`, `lastProgressAt` | `time` each | H event intake / E / A | L/W/G: Session.UpdatedAt exists but is not necessarily agent progress; lastReplyAt accepted, not produced by FP [SS][SE][FP]. Actual tool/output/turn progress only. As produced (#5728): lastActivityAt includes the person's prompts and answers, so it is never proof the agent progressed; lastProgressAt is the agent's own output or tool request, absent where the parser cannot say. |
 | `attention` | `{kind:none/question/approval/trust/permission/unknown}` | H / E / A | Y/W: current producer collapses several waits/errors to unknown [SE][FP]. No question text. |
 | `openAsks` | `n32` | H / E / A | Y: pending prompts including delegated asks [FP][SE]. |
 | `unsentLength`, `unsentHash` | `n32`; lowercase SHA256 hex | H composer observation / S / A | W: accepted evidence, no FP producer [SE][FP]. Hash is sensitive correlation metadata, never a body or an authorization proof. |
@@ -545,7 +545,10 @@ only `page: {"cursor": "<next>"}`: supplying `size` again is refused. The existi
 and content projection, so insertions/removals between pages neither skip nor
 repeat rows; a new first request sees the new roster. Byte limits can yield fewer
 than the requested rows. Existing account, freshness and revocation fences remain.
-Aggregate caching and lossless publisher sharding are separate cuts.
+Lossless publisher sharding is a separate cut. Aggregate caching (#5704): a
+machine's `sessionsByState` is cached per published machine snapshot and kept
+until the roster republishes it or the clock crosses the next observation edge
+(observed, expiry or freshness window), so a call between changes rescans nothing.
 
 The current name-index cut keeps host-local reverse keys with committed name writes,
 and probes only matching session IDs for liveness. Saved labels remain available

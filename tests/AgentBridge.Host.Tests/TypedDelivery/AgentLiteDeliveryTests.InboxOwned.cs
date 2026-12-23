@@ -27,10 +27,10 @@ public sealed partial class AgentLiteDeliveryTests
 
     static LiteDeliver InboxDeliver(Fixture f, List<(ReplyRequest Mail, string? Peer)> routed, AnswerOutcome says = AnswerOutcome.Delivered,
         LaneComposition? lane = null, Func<bool>? fence = null, InboxOwned? owners = null, IReplyTargetGate? gate = null, SessionDrivers? drivers = null,
-        Action<ReplyRequest>? taken = null) =>
+        Action<ReplyRequest>? taken = null, Func<string, string?>? bell = null) =>
         new([gate ?? new ForcedAskGate(f)], f, f, f, f.Log.Add, f.Clock, _ => fence ?? (() => true), () => f.Account)
         {
-            Composition = lane, InputOwnership = owners ?? new InboxOwned(Target), Drivers = drivers,
+            Composition = lane, InputOwnership = owners ?? new InboxOwned(Target), Drivers = drivers, DoorbellFor = bell,
             InboxReply = (mail, peer, _) => { routed.Add((mail, peer)); taken?.Invoke(mail); return Task.FromResult(new ReplyResult(says, "why")); },
         };
 
@@ -239,25 +239,30 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.Empty(routed);
     }
 
-    // #8536 (review): the receiver asks the doorbell about the session a delivery used. A node-addressed send, typed or through the lane (and its
-    // replay), names the canonical session id; inbox mail names none, since the inbox, not a doorbell, takes it.
+    // #8536 (review): a delivery records the doorbell of the session it used. A node-addressed send, typed or through the lane (and its
+    // replay), records its canonical session's; inbox mail records none, since the inbox, not a doorbell, takes it.
+    // #8562 review: the reason is the one read as the message was routed: a reader that proves itself while the keys wait leaves it.
     [Theory]
     [InlineData("typed")]
     [InlineData("lane")]
     [InlineData("inbox")]
-    public async Task A_node_addressed_delivery_names_its_canonical_session_and_inbox_mail_none(string path)
+    public async Task A_node_addressed_delivery_records_its_canonical_sessions_doorbell_when_routed_and_inbox_mail_none(string path)
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
         using var lane = path == "lane" ? Composition(f) : null;
         var routed = new List<(ReplyRequest Mail, string? Peer)>();
-        var deliver = InboxDeliver(f, routed, lane: lane, owners: new InboxOwned(path == "inbox" ? Target : "someone-else"));
+        var proven = false;
+        f.OnWait = _ => proven = true;
+        var deliver = InboxDeliver(f, routed, lane: lane, owners: new InboxOwned(path == "inbox" ? Target : "someone-else"),
+            bell: s => s == Target && !proven ? LiteDoorbell.Unproven : null);
         var envelope = Envelope("hi", target: "agent_bridge_aaaaaaaaaaaaaaaa");
 
         var result = await deliver.DeliverAsync(envelope, "hi", default);
 
         Assert.NotEqual(LiteKind.Refused, result.Outcome);
-        Assert.Equal(path == "inbox" ? null : Target, result.Target);
-        if (path == "lane") { Assert.Equal(Target, (await ((ILiteReplayQuery)deliver).QueryAsync(envelope, "hi", default)).Target); }
+        Assert.Equal(path == "inbox" ? null : LiteDoorbell.Unproven, result.Doorbell);
+        if (path == "typed") { Assert.True(proven); }
+        if (path == "lane") { Assert.Equal(LiteDoorbell.Unproven, (await ((ILiteReplayQuery)deliver).QueryAsync(envelope, "hi", default)).Doorbell); }
     }
 
     [Fact]

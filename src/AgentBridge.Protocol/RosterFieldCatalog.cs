@@ -39,6 +39,7 @@ public static class RosterFieldCatalog
     public static readonly RosterFieldGroup Turn = new("turn", RosterTurn.RelayCapability);
     public static readonly RosterFieldGroup TurnHold = new("turnHold", RosterTurnHold.RelayCapability);
     public static readonly RosterFieldGroup Replaces = new("replaces", RosterReplaces.RelayCapability);
+    public static readonly RosterFieldGroup ActivityTimes = new("activityTimes", RosterActivityTimes.RelayCapability);
     public static readonly RosterFieldGroup Doorbell = new("doorbell", RosterDoorbell.RelayCapability);
 
     // Whole-row readers check cross-member rules, so every member of a group shares one instance and runs it once.
@@ -50,6 +51,7 @@ public static class RosterFieldCatalog
     static readonly Func<JsonElement, bool> ScreenProofValid = Guard(row => RosterScreenProof.Read(row) is var _);
     static readonly Func<JsonElement, bool> DurableErrorValid = Guard(RosterDurableError.ValidRow);
     static readonly Func<JsonElement, bool> ExecutionIdentityValid = Guard(RosterExecutionIdentity.ValidRow);
+    static readonly Func<JsonElement, bool> ActivityTimesValid = Guard(RosterActivityTimes.ValidRow);
 
     // In check order.
     public static IReadOnlyList<RosterField> Fields { get; } =
@@ -67,6 +69,7 @@ public static class RosterFieldCatalog
         new(RosterTurn.Member, Turn, 'S', Host, Guard(RosterTurn.ValidRow)),
         new(RosterTurnHold.Member, TurnHold, 'S', Host, Guard(RosterTurnHold.ValidRow)),
         new(RosterReplaces.Member, Replaces, 'V', Host, Guard(RosterReplaces.ValidRow)),
+        .. RosterActivityTimes.Members.Select(m => new RosterField(m, ActivityTimes, 'E', Host, ActivityTimesValid)),
         new(RosterDoorbell.Member, Doorbell, 'S', Host, Guard(RosterDoorbell.ValidRow)),
         new("model", ModelContext, 'E', Host, ModelContextValid),
         new("contextUse", ModelContext, 'E', Host, ModelContextValid),
@@ -80,7 +83,7 @@ public static class RosterFieldCatalog
         new("fieldObservedAt", ObservedAt, 'E', Host, ObservedAtValid),
         .. RosterScreenProof.Members.Select(m => new RosterField(m, ScreenProof, 'S', Host, ScreenProofValid)),
         .. RosterExecutionIdentity.Members.Select(m => new RosterField(m, ExecutionIdentity, 'E', Host, ExecutionIdentityValid)),
-        new("metadata", Metadata, 'V', Host, Guard(row => !row.TryGetProperty("metadata", out var m) || RosterRoleMetadata.Read(m) is var _)),
+        new("metadata", Metadata, 'V', Host, Guard(row => !row.TryGetProperty("metadata", out var m) || RosterRoleMetadata.Read(m, row.TryGetProperty("name", out _)) is var _)),
         // GetString throws on a lone surrogate, which must refuse the record, not drop the socket.
         new("claim", Claim, 'V', Host, Guard(row => !row.TryGetProperty("claim", out var c) || c.ValueKind == JsonValueKind.String && LaunchClaims.Valid(c.GetString()))),
         // Printable ASCII only: a name is display text from an untrusted source.

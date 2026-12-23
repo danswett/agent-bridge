@@ -33,6 +33,8 @@ public sealed class RosterFieldCatalogTests
             "turnHold",
             // The exact session a launch replaces, behind rosterReplacesV1.
             "replaces",
+            // Roster cut 14 (#5728), behind rosterActivityTimesV1.
+            "lastActivityAt", "lastProgressAt",
             // Why a session rings no doorbell (#8544), behind rosterDoorbellV1.
             "doorbell"]));
         Assert.All(RosterFieldCatalog.Fields, f => Assert.Contains(f.Freshness, "ESLVUT"));
@@ -49,7 +51,7 @@ public sealed class RosterFieldCatalogTests
             ["modelContext"] = "rosterModelContextV1", ["evidence"] = "rosterEvidence", ["laneErrors"] = "registryLaneErrors",
             ["screenProof"] = "rosterScreenProofV1", ["sessionHealth"] = "rosterSessionHealthV1", ["durableError"] = "rosterDurableErrorV1",
             ["wait"] = "rosterWaitV1", ["executionIdentity"] = "rosterExecutionIdentityV1", ["laneHold"] = "rosterLaneHoldV1", ["lastTool"] = "rosterLastToolV1", ["turn"] = "rosterTurnV1", ["turnHold"] = "rosterTurnHoldV1",
-            ["replaces"] = "rosterReplacesV1", ["doorbell"] = "rosterDoorbellV1",
+            ["replaces"] = "rosterReplacesV1", ["activityTimes"] = "rosterActivityTimesV1", ["doorbell"] = "rosterDoorbellV1",
         };
         var groups = RosterFieldCatalog.Fields.Select(f => f.Group).Distinct().ToDictionary(g => g.Name, g => g.Capability);
         Assert.Equal(expected.OrderBy(p => p.Key), groups.OrderBy(p => p.Key));
