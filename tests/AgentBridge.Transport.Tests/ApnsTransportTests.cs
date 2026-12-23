@@ -37,11 +37,7 @@ public class ApnsTransportTests
         return (new ApnsTransport(new HttpClient(apns), new EcdsaApnsSigner("TEAM123456", "KEY1234567", key), clock), apns, key, clock);
     }
 
-    static string Jwt(HttpRequestMessage request)
-    {
-        Assert.Equal("bearer", request.Headers.Authorization!.Scheme);
-        return request.Headers.Authorization.Parameter!;
-    }
+    static string Jwt(HttpRequestMessage r) => r.Headers.Authorization is { Scheme: "bearer", Parameter: { } p } ? p : throw new Xunit.Sdk.XunitException("no bearer token");
 
     static byte[] Unbase64Url(string s) => Convert.FromBase64String(s.Replace('-', '+').Replace('_', '/').PadRight((s.Length + 3) / 4 * 4, '='));
 
@@ -51,7 +47,6 @@ public class ApnsTransportTests
         var (transport, apns, key, clock) = Make();
         var result = await transport.SendAsync(Prepared, new ApnsNotice("q-7", 5, clock.GetUtcNow().AddMinutes(30)));
         Assert.Equal(ApnsDelivery.Accepted, result.Status);
-
         var sent = Assert.Single(apns.Seen);
         Assert.Equal(HttpMethod.Post, sent.Method);
         Assert.Equal(HttpVersion.Version20, sent.Version);
@@ -63,7 +58,6 @@ public class ApnsTransportTests
         Assert.Equal("q-7", sent.Headers.GetValues("apns-collapse-id").Single());
         Assert.Equal(clock.GetUtcNow().AddMinutes(30).ToUnixTimeSeconds().ToString(), sent.Headers.GetValues("apns-expiration").Single());
         Assert.Equal("{\"aps\":{}}", Assert.Single(apns.Bodies));
-
         var parts = Jwt(sent).Split('.');
         Assert.Equal(3, parts.Length);
         using var header = JsonDocument.Parse(Unbase64Url(parts[0]));
