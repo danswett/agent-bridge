@@ -1761,9 +1761,12 @@ export class SessionCard {
     });
     this.#renderMessageTimes(full);
     const slot = this.els.question;
+    const asked = this.#s.question && this.#s.question.id !== this.#slotQuestion;
     if (this.#s.question) { this.#slotQuestion = this.#s.question.id; } else if (!slot.hasChildNodes()) { this.#slotQuestion = null; }
     const sc = this.els.scroll;
     const readAt = !this.turns.latest && !this.#sticking() ? sc.scrollTop : null;
+    // Only a view already at the bottom is re-pinned there; a reader at the top stays put, and a question just asked is brought into sight instead (#9652).
+    const pinned = this.#sticking() && this.#follow.following && sc.scrollTop > 0 && !asked;
     const records = new Map(this.#closed.map((r) => [r.questionId, r.element]));
     if (this.#receipt && this.#s.question && this.#receipt.questionId !== this.#s.question.id) { records.set(this.#receipt.questionId, this.#receipt.element); }
     const inline = { slot, questionId: this.#slotQuestion, activeId: this.#s.question?.id, records, kept };
@@ -1818,9 +1821,11 @@ export class SessionCard {
       // WebKit re-pins a placed view to the bottom; answers that slide with it are the app's move,
       // not the reader's scroll, so they take no click for a moment (#9554).
       // Only a view this draw pinned re-pins: one a disclosure placed first stays put (#9573).
-      const repin = this.#bottomed && !browserAnchors(sc.ownerDocument);
+      const repin = this.#placed && this.#bottomed && pinned && !(this.#s.question && this.collapse?.covered() > 0) && !browserAnchors(sc.ownerDocument);
       const before = sc.scrollTop;
-      this.#follow.after(!this.#placed || repin);
+      // A scroll the app makes leaves the header as it was.
+      const follow = () => this.#follow.after(!this.#placed || repin);
+      if (repin && this.collapse) { this.collapse.appScroll(follow); } else { follow(); }
       if (repin && sc.scrollTop !== before) { this.#moves?.kept(sc, sc.scrollTop - before); }
       if (full.phase !== 'loading' || full.turns.length) {
         if (!this.#placed) { this.#bottomed = true; }

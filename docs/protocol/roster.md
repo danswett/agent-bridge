@@ -295,9 +295,24 @@ carries it on the row. Host readers other than the dark shard reader ignore a me
 Relays advertise `rosterReplacesV1`. Only on that connection does a host add optional session `replaces`: the canonical full
 session id the launcher said this launch replaces (`fleet launch --replaces`, MCP `replaces`), recorded with the launch and
 published for the process that launch started. It is never a name, never guessed and never inherited by a resume; anything
-other than a canonical session id rejects the record. Nothing acts on it yet. Like `turn` it is never stamped in
+other than a canonical session id rejects the record. A by-id send follows it (`fleet.find` `followSuccessor`, see
+[agent-operations](agent-operations.md)); nothing else acts on it yet. Each row carries one `replaces` id and a removed
+session leaves the published snapshot, so in X→Y→Z, once Y is removed a send to X answers `notFound` even while Z is live
+(Y still reaches Z); the follow-up `replacesChain` (slice D) carries the lineage on Z's row. Like `turn` it is never stamped in
 `fieldObservedAt`, `fleet list --json` carries it on the row, and it publishes live; the shard flip's reader floor must
 include this member.
+
+### Stop intent (roster cut 16a, dark)
+
+Relays advertise `rosterStopIntentV1` (#5743; design/roster-contract.md "View, identity and lifecycle"). Only on that
+connection, and only once the same host floor as cut 7 is confirmed (passed as off today), does a host add optional session
+`stopIntent`, from the same verified stop journal the session reaper reads (`SessionReaperStopIntents`), read at most every 30
+seconds. A session with no recorded stop is `{"state":"none"}`, explicitly. Otherwise it is `{state, id, revision}`: the
+state of that session's latest `session.stop` row (by journal sequence; `ended` applied, `attempted` started, `unconfirmed`
+for a failed or unconfirmed attempt, `reserved` for an intent written or awaiting confirmation, and for a refused or busy
+stop, whose reservation is never released, so it is never read as free to stop again), the stop operation's id and that
+sequence. A journal the host cannot verify leaves the member out (unknown, never none). The row, and its intent, go when the
+session ends. It grants nothing and authorizes no stop; any other shape rejects the record.
 
 ### Activity times
 
