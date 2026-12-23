@@ -395,7 +395,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // Resumes between their request and their launch's end, counted per session and held by file for other host processes
-    // (ResumableHold): ResumableRetention leaves them alone. A keeper holds its session the same way for as long as it runs it.
+    // (ResumableHold): ResumableRetention leaves them alone.
     readonly Dictionary<string, int> resuming = new(StringComparer.OrdinalIgnoreCase);
 
     // How long a resume waits out a move before it is refused (tests shorten it).
@@ -449,11 +449,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             lock (service.pendingGate)
             {
                 if (service.LaunchHolds(seen.Id)) { return false; }
+                // #8678 review: held until the resume list is forgotten, so no one is offered the moved session under a hold.
                 using (var alone = ResumableHold.Alone(service.options.CopilotHome, seen.Id))
                 {
                     if (alone is null || !inner.Archive(seen)) { return false; }
+                    service.resumable.Forget();
                 }
-                service.resumable.Forget();
                 return true;
             }
         }
