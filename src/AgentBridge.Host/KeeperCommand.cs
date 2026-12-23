@@ -173,9 +173,9 @@ public static class KeeperCommand
     }
 
     // The Codex adapter for a launch: everything the launch chose reaches Codex here and nowhere else (its command line carries
-    // nothing): the model, Plan mode, and the permissions as the thread's approval policy.
+    // nothing): the model, Plan mode, the permissions as the thread's approval policy, and the effort as every turn's (#8457).
     internal static CodexAppServerAdapter CodexAdapter(KeeperArguments launch, AgentBridge.Inbox.Adapters.Copilot.IAcpLines lines) =>
-        new(new CodexClient(lines), launch.WorkingDirectory, model: launch.Model, plan: launch.Plan, approvalPolicy: CodexPermissions.Policy(launch.Permissions))
+        new(new CodexClient(lines), launch.WorkingDirectory, model: launch.Model, plan: launch.Plan, approvalPolicy: CodexPermissions.Policy(launch.Permissions), effort: launch.Effort)
         { NegotiateWithin = NegotiateWithin };
 
     // The runtime this launch runs, from what the host's ack named. A Codex launch on a host that named no codex starts nothing.

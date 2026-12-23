@@ -102,6 +102,9 @@ public sealed class KeeperMainTests
         var planning = codex with { Model = "gpt-6.1-sol", Plan = true };
         Assert.Equal(planning, KeeperArguments.Parse(planning.ToArguments()));
         Assert.Equal(["--mode", "plan"], planning.ToArguments().TakeLast(2));
+        var effort = planning with { Effort = "xhigh" };
+        Assert.Equal(["--effort", "xhigh"], effort.ToArguments().TakeLast(2));
+        Assert.Equal(effort, KeeperArguments.Parse(effort.ToArguments()));
         // Named, it is still Copilot: the host may write it either way.
         Assert.Equal(copilot, KeeperArguments.Parse([.. copilot.ToArguments(), "--agent", "copilot"]));
     }
@@ -119,6 +122,19 @@ public sealed class KeeperMainTests
         { "keeper:bad-arguments", Codex("allowAll", "--mode", "plan", "--mode", "plan") },
         { "keeper:bad-arguments", Codex("allowAll", "--agent", "codex") },
         { "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--agent", "claude"] },
+        // #8457: an effort is only a name the launch tuning offers (LaunchProtocol.IsEffort), so nothing else ever reaches Codex.
+        { "keeper:bad-arguments", Codex("allowAll", "--effort", "") },
+        { "keeper:bad-arguments", Codex("allowAll", "--effort", "HIGH") },
+        { "keeper:bad-arguments", Codex("allowAll", "--effort", "high\nmodel=x") },
+        { "keeper:bad-arguments", Codex("allowAll", "--effort", "high\",\"model\":\"x") },
+        { "keeper:bad-arguments", Codex("allowAll", "--effort", "high model_reasoning_summary=none") },
+        { "keeper:bad-arguments", Codex("allowAll", "--effort", "x=y") },
+        { "keeper:bad-arguments", Codex("allowAll", "--effort", "-c") },
+        { "keeper:bad-arguments", Codex("allowAll", "--effort", "true") },
+        { "keeper:bad-arguments", Codex("allowAll", "--effort", new string('h', 33)) },
+        { "keeper:bad-arguments", Codex("allowAll", "--effort", "high", "--effort", "high") },
+        // Copilot's ACP runtime applies no effort, so a Copilot keeper is never given one.
+        { "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--effort", "high"] },
         // Plan mode is Codex's alone.
         { "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--mode", "plan"] },
         { "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--agent", "copilot", "--mode", "plan"] },

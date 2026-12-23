@@ -9,8 +9,9 @@ namespace AgentBridge.Inbox.Keeper;
 // Agent (X4): which runtime the keeper runs. Absent on the command line it is Copilot, so a Copilot keeper's command line is exactly
 // what it was. Codex runs `codex app-server`; Plan (`--mode plan`, Codex only) starts its turns in Plan mode, an explicit launch
 // choice (owner-approved Dec 16) because Codex asks its blocking questions only there and works differently in it.
+// Effort (`--effort`, Codex only, #8457): sent as every turn's effort, never on Codex's command line.
 public sealed record KeeperArguments(Guid RequestId, Guid Nonce, string WorkingDirectory, string Permissions, string? Model, string? Resume = null,
-    string Agent = KeeperArguments.Copilot, bool Plan = false)
+    string Agent = KeeperArguments.Copilot, bool Plan = false, string? Effort = null)
 {
     public const string Copilot = "copilot", Codex = "codex";
     const string Bad = "keeper:bad-arguments";
@@ -27,6 +28,7 @@ public sealed record KeeperArguments(Guid RequestId, Guid Nonce, string WorkingD
         if (Resume is not null) { args.AddRange(["--resume", Resume]); }
         if (Agent != Copilot) { args.AddRange(["--agent", Agent]); }
         if (Plan) { args.AddRange(["--mode", "plan"]); }
+        if (Effort is not null) { args.AddRange(["--effort", Effort]); }
         return args;
     }
 
@@ -35,7 +37,7 @@ public sealed record KeeperArguments(Guid RequestId, Guid Nonce, string WorkingD
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < args.Count; i += 2)
         {
-            if (args[i] is not ("--request" or "--nonce" or "--cwd" or "--permissions" or "--model" or "--resume" or "--agent" or "--mode") || i + 1 >= args.Count
+            if (args[i] is not ("--request" or "--nonce" or "--cwd" or "--permissions" or "--model" or "--resume" or "--agent" or "--mode" or "--effort") || i + 1 >= args.Count
                 || !values.TryAdd(args[i], args[i + 1]))
             {
                 throw new ArgumentException(Bad, nameof(args));
@@ -49,13 +51,15 @@ public sealed record KeeperArguments(Guid RequestId, Guid Nonce, string WorkingD
             || values.TryGetValue("--resume", out var resume) && (!Guid.TryParseExact(resume, "D", out var session) || session.ToString("D") != resume)
             || values.TryGetValue("--agent", out var agent) && agent is not (Copilot or Codex)
             // Plan is Codex's alone, and the only mode there is to ask for.
-            || values.TryGetValue("--mode", out var mode) && (mode != "plan" || agent != Codex))
+            || values.TryGetValue("--mode", out var mode) && (mode != "plan" || agent != Codex)
+            // An effort (#8457) is Codex's alone (Copilot's ACP runtime applies none), and only a name the host's launch tuning offers.
+            || values.TryGetValue("--effort", out var effort) && (agent != Codex || !AgentBridge.Protocol.LaunchProtocol.IsEffort(effort)))
         {
             throw new ArgumentException(Bad, nameof(args));
         }
         if (agent == Codex && permissions != AcpPermissions.AllowAll) { throw new ArgumentException(CodexNeedsAllowAll, nameof(args)); }
         if (agent == Codex && resume is not null) { throw new ArgumentException(CodexResumeUnsupported, nameof(args)); }
-        return new(requestId, nonceId, cwd, permissions, model, resume, agent ?? Copilot, mode is not null);
+        return new(requestId, nonceId, cwd, permissions, model, resume, agent ?? Copilot, mode is not null, effort);
     }
 }
 

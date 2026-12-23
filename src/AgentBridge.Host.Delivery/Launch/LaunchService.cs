@@ -634,9 +634,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var config = Config.Agent(l.Tuning);
         var table = Launchers.TuningFor(l.Tuning);
         IEnumerable<string> models = config.Models.Count > 0 ? config.Models : table.Models.Concat(live.Where(s => s.Agent == l.Kind && s.Model is not null).Select(s => s.Model!));
-        var m = Offer(config.Model, models, ModelName());
-        var e = Offer(config.Effort, config.Efforts.Count > 0 ? config.Efforts : table.Efforts, EffortName());
-        var c = Offer(config.Context, config.Contexts.Count > 0 ? config.Contexts : table.Contexts, ModelName());
+        var m = Offer(config.Model, models, ModelName().IsMatch);
+        var e = Offer(config.Effort, config.Efforts.Count > 0 ? config.Efforts : table.Efforts, LaunchProtocol.IsEffort);
+        var c = Offer(config.Context, config.Contexts.Count > 0 ? config.Contexts : table.Contexts, ModelName().IsMatch);
         var defaults = new LaunchTuning
         {
             Model = config.Model is { } dm && m.Contains(dm) ? dm : null,
@@ -647,23 +647,20 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // Distinct, in order, and only what may reach a command line.
-    static List<string> Offer(string? first, IEnumerable<string> values, Regex valid)
+    static List<string> Offer(string? first, IEnumerable<string> values, Func<string, bool> valid)
     {
         var list = new List<string>();
         foreach (var v in (first is null ? values : values.Prepend(first)))
         {
             if (list.Count >= LaunchProtocol.MaxChoices) { break; }
-            if (valid.IsMatch(v) && v is not ("true" or "false" or "inf" or "nan") && !list.Contains(v, StringComparer.Ordinal)) { list.Add(v); }
+            if (valid(v) && v is not ("true" or "false" or "inf" or "nan") && !list.Contains(v, StringComparer.Ordinal)) { list.Add(v); }
         }
         return list;
     }
 
-    // agent-ha-bridge's filters for a model name and an effort name.
+    // agent-ha-bridge's filter for a model name (an effort name's is LaunchProtocol.IsEffort, shared with the headless keeper).
     [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,127}$")]
     private static partial Regex ModelName();
-
-    [GeneratedRegex(@"^[a-z][a-z0-9_-]{0,31}$")]
-    private static partial Regex EffortName();
 
     // Agency's profiles as agent-ha-bridge offers them (Get-BridgeAgencyProfiles): every one it
     // lists, or only those of them launch.profiles names (all, if that leaves none); the
