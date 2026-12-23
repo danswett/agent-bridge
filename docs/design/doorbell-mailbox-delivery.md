@@ -580,8 +580,10 @@ A registration alone is enough: the session does not have to call `read_inbox` f
 A host that advertises `inbox.register.signal` (#7699) is registered with once per connection. It
 remembers each pipe that registered for a session and may yet bind: one refused only because the
 mailbox was not open or the caller did not bind yet, or one whose proof was lost. When the mailbox opens
-or the session source changes, it sends that pipe an `inbox.register` event, at most once for each
-incarnation it could bind to, and the MCP server registers again only then. A repeat registration while
+or the session source changes, it sends that pipe an `inbox.register` event once the pipe's ancestry
+binds to the session's live incarnation (checked without logging), at most once for each incarnation; a
+refusal or an acknowledgement re-arms the pipe, so an ambiguity that clears without a new incarnation is
+still signalled. The MCP server registers again only then. A repeat registration while
 that pipe's proof is live is acknowledged without walking ancestry again or logging. Against an older
 host the MCP server retries cold/unacknowledged registrations with backoff capped at 30 seconds, renews
 live registrations, and reconciles after a successful same-pipe read. Each acknowledgement that binds

@@ -237,6 +237,70 @@ public sealed partial class MailboxActivationTests
         });
     }
 
+    static object RegisterOn(InboxReadOps ops, LocalChannel pipe, Action<string> log) => InboxReadOps.HandleRegister(ops, pipe,
+        JsonSerializer.SerializeToElement(new { session = S, reader = ProvenReaderGate.Capability, verbs = new[] { "read" } }), S, log);
+
+    // #7699 review: the mailbox may open between the refusal's reader check and recording the waiter; that waiter is still asked.
+    [WindowsFact("mailbox reader composition uses Windows process attribution")]
+    public async Task A_mailbox_opening_while_a_refused_pipe_is_recorded_still_signals_it()
+    {
+        var wire = new EventWire();
+        await using var pipe = InboxReaderRegistrationTests.Pipe(new([new PeerProcess(42, Started, "node.exe")], true), wire);
+        await ReaderComposition((_, inbox) =>
+        {
+            var calls = 0;
+            var racy = new InboxReadOps(() => Interlocked.Increment(ref calls) == 1 ? null : inbox.Reader, new InboxReaderAdverts(source));
+            Assert.Equal("unavailable", Assert.IsType<InboxReply>(RegisterOn(racy, pipe, logs.Add)).Refused);
+            Assert.True(SpinWait.SpinUntil(() => wire.Events(InboxReadOps.Register) == 1, TimeSpan.FromSeconds(5)));
+            return Task.CompletedTask;
+        });
+    }
+
+    // #7699 review: a repeat acknowledged on a live proof re-arms its pipe, so it is asked again after a later loss of that proof.
+    [WindowsFact("mailbox reader composition uses Windows process attribution")]
+    public async Task A_pipe_whose_repeat_was_a_no_op_is_signalled_again_after_its_partner_closes_and_the_proof_is_lost()
+    {
+        var (wireA, wireB) = (new EventWire(), new EventWire());
+        var a = InboxReaderRegistrationTests.Pipe(new([new PeerProcess(42, Started, "node.exe")], true), wireA);
+        await using var b = InboxReaderRegistrationTests.Pipe(new([new PeerProcess(42, Started, "node.exe")], true), wireB);
+        await ReaderComposition(async (_, inbox) =>
+        {
+            void Lose() { var process = source.Process; source.Process = null; source.Change(); source.Process = process; source.Change(); }
+            Assert.Equal("""{"registered":true}""", JsonSerializer.Serialize(RegisterOn(inbox, a, logs.Add)));
+            Assert.Equal("""{"registered":true}""", JsonSerializer.Serialize(RegisterOn(inbox, b, logs.Add)));
+            Lose();
+            Assert.True(SpinWait.SpinUntil(() => wireA.Events(InboxReadOps.Register) == 1 && wireB.Events(InboxReadOps.Register) == 1, TimeSpan.FromSeconds(5)));
+            Assert.Equal("""{"registered":true}""", JsonSerializer.Serialize(RegisterOn(inbox, a, logs.Add)));
+            Assert.Equal("""{"registered":true}""", JsonSerializer.Serialize(RegisterOn(inbox, b, logs.Add)));
+            await a.DisposeAsync();
+            Lose();
+            Assert.True(SpinWait.SpinUntil(() => wireB.Events(InboxReadOps.Register) == 2, TimeSpan.FromSeconds(5)));
+        });
+    }
+
+    // #7699 review: an ambiguous ancestry can clear with the session's incarnation unchanged; the waiter is asked once it binds.
+    [WindowsFact("mailbox reader composition uses Windows process attribution")]
+    public async Task A_pipe_refused_as_ambiguous_is_signalled_when_the_ambiguity_clears_without_a_new_incarnation()
+    {
+        const string Other = "1f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b";
+        var wire = new EventWire();
+        await using var pipe = InboxReaderRegistrationTests.Pipe(new([new PeerProcess(43, Started, "pwsh.exe"), new PeerProcess(42, Started, "node.exe")], true), wire);
+        source.Others[Other] = new(43, Started);
+        await ReaderComposition(async (_, inbox) =>
+        {
+            Assert.Equal("ancestry-ambiguous", Assert.IsType<InboxReply>(RegisterOn(inbox, pipe, logs.Add)).Refused);
+            source.Change();
+            await Task.Delay(200);
+            Assert.Equal(0, wire.Events(InboxReadOps.Register));
+            source.Others.Remove(Other);
+            source.Change();
+            Assert.True(SpinWait.SpinUntil(() => wire.Events(InboxReadOps.Register) == 1, TimeSpan.FromSeconds(5)));
+            source.Change();
+            await Task.Delay(200);
+            Assert.Equal(1, wire.Events(InboxReadOps.Register));
+        });
+    }
+
     sealed class WindowsTheoryAttribute : TheoryAttribute
     {
         public WindowsTheoryAttribute(string why)

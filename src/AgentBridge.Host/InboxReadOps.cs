@@ -42,7 +42,8 @@ public sealed class InboxReadOps
         ops?.Readers.RegistrationAttempted(local);
         if (ops?.reader() is not { } reader)
         {
-            if (attributed is not null) { ops?.Readers.Want(local, attributed, null); }
+            // #7699: the mailbox may have opened since the check above, so ask again once the waiter is recorded.
+            if (attributed is not null) { ops?.Readers.Want(local, attributed, null); ops?.Signal(); }
             return Refuse("unavailable", Register, log);
         }
         string? session, name; string?[] verbs;
@@ -62,12 +63,16 @@ public sealed class InboxReadOps
         if (name != ProvenReaderGate.Capability || !verbs.Contains("read")) { return Forget(ops, local, "reader", log); }
         if (attributed is null) { return Forget(ops, local, "unattributed", log); }
         if (attributed != session) { return Forget(ops, local, "session-mismatch", log); }
-        // #7699: a repeat while this pipe's proof is live changes nothing, so it costs no ancestry walk and writes no log.
+        // #7699: a repeat while this pipe's proof is live changes nothing, so it costs no ancestry walk and writes no log. It
+        // re-arms the pipe, as a full registration does, so a later loss of that proof asks it again.
         if (ops.adverts is { } adverts && ops.Readers.Live(local) is { } live && live.Session == session && adverts.Proven.Contains(live))
-        { return new { registered = true }; }
+        { ops.Readers.Want(local, session, null); return new { registered = true }; }
         if (reader.Resolve(session, local.Peer?.Ancestry ?? ProcessAncestry.Unknown, out var refused) is not { } bound)
         {
-            ops.Readers.Want(local, session, ops.adverts?.Incarnation(session));
+            // A refusal can clear with the incarnation unchanged (an ambiguity resolving), so the pipe waits on binding, not on a
+            // new incarnation; asking again covers a change applied between the bind and recording the waiter.
+            ops.Readers.Want(local, session, null);
+            ops.Signal();
             return refused;
         }
         if (!ops.Readers.Add(local, new(new(bound.Id, bound.Process.Id, bound.Process.StartedAt?.UtcTicks ?? 0), name, ["read"])))
@@ -117,12 +122,14 @@ public sealed class InboxReadOps
         return Refuse(reason, Register, log);
     }
 
-    // #7699: ask each reader pipe whose proof is not live to register again, once for each incarnation it could now bind to.
+    // #7699: ask each reader pipe whose proof is not live to register again, once for each incarnation it can now bind to. The
+    // bind is checked outside the registrations' lock, then each pipe is marked only if no other signal took it meanwhile.
     internal void Signal()
     {
-        if (reader() is null || adverts is null) { return; }
+        if (reader() is not { } r || adverts is null) { return; }
         var proven = adverts.Proven.ToHashSet();
-        foreach (var pipe in Readers.Due(adverts.Incarnation, proven)) { _ = Ask(pipe); }
+        var ready = Readers.Due(adverts.Incarnation, proven).Where(d => r.Binds(d.Session, d.Pipe.Peer?.Ancestry ?? ProcessAncestry.Unknown));
+        foreach (var pipe in Readers.Mark([.. ready])) { _ = Ask(pipe); }
 
         static async Task Ask(LocalChannel pipe)
         {
@@ -165,21 +172,36 @@ internal sealed class InboxReaders : IInboxReaderAdverts
 
     internal DoorbellTarget? Live(LocalChannel channel) { lock (gate) { return open.TryGetValue(channel, out var t) ? t : null; } }
 
-    // The pipes to ask now: no live proof, and a live incarnation of their session they have not yet been asked to bind to.
-    internal List<LocalChannel> Due(Func<string, DoorbellTarget?> incarnation, ISet<DoorbellTarget> proven)
+    // The pipes that may be asked now: no live proof, and a live incarnation of their session they have not yet been asked to bind to.
+    internal List<(LocalChannel Pipe, string Session, DoorbellTarget Now)> Due(Func<string, DoorbellTarget?> incarnation, ISet<DoorbellTarget> proven)
     {
-        List<LocalChannel> due = [];
+        List<(LocalChannel, string, DoorbellTarget)> due = [];
         lock (gate)
         {
-            foreach (var (channel, (session, signalled)) in owed.ToArray())
+            foreach (var (channel, (session, signalled)) in owed)
             {
                 if (open.TryGetValue(channel, out var target) && proven.Contains(target)) { continue; }
                 if (incarnation(session) is not { } now || now == signalled) { continue; }
-                owed[channel] = (session, now);
-                due.Add(channel);
+                due.Add((channel, session, now));
             }
         }
         return due;
+    }
+
+    // Records each pipe as asked for that incarnation, unless it was already, or re-registered for another session meanwhile.
+    internal List<LocalChannel> Mark(IEnumerable<(LocalChannel Pipe, string Session, DoorbellTarget Now)> due)
+    {
+        List<LocalChannel> asked = [];
+        lock (gate)
+        {
+            foreach (var (channel, session, now) in due)
+            {
+                if (!owed.TryGetValue(channel, out var o) || o.Session != session || o.Signalled == now) { continue; }
+                owed[channel] = (session, now);
+                asked.Add(channel);
+            }
+        }
+        return asked;
     }
 
     internal bool Add(LocalChannel channel, InboxReaderAdvert advert)
