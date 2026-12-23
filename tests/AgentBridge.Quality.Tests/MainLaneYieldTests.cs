@@ -162,14 +162,16 @@ public sealed class MainLaneYieldTests
     [InlineData("product (ubuntu-latest, 1/4)", "queued", "ubuntu-latest", 1)]
     public void A_release_job_or_pickup_after_the_first_read_cancels_nothing(string job, string status, string label, int cancels)
     {
-        var later = new Dictionary<string, string>
-        {
-            [JobsPath(200)] = Jobs(200, "completed", (job, status, label, 31), ("product (windows-latest, 3/9)", "in_progress", "self-hosted", 35)),
-        };
+        // A release job joins the still-stuck hosted shard, so only the re-read's release check can keep the lane (#8674).
+        var release = !job.StartsWith("product ", StringComparison.Ordinal);
+        (string, string, string, int)[] jobs = release
+            ? [(job, status, label, 31), ("product (ubuntu-latest, 2/4)", "queued", "ubuntu-latest", 31), ("product (windows-latest, 3/9)", "in_progress", "self-hosted", 35)]
+            : [(job, status, label, 31), ("product (windows-latest, 3/9)", "in_progress", "self-hosted", 35)];
+        var later = new Dictionary<string, string> { [JobsPath(200)] = Jobs(200, "completed", jobs) };
         var (code, log, cancelled) = Yield(Jammed, Stuck(), readsLater: later);
         Assert.Equal(0, code);
         Assert.Equal(cancels, cancelled.Count);
-        if (cancels == 0) Assert.Contains("left alone", log, StringComparison.Ordinal);
+        if (cancels == 0) Assert.Contains("started its release path or got its hosted runner before its lane was freed; left alone", log, StringComparison.Ordinal);
     }
 
     [Fact]
