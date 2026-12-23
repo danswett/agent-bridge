@@ -165,8 +165,17 @@ export class LaunchPanel {
   #optionsAt = 0;
   // Sessions the account's other machines offer: [{ hostId, machineName, key, resumable }].
   #remote = [];
-  #asking = null;
+  // The other machines that did not answer for their sessions, [{ hostId, machineName }]: said so under Resume rather than left looking like none.
+  #unlisted = [];
+  // Each ask of the other machines is numbered: an answer for a machine is used only if no ask of every machine (#remoteAll) or of
+  // that machine alone (#remoteOne) was made since, and another machine picked starts them all over.
+  #remoteAsks = 0;
+  #remoteAll = 0;
+  #remoteOne = new Map();
   #loading = null;
+  // Waiting for the choices asked for last to be drawn (#settled): told when the newest ask ends,
+  // never held up by one it superseded.
+  #drawnWaits = [];
   #error = null;
   #unwatch = null;
   #jumped = null;
@@ -311,6 +320,7 @@ export class LaunchPanel {
     e.age = h('p', { class: 'note launch-age', hidden: true });
     e.trust = h('div', { class: 'launch-trust', hidden: true });
     e.incomplete = h('p', { class: 'note launch-incomplete', hidden: true }, RESUMABLE_INCOMPLETE_NOTE);
+    e.unlisted = h('p', { class: 'note launch-unlisted', hidden: true });
     // The short form (ui.md 6.15 rule 1): the rest is in More options, and what in it differs from the defaults is named beside it while
     // it is closed. Resume a session opens it at Resume.
     e.resumeLink = h('button', { type: 'button', class: 'launch-resume-link', onclick: () => this.#resumeASession() }, 'Resume a session');
@@ -320,7 +330,7 @@ export class LaunchPanel {
       h('summary', { 'aria-describedby': 'launch-more-description' }, h('span', { class: 'launch-more-title' }, 'More options'), e.moreSummary),
       e.moreDescription,
       h('div', { class: 'launch-more-body' },
-        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'headlessNeeds', 'plan'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete] : [e.fields[name]])));
+        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'headlessNeeds', 'plan'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete, e.unlisted] : [e.fields[name]])));
     e.more.open = this.#readMoreOpen();
     e.form = h('form', { class: 'launch-form', novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.#press(); } },
       e.fields.agent, e.fields.workspace, e.resumeLink, e.fields.prompt, e.fields.fleetName, e.more,
@@ -363,7 +373,14 @@ export class LaunchPanel {
   // once while its choices show or are being asked for, superseding an ask already on its way;
   // otherwise when they next show.
   noticed(hostId) {
+    if (this.#another(hostId)) { this.#askRemotes(this.#target, { only: hostId }); return; }
     if ((this.#open || this.#loading) && this.#target?.hostId === hostId && !this.#target.held) { this.refresh(); }
+  }
+
+  // One of the other machines, whose sessions show under Resume now: what it offers is asked again on its own (#7708), never this
+  // machine's choices with it.
+  #another(hostId) {
+    return this.#open && !!this.#target?.transfers && this.#target.hostId !== hostId;
   }
 
   // What shows is the machine's kept answer, and its host has said nothing changed since (#7707).
@@ -436,9 +453,12 @@ export class LaunchPanel {
     this.#options = cached?.options ?? null;
     this.#optionsAt = cached?.options ? cached.at : 0;
     this.#remote = [];
-    this.#asking = null;
+    this.#unlisted = [];
+    this.#remoteAll = ++this.#remoteAsks;
+    this.#remoteOne.clear();
     this.#error = cached?.error ?? null;
     this.#loading = null;
+    this.#settleDrawnWaits();
     // The last machine's questions go at once: their buttons must never act on this one.
     this.els.trust.replaceChildren();
     this.els.trust.hidden = true;
@@ -531,6 +551,8 @@ export class LaunchPanel {
   // The cache learned something of a machine in the background (a first answer, or a renewed one after a reconnect).
   cacheChanged(hostId) {
     const target = this.#target;
+    // Read from what the cache now keeps, not asked again: the cache tells of every ask that settles, this one's too.
+    if (this.#another(hostId)) { this.#askRemotes(target, { only: hostId, kept: true }); return; }
     if (target?.hostId !== hostId || this.#loading) { return; }
     const c = target.cached?.();
     if (!c) { return; }
@@ -545,6 +567,7 @@ export class LaunchPanel {
 
   reopened(hostId) {
     const target = this.#target;
+    if (this.#another(hostId)) { this.#askRemotes(target, { only: hostId }); return; }
     if (target?.hostId !== hostId || this.#loading) { return; }
     if (target.inspectOnly ? this.#trustQuestions().length === 0 : !this.#options && !!this.#error) { this.refresh(); }
   }
@@ -602,19 +625,47 @@ export class LaunchPanel {
       // which shows no busy.
       this.#follow.listed(target.hostId, target.inspectOnly ? null : this.#options, this.sessions(target.hostId));
       this.#draw();
+      this.#settleDrawnWaits();
     });
     this.#draw();
     return loading;
   }
 
-  #askRemotes(target) {
+  // Every other machine asked, or only one (kept: from what the cache keeps). Each answer is shown as it comes, by machine: one still
+  // asked keeps what it last offered, and one that did not answer keeps only the session picked from it, with its key, until it says
+  // that session is gone. A machine an ask of every machine no longer names goes.
+  #askRemotes(target, { only = null, kept = false } = {}) {
     if (!target.transfers) { return; }
-    const asking = this.#asking = target.transfers.remotes().catch(() => []).then((remote) => {
-      // Only a newer ask, or another machine picked, makes this one stale: a presence update
-      // hands in a new target object for the same machine.
-      if (this.#asking !== asking) { return; }
-      this.#remote = remote;
+    const ask = ++this.#remoteAsks;
+    if (only) { this.#remoteOne.set(only, ask); } else { this.#remoteAll = ask; this.#remoteOne.clear(); }
+    const fresh = (hostId) => ask >= this.#remoteAll && ask >= (this.#remoteOne.get(hostId) ?? 0);
+    const merge = (list, whole) => {
+      const [, picked, pickedId] = /^@([^/]+)\/(.+)$/.exec(this.els.resume.value) ?? [];
+      const answered = new Map(list.map((m) => [m.hostId, m]));
+      const known = only ? [only] : [...this.#remote, ...this.#unlisted].map((m) => m.hostId);
+      const remote = new Map(this.#remote.map((m) => [m.hostId, m]));
+      const unlisted = new Map(this.#unlisted.map((m) => [m.hostId, m]));
+      for (const hostId of new Set([...answered.keys(), ...(whole ? known : [])])) {
+        if (!fresh(hostId)) { continue; }
+        const m = answered.get(hostId);
+        if (m?.failed) {
+          unlisted.set(hostId, { hostId, machineName: m.machineName });
+          const prior = hostId === picked ? remote.get(hostId) : null;
+          const keep = prior?.resumable.filter((r) => r.id === pickedId) ?? [];
+          if (keep.length) { remote.set(hostId, { ...prior, resumable: keep }); } else { remote.delete(hostId); }
+          continue;
+        }
+        unlisted.delete(hostId);
+        if (m) { remote.set(hostId, m); } else { remote.delete(hostId); }
+      }
+      this.#remote = [...remote.values()];
+      this.#unlisted = [...unlisted.values()];
       this.#draw();
+    };
+    // Only a newer ask, or another machine picked, makes this one stale: a presence update hands in a new target object for the same
+    // machine.
+    target.transfers.remotes({ only, kept, onUpdate: (list) => merge(list, false) }).catch(() => (only ? null : [])).then((remote) => {
+      if (remote) { merge(remote, true); }
     });
   }
 
@@ -733,6 +784,12 @@ export class LaunchPanel {
     const e = this.els;
     const o = this.#options;
     e.incomplete.hidden = !o?.resumableIncomplete;
+    const named = this.#unlisted.map((m) => m.machineName);
+    const names = named.length < 2 ? named.join('') : `${named.slice(0, -1).join(', ')} and ${named.at(-1)}`;
+    // As the app's (LaunchViewModel): one line for every machine whose read failed (#7708).
+    const unlisted = this.#unlisted.length === 0 ? '' : `Sessions on ${names} are not listed: ${this.#unlisted.length === 1 ? 'it' : 'they'} did not answer. Reload choices to try again.`;
+    if (e.unlisted.textContent !== unlisted) { e.unlisted.textContent = unlisted; }
+    e.unlisted.hidden = !unlisted;
     const name = this.#target?.machineName || 'this machine';
     if (this.#target?.inspectOnly) {
       const questions = this.#trustQuestions();
@@ -1275,11 +1332,21 @@ export class LaunchPanel {
     // A value no longer offered: its picker takes focus, More options opened for it, once the
     // refreshed choices are drawn (they may hide that picker, and focus is then on Launch).
     const refusal = entry.outcome === 'refused' ? classifyRefusal(entry.reason, entry.detail?.code) : null;
+    // Focused once the choices drawn are the last asked for: a newer refresh (noticed, Reload) may
+    // have replaced this one and may hide that picker. Not once the person has put the value right.
     if (refusal?.kind === 'notOffered') {
-      (refreshed ?? Promise.resolve()).then(() => {
-        if (this.#open && hostId === this.#target?.hostId && this.service.get(hostId)?.request === entry.request) { this.#focusPicker(refusal.control); }
+      const drawn = () => new Promise((resolve) => { if (this.#loading) { this.#drawnWaits.push(resolve); } else { resolve(); } });
+      (refreshed ? drawn() : Promise.resolve()).then(() => {
+        if (this.#open && hostId === this.#target?.hostId && this.service.get(hostId)?.request === entry.request
+          && this.#dismissed.get(hostId) !== entry.request) { this.#focusPicker(refusal.control); }
       });
     }
+  }
+
+  #settleDrawnWaits() {
+    const waits = this.#drawnWaits;
+    this.#drawnWaits = [];
+    for (const resolve of waits) { resolve(); }
   }
 
   #focusPicker(control) {
