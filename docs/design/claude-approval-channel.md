@@ -66,6 +66,10 @@ C ships in three PRs, each off unless `permissions.claudeApproval` is true (defa
   (`allow` or `deny`), else nothing. Before it sends, it proves the pipe server is the host (the server process's image and owner, as
   `agent.hello` checks the client), so a same-user process squatting the pipe name cannot hand it an allow. The file-based
   `ClaudeApproval.AuthenticatedChannel` contract is retired, not enabled.
+  Built, first half (#9069): `ClaudeApprovalClient` (the proof: the server's image is the one the hook pointer's `host` names, and its owner and
+  elevation are this user's; then `hello`, `agent.hello` with the inherited `AGENT_BRIDGE_TOKEN`, `approval.wait`), `claude permission` in
+  `HookRunner` (not spooled; no credential, pointer or proof prints nothing), and `pipe`/`host` in the pointer. Not yet registered with Claude.
+  Not stopped: a same-user process that can rewrite the pointer or replace the host image it names.
 - **C3, surfaces.** `host-answers.md`, the app's Approve/Deny on a Claude prompt, and push, from the listing in C1. No change to the protocol's shape.
 
 Never: an allow without a person's relay-authenticated answer, a timeout or default allow, or "remember".

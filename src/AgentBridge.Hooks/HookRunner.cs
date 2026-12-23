@@ -59,6 +59,12 @@ public static class HookRunner
             var (agent, hook) = (rest[0], rest[1]);
             // Known before anything below can throw, so a failure note this run could not leave is still logged against it.
             running = (agent, hook);
+            if (agent == "claude" && hook == ClaudePermissionHook)
+            {
+                reply = forced ? "" : ClaudePermission(stdin, env);
+                Reply();
+                return 0;
+            }
             reply = SpoolContract.Reply(agent, hook);
             if (reply is null) { return 0; }
             // Copilot's ask_user needs nothing from its event to be let through (invariant 3), and
@@ -171,6 +177,39 @@ public static class HookRunner
         }
     }
 
+    public const string ClaudePermissionHook = "permission";
+    // The host's verdict on Claude's PermissionRequest (#1003 C2, not spooled), else nothing; why is logged in one word, never the event or the credential.
+    static string ClaudePermission(Stream stdin, HookEnvironment env)
+    {
+        var (finished, utf8, whole) = ReadInput(stdin, env.InputWait);
+        var runtime = RuntimeRoot(env.ExecutableDirectory).Root;
+        string? why = null, verdict = null;
+        if (!finished || !whole) { why = "event"; }
+        else if (HostPipe(env.ExecutableDirectory) is not var (pipe, host)) { why = "pointer"; }
+        else if (env.Token()?.Trim() is not { Length: > 0 } token) { why = "credential"; }
+        else if (Encoding.UTF8.GetString(Trim(utf8)) is not { Length: > 0 and <= ClaudeApprovalClient.MaxEvent } text) { why = "event"; }
+        else { verdict = env.AskHost(pipe, host, token, text, reason => why = reason); }
+        if (runtime is not null) { SpoolContract.Record(runtime, "claude", ClaudePermissionHook, verdict ?? "none", why, env.Now(), env.ElapsedMs()); }
+        return ClaudeApprovalClient.Reply(verdict);
+    }
+
+    // The host's pipe and image the pointer names (written by the host that last started serving), or null.
+    public static (string Pipe, string Host)? HostPipe(string? executableDirectory)
+    {
+        if (string.IsNullOrEmpty(executableDirectory)) { return null; }
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(executableDirectory, PointerFile)));
+            var root = doc.RootElement;
+            return root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("pipe", out var p) && p.ValueKind == JsonValueKind.String && p.GetString() is { Length: > 0 } pipe
+                && root.TryGetProperty("host", out var h) && h.ValueKind == JsonValueKind.String && h.GetString() is { Length: > 0 } host
+                && Path.IsPathFullyQualified(host) && string.Equals(Path.GetFileName(host), "agent-bridge-host.exe", StringComparison.OrdinalIgnoreCase)
+                ? (pipe, host) : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return null; }
+    }
+
     // The runtime root the pointer beside the program names, or null with why.
     public static (string? Root, string? Problem) RuntimeRoot(string? executableDirectory)
     {
@@ -273,6 +312,11 @@ public sealed class HookEnvironment
     // The same for Copilot's ask_user, which is let through before its event is read: the agent
     // waits for the process too, and the event is only for the record.
     public TimeSpan LetThroughInputWait { get; init; } = TimeSpan.FromMilliseconds(500);
+    // The session's credential, which the host gave the agent it launched; the hook inherits it and hands it only to a proven host.
+    public Func<string?> Token { get; init; } = () => Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN");
+    // Asks the host (pipe, host image, credential, event, log of one word) for a verdict: allow, deny or null.
+    public Func<string, string, string, string, Action<string>, string?> AskHost { get; init; } = (pipe, host, token, ev, log) =>
+        OperatingSystem.IsWindows() ? ClaudeApprovalClient.AskAsync(pipe, host, token, ev, log).GetAwaiter().GetResult() : null;
 
     // How long the agent has waited on this process, from when the OS started it.
     static long SinceStart()
