@@ -1,7 +1,8 @@
 namespace AgentBridge.Quality.Tests;
 
-// landing-verdict (docs/design/landing-train.md, slice T5) against an offline GitHub that answers four reads: the
-// candidate's pull request, main, GitHub's test merge commit and quality-gate's check runs on the tip.
+// landing-verdict (docs/design/landing-train.md, slice T5) against an offline GitHub that answers these reads: the
+// candidate's pull request, main, GitHub's test merge commit, CI's pull request runs on the tip (before and after the
+// gates) and the quality-gate and app-gate check runs on it.
 public sealed class LandingVerdictTests : IDisposable
 {
     static string Hex(char c) => new(c, 40);
@@ -11,15 +12,20 @@ public sealed class LandingVerdictTests : IDisposable
 
     public void Dispose() { File.Delete(summary); File.Delete(outputs); }
 
-    // pull: "state head-ref head-sha base-ref head-repo merge-sha". merge: "tree parents". gates: what the jq prints.
-    (int Exit, string Log) Run(string? pull = null, string? main = null, string? merge = null, string gates = "completed=success", string failing = "")
+    // pull: "state head-ref head-sha base-ref head-repo merge-sha". merge: "tree parents". runs ("run:attempt:status"),
+    // gates and app ("status=conclusion@run"): what the jq prints; rerun is the second answer for runs, when it differs.
+    (int Exit, string Log) Run(string? pull = null, string? main = null, string? merge = null, string gates = "completed=success@1", string failing = "",
+        string runs = "1:1:completed", string app = "completed=success@1", string? rerun = null)
     {
+        var runsRead = 0;
         (int, string, string) Gh(IReadOnlyList<string> a)
         {
             Assert.Equal(("api", "--jq", 4), (a[0], a[2], a.Count));
             var path = a[1]["repos/o/r/".Length..];
             var kind = path == "pulls/7" ? "pull" : path == "git/ref/heads/main" ? "main" : path == "git/commits/" + Merge ? "merge"
-                : path == $"commits/{Tip}/check-runs?check_name=quality-gate&filter=latest&per_page=100" ? "gates" : "other";
+                : path == $"actions/workflows/ci.yml/runs?head_sha={Tip}&event=pull_request&per_page=100" ? "runs"
+                : path == $"commits/{Tip}/check-runs?check_name=quality-gate&filter=latest&per_page=100" ? "gates"
+                : path == $"commits/{Tip}/check-runs?check_name=app-gate&filter=latest&per_page=100" ? "app" : "other";
             calls.Add(kind);
             if (kind == "other" || failing == kind) return (1, "", "gh: refused (HTTP 500)");
             return (0, kind switch
@@ -27,6 +33,8 @@ public sealed class LandingVerdictTests : IDisposable
                 "pull" => pull ?? $"open landing/abc-1 {Tip} main o/r {Merge}",
                 "main" => main ?? Main,
                 "merge" => merge ?? $"{Tree} {Main},{Tip}",
+                "runs" => runsRead++ == 0 ? runs : rerun ?? runs,
+                "app" => app,
                 _ => gates,
             } + "\n", "");
         }
@@ -34,7 +42,7 @@ public sealed class LandingVerdictTests : IDisposable
         File.WriteAllText(summary, ""); File.WriteAllText(outputs, "");
         using var log = new StringWriter();
         var exit = LandingVerdictCommand.Run(["--repository", "o/r", "--pr", "7", "--main", Main, "--tip", Tip, "--tree", Tree, "--summary", summary, "--output", outputs], log, Gh);
-        // It only reads, and only these four things.
+        // It only reads, and only these things.
         Assert.DoesNotContain("other", calls);
         return (exit, log.ToString().ReplaceLineEndings("\n"));
     }
@@ -46,24 +54,66 @@ public sealed class LandingVerdictTests : IDisposable
     }
 
     [Fact]
-    public void Green_needs_the_tested_merge_to_be_the_candidate_and_quality_gate_to_succeed()
+    public void Green_needs_the_tested_merge_to_be_the_candidate_and_both_gates_of_a_finished_run_to_succeed()
     {
-        Says("green", "quality-gate succeeded on the tip", Run());
-        Assert.Equal("pull main merge gates", string.Join(' ', calls));
+        Says("green", "quality-gate and app-gate succeeded on the tip", Run());
+        Assert.Equal("pull main merge runs gates app runs", string.Join(' ', calls));
     }
 
     [Theory]
-    [InlineData("completed=failure", "failure")]
-    [InlineData("completed=success completed=cancelled", "cancelled")]
-    [InlineData("completed=timed_out completed=failure completed=failure", "timed_out, failure")]
-    public void A_finished_quality_gate_that_did_not_succeed_is_red(string gates, string ended) =>
-        Says("red", "quality-gate ended " + ended, Run(gates: gates));
+    [InlineData("completed=failure@1", "completed=success@1", "quality-gate failure")]
+    [InlineData("completed=success@1 completed=cancelled@1", "completed=success@1", "quality-gate cancelled")]
+    [InlineData("completed=timed_out@1 completed=failure@1 completed=failure@1", "completed=success@1", "quality-gate timed_out, quality-gate failure")]
+    // quality-gate leaves the app's packaging and tests to app-gate: a green quality-gate alone is not green.
+    [InlineData("completed=success@1", "completed=failure@1", "app-gate failure")]
+    [InlineData("completed=failure@1", "completed=cancelled@1", "quality-gate failure, app-gate cancelled")]
+    // A finished run that made no such gate (a fast ring's gate has another name) tested less than landing needs.
+    [InlineData("", "completed=success@1", "no quality-gate")]
+    [InlineData("completed=success@1", "", "no app-gate")]
+    // A gate of a run that is not one of the tip's pull request runs is no gate.
+    [InlineData("completed=success@9", "completed=success@1", "no quality-gate")]
+    [InlineData("completed=success@1", "completed=success@0", "no app-gate")]
+    public void A_finished_run_whose_gates_did_not_both_succeed_is_red(string gates, string app, string ended) =>
+        Says("red", "CI on the tip ended " + ended, Run(gates: gates, app: app));
 
     [Theory]
-    [InlineData("", "quality-gate has not started on the tip")]
-    [InlineData("in_progress=none", "quality-gate has not finished on the tip")]
-    [InlineData("completed=failure queued=none", "quality-gate has not finished on the tip")]
-    public void A_quality_gate_that_has_not_finished_is_pending_not_red(string gates, string reason) => Says("pending", reason, Run(gates: gates));
+    [InlineData("in_progress=none@1", "completed=success@1", "quality-gate has not finished on the tip")]
+    [InlineData("completed=failure@1 queued=none@1", "completed=success@1", "quality-gate has not finished on the tip")]
+    [InlineData("completed=success@1", "in_progress=none@1", "app-gate has not finished on the tip")]
+    public void A_gate_that_has_not_finished_is_pending_not_red(string gates, string app, string reason) => Says("pending", reason, Run(gates: gates, app: app));
+
+    // A re-run keeps the earlier attempt's gates in view until the new attempt makes its own (ci.yml, quality-gate), so
+    // while any run of the tip is unfinished the gates are not even read: an old green is not green, an old red not red.
+    [Theory]
+    [InlineData("", "CI has not started on the tip")]
+    [InlineData("1:2:in_progress", "CI has not finished on the tip")]
+    [InlineData("1:2:queued", "CI has not finished on the tip")]
+    [InlineData("2:1:pending 1:1:completed", "CI has not finished on the tip")]
+    public void An_unfinished_run_is_pending_whatever_the_earlier_attempts_gates_say(string runs, string reason)
+    {
+        Says("pending", reason, Run(runs: runs));
+        Assert.Equal("pull main merge runs", string.Join(' ', calls));
+        Says("pending", reason, Run(runs: runs, gates: "completed=failure@1"));
+    }
+
+    // An attempt that started, or started and ended, between the two reads of the runs: the gates read may be the old ones.
+    [Theory]
+    [InlineData("1:2:in_progress")]
+    [InlineData("1:2:completed")]
+    [InlineData("2:1:completed 1:1:completed")]
+    [InlineData("")]
+    public void A_run_that_changed_while_the_gates_were_read_is_pending(string rerun)
+    {
+        Says("pending", "CI was run again on the tip while its result was read", Run(rerun: rerun));
+        Says("pending", "CI was run again on the tip while its result was read", Run(rerun: rerun, gates: "completed=failure@1"));
+    }
+
+    [Fact]
+    public void Every_run_of_the_tip_counts_and_each_ones_gates()
+    {
+        Says("green", "quality-gate and app-gate succeeded on the tip", Run(runs: "2:1:completed 1:3:completed", gates: "completed=success@2", app: "completed=success@1 completed=success@2"));
+        Says("red", "CI on the tip ended app-gate failure", Run(runs: "2:1:completed 1:3:completed", app: "completed=success@1 completed=failure@2"));
+    }
 
     [Fact]
     public void No_test_merge_yet_is_pending_and_the_gate_is_not_read()
@@ -117,7 +167,9 @@ public sealed class LandingVerdictTests : IDisposable
     [InlineData("pull", "pull request #7")]
     [InlineData("main", "main")]
     [InlineData("merge", "GitHub's test merge")]
-    [InlineData("gates", "quality-gate's check runs")]
+    [InlineData("runs", "CI's result on the tip")]
+    [InlineData("gates", "CI's result on the tip")]
+    [InlineData("app", "CI's result on the tip")]
     public void A_read_that_fails_is_exit_1_and_no_verdict(string failing, string what)
     {
         var run = Run(failing: failing);
@@ -126,13 +178,15 @@ public sealed class LandingVerdictTests : IDisposable
     }
 
     [Theory]
-    [InlineData("open landing/abc-1", null, null, "completed=success", "pull request #7")]
-    [InlineData(null, "main", null, "completed=success", "main")]
-    [InlineData(null, null, "tree", "completed=success", "GitHub's test merge")]
-    [InlineData(null, null, null, "completed=success {", "quality-gate's check runs")]
-    public void An_answer_that_is_not_the_expected_shape_is_exit_1_and_no_verdict(string? pull, string? main, string? merge, string gates, string what)
+    [InlineData("open landing/abc-1", null, null, "completed=success@1", "1:1:completed", "pull request #7")]
+    [InlineData(null, "main", null, "completed=success@1", "1:1:completed", "main")]
+    [InlineData(null, null, "tree", "completed=success@1", "1:1:completed", "GitHub's test merge")]
+    [InlineData(null, null, null, "completed=success@1 {", "1:1:completed", "CI's result on the tip")]
+    [InlineData(null, null, null, "completed=success", "1:1:completed", "CI's result on the tip")]
+    [InlineData(null, null, null, "completed=success@1", "1:completed", "CI's result on the tip")]
+    public void An_answer_that_is_not_the_expected_shape_is_exit_1_and_no_verdict(string? pull, string? main, string? merge, string gates, string runs, string what)
     {
-        var run = Run(pull, main, merge, gates);
+        var run = Run(pull, main, merge, gates, runs: runs);
 
         Assert.Equal((1, $"::error::landing-verdict: {what} could not be read; no verdict\n", ""), (run.Exit, run.Log, File.ReadAllText(outputs)));
     }
