@@ -31,6 +31,7 @@ public sealed partial class FleetListTests
         ["agentKind"] = "dark: published only to a relay offering rosterExecutionIdentityV1, which production does not yet send (cut 7)",
         ["hostVersion"] = "dark: published only to a relay offering rosterExecutionIdentityV1, which production does not yet send (cut 7)",
         ["cliVersion"] = "dark: its producer is cut 7b (#7361), behind the same rosterExecutionIdentityV1 flag",
+        ["stopIntent"] = "dark: published only to a relay offering rosterStopIntentV1, which production does not yet send (cut 16a)",
     };
 
     static readonly Dictionary<string, string> NotListedRecord = new(StringComparer.Ordinal)
@@ -48,6 +49,7 @@ public sealed partial class FleetListTests
         ["manifest"] = "R2 shard envelope; no FleetPublisher producer (roster-r2-transport.md)",
         ["shards"] = "R2 shard envelope; no FleetPublisher producer (roster-r2-transport.md)",
         ["health"] = "listed only from a pinned serving host's verified signature (MachineHealthTests)",
+        ["machineMetadata"] = "TODO #6398: no FleetPublisher producer for the R2 machine-metadata groups (#4969)",
     };
 
     static HashSet<string> Admitted(string field) =>
