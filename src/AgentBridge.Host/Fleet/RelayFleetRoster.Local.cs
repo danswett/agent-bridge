@@ -138,7 +138,7 @@ public sealed partial class RelayFleetRoster
         // Clone() on the registry's non-disposable elements would retain the entire historical machine frame.
         var machine = ReadMachine(input.Id, input.Header(), rec, null, healthRoster,
             (i, s) => prior is not null && i < prior.Rows.Length && SameBytes(prior.Rows[i], s)
-                ? prior.Machine.Sessions[i] : ReadSession(JsonSerializer.SerializeToElement(s)));
+                ? prior.Machine.Sessions[i] : ReadSession(JsonSerializer.SerializeToElement(s)), vetted: true, key: key);
         // An unchanged list keeps its instance, so its cached session index is reused too.
         if (prior is not null && machine.Sessions.Count == prior.Machine.Sessions.Count
             && machine.Sessions.Zip(prior.Machine.Sessions).All(p => ReferenceEquals(p.First, p.Second)))
