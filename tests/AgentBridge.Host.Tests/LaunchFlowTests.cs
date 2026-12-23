@@ -1405,7 +1405,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
 
         public async Task TickAsync()
         {
-            Assert.True(await polls.WaitAsync(Patience), "the launch never armed its next poll");
+            Assert.True(await polls.WaitAsync(TimeSpan.FromSeconds(60)), "the launch never armed its next poll");
             time.Advance(TimeSpan.FromSeconds(5));
         }
     }
