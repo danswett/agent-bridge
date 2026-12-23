@@ -83,6 +83,17 @@ export const LaunchOutcomes = Object.freeze(['started', 'unconfirmed', 'busy', '
 // Something may have started: an outcome from a newer host is never read as refused.
 export const readLaunchOutcome = (v) => (LaunchOutcomes.includes(v) ? v : 'unconfirmed');
 
+// ui.md 6.15 rule 4: why the Headless tick is absent, said where it would be; null where it applies (or no agent is picked). The top-level
+// flag is Copilot's alone (a stated false wins); Codex's is only agents[codex].headless. A host restriction is never overridden.
+export function headlessAbsent({ agent, machineHeadless, resumed, isolate, machine }) {
+  if (!agent) { return null; }
+  const why = (s) => `Headless isn't available ${s}`;
+  if (resumed) { return why('for a resumed session'); }
+  if (agent.id === 'copilot' && (machineHeadless ?? agent.headless) !== true) { return why(`on ${machine || 'this machine'}`); }
+  if (agent.id !== 'copilot' && !(agent.id === 'codex' && agent.headless)) { return why(`for ${agent.label}`); }
+  return isolate ? why('for an isolated workspace') : null;
+}
+
 const utf8 = (s) => new TextEncoder().encode(s).length;
 const cut = (s) => { let out = ''; for (const ch of s) { if (utf8(out + ch) > 64) { break; } out += ch; } return out; };
 const isControl = (c) => /[\u0000-\u001f\u007f-\u009f]/.test(c);
@@ -200,6 +211,8 @@ export function readLaunchOptions(raw) {
     headless: typeof o.headless === 'boolean' ? o.headless : null,
     // #8558: with headless, the permissions a headless launch needs (allowAll: a headless session cannot answer permission prompts).
     headlessPermissions: str(o.headlessPermissions),
+    // The host's agent launch switch is on: a new session may be given the agent launch scope (v1-launch.md agentScope).
+    agentLaunch: o.agentLaunch === true,
     trust: (Array.isArray(o.trust) ? o.trust : []).map(readTrustQuestion).filter(Boolean),
     // From a host with launch.options.notice: the answer's version, which its notices name.
     ...(Number.isSafeInteger(o.version) ? { version: o.version } : {}),
