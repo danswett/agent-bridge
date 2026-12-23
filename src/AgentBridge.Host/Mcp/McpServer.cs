@@ -403,6 +403,9 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 { throw new McpToolException($"A session-id lookup does not take {idExtra}."); }
                 Machine();
                 break;
+            case "find_fleet_session" when !a.ContainsKey("sessionId") && !a.ContainsKey("name") && !a.ContainsKey("displayRole") && !a.ContainsKey("roleClass") && !a.ContainsKey("subject"):
+                // As sessions find: no selector is exit 2 before the host, connected or not.
+                throw new McpToolException("Give sessionId, displayRole, name, or roleClass with subject.");
             case "find_fleet_session" when a.ContainsKey("name"):
                 if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("name" or "machine")) is { } mixed)
                 { throw new McpToolException($"A name lookup takes only name and machine, not {mixed}."); }

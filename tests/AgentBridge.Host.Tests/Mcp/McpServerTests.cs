@@ -693,6 +693,8 @@ public sealed class McpServerTests
     [InlineData("tok", "find_fleet_session", "{\"sessionId\":\"Old name\"}", 2)]
     [InlineData("tok", "find_fleet_session", "{\"sessionId\":\"0123456789abcdef\",\"machine\":\"m\"}", 2)]
     [InlineData("tok", "find_fleet_session", "{\"sessionId\":\"0123456789abcdef\",\"bogus\":true}", 2)]
+    [InlineData("tok", "find_fleet_session", "{}", 2)]
+    [InlineData("down", "find_fleet_session", "{}", 2)]
     public async Task On_the_stdio_connection_a_failure_keeps_the_kind_its_CLI_verb_reports(string token, string tool, string args, int exit)
     {
         var root = Directory.CreateTempSubdirectory("mcp-kind-").FullName;
