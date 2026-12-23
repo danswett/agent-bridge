@@ -3827,8 +3827,10 @@ slice lands in both. #7717's CI gallery shows each state from fake hosts. Apple 
 only, the same fields and rules; the native form is that track's decision.
 
 1. **The short form** (Q1, #7719). In this order: **Machine**, **Agent**, **Workspace**,
-   **First message**, **Fleet name**, then **More options** and **Launch**. Today all twelve
-   or more fields show at once.
+   **First message**, **Fleet name**, then **More options** and **Launch**. **Today** both
+   clients draw this form, the summary line and the Resume a session link (#7781, #7786, #8455);
+   More options still holds Profile until #7720 (Account), and the PWA's has no May start agents
+   or Role until #7713.
    - **More options** is one disclosure holding, in this order: **Resume**, **Account**,
      **Model**, **Effort**, **Context**, **Permissions**, **Headless**, **May start agents**
      and **Role**. A control that does not apply (rules 4 to 6) is absent, not dimmed.
@@ -3969,7 +3971,7 @@ only, the same fields and rules; the native form is that track's decision.
 
    | Outcome | Line | Next |
    |---|---|---|
-   | `started` | none: the new session opens | The session's page, focus on its reply box (A4). Not listed yet: "Session started." with **Open session**, which opens it once it is listed (§7, late registration) |
+   | `started` | none: the new session opens | The session's page, focus on its reply box (A4). Not listed yet: "Session started." with **Open session**, which opens it once it is listed (§7, late registration). **Today** in both clients |
    | `unconfirmed`, or an outcome the client doesn't know | "Started, but not confirmed: *reason*. Check *machine* before launching again." | None. Never retried, and Launch never offers to send it again; a session that registers later reads "Session started." (§7) |
    | `busy` | The host's words, then "Try again in a moment" | Launch comes back after 2 s (§7) |
    | `refused`, no approved folder | "Not launched: no approved folder on *machine*." | **Approve a folder** (rule 7) |
