@@ -319,8 +319,9 @@ public sealed partial class SessionView
             }
             clampedToEnd = clamped && !notchToEnd;
         }
-        // A notch clamped onto a lower end part way keeps that end as its destination, so later growth is still reached.
-        if (wheelEnd is { } aim && offset >= extent - 0.5 && extent < aim) { wheelEnd = extent; }
+        // A near notch clamped onto a lower end part way keeps that end as its destination, so later growth is still
+        // reached. A far one keeps its aim: once growth moves it off the clamp it is still short of the end (#8595).
+        if (wheelEnd is { } aim && wheelNear && offset >= extent - 0.5 && extent < aim) { wheelEnd = extent; }
         // The person's own scroll (wheel, arrow, key) landing on the very end re-engages the pin (#4243; #1756 case 5),
         // so the last rows realising as the end comes into view are followed, not left above it.
         // A reply that grew during the notch moved the end on; the reader still scrolled as far as there was (wheelEnd).
@@ -441,11 +442,14 @@ public sealed partial class SessionView
     void Anchoring(ScrollViewer scroll, double to, [System.Runtime.CompilerServices.CallerMemberName] string by = "")
     {
         // A correction of ours that takes the view up within a viewport of the end is what a bounce at the bottom looks like.
-        if (to < scroll.VerticalOffset - 0.5 && scroll.ScrollableHeight - scroll.VerticalOffset <= scroll.ViewportHeight) { TracePin($"{by} moved the view up {scroll.VerticalOffset - to:0.#} near the end"); }
+        // Written as asked, with whether the list took the request: a refused one moved nothing.
+        var up = to < scroll.VerticalOffset - 0.5 && scroll.ScrollableHeight - scroll.VerticalOffset <= scroll.ViewportHeight ? scroll.VerticalOffset - to : (double?)null;
         layoutStorm.Run();
         anchoring = to;
         anchorAt = to;
-        if (!ChangeConversationView(scroll, to)) { anchoring = null; }
+        var taken = ChangeConversationView(scroll, to);
+        if (!taken) { anchoring = null; }
+        if (up is { } rise) { TracePin($"{by} asked to move the view up {rise:0.#} near the end{(taken ? "" : ", refused")}"); }
     }
 }
 
