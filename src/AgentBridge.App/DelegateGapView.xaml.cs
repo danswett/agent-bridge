@@ -68,10 +68,11 @@ public sealed partial class DelegateGapView : UserControl
         if (!ReferenceEquals(focused, Toggle) && !ReferenceEquals(focused, Working)) { return; }
         var to = l.FocusAfterChange(ReferenceEquals(focused, Toggle));
         if (to == FoldFocus.Stay) { return; }
+        var view = View();
         DispatcherQueue.TryEnqueueGuarded(() =>
         {
             if (to == FoldFocus.Toggle) { Toggle.Focus(FocusState.Programmatic); }
-            else { SessionView.FirstDelegateLink(Rule)?.Focus(FocusState.Programmatic); }
+            else { FirstNameOrPlace(view)?.Focus(FocusState.Programmatic); }
         });
     }
 
@@ -84,10 +85,15 @@ public sealed partial class DelegateGapView : UserControl
         return l.FocusAfterChange(ReferenceEquals(from, Toggle)) switch
         {
             FoldFocus.Toggle => ReferenceEquals(e.NewFocusedElement, Toggle) || e.TrySetNewFocusedElement(Toggle),
-            FoldFocus.FirstName => SessionView.FirstDelegateLink(Rule) is { } first && e.TrySetNewFocusedElement(first),
+            FoldFocus.FirstName => FirstNameOrPlace(View()) is { } first && e.TrySetNewFocusedElement(first),
             _ => false,
         };
     }
+
+    // With no name left in the gap (Earlier emptied as history loaded), focus goes where the
+    // delegates are listed, as the live fold's does, rather than be left with nothing (#9577). The
+    // view is found before the gap can leave the tree.
+    Control? FirstNameOrPlace(SessionView? view) => SessionView.FirstDelegateLink(Rule) ?? view?.DelegatesPlace();
 
     SessionView? View()
     {

@@ -629,7 +629,7 @@ public sealed partial class SessionView : UserControl
 
     // Where the delegates are listed, for focus to go to when no line has a name: the strip at three
     // panes, else the Delegates tab.
-    Control? DelegatesPlace()
+    internal Control? DelegatesPlace()
     {
         if (DelegateStrip.Visibility == Visibility.Visible && DelegateStrip.ContainerFromIndex(0) is Control item) { return item; }
         return Tabs.Visibility == Visibility.Visible && DelegatesTab.Visibility == Visibility.Visible ? DelegatesTab : null;
