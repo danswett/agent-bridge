@@ -65,7 +65,8 @@ public sealed class SessionService
     public Func<bool> LoadEnabled { get; init; } = () => true;
     public LoadService? Load { get; init; }
     internal FleetAutoLaunch? FleetAutoLaunch { get; set; }
-    internal void PublishLaunchAlias(string principal, string request, LaunchRequest source, LaunchResult result) => launcher?.PublishAlias(principal, request, source, result);
+    internal void PublishLaunchAlias(string principal, string request, LaunchRequest source, LaunchResult result, string? account = null) =>
+        launcher?.PublishAlias(principal, request, source, result, account);
     internal void ObserveAgentLaunches(AgentPipeLaunch launches, AgentLaunchGate gate)
     {
         if (launcher is null) { return; }
@@ -101,7 +102,7 @@ public sealed class SessionService
         var since = list && data.TryGetProperty("since", out var minutes) ? minutes.GetInt32() : 15;
         if (since is < 0 or > 43200) { throw new ArgumentException("since must be 0 to 43200 minutes"); }
         var live = source.Snapshot().Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
-        LaunchStatus Project(LaunchStatus r) => r with { SourceRequest = null, Principal = null, Registered = r.Session is not null && live.Contains(r.Session),
+        LaunchStatus Project(LaunchStatus r) => r with { SourceRequest = null, Principal = null, Account = null, Registered = r.Session is not null && live.Contains(r.Session),
             Session = r.Session is not null ? Guid.Parse(r.Session).ToString("N")[..16] : null };
         var rows = launcher?.LaunchStatuses() ?? [];
         var matching = list ? [] : rows.Where(r => Guid.Parse(r.Request) == Guid.Parse(request!)).Take(2).ToArray();

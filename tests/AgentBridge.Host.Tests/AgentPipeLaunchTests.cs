@@ -2883,9 +2883,9 @@ public sealed class AgentPipeLaunchTests : IDisposable
         public List<LaunchStatus> Statuses { get; } = [];
         public LaunchStatusLedger? Ledger;
         public IReadOnlyList<LaunchStatus> LaunchStatuses() => Ledger?.Read() ?? Statuses;
-        public void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result) =>
+        public void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result, string? account = null) =>
             Ledger?.Publish(new(request, result.Outcome.ToString().ToLowerInvariant(), result.Session, result.Launched?.Permissions, false, DateTimeOffset.UtcNow)
-                { Principal = principal, SourceRequest = source.Request });
+                { Principal = principal, SourceRequest = source.Request, Account = account });
         public Action<LaunchRequest, string, string>? BeforeTerminal, AfterTerminal;
         public bool SkipTerminal;
         public Task<LaunchOptions> OptionsAsync(CancellationToken cancellationToken = default) => Task.FromResult(new LaunchOptions
