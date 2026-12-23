@@ -118,7 +118,7 @@ test('queue-only changes redraw the list and stale rows do not claim live lane s
 
 // #6853's bound: the figure is live only while its machine is synced. A machine that leaves presence
 // (the relay drops a silent host within its 20 s + 30 s keepalive) hides it at once, and only a
-// whole snapshot after it is back shows it again.
+// whole snapshot after it is back shows it again; while that snapshot is still coming it stays hidden.
 test('a queue figure goes when its machine leaves presence and is shown again once it is back and synced', async ({ page }) => {
   await page.goto('?demo=1&static=1');
   await page.waitForSelector('html[data-demo-ready]');
@@ -133,7 +133,12 @@ test('a queue figure goes when its machine leaves presence and is shown again on
   await page.evaluate(() => window.agentBridgeDemo.setOnline(window.agentBridgeDemo.host.machine.id, false));
   await expect(listed).toBeVisible();
   await expect(listed.locator('.row-queue')).toBeHidden();
+  // Back, its snapshot not yet whole: its rows show, but the figure is not the host's word yet.
+  await page.evaluate(() => window.agentBridgeDemo.host.holdSnapshot());
   await page.evaluate(() => window.agentBridgeDemo.setOnline(window.agentBridgeDemo.host.machine.id, true));
+  await expect(listed).toHaveAttribute('data-stale', 'confirming');
+  await expect(listed.locator('.row-queue')).toBeHidden();
+  await page.evaluate(() => window.agentBridgeDemo.host.releaseSnapshot());
   await expect(listed.locator('.row-queue')).toHaveText('2 waiting to be typed, oldest 1m');
 });
 

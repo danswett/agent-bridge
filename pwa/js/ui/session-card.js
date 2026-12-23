@@ -922,7 +922,10 @@ export class SessionCard {
     this.historyStore?.live(this.hostId, s);
     if (this.#unwatch) { this.#drawTurns(); }
     const e = this.els;
-    const state = sessionStatus(s);
+    // #6853: the queue figure is the host's word only while its machine is synced. Away, back but
+    // its snapshot still confirming, or in a return's grace, every surface drops it.
+    const figure = this.#stale ? { ...s, queueDeferral: s.queueDeferral && { ...s.queueDeferral, pendingCount: null } } : s;
+    const state = sessionStatus(figure);
     for (const el of [this.element, this.view]) {
       el.dataset.id = s.id;
       if (this.hostId) { el.dataset.hostId = this.hostId; }
@@ -963,7 +966,7 @@ export class SessionCard {
     // Rule 7 on a row: "Driven by an agent" in agent colour, in place of the status words; not over
     // rules 10-12 (#800), which say what is wrong. The glyph keeps the driven badge either way.
     const drivenDrawn = rw.driven && !ATTENTION_RULES.has(rw.rule);
-    const queue = stale ? null : queueSummary(s);
+    const queue = queueSummary(figure);
     const laneBadge = stale ? null : s.queueDeferral?.laneError ? 'Lane parked' : s.status === 'errored' ? 'Errored' : null;
     const badgeFirst = !stale && s.status === 'errored';
     const firstFact = drivenDrawn ? 'Driven by an agent' : badgeFirst ? laneBadge : rw.facts[0];
@@ -985,7 +988,7 @@ export class SessionCard {
     // does, or a driven row needing sign-in reads "Driven by an agent" over "Needs sign-in".
     // A status fact can carry a delegate's name, read without its commas there, as in the
     // glyph's name (§9.2).
-    const remaining = statusWithoutQueue(s, rw);
+    const remaining = statusWithoutQueue(figure, rw);
     this.#rowName = {
       drawn: [title, aloud(firstFact), this.labelled && this.machineName ? this.machineName : where, badgeFirst ? null : laneBadge, queue],
       unsaid: [
