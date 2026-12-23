@@ -662,9 +662,10 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
     // The lane journal's keyed notice id, modelled: a key files once, and a repeat, even from a new host run, is Known.
     readonly Dictionary<string, int> notices = [];
     readonly List<AgentAuditEntry> audit = [];
-    SystemNotice Notify(string session, string key, string text)
+    SystemNotice Notify(string session, string key, string text, SessionProcess observed)
     {
         Assert.Equal(Target.Session, session);
+        Assert.Equal(Target.Process, observed);
         Assert.StartsWith("Supervisor", text, StringComparison.Ordinal);
         notices[key] = notices.GetValueOrDefault(key) + 1;
         return new(notices[key] == 1 ? SystemNoticeOutcome.Filed : SystemNoticeOutcome.Known);

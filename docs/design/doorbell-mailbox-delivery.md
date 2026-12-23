@@ -61,7 +61,8 @@ priority, mailbox only and never typed. Its UUID is the journal's keyed derivati
 predict and take it first), so a repeat is `Known`, not filed twice.
 It is `Ended` only when the session has no process, and otherwise `Unavailable` with a code that writes no journal
 record, so a later try may still file it. The codes: `invalidNotice` (bad session, key or text), `sessionResolutionIncomplete`,
-`incarnationUnknown`, `signedOut`, `uncertain` (a write failed partway; a retry answers `Known` if it filed), `laneStopped`,
+`incarnationUnknown`,
+`incarnationChanged` (a caller bound the notice to a process the session no longer runs), `signedOut`, `uncertain` (a write failed partway; a retry answers `Known` if it filed), `laneStopped`,
 `laneUnavailable`, `noAuthority` (this lane has no restart fence to file under), `deliveryHeld`, `requestReused` (the key
 was filed with other words), `notMailbox`, `journalUncertain`, `mailbox-damaged`, `authorityChanged`, the mailbox's own
 admission codes (`storeFull`, `lowDisk`, ...), and `mailboxUnavailable` (the mailbox neither took nor typed it, with no code).
