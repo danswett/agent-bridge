@@ -453,4 +453,23 @@ public sealed class AccountKeyringTests
         records.Intercept = null;
         Assert.Equal(AccountKeyringState.Ready, (await b.Ring.PullAsync()).State);
     }
+
+    // §6 Flow 3: a refused entry is dropped from pending; one that only failed for now stays to retry.
+    [Fact]
+    public async Task A_pending_device_whose_wrap_the_relay_refuses_is_dropped_not_retried()
+    {
+        var records = new Records();
+        var a = Make(records); var b = Make(records);
+        await a.Ring.PullAsync();
+        await b.Ring.PullAsync();
+        records.PutFails.Enqueue(("keywrap", false, "conflict"));
+        await a.Ring.PullAsync();
+        Assert.Equal([b.Id], ManifestOf(records).Pending.Select(p => p.Id));
+
+        records.PutFails.Enqueue(("keywrap", false, "bad-request"));
+        await a.Ring.PullAsync();
+        Assert.Empty(ManifestOf(records).Pending);
+        Assert.Equal([a.Id], ManifestOf(records).Holders);
+        Assert.False(records.Rows.ContainsKey($"keywrap/{b.Id}"));
+    }
 }
