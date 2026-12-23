@@ -552,7 +552,7 @@ public sealed class AutoUpdater
         // Due, but held for a usage probe on the host (#238): without it, devices read the gap or
         // an install deadline while every look waited on the probe.
         return (discoveryHeld ? checksHeld : null) ?? StatusRetryWaiting ?? NeedsYou(now) ?? lastWhyNot
-            ?? (Pending is { } to && DeliveryRetryAt(to, now) is { } retry ? $"{DeliveryHold}{deliveryHoldDetail}; retrying at {retry.ToLocalTime():t}" : null)
+            ?? (Pending is { } to && DeliveryRetryAt(to, now) is { } retry ? $"{(InTurnNames() is { } names ? $"Update waiting: {names}; " : "")}{DeliveryHold}{deliveryHoldDetail}; retrying at {retry.ToLocalTime():t}" : null)
             ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
     }
 
@@ -625,7 +625,7 @@ public sealed class AutoUpdater
         if (updater.InstalledVersion is not null && Held is not null && foundAt is not null && deliveryHeldLast
             && deliveryHeldFor == Held && now - deliveryHeldSince >= DeliveryHoldAtMost)
         {
-            return $"{DeliveryHold}{deliveryHoldDetail} on all {deliveryHeldCount} tries since {deliveryHeldSince.ToLocalTime():t}";
+            return $"{DeliveryHold}{deliveryHoldDetail} on all {deliveryHeldCount} tries since {deliveryHeldSince.ToLocalTime():t}{(InTurnNames() is { } names ? $"; {names}" : "")}";
         }
         if (updater.InstalledVersion is null || Held is null || foundAt is null || now - WaitFrom(now) < WaitAtMost) { return null; }
         if (lastWhyNot is { } why) { return Chosen(why) ? null : why; }
@@ -2285,7 +2285,21 @@ public sealed class AutoUpdater
     public const string InterruptionCode = "interrupted";
     // The host's last DeliveryBusy suffix (#8864: how many sessions were still in a turn), shown with the hold's retry.
     string deliveryHoldDetail = "";
+    // #9044: the sessions the host's last refusal named as in a turn, or null when it named none (unknown, not idle).
+    IReadOnlyList<string>? deliveryHoldInTurn;
     public const string DeliveryHold = "a delivery or typing is still in progress on this machine";
+
+    // "“Title”, “Other” and session 01234567 are in a turn": each by its card title, an id not listed by its start.
+    string? InTurnNames()
+    {
+        if (deliveryHoldInTurn is not { Count: > 0 } ids) { return null; }
+        var names = ids.Take(3).Select(id => host.Sessions.All.FirstOrDefault(s => s.Id == id) is { } s
+            ? $"\u201c{Words.Middle(!string.IsNullOrWhiteSpace(s.DisplayTitle) ? s.DisplayTitle : string.IsNullOrWhiteSpace(s.Title) ? "Untitled session" : s.Title, 60)}\u201d"
+            : $"session {id[..Math.Min(8, id.Length)]}").ToList();
+        if (ids.Count > 3) { names.Add($"{ids.Count - 3} more"); }
+        var list = names.Count == 1 ? names[0] : $"{string.Join(", ", names[..^1])} and {names[^1]}";
+        return $"{list} {(ids.Count == 1 ? "is" : "are")} in a turn";
+    }
     int claimed;
     int localRestart;
     CancellationTokenSource? deliveryWait;
@@ -2496,6 +2510,7 @@ public sealed class AutoUpdater
         catch (HostRefusedException e) when (departed is null && e.Message.StartsWith(HostStopRequest.DeliveryBusy, StringComparison.Ordinal))
         {
             deliveryHoldDetail = e.Message[HostStopRequest.DeliveryBusy.Length..];
+            deliveryHoldInTurn = e.InTurn;
             var hold = DeliveryHold + deliveryHoldDetail;
             var p = prefs();
             var previous = p.UpdateDeliveryRetry;

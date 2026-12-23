@@ -1316,7 +1316,7 @@ public sealed partial class HostManager
                     timeout: replacement ? HostStopRequest.ReplacementCall + (turnWait ?? TimeSpan.Zero) : TimeSpan.FromSeconds(25), ct: ct);
                 (stopPossiblyAccepted, stoppingHost) = (true, stopping);
             }
-            catch (HostErrorException e) { throw new HostRefusedException(e.Message); }
+            catch (HostErrorException e) { throw new HostRefusedException(e.Message, e.InTurn); }
             catch (Exception e) when (e is IOException or TimeoutException)
             {
                 // The reply may have been lost after the host accepted and began stopping.
@@ -1846,8 +1846,12 @@ public sealed class WindowsLogonTasks : ILogonTasks
     }
 }
 
-// The host answered a stop or restart with no, and is still running.
-public sealed class HostRefusedException(string reason) : InvalidOperationException(reason);
+// The host answered a stop or restart with no, and is still running. InTurn: the sessions it named as in a turn
+// (#9044), or null when it named none (unknown, never "none busy").
+public sealed class HostRefusedException(string reason, IReadOnlyList<string>? inTurn = null) : InvalidOperationException(reason)
+{
+    public IReadOnlyList<string>? InTurn { get; } = inTurn;
+}
 
 // The host was not stopped: a usage probe tied to it is still finishing, or it could not say (#238).
 public sealed class HostBusyException(string reason, Exception? inner = null) : InvalidOperationException(reason, inner)
