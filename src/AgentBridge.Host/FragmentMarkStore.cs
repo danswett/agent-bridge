@@ -87,13 +87,14 @@ internal sealed class FragmentMarkStore : IFragmentMarks
         return kept;
     }
 
-    // Copilot review (#9536): a legacy mark is rewritten under its process name, unless one is already there, then its old file goes.
-    // If either step fails the mark is still kept for this read and the legacy file stays for the next.
+    // Copilot review (#9536): a legacy mark is rewritten under its process name, unless a valid one is already there, then its old file
+    // goes. If either step fails the mark is still kept for this read and the legacy file stays for the next.
     void Migrate(string legacy, FragmentMark mark)
     {
         try
         {
-            if (!File.Exists(FileOf(mark.Session, mark.ProcessId))) { Save(mark); }
+            // #9536 review: a malformed file under the process name would be pruned after the legacy file went, losing the mark.
+            if (Read(FileOf(mark.Session, mark.ProcessId)) is not { } there || there.Session != mark.Session || there.ProcessId != mark.ProcessId) { Save(mark); }
             File.Delete(legacy);
             log("stopped-handoff marks: moved a mark saved under its session name to its process name");
         }

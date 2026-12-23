@@ -119,13 +119,17 @@ public sealed partial class ReplyService
         while (options.Time.GetElapsedTime(since) < CodexPasteSettle)
         {
             await Task.Delay(options.PollInterval, options.Time);
-            if (source.ProcessOf(session) is not { } now || now.Id != pid || now != bound) { return Moved; }
+            if (!StillBound()) { return Moved; }
             ConsoleScreen screen;
             try { screen = await injector.ReadScreenAsync(pid); }
             catch (Exception e) { log($"could not read the screen to settle a marked box: {e.GetType().Name}"); return "shown"; }
+            // #9536 review: a rebind during the read makes what it saw stale.
+            if (!StillBound()) { return Moved; }
             if (screen.Rows is not { } rows || Find(AgentKind.Codex, rows, cursor: screen.Cursor) is not { Empty: true }) { return "shown"; }
         }
         return null;
+
+        bool StillBound() => source.ProcessOf(session) is { } now && now.Id == pid && now == bound;
     }
 
     // Whether the process a mark was made for is confirmed no longer running: the agent's processes were listed in full and

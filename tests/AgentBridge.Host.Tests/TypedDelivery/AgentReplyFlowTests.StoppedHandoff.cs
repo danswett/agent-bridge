@@ -357,6 +357,45 @@ public sealed partial class AgentReplyFlowTests
         Assert.Single(marks.Kept.Values);
     }
 
+    // Copilot review (#9536): discovery rebinding the session during the settle's last screen read leaves the box read the old
+    // process's: the reply is refused as stale and the mark kept, never cleared and typed into the old process.
+    [Fact]
+    public async Task A_rebind_during_the_last_settle_read_is_stale_and_keeps_the_mark()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        var live = source.ProcessOf(CodexId)!;
+        var newer = live with { Id = 401, StartedAt = live.StartedAt!.Value.AddHours(1) };
+        f.Processes.Run(AgentKind.Codex, newer.Id, startedAt: newer.StartedAt);
+        console.Rows = CodexIdle();
+        var reads = 0;
+        var control = new MemoryMarks();
+        control.Save(new FragmentMark(CodexId, live.Id, live.StartedAt!.Value));
+        // Reads until the mark is cleared: the last one is the settle's last.
+        console.AfterRead = _ => { if (!control.Kept.IsEmpty) { reads++; } };
+        var first = Replier();
+        first.UseMarks(control);
+        await first.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Empty(control.Kept);
+        var settled = reads;
+        var plans = console.Plans.Count;
+
+        var marks = new MemoryMarks();
+        marks.Save(new FragmentMark(CodexId, live.Id, live.StartedAt!.Value));
+        var rebound = new Rebound(source);
+        var service = Replier(over: rebound);
+        service.UseMarks(marks);
+        console.Rows = CodexIdle();
+        reads = 0;
+        console.AfterRead = _ => { if (++reads == settled) { rebound.Process = _ => newer; } };
+
+        var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+
+        Assert.Equal(AnswerOutcome.Stale, next.Outcome);
+        Assert.Equal(plans, console.Plans.Count);
+        Assert.Equal(live.Id, Assert.Single(marks.Kept.Values).ProcessId);
+    }
+
     sealed class WindowsListing(AgentBridge.Host.Core.Processes.IProcessInspector inner) : AgentBridge.Host.Core.Processes.IProcessInspector
     {
         public IReadOnlyList<AgentBridge.Host.Core.Processes.AgentProcess> GetAgentProcesses(AgentKind agent) => inner.GetAgentProcesses(agent);

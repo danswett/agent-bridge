@@ -50,6 +50,13 @@ public sealed class FragmentMarkStoreTests : IDisposable
         Assert.Equal(mark, Assert.Single(Open().All()));
         Assert.Equal([file], Directory.GetFiles(folder, "*.json"));
         Assert.Equal(mark, Assert.Single(Open().All()));
+
+        // #9536 review: a malformed file already under the process name is rewritten from the legacy mark, never lost with it.
+        File.Move(file, legacy);
+        File.WriteAllText(file, "{");
+        Assert.Equal(mark, Assert.Single(Open().All()));
+        Assert.Equal(mark, Assert.Single(Open().All()));
+        Assert.Equal([file], Directory.GetFiles(folder, "*.json"));
     }
 
     // Copilot review (#9132): age alone never removes a mark (only its process going does, judged by the reply service); one that
