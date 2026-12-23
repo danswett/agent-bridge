@@ -173,6 +173,17 @@ public sealed partial class FleetFindTests
         Assert.Equal(2, stream.Gets);
     }
 
+    // #9785: a p95 bound fails under parallel contention, so every fleet.find test that asserts one runs alone (#8978).
+    [Theory]
+    [InlineData("Indexed_find_1500_sessions_uses_one_fake_relay_bootstrap_and_projects_only_candidates")]
+    [InlineData("Indexed_discovery_matches_linear_candidates_on_1500_sessions_and_incomplete_machines")]
+    public void A_fleet_find_test_with_a_wall_clock_bound_runs_in_the_wall_clock_collection(string test)
+    {
+        var method = typeof(FleetFindTests).Assembly.GetTypes().SelectMany(t => t.GetMethods()).Single(m => m.Name == test);
+        var collection = method.DeclaringType!.CustomAttributes.SingleOrDefault(a => a.AttributeType == typeof(CollectionAttribute));
+        Assert.Equal(WallClockTimingCollection.Name, collection?.ConstructorArguments[0].Value);
+    }
+
     [Fact]
     public void The_machine_index_preserves_lookup_results_for_duplicates_stale_rows_and_machine_pins()
     {
