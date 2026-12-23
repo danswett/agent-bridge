@@ -2,12 +2,12 @@ import { test, expect } from '@playwright/test';
 import { row, view } from './nav.mjs';
 
 const laneFixtures = [
-  { name: 'queued', status: 'idle', queueDeferral: { reason: 'busy', pendingCount: 3, oldestAgeSeconds: 120 }, queue: '3 queued, oldest 2m' },
-  { name: 'errored', status: 'errored', queueDeferral: { reason: 'other', pendingCount: 1, oldestAgeSeconds: 45 }, queue: '1 queued, oldest 45s', badge: 'Errored' },
+  { name: 'queued', status: 'idle', queueDeferral: { reason: 'busy', pendingCount: 3, oldestAgeSeconds: 120 }, queue: '3 waiting to be typed, oldest 2m' },
+  { name: 'errored', status: 'errored', queueDeferral: { reason: 'other', pendingCount: 1, oldestAgeSeconds: 45 }, queue: '1 waiting to be typed, oldest 45s', badge: 'Errored' },
   { name: 'lane-parked', status: 'errored', attention: { kind: 'notResponding', code: 'lane-parked', reason: 'foreign-draft' },
-    queueDeferral: { reason: 'foreign-draft', laneError: 'foreign-draft', pendingCount: 4, oldestAgeSeconds: 3660 }, queue: '4 queued, oldest 1h 1m', badge: 'Lane parked' },
+    queueDeferral: { reason: 'foreign-draft', laneError: 'foreign-draft', pendingCount: 4, oldestAgeSeconds: 3660 }, queue: '4 waiting to be typed, oldest 1h 1m', badge: 'Lane parked' },
   { name: 'asking while parked', status: 'waiting', question: { id: 'q', kind: 'free', message: 'Continue?', fields: [] },
-    queueDeferral: { reason: 'composer-unverified', laneError: 'composer-unverified', pendingCount: 2 }, queue: '2 queued', badge: 'Lane parked' },
+    queueDeferral: { reason: 'composer-unverified', laneError: 'composer-unverified', pendingCount: 2 }, queue: '2 waiting to be typed', badge: 'Lane parked' },
 ];
 
 for (const fixture of laneFixtures) {
@@ -28,7 +28,7 @@ for (const fixture of laneFixtures) {
     await expect(listed.locator('.row-queue')).toBeVisible();
     expect(await listed.locator('.row-queue').evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
     await expect(listed.locator('.row-main')).toHaveAccessibleName(new RegExp(fixture.queue));
-    expect((await listed.locator('.row-main').getAttribute('aria-label')).match(/\bqueued\b/g)).toHaveLength(1);
+    expect((await listed.locator('.row-main').getAttribute('aria-label')).match(/\bwaiting to be typed\b/g)).toHaveLength(1);
     if (fixture.badge) { await expect(listed.locator('.badge')).toHaveText(fixture.badge); }
     if (fixture.question) { await expect(listed.locator('.row-facts')).toContainText('Driven by an agent'); }
     await listed.locator('.row-main').click();
@@ -40,9 +40,45 @@ for (const fixture of laneFixtures) {
     }, id);
     await expect(listed.locator('.row-queue')).toBeHidden();
     await expect(listed.locator('.badge')).toHaveCount(0);
-    await expect(view(page, id).locator('.status-text')).not.toContainText('queued');
+    await expect(view(page, id).locator('.status-text')).not.toContainText('waiting to be typed');
   });
 }
+
+// #6851: at phone width, a long title and a long last fact (the machine, or here the repository
+// standing in its place) give up their ends; the parked badge and the status never do.
+test('a parked lane stays readable on a phone-width row whatever else the row holds', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 780 });
+  await page.goto('?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const id = 'demo-lane-long';
+  await page.evaluate(async (id) => {
+    const { readSession } = await import('./js/protocol.js');
+    const now = new Date().toISOString();
+    window.agentBridgeDemo.upsert(readSession({
+      id, title: 'SG Builder Opus LANE-MESSAGING R14 on DSWETT-DEV-VM1', agent: 'copilot', driver: 'agent', activity: {}, updatedAt: now, statusSince: now,
+      status: 'waiting', question: { id: 'q', kind: 'free', message: 'Continue?', fields: [] }, repository: 'danswett/agent-bridge-with-a-very-long-repository-name',
+      queueDeferral: { reason: 'composer-unverified', laneError: 'composer-unverified', pendingCount: 2 },
+    }));
+  }, id);
+  const listed = row(page, id);
+  await expect(listed.locator('.badge')).toHaveText('Lane parked');
+  // Whole means not shrunk at all: weighted shrinking takes a fraction of a pixel from an earlier
+  // fact, enough to draw an ellipsis while the integer scrollWidth/clientWidth still match.
+  const whole = (el) => {
+    const line = el.parentElement.getBoundingClientRect();
+    const box = el.getBoundingClientRect();
+    const shrink = el.style.flexShrink;
+    el.style.flexShrink = '0';
+    const natural = el.getBoundingClientRect().width;
+    el.style.flexShrink = shrink;
+    return box.width > 0 && box.left >= line.left - 0.5 && box.right <= line.right + 0.5 && el.scrollWidth <= el.clientWidth
+      && Math.abs(box.width - natural) < 0.01;
+  };
+  expect(await listed.locator('.badge').evaluate(whole)).toBe(true);
+  expect(await listed.locator('.row-status').evaluate(whole)).toBe(true);
+  expect(await listed.locator('.row-queue').evaluate(whole)).toBe(true);
+  expect(await listed.locator('.repo').evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+});
 
 test('queue-only changes redraw the list and stale rows do not claim live lane state', async ({ page }) => {
   await page.goto('?demo=1&static=1');
@@ -54,17 +90,17 @@ test('queue-only changes redraw the list and stale rows do not claim live lane s
       queueDeferral: { pendingCount: 1, oldestAgeSeconds: 0 } });
   }, id);
   const listed = row(page, id);
-  await expect(listed.locator('.row-queue')).toHaveText('1 queued, oldest 0s');
+  await expect(listed.locator('.row-queue')).toHaveText('1 waiting to be typed, oldest 0s');
   await page.evaluate((id) => {
     const demo = window.agentBridgeDemo;
     demo.upsert({ ...demo.host.get(id), queueDeferral: { pendingCount: 2, oldestAgeSeconds: 180 } });
   }, id);
-  await expect(listed.locator('.row-queue')).toHaveText('2 queued, oldest 3m');
+  await expect(listed.locator('.row-queue')).toHaveText('2 waiting to be typed, oldest 3m');
   await page.evaluate((id) => {
     const demo = window.agentBridgeDemo;
     demo.upsert({ ...demo.host.get(id), queueDeferral: { pendingCount: 2, oldestAgeSeconds: 240 } });
   }, id);
-  await expect(listed.locator('.row-queue')).toHaveText('2 queued, oldest 4m');
+  await expect(listed.locator('.row-queue')).toHaveText('2 waiting to be typed, oldest 4m');
   await page.evaluate((id) => {
     const demo = window.agentBridgeDemo;
     demo.upsert({ ...demo.host.get(id), status: 'errored', queueDeferral: { pendingCount: 2, laneError: 'foreign-draft', oldestAgeSeconds: 240 } });
