@@ -397,6 +397,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Contains(HostOps.Capability, hello.Capabilities);
         Assert.DoesNotContain(Capabilities.Push, hello.Capabilities);
         Assert.DoesNotContain(Capabilities.Load, hello.Capabilities);
+        Assert.Contains(AgentBridge.Host.Lite.LiteAgentSend.AttachmentsCapability, hello.Capabilities);
     }
 
     [Fact]
@@ -1458,6 +1459,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         var hello = await ch.HelloAsync();
         Assert.DoesNotContain(HostOps.Capability, hello.Capabilities);
         Assert.DoesNotContain(Capabilities.SessionsAnswer, hello.Capabilities);
+        Assert.Contains(AgentBridge.Host.Lite.LiteAgentSend.AttachmentsCapability, hello.Capabilities);
         foreach (var op in new[] { HostOps.Restart, HostOps.Stop, HostOps.Settings, HostOps.SignIn, HostOps.SignInCancel, HostOps.RelayAccount, HostOps.ProbeHold, HostOps.Crashes })
         {
             var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(op, new { }));

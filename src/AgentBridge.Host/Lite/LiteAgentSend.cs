@@ -16,6 +16,8 @@ public static partial class LiteAgentSend
 {
     public const string Op = "agent.send";
     public const int MaxText = 4096;
+    // Local hello names it on hosts whose agent.send stages attachments; an older host ignores the field and would deliver only the note.
+    public const string AttachmentsCapability = "agent.send.attachments";
     public const long MaxSentAge = 86400, SentAtSkew = 120;
 
     public static async Task<object?> HandleAsync(AgentCredentials? credentials, ILiteSender? sender, IProtocolChannel channel, JsonElement data, CancellationToken ct = default, bool? windows = null, Func<AgentAuditEntry, string?, bool>? appendAttempt = null, TimeProvider? clock = null, ReplyMarkers? replies = null)

@@ -353,6 +353,9 @@ public sealed class AttachmentStoreTests : IDisposable
     [InlineData("...", "text", "attachment")]
     [InlineData("weird.ext with space", "text", "weird")]
     [InlineData("名前.txt", "text", "attachment.txt")]
+    [InlineData("message.md", "gif-words", "message.md")]
+    [InlineData("notes.txt", "gif-binary", "notes.gif")]
+    [InlineData("message.md", "gif-c1", "message.gif")]
     public void A_staged_name_keeps_a_safe_stem_and_takes_the_extension_the_bytes_call_for(string given, string kind, string expected)
     {
         byte[] bytes = kind switch
@@ -360,11 +363,22 @@ public sealed class AttachmentStoreTests : IDisposable
             "jpeg" => [0xFF, 0xD8, 0xFF, 0xE0, 1, 2],
             "pdf" => "%PDF-1.7\n"u8.ToArray(),
             "gif" => "GIF89a...."u8.ToArray(),
+            "gif-words" => "GIF89a is a format; this long message starts with its name.\r\n"u8.ToArray(),
+            "gif-binary" => [.. "GIF89a"u8, 1, 0, 1, 0, 0x80],
+            "gif-c1" => [.. "GIF89a"u8, 0xC2, 0x85, .. "valid UTF-8, but U+0085 is a control"u8],
             "heic" => [0, 0, 0, 24, .. "ftypheic"u8],
             "webp" => [.. "RIFF"u8, 0, 0, 0, 0, .. "WEBPVP8 "u8],
             _ => "plain text"u8.ToArray(),
         };
         Assert.Equal((expected, (string?)null), AttachmentFiles.Name(given, bytes));
+    }
+
+    // #7679: a long message that opens with "GIF89a" is a text file, not an image Codex would be handed by path.
+    [Fact]
+    public void Text_that_starts_like_a_gif_is_not_a_pastable_image()
+    {
+        Assert.False(AttachmentFiles.IsPastableImage("GIF89a is a format; this message starts with \u00e9"u8[..^1]));
+        Assert.True(AttachmentFiles.IsPastableImage([.. "GIF89a"u8, 1, 0, 1, 0, 0x80]));
     }
 
     [Fact]
@@ -461,6 +475,19 @@ public sealed class AttachmentStoreTests : IDisposable
             if (DateTime.UtcNow > deadline) { throw new TimeoutException($"timed out waiting for {what}"); }
             await Task.Delay(10);
         }
+    }
+
+    // Q17 on #7679 at d6b22e36 (P1): a long message spilled to a file is named from its first 64 bytes, which can end inside a character.
+    [Fact]
+    public async Task A_fetched_text_whose_head_ends_inside_a_character_stays_text()
+    {
+        var blobs = new FakeBlobs();
+        using var s = WithBlobs(blobs);
+        var text = System.Text.Encoding.UTF8.GetBytes("GIF89a" + new string('x', 57) + "\u00e9" + new string('x', 5000));
+        var start = FromBlob(text, blobs, "message.md");
+        await FetchedAsync(s, start);
+        var (claim, _) = s.Claim(Phone, Refs(start));
+        Assert.EndsWith("-message.md", Assert.Single(s.Stage(claim!)));
     }
 
     [Fact]
