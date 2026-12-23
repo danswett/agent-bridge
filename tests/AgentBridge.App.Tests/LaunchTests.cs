@@ -1428,6 +1428,16 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     static TransferSource Laptop() => new(LaptopId, "Laptop", new byte[65],
         [new ResumableSession { Id = Brought, Agent = AgentKind.Claude, Launcher = "claude", Title = "Fix the flaky test" }]);
 
+    // One that does not serve offers nothing, whatever its key: it answered, so it is not named as one that failed.
+    [Fact]
+    public async Task A_machine_asked_over_a_short_channel_that_does_not_serve_offers_nothing_even_with_no_key()
+    {
+        remoteHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo(LaptopId, "Laptop", "windows", "0.1.0"), [Capabilities.SessionsRead]));
+        await using var ch = await LocalClient.ConnectAsync(remoteHost.Endpoint, TimeSpan.FromSeconds(5), CancellationToken.None);
+
+        Assert.Null(await Transfers.AskAsync(ch, null, LaptopId, "Laptop", TimeSpan.FromSeconds(5), CancellationToken.None));
+    }
+
     [Fact]
     public async Task A_session_from_a_third_machine_is_brought_to_another_with_a_command_signed_for_the_machine_it_is_on()
     {
