@@ -434,6 +434,7 @@ On every event that changes it, the keeper publishes one record per session:
 - The host session source feeds the record into `SessionState`/`SessionTracker` and an `IUsageCollector`, so the list, PWA and HA consume it without changes.
 - `backgroundWork` is nonzero between `assistant.idle` and `session.idle`, or while a subagent event with an `agentId` is open.
 - `usage` sums `assistant.usage`. It never depends on `session.usage_checkpoint`, which can be omitted.
+- Until this record lands, `usage` rides `keeper.turn` as `{used, size}` (§6, #9758): the host shows a fresh one as the headless session's `contextUse`, and unknown stays unknown, never 0. The usage monitor needs nothing from the keeper: a headless Copilot session is in the session source like a typed one, so it paces `IUsageCollector` the same way (arrival, busy pace, the collector's hold released).
 
 ### 11.4a Headless transcript (row 16)
 
@@ -467,7 +468,7 @@ Status: **S** = supported today, **P** = planned slice, **O** = owned elsewhere.
 | 7 | Permissions/folder trust | S/P | Keep the #5144 rule. Send `interactive:false` explicitly and opt in to `approveReadOnlyShellCommands`. Map the launch `--allow-all` to the `allow_all` config option. | NATIVE N7 |
 | 8 | Hooks → HA bridge | P | N8 first probes whether `preToolUse`/`agentStop` hooks run under ACP. If they do, nothing is added. If not, the keeper emits the bridge events from `assistant.idle`, elicitation and permission requests, **exactly once** per event, keyed by turn and request. | NATIVE N8 |
 | 9 | Background agents/async shells | P | §11.4 `backgroundWork`; subagent events carry an `agentId`. | NATIVE N9 + SESSIONLIST |
-| 10 | Usage | P | §11.4 `usage` into `IUsageCollector`. | NATIVE N10 + SESSIONLIST |
+| 10 | Usage | S | Context window use rides `keeper.turn` `usage` (§6) into the session's `contextUse`; the account allowance is paced by `IUsageCollector` exactly as for a typed session (§11.4). | NATIVE N10 (#9758) |
 | 11 | Launch attachments | P | Stop refusing them. Attachments become resource content blocks in the first `session/prompt`, journaled with it so the #7803 hold covers them. A machine that accepts them advertises the launch capability `launch.headlessAttachments`; size, count and type limits are those of a typed launch, enforced by the same check. | NATIVE N11 + APPUI |
 | 12 | Resume/transfer | P | Keeper `session/load` already works. Launch resume follows #7782 option (a) under the #7992 fence, and §11.3 re-arms schedules. | NATIVE (#7782), UPDATES |
 | 13 | First prompt lost | P | #7803 / #7922. | UPDATES |
