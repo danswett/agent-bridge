@@ -443,35 +443,40 @@
                                                         Text="{x:Bind Actions.Offline.Error, Mode=OneWay}"
                                                         Visibility="{x:Bind local:Ui.Some(Actions.Offline.Error), Mode=OneWay, FallbackValue=Collapsed}" />
                                                     <!-- Actions: Launch here (or why not, in words) and Show sessions; then the machine's updates, from the roster. -->
-                                                    <local:WrapRow Spacing="8" Margin="0,8,0,0" AutomationProperties.AutomationId="MachineActions">
-                                                        <Button
-                                                            Content="Launch here"
-                                                            Tag="{x:Bind Actions, Mode=OneWay}"
-                                                            AutomationProperties.AutomationId="LaunchHere"
-                                                            AutomationProperties.Name="{x:Bind Actions.LaunchHereName, Mode=OneWay}"
-                                                            Visibility="{x:Bind local:Ui.Show(Actions.CanLaunchHere), Mode=OneWay, FallbackValue=Collapsed}"
-                                                            Click="OnLaunchHere" />
-                                                        <Button
-                                                            Content="Show sessions"
-                                                            Tag="{x:Bind Actions, Mode=OneWay}"
-                                                            AutomationProperties.AutomationId="ShowMachineSessions"
-                                                            AutomationProperties.Name="{x:Bind Actions.ShowSessionsName, Mode=OneWay}"
-                                                            Visibility="{x:Bind local:Ui.Show(Actions.CanShowSessions), Mode=OneWay, FallbackValue=Collapsed}"
-                                                            Click="OnShowMachineSessions" />
-                                                    </local:WrapRow>
-                                                    <TextBlock
-                                                        Style="{StaticResource AbTypeMeta}"
-                                                        Foreground="{ThemeResource AbText2}"
-                                                        TextWrapping="Wrap"
-                                                        AutomationProperties.AutomationId="LaunchWhy"
-                                                        Text="{x:Bind LaunchWhy, Mode=OneWay}"
-                                                        Visibility="{x:Bind local:Ui.Some(LaunchWhy), Mode=OneWay, FallbackValue=Collapsed}" />
+                                                    <!-- One group named Actions (ui.md 6.6.1 rule 15): the buttons and, when they're hidden, why. -->
+                                                    <local:MachineCardGroup AutomationProperties.AutomationId="MachineActionsGroup" AutomationProperties.Name="Actions">
+                                                        <StackPanel>
+                                                            <local:WrapRow Spacing="8" Margin="0,8,0,0" AutomationProperties.AutomationId="MachineActions">
+                                                                <Button
+                                                                    Content="Launch here"
+                                                                    Tag="{x:Bind Actions, Mode=OneWay}"
+                                                                    AutomationProperties.AutomationId="LaunchHere"
+                                                                    AutomationProperties.Name="{x:Bind Actions.LaunchHereName, Mode=OneWay}"
+                                                                    Visibility="{x:Bind local:Ui.Show(Actions.CanLaunchHere), Mode=OneWay, FallbackValue=Collapsed}"
+                                                                    Click="OnLaunchHere" />
+                                                                <Button
+                                                                    Content="Show sessions"
+                                                                    Tag="{x:Bind Actions, Mode=OneWay}"
+                                                                    AutomationProperties.AutomationId="ShowMachineSessions"
+                                                                    AutomationProperties.Name="{x:Bind Actions.ShowSessionsName, Mode=OneWay}"
+                                                                    Visibility="{x:Bind local:Ui.Show(Actions.CanShowSessions), Mode=OneWay, FallbackValue=Collapsed}"
+                                                                    Click="OnShowMachineSessions" />
+                                                            </local:WrapRow>
+                                                            <TextBlock
+                                                                Style="{StaticResource AbTypeMeta}"
+                                                                Foreground="{ThemeResource AbText2}"
+                                                                TextWrapping="Wrap"
+                                                                AutomationProperties.AutomationId="LaunchWhy"
+                                                                Text="{x:Bind LaunchWhy, Mode=OneWay}"
+                                                                Visibility="{x:Bind local:Ui.Some(LaunchWhy), Mode=OneWay, FallbackValue=Collapsed}" />
+                                                        </StackPanel>
+                                                    </local:MachineCardGroup>
                                                     <TextBlock
                                                         Margin="0,4,0,0"
                                                         Style="{StaticResource AbTypeMeta}"
                                                         Foreground="{ThemeResource AbText2}"
                                                         TextWrapping="Wrap"
-                                                        AutomationProperties.AutomationId="MachineUpdates"
+                                                        AutomationProperties.AutomationId="{x:Bind local:Ui.UpdatesId(Id)}"
                                                         Text="{x:Bind Updates, Mode=OneWay}"
                                                         Visibility="{x:Bind local:Ui.Some(Updates), Mode=OneWay, FallbackValue=Collapsed}" />
                                                     <!-- This machine's place in Update all machines, then what its last press came to (the press's own answer). -->

@@ -52,11 +52,11 @@ namespace AgentBridge.App.Core.FleetView
         public bool HasRunning => card.Running is not null;
         public string RunningLine => card.Running?.Line ?? "";
         public string? Updates => card.Updates;
-        public bool UpdatePending => card.UpdatePending;
+        public bool UpdateOffered => card.UpdateOffered;
         public string? LaunchWhy => card.LaunchWhy;
         // Update all machines is shown in place of this card's Update now; and this machine's place in a run, kept once it ended.
         public bool Together { get => together; internal set { if (Set(ref together, value)) { Raise(nameof(UpdateNowAlone)); } } }
-        public bool UpdateNowAlone => card.UpdatePending && !together;
+        public bool UpdateNowAlone => card.UpdateOffered && !together;
         public string? TurnLine { get => turnLine; internal set => Set(ref turnLine, value); }
 
         // A disclosure, closed by default under 760 px (rule 10); its state is kept while the page is shown, never saved.

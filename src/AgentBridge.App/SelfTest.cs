@@ -1058,10 +1058,10 @@ static partial class SelfTest
                 window.ShowPage(tag);
                 await Task.Delay(500);
                 if (ById<FrameworkElement>(root, pane) is not { } page) { cut.Add($"{tag}: no page"); continue; }
-                // Every action a machine's row can offer, at once: the demo offers no updates, so
+                // Every action a machine's card can offer, in both its rows (Actions, then Check and Install), at once: the demo offers no updates, so
                 // Check and Install never show beside Show sessions on their own. Shown here, the
                 // row must wrap them, not run them off its edge.
-                var hidden = tag != "machines" ? [] : Find<Panel>(page).Where(p => AutomationProperties.GetAutomationId(p) == "MachineButtons")
+                var hidden = tag != "machines" ? [] : Find<Panel>(page).Where(p => AutomationProperties.GetAutomationId(p) is "MachineActions" or "MachineButtons")
                     .SelectMany(p => p.Children.OfType<Button>()).Where(b => b.Visibility == Visibility.Collapsed).ToList();
                 foreach (var b in hidden) { b.Visibility = Visibility.Visible; }
                 try
@@ -1109,7 +1109,7 @@ static partial class SelfTest
                     }
                     if (tag == "machines")
                     {
-                        var most = Find<Panel>(page).Where(p => AutomationProperties.GetAutomationId(p) == "MachineButtons").Select(p => p.Children.OfType<Button>().Count(b => Shown(b, page))).DefaultIfEmpty().Max();
+                        var most = Find<Panel>(page).Where(p => AutomationProperties.GetAutomationId(p) is "MachineActions" or "MachineButtons").GroupBy(p => p.DataContext).Select(g => g.Sum(p => p.Children.OfType<Button>().Count(b => Shown(b, page)))).DefaultIfEmpty().Max();
                         check(most >= 4, $"draws a machine row with all its actions at once in a {DesignLayout.MinWidth:0} px window ({most} buttons)");
                     }
                     foreach (var control in Find<Control>(page).Where(c => c is Button or ComboBox or TextBox or ToggleSwitch && Shown(c, page)))
