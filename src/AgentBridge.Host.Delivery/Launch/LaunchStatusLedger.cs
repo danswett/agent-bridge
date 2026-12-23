@@ -67,6 +67,7 @@ public sealed class LaunchStatusLedger
         && (r.Session is null || (wire ? r.Session.Length == 16 && r.Session.All(char.IsAsciiHexDigitLower) : Guid.TryParseExact(r.Session, "D", out _)))
         && (!r.Registered || r.Session is not null)
         && (r.Outcome != "started" || r.Session is not null);
+    public static string? CleanAccount(string? account) => account is { Length: > 0 and <= 256 } && !account.Any(char.IsControl) ? account : null;
     static LaunchStatus CanonicalRequests(LaunchStatus status) => status with
     {
         Request = Guid.Parse(status.Request).ToString("D"),
@@ -88,8 +89,9 @@ public sealed class LaunchStatusLedger
                 && (r.Request == status.Request || r.SourceRequest == status.Request || r.Request == status.SourceRequest));
             if (status.SourceRequest is null && prior?.SourceRequest is not null) { status = status with { Request = prior.Request, SourceRequest = prior.SourceRequest }; }
             status = status with { Session = status.Session ?? prior?.Session, Permissions = status.Permissions ?? prior?.Permissions, Profile = status.Profile ?? prior?.Profile, McpProfiles = status.McpProfiles ?? prior?.McpProfiles,
-                // A fact stays with the account it was first recorded under (#9570), even one recorded with none.
-                Account = prior is null ? Account?.Invoke() is { Length: > 0 and <= 256 } a && !a.Any(char.IsControl) ? a : null : prior.Account };
+                // A fact stays with the account it was first recorded under (#9570), even one recorded with none;
+                // a new one takes the account its launch was accepted under, else the one signed in now.
+                Account = prior is null ? status.Account ?? CleanAccount(Account?.Invoke()) : prior.Account };
             if (prior?.Outcome is ("started" or "failed") && status.Outcome is ("starting" or "unconfirmed"))
             { status = status with { Outcome = prior.Outcome, Session = prior.Session, Permissions = prior.Permissions, Profile = prior.Profile, McpProfiles = prior.McpProfiles }; }
             var next = retained.Where(r => r.Principal != status.Principal || r.Request != status.Request && r.Request != status.SourceRequest)

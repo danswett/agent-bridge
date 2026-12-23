@@ -65,7 +65,8 @@ public sealed class SessionService
     public Func<bool> LoadEnabled { get; init; } = () => true;
     public LoadService? Load { get; init; }
     internal FleetAutoLaunch? FleetAutoLaunch { get; set; }
-    internal void PublishLaunchAlias(string principal, string request, LaunchRequest source, LaunchResult result) => launcher?.PublishAlias(principal, request, source, result);
+    internal void PublishLaunchAlias(string principal, string request, LaunchRequest source, LaunchResult result, string? account = null) =>
+        launcher?.PublishAlias(principal, request, source, result, account);
     internal void ObserveAgentLaunches(AgentPipeLaunch launches, AgentLaunchGate gate)
     {
         if (launcher is null) { return; }

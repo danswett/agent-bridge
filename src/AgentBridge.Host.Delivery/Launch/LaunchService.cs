@@ -62,7 +62,7 @@ public interface ISessionLauncher
     string? SessionRoleOf(string session, SessionProcess? process) => null;
     LaunchConfig? FleetConfig => null;
     IReadOnlyList<LaunchStatus> LaunchStatuses() => [];
-    void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result) { }
+    void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result, string? account = null) { }
     Task<LaunchResult>? ReplayAuditedAsync(LaunchRequest request, string peer) => null;
 
     Task<LaunchResult> LaunchVerificationAsync(LaunchRequest request, string peer, CancellationToken cancellationToken = default) =>
@@ -424,16 +424,25 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     public IReadOnlyList<LaunchStatus> LaunchStatuses() => statusLedger.Read();
 
-    // The account each new launch fact is recorded under (#9570).
-    public Func<string?>? StatusAccount { get => statusLedger.Account; set => statusLedger.Account = value; }
-
-    public void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result)
+    // The signed-in account a launch is accepted under when its caller verified none (#9570).
+    public Func<string?>? StatusAccount { get; set; }
+    // Each launch's account, fixed at its first fact and kept by request for every later one, however long the launch is
+    // followed or its rows retained (#9570). A day outlasts any follow; a host restart keeps the accounts its rows carry.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (string? Account, DateTimeOffset At)> origins = new();
+    string? Origin(Guid key, string? verified = null)
     {
-        if (Guid.TryParseExact(request, "D", out var id))
-        { statusLedger.Publish(new(id.ToString("D"), result.Outcome.ToString().ToLowerInvariant(), result.Session, result.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, SourceRequest = source.Request, Profile = result.Launched?.Profile, McpProfiles = result.Launched?.McpProfiles }); }
+        var now = options.Time.GetUtcNow();
+        foreach (var old in origins.Where(o => o.Value.At < now - TimeSpan.FromDays(1))) { origins.TryRemove(old); }
+        return origins.GetOrAdd(key, _ => (LaunchStatusLedger.CleanAccount(verified) ?? LaunchStatusLedger.CleanAccount(StatusAccount?.Invoke()), now)).Account;
+    }
+
+    public void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result, string? account = null)
+    {
+        if (Guid.TryParseExact(request, "D", out var id) && Guid.TryParse(source.Request, out var key))
+        { statusLedger.Publish(new(id.ToString("D"), result.Outcome.ToString().ToLowerInvariant(), result.Session, result.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, SourceRequest = source.Request, Profile = result.Launched?.Profile, McpProfiles = result.Launched?.McpProfiles, Account = Origin(key, account) }); }
     }
     void PublishStatus(string principal, Guid request, string outcome, LaunchResult? result = null) =>
-        statusLedger.Publish(new(request.ToString("D"), outcome, result?.Session, result?.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, Profile = result?.Launched?.Profile, McpProfiles = result?.Launched?.McpProfiles });
+        statusLedger.Publish(new(request.ToString("D"), outcome, result?.Session, result?.Launched?.Permissions, false, options.Time.GetUtcNow()) { Principal = principal, Profile = result?.Launched?.Profile, McpProfiles = result?.Launched?.McpProfiles, Account = Origin(request) });
 
     public IReadOnlyList<Started> LaunchedProcesses()
     {
