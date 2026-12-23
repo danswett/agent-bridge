@@ -13,6 +13,8 @@ public sealed partial class ReplyService
     // How many stopped handoffs in a row may each be offered again per session before the send stays unconfirmed.
     internal const int MaxWithdrawals = 2;
     const int WithdrawRounds = 16;
+    // Past Codex's paste buffering, two to four seconds (docs/host-replies.md).
+    static readonly TimeSpan CodexPasteSettle = TimeSpan.FromSeconds(5);
     // P1: the box read empty before the host pressed anything, so its words may have been sent (a person's Enter, or the
     // agent taking the prompt): nothing was taken out, so the send is never offered again.
     internal const string EmptiedUnpressed = "emptied-unpressed";
@@ -60,6 +62,7 @@ public sealed partial class ReplyService
     // events edit its box), so its words are left marked instead.
     async Task<string?> WithdrawAsync(Taking t)
     {
+        long? emptySince = null;
         var probed = false;
         for (var round = 0; round <= WithdrawRounds + 1; round++)
         {
@@ -67,6 +70,14 @@ public sealed partial class ReplyService
             try { screen = await injector.ReadScreenAsync(t.Pid); }
             catch (Exception e) { log($"could not read the screen to take back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
             if (screen.Rows is not { } rows || Find(t.Agent, rows, rows.Count, t.Owned, screen.Cursor) is not { } box) { return "composer-unverified"; }
+            // CCR r4987534367: Codex shows a pasted burst only after buffering it (two to four seconds, docs/host-replies.md), so
+            // an empty box it was never pressed on is believed only once it has stayed empty past that.
+            if (box.Empty && t.Agent == AgentKind.Codex && !t.Pressed)
+            {
+                emptySince ??= options.Time.GetTimestamp();
+                if (options.Time.GetElapsedTime(emptySince.Value) < CodexPasteSettle) { round--; await Task.Delay(options.PollInterval, options.Time); continue; }
+            }
+            else { emptySince = null; }
             if (box.Empty && (!t.Pressed || t.Lost)) { return EmptiedUnpressed; }
             if (box.Empty && !t.Unchanged()) { return TranscriptAdvanced; }
             // #8962 review: trimmed rows hide a person's space past the cursor, so after the Ctrl+E look only a known cursor on the

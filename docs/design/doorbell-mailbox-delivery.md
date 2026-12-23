@@ -122,7 +122,9 @@ Parking follows the pending ring itself: any pending
 ring whose Enter this process never confirmed (refused, a composer call that threw, or one recovered
 after a restart) is parked the same way, and so is a submitted ring still unsighted 10 s after its
 last key (the composer's word is not proof). Parking is computed whenever pending state is read, and
-the lane pump looks once more when that 10 s window closes, since no event marks it. Typed work waiting behind it shows that reason, and a
+the lane pump looks once more when that 10 s window closes, since no event marks it. Inside that window a change of
+the session also reads the ring's transcript, keyless and without a console read, so a prompt the agent took at once
+settles before the window can park it (Chief S54: a ring recorded in 2 s had parked the lane until a later look). Typed work waiting behind it shows that reason, and a
 queued mail receipt says the doorbell is parked. A retired parked ring's state never attaches to its
 replacement. A journal write that fails while the ring is
 checked (for example a revoked message's drop) latches the shared gate's journal uncertainty.
@@ -614,7 +616,8 @@ The mailbox retains the offer's sticky revocation fence through reads and replay
 pages until their payload is trimmed; a failed trim retains the fence too.
 
 **Probe before typed delivery (mailbox-default PR2; owner GO Dec 12, 2026, via Chief S52: option A,
-T = 2 minutes, owner words never delayed).** When the setting covers a Copilot session, the mailbox
+T = 2 minutes, owner words never delayed; Claude Code too since #8536).** When the setting covers a
+Copilot or Claude Code session, the mailbox
 is healthy and the session's live incarnation is not a proven reader, an agent or system item at
 the head of its typed lane does not type at once. The host first types one probe line,
 `[ab:inbox n=0 run: agent-bridge-host inbox read --session-id <id>]`, once per incarnation, at a

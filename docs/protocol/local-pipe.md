@@ -741,7 +741,9 @@ See [the audit log](../host-config.md#the-agent-audit-log).
 
 ### `agent.receipt` (AP5-lite)
 
-Pipe foundation A is merged; sender B is **NOT YET BUILT**, so normal hosts refuse this op as unavailable.
+Pipe foundation A and sender B (#8954) are built. Lookup failure codes are `lookup:off`, `lookup:timeout`,
+`lookup:unsupported` (the target is not known to answer a probe; nothing sent), `lookup:refused` (it refused the probe),
+`lookup:bad-answer`, `lookup:mismatch` (another text's hash), `lookup:channel` and `lookup:unavailable`.
 The lookup/result contract below specifies the separate sender slice, not rollout clearance.
 
 Windows only, pipe only, after `agent.hello` with a live session credential;
@@ -1314,3 +1316,9 @@ apply to a profile with no account, or one signed in before its relay was saved,
 `agent-bridge-host sign-in`. A refused token or proof (4001,
 4002) leaves the host refused, waiting for a sign-in, and trying the relay again after 2, 4,
 8 and 16 minutes, then every 30. `serve --local-only` never uses the relay.
+
+There is one relay. A release host (built with `-p:AgentBridgeRelease=true`) signs in to and
+connects to `https://relay.slipgates.com` only: a different relay in relay.txt, `--relay`,
+`AGENT_BRIDGE_RELAY` or a pipe sign-in is not used, and `serve` logs one line saying so. A token
+issued elsewhere is then refused there, and the person signs in again. Development and CI builds
+keep the override.
