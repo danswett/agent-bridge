@@ -38,6 +38,14 @@ public static class Ui
     // and the plain one while the restart it started is under way.
     public static Microsoft.UI.Xaml.Controls.InfoBarSeverity UpdateSeverity(bool failed) =>
         failed ? Microsoft.UI.Xaml.Controls.InfoBarSeverity.Warning : Microsoft.UI.Xaml.Controls.InfoBarSeverity.Informational;
+    // A session's notice (MainViewModel.Notice) in the bar's severities.
+    public static Microsoft.UI.Xaml.Controls.InfoBarSeverity NoticeSeverity(Tone tone) => tone switch
+    {
+        Tone.Ok => Microsoft.UI.Xaml.Controls.InfoBarSeverity.Success,
+        Tone.Warn => Microsoft.UI.Xaml.Controls.InfoBarSeverity.Warning,
+        Tone.Bad => Microsoft.UI.Xaml.Controls.InfoBarSeverity.Error,
+        _ => Microsoft.UI.Xaml.Controls.InfoBarSeverity.Informational,
+    };
     public static Style ActionStyle(bool busy) => (Style)Application.Current.Resources[busy ? "DefaultButtonStyle" : "AccentButtonStyle"];
 
     public static Brush ToneBrush(Tone tone) => Brush(ToneKey(tone));
