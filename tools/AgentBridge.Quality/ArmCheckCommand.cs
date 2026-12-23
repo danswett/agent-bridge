@@ -36,17 +36,17 @@ sealed class AutoArmConfig
     static readonly Regex Qualified = new(@"\b(NOT\s+CLEAN|opus|DELTA|REMERGE|CARRY|qualified|own|UNKNOWN|PARTIAL|excluded|permitted)\b",
         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
-    static readonly Regex Sha = new(@"\b[0-9a-f]{7,40}\b", RegexOptions.CultureInvariant);
+    static readonly Regex Sha = new(@"\b[0-9a-f]{7,40}\b", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     // The receipt command's own carry across a plain merge of main (pipeline-rules row 147) names the old head.
-    static readonly Regex Carried = new(@"\s*\(carried from [0-9a-f]{7,40}\)\z", RegexOptions.CultureInvariant);
+    static readonly Regex Carried = new(@"\s*\(carried from [0-9a-f]{7,40}\)\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     // A status sits on the head commit, so a receipt that names no sha is about the head; one that names a sha must name the head.
     public bool Clean(StatusFact? receipt, string head) => receipt is { State: "success", Description: { } text }
         && ReceiptPrefixes.TryGetValue(receipt.Context, out var prefix)
         && Regex.Match(text, @"\A" + Regex.Escape(prefix) + @"[\w.\-]+[:,]?\s+CLEAN[:,]?\s+FULL\b(?<rest>.*)\z",
             RegexOptions.CultureInvariant | RegexOptions.Singleline) is { Success: true } match
-        && Sha.Matches(Carried.Replace(match.Groups["rest"].Value, "")).All(s => head.StartsWith(s.Value, StringComparison.Ordinal))
+        && Sha.Matches(Carried.Replace(match.Groups["rest"].Value, "")).All(s => head.StartsWith(s.Value, StringComparison.OrdinalIgnoreCase))
         && !Qualified.IsMatch(text);
 }
 
