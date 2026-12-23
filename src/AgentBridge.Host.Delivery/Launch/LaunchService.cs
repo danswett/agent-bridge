@@ -715,6 +715,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // Live or launching when the pass starts: never offered, so not counted towards an early stop (#8484 review).
         var busy = new HashSet<string>(live.Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
         lock (pendingGate) { busy.UnionWith(launchedOn.Where(x => starter.Running(x.Value)).Select(x => x.Key)); }
+        // #8484 review: and any discovery found during the profile and transcript reads above, so none of them counts towards the stop.
+        busy.UnionWith(source.Snapshot().Select(s => s.Id));
         var (eligible, omitted) = await ApprovedWithinBudgetAsync(ordered, busy, ct, budget, ownership);
         // The live list read after the hold, not the one taken before the awaits above: a session
         // that discovery found meanwhile is listed before its hold is said to clear, so a clear
@@ -722,6 +724,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var excluded = new HashSet<string>(live.Concat(source.Snapshot()).Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
         // And any a launch has started an agent on that has not registered yet.
         lock (pendingGate) { excluded.UnionWith(launchedOn.Where(x => starter.Running(x.Value)).Select(x => x.Key)); }
+        // #8484 review: the pass skipped the ownership reads of these, so they stay out even if one has since stopped.
+        excluded.UnionWith(busy);
         var offered = new List<Offered>();
         // The agent is named once the sessions that could be offered are of more than one kind:
         // agent-ha-bridge decides it over its cached list (the newest 200 in approved folders,
@@ -792,12 +796,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 // #9595 review: unbudgeted, it is read here only until enough could be offered, so the pass can still end early
                 // without reading past the sessions it offers; a resume (ownership: false) reads none.
                 OwnershipRead? read = w is null ? null
-                    : budget.CanBeCanceled ? options.InputOwnership?.Read(e.Id, token) ?? default
+                    : budget.CanBeCanceled ? (busy.Contains(e.Id) ? default(OwnershipRead) : options.InputOwnership?.Read(e.Id, token) ?? default)
                     : !ownership ? default(OwnershipRead)
                     : offerable < Config.ResumeCount && !busy.Contains(e.Id) ? options.InputOwnership?.Read(e.Id, token) ?? default : null;
                 lock (gate)
                 {
                     if (closed) { return; }
+                    // #8484 review: a read that returned after the deadline counts as not checked, not as offered.
+                    token.ThrowIfCancellationRequested();
                     checkedSoFar.Add((e, w, read));
                 }
                 if (w is null) { continue; }
@@ -1222,9 +1228,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (!fleet && !peer.StartsWith("agent:", StringComparison.Ordinal) && BusyReason() is { } busy) { return new LaunchResult(LaunchOutcome.Busy, busy) { Trust = BusyQuestion() }; }
 
             // Settle reads the resume list for a resume only; a transfer brings its own session.
-            var resolved = await ResolveAsync(ct, listResumable: request.Resume is not null, ownership: false);
             // A session its keeper still holds is said so first, held discovery or not: it is running, only headless.
+            // #8484 review: before the resume list, so a slow folder check elsewhere does not hold the refusal.
             if (request.Resume is { } ownedId && Owned(ownedId) is { } heldRefusal) { return heldRefusal; }
+            var resolved = await ResolveAsync(ct, listResumable: request.Resume is not null, ownership: false);
             // An archived session is moved back before either lookup is trusted. A restore forgets the list, so it is read again.
             if (request.Resume is { } archivedId && CopilotLauncher(resolved.Executables) is not null
                 && await Task.Run(() => RestoreArchived(archivedId), ct) is { } restored)
@@ -1232,6 +1239,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (!restored) { return Refused($"session {archivedId} is archived and could not be moved back to session-state; see the log"); }
                 resolved = await ResolveAsync(ct, listResumable: true, ownership: false);
             }
+            // #9541 review: and again after the list, which leaves out a session its keeper took meanwhile and Settle would call only running.
+            if (request.Resume is { } takenId && Owned(takenId) is { } takenRefusal) { return takenRefusal; }
             // A resume not on the list while discovery is held may be of a session that is
             // running unseen; that cannot be told until a complete pass, so it waits.
             if (request.Resume is { } resumeId && source.Held is { } held
