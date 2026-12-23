@@ -175,6 +175,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // Only what the launch asked for, and only an option the runtime advertises with that value; a refused value is recorded and logged
     // (ConfigRefusals, Log), never retried.
     public AcpLaunchOptions? Options { get; init; }
+    // N7b #9730: the launch's Permissions choice (true: allowAll, false: Ask) mirrored onto the session's allow_all option before the other options
+    // and before any prompt, as a loaded session may carry it from before and the spawn flag (AcpPermissions) does not reset it. Never widened:
+    // a set the runtime refuses, or does not answer, fails the launch, and so does an Ask launch whose allow_all offers no off value. A runtime
+    // that does not advertise allow_all keeps the spawn flag alone, logged. Null: left as the runtime has it.
+    public bool? AllowAll { get; init; }
     public Action<string>? Log { get; init; }
     // Each set must be answered within this, or it is refused as a timeout and the next option is sent; the launch is not failed for it.
     public const int ConfigureSeconds = 15;
