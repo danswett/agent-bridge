@@ -1678,8 +1678,9 @@ public sealed class CopilotAcpAdapterTests
             Assert.Equal(("Read file", AgentBridge.Protocol.ToolStatus.Done), (mine.Parts[2].Tool!.Name, mine.Parts[2].Tool!.Status));
             Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
 
+            // A runtime turn's prompt comes only as its user.message, before its turn_start (#9600 review).
+            Runtime("user.message", """{"content":"every 5m"}""");
             Runtime("assistant.turn_start", """{"turnId":"0"}""");
-            Chunk("user_message_chunk", "every 5m");
             Chunk("agent_message_chunk", "tick");
             Runtime("assistant.idle");
             var both = await Kept(folder, 2);
@@ -1690,6 +1691,51 @@ public sealed class CopilotAcpAdapterTests
             var oldest = KeeperTranscript.Read(folder, "sess_1", newest.Before, 1);
             Assert.Equal((mine.Id, (string?)null, mine.At), (oldest.Turns![0].Id, oldest.Before, oldest.Start!.At));
             Assert.True(KeeperTranscript.Read(folder, "sess_1", "gone", 1).Stale == true);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // #9600 review: a prompt the keeper will not mark never begins a turn, and one that errors to go again is kept once, when it ends.
+    [Fact]
+    public async Task An_unmarked_prompt_begins_no_turn_and_a_retried_one_is_kept_once()
+    {
+        var folder = Folder();
+        adapter = new(new AcpClient(agent), @"C:\work", wait: clock.Wait) { Transcript = new(folder) };
+        try
+        {
+            await Ready();
+            adapter.BeforeWrite = _ => false;
+            Assert.Equal(Outcome.Refused, (await adapter.SendAsync(Env("never"), default).WaitAsync(HangGuard)).Outcome);
+            Assert.False(adapter.Transcript!.Running);
+            adapter.BeforeWrite = null;
+            await adapter.SendAsync(Env("first"), default);
+            Fail(await Prompted("first"));
+            var backoff = await clock.Pending(TimeSpan.FromSeconds(2));
+            Assert.False(adapter.Transcript.Running);
+            Assert.Empty(KeeperTranscript.Read(folder, "sess_1", null, 50).Turns ?? []);
+            backoff.SetResult();
+            agent.Reply(await Prompted("first"), """{"stopReason":"end_turn"}""");
+            Assert.Equal("first", Assert.Single(await Kept(folder, 1)).Prompt!.Text);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    // A load with commands but no conversation keeps no turn: a commands update is no history (#9600 review).
+    [Fact]
+    public async Task A_commands_only_load_keeps_no_turn()
+    {
+        var folder = Folder();
+        try
+        {
+            var fake = new FakeAgent();
+            var resumed = new CopilotAcpAdapter(new AcpClient(fake), @"C:\work", resume: "sess_1") { Transcript = new(folder) };
+            var negotiate = resumed.NegotiateAsync(default);
+            fake.Reply(await fake.Next(), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+            var id = (await fake.Next()).GetProperty("id").GetInt64();
+            fake.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}""");
+            fake.Say($$"""{"jsonrpc":"2.0","id":{{id}},"result":null}""");
+            await negotiate;
+            Assert.Empty(KeeperTranscript.Read(folder, "sess_1", null, 10).Turns ?? []);
         }
         finally { Directory.Delete(folder, true); }
     }
