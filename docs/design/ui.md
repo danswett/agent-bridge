@@ -1095,7 +1095,8 @@ owner changes them too.
   words, "15 waiting to be typed, oldest 25m" (no age when the host sends none), before the lane
   or draft fact. Both apps read the host's own count, in the same words. Neither shows a figure
   while the machine's rows are not its host's word: offline, reconnecting, or back but with its
-  snapshot not yet confirmed (the phone's `stale`, the app's `Machine.Current`). The app's
+  snapshot not yet confirmed (the phone's `stale`, the app's `Machine.Current`); on the phone that
+  includes Details' Status value (#9769). The app's
   Queue tab badge and note count in the same words ("3 waiting to be typed"). Freshness bound:
   while synced, the figure is live, because each change is pushed with the session. A host that
   goes silent leaves presence within about 50 s (the relay's 20 s keepalive plus its 30 s
