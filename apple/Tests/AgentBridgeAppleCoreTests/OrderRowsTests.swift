@@ -154,3 +154,42 @@ private func int(_ value: Any?) -> Int { (value as? NSNumber)?.intValue ?? 0 }
     let reverse = try OrderRows.fit(reversed, nowDay: 100)
     #expect(reverse.text == forward.text && reverse.omitted == forward.omitted)
 }
+
+@Test func theWriterRefusesAnUndatedLocalTombstoneRatherThanStampingIt() {
+    let undated = GroupRegister(value: nil, counter: 2, deviceTag: tag0, tombstone: true)
+    let cases: [(WritableKeyPath<OrderState, [String: GroupRegister]>, String)] = [
+        (\.rows, "old\nt0"), (\.membership, "old\nt0"), (\.groups, "00000000-0000-4000-9000-000000000001"),
+    ]
+    for (path, k) in cases {
+        var state = writerInput(["rows": 1]).state
+        state[keyPath: path][k] = undated
+        let input = state
+        for nowDay in [Int64(100), 101] {
+            #expect(throws: OrderRecordError(code: "range")) { try OrderRows.fit(input, nowDay: nowDay) }
+        }
+    }
+}
+
+@Test func aUnionPastWhatTheRowStoreCanReadIsRefusedAndThePreviousRowsKept() throws {
+    let order = device()
+    let reg = GroupRegister(value: "m", counter: 1, deviceTag: tag0)
+    let wide = OrderState(rows: Dictionary(uniqueKeysWithValues: (0 ..< 64).map { ("m\($0)\ns", reg) }))
+    try order.applyOrderRecord(OrderRecord.encode(wide, nowDay: 100))
+    #expect(throws: OrderRecordError(code: "limit")) {
+        try order.applyOrderRecord(OrderRecord.encode(OrderState(rows: ["m64\ns": reg]), nowDay: 100))
+    }
+    #expect(try OrderRecord.parse(order.orderRecordText()).rows.count == 64)
+}
+
+@Test func deletingAGroupProjectsItsLiftSoItsOwnRecordKeepsIt() throws {
+    let order = device()
+    let group = try order.createGroup("G")
+    try order.setGroup(key("a"), group)
+    try order.setGroup(key("c"), group)
+    order.setPinned(key("b"), true)
+    order.setPinned(key("b"), false)
+    try order.deleteGroup(group)
+    #expect(view(order) == [[], ["c", "a", "b"]])
+    try order.applyOrderRecord(order.orderRecordText())
+    #expect(view(order) == [[], ["c", "a", "b"]])
+}

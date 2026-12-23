@@ -255,10 +255,16 @@ public final class SessionOrder {
         if pin != nil || row != nil {
             if had {
                 drop(own)
-            } else if let pin {
-                state.pinned[pin] = role
-            } else if let row {
-                state.order[row] = role
+            } else {
+                if let pin { state.pinned[pin] = role } else if let row { state.order[row] = role }
+                // Its row register goes with it, so the record carries the role's inherited pin and rank.
+                var rows = rowRegisters
+                if let r = rows[own], !r.tombstone {
+                    rows[role] = GroupRegister(value: r.value, counter: nextCounter(rows),
+                                               deviceTag: state.groupDeviceTag ?? "", pinned: r.pinned)
+                    rows[own] = nil
+                    try? storeRows(rows)
+                }
             }
             changed = true
         }
@@ -635,6 +641,10 @@ public extension SessionOrder {
         let members = memberRegisters.keys.filter { rawGroup($0) == id }
         let lifted = Set(members)
         state.order = state.order.filter(lifted.contains) + state.order.filter { !lifted.contains($0) }
+        // Projecting one lifted row leaves its whole list's row registers in this order, so the record keeps the lift.
+        if let first = state.order.first(where: { lifted.contains($0) && !$0.hasPrefix("\n") }) {
+            project(first)
+        }
         for key in members {
             write(member: true, key, nil)
             state.groupListed[key] = nil
@@ -738,7 +748,7 @@ public extension SessionOrder {
                                       pinned: pinned)
             counter += 1
         }
-        storeRows(rows)
+        try? storeRows(rows)
     }
 
     /// Keeps exact listing times in memory and forgets a membership 30 days after its row was
@@ -776,8 +786,12 @@ extension SessionOrder {
         state.orderRows.flatMap { try? OrderRecord.parse($0, limits: false) }?.rows ?? [:]
     }
 
-    private func storeRows(_ rows: [String: GroupRegister]) {
-        state.orderRows = rows.isEmpty ? nil : OrderRecord.encode(OrderState(rows: rows), nowDay: today)
+    /// Refuses rows the store couldn't read back (over 64 devices or hosts), keeping the last it could, so they never
+    /// read as none.
+    private func storeRows(_ rows: [String: GroupRegister]) throws {
+        let text = rows.isEmpty ? nil : OrderRecord.encode(OrderState(rows: rows), nowDay: today)
+        if let text { _ = try OrderRecord.parse(text, limits: false) }
+        state.orderRows = text
     }
 
     private var orderState: OrderState {
@@ -799,11 +813,11 @@ extension SessionOrder {
     /// Merges a record from the hub into this device's registers, draws its rows into the lists and saves them.
     func applyOrderRecord(_ text: String) throws {
         let merged = try OrderRecord.merge(orderState, OrderRecord.parse(text))
+        try storeRows(merged.rows)
         for key in merged.groups.keys.sorted(by: OrderRecord.ordinal) { groupRegisters[key] = merged.groups[key] }
         for key in merged.membership.keys.sorted(by: OrderRecord.ordinal) {
             memberRegisters[key] = merged.membership[key]
         }
-        storeRows(merged.rows)
         (state.pinned, state.order) = OrderRows.arrangeRows(merged.rows, pinned: state.pinned, order: state.order)
         applyingRecord = true
         defer { applyingRecord = false }

@@ -97,6 +97,9 @@ enum OrderRows {
         guard ([nowDay] + ended.values).allSatisfy({ (0 ... 100_000).contains($0) }) else {
             throw OrderRecord.refuse("range")
         }
+        // An undated local tombstone is refused, never stamped (order-records.md §5), as fitOrder's "range".
+        let registers = [merge.rows, merge.membership, merge.groups].flatMap(\.values)
+        guard !registers.contains(where: { $0.tombstone && $0.day == nil }) else { throw OrderRecord.refuse("range") }
         var state = merge
         var omitted: [String] = []
         func leaveOut(_ key: String) {
