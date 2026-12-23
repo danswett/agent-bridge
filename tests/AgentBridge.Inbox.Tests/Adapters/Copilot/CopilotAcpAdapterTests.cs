@@ -677,7 +677,7 @@ public sealed class CopilotAcpAdapterTests
     }
 
     // Live-shaped (CLI 1.0.125): the agent's own request id space, a tool call and three offered options.
-    void AskPermission(string id = "0", string session = "sess_1") => agent.Say($$$"""{"jsonrpc":"2.0","id":{{{id}}},"method":"session/request_permission","params":{"sessionId":"{{{session}}}","toolCall":{"toolCallId":"toolu_1","title":"Set-Content probe.txt hi","kind":"execute","status":"pending"},"options":[{"optionId":"allow_once","kind":"allow_once","name":"Allow once"},{"optionId":"allow_always","kind":"allow_always","name":"Always allow"},{"optionId":"reject_once","kind":"reject_once","name":"Deny"}]}}""");
+    void AskPermission(string id = "0", string session = "sess_1", string toolCall = "toolu_1") => agent.Say($$$"""{"jsonrpc":"2.0","id":{{{id}}},"method":"session/request_permission","params":{"sessionId":"{{{session}}}","toolCall":{"toolCallId":"{{{toolCall}}}","title":"Set-Content probe.txt hi","kind":"execute","status":"pending"},"options":[{"optionId":"allow_once","kind":"allow_once","name":"Allow once"},{"optionId":"allow_always","kind":"allow_always","name":"Always allow"},{"optionId":"reject_once","kind":"reject_once","name":"Deny"}]}}""");
     static Envelope Answer(Guid question, string option, OriginKind origin = OriginKind.Person, Guid? op = null) => Encoding.UTF8.GetBytes(option) is var bytes ? Envelope.Create(new(1, op ?? Guid.NewGuid(), "acct",
         new("ls", AddressMode.Exact, Guid.NewGuid()), Guid.Empty, 1, 1, Verb.Answer, MessageClass.Normal, Schedule.NextEligibleBoundary, "t", 0, question, "text/plain", bytes.Length,
         Convert.ToHexString(SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "corr", null, null), new(origin, "pc", null)) : null!;
@@ -1122,7 +1122,7 @@ public sealed class CopilotAcpAdapterTests
         await agent.Next(); // the closed question's "cancelled"
         await adapter.SendAsync(Env("second"), default);
         await Prompted("second");
-        AskPermission("7");
+        AskPermission("7", toolCall: "toolu_2");
         var second = (await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "question").Skip(1).FirstAsync().AsTask().WaitAsync(HangGuard)).QuestionId!.Value;
         Assert.NotEqual(first, second);
         Assert.Equal(Outcome.Stale, (await adapter.AnswerAsync(first, Answer(first, "allow_once"), default)).Outcome);

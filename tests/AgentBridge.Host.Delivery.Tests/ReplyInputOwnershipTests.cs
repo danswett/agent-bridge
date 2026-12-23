@@ -269,7 +269,7 @@ public sealed class ReplyInputOwnershipTests : IDisposable
         // The tool call is the host's alone: never serialized, so a question or answer that crossed the wire (or a restart) carries none.
         var wire = System.Text.Json.JsonSerializer.Deserialize<Question>(System.Text.Json.JsonSerializer.Serialize(question))!;
         Assert.Null(wire.ToolCall);
-        Assert.Null(System.Text.Json.JsonSerializer.Deserialize<AnswerRequest>("""{"id":"s","question":"q","toolCall":"c1"}""")!.ToolCall);
+        Assert.Null(System.Text.Json.JsonSerializer.Deserialize<AnswerRequest>("""{"Id":"s","Question":"q","Request":"r","ToolCall":"c1","toolCall":"c1"}""")!.ToolCall);
         var routed = new List<AnswerRequest>();
         var prepared = 0;
         var injector = new Untouched();
