@@ -31,6 +31,7 @@ public sealed partial class FleetListTests
         ["agentKind"] = "dark: published only to a relay offering rosterExecutionIdentityV1, which production does not yet send (cut 7)",
         ["hostVersion"] = "dark: published only to a relay offering rosterExecutionIdentityV1, which production does not yet send (cut 7)",
         ["cliVersion"] = "dark: its producer is cut 7b (#7361), behind the same rosterExecutionIdentityV1 flag",
+        ["stopIntent"] = "dark: published only to a relay offering rosterStopIntentV1, which production does not yet send (cut 16a)",
     };
 
     static readonly Dictionary<string, string> NotListedRecord = new(StringComparer.Ordinal)

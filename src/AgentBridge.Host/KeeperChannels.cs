@@ -96,6 +96,10 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     public (KeeperTurn Turn, DateTimeOffset At)? TurnOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report : null;
 
+    // The open turn last reported, however old: what the log names as holding an update.
+    public (KeeperTurn Turn, DateTimeOffset At)? ReportedTurnOf(string session) =>
+        launchOf(session) is { } request && turns.TryGetValue(request, out var report) ? report : null;
+
     // StopOptions.InboxEnd: true once the keeper was asked to end its runtime.
     public Task<bool> EndAsync(string session, CancellationToken ct) => SendAsync(session, KeeperServe.End, ct);
 
