@@ -774,6 +774,23 @@ hook proves the pipe it reaches is this host, then waits on it (`approval.wait`)
 and the prompt is listed as the session's approval: Approve or Deny in the apps, and pushed as
 any question is. Nothing is typed into Claude: the hook prints the verdict.
 
+To turn it on: set `"permissions": { "claudeApproval": true }`, restart the host, then run
+`agent-bridge-host setup`. To turn it off: set it `false` (or remove it), restart, and run setup
+again, which removes the hook.
+
+**The credential it uses.** The hook carries no credential of its own and setup writes none. It
+inherits the Claude session's `AGENT_BRIDGE_TOKEN`, the session credential this host issued
+when it launched that session, the same one the session's other host calls use. A
+Claude started by hand has none, so its prompts stay at the machine. The hook opens the host's
+pipe for this user only, and before sending anything checks that the process serving it is the
+host image the hook pointer names, running as the same user at the same elevation; any mismatch
+sends nothing. It then sends the token in `agent.hello`. The host takes the wait only from a live
+session credential, and only for the event whose `session_id` is that credential's session; any
+session or principal in the event is ignored. So the hook can hold prompts for its own session
+and no other, and it can never answer one: its own pipe, like any agent, is refused. What this
+does not stop: a process running as this user that can rewrite the hook pointer or replace the
+host's image already holds everything the token reaches.
+
 Only an answer from a person's device through the relay settles it. One on this machine's pipe,
 from Home Assistant or from an agent is refused, and the prompt keeps waiting. A command longer
 than 300 characters, or one that changed since it was listed, is answered at the machine. Approve
