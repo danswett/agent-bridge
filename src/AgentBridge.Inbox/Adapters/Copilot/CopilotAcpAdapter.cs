@@ -922,6 +922,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // The question a form for this tool call is, in this session: what the host names when it answers the ask_user it read from the events.
     public static Guid FormQuestionId(string session, string toolCall) =>
         new(SHA256.HashData(Encoding.UTF8.GetBytes($"acp-form|{session}|{toolCall}")).AsSpan(0, 16));
+    // The question a permission request for this tool call is, in this session: what the host names when it answers the approval it read.
+    public static Guid PermissionQuestionId(string session, string toolCall) =>
+        new(SHA256.HashData(Encoding.UTF8.GetBytes($"acp-permission|{session}|{toolCall}")).AsSpan(0, 16));
     // The offered option a permission answer selects: its optionId as given, or the host's approval {"decision":"approve"|"deny"} (only that
     // field) as the offered allow_once or reject_once option (N7c1, #9730). Never an "always" option. Null when it selects none.
     static string? Offered(string payload, IReadOnlyList<AcpOption> options)

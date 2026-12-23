@@ -706,6 +706,10 @@ public sealed record Question
     // read it: a healed answer ledger then takes the question as asked by its floor. Never sent.
     [JsonIgnore]
     public bool AskedAtGuessed { get; init; }
+    // An approval's tool call, as the host read it (N7c1 part 2, #9730): what addresses its answer to an inbox-owned session. Never sent, never
+    // read from a client, never persisted, so a question that crossed the wire has none and its approval is refused.
+    [JsonIgnore]
+    public string? ToolCall { get; init; }
     // Set when the host had to cut the message or drop the fields to fit the size budget;
     // a client then says to answer at the machine instead.
     [Strict(Strictness.Security)]
@@ -901,6 +905,9 @@ public sealed record AnswerRequest
     // With Approve on a question that has Escaped: the command the person's device signed when they
     // pressed the confirmation (EscapedApproval). Only a host's relay channel acts on one.
     public SignedCommand? Confirm { get; init; }
+    // The approval's tool call (Question.ToolCall), set by the host only when it routes the answer to an inbox-owned session. Never read from a client.
+    [JsonIgnore]
+    public string? ToolCall { get; init; }
 }
 
 public sealed record AnswerResult(AnswerOutcome Outcome, string? Reason = null, AnswerStage? Stage = null)

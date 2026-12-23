@@ -254,15 +254,22 @@ public sealed class ReplyInputOwnershipTests : IDisposable
     [InlineData("deny", "unsupported-platform", "not supported on this platform")]
     [InlineData("approve", "remote-approval-off", "inbox:approval-off")]
     [InlineData("deny", "remote-approval-off", "inbox:approval-off")]
+    [InlineData("approve", "no-tool-call", "inbox:approval-unaddressable")]
+    [InlineData("deny", "no-tool-call", "inbox:approval-unaddressable")]
     public async Task An_inbox_owned_sessions_approval_from_a_person_goes_to_the_route_only_when_remote_approval_is_on(string decision, string how, string? reason)
     {
         var session = Guid.NewGuid().ToString();
         Fixture.Append(f.CopilotSession(session, 100), Copilot.User("go", 1), Copilot.TurnStart(2),
-            Copilot.ToolStart("c1", "powershell", new { command = "Get-Date" }, 3), Copilot.Permission("r1", "c1", Copilot.Prompts["commands"], 4));
+            Copilot.ToolStart("c1", "powershell", new { command = "Get-Date" }, 3), Copilot.Permission("r1", how == "no-tool-call" ? "" : "c1", Copilot.Prompts["commands"], 4));
         f.Processes.Run(AgentKind.Copilot, 100);
         await using var source = f.Source();
         await source.RefreshAsync();
         var question = source.Get(session)!.Question!;
+        Assert.Equal(how == "no-tool-call" ? null : "c1", question.ToolCall is "" ? null : question.ToolCall);
+        // The tool call is the host's alone: never serialized, so a question or answer that crossed the wire (or a restart) carries none.
+        var wire = System.Text.Json.JsonSerializer.Deserialize<Question>(System.Text.Json.JsonSerializer.Serialize(question))!;
+        Assert.Null(wire.ToolCall);
+        Assert.Null(System.Text.Json.JsonSerializer.Deserialize<AnswerRequest>("""{"id":"s","question":"q","toolCall":"c1"}""")!.ToolCall);
         var routed = new List<AnswerRequest>();
         var prepared = 0;
         var injector = new Untouched();
@@ -282,7 +289,7 @@ public sealed class ReplyInputOwnershipTests : IDisposable
         if (reason is null)
         {
             Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
-            Assert.Equal(request, Assert.Single(routed));
+            Assert.Equal(request with { ToolCall = "c1" }, Assert.Single(routed));
             Assert.Equal(1, prepared);
             return;
         }

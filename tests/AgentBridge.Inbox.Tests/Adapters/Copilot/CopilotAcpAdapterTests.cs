@@ -1,4 +1,4 @@
-﻿using System.Runtime.CompilerServices;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -748,6 +748,49 @@ public sealed class CopilotAcpAdapterTests
         var kinds = await adapter.SubscribeAsync(0, default).Select(e => e.Kind).TakeWhile(k => k != "unknown").ToListAsync().AsTask().WaitAsync(HangGuard);
         Assert.Contains("question-answered", kinds);
         Assert.DoesNotContain("question-resolved", kinds);
+    }
+
+    // N7c1 part 2 (#9730): a permission request's bridge question id is PermissionQuestionId(session, toolCallId), so the host can address it
+    // from the tool call it read in the session's events. Scoped to the session: the same tool call id in another session is another question.
+    [Fact]
+    public async Task A_permission_requests_question_id_is_derived_from_its_session_and_tool_call()
+    {
+        await Working();
+        AskPermission();
+        var q = await Asked();
+        Assert.Equal(CopilotAcpAdapter.PermissionQuestionId("sess_1", "toolu_1"), q);
+        Assert.NotEqual(CopilotAcpAdapter.PermissionQuestionId("sess_2", "toolu_1"), q);
+        Assert.NotEqual(CopilotAcpAdapter.FormQuestionId("sess_1", "toolu_1"), q);
+    }
+
+    // A request naming no tool call cannot be addressed by the host: it is denied ("cancelled") and asks nothing.
+    [Theory]
+    [InlineData("""{"title":"Set-Content probe.txt hi","kind":"execute"}""")]
+    [InlineData("""{"toolCallId":"","title":"Set-Content probe.txt hi","kind":"execute"}""")]
+    public async Task A_permission_request_with_no_tool_call_is_denied_and_asks_nothing(string toolCall)
+    {
+        await Working();
+        agent.Say($$$$"""{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"sess_1","toolCall":{{{{toolCall}}}},"options":[{"optionId":"allow_once","kind":"allow_once","name":"Allow once"}]}}""");
+        var response = await agent.Next();
+        Assert.Equal((0, "cancelled"), (response.GetProperty("id").GetInt32(), response.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
+        Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+    }
+
+    // Another request for the same tool call, open or answered, cannot be told apart by the host: it is denied, and the first stays as it was.
+    [Fact]
+    public async Task A_second_permission_request_for_the_same_tool_call_is_denied()
+    {
+        await Working();
+        AskPermission("0");
+        var q = await Asked();
+        AskPermission("1");
+        var response = await agent.Next();
+        Assert.Equal((1, "cancelled"), (response.GetProperty("id").GetInt32(), response.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
+        Assert.Equal(new HashSet<Guid> { q }, (await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+        Assert.Equal(Outcome.Answered, (await adapter.AnswerAsync(q, Answer(q, "reject_once"), default)).Outcome);
+        Assert.Equal(0, (await agent.Next()).GetProperty("id").GetInt32());
+        AskPermission("2");
+        Assert.Equal((2, "cancelled"), await agent.Next() is var again ? (again.GetProperty("id").GetInt32(), again.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()) : default);
     }
 
     // N7c1 (#9730): the host answers an approval as the form {"decision":"approve"|"deny"}; it selects the offered allow_once or reject_once
