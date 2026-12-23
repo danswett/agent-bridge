@@ -423,6 +423,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     public IReadOnlyList<LaunchStatus> LaunchStatuses() => statusLedger.Read();
+
+    // The account each new launch fact is recorded under (#9570).
+    public Func<string?>? StatusAccount { get => statusLedger.Account; set => statusLedger.Account = value; }
+
     public void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result)
     {
         if (Guid.TryParseExact(request, "D", out var id))

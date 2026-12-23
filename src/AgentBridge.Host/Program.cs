@@ -907,6 +907,7 @@ async Task<int> ServeAsync(HostHandover handover)
     using var roleSeats = new AgentBridge.Host.Fleet.RoleSeatClient(log: Log);
     // The launch-request index (launchIndexV1): this host's remote launches, opened as caller and published as target.
     using var launchIndex = new AgentBridge.Host.Fleet.LaunchIndexPublisher(() => launcher.LaunchStatuses(), () => Wire.DeviceId(identity.Key.Public), log: Log);
+    launcher.StatusAccount = () => launchIndex.Account;
     launchIndex.Bind(identity.Account?.AccountId);
     var replyClear = new ReplyClearConfirmations(identity.Key, settings.ClearAndSend,
         EscapedApprovals.Devices(settings.EscapedApprovalDevices, () => launcher.RemoteFolderTrust, () => launcher.TrustDevices), Log) { Trust = trustedPeers };

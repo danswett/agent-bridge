@@ -32,10 +32,13 @@ public sealed class LaunchIndexPublisher : IDisposable
     // published under the next. Keyed as sent is; guarded by gate.
     readonly Dictionary<string, string?> origins = new(StringComparer.Ordinal);
     readonly Lock gate = new();
-    // An origin no account has: facts the journal held when the host started (it keeps no account), never published (review, #9551).
+    // An origin no account has: facts the journal held when the host started with no account recorded (before #9570), never published (review, #9551).
     const string Recovered = "\0recovered";
     string? account;
     bool bound;
+
+    // The account the journal records a new fact under (#9570): the one bound, so a fact and its origin always agree.
+    public string? Account { get { lock (gate) { return account; } } }
     // Moves with every account change: a batch built under one account sends nothing after it, and records nothing (review, #9551).
     long generation;
     RelayClient? relay;
@@ -63,7 +66,7 @@ public sealed class LaunchIndexPublisher : IDisposable
         {
             if (!bound || to != account)
             {
-                foreach (var row in read()) { origins.TryAdd(Key(row), bound ? account : Recovered); }
+                foreach (var row in read()) { origins.TryAdd(Key(row), row.Account ?? (bound ? account : Recovered)); }
                 sent.Clear();
                 generation++;
                 if (bound) { Volatile.Write(ref relay, null); }
@@ -111,7 +114,7 @@ public sealed class LaunchIndexPublisher : IDisposable
                 foreach (var row in rows)
                 {
                     var key = Key(row);
-                    if (!origins.TryGetValue(key, out var origin)) { origins[key] = origin = account; }
+                    if (!origins.TryGetValue(key, out var origin)) { origins[key] = origin = row.Account ?? account; }
                     // Past the relay's launch horizon (the journal's own retention) a row is expired evidence: a late open must not revive it.
                     if (origin == account && now - row.Time < LaunchStatusLedger.Retention && Remote(row.Principal, me, out var caller, out var session))
                     { due.Add((key, row, caller, session)); }

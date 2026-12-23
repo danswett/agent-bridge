@@ -26,8 +26,8 @@ public sealed class LaunchIndexPublisherTests
         }
     });
 
-    static LaunchStatus Row(string request, string principal, string outcome = "starting", bool registered = false, string? session = null) =>
-        new(request, outcome, session, "ask", registered, DateTimeOffset.UnixEpoch) { Principal = principal };
+    static LaunchStatus Row(string request, string principal, string outcome = "starting", bool registered = false, string? session = null, string? account = null) =>
+        new(request, outcome, session, "ask", registered, DateTimeOffset.UnixEpoch) { Principal = principal, Account = account };
 
     IEnumerable<JsonElement> Puts => sent.Where(m => m.GetProperty("t").GetString() == "launch-index-put");
 
@@ -135,16 +135,19 @@ public sealed class LaunchIndexPublisherTests
         Assert.Equal(["one", "two", "two"], Puts.Select(p => p.GetProperty("principal").GetString()));
     }
 
-    // Review (#9551): the journal keeps no account, so what it held when the host started is never published under whoever signs in.
+    // Review (#9551): a fact recovered at start is published only under the account the journal recorded it for (#9570); one
+    // recorded with no account is never published under whoever signs in.
     [Fact]
-    public async Task Facts_recovered_at_start_are_not_published()
+    public async Task Facts_recovered_at_start_are_published_only_under_their_recorded_account()
     {
         using var publisher = Publisher();
-        rows = [Row(Request, $"agent:{Caller}/recovered")];
+        rows = [Row(Request, $"agent:{Caller}/legacy"), Row(Request, $"agent:{Caller}/of-a", account: "account-a")];
         publisher.Bind("account-b");
-        rows = [.. rows, Row(Request, $"agent:{Caller}/new")];
+        rows = [.. rows, Row(Request, $"agent:{Caller}/new", account: "account-b")];
         await publisher.PublishAsync();
-        Assert.Equal(["new"], Puts.Select(p => p.GetProperty("principal").GetString()));
+        publisher.Bind("account-a");
+        await publisher.PublishAsync();
+        Assert.Equal(["new", "of-a"], Puts.Select(p => p.GetProperty("principal").GetString()));
     }
 
     // Review (#9551): puts held behind the two-at-a-time limit are checked again when they go, for the account and the horizon.
