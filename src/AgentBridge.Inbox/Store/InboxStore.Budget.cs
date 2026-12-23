@@ -37,6 +37,17 @@ public sealed partial class InboxStore
         + (2 * Id + 2 * MaxReasonBytes + 3 * Int + 2 * Cell);
     const long RevisionRows = (Id + 4 * Int + MaxReasonBytes + Cell) + (Id + 2 * Int + Cell) + (Id + 4 * Int + Cell);
     internal const long MetaPerOp = OpRows + MaxRevisions * RevisionRows;
+    // #8568: a settled operation's receipt and history are final, so its charge drops from MetaPerOp to the same row model at the strings'
+    // real sizes (session, envelope, stream origin, receipt and history reasons) and its real revision count. The keeper row keeps its bound,
+    // since a keeper may still finish its journal row after the receipt settles. min() keeps the charge from ever growing.
+    const long RealFixed = OpRows - 4 * MaxNameBytes - MaxEnvelopeBytes - Sealing - MaxReasonBytes, RevisionFixed = RevisionRows - MaxReasonBytes;
+    static readonly string RealSize = $"""
+        ({RealFixed} + 2 * length(CAST(operations.session AS BLOB)) + length(operations.envelope)
+            + coalesce((SELECT length(CAST(s.host AS BLOB)) + coalesce(length(CAST(s.session AS BLOB)), 0) FROM streams s WHERE s.stream = operations.stream), {2 * MaxNameBytes})
+            + coalesce((SELECT length(CAST(r.reason AS BLOB)) FROM receipts r WHERE r.op = operations.id), 0)
+            + (SELECT count(*) * {RevisionFixed} + coalesce(sum(length(CAST(h.reason AS BLOB))), 0) FROM receipt_history h WHERE h.op = operations.id))
+        """;
+    static readonly string RealMeta = $"UPDATE operations SET meta_bytes = min(meta_bytes, {RealSize})";
     const int Answers = 2, Cancels = 2, Gaps = 4;
     const long ReservePayload = Answers * (MaxBody + Sealing);
     internal const long ReserveMetadata = (Answers + Cancels + Gaps) * MetaPerOp;
@@ -52,9 +63,9 @@ public sealed partial class InboxStore
     internal const long LaunchWal = 16 << 10;
     // DB charge per store is max(physical, max(used pages, model) + reservations), so a page split inside the model charges nothing. The
     // model is BootstrapDb plus, per operation, its paged body, MetaPerOp and an envelope-overflow page, and Future (twice a revision's row
-    // bytes) per written revision: rows in B-tree pages that stay at least half full. BootstrapDb covers what that misses: 27 B-trees (25
+    // bytes) per written revision: rows in B-tree pages that stay at least half full. BootstrapDb covers what that misses: 28 B-trees (26
     // schema objects, sqlite_schema, sqlite_sequence) each with up to 4 levels of one partly filled page, and the auto_vacuum pointer-map
-    // pages (one per 819, at most 41 under max_page_count), plus MaxLaunches launch rows (request, nonce, keeper identity, time) in half-full pages, the one update-generation row, MaxOwnedSessions sessions rows with their index entries (each name stored twice), and the one transport-lease row: 215 of 220 pages. A live receipt reserves Future per unwritten revision, so a
+    // pages (one per 819, at most 41 under max_page_count), plus MaxLaunches launch rows (request, nonce, keeper identity, time) in half-full pages, the one update-generation row, MaxOwnedSessions sessions rows with their index entries (each name stored twice), and the one transport-lease row: 219 of 220 pages (keeper_schedules rows are charged physically when written). A live receipt reserves Future per unwritten revision, so a
     // transition only moves bytes from reservation to model; transitions never refuse. Each session's DB reserve covers its protected
     // answers' paged bodies and every protected answer's and cancel's rows and revisions (OpDb); a retained row keeps its share, acked or
     // not, until GC, and only a body (freed at settle) returns early.

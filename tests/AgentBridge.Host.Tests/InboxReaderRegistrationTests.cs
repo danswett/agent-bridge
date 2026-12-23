@@ -142,6 +142,34 @@ public sealed class InboxReaderRegistrationTests : IDisposable
             JsonSerializer.SerializeToElement(new { session = S, reader = ProvenReaderGate.Capability, verbs = new[] { "read" } })));
     }
 
+    // #6161 slice 6: nothing in the producer is Copilot's. A bridge MCP server that Claude Code or Codex loads proves the
+    // agent process above it, never its own. Claude's proven reader then rings (#8149); Codex's proof is data only and stays typed.
+    [Theory, InlineData(AgentKind.Claude, "claude.exe", true), InlineData(AgentKind.Codex, "codex.exe", false)]
+    public async Task A_reader_loaded_by_Claude_or_Codex_proves_that_agents_incarnation_and_only_Claude_rings(AgentKind agent, string image, bool rings)
+    {
+        var incarnation = new DoorbellTarget(S, 42, started.UtcTicks);
+        await using var pipe = Pipe(new([new(77, started, "agent-bridge-host.exe"), new(42, started, image), new(900, started, "pwsh.exe")], true));
+        Assert.Equal("""{"registered":true}""", JsonSerializer.Serialize(Register(pipe)));
+        Assert.True(readers.Proven(incarnation));
+        Assert.False(readers.Proven(new(S, 77, started.UtcTicks)));
+        foreach (var mode in new[] { MessageDeliverySettings.All, MessageDeliverySettings.Fleet })
+        {
+            Assert.Equal(rings, MailboxRouting.MayMigrate(mode, agent, true, MailboxHealth.Healthy, readers, incarnation));
+            Assert.Equal(rings ? MessageRoute.Mailbox : MessageRoute.Typed, MailboxRouting.Decide(mode, agent, true, MailboxHealth.Healthy, readers, incarnation, new(0, 1, 1, 1, S)).Route);
+        }
+    }
+
+    // The CLI door (`inbox read --session-id`, no credential) proves through ReadBy for any agent: the read binds the agent process.
+    [Theory, InlineData("claude.exe"), InlineData("codex.exe")]
+    public async Task A_CLI_inbox_read_under_Claude_or_Codex_proves_the_agents_incarnation(string image)
+    {
+        List<DoorbellTarget> proved = [];
+        var cli = new InboxReadOps(() => reader) { ReadBy = proved.Add };
+        await using var pipe = Pipe(new([new(900, started, "pwsh.exe"), new(42, started, image)], true));
+        Assert.Null(InboxReadOps.Handle(cli, pipe, InboxReadOps.Read, JsonSerializer.SerializeToElement(new { session = S }), logs.Add).Refused);
+        Assert.Equal([new DoorbellTarget(S, 42, started.UtcTicks)], proved);
+    }
+
     [Fact]
     public async Task A_second_pipe_from_the_same_incarnation_keeps_the_proof_until_the_last_one_closes()
     {
