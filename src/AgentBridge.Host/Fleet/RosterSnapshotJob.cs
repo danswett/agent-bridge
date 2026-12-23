@@ -128,18 +128,21 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
             {
                 short_id = shortId, name, state, since = Stamp(session.Since), minutes_in_state = minutes,
                 idle_minutes = state == "idle" ? (long?)minutes : null,
-                machine = machine.Name is { } label && Matches(label, @"\A[A-Za-z0-9._-]{1,40}\z") ? label : null,
+                machine = Label(machine),
                 // The same model and compactions fleet.list projects (#6398); a bad model reads as null, never as text.
                 model = RosterModelContext.ValidModel(session.Model) ? session.Model : null, compactions = session.HealthData?.Compactions,
             });
         }
         // Empty only when a live machine's complete record says so (#6407); no live record is no evidence, and the old file stays.
         if (rows.Count == 0 && !machines.Any(machine => machine.Online && machine.HasRegistryRecord)) { throw new InvalidDataException("empty roster"); }
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(new { captured_at = Stamp(now), rows });
+        // Every machine from the same read, so a live machine with no sessions is still on the board (#6407 R-F09).
+        var listed = machines.Select(machine => new { machine = Label(machine), online = machine.Online, sessions = machine.Sessions.Count }).ToList();
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new { captured_at = Stamp(now), rows, machines = listed });
         if (bytes.Length > MaxBytes) { throw new InvalidDataException("byte budget"); }
         return bytes;
     }
 
+    static string? Label(FleetMachine machine) => machine.Name is { } label && Matches(label, @"\A[A-Za-z0-9._-]{1,40}\z") ? label : null;
     static string Stamp(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
     static bool Matches(string value, string pattern) => Regex.IsMatch(value, pattern, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 

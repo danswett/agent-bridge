@@ -63,7 +63,9 @@ public sealed class RosterSnapshotJobTests : IDisposable
         await using var job = Job();
         await job.CycleAsync();
         using var json = JsonDocument.Parse(File.ReadAllText(Target));
-        Assert.Equal(["captured_at", "rows"], json.RootElement.EnumerateObject().Select(p => p.Name));
+        Assert.Equal(["captured_at", "rows", "machines"], json.RootElement.EnumerateObject().Select(p => p.Name));
+        var machine = Assert.Single(json.RootElement.GetProperty("machines").EnumerateArray());
+        Assert.Equal(["machine", "online", "sessions"], machine.EnumerateObject().Select(p => p.Name));
         var row = Assert.Single(json.RootElement.GetProperty("rows").EnumerateArray());
         Assert.Equal(["short_id", "name", "state", "since", "minutes_in_state", "idle_minutes", "machine", "model", "compactions"],
             row.EnumerateObject().Select(p => p.Name));
@@ -159,6 +161,27 @@ public sealed class RosterSnapshotJobTests : IDisposable
         await job.CycleAsync();
         using (var json = JsonDocument.Parse(File.ReadAllText(Target))) { Assert.Equal(0, json.RootElement.GetProperty("rows").GetArrayLength()); }
         Assert.Equal(2, log.Count(s => s == "roster snapshot: published"));
+    }
+
+    // #6407 R-F09: a healthy live machine with no sessions is in the same export as the rows, so a reader never loses it.
+    [Fact]
+    public async Task Machines_with_no_sessions_are_exported_from_the_same_read_as_the_rows()
+    {
+        roster.Machines =
+        [
+            Roster.Machine with { HasRegistryRecord = true },
+            Roster.Machine with { Id = "empty-host", Name = "empty", Sessions = [], HasRegistryRecord = true },
+            Roster.Machine with { Id = "gone-host", Name = "gone", Sessions = [], Online = false },
+            Roster.Machine with { Id = "bad-label", Name = "bad label!", Sessions = [], HasRegistryRecord = true },
+        ];
+        await using var job = Job();
+        await job.CycleAsync();
+        using var json = JsonDocument.Parse(File.ReadAllText(Target));
+        Assert.Single(json.RootElement.GetProperty("rows").EnumerateArray());
+        var machines = json.RootElement.GetProperty("machines").EnumerateArray()
+            .Select(m => (m.GetProperty("machine").GetString(), m.GetProperty("online").GetBoolean(), m.GetProperty("sessions").GetInt32())).ToList();
+        Assert.Equal([("fixture", true, 1), ("empty", true, 0), ("gone", false, 0), (null, true, 0)], machines);
+        Assert.Equal(1, roster.Reads);
     }
 
     [Theory]

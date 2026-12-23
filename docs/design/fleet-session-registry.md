@@ -472,7 +472,10 @@ complete registry record shows no sessions; with no such machine it preserves th
 The legacy board allow-list is retained: short ID, sanitized role name, state,
 since, minutes/idle minutes, sanitized machine label, and the model (a valid tuning
 id, else null) and compactions as `fleet.list` shows them (#6398);
-only `captured_at` and `rows` appear at the root. Offline rows say `unknown`,
+only `captured_at`, `rows` and `machines` appear at the root. `machines` lists every
+machine from the same registry read as `{machine, online, sessions}` (the same sanitized
+label, the live flag and its session count), so a live machine with no sessions still
+reaches the board (#6407 R-F09). Offline rows say `unknown`,
 never live idle/working. Attempts, published/refused/unconfirmed writes, overlap
 and cleanup failures use the host log, without row contents or exception text.
 
