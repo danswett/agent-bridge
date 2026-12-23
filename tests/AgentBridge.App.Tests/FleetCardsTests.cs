@@ -83,6 +83,29 @@ public sealed class FleetCardsTests : IAsyncLifetime
         Assert.Equal("Last seen 2m ago", main.FleetCards[2].Line2);
     }
 
+    // Showing the page starts a read; a read asked for while it runs ends with it, never at once with no roster (the self-test's
+    // "a card for every machine" waited on the read the page started, and on a slow runner got the old list beside the cards).
+    [Fact]
+    public async Task A_read_asked_for_while_one_runs_ends_when_that_read_does()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        localHost.OnAsync("fleet.list", async d =>
+        {
+            if (d.TryGetProperty("canRun", out _)) { throw new HostErrorException("refused: unknown field canRun"); }
+            asked.Add(d.Clone());
+            await gate.Task;
+            return Page(0, 1, 1, null, [S(There, 1)]);
+        });
+        main.FleetShown = true;
+        await Wait.UntilAsync(() => asked.Count == 1, "the page's read");
+        var second = main.ReadRosterAsync();
+        Assert.False(second.IsCompleted, "a read asked for while one runs ended before the roster came");
+        gate.SetResult();
+        await second;
+        Assert.Equal(["Lab", "Studio", "Laptop"], main.FleetCards.Select(c => c.Name));
+        Assert.Single(asked);
+    }
+
     [Fact]
     public async Task Running_is_a_disclosure_closed_when_narrow_and_its_state_outlasts_a_refresh()
     {
@@ -191,33 +214,28 @@ public sealed class FleetCardsTests : IAsyncLifetime
         Assert.Equal((0, 0), (rows.Count, lab.PreviewSlots));
     }
 
-    // #7737 review: this app's connection makes an ordinary hello, so the host refuses fleet.list (FleetList.Authorize). The page keeps
-    // its machine rows and their summary until a roster is read; once one has been, a refusal keeps the cards, nothing confirmed.
+    // #8867: the roster is the page's only source, so there is no machine-row fallback. Until a roster is read the page has no cards
+    // and no summary (never the machine rows' count); once one has been, a refused read keeps the cards, nothing confirmed.
     [Fact]
-    public async Task A_refused_roster_keeps_the_machine_rows_until_one_is_read()
+    public async Task Until_a_roster_is_read_the_page_has_no_cards_and_no_summary()
     {
-        roster = _ => throw new HostErrorException("refused: fleet.list is for an agent connection that has passed agent.hello");
-        var raised = new List<string?>();
-        main.PropertyChanged += (_, e) => raised.Add(e.PropertyName);
+        roster = _ => throw new HostErrorException("refused: fleet.list");
         await main.ReadRosterAsync();
         Assert.Single(asked);
-        Assert.False(main.FleetCardsShown);
         Assert.Empty(main.FleetCards);
         Assert.NotEmpty(main.MachineRows);
-        Assert.Equal(main.FleetSummary, main.FleetPageSummary);
-        Assert.DoesNotContain(nameof(MainViewModel.FleetCardsShown), raised);
+        Assert.Equal("", main.FleetPageSummary);
 
         var refused = roster;
         roster = _ => Page(0, 1, 1, null, [S(Here, 1)]);
         await main.ReadRosterAsync();
-        Assert.True(main.FleetCardsShown);
-        Assert.Contains(nameof(MainViewModel.FleetCardsShown), raised);
         Assert.Equal(3, main.FleetCards.Count);
+        Assert.Equal("3 machines · 2 online", main.FleetPageSummary);
 
         roster = refused;
         await main.ReadRosterAsync();
-        Assert.True(main.FleetCardsShown);
         Assert.Equal(3, main.FleetCards.Count);
+        Assert.Equal("3 machines · 2 online", main.FleetPageSummary);
     }
 
     // Rule 5 (#7737 review): a Needs you row opens its session as the lane does (§6.1), by the roster's full session id; a row
