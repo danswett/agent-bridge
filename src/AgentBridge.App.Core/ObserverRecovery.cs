@@ -46,7 +46,14 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     bool StopFailedPair(UpdateTransaction.Record record)
     {
         var path = Path.Combine(root, FailedPairFile);
-        var kept = Kept(path, record.Generation);
+        FailedPair kept;
+        // Held open by another process (a scanner, a backup): the stop stays pending, nothing is ended.
+        try { kept = Kept(path, record.Generation); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log($"switch recovery: {FailedPairFile} could not be read: {e.Message}");
+            return false;
+        }
         var (known, lost) = (kept.Processes, kept.EvidenceLost);
         var running = install.In(record.Next.Slot.RelativePath);
         // A launcher whose parent cannot be told (its image, or a root alias's start, unknown) may sit under an alias still
@@ -56,7 +63,16 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         var found = (running ?? []).Select(p => new Process(p.Id, p.StartedAt!.Value.UtcTicks, IsLauncher(p) ? "launcher" : "host"))
             .Concat(above.Select(a => a.Alias).OfType<PeerProcess>().Select(a => new Process(a.Id, a.StartedAt!.Value.UtcTicks, "alias")))
             .Distinct().Where(p => !known.Contains(p)).ToList();
-        if (found.Count > 0 || !File.Exists(path)) { known = [.. known, .. found]; Write(path, new FailedPair(record.Generation, known, lost)); }
+        if (found.Count > 0 || !File.Exists(path))
+        {
+            known = [.. known, .. found];
+            try { Write(path, new FailedPair(record.Generation, known, lost)); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                Log($"switch recovery: {FailedPairFile} could not be written: {e.Message}");
+                return false;
+            }
+        }
         var live = (alive ?? WriterIntent.Alive);
         // Every stop is an effect of its own: none is begun past the transaction's deadline, and the real one waits no longer
         // than what is left of it, so recovery reaches its terminal state on time.
@@ -76,15 +92,17 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         // A census that cannot be read may hide a kept launcher's alias: no launcher is ended then, and the hosts only once
         // none of those runs (a host whose launcher has gone is still ended).
         if (running is not null) { foreach (var l in launchers) { if (!Stop(l)) { return false; } } }
-        else if (launchers.Any(l => live(l.Id, l.Started))) { return false; }
+        // A launcher still running could restart its host: the hosts wait until every one has gone.
+        if (launchers.Any(l => live(l.Id, l.Started))) { return false; }
         foreach (var p in known.Where(p => p.Kind == "host")) { if (!Stop(p)) { return false; } }
         // Nor is the proof's census begun past it.
         if (Left() <= TimeSpan.Zero) { return false; }
         return !lost && !known.Any(p => live(p.Id, p.Started)) && install.In(record.Next.Slot.RelativePath) is [];
     }
 
-    // This generation's kept processes. Another generation's record is stale (generations only grow); a damaged one is set
-    // aside under this generation's name and counts as lost evidence, as does none beside such a copy (a crash between).
+    // This generation's kept processes. An earlier generation's record is stale (generations only grow); a later one's, like
+    // a damaged one, is set aside under this generation's name and counts as lost evidence, as does none beside such a copy
+    // (a crash between).
     FailedPair Kept(string path, long generation)
     {
         var aside = $"switch-failed-pair.damaged-g{generation}-";
@@ -99,7 +117,9 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
             if (JsonSerializer.Deserialize<FailedPair>(File.ReadAllBytes(path), JournalJson) is { Generation: > 0, Processes: { } processes } read
                 && processes.All(p => p is { Id: > 0, Started: > 0, Kind: "alias" or "launcher" or "host" }))
             {
-                return read.Generation == generation ? read with { EvidenceLost = read.EvidenceLost || lost } : new(generation, [], lost);
+                return read.Generation == generation ? read with { EvidenceLost = read.EvidenceLost || lost }
+                    : read.Generation < generation ? new(generation, [], lost)
+                    : throw new JsonException("a later generation");
             }
         }
         catch (JsonException) { }
@@ -145,18 +165,40 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         if (!running && install.PairIn(previous) is not null) { running = true; }
         // And a root alias that came up meanwhile (a person's, or the launcher restarting) is not started a second time.
         if (!running && install.RootAliasMayRun(control)) { return false; }
+        // Nor while the recorded old launcher still runs (a legacy switch timed out after its host exited, before that
+        // launcher saw the stop): cleared, the marker would let it restart its host beside the root alias's pair (Hvexy).
+        if (!running && (alive ?? WriterIntent.Alive)(record.OldPair.LauncherPid, record.OldPair.LauncherStarted))
+        {
+            Log("switch recovery: the old launcher still runs; the previous pair is not started yet");
+            return false;
+        }
         var marker = Path.Combine(profileFolder, HostLauncherContract.StopMarker);
         // This switch's own marker is cleared even when the previous pair already runs (a legacy pair that outlived the
         // switch's deadline): left standing it would stop that launcher's restarts and refuse the next switch.
-        if (File.Exists(marker))
+        string? text;
+        // Only a missing marker is absent; one held open by another process leaves the step pending.
+        // Read, never asked first: File.Exists says false on an access error too.
+        try { text = File.ReadAllText(marker); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { text = null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            if (File.ReadAllText(marker) != LegacySwitch.MarkerText(record.Generation))
+            Log($"switch recovery: the stop marker could not be read: {e.Message}");
+            return false;
+        }
+        if (text is not null)
+        {
+            if (text != LegacySwitch.MarkerText(record.Generation))
             {
                 if (!running) { Log("switch recovery: the host was stopped by a person; the previous pair is not started"); }
                 return running;
             }
             if (Time.GetUtcNow() >= UpdateTransaction.Deadline(record)) { return false; }
-            File.Delete(marker);
+            try { File.Delete(marker); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                Log($"switch recovery: the stop marker could not be cleared: {e.Message}");
+                return false;
+            }
         }
         if (running) { return true; }
         if (Time.GetUtcNow() >= UpdateTransaction.Deadline(record)) { return false; }

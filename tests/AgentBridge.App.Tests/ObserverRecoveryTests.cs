@@ -287,6 +287,23 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Empty(starts);
     }
 
+    // A kept record another process holds open leaves the stop pending, ending nothing: it never escapes the step.
+    [Fact]
+    public void A_kept_record_held_open_leaves_the_stop_pending()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var path = Path.Combine(root, ObserverRecovery.FailedPairFile);
+        File.WriteAllText(path, JsonSerializer.Serialize(new ObserverRecovery.FailedPair(Record.Generation, [], false)));
+        using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.False(Actions.StopFailedPair(Record));
+            Assert.Empty(acts);
+        }
+
+        Assert.True(Actions.StopFailedPair(Record));
+        Assert.Equal(["end 1", "end 301", "end 300"], acts);
+    }
+
     // A start that fails (the image gone, access refused) leaves the step pending for the next pass, never escapes it.
     [Fact]
     public void A_start_that_fails_leaves_the_step_pending()
@@ -295,6 +312,89 @@ public sealed class ObserverRecoveryTests : IDisposable
             (pid, _) => true, _ => throw new System.ComponentModel.Win32Exception(2), (pid, _) => table.ContainsKey(pid)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
 
         Assert.False(actions.StartPreviousPair(Record));
+    }
+
+    // A stop marker another process holds open (a scanner, a backup) leaves the step pending: it never escapes it.
+    [Fact]
+    public void A_stop_marker_held_open_leaves_the_start_pending()
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, LegacySwitch.MarkerText(3));
+        using (new FileStream(marker, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.False(Actions.StartPreviousPair(Record));
+            Assert.Empty(starts);
+        }
+
+        Assert.False(Actions.StartPreviousPair(Record));
+        Assert.Single(starts);
+        Assert.False(File.Exists(marker));
+    }
+
+    // #7343 review (Ht9bl): a launcher still running after its stop could restart its host, so the hosts wait for it.
+    [Fact]
+    public void A_launcher_not_proven_gone_keeps_its_host_for_the_retry()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => { acts.Add($"end {pid}"); if (pid != 301) { table.Remove(pid); } return pid != 301; }, starts.Add,
+            (pid, _) => table.ContainsKey(pid)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
+
+        Assert.False(actions.StopFailedPair(Record));
+        Assert.Equal(["end 1", "end 301"], acts);
+        Assert.Contains(300, table.Keys);
+    }
+
+    // #7343 review (Ht9cQ): a marker that cannot be read is never taken for absent (File.Exists says false on an access
+    // error): a person's Stop may be there, so nothing is started.
+    [Fact]
+    public void A_stop_marker_that_cannot_be_read_leaves_the_start_pending()
+    {
+        Directory.CreateDirectory(Path.Combine(profile, HostLauncherContract.StopMarker));
+
+        Assert.False(Actions.StartPreviousPair(Record));
+        Assert.Empty(starts);
+    }
+
+    // #7343 review (Hvexr): generations only grow, so a kept record naming a later one is damaged evidence, never stale:
+    // the host it kept, whose launcher has gone, can no longer be told by its ancestry, and the stop is never proven.
+    [Fact]
+    public void A_kept_record_of_a_later_generation_never_proves_the_stop()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var refusals = 1;
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => { if (pid == 300 && refusals-- > 0) { return false; } table.Remove(pid); return true; }, starts.Add, (pid, _) => table.ContainsKey(pid)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
+        Assert.False(actions.StopFailedPair(Record));
+        table[300] = [table[300][0], new(5, T, Path.Combine(root, Exe("explorer")))];
+        var path = Path.Combine(root, ObserverRecovery.FailedPairFile);
+        var kept = JsonSerializer.Deserialize<ObserverRecovery.FailedPair>(File.ReadAllBytes(path))!;
+        File.WriteAllText(path, JsonSerializer.Serialize(kept with { Generation = Record.Generation + 1 }));
+
+        Assert.False(actions.StopFailedPair(Record));
+        Assert.Contains(300, table.Keys);
+        Assert.Single(Directory.GetFiles(root, "switch-failed-pair.damaged-g3-*.json"));
+    }
+
+    // #7343 review (Hvexy): a legacy switch timed out after the old host exited but before its launcher saw the stop: no
+    // pair and no root alias run, but clearing the marker would let that launcher restart its host beside the root alias's
+    // pair. The step waits, the marker standing, until the recorded old launcher (pid and start) has gone.
+    [Fact]
+    public void The_previous_pair_waits_for_the_recorded_old_launcher_before_clearing_the_marker()
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, LegacySwitch.MarkerText(3));
+        table[Record.OldPair.LauncherPid] = [new(Record.OldPair.LauncherPid, T, Path.Combine(root, "current", Exe("agent-bridge-hostw"))), new(5, T, Path.Combine(root, Exe("explorer")))];
+        var actions = Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Empty(starts);
+        Assert.Equal(LegacySwitch.MarkerText(3), File.ReadAllText(marker));
+
+        table.Remove(Record.OldPair.LauncherPid);
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Single(starts);
+        Assert.False(File.Exists(marker));
     }
 
     [Fact]
@@ -474,6 +574,7 @@ public sealed class ObserverRecoveryTests : IDisposable
 
     // The real end: only the exact process (pid and start) is ended; another start under the pid is left alone.
     [Fact]
+    [Trait("Category", "Process")]
     public void The_real_end_ends_only_the_exact_process()
     {
         var info = OperatingSystem.IsWindows() ? new ProcessStartInfo("ping", "-n 60 127.0.0.1") : new ProcessStartInfo("sleep", "60");

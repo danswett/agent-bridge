@@ -41,6 +41,20 @@ public sealed class InstallProcessesTests
 
     static string Exe(string name) => name + (OperatingSystem.IsWindows() ? ".exe" : "");
 
+    // The pair is told from the hosts alone: a launcher that cannot be read (another installation's, a shadow run) is no
+    // doubt for it, though In and the root alias still count it.
+    [Fact]
+    public void A_launcher_that_cannot_be_read_does_not_hide_the_pair()
+    {
+        Pair(300, 301, Slot);
+        chains[500] = [P(500, "agent-bridge-hostw")];
+        var install = new InstallProcesses(Root, () => [300], pid => chains.GetValueOrDefault(pid) ?? [], () => [500]);
+
+        Assert.Equal(new UpdateTransaction.Pair(300, T.AddMinutes(2).UtcTicks, 301, T.AddMinutes(1).UtcTicks), install.PairIn(Slot));
+        Assert.Null(install.In(Slot));
+        Assert.True(install.RootAliasMayRun());
+    }
+
     [Theory]
     [InlineData("other-launcher")]
     [InlineData("two-pairs")]
