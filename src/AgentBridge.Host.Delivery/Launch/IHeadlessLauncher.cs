@@ -20,6 +20,8 @@ public interface IHeadlessLauncher
     // Why a new headless launch could not begin now (the switch, the account, the inbox side, the launch store's room), read without starting
     // or persisting anything; null when it could. A defaulted launch goes typed instead (#7634).
     string? Admits() => null;
+    // The same for one agent's launch (launch.options' agents[].headless): its own switch, then the shared account and store room.
+    string? Admits(string agent) => Admits();
 
     // Whether the keeper this launch's row registered still runs (after a host restart, one not yet named may still name its session).
     bool KeeperAlive(Guid key) => false;
