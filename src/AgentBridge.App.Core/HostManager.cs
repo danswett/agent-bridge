@@ -376,7 +376,12 @@ public sealed partial class HostManager
                 // there but does not answer (#8974) was not restarted either, unlike one confirmed gone.
                 if (!await owner.AnswersAsync(ct))
                 {
-                    if (!await owner.StillThereAsync()) { continue; }
+                    // Skipped only when confirmed gone: a host or launcher that could not be looked for may still run from its slot.
+                    switch (await owner.PresenceAsync())
+                    {
+                        case false: continue;
+                        case null: throw new TimeoutException("its host did not answer and could not be confirmed gone");
+                    }
                     throw new TimeoutException("its host is running but did not answer");
                 }
                 await owner.RestartAsync(() => stopped = true, ct);
@@ -1265,9 +1270,16 @@ public sealed partial class HostManager
     // look is bounded on its own, so a cancelled stop is reported promptly (#420's review).
     // Unknown is gone, keeping the marker, which at worst spares a launcher's restart the person
     // can still make.
-    async Task<bool> StillThereAsync()
+    async Task<bool> StillThereAsync() => await PresenceAsync() == true;
+
+    // The same looks, three ways: true when the host or its launcher is there, false only when every look confirmed it gone
+    // (its pipe not served), null when any look could not be made (#8979 review).
+    async Task<bool?> PresenceAsync()
     {
-        if (Looks(() => tasks.Exists(TaskName) && tasks.IsRunning(TaskName)) || Looks(() => CurrentLauncher() is not null)) { return true; }
+        var task = Tries(() => tasks.Exists(TaskName) && tasks.IsRunning(TaskName));
+        var launcher = Tries(() => CurrentLauncher() is not null);
+        if (task == true || launcher == true) { return true; }
+        var unknown = task is null || launcher is null;
         using var bound = new CancellationTokenSource(StopTimeout, Time);
         try
         {
@@ -1275,13 +1287,17 @@ public sealed partial class HostManager
             return true;
         }
         catch (LocalRefusedException) { return true; }
-        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return false; }
+        catch (HostNotRunningException) { return unknown ? null : false; }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return null; }
     }
 
-    static bool Looks(Func<bool> look)
+    static bool Looks(Func<bool> look) => Tries(look) ?? false;
+
+    // A look's answer, or null when it could not be made.
+    static bool? Tries(Func<bool> look)
     {
         try { return look(); }
-        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return false; }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return null; }
     }
 
     // Through the host's pipe, as above, once its usage probes are done (#238). Whether it reached a
