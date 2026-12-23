@@ -1103,6 +1103,7 @@ async Task<int> ServeAsync(HostHandover handover)
         Paused = new PausedSessions(identity.Folder, source, Log),
         // Said in hello so a phone shows the machine read-only and why.
         ReadOnly = OfferedReadOnly,
+        ReadOnlyNow = ServeReadOnly,
         G5 = g5,
         TrustAnswers = trustAnswers,
         EscapedApprovals = escapedApprovals,

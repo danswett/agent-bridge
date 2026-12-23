@@ -40,6 +40,9 @@ public sealed class SessionService
     // Why this machine is read-only for other devices now (agent-ha-bridge running for the user,
     // design G5), or null: said in hello, beside the capabilities it takes away.
     public Func<string?>? ReadOnly { get; init; }
+    // The same, looked at live rather than as last offered (ServeReadOnly): what an answer the host settles itself, a Claude permission prompt
+    // it holds, is refused by, as AnswerService refuses one it would type. Unset falls back to ReadOnly.
+    internal Func<string?>? ReadOnlyNow { get; init; }
     // The owner's agents.fleetLaunch.enabled, read fresh (#2770); unset means off, so every fleet launch is refused.
     internal Func<bool>? FleetLaunchSwitch { get; init; }
     // Phase 1 (#6382): true when agents.restrictions is off; null (tests, no profile) keeps every restriction.
@@ -712,8 +715,20 @@ public sealed class SessionService
         var confirmed = channel is SecureChannel secure && EscapedApprovals is { } escaped ? escaped.For(secure.PeerId, request) : null;
         if (ClaudeApprovals is { } broker && broker.Listed(request.Question) is { } listed)
         {
+            // What every answer meets before anything is settled (AnswerService.DeliverCoreAsync): the machine read-only as it is now (G5),
+            // and, where answers are audited, a durable intent admitted first, refused when it cannot be written, with its terminal after.
+            if ((ReadOnlyNow ?? ReadOnly)?.Invoke() is { } readOnly) { return new AnswerResult(AnswerOutcome.Refused, readOnly); }
+            var asked = source.Get(request.Id);
+            Action<AnswerOutcome>? terminal = null;
+            if (audit is not null && asked?.Question is { } listedQuestion && listedQuestion.Id == listed.Listing.Id)
+            {
+                if (!Guid.TryParseExact(request.Request, "D", out var operation)) { return new AnswerResult(AnswerOutcome.Refused, "request must be a UUID"); }
+                terminal = Prepare(operation, asked, listedQuestion);
+                if (terminal is null) { return new AnswerResult(AnswerOutcome.Refused, "auditUnwritable: the approval audit could not be written; nothing was sent"); }
+            }
             var principal = channel is SecureChannel person ? $"person:{person.PeerId}" : "person:local";
-            var held = HeldAnswer(broker, listed, source.Get(request.Id)?.Question, request, principal, confirmed);
+            var held = HeldAnswer(broker, listed, asked?.Question, request, principal, confirmed);
+            terminal?.Invoke(held.Outcome);
             if (held.Outcome == AnswerOutcome.Delivered) { TakeBack(takeBack, answer: true); }
             return held;
         }
