@@ -375,11 +375,14 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         async Task<AdapterResult> Interrupted()
         {
             var turn = opener.Uuid; AdapterResult result; (Op[], Op[]) fell = ([], []);
+            // began: the interrupt's write holds the line and is going out, so the cancel is spent. given: it was given up before
+            // that, and is never written afterwards (both set under the gate, so exactly one of them happens).
+            var (began, given) = (false, false);
             // The fence, at the moment of writing. The turn's questions close with it: the runtime withdraws its own requests when
             // interrupted, and none may be answered after this line.
             // cancel-requested is recorded here, before the line is handed to the writer, so it precedes whatever the runtime says in
             // answer (CI, Dec 18: recorded after the answer was awaited, off the read, the turn's end overtook it).
-            bool Still() { lock (gate) { if (open != opener || down is not null) { return false; } CloseQuestions(turn); Emit("cancel-requested", opener, CancelRequested); return true; } }
+            bool Still() { lock (gate) { if (given || open != opener || down is not null || ct.IsCancellationRequested) { return false; } CloseQuestions(turn); Emit("cancel-requested", opener, CancelRequested); return began = true; } }
             async Task Accepted()
             {
                 var answer = await client.RequestAsync(new("interrupt"), ClaudeJson.Default.ClaudeInterrupt, ct, Still);
@@ -392,20 +395,55 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
                     }
                 }
             }
+            // An interrupt still going out when the turn's end decided is not awaited by the cancel: if its write then fails as a write,
+            // not by the caller stopping, the adapter goes down here as after any failed write (#8377 review: the fault was swallowed).
+            Task interrupt = Task.CompletedTask;
+            async Task Watch()
+            {
+                try { await interrupt; }
+                catch (Exception e) when (e is not OutOfMemoryException)
+                {
+                    bool wrote; lock (gate) { wrote = began; }
+                    var callers = e is OperationCanceledException oce && ct.IsCancellationRequested && oce.CancellationToken == ct;
+                    if (wrote && !callers && e is not ClaudeException) { WriteFailed(); }
+                }
+            }
             try
             {
                 // The turn's end decides; an interrupt that fails first is cancel-unknown. One that is not written because its turn was
                 // no longer the open one fails only after that turn's end was recorded, so the end has already decided.
-                var interrupt = Accepted();
-                _ = interrupt.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                interrupt = Accepted();
+                _ = Watch();
                 if (await Task.WhenAny(interrupt, end) == interrupt && !end.IsCompleted) { await interrupt; }
                 result = CancelResult(turn, await end.WaitAsync(ct));
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
-                result = new(Outcome.CancelUnknown, turn, "outcome-unknown:" + e.GetType().Name, State: CancelUnknown);
-                // A write that failed may have left part of a line: nothing more is written, as after any failed write.
-                if (e is IOException) { lock (gate) { fell = Broken(); } }
+                lock (gate)
+                {
+                    // Nothing was written (the caller stopped waiting for the line, or the wait failed): the turn's one cancel is not
+                    // spent, so it may be asked again (review, Dec 18: a token cancelled in the queue used it up for good).
+                    // The caller's own stop wins over the adapter going down meanwhile: nothing was written either way (#8377 review).
+                    var stopped = e is OperationCanceledException && ct.IsCancellationRequested;
+                    if (!began && down is not null && !stopped) { given = true; result = new(Outcome.CancelUnknown, turn, down, State: CancelUnknown); } // as a cancel asked once down
+                    else if (!began)
+                    {
+                        given = true;
+                        if (cancels.GetValueOrDefault(turn) == attempt.Task) { cancels.Remove(turn); }
+                        result = new(Outcome.Refused, turn, "cancel:not-written", ProvenNoEffect: true);
+                    }
+                    else
+                    {
+                        result = new(Outcome.CancelUnknown, turn, "outcome-unknown:" + e.GetType().Name, State: CancelUnknown);
+                        // The line was going out. A caller that stops waiting, or an answer other than success, leaves a whole line
+                        // behind; anything else is the write failing, whatever it threw, and may have left part of one: nothing more
+                        // is written, as after any failed write (review, Dec 18: only an IOException took the adapter down, so the
+                        // questions were closed while it stayed up). A cancellation is the caller's only when it is this cancel's own
+                        // token (review, Dec 21: one the writer threw passed for the caller's and left the adapter up).
+                        var callers = e is OperationCanceledException oce && ct.IsCancellationRequested && oce.CancellationToken == ct;
+                        if (!callers && e is not ClaudeException) { fell = Broken(); }
+                    }
+                }
             }
             Land(fell, "write-failed");
             attempt.TrySetResult(result);
