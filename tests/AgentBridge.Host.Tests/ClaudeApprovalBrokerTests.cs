@@ -277,6 +277,55 @@ public sealed class ClaudeApprovalBrokerTests
         Assert.Equal(AnswerOutcome.Delivered, SessionService.HeldAnswer(broker, listed, question, Decide("s-1", listed.Item4.Id, "deny"), Person, null).Outcome);
     }
 
+    // G5 (#9077): read-only or agent-ha-bridge active refuses a held answer before any verdict and before the audit, and again just before Resolve.
+    [Fact]
+    public void Read_only_or_an_active_bridge_refuses_and_leaves_the_prompt_held()
+    {
+        var wait = broker.Register("s-1", "r-1", "Bash: echo hi")!;
+        var listed = broker.Listed(broker.Held("s-1")!.Id)!.Value;
+        var question = Listing(listed.Listing);
+        var prepared = 0;
+        var refused = SessionService.HeldAnswer(broker, listed, question, Decide("s-1", listed.Listing.Id, "approve"), Person, null,
+            () => "agent-ha-bridge is active", _ => { prepared++; return _ => { }; });
+        Assert.Equal(AnswerOutcome.Refused, refused.Outcome);
+        Assert.Equal("agent-ha-bridge is active", refused.Reason);
+        Assert.Equal(0, prepared);
+        Assert.NotNull(broker.Held("s-1"));
+        Assert.False(wait.IsCompleted);
+
+        var calls = 0;
+        AnswerOutcome? terminal = null;
+        var late = SessionService.HeldAnswer(broker, listed, question, Decide("s-1", listed.Listing.Id, "approve"), Person, null,
+            () => ++calls > 1 ? "read-only" : null, _ => o => terminal = o);
+        Assert.Equal(AnswerOutcome.Refused, late.Outcome);
+        Assert.Equal("read-only", late.Reason);
+        Assert.Equal(AnswerOutcome.Refused, terminal);
+        Assert.NotNull(broker.Held("s-1"));
+        Assert.False(wait.IsCompleted);
+    }
+
+    // The held path writes the audit intent before the verdict and its outcome after; no intent, no verdict.
+    [Fact]
+    public async Task A_held_answer_is_audited_and_an_unwritable_audit_refuses_it()
+    {
+        var wait = broker.Register("s-1", "r-1", "Bash: echo hi")!;
+        var listed = broker.Listed(broker.Held("s-1")!.Id)!.Value;
+        var question = Listing(listed.Listing);
+        var unwritable = SessionService.HeldAnswer(broker, listed, question, Decide("s-1", listed.Listing.Id, "approve"), Person, null, null, _ => null);
+        Assert.Equal(AnswerOutcome.Refused, unwritable.Outcome);
+        Assert.StartsWith("auditUnwritable", unwritable.Reason);
+        Assert.NotNull(broker.Held("s-1"));
+
+        Question? intent = null;
+        AnswerOutcome? terminal = null;
+        var result = SessionService.HeldAnswer(broker, listed, question, Decide("s-1", listed.Listing.Id, "approve"), Person, null, null,
+            q => { intent = q; return o => terminal = o; });
+        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal(question, intent);
+        Assert.Equal(AnswerOutcome.Delivered, terminal);
+        Assert.Equal("allow", await wait);
+    }
+
     // A clock whose timers never fire by themselves: the deadline then rests on what Resolve itself checks.
     sealed class HeldTimers(FakeTimeProvider inner) : TimeProvider
     {

@@ -228,6 +228,24 @@ public class ClaudeTests
         Assert.Equal(("tu9", (bool?)true), (await s.After()).Question is { } mirror ? (mirror.Id, mirror.AnswerAtMachine) : default);
     }
 
+    // #9077 review: with parallel tool calls the hook waits on the host for a held prompt while an AskUserQuestion is also unanswered.
+    // The held prompt is listed, so it can be answered before its hook times out; once it settles, the form is listed again.
+    [Fact]
+    public async Task A_prompt_the_host_holds_is_listed_ahead_of_an_unanswered_AskUserQuestion_which_returns_once_it_settles()
+    {
+        AgentBridge.Host.Core.HeldApproval? held = null;
+        await using var s = new Session_(claudeApprovals: id => id == Id ? held : null);
+        held = new AgentBridge.Host.Core.HeldApproval("0123456789abcdef0123456789abcdef", "Bash: deploy.sh", [], Fixture.T0.AddSeconds(3));
+        var ask = Claude.Ask(("Which one?", false, ["x", "y"]));
+
+        var s1 = await s.After(Claude.User("plan it", 1),
+            Claude.Assistant(2, "tool_use", Claude.ToolUse("ask1", "AskUserQuestion", ask), Claude.ToolUse("tu9", "Bash", new JsonObject { ["command"] = "deploy.sh" })));
+        Assert.Equal(("0123456789abcdef0123456789abcdef", QuestionKind.Approval), (s1.Question!.Id, s1.Question.Kind));
+
+        held = null;
+        Assert.Equal(("ask1", QuestionKind.Form), (await s.After()).Question is { } form ? (form.Id, form.Kind) : default);
+    }
+
     [Fact]
     public async Task An_AskUserQuestion_the_keys_cannot_drive_is_answered_at_the_machine()
     {
