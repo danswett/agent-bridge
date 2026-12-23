@@ -223,8 +223,12 @@ jobs:
           # A train's commit is behind main's head on its line (squash merges keep main linear, so ahead is first-parent there);
           # publish checks the first-parent line and a revert after it under the lock. Fable plan 6.1, Eng R3 Dec 17.
           if [ "$SHA" != "$HEAD_SHA" ]; then
-            behind=$(gh api "repos/$REPO/compare/$SHA...$HEAD_SHA" --jq '.status') || unread "$SHA's place on main"
+            # #9490: the compare also lists the workflows changed since $SHA: this run is main's workflow on $SHA's checkout, and a newer
+            # one passes options $SHA's tools don't know (8304b85: --first-classes, every shard red). publish-pending waits on the same list.
+            cmp=$(gh api "repos/$REPO/compare/$SHA...$HEAD_SHA" --jq '.status + " " + (if (.files | length) >= 300 then "over 300 files" else ([.files[].filename | select(startswith(".github/workflows/"))] | join(" ")) end)') || unread "$SHA's place on main"
+            behind=${cmp%% *}; changed=${cmp#"$behind"}; changed=${changed# }
             [ "$behind" = ahead ] || fail "main's head $HEAD_SHA doesn't follow $SHA (compare: $behind); a train releases a commit on main"
+            [ -z "$changed" ] || fail "main's workflows changed after $SHA ($changed); a train runs main's workflow on its commit, so it would fail (#9490); train a commit after them"
           fi
           r0=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&branch=main&event=push&per_page=1" --jq '.workflow_runs[0].conclusion // "none"') || unread R0
           [ "$r0" = success ] || fail "R0 (ci.yml's push run) for $SHA is $r0, not green; release=$mode publishes only a validated commit"
