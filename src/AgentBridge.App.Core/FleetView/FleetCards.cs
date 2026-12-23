@@ -191,7 +191,17 @@ namespace AgentBridge.App.Core
             if (read is not null) { fleetRoster = read; }
             rosterCurrent = read is not null;
             SyncFleetCards();
+            RosterRead?.Invoke();
         }
+
+        // After each roster read, on whatever thread read it.
+        internal event Action? RosterRead;
+
+        // The fleet names live sessions hold, as the roster last read says (#7713): no read of its own, so none before the Fleet page has
+        // been shown. A stale copy is no session. Matched as the host matches them (FleetNameIndex: ordinal).
+        internal IReadOnlySet<string> LiveFleetNames() =>
+            fleetRoster?.Sessions.Where(s => !s.Stale && !string.IsNullOrWhiteSpace(s.Name)).Select(s => s.Name!.Trim()).ToHashSet(StringComparer.Ordinal)
+            ?? new HashSet<string>(StringComparer.Ordinal);
 
         // fleet.list canRun, every page (#7654). Null when it fails: a host from before it refuses the request.
         async Task<IReadOnlyDictionary<string, FleetCanRun>?> ReadCanRunAsync(CancellationToken ct)

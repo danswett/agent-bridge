@@ -148,7 +148,16 @@
                         MaxLength="64"
                         PlaceholderText="Optional. The name agents find this session by"
                         Visibility="{x:Bind local:Ui.Show(ViewModel.ShowFleetName), Mode=OneWay}"
+                        AutomationProperties.HelpText="{x:Bind ViewModel.FleetNameError, Mode=OneWay}"
                         Text="{x:Bind ViewModel.FleetName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                    <TextBlock
+                        Style="{StaticResource AbSecondaryText}"
+                        AutomationProperties.AutomationId="LaunchFleetNameError"
+                        AutomationProperties.LiveSetting="Polite"
+                        TextWrapping="Wrap"
+                        Text="{x:Bind ViewModel.FleetNameError, Mode=OneWay}"
+                        Foreground="{ThemeResource AbNeedsText}"
+                        Visibility="{x:Bind local:Ui.Some(ViewModel.FleetNameError), Mode=OneWay}" />
                     <!-- One disclosure, remembered open or closed; closed, what differs from the defaults is named beside it. Collapsed
                          controls take no focus, and opening or closing it keeps focus on it. -->
                     <Expander

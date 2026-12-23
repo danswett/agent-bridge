@@ -3930,6 +3930,9 @@ only, the same fields and rules; the native form is that track's decision.
      and no client asks the network to check.
    - **New sessions only:** absent for Resume, a transfer and a one-shot launch. A resumed
      session's title is never copied in as a fleet name.
+   - **Today** in the app (L9a): the suggestion, the check and the error under the box. The
+     roster is the one the Fleet page last read, with no read of its own; names this page sent
+     count as taken until it lists them. The PWA follows in L9b.
 
 6. **Account** (Q6, #7720). One **Account** picker, under More options, replaces Profile.
    - **Its entries** are the accounts the machine lists for the agent (`agents[].accounts`,
