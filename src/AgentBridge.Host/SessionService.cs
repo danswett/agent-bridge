@@ -40,6 +40,9 @@ public sealed class SessionService
     // Why this machine is read-only for other devices now (agent-ha-bridge running for the user,
     // design G5), or null: said in hello, beside the capabilities it takes away.
     public Func<string?>? ReadOnly { get; init; }
+    // The same, looked at live rather than as last offered (ServeReadOnly): what an answer the host settles itself, a Claude permission prompt
+    // it holds, is refused by, as AnswerService refuses one it would type. Unset falls back to ReadOnly.
+    internal Func<string?>? ReadOnlyNow { get; init; }
     // The owner's agents.fleetLaunch.enabled, read fresh (#2770); unset means off, so every fleet launch is refused.
     internal Func<bool>? FleetLaunchSwitch { get; init; }
     // Phase 1 (#6382): true when agents.restrictions is off; null (tests, no profile) keeps every restriction.
@@ -714,8 +717,8 @@ public sealed class SessionService
         {
             var principal = channel is SecureChannel person ? $"person:{person.PeerId}" : "person:local";
             var asked = source.Get(request.Id);
-            // G5 as every typed answer takes it: the shared read-only reason, then a fresh look, again just before the verdict.
-            string? readOnlyNow() => ReadOnly?.Invoke() ?? G5?.Active();
+            // G5 as every typed answer takes it: the machine read-only as it is now (ServeReadOnly), again just before the verdict.
+            string? readOnlyNow() => ReadOnlyNow is { } now ? now() : ReadOnly?.Invoke() ?? G5?.Active();
             // Under the answerer's request memory (#9077 review): a resend, listed still or not, or after a restart, is given its request's
             // outcome, a refusal included; a request that is not a canonical UUID is refused, never given one made up here.
             var held = await answers.HeldAsync(request, channel.PeerId, key => HeldAnswer(broker, listed, asked?.Question, request, principal, confirmed, readOnlyNow,
