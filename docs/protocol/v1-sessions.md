@@ -1115,9 +1115,12 @@ Slice 1 defines the contract and models only; hosts must not advertise queue sup
 until the delivery path implements it.
 
 **Owner normal and urgent (#6850).** On the host's owner reply lane, `mode: "queue"` is
-the owner's normal priority: the reply waits for the running turn to end, as an agent's
-normal send does, and is never typed into a working session. `steer`, or `mode` absent,
-is urgent and joins the running turn, as before. The lane's result `mode` is the lane the
+the owner's normal priority: the reply never joins the running turn; it takes an agent's
+normal send's path. With `agentMessaging.copilotBusyQueue` off (the default) it waits for
+the session to be idle; with it on, a working Copilot gets it through its native queue
+(Ctrl+Q), which runs it after the turn. `steer`, or `mode` absent, is urgent and joins
+the running turn, as before. A normal reply offered again under a fresh id (nothing
+typed, or a cut-off paste taken back out) stays normal. The lane's result `mode` is the lane the
 reply was saved in (`queue` or `steer`); a retry or replay with another `mode` reports the
 original. Paths outside the lane (direct typing, the person mailbox, non-Copilot
 sessions) leave the result `mode` absent, which reads as `steer`. The host still does
