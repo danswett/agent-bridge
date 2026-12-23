@@ -148,7 +148,7 @@ public final class OrderSync {
                 let put = try? await records.recordPut(kind: Self.kind, id: OrderRecord.id, expectedVersion: version,
                                                        body: sealed)
                 if put?.error == "conflict" { continue }
-                // session-list-sync.md: approval on any records put is waiting too; orderTransport maps only the get.
+                // session-order-roaming.md §6: approval on any records put is waiting too; orderTransport maps only the get.
                 if put?.error == "needs-device-approval" { return .waiting("transport-waiting") }
                 guard let put, put.error == nil, put.version == version + 1 else { return .notFullySynced(phase) }
                 (version, remoteText) = (put.version, merged)

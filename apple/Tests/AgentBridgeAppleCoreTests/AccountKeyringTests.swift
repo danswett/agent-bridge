@@ -111,7 +111,7 @@ private func keyring(_ records: any AccountRecords, _ device: NoiseKeyPair, _ st
     #expect(await store.values.isEmpty)
 }
 
-/// session-list-sync.md: `needs-device-approval` on any record get or put waits, and nothing is written after it.
+/// session-order-roaming.md §6: `needs-device-approval` on any record get or put waits, and nothing is written after it.
 @Test func needsDeviceApprovalOnAManifestOrKeywrapReplyWaitsAndKeepsNothing() async throws {
     let store = MemoryAccountKeyStore()
     #expect(try await keyring(MemoryRecords(refusal: "needs-device-approval"), NoiseKeyPair(), store).pull() == .waiting)
