@@ -122,9 +122,6 @@ public sealed partial class MainViewModel
 {
     public ObservableCollection<MachineRowViewModel> MachineRows { get; } = [];
 
-    // One line heading the page: text only, no health figure until one is reported.
-    public string FleetSummary => MachineTile.Fleet(MachineRows.Count, MachineRows.Count(r => r.Status is "Online" or "This machine"));
-
     // Called whenever a machine, its sessions, its update or the offline list may have changed.
     void SyncMachineRows()
     {
@@ -180,7 +177,6 @@ public sealed partial class MainViewModel
             if (at < 0) { MachineRows.Insert(i, want[i]); }
             else if (at != i) { MachineRows.Move(at, i); }
         }
-        Raise(nameof(FleetSummary));
         // A card's actions are its machine's row's, so a row that comes or goes is reflected on the Fleet page.
         SyncFleetCards();
     }

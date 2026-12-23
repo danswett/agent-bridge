@@ -36,7 +36,7 @@ public static class FleetEndCommands
     internal static string? Lookup(string? result) => result switch
     {
         "notFound" => "target-not-found", "ambiguous" => "target-ambiguous", "offline" => "target-offline",
-        "incomplete" => "roster-incomplete", "unverified" => "peer-not-trusted", _ => null,
+        "incomplete" => "roster-incomplete", "unverified" => "peer-not-trusted", "stale" => "target-stale", _ => null,
     };
     // The cause and the next step for a refusal (#9072), for a person or agent reading the CLI or MCP answer.
     internal static string? Hint(string? reason) => reason switch
