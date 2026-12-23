@@ -439,7 +439,7 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                 var outcome = session.Agent == AgentKind.Copilot
                     ? await CopilotAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent,
                         request with { KeysGoing = track.Watch(request.KeysGoing) }, value => { cleared = value; track.MayHaveBeenSent = true; }, NothingTyped)
-                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request, NothingTyped, request.LimitHandoff, request.RefreshStillCurrent);
+                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request, NothingTyped, request.LimitHandoff, request.RefreshStillCurrent, person);
                 track.ReplyMayHaveBeenSent = outcome.KeysWent;
                 track.MayHaveBeenSent = outcome.KeysWent || cleared is not null;
                 if (outcome.Result is { } result) { return result with { Cleared = cleared }; }
@@ -1026,7 +1026,7 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
     // (Composer). Then, as Confirm-DaemonClaudeSubmit did, an Enter the agent took as part of a
     // paste (Claude absorbs it; Codex makes it a new line, seen live) is pressed again, at most
     // twice, and only while the box on screen still holds exactly this reply.
-    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false, string? requestId = null, Action? nothingTyped = null, Func<Func<string, bool>?, bool>? limitHandoff = null, Func<Task>? refreshCurrent = null)
+    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false, string? requestId = null, Action? nothingTyped = null, Func<Func<string, bool>?, bool>? limitHandoff = null, Func<Task>? refreshCurrent = null, bool person = false)
     {
         var agent = session.Agent;
         var submit = queueSubmit ? QueueSubmitPolicy.Inputs[agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : SubmitKey.Enter;
@@ -1134,8 +1134,8 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                 else { return Done(Refused($"{name}'s input box still holds part of an agent message the host could not take back out; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
             }
             if (agent == AgentKind.Claude && SubmitGuard.ComposerRefusal(agent, box, requireEmptyBox) == ReplyRefusal.Occupied)
-            { return Done(Refused($"something is already typed in {name}'s input box at the machine, or it shows words that cannot be told from a draft; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
-            if (agent == AgentKind.Codex && SubmitGuard.ComposerRefusal(agent, box) == ReplyRefusal.Occupied) { return Done(Refused($"something is already typed in {name}'s input box at the machine; send or clear it there first")); }
+            { return Done(Occupied(person, $"something is already typed in {name}'s input box at the machine, or it shows words that cannot be told from a draft; send or clear it there first", box.Content)); }
+            if (agent == AgentKind.Codex && SubmitGuard.ComposerRefusal(agent, box) == ReplyRefusal.Occupied) { return Done(Occupied(person, $"something is already typed in {name}'s input box at the machine; send or clear it there first", box.Content)); }
             // A box whose words start with / or ! holds a command waiting for Enter, and a reply
             // typed after it would send it, with whatever the reply adds. Claude Code drops
             // invisible characters from what it is given and leaves the rest in its box unsent,
@@ -1570,6 +1570,13 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
             Input = occupied && person ? ComposerInput.From(box!.Content) is var input ? input with { Clearable = !box.Working && box.Lines == 1 && !input.Truncated } : null : null,
         };
     }
+
+    // A full Claude or Codex box (#5802): a person is shown it, as a Copilot box is; it is never clearable, since the clear is Copilot's only.
+    static ReplyResult Occupied(bool person, string reason, string content) => Refused(reason) with
+    {
+        Refusal = ReplyRefusal.Occupied,
+        Input = person && content.Length > 0 ? ComposerInput.From(content) with { Clearable = false } : null,
+    };
 
     string Logged(string what, Exception e)
     {

@@ -1671,7 +1671,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   if (had?.id && had.cls) {
     const row = [...list.children].find((li) => li.dataset.deviceId === had.id);
     const ran = had.cls === 'tile-running-row' ? [...(row?.querySelectorAll('.tile-running-row') ?? [])].find((li) => li.dataset.sessionId === had.session) : null;
-    const again = ran ?? (had.cls === 'machine' ? row : row?.querySelector(`.${had.cls}`)) ?? row?.querySelector('.machine-update-now')
+    const again = ran ?? (had.cls === 'machine' || had.cls === 'tile-running-row' ? row : row?.querySelector(`.${had.cls}`)) ?? row?.querySelector('.machine-update-now')
       ?? row?.querySelector('.machine-update-check') ?? row;
     if (again === row && row) { row.tabIndex = -1; }
     again?.focus();
