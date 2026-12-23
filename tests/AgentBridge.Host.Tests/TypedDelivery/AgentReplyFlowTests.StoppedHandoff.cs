@@ -335,6 +335,28 @@ public sealed partial class AgentReplyFlowTests
         Assert.Contains("could not take back out", back.Reason);
     }
 
+    // Copilot review (#9132): after a restart a marked Codex box that reads empty once may still be buffering the stopped handoff's
+    // paste; the mark holds until the box has stayed empty past Codex's paste settle, so a paste that then shows is never typed after.
+    [Fact]
+    public async Task A_marked_Codex_box_read_empty_once_is_not_cleared_before_its_paste_settles()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        var live = source.ProcessOf(CodexId)!;
+        var marks = new MemoryMarks();
+        marks.Save(new FragmentMark(CodexId, live.Id, live.StartedAt!.Value));
+        var service = Replier();
+        service.UseMarks(marks);
+        console.Rows = CodexIdle();
+        console.AfterRead = _ => { console.AfterRead = null; console.Rows = CodexIdle("journal envelope q1 left"); };
+
+        var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+
+        Assert.Contains("could not take back out", next.Reason);
+        Assert.Empty(console.Plans);
+        Assert.Single(marks.Kept.Values);
+    }
+
     sealed class WindowsListing(AgentBridge.Host.Core.Processes.IProcessInspector inner) : AgentBridge.Host.Core.Processes.IProcessInspector
     {
         public IReadOnlyList<AgentBridge.Host.Core.Processes.AgentProcess> GetAgentProcesses(AgentKind agent) => inner.GetAgentProcesses(agent);

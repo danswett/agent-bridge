@@ -110,6 +110,24 @@ public sealed partial class ReplyService
         return true;
     }
 
+    const string Moved = "moved";
+    // Null once a marked Codex box has read empty on every look through CodexPasteSettle with the session still bound to the same
+    // process; Moved once it is bound otherwise; "shown" once the box shows anything or cannot be read.
+    async Task<string?> CodexSettledAsync(string session, int pid, SessionProcess? bound)
+    {
+        var since = options.Time.GetTimestamp();
+        while (options.Time.GetElapsedTime(since) < CodexPasteSettle)
+        {
+            await Task.Delay(options.PollInterval, options.Time);
+            if (source.ProcessOf(session) is not { } now || now.Id != pid || now != bound) { return Moved; }
+            ConsoleScreen screen;
+            try { screen = await injector.ReadScreenAsync(pid); }
+            catch (Exception e) { log($"could not read the screen to settle a marked box: {e.GetType().Name}"); return "shown"; }
+            if (screen.Rows is not { } rows || Find(AgentKind.Codex, rows, cursor: screen.Cursor) is not { Empty: true }) { return "shown"; }
+        }
+        return null;
+    }
+
     // Whether the process a mark was made for is confirmed no longer running: the agent's processes were listed in full and
     // none has its id with its start (an unknown start matches any). A list that cannot be read never confirms it.
     bool Gone(AgentKind agent, int recPid, DateTimeOffset? recStart)

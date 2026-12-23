@@ -1134,7 +1134,11 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
             if (boundNow is { Id: var rebound } && rebound != pid) { return Done(Stale("the session's process changed while the reply waited")); }
             if (Marked(session.Id, pid, agent, boundNow))
             {
-                if (box.Empty) { Unmark(session.Id, pid); }
+                // Copilot review (#9132): Codex shows a buffered paste only seconds later, so its marked box is believed empty only
+                // once it has stayed so past that, still bound to the same process.
+                var unsettled = box.Empty && agent == AgentKind.Codex ? await CodexSettledAsync(session.Id, pid, boundNow) : null;
+                if (unsettled == Moved) { return Done(Stale("the session's process changed while the reply waited")); }
+                if (box.Empty && unsettled is null) { Unmark(session.Id, pid); }
                 else { return Done(Refused($"{name}'s input box still holds part of an agent message the host could not take back out; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
             }
             if (agent == AgentKind.Claude && SubmitGuard.ComposerRefusal(agent, box, requireEmptyBox) == ReplyRefusal.Occupied)
