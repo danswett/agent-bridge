@@ -155,8 +155,10 @@ public sealed class KeeperDrain : IDisposable
         var ticks = new List<Task>();
         try
         {
-            while (!ct.IsCancellationRequested)
+            // #9018: it only ever ends cancelled, so it always throws on cancel, even when the cancel lands between a delay and the next tick.
+            while (true)
             {
+                ct.ThrowIfCancellationRequested();
                 ticks.RemoveAll(tick => tick.IsCompleted);
                 ticks.Add(Tick(ct, failed));
                 await Task.Delay(interval, ct);
