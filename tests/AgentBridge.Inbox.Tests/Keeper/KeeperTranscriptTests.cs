@@ -455,6 +455,45 @@ public sealed class KeeperTranscriptTests
         finally { Directory.Delete(folder, true); }
     }
 
+    // A cut prompt loses no part, so even in a turn over half the byte budget the saved answer must equal the replayed one (#9599 review:
+    // a 4097-char prompt of U+0080 and nothing else).
+    [Fact]
+    public void A_cut_prompt_still_needs_the_same_answer()
+    {
+        var folder = Folder();
+        try
+        {
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            var big = new string('\u0080', 4097);
+            var kept = new KeeperTranscript(folder);
+            foreach (var (prompt, answer) in new[] { ("p0", "a"), ("p1", "b"), (big, "OK") })
+            {
+                kept.Begin(AgentBridge.Protocol.TurnKind.User, prompt);
+                kept.Apply(Update("agent_message_chunk", answer));
+                kept.End("sess_1");
+            }
+            kept.Flush();
+            var before = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.True(before[^1].Prompt!.Truncated == true);
+            var resumed = new KeeperTranscript(folder);
+            resumed.BeginReplay();
+            resumed.ApplyReplay(Update("user_message_chunk", big));
+            resumed.ApplyReplay(Update("agent_message_chunk", "NOT OK"));
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            var after = new List<AgentBridge.Protocol.HistoryTurn>();
+            for (string? cursor = null; ;)
+            {
+                var page = KeeperTranscript.Read(folder, "sess_1", cursor, 50);
+                after.InsertRange(0, page.Turns!);
+                if ((cursor = page.Before) is null) { break; }
+            }
+            Assert.Equal<string>(["a", "b", "OK", "NOT OK"], after.Select(t => t.Parts[^1].Text!));
+            Assert.Equal(before.Select(t => t.Id), after.Take(3).Select(t => t.Id));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     // A transcript that cannot be read now (not one that is gone) is never taken for an empty one, so a new turn never overwrites it (#9599 review).
     [Fact]
     public void An_unreadable_transcript_is_never_overwritten()

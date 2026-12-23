@@ -152,9 +152,8 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         // Lost parts relax only what may be among them: tools or responses at their cap, or what the byte budget dropped from a turn big
         // enough to be fitted. The budget drops the oldest tools, then reasoning, then earlier responses, so a kept tool or reasoning part
         // means every response is whole. Lost reasoning alone relaxes nothing, so "NOT OK" still never replaces "OK" (#9599 review).
-        // Truncated also marks a turn whose prompt or a part was only cut; that alone loses no part.
-        var cutOnly = saved.Parts.Any(p => p.Truncated == true) || saved.Prompt?.Truncated == true;
-        var lost = saved.PartsMore > 0 || saved.Truncated == true && (!cutOnly || ProtocolJson.ByteCount(saved) * 2 >= HistoryLimits.MaxTurnBytes);
+        // Every lost part is counted in PartsMore; Truncated also marks a turn whose prompt or a part was only cut, which loses no part.
+        var lost = saved.PartsMore > 0;
         var fitted = lost && ProtocolJson.ByteCount(saved) * 2 >= HistoryLimits.MaxTurnBytes;
         var lostTools = fitted || lost && savedTools.Length >= HistoryLimits.ToolsPerTurn;
         var lostSaid = fitted && savedTools.Length == 0 && Count(saved, HistoryPartKind.Reasoning) == 0
