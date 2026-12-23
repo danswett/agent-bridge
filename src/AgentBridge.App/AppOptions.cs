@@ -17,6 +17,8 @@ sealed record AppOptions
     public bool ToastActivated { get; init; }
     // #8272: started by a restart for an update, with the token of the drafts that restart saved.
     public string? Relaunched { get; init; }
+    // #8272: the handover id of the restart that started this one (RelaunchHandoff.MayShow).
+    public string? Handoff { get; init; }
     // Started by slots off from the app it replaces (AppHandover), which still holds this profile's lock as it closes.
     public bool Handover { get; init; }
     // A pretend host inside the app, for trying it without agents and for CI.
@@ -41,6 +43,7 @@ sealed record AppOptions
                 case "--profile" when i + 1 < args.Length && Identity.IsValidProfile(args[i + 1]): o = o with { Profile = args[++i] }; break;
                 case "--background": o = o with { Background = true }; break;
                 case "--relaunched" when i + 1 < args.Length: o = o with { Relaunched = args[++i] }; break;
+                case "--handoff" when i + 1 < args.Length && RelaunchHandoff.ValidId(args[i + 1]): o = o with { Handoff = args[++i] }; break;
                 case "-ToastActivated" or "--toast-activated": o = o with { ToastActivated = true }; break;
                 case AppHandover.Argument: o = o with { Handover = true }; break;
                 case "--demo": o = o with { Demo = true }; break;
