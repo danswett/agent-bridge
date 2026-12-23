@@ -9,6 +9,9 @@ namespace AgentBridge.Inbox.Keeper;
 // between turns.
 public sealed record KeeperTurn(string Turn, DateTimeOffset Since, int Held, int Urgent, Guid? Epoch = null, (Guid Op, DateTimeOffset Since)? Oldest = null);
 
+// N10b (#9758): the session's context window use as the runtime last said it (inbox-contract §11.1), in or between turns; null when unknown.
+public sealed record KeeperUsage(long Used, long Size);
+
 // FABLE-TURNS-REVIEW step 1 (inbox-contract §6): the keeper tells its host when a turn opens, while it stays open (held and urgent counts), and
 // when it ends, so the host can show mail held behind a turn instead of a silent "queued". Sent on each change, again over each new connection
 // (a host restart forgets every report), and refreshed every Refresh, open turn or not (#9046), so a report older than Stale means the keeper stopped reporting.
@@ -18,7 +21,7 @@ public static class KeeperTurnReport
     public static readonly TimeSpan Every = TimeSpan.FromSeconds(15), Refresh = TimeSpan.FromMinutes(2), Stale = TimeSpan.FromMinutes(5);
 
     // The op's data. oldest is left out, never null, when there is none: a host from before #8660 refuses any field it does not know.
-    public static JsonObject Payload(Guid request, KeeperTurn? t)
+    public static JsonObject Payload(Guid request, KeeperTurn? t, KeeperUsage? usage = null)
     {
         var data = new JsonObject
         {
@@ -39,6 +42,13 @@ public static class KeeperTurnReport
     // Whether to report now, given what was last reported, over which connection and when (null: nothing reported yet, or the last send failed).
     public static bool Due(KeeperTurn? now, object? channel, (KeeperTurn? Turn, object? Channel, DateTimeOffset At)? last, DateTimeOffset at) =>
         last is not { } l || !ReferenceEquals(l.Channel, channel) || l.Turn != now || at - l.At >= Refresh;
+
+    public static bool Due(KeeperTurn? now, KeeperUsage? usage, object? channel, (KeeperTurn? Turn, KeeperUsage? Usage, object? Channel, DateTimeOffset At)? last, DateTimeOffset at) =>
+        Due(now, channel, last is { } l ? (l.Turn, l.Channel, l.At) : null, at);
+
+    public static Task RunAsync(Func<KeeperTurn?> turn, Func<KeeperUsage?> usage, Func<object?> channel, Func<KeeperTurn?, KeeperUsage?, CancellationToken, Task<string?>> send,
+        Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct) =>
+        RunAsync(turn, channel, (t, c) => send(t, usage(), c), clock, log, every, ct);
 
     public static async Task RunAsync(Func<KeeperTurn?> turn, Func<object?> channel, Func<KeeperTurn?, CancellationToken, Task<string?>> send,
         Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct)

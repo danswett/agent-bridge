@@ -53,4 +53,48 @@ public sealed class KeeperTurnReportTests
         Assert.False(System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, Open)).TryGetProperty("oldest", out _));
         Assert.False(System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null)).TryGetProperty("oldest", out _));
     }
+
+    // N10b (#9758, Eng m906): usage rides keeper.turn until §11.4 lands, an optional additive field. Unknown usage is left out, never 0 or
+    // null, and it rides between turns too.
+    [Fact]
+    public void The_report_carries_known_usage_and_leaves_it_out_when_unknown()
+    {
+        var request = Guid.NewGuid();
+        foreach (var turn in new[] { Open, null })
+        {
+            var with = System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, turn, new KeeperUsage(1200, 200000)));
+            Assert.Equal(1200, with.GetProperty("usage").GetProperty("used").GetInt64());
+            Assert.Equal(200000, with.GetProperty("usage").GetProperty("size").GetInt64());
+            Assert.Equal(2, with.GetProperty("usage").EnumerateObject().Count());
+            Assert.False(System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, turn, null)).TryGetProperty("usage", out _));
+        }
+    }
+
+    [Fact]
+    public void A_usage_change_makes_a_report_due_between_turns_and_in_one()
+    {
+        object a = new();
+        var used = new KeeperUsage(1200, 200000);
+        foreach (var turn in new[] { Open, null })
+        {
+            Assert.False(KeeperTurnReport.Due(turn, used with { }, a, (turn, used, a, T0), T0));
+            Assert.True(KeeperTurnReport.Due(turn, used with { Used = 1300 }, a, (turn, used, a, T0), T0));
+            Assert.True(KeeperTurnReport.Due(turn, used, a, (turn, null, a, T0), T0));
+            Assert.True(KeeperTurnReport.Due(turn, null, a, (turn, used, a, T0), T0));
+        }
+    }
+
+    [Fact]
+    public async Task A_usage_change_alone_is_sent_with_the_usage_read_for_the_decision()
+    {
+        KeeperUsage?[] usages = [null, new KeeperUsage(10, 100), new KeeperUsage(10, 100), new KeeperUsage(50, 100), null];
+        var (sent, pass) = (new List<KeeperUsage?>(), -1);
+        using var done = new CancellationTokenSource();
+        var channel = new object();
+        // Each pass reads the channel first; the usage it reads is that pass's.
+        await KeeperTurnReport.RunAsync(() => null, () => usages[pass],
+            () => { if (++pass == usages.Length - 1) { done.Cancel(); } return channel; },
+            (_, u, _) => { sent.Add(u); return Task.FromResult<string?>(null); }, () => T0, _ => { }, TimeSpan.Zero, done.Token);
+        Assert.Equal([null, new KeeperUsage(10, 100), new KeeperUsage(50, 100), null], sent);
+    }
 }
