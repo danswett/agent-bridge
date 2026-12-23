@@ -1346,6 +1346,48 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(unread ? "composer-unverified" : ReplyResult.ResumeCleared, await result.ResumeHandoff!());
     }
 
+    // Copilot review (#8962): a box the stopped handoff left marked can read empty with a person's space past the cursor, so
+    // the next reply believes it empty only once the end-of-line look holds the cursor at its first cell.
+    [Theory]
+    [InlineData("unread")]
+    [InlineData("space")]
+    [InlineData("gone")]
+    public async Task A_marked_box_that_reads_empty_takes_a_reply_only_after_the_end_of_line_look_shows_it_empty(string mode)
+    {
+        await IdleClaudeLaneAsync();
+        var frame = "journal envelope q1 " + new string('x', 84) + " " + new string('x', 30);
+        var injects = 0;
+        console.OnInject = plan =>
+        {
+            switch (Typed(plan))
+            {
+                case "\u0015": (console.Rows, console.Cursor) = (ClaudeCleared(), null); return;
+                case "\u0005": console.NoCursor = true; return;
+            }
+            console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : 105)]);
+        };
+        console.Result = plan => injects < 2 || Withdrawing(plan) ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var service = Replier();
+        var result = await HandOffAsync(service, ClaudeId, frame);
+        Assert.Equal("composer-unverified", await result.ResumeHandoff!());
+        var pressed = console.Plans.Count;
+        console.Result = null;
+        console.NoCursor = mode == "unread";
+        console.Cursor = mode == "unread" ? null : new ScreenCell(2, 5);
+        console.OnInject = plan => { if (Typed(plan) == "\u0005") { console.Cursor = new ScreenCell(mode == "space" ? 3 : 2, 5); } };
+        var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        var after = console.Plans.Skip(pressed).Select(p => Typed(p.Plan)).ToList();
+        if (mode == "gone")
+        {
+            Assert.Equal("\u0005", after[0]);
+            Assert.Contains(after, a => a.Contains("the next message"));
+            return;
+        }
+        Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+        Assert.Equal(mode == "unread" ? [] : ["\u0005"], after);
+    }
+
     // Copilot review (#8962): after the end-of-line look the host's words are out, so anything the box shows then was typed
     // by someone else, even words that match the handoff's start: they are never pressed on.
     [Fact]
