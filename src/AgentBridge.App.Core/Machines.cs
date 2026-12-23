@@ -800,7 +800,7 @@ public sealed class RelayFleetLink : IFleetLink
             try
             {
                 await using var ch = await OpenAsync(h.Id, ct);
-                return await Transfers.AskAsync(ch, h.Id, h.Name, SourceOptionsTimeout, ct);
+                return await Transfers.AskAsync(ch, ch is RelayClientChannel { Channel.PeerStatic: { } k } ? [.. k] : null, h.Id, h.Name, SourceOptionsTimeout, ct);
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
@@ -814,9 +814,11 @@ public sealed class RelayFleetLink : IFleetLink
     // launch.options can take a minute on a slow machine (LaunchViewModel.OptionsTimeout).
     public TimeSpan SourceOptionsTimeout { get; init; } = TimeSpan.FromSeconds(90);
 
-    // Signed with this app's own device key, for the machine the session is on.
-    public SignedCommand SignTransfer(TransferSource from, string session, string to) =>
-        Transfers.Sign(key, from.Key, session, to, DateTimeOffset.UtcNow, Guid.NewGuid().ToString());
+    // Signed with this app's own device key, for the machine the session is on: only for the key its link's handshake proved for it.
+    public SignedCommand? SignTransfer(TransferSource from, string session, string to) =>
+        from.Key.Length > 0 && Wire.DeviceId(from.Key) == from.HostId
+            ? Transfers.Sign(key, from.Key, session, to, DateTimeOffset.UtcNow, Guid.NewGuid().ToString())
+            : null;
 
     // Only for the key the channel's handshake proved for that machine.
     public SignedCommand? SignTrust(byte[]? machinePublic, string machine, string question, string choice, string request) =>
