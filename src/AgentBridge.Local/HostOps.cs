@@ -283,6 +283,8 @@ public sealed record HostStatus
     public string? SenderCustody { get; init; }
     // An inbox store the host cannot open or read for input ownership (#7788); absent when every store reads, and on older hosts.
     public string? InboxStore { get; init; }
+    // What is wrong with config.json's agents section, naming each key (#6840); absent when it reads clean, and on older hosts.
+    public string? AgentsConfig { get; init; }
     // The Dev Box keep-awake, absent when this machine is not a Dev Box.
     public DevBoxStatus? DevBox { get; init; }
     // Read-only setup evidence; absent on older hosts and until the first scan completes.
