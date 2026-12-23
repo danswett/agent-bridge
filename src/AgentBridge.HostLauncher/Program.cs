@@ -19,7 +19,8 @@ if (CoordinatorMode.Requested(args)) { return await CoordinatorMode.RunAsync(arg
 if (SlotsMode.Requested(args)) { return await SlotsMode.RunAsync(args, LauncherLog.For(LauncherLog.ProfileFolder([]))); }
 // A root copy beside Update.exe only forwards to the active slot's own copy (SlotEntry, #6636).
 if (await StableEntryMode.RunGuardedAsync(Environment.ProcessPath, args,
-    LauncherLog.For(LauncherLog.ProfileFolder(args)), resumed: stableEntry is "switch", tell: StableEntryMode.Tell) is { } stableEntryCode) { return stableEntryCode; }
+    LauncherLog.For(LauncherLog.ProfileFolder(args)), resumed: stableEntry is "switch", tell: StableEntryMode.Tell,
+    hold: () => HoldRootAlias(args)) is { } stableEntryCode) { return stableEntryCode; }
 var exe = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? "agent-bridge-host.exe" : "agent-bridge-host");
 var profileFolder = LauncherLog.ProfileFolder(args);
 var log = LauncherLog.For(profileFolder);
@@ -103,6 +104,18 @@ try { return await supervisor.RunAsync(); }
 finally
 {
     if (OperatingSystem.IsWindows()) { job?.Dispose(); }
+}
+
+// The root alias's record of itself for serve's profile (StableEntryMode), or null when it could not be held.
+static IDisposable? HoldRootAlias(string[] args)
+{
+    var folder = LauncherLog.ProfileFolder(args);
+    var files = LauncherFiles.ForServe(args, folder, LauncherLog.For(folder), AgentBridge.Local.HostLauncherContract.RootAliasRecord);
+    if (files is null) { return null; }
+    using var self = Process.GetCurrentProcess();
+    if (files.HoldRecord(Environment.ProcessId, self.StartTime.ToUniversalTime())) { return files; }
+    files.Dispose();
+    return null;
 }
 // The host's own log (<profile>\logs\host.log), which the app shows, appended a line at a time
 // as the host appends it; written only while no host runs. Its folder by the host's own rule

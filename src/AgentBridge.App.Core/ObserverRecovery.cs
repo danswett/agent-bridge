@@ -20,8 +20,7 @@ namespace AgentBridge.App.Core;
 // durably; a damaged, incomplete or missing journal beside damaged evidence says its history was lost (the damaged bytes
 // are kept), so activation can be held rather than forget. No caller yet.
 public sealed class ObserverRecovery(string root, string profileFolder, string profile, InstallProcesses install,
-    Func<int, long, bool>? end = null, Action<ProcessStartInfo>? start = null, Func<int, long, bool>? alive = null,
-    Func<int, long, bool>? control = null)
+    Func<int, long, bool>? end = null, Action<ProcessStartInfo>? start = null, Func<int, long, bool>? alive = null)
 {
     public const string FailuresFile = "switch-failures.json";
     public sealed record Failure(string Release, long Generation, DateTimeOffset At);
@@ -55,13 +54,20 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
             return false;
         }
         var (known, lost) = (kept.Processes, kept.EvidenceLost);
+        // Launches fenced before any census (#9651 IFXav): no launcher of the profile starts a host while a stop marker stands,
+        // and one started in the moment before looks for it and stops, so no host the census misses goes on serving.
+        if (!Fence(record)) { return false; }
         var running = install.In(record.Next.Slot.RelativePath);
         // A launcher whose parent cannot be told (its image, or a root alias's start, unknown) may sit under an alias still
         // running: the stop stays unproven and that launcher is not orphaned behind it.
         var above = (running ?? []).Where(IsLauncher).Select(l => install.RootAliasAbove(l)).ToList();
-        var doubt = above.Any(a => !a.Known);
+        // And the profile's root alias by its own record, one in flight (yet to start its launcher) too (#9651 IFXbI); one
+        // that cannot be read leaves the stop unproven.
+        var (aliasKnown, recorded) = Recorded(HostLauncherContract.RootAliasRecord, "alias");
+        var doubt = !aliasKnown || above.Any(a => !a.Known);
         var found = (running ?? []).Select(p => new Process(p.Id, p.StartedAt!.Value.UtcTicks, IsLauncher(p) ? "launcher" : "host"))
             .Concat(above.Select(a => a.Alias).OfType<PeerProcess>().Select(a => new Process(a.Id, a.StartedAt!.Value.UtcTicks, "alias")))
+            .Concat(recorded is { } r ? [r] : [])
             .Distinct().Where(p => !known.Contains(p)).ToList();
         if (found.Count > 0 || !File.Exists(path))
         {
@@ -129,6 +135,60 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
 
     static bool Linked(string path) => new FileInfo(path).LinkTarget is not null;
 
+    // Stands this recovery's own stop marker, under its lock, unless one stands already (a person's, the switch's): that is
+    // left as it is. StartPreviousPair clears only this recovery's own. False when it could not be had or written.
+    bool Fence(UpdateTransaction.Record record)
+    {
+        var left = UpdateTransaction.Deadline(record) - Time.GetUtcNow();
+        if (left <= TimeSpan.Zero) { return false; }
+        try
+        {
+            using var held = HostLauncherContract.LockStopMarker(profileFolder, left < LockWait ? left : LockWait);
+            if (held is null) { Log("switch recovery: the stop marker's lock was held; nothing is stopped yet"); return false; }
+            var marker = Path.Combine(profileFolder, HostLauncherContract.StopMarker);
+            if (!File.Exists(marker)) { File.WriteAllText(marker, LegacySwitch.MarkerText(record.Generation)); }
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            Log($"switch recovery: launches could not be fenced: {e.Message}");
+            return false;
+        }
+    }
+
+    // A process the profile records by pid and exact start (HostLauncherContract.LauncherRecord, RootAliasRecord): none when
+    // there is no record; not Known when it cannot be read or is part-written, since it may name one.
+    (bool Known, Process? Named) Recorded(string name, string kind)
+    {
+        try
+        {
+            using var file = new FileStream(Path.Combine(profileFolder, name), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(file);
+            return HostLauncherContract.TryParseLauncher(reader.ReadToEnd(), out var pid, out var started) && pid > 0
+                ? (true, new Process(pid, started, kind)) : (false, null);
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return (true, null); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return (false, null); }
+    }
+
+    // Whether a launcher of the previous folder runs under no root alias (one whose alias died before that launcher held its
+    // record or started a host: #9651 IHO-D), or might (the folder cannot be told). One under a live alias, another
+    // profile's, holds nothing back.
+    bool Orphaned(string previous) => install.In(previous) is not { } found
+        || found.Where(IsLauncher).Any(l => install.RootAliasAbove(l) is not (true, not null));
+
+    // Whether a host holds the profile (HostLauncherContract.HostLockFile), or might: its lock cannot be had for a moment.
+    bool HostHoldsProfile()
+    {
+        try
+        {
+            using var _ = new FileStream(Path.Combine(profileFolder, HostLauncherContract.HostLockFile), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            return false;
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return false; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return true; }
+    }
+
     static void Write<T>(string path, T value)
     {
         var staging = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -151,25 +211,37 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     bool StartPreviousPair(UpdateTransaction.Record record)
     {
         var previous = record.Previous?.Slot.RelativePath ?? "current";
-        var running = install.PairIn(previous) is not null;
-        // The update's own watchdog and observer run the root image too: they are no root alias.
-        if (!running && install.RootAliasMayRun(control)) { return false; }
+        var live = alive ?? WriterIntent.Alive;
+        // This profile's: the pair under its recorded launcher, and its recorded root alias (#9651 IFXbZ); another profile's
+        // pair from the same folder is not its previous pair, nor does another's alias hold its start back. The update's own
+        // watchdog and observer run the root image too, but hold no record: no root alias. One unread may run.
+        bool Serving() => Recorded(HostLauncherContract.LauncherRecord, "launcher") is (true, { } l) && install.PairIn(previous, (l.Id, l.Started)) is not null;
+        bool AliasMayRun() => Recorded(HostLauncherContract.RootAliasRecord, "alias") switch
+        {
+            (false, _) => true,
+            (_, { } a) => live(a.Id, a.Started),
+            _ => false,
+        };
+        var running = Serving();
+        if (!running && AliasMayRun()) { return false; }
         // The lock's wait never outlasts the transaction's deadline, and past it nothing is changed or started.
         var left = UpdateTransaction.Deadline(record) - Time.GetUtcNow();
         if (left <= TimeSpan.Zero) { return false; }
         using var held = HostLauncherContract.LockStopMarker(profileFolder, left < LockWait ? left : LockWait);
         if (held is null || Time.GetUtcNow() >= UpdateTransaction.Deadline(record)) { return false; }
         // Proven again under the lock: a pair that ended while it was awaited is not done; the next look takes the start path.
-        if (running && install.PairIn(previous) is null) { return false; }
+        if (running && !Serving()) { return false; }
         // A root alias that launched the previous pair and exited meanwhile (7Hh2ZY): that pair is started, not a second.
-        if (!running && install.PairIn(previous) is not null) { running = true; }
+        if (!running && Serving()) { running = true; }
         // And a root alias that came up meanwhile (a person's, or the launcher restarting) is not started a second time.
-        if (!running && install.RootAliasMayRun(control)) { return false; }
-        // Nor while the recorded old launcher still runs (a legacy switch timed out after its host exited, before that
-        // launcher saw the stop): cleared, the marker would let it restart its host beside the root alias's pair (Hvexy).
-        if (!running && (alive ?? WriterIntent.Alive)(record.OldPair.LauncherPid, record.OldPair.LauncherStarted))
+        if (!running && AliasMayRun()) { return false; }
+        // Nor while either recorded old process still runs (a legacy switch timed out after its host exited, before that
+        // launcher saw the stop: Hvexy; a host started outside HostJob that outlived its launcher: #9651 IFXcA), or any host
+        // still holds the profile: cleared, the marker would let it serve beside, or block, the root alias's pair.
+        if (!running && (live(record.OldPair.LauncherPid, record.OldPair.LauncherStarted) || live(record.OldPair.HostPid, record.OldPair.HostStarted)
+            || HostHoldsProfile() || Orphaned(previous)))
         {
-            Log("switch recovery: the old launcher still runs; the previous pair is not started yet");
+            Log("switch recovery: the old pair or a host of this profile still runs; the previous pair is not started yet");
             return false;
         }
         var marker = Path.Combine(profileFolder, HostLauncherContract.StopMarker);

@@ -4,16 +4,17 @@ namespace AgentBridge.HostLauncher;
 
 // The serving launcher's files in the profile's folder, which the app reads and writes too
 // (HostLauncherContract): the app's stop marker, and the launcher's record of itself.
-public sealed class LauncherFiles(string profileFolder, Action<string> log) : IDisposable
+public sealed class LauncherFiles(string profileFolder, Action<string> log, string recordName = HostLauncherContract.LauncherRecord) : IDisposable
 {
     // Only a serving launcher's: `shadow run`, run by a launcher of its own beside the serving one
     // on the same profile (docs/host-shadow.md), must neither clear the app's stop nor take the
-    // serving launcher's record (#420's review).
-    public static LauncherFiles? ForServe(string[] args, string? profileFolder, Action<string> log) =>
-        args.FirstOrDefault() == "serve" && profileFolder is not null ? new LauncherFiles(profileFolder, log) : null;
+    // serving launcher's record (#420's review). The root alias holds its own record
+    // (HostLauncherContract.RootAliasRecord) the same way.
+    public static LauncherFiles? ForServe(string[] args, string? profileFolder, Action<string> log, string recordName = HostLauncherContract.LauncherRecord) =>
+        args.FirstOrDefault() == "serve" && profileFolder is not null ? new LauncherFiles(profileFolder, log, recordName) : null;
 
     string Marker => Path.Combine(profileFolder, HostLauncherContract.StopMarker);
-    string Record => Path.Combine(profileFolder, HostLauncherContract.LauncherRecord);
+    string Record => Path.Combine(profileFolder, recordName);
 
     // The record, while this launcher holds it.
     FileStream? record;

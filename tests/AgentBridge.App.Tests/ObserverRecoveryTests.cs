@@ -200,10 +200,13 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.Equal((Path.Combine(root, Exe("agent-bridge-hostw")), "switch"), (started.FileName, started.Environment[HostLauncherContract.StableEntryVariable]));
         Assert.False(File.Exists(marker));
 
-        // The root alias now runs: no second start while the previous pair comes up; done once it runs.
+        // The root alias now runs, by this profile's record: no second start while the previous pair comes up; done once
+        // the pair under the profile's recorded launcher runs.
         table[1] = [new(1, T, Path.Combine(root, Exe("agent-bridge-hostw")))];
+        Recorded(HostLauncherContract.RootAliasRecord, 1, T);
         Assert.False(actions.StartPreviousPair(Record));
         Pair(100, 101, "current");
+        Recorded(HostLauncherContract.LauncherRecord, 101, T.AddMinutes(1));
         Assert.True(actions.StartPreviousPair(Record));
         Assert.Single(starts);
     }
@@ -236,6 +239,7 @@ public sealed class ObserverRecoveryTests : IDisposable
     public void A_previous_pair_that_ends_while_the_lock_is_awaited_is_not_done(bool personsStop)
     {
         Pair(100, 101, "current", alias: 2);
+        Recorded(HostLauncherContract.LauncherRecord, 101, T.AddMinutes(1));
         if (personsStop) { File.WriteAllText(Path.Combine(profile, HostLauncherContract.StopMarker), "stopped by a person"); }
         var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
             (pid, _) => true, starts.Add, (pid, _) => table.ContainsKey(pid)) { Time = new Ending(() => { table.Remove(100); table.Remove(101); }) }.Actions;
@@ -268,7 +272,7 @@ public sealed class ObserverRecoveryTests : IDisposable
     public void A_root_alias_started_while_the_lock_is_awaited_is_not_started_again()
     {
         var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
-            (pid, _) => true, starts.Add, (pid, _) => table.ContainsKey(pid)) { Time = new Ending(() => table[1] = [new(1, T, Path.Combine(root, Exe("agent-bridge-hostw")))]) }.Actions;
+            (pid, _) => true, starts.Add, (pid, _) => table.ContainsKey(pid)) { Time = new Ending(() => { table[1] = [new(1, T, Path.Combine(root, Exe("agent-bridge-hostw")))]; Recorded(HostLauncherContract.RootAliasRecord, 1, T); }) }.Actions;
 
         Assert.False(actions.StartPreviousPair(Record));
         Assert.Empty(starts);
@@ -280,7 +284,7 @@ public sealed class ObserverRecoveryTests : IDisposable
     public void A_previous_pair_started_while_the_lock_is_awaited_is_done_and_not_started_again()
     {
         var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
-            (pid, _) => true, starts.Add, (pid, _) => table.ContainsKey(pid)) { Time = new Ending(() => Pair(100, 101, "current", alias: 2)) }.Actions;
+            (pid, _) => true, starts.Add, (pid, _) => table.ContainsKey(pid)) { Time = new Ending(() => { Pair(100, 101, "current", alias: 2); Recorded(HostLauncherContract.LauncherRecord, 101, T.AddMinutes(1)); }) }.Actions;
 
         Assert.True(actions.StartPreviousPair(Record));
         Assert.Empty(starts);
@@ -403,6 +407,113 @@ public sealed class ObserverRecoveryTests : IDisposable
 
         Assert.False(Actions.StartPreviousPair(Record));
         Assert.Empty(starts);
+    }
+
+    // This profile's record of a launcher or root alias (HostLauncherContract), by pid and exact start.
+    void Recorded(string name, int pid, DateTimeOffset started) =>
+        File.WriteAllText(Path.Combine(profile, name), HostLauncherContract.FormatLauncher(pid, started.UtcDateTime));
+
+    ObserverRecovery Recovery(Func<int, long, bool> end) => new(root, profile, "work",
+        new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []), end, starts.Add,
+        (pid, _) => table.ContainsKey(pid)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) };
+
+    // #9651 IFXav: off Windows (no HostJob) the failed slot's launcher starts a replacement host while the stop runs, which
+    // outlives it, reparented. Launches are fenced first, by recovery's own marker, which that host looks for and stops on;
+    // while it still holds the profile nothing is started, and once it has let go the previous pair is.
+    [Fact]
+    public void A_host_restarted_during_the_stop_is_fenced_and_nothing_starts_while_it_holds_the_profile()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        var fenced = new List<bool>();
+        FileStream? orphan = null;
+        var actions = Recovery((pid, _) =>
+        {
+            fenced.Add(File.Exists(marker));
+            if (pid == 301) { orphan ??= new(Path.Combine(profile, HostLauncherContract.HostLockFile), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            table.Remove(pid);
+            return true;
+        }).Actions;
+        try
+        {
+            Assert.True(actions.StopFailedPair(Record));
+            Assert.Equal([true, true, true], fenced);
+            Assert.Equal(LegacySwitch.MarkerText(Record.Generation), File.ReadAllText(marker));
+            Assert.False(actions.StartPreviousPair(Record));
+            Assert.Empty(starts);
+        }
+        finally { orphan?.Dispose(); }
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Single(starts);
+        Assert.False(File.Exists(marker));
+    }
+
+    // #9651 IFXbI: the profile's root alias that has resolved the failed slot but not yet started its launcher is under no
+    // launcher, yet is the profile's by its record: it is ended, and the stop is unproven while it runs.
+    [Fact]
+    public void An_in_flight_root_alias_is_ended_by_the_profiles_record_before_the_stop_is_proven()
+    {
+        table[7] = [new(7, T, Path.Combine(root, Exe("agent-bridge-hostw")))];
+        Recorded(HostLauncherContract.RootAliasRecord, 7, T);
+        var refusals = 1;
+        var actions = Recovery((pid, _) => { acts.Add($"end {pid}"); if (pid == 7 && refusals-- > 0) { return false; } table.Remove(pid); return true; }).Actions;
+
+        Assert.False(actions.StopFailedPair(Record));
+        Assert.True(actions.StopFailedPair(Record));
+        Assert.Equal(["end 7", "end 7"], acts);
+    }
+
+    // #9651 IFXbZ: another profile's pair from the same folder is not this profile's previous pair, nor does another
+    // profile's root alias hold back its start; only the pair under this profile's recorded launcher is.
+    [Fact]
+    public void Only_the_pair_under_this_profiles_recorded_launcher_is_its_previous_pair()
+    {
+        Pair(110, 111, "current", alias: 2);
+        table[2] = [new(2, T, Path.Combine(root, Exe("agent-bridge-hostw")))];
+        var actions = Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Single(starts);
+
+        Recorded(HostLauncherContract.LauncherRecord, 111, T.AddMinutes(1));
+        Assert.True(actions.StartPreviousPair(Record));
+        Assert.Single(starts);
+    }
+
+    // #9651 IFXcA: the recorded old host outlived its launcher (started outside HostJob): nothing is cleared or started
+    // until it, too, has gone.
+    [Fact]
+    public void The_previous_pair_waits_for_the_recorded_old_host_too()
+    {
+        var marker = Path.Combine(profile, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, LegacySwitch.MarkerText(3));
+        table[Record.OldPair.HostPid] = [new(Record.OldPair.HostPid, T, Path.Combine(root, "current", Exe("agent-bridge-host"))), new(5, T, Path.Combine(root, Exe("explorer")))];
+        var actions = Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Empty(starts);
+        Assert.Equal(LegacySwitch.MarkerText(3), File.ReadAllText(marker));
+
+        table.Remove(Record.OldPair.HostPid);
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Single(starts);
+    }
+
+    // #9651 IHO-D: a root alias recovery started died after starting its launcher, before that launcher held its record or
+    // started a host: the orphaned launcher is no pair, yet serves; no second alias is started beside it.
+    [Fact]
+    public void A_launcher_left_by_a_root_alias_that_died_holds_the_start_back()
+    {
+        table[121] = [new(121, T.AddMinutes(1), Path.Combine(root, "current", Exe("agent-bridge-hostw")))];
+        var actions = Actions;
+
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Empty(starts);
+
+        table.Remove(121);
+        Assert.False(actions.StartPreviousPair(Record));
+        Assert.Single(starts);
     }
 
     // The real end: only the exact process (pid and start) is ended; another start under the pid is left alone.
