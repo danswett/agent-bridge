@@ -85,7 +85,6 @@ size_cap:
     - { pr: 9043, head: b2591f5a6beb9267a7be236061ef9d6b5ba87370, reason: "QL R11b Dec 22 size grant for the exact head: 555 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8389, head: e5bbe5456c7a89fe78bf1778929eaef246ec01ab, reason: "QL R11b Dec 22 size grant for the exact head: 552 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8023, head: 5fa9f640a159e510e66472cdab61e5f786271d17, reason: "QL R11b Dec 22 size grant for the exact head: 605 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
-    - { pr: 8529, head: 3bd0798764f6f1130adf24b51327175a6d0ef62e, reason: "QL R11b Dec 22 size grant for the exact head: 534 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8529, head: 505fd346e569c9f3075a6cf7c25b7b48812b287f, reason: "Chief S56 Dec 22 re-point (main merge + MergeRuleTests.cs test-list union): 534 WHOLE sensitive, lands with both families CLEAN on the DELTA, exact head only, void on growth" }
     - { pr: 7291, head: fbd8becb9e4b63c46091bf01949ee6d0e22fe38e, reason: "Chief S56 Dec 22 size grant for the exact head: 1838 WHOLE sensitive (vs its stacked base), needs two-family security reads, exact head only, void on growth" }
     - { pr: 8458, head: 199e35c26f9cd96e39d4015fad4d0925f99fffc8, reason: "Chief S56 Dec 22 size grant for the exact head: 1704 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
