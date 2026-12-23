@@ -103,9 +103,11 @@ sealed class FakeHostProcesses : IHostProcesses
         return seen;
     }
 
-    // Calls run in place, so every time in Journal stays exact.
+    // Calls run in place by default. With Blocks set each call runs on a pool thread, as in the product, and the
+    // sequence gets control back when the call returns or when it blocks, whichever comes first: every time in Journal
+    // stays exact.
     public HostSwitcher Switcher() => new(this, Write, Time, Log.Add)
-        { MovePointer = PointerFollows ? MovePointer : null, Run = work => work() };
+        { MovePointer = PointerFollows ? MovePointer : null, Run = Blocks is null && Slow is null ? work => work() : OnPool };
 
     // active-slot.json, for the tests that give the switcher its writer.
     public bool PointerFollows, PointerCannotMove;
@@ -119,6 +121,63 @@ sealed class FakeHostProcesses : IHostProcesses
         Did("pointer");
         return true;
     }
+
+    // The call ("ask", "end", "start", "start <version>", "alive", "alive <version>" or "proof") that blocks before it returns, until the test is over; and one that
+    // takes a second, on the pool, as a real one does.
+    public string? Blocks, Slow;
+    public int WritesAllowed = int.MaxValue;
+    readonly ManualResetEventSlim over = new();
+    [ThreadStatic] static ManualResetEventSlim? blocked;
+    [ThreadStatic] static bool woken;
+    int inFlight;
+
+    void OnPool(Action work)
+    {
+        var entered = new ManualResetEventSlim();
+        var call = Task.Run(() =>
+        {
+            blocked = entered;
+            try { work(); }
+            finally
+            {
+                blocked = null;
+                if (woken) { woken = false; Interlocked.Decrement(ref inFlight); }
+            }
+        });
+        WaitHandle.WaitAny([((IAsyncResult)call).AsyncWaitHandle, entered.WaitHandle]);
+    }
+
+    void Block(string call)
+    {
+        if (Slow == call && blocked is { } entered)
+        {
+            // Back to the sequence at once, with the call's own second already on the clock. The timer marks the call
+            // in flight on the thread that moves the clock, so no later timer fires before the call has returned.
+            var woke = new ManualResetEventSlim();
+            using var second = Time.CreateTimer(_ => { Interlocked.Increment(ref inFlight); woke.Set(); }, null, TimeSpan.FromSeconds(1), Timeout.InfiniteTimeSpan);
+            entered.Set();
+            woke.Wait();
+            woken = true;
+            return;
+        }
+        if (Blocks != call) { return; }
+        lock (Journal) { Journal.Add($"{Elapsed.TotalSeconds:0.000} {call} blocks"); }
+        Wait();
+    }
+
+    // What a blocked call or callback does: nothing, until the test is over. One left on the sequence's own thread
+    // (a sequence that did not run it off itself) is marked and then fails, so a caller that swallows the failure
+    // (the ask, never awaited) is still caught.
+    public bool HeldTheSequence { get; private set; }
+
+    public void Wait()
+    {
+        blocked?.Set();
+        if (blocked is null) { HeldTheSequence = true; }
+        if (!over.Wait(TimeSpan.FromSeconds(blocked is null ? 5 : 60))) { throw new TimeoutException("a blocked call held the sequence"); }
+    }
+
+    public void Over() => over.Set();
 
     public void PowerBackOn() { crashed = false; CrashAfter = null; }
 
@@ -136,6 +195,7 @@ sealed class FakeHostProcesses : IHostProcesses
         {
             while (!task.IsCompleted)
             {
+                if (Volatile.Read(ref inFlight) > 0) { Thread.Yield(); continue; }
                 if (Time.FireNext()) { idle.Restart(); continue; }
                 Assert.True(idle.Elapsed < TimeSpan.FromSeconds(10), "the sequence awaits something that no clock ends");
                 Assert.True(Elapsed - from < TimeSpan.FromMinutes(2), "the sequence is still waiting after two minutes of fake time");
@@ -149,7 +209,7 @@ sealed class FakeHostProcesses : IHostProcesses
     public InstallState? Write(InstallState expected, InstallState next)
     {
         Guard();
-        if (RecordCannotBeWritten || expected != Record) { return null; }
+        if (RecordCannotBeWritten || expected != Record || WritesAllowed-- <= 0) { return null; }
         Record = next with { Generation = Record.Generation + 1 };
         Did("write");
         return Record;
@@ -157,6 +217,7 @@ sealed class FakeHostProcesses : IHostProcesses
 
     public Task AskHandOver(HostSeen host, CancellationToken ct)
     {
+        Block("ask");
         // Not Guard: the switcher swallows whatever an ask throws, as it must. The next call dies instead.
         Did($"ask {host.Pid}", "ask");
         return OnAsk(Processes.Single(p => p.Seen == host), ct);
@@ -165,12 +226,16 @@ sealed class FakeHostProcesses : IHostProcesses
     public bool Alive(int pid, long started)
     {
         Guard();
+        // "alive 0.1.4" blocks the check on that version's host only.
+        var version = Processes.FirstOrDefault(p => p.Seen.Pid == pid && p.Seen.Started == started)?.Version.Version;
+        Block(Blocks == $"alive {version}" ? Blocks : "alive");
         return AliveNow.Any(p => p.Seen.Pid == pid && p.Seen.Started == started);
     }
 
     public bool End(int pid, long started)
     {
         Guard();
+        Block("end");
         var process = Processes.SingleOrDefault(p => p.Seen.Pid == pid && p.Seen.Started == started);
         if (process is { CannotBeEnded: true }) { Journal.Add($"{Elapsed.TotalSeconds:0.000} end refused {pid}"); return false; }
         if (process is not null && AliveNow.Contains(process)) { process.Ended = true; Did($"end {pid}", "end"); }
@@ -180,6 +245,7 @@ sealed class FakeHostProcesses : IHostProcesses
     public HostSeen? Start(string profile, VersionRef version)
     {
         Guard();
+        Block(Blocks == $"start {version.Version}" ? Blocks : "start");   // "start 0.1.4" blocks that version's start only
         Assert.DoesNotContain(AliveNow, p => p.Seen.Profile == profile);   // two hosts of one profile never run
         if (CannotStart.Contains(version.Version)) { Journal.Add($"{Elapsed.TotalSeconds:0.000} start refused {version.Version}"); return null; }
         var seen = Run(profile, version);
@@ -188,8 +254,13 @@ sealed class FakeHostProcesses : IHostProcesses
         return seen;
     }
 
+    // Handed each proof read's token, as a host's own read would register on it.
+    public Action<CancellationToken>? OnRead;
+
     public async Task<Proof?> ReadProof(HostSeen host, CancellationToken ct)
     {
+        Block("proof");
+        OnRead?.Invoke(ct);
         var process = Processes.Single(p => p.Seen == host);
         var proof = ProofOf.TryGetValue(process.Version.Version, out var says) ? await says(Time.GetUtcNow() - process.StartedAt) : Serving;
         if (proof is { Serving: true }) { Did($"proof {process.Version.Version}", "proof"); }
@@ -204,7 +275,12 @@ sealed class FakeHostProcesses : IHostProcesses
         done[kind] = done.GetValueOrDefault(kind) + 1;
         lock (Journal) { Journal.Add($"{Elapsed.TotalSeconds:0.000} {effect}"); }
         if (CrashAfter == $"{kind}:{done[kind]}") { crashed = true; }
+        if (CancelAfter == $"{kind}:{done[kind]}") { Cancelled.Cancel(); }
     }
+
+    // "<effect>:<n>", as CrashAfter: the switch's caller cancels just after the nth such effect.
+    public string? CancelAfter;
+    public readonly CancellationTokenSource Cancelled = new();
 
     // What an observer would hand the planner right now: the record, every folder verifying, the hosts that run.
     public Observed Seen(string profile, VersionRef? offered, params VersionRef[] folders) => new(StateRead.Ok, Record, null,
