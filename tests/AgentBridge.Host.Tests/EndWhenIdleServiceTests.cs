@@ -19,6 +19,7 @@ public sealed class EndWhenIdleServiceTests
         public bool? ReviewersOn;
         public DiscoveryHeld? Held;
         public bool NoSessions;
+        public int FailSnapshots;
         public string? Veto;
         // What StopService's dispatch callback sees when it differs from the snapshot.
         public Session? AtDispatch;
@@ -63,7 +64,7 @@ public sealed class EndWhenIdleServiceTests
         public event EventHandler<SessionChange>? Changed;
         public int Listeners => Changed?.GetInvocationList().Length ?? 0;
         public void Change() => Changed?.Invoke(this, null!);
-        public IReadOnlyList<Session> Snapshot() { rig.Passes.Release(); return rig.NoSessions ? [] : [rig.Row]; }
+        public IReadOnlyList<Session> Snapshot() { rig.Passes.Release(); if (rig.FailSnapshots > 0 && rig.FailSnapshots-- > 0) { throw new InvalidOperationException("snapshot"); } return rig.NoSessions ? [] : [rig.Row]; }
         public DiscoveryHeld? Held => rig.Held;
         public SessionProcess? ProcessOf(string id) => null;
         public SessionList List(string? cursor = null) => new(Snapshot(), 0);
@@ -422,6 +423,42 @@ public sealed class EndWhenIdleServiceTests
         await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(EndWhenIdleService.Poll, await rig.Time.NextTimer());
         Assert.Single(rig.Stops);
+        await stop.CancelAsync();
+        await run.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    // An errored pass and a Busy end are read again after Poll, never left for Bound; the retried end then comes as before.
+    [Fact]
+    public async Task An_errored_end_is_tried_again_after_poll_not_the_bound()
+    {
+        var rig = new Rig();
+        await rig.After(TimeSpan.Zero);
+        Assert.True(rig.Passes.Wait(0));
+        rig.Row = Make(SessionStatus.Idle);
+        rig.FailSnapshots = 1;
+        using var stop = new CancellationTokenSource();
+        var run = rig.Service.RunAsync(stop.Token);
+        await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(EndWhenIdleService.Poll, await rig.Time.NextTimer());
+        Assert.Contains("end when idle: pass failed: InvalidOperationException", rig.Logs);
+
+        rig.Answer = StopOutcome.Busy;
+        rig.Time.Advance(EndWhenIdleService.Poll);
+        await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(EndWhenIdleService.Grace, await rig.Time.NextTimer());
+        rig.Time.Advance(EndWhenIdleService.Grace);
+        await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(EndWhenIdleService.Poll, await rig.Time.NextTimer());
+        Assert.Single(rig.Stops);
+
+        rig.Answer = StopOutcome.Ended;
+        rig.Time.Advance(EndWhenIdleService.Poll);
+        await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(EndWhenIdleService.Grace, await rig.Time.NextTimer());
+        rig.Time.Advance(EndWhenIdleService.Grace);
+        await rig.Passes.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(EndWhenIdleService.Poll, await rig.Time.NextTimer());
+        Assert.Equal(2, rig.Stops.Count);
         await stop.CancelAsync();
         await run.WaitAsync(TimeSpan.FromSeconds(10));
     }
