@@ -211,6 +211,35 @@ test.describe('on a phone', () => {
     expect((await log(page))[0]).toMatchObject({ agent: 'copilot', profile: 'home' });
   });
 
+  // #7711 L7e: an agent with no profiles between leaves no old scope behind, so a remembered profile offered again meanwhile comes back.
+  test('A remembered profile offered again while an agent without profiles is picked comes back', async ({ page }) => {
+    await page.addInitScript(() => {
+      let demo;
+      Object.defineProperty(window, 'agentBridgeDemo', { configurable: true, get: () => demo, set: (v) => {
+        demo = v;
+        const profiles = JSON.parse(sessionStorage.getItem('profiles') ?? '["work","home"]');
+        const agents = v.host.launchOptions.agents.map((a) => (a.id === 'copilot' ? { ...a, profiles, defaults: { ...a.defaults, profile: 'home' } } : { ...a, profiles: undefined }));
+        v.host.launchOptions = { ...v.host.launchOptions, agents };
+      } });
+    });
+    await openDemo(page);
+    await openPanel(page);
+    await field(page, 'profile').selectOption('work');
+    await page.evaluate(() => sessionStorage.setItem('profiles', '["home"]'));
+    await page.reload();
+    await page.waitForSelector('html[data-demo-ready]');
+    await openPanel(page);
+    await expect(field(page, 'profile')).toHaveValue('home');
+    await field(page, 'agent').selectOption('codex');
+    await page.evaluate(() => {
+      const h = window.agentBridgeDemo.host;
+      h.launchOptions = { ...h.launchOptions, agents: h.launchOptions.agents.map((a) => (a.id === 'copilot' ? { ...a, profiles: ['work', 'home'] } : a)) };
+    });
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(panel(page).getByRole('button', { name: 'Reload choices' })).toBeEnabled();
+    await field(page, 'agent').selectOption('copilot');
+    await expect(field(page, 'profile')).toHaveValue('work');
+  });
   test('a remembered workspace no longer offered falls back to the configured default, not the first offered (#7961)', async ({ page }) => {
     await page.addInitScript(() => {
       let demo;
