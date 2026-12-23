@@ -119,16 +119,21 @@ test('an answer that arrives after the connection was lost is ignored', async ()
   conn.stop();
 });
 
-test('a removed device (close 4030) is signed out with the fixed words, is not retried, and says so', async () => {
+test('a removed close (4030) is advisory: never signed out, said in fixed words, and retried (#4338 review)', async () => {
   const { conn, relays } = connection();
   await conn.start();
   const removed = [];
+  const signedOut = [];
   conn.on('removed', (e) => removed.push(e.code));
+  conn.on('signed-out', (e) => signedOut.push(e.code));
 
   relays[0].close(CLOSE_CODES.removed, 'removed <script>alert(1)</script>');
 
-  assert.deepEqual([CLOSE_CODES.removed, conn.state, conn.detail, removed], [4030, 'signed-out', EnrollmentTexts.REMOVED, [4030]]);
-  assert.equal(relays.length, 1, 'no new connection is made');
+  assert.deepEqual([CLOSE_CODES.removed, conn.state, conn.detail, removed, signedOut], [4030, 'reconnecting', EnrollmentTexts.REMOVED, [4030], []]);
+  assert.match(EnrollmentTexts.REMOVED, /not confirmed/);
+  assert.ok(conn.retryAt > 0, 'a retry is scheduled');
+  assert.equal(reconnectingPillText(conn.detail), EnrollmentTexts.REMOVED);
+  assert.equal(connectionStripText({ away: true, ready: false, wasReady: false, selected: false, detail: conn.detail }), EnrollmentTexts.REMOVED);
   conn.stop();
 });
 
@@ -245,11 +250,10 @@ test('a roster request that throws as it is made is no answer, not a failed conn
   conn.stop();
 });
 
-test('the sign-in screen after a removal says why in fixed words, and after anything else says what it always did', () => {
-  assert.equal(signedOutText({ code: CLOSE_CODES.removed, reason: 'removed <b>x</b>' }), EnrollmentTexts.REMOVED);
-  // Copilot review (#4338): signing in again keeps this device's key, so the words promise no new one.
+test('the sign-in screen says what it always did, whatever the close', () => {
+  // Copilot review (#4338): the removed words promise no new key and no way back by signing in.
   assert.doesNotMatch(EnrollmentTexts.REMOVED, /key|sign out|sign in/i);
-  for (const e of [{ code: CLOSE_CODES.authFailed }, { code: 4003 }, {}, undefined]) {
+  for (const e of [{ code: CLOSE_CODES.authFailed }, { code: 4003 }, { code: CLOSE_CODES.removed, reason: 'removed <b>x</b>' }, {}, undefined]) {
     assert.equal(signedOutText(e), 'The relay no longer accepts this sign-in. Sign in again.');
   }
 });
