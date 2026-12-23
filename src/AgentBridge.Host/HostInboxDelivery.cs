@@ -162,15 +162,16 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
 
     // A retry of a turn cancel first admitted under this request key, by the same caller for the same session (TurnCancelOp): it reports that
     // first cancel's retained outcome even after its turn ended, and with no read-only gate or wake, since it admits nothing new. Null when the
-    // key is not such a cancel, so the caller fences a new one on the current turn; busy when the store cannot be read, as no custody is known.
+    // key is not such a cancel (or its row is gone), so the caller fences a new one on the current turn; busy when the store cannot be read, as
+    // no custody is known. The envelope and receipt come from one read, so a sweep between them cannot send a retry through Cancel (#8174 review).
     public ReplyResult? CancelRetry(Guid key, string session, Origin origin)
     {
         try
         {
             if (inbox.OrCreate() is not { } store) { return new(AnswerOutcome.Busy, Unavailable); }
-            if (store.Sent(key) is not ({ Verb: Verb.CancelTurn, ExpectedTurnId: { } turn, Destination: { RuntimeEpoch: { } epoch } to }, var first)
+            if (store.SentOutcome(key) is not ({ Verb: Verb.CancelTurn, ExpectedTurnId: not null, Destination: { RuntimeEpoch: not null } to }, var first, var receipt)
                 || !string.Equals(to.LogicalSessionId, session, StringComparison.OrdinalIgnoreCase) || first != origin) { return null; }
-            return store.Outcome(key) is { } outcome ? InboxReplies.CancelOutcome(outcome.Receipt) : Cancel(to.LogicalSessionId, key, turn, epoch, origin);
+            return InboxReplies.CancelOutcome(receipt);
         }
         catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
         {
