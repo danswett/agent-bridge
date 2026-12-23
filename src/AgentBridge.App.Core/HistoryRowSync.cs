@@ -21,10 +21,11 @@ public static class HistoryRowSync
         return drop > 0 || add > 0;
     }
 
-    // Blocks are compared by what they say: each draw builds new block objects for the same turn.
+    // Blocks are compared by what they say: each draw builds new block objects for the same turn. The times
+    // are compared by instant, so a time the history supplies later replaces the row (#4581).
     static bool Same(HistoryRow a, HistoryRow b)
     {
-        if (a.Id != b.Id || !ReferenceEquals(a.Disclosure, b.Disclosure) || a.Prompt != b.Prompt || a.Note != b.Note || a.Blocks.Count != b.Blocks.Count || a.Items.Count != b.Items.Count) { return false; }
+        if (a.Id != b.Id || !ReferenceEquals(a.Disclosure, b.Disclosure) || a.Prompt != b.Prompt || a.Note != b.Note || a.Times?.Prompt?.At != b.Times?.Prompt?.At || a.Times?.Reply?.At != b.Times?.Reply?.At || a.Blocks.Count != b.Blocks.Count || a.Items.Count != b.Items.Count) { return false; }
         for (var i = 0; i < a.Blocks.Count; i++)
         {
             if (a.Blocks[i].Text != b.Blocks[i].Text) { return false; }

@@ -22,13 +22,12 @@
 // choice (../transfer.js); otherwise it says to answer at the machine, and how to allow it.
 import { h } from './dom.js';
 import { ago } from './time.js';
-import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, checkLaunch } from '../launch.js';
+import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, approveRoute, checkLaunch, classifyRefusal } from '../launch.js';
 import { LaunchFollow, sameQuestion, samePrompt } from '../launch-follow.js';
 import { choiceLabel } from '../launch-machines.js';
 import { TUNING, goneNote, recall, remember } from '../launch-memory.js';
 import { LINGER_READ_MS } from './receipt.js';
 
-export const APPROVE_HINT = 'agent-bridge-host workspace add <folder>';
 export const RESUMABLE_INCOMPLETE_NOTE = "Some sessions weren't checked in time. Reload choices to try again.";
 const AGENT_DEFAULT = '';
 
@@ -61,8 +60,9 @@ export const launchPending = (entry) => !!entry && (entry.state === 'sending' ||
 // What a launch's progress or outcome says. tone: progress | ok | warn | bad. session: the id of
 // the session it started, when known; a start without one has no card to open, so it says where
 // to find it.
-export function describeLaunch(entry, { machineName, session = entry?.detail?.session } = {}) {
+export function describeLaunch(entry, { machineName, session = entry?.detail?.session, agentLabel, os } = {}) {
   const on = machineName ? ` on ${machineName}` : '';
+  const name = machineName || 'The machine';
   switch (entry.state) {
     case 'sending':
       return entry.answer?.transfer
@@ -81,7 +81,7 @@ export function describeLaunch(entry, { machineName, session = entry?.detail?.se
     case 'started':
       return { text: d.launched?.transfer ? `Session brought over and started${how}. The original is still on its machine.` : `Session started${how}.${session ? '' : ' Open it from the list.'}`, tone: 'ok' };
     case 'unconfirmed':
-      return { text: `Launched${how}, but not confirmed${entry.reason ? `: ${sentence(entry.reason)}` : '. Check at the machine.'}`, tone: 'warn' };
+      return { text: `Not confirmed whether the session started${how}${entry.reason ? `: ${sentence(entry.reason)}` : '.'} Check ${machineName || 'at the machine'} before launching again.`, tone: 'warn' };
     case 'busy': {
       // A resume the host holds back while its discovery is held (#1064): the waiting form, not a refusal.
       if (entry.answer?.resume && /^Held:/.test(entry.reason ?? '')) { return { text: `${machineName || 'The machine'} is still finding its sessions. Try Launch again in a moment.`, tone: 'progress' }; }
@@ -90,10 +90,20 @@ export function describeLaunch(entry, { machineName, session = entry?.detail?.se
       const retry = /try again/i.test(reason) ? '' : ' Try again in a moment.';
       return { text: `${prefix}${sentence(reason)}${retry}`, tone: 'warn' };
     }
-    case 'refused':
-      return { text: `Not launched: ${sentence(entry.reason ?? 'the machine refused it')}`, tone: 'bad' };
-    default:
-      return { text: `Couldn't launch${entry.reason ? `: ${sentence(entry.reason)}` : '. Check at the machine.'}`, tone: 'bad' };
+    case 'refused': {
+      const r = classifyRefusal(entry.reason, d.code);
+      // With the next step, as the form gives it: a refresh that fails after it leaves the old list up.
+      const text = r.kind === 'noFolder' ? `Not launched: no approved folder on ${machineName || 'this machine'}. ${sentence(approveRoute(machineName || 'this machine', os).replace(/^./, (c) => c.toUpperCase()))}`
+        : r.kind === 'notOffered' ? `Not launched: ${name} doesn't offer ${r.value ?? `that ${r.control}`}.`
+        : r.kind === 'off' ? `${name} isn't taking launches: ${sentence(entry.reason || 'launching is off there')}`
+        : entry.reason ? `Not launched: ${sentence(entry.reason)}` : `Not launched: ${name} gave no reason. Nothing was started.`;
+      return { text, tone: 'bad' };
+    }
+    default: {
+      const agent = agentLabel ?? entry.answer?.agent ?? 'the agent';
+      if (d.code === 'executableNotFound') { return { text: `Couldn't start ${agent}: it isn't installed where ${machineName || 'the machine'} looks.`, tone: 'bad' }; }
+      return { text: `Couldn't start ${agent}${entry.reason ? `: ${sentence(entry.reason)}` : '. Check at the machine.'}`, tone: 'bad' };
+    }
   }
 }
 
@@ -155,8 +165,17 @@ export class LaunchPanel {
   #optionsAt = 0;
   // Sessions the account's other machines offer: [{ hostId, machineName, key, resumable }].
   #remote = [];
-  #asking = null;
+  // The other machines that did not answer for their sessions, [{ hostId, machineName }]: said so under Resume rather than left looking like none.
+  #unlisted = [];
+  // Each ask of the other machines is numbered: an answer for a machine is used only if no ask of every machine (#remoteAll) or of
+  // that machine alone (#remoteOne) was made since, and another machine picked starts them all over.
+  #remoteAsks = 0;
+  #remoteAll = 0;
+  #remoteOne = new Map();
   #loading = null;
+  // Waiting for the choices asked for last to be drawn (#settled): told when the newest ask ends,
+  // never held up by one it superseded.
+  #drawnWaits = [];
   #error = null;
   #unwatch = null;
   #jumped = null;
@@ -208,6 +227,9 @@ export class LaunchPanel {
   // The launch request whose "Try again in a moment" has been timed, and the one whose line is over.
   #busyFor = null;
   #busyEnded = null;
+  // By machine, the refused request whose "doesn't offer" a pick of another value put away: one
+  // machine's correction never brings back another's.
+  #dismissed = new Map();
   #busyTimer = null;
   // Folder-trust questions the machine stopped listing, by machine and id: when the neutral line
   // saying so began, which is kept LINGER_READ_MS (#trustQuestions).
@@ -284,6 +306,7 @@ export class LaunchPanel {
     e.age = h('p', { class: 'note launch-age', hidden: true });
     e.trust = h('div', { class: 'launch-trust', hidden: true });
     e.incomplete = h('p', { class: 'note launch-incomplete', hidden: true }, RESUMABLE_INCOMPLETE_NOTE);
+    e.unlisted = h('p', { class: 'note launch-unlisted', hidden: true });
     // The short form (ui.md 6.15 rule 1): the rest is in More options, and what in it differs from the defaults is named beside it while
     // it is closed. Resume a session opens it at Resume.
     e.resumeLink = h('button', { type: 'button', class: 'launch-resume-link', onclick: () => this.#resumeASession() }, 'Resume a session');
@@ -293,7 +316,7 @@ export class LaunchPanel {
       h('summary', { 'aria-describedby': 'launch-more-description' }, h('span', { class: 'launch-more-title' }, 'More options'), e.moreSummary),
       e.moreDescription,
       h('div', { class: 'launch-more-body' },
-        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'headlessNeeds', 'plan'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete] : [e.fields[name]])));
+        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'headlessNeeds', 'plan'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete, e.unlisted] : [e.fields[name]])));
     e.more.open = this.#readMoreOpen();
     e.form = h('form', { class: 'launch-form', novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.#press(); } },
       e.fields.agent, e.fields.workspace, e.resumeLink, e.fields.prompt, e.fields.fleetName, e.more,
@@ -303,7 +326,7 @@ export class LaunchPanel {
         e.open = h('button', { type: 'button', class: 'button secondary launch-open', hidden: true, onclick: () => this.#openSession(true) }, 'Open session')));
     e.reload = h('button', { type: 'button', class: 'button secondary launch-reload', hidden: true, onclick: () => this.refresh() }, 'Reload choices');
     // The form's own complaint is about what was picked: a change of a setting ends it.
-    for (const type of ['change', 'input']) { e.form.addEventListener(type, () => { this.#settingChanged(); this.#drawMore(); }); }
+    for (const type of ['change', 'input']) { e.form.addEventListener(type, (ev) => { this.#settingChanged(ev); this.#drawMore(); }); }
     // Only a person's pick fires change: what a draw puts in place is never remembered.
     e.form.addEventListener('change', (ev) => this.#remember(ev.target));
     e.status = h('p', { class: 'answer-status launch-status', role: 'status', 'aria-live': 'polite' });
@@ -336,7 +359,14 @@ export class LaunchPanel {
   // once while its choices show or are being asked for, superseding an ask already on its way;
   // otherwise when they next show.
   noticed(hostId) {
+    if (this.#another(hostId)) { this.#askRemotes(this.#target, { only: hostId }); return; }
     if ((this.#open || this.#loading) && this.#target?.hostId === hostId && !this.#target.held) { this.refresh(); }
+  }
+
+  // One of the other machines, whose sessions show under Resume now: what it offers is asked again on its own (#7708), never this
+  // machine's choices with it.
+  #another(hostId) {
+    return this.#open && !!this.#target?.transfers && this.#target.hostId !== hostId;
   }
 
   // What shows is the machine's kept answer, and its host has said nothing changed since (#7707).
@@ -409,9 +439,12 @@ export class LaunchPanel {
     this.#options = cached?.options ?? null;
     this.#optionsAt = cached?.options ? cached.at : 0;
     this.#remote = [];
-    this.#asking = null;
+    this.#unlisted = [];
+    this.#remoteAll = ++this.#remoteAsks;
+    this.#remoteOne.clear();
     this.#error = cached?.error ?? null;
     this.#loading = null;
+    this.#settleDrawnWaits();
     // The last machine's questions go at once: their buttons must never act on this one.
     this.els.trust.replaceChildren();
     this.els.trust.hidden = true;
@@ -504,6 +537,8 @@ export class LaunchPanel {
   // The cache learned something of a machine in the background (a first answer, or a renewed one after a reconnect).
   cacheChanged(hostId) {
     const target = this.#target;
+    // Read from what the cache now keeps, not asked again: the cache tells of every ask that settles, this one's too.
+    if (this.#another(hostId)) { this.#askRemotes(target, { only: hostId, kept: true }); return; }
     if (target?.hostId !== hostId || this.#loading) { return; }
     const c = target.cached?.();
     if (!c) { return; }
@@ -518,6 +553,7 @@ export class LaunchPanel {
 
   reopened(hostId) {
     const target = this.#target;
+    if (this.#another(hostId)) { this.#askRemotes(target, { only: hostId }); return; }
     if (target?.hostId !== hostId || this.#loading) { return; }
     if (target.inspectOnly ? this.#trustQuestions().length === 0 : !this.#options && !!this.#error) { this.refresh(); }
   }
@@ -575,19 +611,47 @@ export class LaunchPanel {
       // which shows no busy.
       this.#follow.listed(target.hostId, target.inspectOnly ? null : this.#options, this.sessions(target.hostId));
       this.#draw();
+      this.#settleDrawnWaits();
     });
     this.#draw();
     return loading;
   }
 
-  #askRemotes(target) {
+  // Every other machine asked, or only one (kept: from what the cache keeps). Each answer is shown as it comes, by machine: one still
+  // asked keeps what it last offered, and one that did not answer keeps only the session picked from it, with its key, until it says
+  // that session is gone. A machine an ask of every machine no longer names goes.
+  #askRemotes(target, { only = null, kept = false } = {}) {
     if (!target.transfers) { return; }
-    const asking = this.#asking = target.transfers.remotes().catch(() => []).then((remote) => {
-      // Only a newer ask, or another machine picked, makes this one stale: a presence update
-      // hands in a new target object for the same machine.
-      if (this.#asking !== asking) { return; }
-      this.#remote = remote;
+    const ask = ++this.#remoteAsks;
+    if (only) { this.#remoteOne.set(only, ask); } else { this.#remoteAll = ask; this.#remoteOne.clear(); }
+    const fresh = (hostId) => ask >= this.#remoteAll && ask >= (this.#remoteOne.get(hostId) ?? 0);
+    const merge = (list, whole) => {
+      const [, picked, pickedId] = /^@([^/]+)\/(.+)$/.exec(this.els.resume.value) ?? [];
+      const answered = new Map(list.map((m) => [m.hostId, m]));
+      const known = only ? [only] : [...this.#remote, ...this.#unlisted].map((m) => m.hostId);
+      const remote = new Map(this.#remote.map((m) => [m.hostId, m]));
+      const unlisted = new Map(this.#unlisted.map((m) => [m.hostId, m]));
+      for (const hostId of new Set([...answered.keys(), ...(whole ? known : [])])) {
+        if (!fresh(hostId)) { continue; }
+        const m = answered.get(hostId);
+        if (m?.failed) {
+          unlisted.set(hostId, { hostId, machineName: m.machineName });
+          const prior = hostId === picked ? remote.get(hostId) : null;
+          const keep = prior?.resumable.filter((r) => r.id === pickedId) ?? [];
+          if (keep.length) { remote.set(hostId, { ...prior, resumable: keep }); } else { remote.delete(hostId); }
+          continue;
+        }
+        unlisted.delete(hostId);
+        if (m) { remote.set(hostId, m); } else { remote.delete(hostId); }
+      }
+      this.#remote = [...remote.values()];
+      this.#unlisted = [...unlisted.values()];
       this.#draw();
+    };
+    // Only a newer ask, or another machine picked, makes this one stale: a presence update hands in a new target object for the same
+    // machine.
+    target.transfers.remotes({ only, kept, onUpdate: (list) => merge(list, false) }).catch(() => (only ? null : [])).then((remote) => {
+      if (remote) { merge(remote, true); }
     });
   }
 
@@ -706,6 +770,12 @@ export class LaunchPanel {
     const e = this.els;
     const o = this.#options;
     e.incomplete.hidden = !o?.resumableIncomplete;
+    const named = this.#unlisted.map((m) => m.machineName);
+    const names = named.length < 2 ? named.join('') : `${named.slice(0, -1).join(', ')} and ${named.at(-1)}`;
+    // As the app's (LaunchViewModel): one line for every machine whose read failed (#7708).
+    const unlisted = this.#unlisted.length === 0 ? '' : `Sessions on ${names} are not listed: ${this.#unlisted.length === 1 ? 'it' : 'they'} did not answer. Reload choices to try again.`;
+    if (e.unlisted.textContent !== unlisted) { e.unlisted.textContent = unlisted; }
+    e.unlisted.hidden = !unlisted;
     const name = this.#target?.machineName || 'this machine';
     if (this.#target?.inspectOnly) {
       const questions = this.#trustQuestions();
@@ -790,7 +860,7 @@ export class LaunchPanel {
     e.note.textContent = noAgent
       ? `No agent is installed on ${name}: install Copilot, Claude or Codex there.`
       : noWorkspace
-        ? `No folder on ${name} is approved for launching yet. At the machine, run: ${APPROVE_HINT}`
+        ? `No approved folders on ${name}. ${sentence(approveRoute(name, this.#target?.os).replace(/^./, (c) => c.toUpperCase()))}`
         : resume?.remote
           ? `This copies the session's whole conversation, with its checkpoints and files, from ${resume.remote.machineName} to ${name}, where it opens as a new session in the workspace picked. It stays on ${resume.remote.machineName} as it was.`
           : resume ? 'A resumed session reopens in its own folder.' : '';
@@ -861,7 +931,7 @@ export class LaunchPanel {
     const agent = this.#agent(launch.agent);
     const problem = (!launch.agent ? 'no agent is installed on this machine' : null)
       ?? (!launch.resume && !launch.workspace
-        ? this.#options.workspaces.length ? 'pick a workspace' : `no workspace is approved on this machine yet; approve one at the machine (${APPROVE_HINT})`
+        ? this.#options.workspaces.length ? 'pick a workspace' : `no approved folder on ${target.machineName || 'this machine'}; ${approveRoute(target.machineName || 'this machine', target.os)}`
         : null)
       ?? (launch.transfer && !target.transfers ? `this machine does not take sessions from other machines` : null)
       ?? (launch.transfer ? null : checkLaunch(launch))
@@ -1113,10 +1183,17 @@ export class LaunchPanel {
     this.#show(this.#target ? this.service.get(this.#target.hostId) : null);
   }
 
-  #settingChanged() {
-    if (!this.#localLine) { return; }
+  // A person's pick of another value for the setting a refusal named ends "doesn't offer" (ui.md
+  // §6.15 rule 8): the launch itself stays as it came, and only that request's words are put away,
+  // so a later redraw of the same outcome does not say them again.
+  #settingChanged(ev) {
+    const entry = this.#target ? this.service.get(this.#target.hostId) : null;
+    const refusal = entry?.state === 'done' && entry.outcome === 'refused' && entry.request !== this.#dismissed.get(entry.hostId) ? classifyRefusal(entry.reason, entry.detail?.code) : null;
+    const named = refusal?.kind === 'notOffered' && ev?.target != null && ev.target === this.els[refusal.control];
+    if (named) { this.#dismissed.set(entry.hostId, entry.request); }
+    if (!this.#localLine && !named) { return; }
     this.#localLine = null;
-    this.#show(this.#target ? this.service.get(this.#target.hostId) : null);
+    this.#show(entry);
   }
 
   // A launch outcome for that machine, remembered from when it came: only a list asked for after
@@ -1191,7 +1268,35 @@ export class LaunchPanel {
     // busy that names a folder-trust question may name one that can be answered now, which the
     // choices shown from before may still list as not.
     // A refusal or failure may be the host saying the form shown, perhaps from the cache, is out of date.
-    if (['started', 'unconfirmed', 'refused', 'failed'].includes(entry.outcome) || (entry.outcome === 'busy' && entry.detail?.trust)) { this.refresh(); }
+    const refreshed = ['started', 'unconfirmed', 'refused', 'failed'].includes(entry.outcome) || (entry.outcome === 'busy' && entry.detail?.trust) ? this.refresh() : null;
+    // A value no longer offered: its picker takes focus, More options opened for it, once the
+    // refreshed choices are drawn (they may hide that picker, and focus is then on Launch).
+    const refusal = entry.outcome === 'refused' ? classifyRefusal(entry.reason, entry.detail?.code) : null;
+    // Focused once the choices drawn are the last asked for: a newer refresh (noticed, Reload) may
+    // have replaced this one and may hide that picker. Not once the person has put the value right.
+    if (refusal?.kind === 'notOffered') {
+      const drawn = () => new Promise((resolve) => { if (this.#loading) { this.#drawnWaits.push(resolve); } else { resolve(); } });
+      (refreshed ? drawn() : Promise.resolve()).then(() => {
+        if (this.#open && hostId === this.#target?.hostId && this.service.get(hostId)?.request === entry.request
+          && this.#dismissed.get(hostId) !== entry.request) { this.#focusPicker(refusal.control); }
+      });
+    }
+  }
+
+  #settleDrawnWaits() {
+    const waits = this.#drawnWaits;
+    this.#drawnWaits = [];
+    for (const resolve of waits) { resolve(); }
+  }
+
+  #focusPicker(control) {
+    const e = this.els;
+    const field = e.fields[control];
+    if (e.form.hidden) { return; }
+    if (!e[control] || !field || field.hidden) { e.launch.focus(); return; }
+    if (['profile', 'model', 'effort', 'context'].includes(control) && !e.more.open) { e.more.open = true; this.#moreToggled(); }
+    e[control]?.focus();
+    e[control]?.scrollIntoView?.({ block: 'nearest' });
   }
 
   // Jumps to the new session's card, which may arrive (session.upsert) after the outcome.
@@ -1249,7 +1354,7 @@ export class LaunchPanel {
       entry = { ...entry, outcome: 'started', reason: null };
     }
     const gone = entry?.state === 'done' && entry.request === this.#busyEnded;
-    let shown = entry && !gone ? describeLaunch(entry, { machineName: this.#target?.machineName, session }) : { text: '', tone: '' };
+    let shown = entry && !gone ? describeLaunch(entry, { machineName: this.#target?.machineName, os: this.#target?.os, session, agentLabel: this.#agent(entry.answer?.agent)?.label }) : { text: '', tone: '' };
     // "Try again in a moment" is over once the moment is (LAUNCH_BUSY_PAUSE_MS); a resume held back
     // while discovery runs is the waiting form (progress), which the machine's own list ends.
     if (entry?.state === 'done' && entry.outcome === 'busy' && shown.tone === 'warn' && this.#busyFor !== entry.request) {
@@ -1261,6 +1366,7 @@ export class LaunchPanel {
       }, LAUNCH_BUSY_PAUSE_MS);
     }
     // What the form says of its own settings stands over the last launch's words until one changes.
+    if (entry?.state === 'done' && entry.request === this.#dismissed.get(entry.hostId)) { shown = { text: '', tone: '' }; }
     if (this.#localLine) { shown = this.#localLine; }
     this.root.dataset.launch = this.#localLine ? 'invalid' : !entry ? 'none' : entry.state !== 'done' ? entry.state : entry.outcome;
     // Said once: drawn again unchanged (each listing redraws it), a polite live region would say
