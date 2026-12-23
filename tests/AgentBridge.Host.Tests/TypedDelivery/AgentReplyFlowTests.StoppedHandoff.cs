@@ -396,6 +396,32 @@ public sealed partial class AgentReplyFlowTests
         Assert.Equal(live.Id, Assert.Single(marks.Kept.Values).ProcessId);
     }
 
+    // Copilot review (#9536): agent-ha-bridge starting during a marked Codex box's paste settle keeps the reply out (G5, read-only): it is
+    // refused before the mark is cleared or anything is typed.
+    [Fact]
+    public async Task Agent_ha_bridge_starting_during_the_paste_settle_refuses_the_reply_and_keeps_the_mark()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        var live = source.ProcessOf(CodexId)!;
+        var marks = new MemoryMarks();
+        marks.Save(new FragmentMark(CodexId, live.Id, live.StartedAt!.Value));
+        var service = Replier();
+        service.UseMarks(marks);
+        console.Rows = CodexIdle();
+        console.AfterRead = _ => probe.Running = "agent-ha-bridge is running";
+        try
+        {
+            var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+
+            Assert.Equal(AnswerOutcome.Refused, next.Outcome);
+            Assert.Contains("agent-ha-bridge is running", next.Reason);
+            Assert.Empty(console.Plans);
+            Assert.Single(marks.Kept.Values);
+        }
+        finally { probe.Running = null; }
+    }
+
     sealed class WindowsListing(AgentBridge.Host.Core.Processes.IProcessInspector inner) : AgentBridge.Host.Core.Processes.IProcessInspector
     {
         public IReadOnlyList<AgentBridge.Host.Core.Processes.AgentProcess> GetAgentProcesses(AgentKind agent) => inner.GetAgentProcesses(agent);

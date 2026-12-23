@@ -1138,6 +1138,13 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                 // once it has stayed so past that, still bound to the same process.
                 var unsettled = box.Empty && agent == AgentKind.Codex ? await CodexSettledAsync(session.Id, pid, boundNow) : null;
                 if (unsettled == Moved) { return Done(Stale("the session's process changed while the reply waited")); }
+                // Copilot review (#9536): the settle waits seconds, so what was checked before it is checked again before the mark is cleared.
+                if (unsettled is null && box.Empty)
+                {
+                    if (probe.Active() is { } started) { return Done(Refused(started)); }
+                    if (stillCurrent?.Invoke() == false) { return Done(Stale(changedReason)); }
+                    if (LaunchHeld?.Invoke(session.Id) is { } launching) { return Done(Refused(launching)); }
+                }
                 if (box.Empty && unsettled is null) { Unmark(session.Id, pid); }
                 else { return Done(Refused($"{name}'s input box still holds part of an agent message the host could not take back out; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
             }

@@ -1890,7 +1890,8 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
 
     sealed class Probe : IAgentHaBridgeProbe
     {
-        public string? Active() => null;
+        public string? Running;
+        public string? Active() => Running;
     }
 
     sealed class NoGuard : ITargetGuard
