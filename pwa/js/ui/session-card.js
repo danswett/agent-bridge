@@ -1472,6 +1472,7 @@ export class SessionCard {
     if (selected) {
       if (this.#fromRow) {
         this.#placed = false;
+        this.#bottomed = false;
         this.#follow.open();
       }
       this.#openTurns();
@@ -1635,6 +1636,8 @@ export class SessionCard {
   #historyPage = 0;
   #follow;
   #placed = false;
+  // A draw pinned this view; a disclosure read first spends #placed without pinning (#9573).
+  #bottomed = false;
 
   // Read input that reached the scroller before its scroll event was dispatched.
   #sticking() {
@@ -1733,7 +1736,8 @@ export class SessionCard {
     const probe = (doc.elementsFromPoint?.(box.left + box.width / 2, box.top + 1) ?? []).find((el) => el !== sc && sc.contains(el));
     const at = probe?.getBoundingClientRect().top;
     change();
-    if (!probe?.isConnected || !sc.contains(probe)) { return; }
+    // A probe hidden by the change has no box; its 0 is not a move (#9574).
+    if (!probe?.isConnected || !sc.contains(probe) || !probe.getClientRects().length) { return; }
     const moved = probe.getBoundingClientRect().top - at;
     if (Math.abs(moved) < 1) { return; }
     const was = sc.scrollTop;
@@ -1813,11 +1817,15 @@ export class SessionCard {
     if (this.#sticking() && drawn && sc.getClientRects().length && !held) {
       // WebKit re-pins a placed view to the bottom; answers that slide with it are the app's move,
       // not the reader's scroll, so they take no click for a moment (#9554).
-      const repin = this.#placed && !browserAnchors(sc.ownerDocument);
+      // Only a view this draw pinned re-pins: one a disclosure placed first stays put (#9573).
+      const repin = this.#bottomed && !browserAnchors(sc.ownerDocument);
       const before = sc.scrollTop;
       this.#follow.after(!this.#placed || repin);
       if (repin && sc.scrollTop !== before) { this.#moves?.kept(sc, sc.scrollTop - before); }
-      if (full.phase !== 'loading' || full.turns.length) { this.#placed = true; }
+      if (full.phase !== 'loading' || full.turns.length) {
+        if (!this.#placed) { this.#bottomed = true; }
+        this.#placed = true;
+      }
     }
     // Replacement can move the question after the history anchor aimed its smooth scroll.
     this.#keepRevealed();
