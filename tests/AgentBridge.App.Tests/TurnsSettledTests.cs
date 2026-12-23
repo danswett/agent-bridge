@@ -132,6 +132,8 @@ public sealed class TurnsSettledTests : IAsyncLifetime
     sealed class SlowTimingsLink : ITimingsLink
     {
         public List<TaskCompletionSource> Requests { get; } = [];
+        // Set as the second request starts, from wherever Report ran it: awaited instead of polling Requests.
+        public TaskCompletionSource Retried { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TimeSpan? TimingsDueIn { get; set; }
         public event Action? Changed { add { } remove { } }
         public Task ReportTimingsAsync(Func<IReadOnlyList<TurnTiming>> drain)
@@ -141,6 +143,7 @@ public sealed class TurnsSettledTests : IAsyncLifetime
             drain();
             var request = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             Requests.Add(request);
+            if (Requests.Count == 2) { Retried.TrySetResult(); }
             return request.Task;
         }
     }
@@ -162,7 +165,9 @@ public sealed class TurnsSettledTests : IAsyncLifetime
         Assert.Single(link.Requests);
 
         link.Requests[0].SetResult();
-        await Wait.UntilAsync(() => link.Requests.Count == 2, "the held turn tried again as the first request ended");
+        // The held turn is tried again as the first request ends; the timeout only guards against a hang.
+        await link.Retried.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(2, link.Requests.Count);
         lock (gate) { Assert.Empty(waiting); }
     }
 }
