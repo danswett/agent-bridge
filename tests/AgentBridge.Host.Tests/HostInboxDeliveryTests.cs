@@ -3,6 +3,7 @@ using System.Text;
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Inbox.Contract;
+using AgentBridge.Inbox.Host;
 using AgentBridge.Inbox.Store;
 using AgentBridge.Protocol;
 using AgentBridge.Transport.Tests;
@@ -35,6 +36,53 @@ public sealed class HostInboxDeliveryTests : IDisposable
     }
 
     static ReplyRequest Reply(string session = "s1") => new() { Id = session, Request = Guid.NewGuid().ToString(), Text = "next" };
+
+    // Chief S54: mail to a headless session whose turn is still running (an ACP session takes one prompt per turn) tells its sender it is
+    // held behind that turn and for how long, not merely queued; with no open turn it reads as before.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_reply_queued_behind_a_running_turn_says_how_long_that_turn_has_run()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        var delivery = Open(inbox, "s1");
+        TimeSpan? age = null;
+        delivery.TurnAge = session => session == "s1" ? age : throw new InvalidOperationException();
+        Assert.Equal("inbox:queued", (await delivery.ReplyAsync(Reply(), "phone", default)).Reason);
+        age = TimeSpan.FromMinutes(47.9);
+        var held = await delivery.ReplyAsync(Reply(), "phone", default);
+        Assert.Equal((AnswerOutcome.Queued, "inbox:queued; held behind a turn running 47 min"), (held.Outcome, held.Reason));
+        delivery.TurnAge = _ => throw new InvalidOperationException();
+        Assert.Equal("inbox:queued", (await delivery.ReplyAsync(Reply(), "phone", default)).Reason);
+    }
+
+    // #8075 review: only mail still queued is held behind the turn; a retried reply the runtime already admitted (an injected steer) is not.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_retried_reply_already_admitted_is_not_said_to_be_held_behind_the_turn()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        var delivery = Open(inbox, "s1");
+        delivery.TurnAge = _ => TimeSpan.FromMinutes(5);
+        var reply = Reply();
+        Assert.Equal("inbox:queued; held behind a turn running 5 min", (await delivery.ReplyAsync(reply, "phone", default)).Reason);
+        Assert.Null(inbox.OrCreate()!.Transition(Guid.Parse(reply.Request), 1, new Receipt(ReceiptState.Queued).Move(ReceiptState.ProviderAdmitted)));
+        Assert.Equal((AnswerOutcome.Queued, "inbox:provider-admitted"), await delivery.ReplyAsync(reply, "phone", default) is var r ? (r.Outcome, r.Reason) : default);
+    }
+
+    // #8075 review: mail the dispatcher holds for good (revision-limit, no-effect retries spent) stays queued but never runs when the turn
+    // ends, so it is not said to be held behind that turn.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_reply_the_dispatcher_holds_for_good_is_not_said_to_be_held_behind_the_turn()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        var delivery = Open(inbox, "s1");
+        delivery.TurnAge = _ => TimeSpan.FromMinutes(5);
+        foreach (var hold in new[] { "revision-limit", "no-effect-retries-exhausted: no change" })
+        {
+            var reply = Reply();
+            Assert.Equal("inbox:queued; held behind a turn running 5 min", (await delivery.ReplyAsync(reply, "phone", default)).Reason);
+            Assert.Null(inbox.OrCreate()!.Transition(Guid.Parse(reply.Request), 1, new Receipt(ReceiptState.Queued) with { Reason = InboxHost.Held + hold }));
+            Assert.Equal((AnswerOutcome.Queued, "inbox:held: " + hold), await delivery.ReplyAsync(reply, "phone", default) is var r ? (r.Outcome, r.Reason) : default);
+        }
+    }
 
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task A_launchs_first_prompt_is_appended_once_under_its_request_for_the_session_its_keeper_named()
@@ -124,6 +172,33 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Null(inbox.OrCreate()!.Outcome(e.Fields.OperationId));
     }
 
+    // #8585 review (GdKt2): after a switch to an account whose store cannot be created at the host-wide cap, the sweep still maintains every
+    // other account's store (which is what frees the cap) and raises the stuck attention, instead of throwing before it reaches them.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void The_host_sweep_maintains_other_stores_when_the_signed_in_store_is_refused()
+    {
+        var e = Mail("s0", "other");
+        long db;
+        using (var first = new HostInbox(root, () => account, () => now))
+        {
+            account = "other";
+            var store = first.OrCreate()!;
+            Assert.Null(store.Admit(e).Refused);
+            Assert.Null(store.Transition(e.Fields.OperationId, 1, new Receipt(ReceiptState.Queued).Move(ReceiptState.Processed)));
+            db = store.Usage().Db;
+        }
+        using var inbox = new HostInbox(root, () => account, () => now) { Limits = StoreLimits.Default with { Db = db } };
+        account = "acct";
+        Assert.Throws<StoreBackpressureException>(() => inbox.OrCreate());
+
+        inbox.Sweep();
+        Assert.NotNull(inbox.Attention);
+        now += TimeSpan.FromHours(25);
+        inbox.Sweep();
+        account = "other";
+        Assert.Null(inbox.OrCreate()!.Outcome(e.Fields.OperationId));
+    }
+
     // Room for exactly one session's first append and the protected reserve it holds, as measured on a scratch store.
     StoreLimits OneSession
     {
@@ -145,6 +220,102 @@ public sealed class HostInboxDeliveryTests : IDisposable
     }
 
     (Receipt? Receipt, string? Refused) Admit(InboxStore store, string session) => store.Admit(Mail(session));
+    // #8568 item 4: `inbox clear-ended` previews the ended sessions' rows, clears only on a typed yes and only the total previewed, and never
+    // touches a live session.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task Clear_ended_previews_then_clears_only_ended_sessions_on_a_typed_yes_and_refuses_a_changed_total()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now, logged.Add);
+        var store = inbox.OrCreate()!;
+        foreach (var s in new[] { "gone", "gone", "live" }) { Assert.Null(Admit(store, s).Refused); }
+        Func<string, bool> live = s => s == "live";
+        Task<System.Text.Json.JsonElement> Call(AgentBridge.Local.LocalEndpoint _, object data) =>
+            Task.FromResult(System.Text.Json.JsonSerializer.SerializeToElement(inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(data), live)));
+        async Task<(int, string)> Run(string typed)
+        {
+            var output = new StringWriter();
+            return (await InboxCommands.ClearEndedAsync(["inbox", "clear-ended"], root, () => false, new StringReader(typed + "\n"), output, TextWriter.Null, Call), output.ToString());
+        }
+
+        var (code, said) = await Run("no");
+        Assert.Equal(0, code);
+        Assert.Contains("gone  2", said, StringComparison.Ordinal);
+        Assert.DoesNotContain("  live  ", said, StringComparison.Ordinal);
+        Assert.Contains("Nothing cleared.", said, StringComparison.Ordinal);
+        Assert.Equal(3, store.HeldSessions().Sum(s => s.Ops));
+        Assert.StartsWith("refused:", Assert.Throws<InvalidOperationException>(() =>
+            inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { apply = true, expect = "0" }), live)).Message);
+        Assert.Equal(4, await InboxCommands.ClearEndedAsync(["inbox", "clear-ended"], root, () => false, null, TextWriter.Null, TextWriter.Null, Call)); // piped: refused
+
+        (code, said) = await Run("yes");
+        Assert.Equal(0, code);
+        Assert.Contains("Cleared 2 operation(s).", said, StringComparison.Ordinal);
+        Assert.Equal(new (string, int)[] { ("live", 1) }, store.HeldSessions());
+        Assert.Contains(logged, l => l.Contains("cleared 2 of 2 operations of 1 ended sessions", StringComparison.Ordinal));
+    }
+
+    // #8593 P2-1: the confirmation binds the previewed operations, not their count: a different ended set of the same size is refused.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task Clear_ended_refuses_a_different_set_of_the_same_size()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now, logged.Add);
+        var store = inbox.OrCreate()!;
+        foreach (var s in new[] { "a", "a", "b", "b" }) { Assert.Null(Admit(store, s).Refused); }
+        var ended = "a";
+        Task<System.Text.Json.JsonElement> Call(AgentBridge.Local.LocalEndpoint _, object data)
+        {
+            object result;
+            try { result = inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(data), s => s != ended); }
+            catch (InvalidOperationException e) { throw new AgentBridge.Local.HostErrorException(e.Message); }
+            ended = "b";
+            return Task.FromResult(System.Text.Json.JsonSerializer.SerializeToElement(result));
+        }
+        var error = new StringWriter();
+        Assert.Equal(4, await InboxCommands.ClearEndedAsync(["inbox", "clear-ended"], root, () => false, new StringReader("yes\n"), TextWriter.Null, error, Call));
+        Assert.StartsWith("refused: the ended sessions' mail changed since the preview", error.ToString(), StringComparison.Ordinal);
+        Assert.Equal(4, store.HeldSessions().Sum(s => s.Ops));
+    }
+
+    // #8593 review (Hgf64): the digest binds the previewed set exactly: a session whose name holds the separators cannot pass for two others.
+    [Fact]
+    public void Clear_ended_digest_tells_apart_sets_whose_names_hold_its_separators()
+    {
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        Assert.NotEqual(HostInbox.ClearDigest("acct", [("x", [a]), ("y", [b])]), HostInbox.ClearDigest("acct", [($"x\t{a}\ny", [b])]));
+    }
+
+    // #8593 Gdnac: a suspended launch's session (an update stopped its keeper; a new keeper resumes it) is neither discovered nor connected,
+    // yet its queued mail is kept for the resume: clear-ended neither lists nor clears it.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void Clear_ended_keeps_a_suspended_launchs_mail()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now, logged.Add);
+        var store = inbox.OrCreate()!;
+        var suspended = Guid.NewGuid().ToString("D");
+        Assert.Null(store.Adopt(Guid.NewGuid(), Guid.NewGuid(), suspended));
+        foreach (var s in new[] { suspended, "gone" }) { Assert.Null(Admit(store, s).Refused); }
+        var preview = System.Text.Json.JsonSerializer.SerializeToElement(inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { }), _ => false));
+        Assert.Equal(1, preview.GetProperty("ops").GetInt32());
+        inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { apply = true, expect = preview.GetProperty("expect").GetString() }), _ => false);
+        Assert.Equal(new (string, int)[] { (suspended, 1) }, store.HeldSessions());
+    }
+
+    // #8593 review (GyOxk): a connected keeper's session is named from the store being cleared, so it is kept, and nothing reopens it.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void Clear_ended_keeps_a_connected_keepers_session_named_in_the_store_being_cleared()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now, logged.Add);
+        var store = inbox.OrCreate()!;
+        var (request, nonce, named) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+        Assert.Null(store.BeginLaunch(request, nonce));
+        Assert.Null(store.Register(request, nonce, "keeper"));
+        Assert.Null(store.NameSession(request, "keeper", named));
+        foreach (var s in new[] { named, "gone" }) { Assert.Null(Admit(store, s).Refused); }
+        var preview = System.Text.Json.JsonSerializer.SerializeToElement(inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { }), _ => false, () => [request]));
+        Assert.Equal(1, preview.GetProperty("ops").GetInt32());
+        inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { apply = true, expect = preview.GetProperty("expect").GetString() }), _ => false, () => [request]);
+        Assert.Equal(new (string, int)[] { (named, 1) }, store.HeldSessions());
+    }
 
     // #7218 verdict follow-up: an agent's headless launch keeps its authenticated agent origin on the first prompt (never a person's), as an
     // agent's later mail does; a person's launch stays a person's.
