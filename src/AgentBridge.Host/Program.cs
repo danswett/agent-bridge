@@ -1384,7 +1384,9 @@ async Task<int> ServeAsync(HostHandover handover)
     hostRoster.Changed += liteRegistry.Refresh;
     var liteFleetRoster = new AgentBridge.Host.Fleet.LiteFleetRoster(liteRegistry.CaptureMessagingConnection, liteMode, () => identity.Account?.AccountId, samePcPin.AccountGate,
         recentFleetActivity, displayRoster: liteRegistry);
-    launcher.NamedLaunch = new AgentBridge.Host.Fleet.FleetLaunchNames(launcher, source, fleetNames, fleetRoster, identity.Folder, Log).RunAsync;
+    var namedLaunch = new AgentBridge.Host.Fleet.FleetLaunchNames(launcher, source, fleetNames, fleetRoster, identity.Folder, Log);
+    launcher.NamedLaunch = namedLaunch.RunAsync;
+    launcher.FleetNamesOn = namedLaunch.Enabled;
     AgentPipeLaunch? grantPipe = null;
     FleetStopCommands? fleetStop = null;
     FleetResumeCommands? fleetResume = null;

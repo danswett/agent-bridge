@@ -3849,6 +3849,10 @@ only, the same fields and rules; the native form is that track's decision.
      changed; Fleet name, Headless, May start agents and Role are absent (new sessions only), and
      the Agent is the session's launcher. A transfer keeps Workspace (where it lands) and drops the
      same new-session controls. Clearing Resume brings the new-session form back as it was.
+   - **Fleet names off on the machine** (its `launch.options` says `fleetNames: false`, #9752):
+     Fleet name is absent, one quiet line says "Fleet names are off on *machine*.", and no name
+     is suggested or sent. An older host that says nothing is on. **Today** the Windows app does
+     this; the PWA still shows the box (#7713).
    - **First message** is several lines (Enter adds a line), at most 16 KiB, required with a
      reason for an agent with `needsPrompt` ("Codex starts only with a first message"), and takes
      attachments where the agent has `attachments`, as **Today**.

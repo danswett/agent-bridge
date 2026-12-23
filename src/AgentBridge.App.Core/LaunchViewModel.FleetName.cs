@@ -17,7 +17,7 @@ public sealed partial class LaunchViewModel
     // Said under the box while its name can't be launched. The name is checked as typed: a space at either end is refused, not trimmed.
     public string FleetNameError => ShowFleetName && !string.IsNullOrWhiteSpace(fleetName) && FleetNameProblem(fleetName) is { } p ? Sentence(p) : "";
 
-    public string FleetNamesOffText => "";
+    public string FleetNamesOffText => options?.FleetNames == false && Resumed is null && Brought is null ? $"Fleet names are off on {Name}." : "";
 
     IReadOnlySet<string> TakenFleetNames()
     {

@@ -159,6 +159,12 @@
                         Text="{x:Bind ViewModel.FleetNameError, Mode=OneWay}"
                         Foreground="{ThemeResource AbNeedsText}"
                         Visibility="{x:Bind local:Ui.Some(ViewModel.FleetNameError), Mode=OneWay}" />
+                    <TextBlock
+                        Style="{StaticResource AbSecondaryText}"
+                        AutomationProperties.AutomationId="LaunchFleetNamesOff"
+                        TextWrapping="Wrap"
+                        Text="{x:Bind ViewModel.FleetNamesOffText, Mode=OneWay}"
+                        Visibility="{x:Bind local:Ui.Some(ViewModel.FleetNamesOffText), Mode=OneWay}" />
                     <!-- One disclosure, remembered open or closed; closed, what differs from the defaults is named beside it. Collapsed
                          controls take no focus, and opening or closing it keeps focus on it. -->
                     <Expander

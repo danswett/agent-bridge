@@ -612,6 +612,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Defaults = new LaunchDefaults { Agent = defaultAgent, Workspace = defaultWorkspace, Permissions = Config.Permissions },
             Busy = BusyReason(status: true),
             AgentLaunch = options.AgentLaunchOn?.Invoke() == true ? true : null,
+            FleetNames = FleetNamesOn?.Invoke(),
             // Only while a launch would be admitted now: a full headless store hides the app's and phone's Headless box (#7634).
             Headless = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true && await HeadlessAdmitsAsync(options.Headless, ct, budget) ? true : null,
             Trust = TrustQuestions() is { Count: > 0 } trust ? trust : null,
