@@ -4,22 +4,29 @@ using Xunit;
 namespace AgentBridge.Local.Tests;
 
 // A clock that moves only when it is told to. A timer fires on the thread that moves the clock, at exactly its time.
+// Two clocks, as a machine has: the one that only goes forward (GetTimestamp, and what timers run on) and the wall
+// clock, which SetWall puts forward or back without a timer noticing.
 sealed class FakeClock : TimeProvider
 {
     sealed class Timer(FakeClock clock, TimerCallback callback, object? state) : ITimer
     {
-        public DateTimeOffset? Due;
+        public TimeSpan? Due;
         public void Fire() => callback(state);
-        public bool Change(TimeSpan dueTime, TimeSpan period) { lock (clock.timers) { Due = dueTime < TimeSpan.Zero ? null : clock.now + dueTime; } return true; }
+        public bool Change(TimeSpan dueTime, TimeSpan period) { lock (clock.timers) { Due = dueTime < TimeSpan.Zero ? null : clock.elapsed + dueTime; } return true; }
         public void Dispose() { lock (clock.timers) { clock.timers.Remove(this); } }
         public ValueTask DisposeAsync() { Dispose(); return default; }
     }
 
+    static readonly DateTimeOffset Began = new(2026, 12, 18, 12, 0, 0, TimeSpan.Zero);
     readonly List<Timer> timers = [];
-    DateTimeOffset now = new(2026, 12, 18, 12, 0, 0, TimeSpan.Zero);
+    TimeSpan elapsed, wall;
 
-    public override DateTimeOffset GetUtcNow() { lock (timers) { return now; } }
-    public void Advance(TimeSpan by) { lock (timers) { now += by; } }
+    public TimeSpan Elapsed { get { lock (timers) { return elapsed; } } }
+    public override DateTimeOffset GetUtcNow() { lock (timers) { return Began + elapsed + wall; } }
+    public override long GetTimestamp() => Elapsed.Ticks;
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    public void Advance(TimeSpan by) { lock (timers) { elapsed += by; } }
+    public void SetWall(TimeSpan by) { lock (timers) { wall += by; } }
 
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {
@@ -37,7 +44,7 @@ sealed class FakeClock : TimeProvider
         {
             next = timers.Where(t => t.Due is not null).MinBy(t => t.Due);
             if (next is null) { return false; }
-            if (next.Due > now) { now = next.Due.Value; }
+            if (next.Due > elapsed) { elapsed = next.Due.Value; }
             next.Due = null;
         }
         next.Fire();
@@ -83,7 +90,7 @@ sealed class FakeHostProcesses : IHostProcesses
 
     public FakeHostProcesses(InstallState record) { Record = record with { Generation = 1 }; Began = Time.GetUtcNow(); }
 
-    public TimeSpan Elapsed => Time.GetUtcNow() - Began;
+    public TimeSpan Elapsed => Time.Elapsed;
     public IEnumerable<Running> AliveNow => Processes.Where(p => !p.Ended && !(p.ExitsAt <= Time.GetUtcNow()));
     public IEnumerable<string> Effects => Journal.Select(line => line[(line.IndexOf(' ') + 1)..]);
     public TimeSpan At(string effect) => TimeSpan.FromSeconds(double.Parse(Journal.Single(line => line.EndsWith(' ' + effect)).Split(' ')[0],
@@ -96,7 +103,22 @@ sealed class FakeHostProcesses : IHostProcesses
         return seen;
     }
 
-    public HostSwitcher Switcher() => new(this, Write, Time, Log.Add);
+    // Calls run in place, so every time in Journal stays exact.
+    public HostSwitcher Switcher() => new(this, Write, Time, Log.Add)
+        { MovePointer = PointerFollows ? MovePointer : null, Run = work => work() };
+
+    // active-slot.json, for the tests that give the switcher its writer.
+    public bool PointerFollows, PointerCannotMove;
+    public VersionRef? Pointer, PointerPrevious;
+
+    bool MovePointer(VersionRef to, VersionRef? previous)
+    {
+        Guard();
+        if (PointerCannotMove) { return false; }
+        (Pointer, PointerPrevious) = (to, previous);
+        Did("pointer");
+        return true;
+    }
 
     public void PowerBackOn() { crashed = false; CrashAfter = null; }
 
@@ -106,13 +128,21 @@ sealed class FakeHostProcesses : IHostProcesses
     public T Pump<T>(Task<T> task)
     {
         var (idle, from) = (System.Diagnostics.Stopwatch.StartNew(), Elapsed);
-        while (!task.IsCompleted)
+        // With the test runner's context on this thread, what a fired timer continues is queued to the pool, and a
+        // second timer waiting beside it (a bound beside a poll) could then fire before the sequence had moved on.
+        var context = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(null);
+        try
         {
-            if (Time.FireNext()) { idle.Restart(); continue; }
-            Assert.True(idle.Elapsed < TimeSpan.FromSeconds(10), "the sequence awaits something that no clock ends");
-            Assert.True(Elapsed - from < TimeSpan.FromMinutes(2), "the sequence is still waiting after two minutes of fake time");
-            Thread.Yield();
+            while (!task.IsCompleted)
+            {
+                if (Time.FireNext()) { idle.Restart(); continue; }
+                Assert.True(idle.Elapsed < TimeSpan.FromSeconds(10), "the sequence awaits something that no clock ends");
+                Assert.True(Elapsed - from < TimeSpan.FromMinutes(2), "the sequence is still waiting after two minutes of fake time");
+                Thread.Yield();
+            }
         }
+        finally { SynchronizationContext.SetSynchronizationContext(context); }
         return task.GetAwaiter().GetResult();
     }
 
@@ -172,11 +202,12 @@ sealed class FakeHostProcesses : IHostProcesses
     {
         kind ??= effect;
         done[kind] = done.GetValueOrDefault(kind) + 1;
-        Journal.Add($"{Elapsed.TotalSeconds:0.000} {effect}");
+        lock (Journal) { Journal.Add($"{Elapsed.TotalSeconds:0.000} {effect}"); }
         if (CrashAfter == $"{kind}:{done[kind]}") { crashed = true; }
     }
 
     // What an observer would hand the planner right now: the record, every folder verifying, the hosts that run.
     public Observed Seen(string profile, VersionRef? offered, params VersionRef[] folders) => new(StateRead.Ok, Record, null,
-        [.. folders.Select(f => new FolderSeen(f, true))], [profile], [.. AliveNow.Select(p => p.Seen)], offered, Time.GetUtcNow());
+        [.. folders.Select(f => new FolderSeen(f, true))], [profile], [.. AliveNow.Select(p => p.Seen)], offered, Time.GetUtcNow(),
+        Pointer is null ? null : new(Pointer, PointerPrevious), PointerFollows);
 }
