@@ -2425,10 +2425,15 @@ machine, online ones first, then the account's offline machines (#213):
          (the host's working-set sum, labelled "memory in use", not unique RAM). Fewer than three: show
          those; none: "No session to pause." and no Relieve (rule 7).
        - A change of the Health word is announced once, politely; refreshed figures are not announced.
-       - **PWA card (#7658):** the owner's roster-only rule (Dec 15) overrides the load channel here:
-         the PWA shows the roster's word and its age, "Updated 12 s ago" or "Last measured 4 min ago",
-         from `measuredAt`, never a new timer, and no CPU or Memory figures, bars or heaviest sessions.
-         Until the roster publishes the band, Health says "Not measured yet"; offline says "Offline".
+       - **PWA card (#7658, #8903):** Health is the roster's word and its age, "Updated 12 s ago" or
+         "Last measured 4 min ago", from `measuredAt`, never a new timer. Until the roster publishes the
+         band, Health says "Not measured yet"; offline says "Offline". The owner's decision (2026-12-19 15:58 PT, #8903)
+         brings CPU and Memory back beside it, from each online host's own load channel (`load.get`
+         and `load.subscribe`, as `read_machine_load` reads it), never the roster or Home Assistant:
+         fixed label/bar/value columns, whole percentages, free GB on Memory, and each bar's own
+         freshness mark and word. A host without the load capability, or that refuses it, draws no
+         bars; an offline machine draws none. The bars' place is kept on an online tile whether they are
+         drawn or not, so bars arriving or going never move a button under a press. No heaviest sessions.
     4. **Can run.** Collapsed line "2 agents · 6 models". Open: each agent with its models, efforts and
        contexts exactly as the host lists them. Not reported: the section is hidden.
     5. **Running.** Collapsed line with counts by state, "3 working · 5 idle · 1 needs you", zero
@@ -3822,8 +3827,10 @@ slice lands in both. #7717's CI gallery shows each state from fake hosts. Apple 
 only, the same fields and rules; the native form is that track's decision.
 
 1. **The short form** (Q1, #7719). In this order: **Machine**, **Agent**, **Workspace**,
-   **First message**, **Fleet name**, then **More options** and **Launch**. Today all twelve
-   or more fields show at once.
+   **First message**, **Fleet name**, then **More options** and **Launch**. **Today** both
+   clients draw this form, the summary line and the Resume a session link (#7781, #7786, #8455);
+   More options still holds Profile until #7720 (Account), and the PWA's has no May start agents
+   or Role until #7713.
    - **More options** is one disclosure holding, in this order: **Resume**, **Account**,
      **Model**, **Effort**, **Context**, **Permissions**, **Headless**, **May start agents**
      and **Role**. A control that does not apply (rules 4 to 6) is absent, not dimmed.
@@ -3925,6 +3932,11 @@ only, the same fields and rules; the native form is that track's decision.
      and no client asks the network to check.
    - **New sessions only:** absent for Resume, a transfer and a one-shot launch. A resumed
      session's title is never copied in as a fleet name.
+   - **Today** in the app (L9a): the suggestion, the check and the error under the box. The
+     roster is the one the Fleet page last read, for the account it was read for, with no read of
+     its own; names this page sent count as taken until it lists them. A started launch took the
+     box's name, or its clear: a box still showing it is suggested again, and one typed in since
+     stays. The PWA follows in L9b.
 
 6. **Account** (Q6, #7720). One **Account** picker, under More options, replaces Profile.
    - **Its entries** are the accounts the machine lists for the agent (`agents[].accounts`,
@@ -3964,7 +3976,7 @@ only, the same fields and rules; the native form is that track's decision.
 
    | Outcome | Line | Next |
    |---|---|---|
-   | `started` | none: the new session opens | The session's page, focus on its reply box (A4). Not listed yet: "Session started." with **Open session**, which opens it once it is listed (§7, late registration) |
+   | `started` | none: the new session opens | The session's page, focus on its reply box (A4). Not listed yet: "Session started." with **Open session**, which opens it once it is listed (§7, late registration). **Today** both clients open the new session; the app does not yet focus its reply box (its launch path calls `MainViewModel.Open` without `focus`) |
    | `unconfirmed`, or an outcome the client doesn't know | "Started, but not confirmed: *reason*. Check *machine* before launching again." | None. Never retried, and Launch never offers to send it again; a session that registers later reads "Session started." (§7) |
    | `busy` | The host's words, then "Try again in a moment" | Launch comes back after 2 s (§7) |
    | `refused`, no approved folder | "Not launched: no approved folder on *machine*." | **Approve a folder** (rule 7) |
