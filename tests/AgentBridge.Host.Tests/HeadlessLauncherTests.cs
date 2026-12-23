@@ -700,10 +700,9 @@ public sealed class HeadlessLauncherTests : IDisposable
     }
     // #9597 review (Q23 P2): a stop with no hold of its own gives back the holds an earlier refused update carried before it looks for keepers,
     // so the keeper held then is suspended and ended too; the stop is not Complete while that keeper is left running.
-    [Fact]
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
     public async Task A_stop_without_a_hold_ends_the_keepers_an_earlier_refused_update_carried()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var now = new DateTimeOffset(2026, 12, 20, 9, 0, 0, TimeSpan.Zero);
         var headless = Open(clock: () => now);
         var (idle, busy) = (await Named(headless), await Named(headless));
