@@ -133,6 +133,32 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
         Assert.Equal(0, typist.Calls);
     }
 
+    // #9516 P2b (docs/host-answers.md step 3): a phone that resends the answer, under its UUID or a new one, gets the first outcome and
+    // nothing is settled or audited again; a different answer, or another device replaying the UUID, is a request of its own (stale here).
+    [Fact]
+    public async Task A_resent_answer_to_a_settled_held_prompt_gets_its_first_outcome_and_another_device_does_not()
+    {
+        Serve();
+        var (verdict, question) = await HoldAsync();
+        var ch = await OpenAsync();
+        var request = Guid.NewGuid().ToString();
+        Assert.Equal(("delivered", (string?)null), await AnswerAsync(ch, question, "approve", request));
+        Assert.Equal("allow", await verdict);
+
+        Assert.Equal(("delivered", (string?)null), await AnswerAsync(ch, question, "approve", request));
+        Assert.Equal(("delivered", (string?)null), await AnswerAsync(ch, question, "approve", Guid.NewGuid().ToString()));
+        Assert.Equal(0, typist.Calls);
+        Assert.Equal(2, Rows().Count);
+
+        Assert.Equal("stale", (await AnswerAsync(ch, question, "deny", Guid.NewGuid().ToString())).Outcome);
+        var laptop = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "Laptop", "pwa");
+        await laptop.Relay.WaitForPeerAsync(p => p.Id == host.Id, Patience);
+        var other = await laptop.Hub.OpenAsync(host.Id);
+        Assert.Equal("stale", (await AnswerAsync(other, question, "approve", request)).Outcome);
+        Assert.Equal(2, typist.Calls);
+        Assert.Equal(2, Rows().Count);
+    }
+
     // Plays AnswerService for an answer no prompt the host holds takes: a question it cannot find is stale.
     sealed class Typist : ISessionAnswerer
     {
