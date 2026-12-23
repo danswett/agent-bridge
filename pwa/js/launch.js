@@ -220,8 +220,10 @@ export const BYPASS = Object.freeze({
   shown: 'f393d5816894840d6761ac363bc00517e4167be73f44358bbda66b5053082f11',
 });
 
-// Whether a launch with these settings meets Claude's warning, and the machine would take this device's yes to it.
-export const asksBypass = (options, launch) => options?.bypass === true && launch.agent === 'claude' && launch.permissions === ALLOW_ALL && launch.headless !== true;
+// Whether a launch with these settings meets Claude's warning, and the machine would take this device's yes to it: a new local
+// launch only; a resumed, transferred or restored one keeps the machine-side warning (v1-launch.md, bypass).
+export const asksBypass = (options, launch) => options?.bypass === true && launch.agent === 'claude' && launch.permissions === ALLOW_ALL && launch.headless !== true
+  && launch.resume == null && launch.transfer == null;
 
 export const TrustOutcomes = Object.freeze(['started', 'declined', 'unconfirmed', 'refused']);
 // Something may have been typed: an outcome from a newer host is never read as refused.

@@ -5,7 +5,7 @@ import { deviceIdOf } from '../../js/identity.js';
 import { fromBase64url, toBase64url } from '../../js/blobs.js';
 import { fromUtf8, utf8 } from '../../js/bytes.js';
 import { TRANSFER, channelSource, collectRemote, collectingRemote, commandKey, macOf, signBypass, signTransfer, signTrust, transferSourcesOf } from '../../js/transfer.js';
-import { BYPASS, checkLaunch, readLaunchOptions, readLaunchResult } from '../../js/launch.js';
+import { ALLOW_ALL, BYPASS, asksBypass, checkLaunch, readLaunchOptions, readLaunchResult } from '../../js/launch.js';
 import { shownDigest } from '../../js/escaped.js';
 import { HostClient } from '../../js/host-client.js';
 import { LaunchService } from '../../js/launch-service.js';
@@ -77,6 +77,16 @@ test("a Bypass Permissions yes is signed for one launch and for the warning's ow
   });
   assert.equal(readLaunchOptions({ bypass: true }).bypass, true);
   assert.equal(readLaunchOptions({ bypass: 'yes' }).bypass, false);
+});
+
+// #9519 review: only a new local Claude launch asks; a resumed or transferred one keeps the machine's own warning.
+test('the Bypass Permissions yes is asked for a new Claude launch only', () => {
+  const fresh = { agent: 'claude', permissions: ALLOW_ALL, workspace: 'w' };
+  assert.equal(asksBypass({ bypass: true }, fresh), true);
+  assert.equal(asksBypass({ bypass: true }, { ...fresh, resume: 's1' }), false);
+  assert.equal(asksBypass({ bypass: true }, { ...fresh, resume: 's1', transfer: { from: 'm', session: 's1' } }), false);
+  assert.equal(asksBypass({ bypass: true }, { ...fresh, headless: true }), false);
+  assert.equal(asksBypass({ bypass: false }, fresh), false);
 });
 
 test('only the machine a command is for can make its key, from its side of the exchange', async () => {
