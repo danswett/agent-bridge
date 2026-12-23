@@ -136,10 +136,14 @@ private struct ApprovalOnly: AccountRecords {
     }
 }
 
-@Test func aRefusedKeywrapReadIsUnavailableNotWaiting() async throws {
+/// session-order-roaming.md §6: a keywrap read held for approval waits ("Waiting for another of your devices"); any other refusal is reported.
+@Test func aKeywrapReadHeldForApprovalWaitsAndOtherRefusalsAreUnavailable() async throws {
     let records = P1.records(served: true), store = MemoryAccountKeyStore()
     await records.refuseKeywraps("needs-device-approval")
-    #expect(try await keyring(records, P1.device(2), store).pull() == .unavailable("needs-device-approval"))
+    #expect(try await keyring(records, P1.device(2), store).pull() == .waiting)
+    #expect(await store.values.isEmpty)
+    await records.refuseKeywraps("unavailable")
+    #expect(try await keyring(records, P1.device(2), store).pull() == .unavailable("unavailable"))
     #expect(await store.values.isEmpty)
     await records.refuseKeywraps(nil)
     #expect(try await keyring(records, P1.device(2), store).pull() == P1.ready)
@@ -169,10 +173,13 @@ private struct ApprovalOnly: AccountRecords {
     guard case .ready = try await keyring(records, device).pull() else { Issue.record("the creator could not recover its key"); return }
 }
 
-@Test func aRefusedAskIsUnavailableNotWaiting() async throws {
+/// session-order-roaming.md §6: an ask held for approval waits; any other refusal is reported.
+@Test func anAskHeldForApprovalWaitsAndOtherRefusalsAreUnavailable() async throws {
     let records = P1.records(served: false)
     await records.refuseManifestPuts("needs-device-approval")
-    #expect(try await keyring(records, NoiseKeyPair()).pull() == .unavailable("needs-device-approval"))
+    #expect(try await keyring(records, NoiseKeyPair()).pull() == .waiting)
+    await records.refuseManifestPuts("unavailable")
+    #expect(try await keyring(records, NoiseKeyPair()).pull() == .unavailable("unavailable"))
     await records.refuseManifestPuts(nil)
     #expect(try await keyring(records, NoiseKeyPair()).pull() == .waiting)
 }
