@@ -1674,7 +1674,8 @@ folder is known, the account check passes, and the session is idle and ready wit
 asking. It then types `/exit`, waits up to 30 s for the console to exit, adopts the session
 as a launch and resumes it headless in the same folder with the same model. Allow all
 carries over only if this host launched the session with it. A session that asks (one started by
-hand included) is `refused` before `/exit`: a headless session cannot answer permission prompts yet (#8539).
+hand included) resumes asking, and a person answers each permission prompt through the inbox (N7c2); a host whose
+keepers cannot answer them refuses it before `/exit` (#8539).
 It also refuses while mail already accepted for the console still waits ("the session still has N message(s) waiting for its
 console; try again once they are delivered"), or when that cannot be read, since the exit would drop it as `target-ended`;
 from that check until the adopt settles, new lane mail to the session is refused `busy` with no record, so its retry is admitted after.
