@@ -250,13 +250,14 @@ public sealed class CopilotAcpAdapterTests
     [InlineData(true, "refused")]
     [InlineData(false, "refused")]
     [InlineData(false, "no-off")]
+    [InlineData(false, "absent")]
     public async Task A_launch_whose_allow_all_cannot_be_matched_fails_before_any_prompt(bool allowAll, string how)
     {
         adapter = new(new AcpClient(agent), @"C:\work") { AllowAll = allowAll };
         var negotiate = adapter.NegotiateAsync(default);
         agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
         var values = how == "no-off" ? new[] { "on" } : ["off", "on"];
-        agent.Reply(await agent.Next(), """{"sessionId":"sess_1",""" + Configs(Option("allow_all", allowAll ? "off" : "on", values))[1..]);
+        agent.Reply(await agent.Next(), how == "absent" ? """{"sessionId":"sess_1"}""" : """{"sessionId":"sess_1",""" + Configs(Option("allow_all", allowAll ? "off" : "on", values))[1..]);
         if (how == "refused")
         {
             var id = (await Set("allow_all", allowAll ? "on" : "off")).GetProperty("id").GetInt64();
@@ -268,7 +269,8 @@ public sealed class CopilotAcpAdapterTests
         Assert.True(await agent.Silent());
     }
 
-    // A runtime that does not advertise allow_all keeps only the spawn flag (AcpPermissions); that is logged, and the launch goes on.
+    // A runtime that does not advertise allow_all keeps only the spawn flag (AcpPermissions) for an allowAll launch; that is logged, and the launch
+    // goes on. (An Ask launch fails instead: above.)
     [Fact]
     public async Task A_runtime_without_allow_all_keeps_the_spawn_flag_and_says_so()
     {
