@@ -47,6 +47,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Session id from list_agent_sessions."},"since":{"type":"string","description":"The \"since\" an earlier read returned; the answer then waits for a newer turn."},"wait_seconds":{"type":"number","description":"Wait up to this long (max 600) for the turn to finish."}}}"""),
         ("send_to_agent_session", null, false, "Send a message once to an agent session on one of your own machines through this machine's host. outcome is delivered, refused, undeliverable, queued/pending (may still arrive: never resend), unconfirmed (may have arrived: never resend), discarded or off. priority/reason and expects_reply match CLI send; correlation and nothingSent preserve the host's evidence. exit_code matches CLI outcomes (legacy argument errors also use 2). A refusal code under unconfirmed is advisory, not proof nothing was sent. Vouched busy returns immediately; MCP never retries the send. attachments sends files with the message, as the person's own uploads go, to a headless session on this machine or on another of your machines present now (waiting while that machine fetches them).",
             """{"type":"object","required":["text"],"properties":{"machine":{"type":"string","description":"Optional exact device-id pin (32 hex digits); never a name."},"session_id":{"type":"string","description":"Full session UUID, 16 hex digits or agent_bridge_ node id. Reply-requested sends resolve and freshly recheck the full id. Give exactly one of session_id and role."},"role":{"type":"string","description":"A catalog role (fleet.roles): send to that role's seat holder, resolved and freshly rechecked before delivery, as CLI send --role. Give exactly one of session_id and role."},"text":{"type":"string","description":"The whole message, up to 4096 characters."},"priority":{"type":"string","enum":["normal","urgent"],"default":"normal"},"reason":{"type":"string","description":"Required for urgent: nonblank, at most 256 characters without controls."},"expects_reply":{"type":"boolean","default":false},"request_id":{"type":"string","description":"Optional retry key, a canonical lowercase nonzero UUID (8-4-4-4-12 hex digits; any other form is refused), as CLI send --request-id: after a lost answer, resend with the same request_id and the host returns the first send's outcome instead of sending again."},"reply_to":{"type":"string","description":"Optional correlation id of the request this message answers, a canonical lowercase nonzero UUID (8-4-4-4-12 hex digits; any other form is refused), as CLI send --reply-to; the host threads it to that request."},"attachments":{"type":"array","maxItems":10,"items":{"type":"string"},"description":"Full paths of up to 10 files on this machine (each at most 100 MiB) to send with the message, as CLI send --attach. Only a headless session takes them, on this machine or on another present now; anything else refuses them (unsupported:attachments) and sends nothing."}}}"""),
+        ("read_send_receipt", null, false, "What your own earlier send_to_agent_session or CLI send became, by its request UUID, as CLI send status: outcome delivered, queued, refused (only a recorded refusal code), unknown, or error (the lookup itself could not be asked), with code and exit_code (0, 6, 1, 2, 3). Only this session's still-retained sends (about 120 s, host memory only). Read-only; sends no text, and no answer, including unknown, permits a resend.",
+            """{"type":"object","required":["request"],"properties":{"request":{"type":"string","description":"The send's request UUID, canonical lowercase."}},"additionalProperties":false}"""),
         ("launch_agent_session", LaunchProtocol.Launch, false, "Start a new session on this machine, or on another of your machines named by machine, through the grantless native Phase 1 launch path (as fleet launch --target). Choose agent/workspace from get_launch_options. Host identity, account, trust and kill-switch checks remain. No HA fallback or retries. It waits for the host's answer, then follows an unconfirmed one for up to 90 s and reports started once the session registers; unconfirmed after that may still have started: never retry with a new request. launch_request is the native UUID for wait_for_launch. resume (a stored session id, with no workspace) reopens that session in its own folder, refused only while it is live. role is a role-catalog class, not a worker role.",
             """{"type":"object","required":["agent"],"properties":{"machine":{"type":"string","description":"Optional exact device id (32 lowercase hex digits) of another of your machines; never a name. Omitted: this machine."},"resume":{"type":"string","description":"A stored session id to reopen in its own folder, instead of a workspace (owner, Dec 15). Refused only while that session is live."},"replaces":{"type":"string","description":"Exact full session id this launch replaces; recorded on the roster. Never a name."},"name":{"type":"string","description":"Fleet display name; omitted: MCP plus the native request UUID."},"prompt":{"type":"string","description":"The opening prompt, whole, up to 16 KiB."},"request":{"type":"string","description":"Your own key for this launch (letters, digits, - _ . :), to read its result later."},"agent":{"type":"string","description":"Launcher id from get_launch_options."},"workspace":{"type":"string","description":"Workspace label from get_launch_options."},"profile":{"type":"string","description":"Agency profile."},"model":{"type":"string","description":"Model."},"effort":{"type":"string","description":"Effort."},"context":{"type":"string","description":"Context."},"role":{"type":"string","description":"Role class from this host's role catalog (fleet.roles): fills model, effort, context and display role; a given value that differs, an unknown class or an unreadable catalog is refused. Records no role and grants nothing."},"headless":{"type":"boolean","description":"Omitted: the host starts a headless Copilot session (no console: its messages go to its inbox) whenever it can, and a typed one otherwise (a resume stays typed). true asks for headless, as fleet launch --headless: only agent copilot in a workspace that is not a new worktree, with no effort or context, and refused unless the host's person-set agents.headless.copilot is on. false starts a typed session, as fleet launch --typed."},"permissions":{"type":"string","enum":["Ask permission","Allow all"],"default":"Ask permission"}},"additionalProperties":false}"""),
         ("read_launch_result", LaunchProtocol.Launch, false, "What a launch made through this server came to. With machine, only a launch made to that machine.",
@@ -202,7 +204,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             foreach (var tool in Tools.Where(t => Allowed(conn, t)))
             {
                 var entry = new JsonObject { ["name"] = tool.Name, ["description"] = tool.Description, ["inputSchema"] = JsonNode.Parse(tool.Schema) };
-                if (tool.Name is "read_agent_usage" or "read_machine_load" or "list_fleet_roles" or "list_fleet_sessions" or "find_fleet_session" or "wait_for_launch") { entry["annotations"] = new JsonObject { ["readOnlyHint"] = true }; }
+                if (tool.Name is "read_agent_usage" or "read_send_receipt" or "read_machine_load" or "list_fleet_roles" or "list_fleet_sessions" or "find_fleet_session" or "wait_for_launch") { entry["annotations"] = new JsonObject { ["readOnlyHint"] = true }; }
                 tools.Add(entry);
             }
         }
@@ -262,6 +264,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                     a["attachments"] is JsonArray files ? [.. files.Select(f => (string)f!)] : null, (string?)a["request_id"], (string?)a["reply_to"]),
                 "launch_agent_session" => await McpTools.LaunchAsync(conn, ledger, a, ct, role),
                 "read_launch_result" => ledger.Read((string)a["request"]!, (string?)a["machine"]),
+                "read_send_receipt" => await Receipt(conn, (string)a["request"]!),
                 "read_agent_usage" => await McpTools.UsageAsync(conn, ct),
                 "read_machine_load" => await McpTools.PipeAsync(conn, MachineLoadReads.Op, a, ct),
                 "list_fleet_roles" => Roles(),
@@ -276,6 +279,15 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             return new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = value.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) }), ["structuredContent"] = value };
         }
         catch (Exception e) when (e is not OperationCanceledException) { return Failure(e.Message); }
+
+        // #6861 S2: the connection already said hello, so the CLI's own lookup runs with no token and answers the same.
+        async Task<JsonObject> Receipt(IMcpConnection conn, string request)
+        {
+            var (status, exit) = await SendStatusCommands.ExecuteAsync(request, null, (op, data) => conn.CallAsync(op, data, ct: ct), TextWriter.Null);
+            var value = JsonSerializer.SerializeToNode(status, ProtocolJson.Options)!.AsObject();
+            value["exit_code"] = exit;
+            return value;
+        }
     }
 
     // #8969: the catalog as CLI fleet roles --json shows it, without the briefs (a person's prompt text, up to the launch prompt limit each).
@@ -370,6 +382,11 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 { throw new McpToolException($"Native launch does not support argument {unsupported}."); }
                 break;
             case "read_launch_result": RequestKey(); Machine(); break;
+            case "read_send_receipt":
+                if (a.Select(p => p.Key).FirstOrDefault(k => k != "request") is { } notRequest) { throw new McpToolException($"read_send_receipt takes only request, not {notRequest}."); }
+                if (!(a["request"] is JsonValue sentValue && sentValue.TryGetValue<string>(out var sent) && Lite.AgentLiteSender.ValidRequest(sent)))
+                { throw new McpToolException("request must be the send's canonical lowercase UUID."); }
+                break;
             case "find_fleet_session" when a.ContainsKey("name"):
                 if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("name" or "machine")) is { } mixed)
                 { throw new McpToolException($"A name lookup takes only name and machine, not {mixed}."); }
