@@ -71,9 +71,11 @@ public sealed class MergeJobWorkflowTests
         // The recompute reads with the job's GITHUB_TOKEN, never the App's, under evaluate's switches, so it hashes main's evidence as evaluate does.
         var judge = Step(evaluate, "Judge and post merge-rule");
         Assert.Equal(new[] { "AB_CI_RELEASE_TRAIN", "CODEX_WAIVER", "FRESHNESS_MAX_AGE_HOURS", "FRESHNESS_RULE", "MERGE_RULE_STACK_TOPS" }
-            .Select(name => $"{name}: {Scalar(judge["env"], name)}").Concat(["GH_TOKEN: ${{ steps.app.outputs.token }}", "MERGE_STEP_READ_TOKEN: ${{ github.token }}"]).Order(StringComparer.Ordinal),
+            .Select(name => $"{name}: {Scalar(judge["env"], name)}").Concat(["FRESHNESS_REFRESH: ${{ vars.FRESHNESS_REFRESH }}", "FRESHNESS_REFRESH_MAX: ${{ vars.FRESHNESS_REFRESH_MAX }}",
+                "GH_TOKEN: ${{ steps.app.outputs.token }}", "MERGE_STEP_READ_TOKEN: ${{ github.token }}"]).Order(StringComparer.Ordinal),
             ((YamlMappingNode)steps[^1]["env"]).Children.Select(p => $"{p.Key}: {p.Value}").Order(StringComparer.Ordinal));
-        Assert.Matches(@"^""\$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality"" merge-step --repository ""\$GITHUB_REPOSITORY"" --repo \. --summary ""\$GITHUB_STEP_SUMMARY"" --output ""\$GITHUB_OUTPUT""$", Scalar(steps[^1], "run").Trim());
+        // exec, so the runner's cancel signal reaches merge-step itself, which starts no close and reopens one it began (review, Dec 19).
+        Assert.Matches(@"^exec ""\$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality"" merge-step --repository ""\$GITHUB_REPOSITORY"" --repo \. --summary ""\$GITHUB_STEP_SUMMARY"" --output ""\$GITHUB_OUTPUT""$", Scalar(steps[^1], "run").Trim());
         // Every job that reads the key anywhere reads it from the merge-rule environment, auto-arm.yml's arming included; ci.yml's
         // runner-pool reads it with no environment today (the owner's move of the key is in the pull request's description).
         var arm = ((YamlMappingNode)Workflow("auto-arm.yml")["jobs"])["arm"];
