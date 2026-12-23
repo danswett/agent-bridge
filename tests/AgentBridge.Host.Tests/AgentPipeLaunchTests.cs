@@ -2365,7 +2365,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
     (FleetRemoteLaunchSender Sender, Link Link, Pipe Pipe, GrantDocument Grant, AgentCredential Caller) OpenSender(P256KeyPair key,
         Func<JsonElement, Task<JsonElement>>? serve = null, bool present = true, ILiteMode? mode = null, bool audited = false,
         Action<AgentCredentials, AgentCredential>? duringSign = null, Func<JsonElement, CancellationToken, Task<JsonElement>>? serveCt = null,
-        FleetPublisherTests.Source? source = null, TimeProvider? clock = null, DateTimeOffset? startedAt = null, Action<string>? log = null)
+        FleetPublisherTests.Source? source = null, TimeProvider? clock = null, DateTimeOffset? startedAt = null, Action<string>? log = null,
+        Action<AgentCredentials, AgentCredential, Link>? duringIndexOpen = null)
     {
         var statik = RandomNumberGenerator.GetBytes(32);
         var self = Wire.DeviceId(statik);
@@ -2386,7 +2387,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
             JsonSerializer.SerializeToElement(await receiver.ReceiveAsync(channel, data), ProtocolJson.Options)));
         link.ServeCt = serveCt;
         var sender = new FleetRemoteLaunchSender(link, pipe.Credentials, mode ?? new Mode(true), () => { duringSign?.Invoke(pipe.Credentials, caller); return (new EcdsaEnvelopeSigner(sign), [4, .. q.X!, .. q.Y!]); },
-            clock, audited ? new AgentAuditLog(folder) { DeviceKey = key } : null, watchEvery: TimeSpan.FromMilliseconds(20)) { Log = log };
+            clock, audited ? new AgentAuditLog(folder) { DeviceKey = key } : null, watchEvery: TimeSpan.FromMilliseconds(20))
+        { Log = log, IndexOpen = duringIndexOpen is null ? null : (_, _, _, _) => { duringIndexOpen(pipe.Credentials, caller, link); return Task.CompletedTask; } };
         return (sender, link, pipe, grant, caller);
     }
     FleetLaunchInput SenderInput(GrantDocument grant, string? target = null) => new(1, Guid.Parse(request), grant.Id, "SG Builder 266", "App",
@@ -2754,6 +2756,21 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var receipt = await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
         Assert.Equal((LaunchOutcome.Refused, change == "credential" ? "policy" : "kill-switch", 0), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
         Assert.Contains(AuditRows(), row => row.Contains(request));
+    }
+
+    // Review (#7270): a caller revoked, or an account changed, while the index open waits sends nothing.
+    [Theory]
+    [InlineData("credential")]
+    [InlineData("account")]
+    public async Task A_lapsed_caller_or_a_changed_account_during_the_index_open_sends_nothing(string change)
+    {
+        using var key = P256KeyPair.Generate();
+        var s = OpenSender(key, duringIndexOpen: (credentials, caller, link) =>
+        {
+            if (change == "credential") { credentials.Revoke(caller.Session, "test"); } else { link.Account = "456"; }
+        });
+        var receipt = await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
+        Assert.Equal((LaunchOutcome.Refused, "policy", 0), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
     }
 
     [Fact]
