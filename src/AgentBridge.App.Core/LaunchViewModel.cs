@@ -721,7 +721,7 @@ public sealed partial class LaunchViewModel : Observable
                 var noAgent = o.Agents.Count == 0;
                 var noWorkspace = resumed is null && o.Workspaces.Count == 0;
                 NoteWarns = noAgent || noWorkspace;
-                ShowApproveFolder = noWorkspace && ApprovesHere;
+                ShowApproveFolder = noWorkspace && ApprovesHere && !InspectOnly;
                 Note = noAgent ? $"No agent is installed on {Name}: install Copilot, Claude or Codex there."
                     : noWorkspace ? ApprovesHere ? $"No approved folders on {Name}." : $"No approved folders on {Name}. {char.ToUpperInvariant(WorkspaceApprovalHint[0])}{WorkspaceApprovalHint[1..]}."
                     : brought is { } b ? $"This copies the session's whole conversation, with its checkpoints and files, from {b.From.MachineName} to {Name}, where it opens as a new session in the workspace picked. It stays on {b.From.MachineName} as it was."

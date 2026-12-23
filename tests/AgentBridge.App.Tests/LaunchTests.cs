@@ -1164,6 +1164,25 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.True(launch.ShowMachines);
         Assert.False(launch.CanLaunch);
     }
+
+    [Fact]
+    public async Task Approve_a_folder_is_not_offered_once_the_machine_cannot_launch()
+    {
+        var asked = 0;
+        launch.ApproveFolderRequested += () => asked++;
+        options = options with { Workspaces = [], Resumable = [] };
+        await launch.RefreshAsync();
+        Assert.True(launch.ShowApproveFolder);
+
+        host.Capabilities.Remove(LaunchProtocol.Capability);
+        await host.StopAsync();
+        host.Start();
+        await Wait.UntilAsync(() => launch.Machines is [{ Why: "Can't take launches" }], "the reason");
+
+        Assert.False(launch.ShowApproveFolder);
+        launch.ApproveFolder();
+        Assert.Equal(0, asked);
+    }
 }
 
 // Launching on another machine of the account: its own choices, and the launch goes to it.
