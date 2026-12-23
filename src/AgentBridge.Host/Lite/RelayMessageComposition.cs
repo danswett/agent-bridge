@@ -88,9 +88,9 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
             using var timer = new PeriodicTimer(every, parts.Time);
             while (await timer.WaitForNextTickAsync(stopping.Token))
             {
-                // A filesystem error fails only this pass; the next tick tries again.
+                // Any error fails only this pass; the next tick tries again. Only stopping ends the loop.
                 try { await ReportOutcomesAsync(stopping.Token); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { parts.Log($"relay messages: outcome pass failed ({e.GetType().Name})"); }
+                catch (Exception e) when (e is not OperationCanceledException || !stopping.IsCancellationRequested) { parts.Log($"relay messages: outcome pass failed ({e.GetType().Name})"); }
             }
         }
         catch (OperationCanceledException) { }

@@ -350,7 +350,10 @@ public sealed class RelayMessageCompositionTests : IDisposable
         await Until(() => Directory.Exists(owed) && Directory.EnumerateFiles(owed, "*.json").Any());
         Assert.Equal(0, await composed.ReportOutcomesAsync(CancellationToken.None));
         lane = new(DeliveryOfferState.Delivered);
-        Assert.Equal(1, await composed.ReportOutcomesAsync(CancellationToken.None));
+        // The ack's answer is raised on another thread; a pass that lands while its waiter is pending skips the record, so retry.
+        var sent = 0;
+        for (var i = 0; i < 100 && sent == 0; i++) { sent = await composed.ReportOutcomesAsync(CancellationToken.None); if (sent == 0) { await Task.Delay(10); } }
+        Assert.Equal(1, sent);
         var report = socket.Sent.Single(f => f.GetProperty("t").GetString() == "message-outcome");
         Assert.Equal((request, Self, TargetSession, "delivered"), (report.GetProperty("request").GetGuid(), report.GetProperty("host").GetString(),
             report.GetProperty("session").GetString(), report.GetProperty("outcome").GetString()));
@@ -383,6 +386,26 @@ public sealed class RelayMessageCompositionTests : IDisposable
         var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
         await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true },
             Parts() with { Status = (_, _, _) => Interlocked.Increment(ref calls) == 1 ? throw new IOException("journal busy") : new(DeliveryOfferState.Delivered), Time = clock })!;
+        var socket = new Socket(Self);
+        await composed.AttachAsync(socket, CancellationToken.None);
+        socket.Raise(Frame(Guid.NewGuid()));
+        var owed = Path.Combine(folder, "relay-message-outcomes");
+        await Until(() => Directory.Exists(owed) && Directory.EnumerateFiles(owed, "*.json").Any());
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await Until(() => Volatile.Read(ref calls) >= 1);
+        for (var i = 0; i < 200 && !socket.Types().Contains("message-outcome"); i++) { clock.Advance(TimeSpan.FromSeconds(5)); await Task.Delay(25); }
+        Assert.Contains("message-outcome", socket.Types());
+    }
+
+    // S9b: any other error in a pass (here a throwing status callback) also fails only that pass; the loop keeps reporting.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task A_pass_that_throws_any_error_does_not_stop_the_next()
+    {
+        Directory.CreateDirectory(folder);
+        var calls = 0;
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true },
+            Parts() with { Status = (_, _, _) => Interlocked.Increment(ref calls) == 1 ? throw new InvalidOperationException("status broke") : new(DeliveryOfferState.Delivered), Time = clock })!;
         var socket = new Socket(Self);
         await composed.AttachAsync(socket, CancellationToken.None);
         socket.Raise(Frame(Guid.NewGuid()));
