@@ -49,8 +49,6 @@ public static class KeeperCommand
         var endpoint = LocalEndpoint.For(Path.Combine(root, profile));
         object Registration() => new { request = launch.RequestId.ToString("D"), nonce = launch.Nonce.ToString("D"), version = KeeperRegisterOp.Version };
         object Naming(string session) => new { request = launch.RequestId.ToString("D"), session };
-        object Turn(KeeperTurn? t) => new { request = launch.RequestId.ToString("D"), turn = t?.Turn,
-            since = t?.Since.ToString("O", CultureInfo.InvariantCulture), held = t?.Held ?? 0, urgent = t?.Urgent ?? 0, epoch = t?.Epoch?.ToString("D") };
         // One link to the host, reconnected after a host restart (KeeperLink): registered again, its session named again.
         var link = new KeeperLink(async c =>
             {
@@ -122,10 +120,11 @@ public static class KeeperCommand
                         // the count is the session's whole backlog, not only the one prompt ACP holds while the drain's pass waits on it.
                         _ = KeeperWatch.RunAsync(() => Behind(watched.Running, Backlog), () => DateTimeOffset.UtcNow, error.WriteLine,
                             KeeperWatch.Every, KeeperWatch.After, linked.Token, () => Backlog() is { Oldest: { } o, Since: { } s } ? (o, s) : null);
-                        // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1).
+                        // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1), with the oldest op
+                        // waiting and since when (#8600).
                         _ = KeeperTurnReport.RunAsync(() => Behind(watched.TurnReport, Backlog),
                             () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
-                            async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, Turn(t), ct: c), "reported"),
+                            async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t), ct: c), "reported"),
                             () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
                     }
                     var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, sessionId, runtime.Exited,
@@ -225,8 +224,8 @@ public static class KeeperCommand
         catch (Exception e) when (e is not OutOfMemoryException) { return null; }
     }
 
-    internal static KeeperTurn? Behind(KeeperTurn? turn, Func<Backlog?> backlog) =>
-        turn is { Held: > 0 } t && backlog() is { } b ? t with { Held = Math.Max(t.Held, b.Count), Urgent = Math.Max(t.Urgent, b.Urgent) } : turn;
+    // One merge: the report uses KeeperTurnReport.Merge, the code KeeperDrainTests covers (Copilot on #8683).
+    internal static KeeperTurn? Behind(KeeperTurn? turn, Func<Backlog?> backlog) => KeeperTurnReport.Merge(turn, backlog);
 
     internal static (string Turn, DateTimeOffset Since, int Held)? Behind((string Turn, DateTimeOffset Since, int Held)? running, Func<Backlog?> backlog) =>
         running is { Held: > 0 } r && backlog() is { } b ? r with { Held = Math.Max(r.Held, b.Count) } : running;
