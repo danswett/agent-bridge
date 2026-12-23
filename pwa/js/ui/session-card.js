@@ -417,8 +417,8 @@ export function watchMoves({ holder, controls, also = [], skip = () => false, mo
     },
     // Where they are now, as the place to measure moves from (a new set of answers drawn).
     settle() { was = null; read(false); },
-    // The app scrolled el by `by` to keep what a reader sees in place where the browser doesn't
-    // (WebKit): not a scroll to take off, as anchoring isn't. Whatever moved anyway (something
+    // The app scrolled el by `by` where the browser doesn't anchor (WebKit), to keep what a reader
+    // sees in place or to pin the latest: not a scroll to take off, as anchoring isn't. Whatever moved anyway (something
     // that changed between the top of the view and the answers) is read now. Says whether it moved.
     kept(el, by) {
       let i = 0;
@@ -1811,7 +1811,12 @@ export class SessionCard {
     // a pressed mouse or one resting on the view (ui.md §5.3): the view stays put.
     const held = this.#placed && (this.#touches || this.#pressing || this.#hovering);
     if (this.#sticking() && drawn && sc.getClientRects().length && !held) {
-      this.#follow.after(!this.#placed || !browserAnchors(sc.ownerDocument));
+      // WebKit re-pins a placed view to the bottom; answers that slide with it are the app's move,
+      // not the reader's scroll, so they take no click for a moment (#9554).
+      const repin = this.#placed && !browserAnchors(sc.ownerDocument);
+      const before = sc.scrollTop;
+      this.#follow.after(!this.#placed || repin);
+      if (repin && sc.scrollTop !== before) { this.#moves?.kept(sc, sc.scrollTop - before); }
       if (full.phase !== 'loading' || full.turns.length) { this.#placed = true; }
     }
     // Replacement can move the question after the history anchor aimed its smooth scroll.

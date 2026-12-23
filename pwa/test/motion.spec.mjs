@@ -1188,6 +1188,29 @@ test('the same question drawn again, longer, as the person types in it still tak
   }
 });
 
+test('webkit: something below an unchanged question grows and a redraw pins the view to the bottom: the question takes no click (#9554)', async ({ page, browserName }) => {
+  test.skip(browserName !== 'webkit', 'Only WebKit re-pins a placed view on redraw (session-card.js #drawTurns).');
+  await openDemo(page, { height: 700 });
+  await askCodex(page, notes('q-below-grows'));
+  const v = await open(page, CODEX);
+  await expect(v.locator('.question-slot .question[data-arriving]')).toHaveCount(0);
+  const after = await page.evaluate(async () => {
+    const view = document.querySelector('.session-view[data-id="019a1b2c-codex-example"]');
+    const send = view.querySelector('.question-slot button.send');
+    const top = send.getBoundingClientRect().top;
+    // Below the question, in the same task as a redraw that leaves the question as it was.
+    const grown = document.createElement('div');
+    grown.style.height = '200px';
+    view.querySelector('.question-slot').after(grown);
+    const d = window.agentBridgeDemo;
+    const s = d.host.get('019a1b2c-codex-example');
+    d.upsert({ ...s, updatedAt: new Date(Date.now() + 70_000).toISOString() });
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return { moved: Math.abs(send.getBoundingClientRect().top - top) > 1, armed: view.querySelector('.question-slot .question').hasAttribute('data-arriving') };
+  });
+  expect(after).toEqual({ moved: true, armed: true });
+});
+
 test('a receipt above a question whose words grow as the person types below it still holds the question\'s click', async ({ page }) => {
   // A machine from before progress: the receipt's next words are its outcome (stale, as the
   // question has changed since), which take more lines than "Sending…". With progress the next
