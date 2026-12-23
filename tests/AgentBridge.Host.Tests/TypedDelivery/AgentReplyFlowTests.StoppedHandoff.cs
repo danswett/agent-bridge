@@ -244,19 +244,21 @@ public sealed partial class AgentReplyFlowTests
         await source.RefreshAsync();
         console.Rows = CodexIdle();
         var live = source.ProcessOf(CodexId)!;
-        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Fixture.T0);
         var dir = Path.Combine(Path.GetTempPath(), "marks-" + Guid.NewGuid().ToString("N")[..8]);
         try
         {
             var store = new AgentBridge.Host.FragmentMarkStore(dir, _ => { });
             store.Save(new FragmentMark(CodexId, live.Id, live.StartedAt!.Value));
             store.Save(new FragmentMark("c0de0000-0000-4000-8000-0000000000ff", 402, Fixture.T0.AddHours(-2)));
-            clock.Advance(TimeSpan.FromDays(8));
+            // #9132 review: the store keeps no save time, so the files themselves are made a week and a day old.
+            foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)) { File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-8)); }
             console.Rows = CodexIdle("journal envelope q1 left");
             var restarted = Replier();
             restarted.UseMarks(new AgentBridge.Host.FragmentMarkStore(dir, _ => { }));
             var next = await restarted.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
             Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+            // The mark's own refusal, not Codex's ordinary one for a box that holds words.
+            Assert.Contains("could not take back out", next.Reason);
             Assert.Equal([CodexId], new AgentBridge.Host.FragmentMarkStore(dir, _ => { }).All().Select(m => m.Session));
         }
         finally { try { Directory.Delete(dir, true); } catch (IOException) { } }
@@ -286,6 +288,29 @@ public sealed partial class AgentReplyFlowTests
         var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
         Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
         Assert.Single(console.Plans);
+    }
+
+    // Copilot review (#9132): on Windows a live node or bun whose command line could not be read is listed only as unidentified while
+    // the listing still counts as complete; its process is not taken for gone, so its mark survives the read back.
+    [Fact]
+    public async Task A_marks_process_listed_only_as_unidentified_is_not_taken_for_gone()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        var live = source.ProcessOf(CodexId)!;
+        var marks = new MemoryMarks();
+        marks.Save(new FragmentMark(CodexId, live.Id, live.StartedAt!.Value));
+        f.Processes.Unidentify(AgentKind.Codex, live.Id);
+
+        Replier(processes: new WindowsListing(f.Processes)).UseMarks(marks);
+
+        Assert.Single(marks.Kept.Values);
+    }
+
+    sealed class WindowsListing(AgentBridge.Host.Core.Processes.IProcessInspector inner) : AgentBridge.Host.Core.Processes.IProcessInspector
+    {
+        public IReadOnlyList<AgentBridge.Host.Core.Processes.AgentProcess> GetAgentProcesses(AgentKind agent) => inner.GetAgentProcesses(agent);
+        public AgentBridge.Host.Core.Processes.AgentProcessObservation Observe(AgentKind agent) => inner.Observe(agent) with { Known = true };
     }
 
     sealed class MemoryMarks : IFragmentMarks

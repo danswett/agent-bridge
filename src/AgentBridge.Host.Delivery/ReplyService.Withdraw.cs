@@ -106,7 +106,8 @@ public sealed partial class ReplyService
         try
         {
             var observed = processes.Observe(agent);
-            return observed.Known && !observed.Processes.Any(p => p.Id == recPid && (recStart is not { } r || p.StartedAt is not { } s || s.UtcTicks == r.UtcTicks));
+            // #9132 review: a live runtime whose command line could not be read is listed only as unidentified.
+            return observed.Known && !observed.Processes.Concat(observed.Unidentified).Any(p => p.Id == recPid && (recStart is not { } r || p.StartedAt is not { } s || s.UtcTicks == r.UtcTicks));
         }
         catch (Exception e) { log($"stopped-handoff marks: could not list {agent} processes: {e.GetType().Name}"); return false; }
     }

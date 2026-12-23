@@ -58,7 +58,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         f.Dispose();
     }
 
-    ReplyService Replier(DeliveryGate? gate = null, ISessionSource? over = null) => new(over ?? source, f.Processes, probe, new NoGuard(), console, new ReplyOptions
+    ReplyService Replier(DeliveryGate? gate = null, ISessionSource? over = null, AgentBridge.Host.Core.Processes.IProcessInspector? processes = null) => new(over ?? source, processes ?? f.Processes, probe, new NoGuard(), console, new ReplyOptions
     {
         CopilotHome = f.CopilotHome,
         PlatformSupported = true,
