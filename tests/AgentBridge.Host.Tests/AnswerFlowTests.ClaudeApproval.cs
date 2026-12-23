@@ -16,7 +16,9 @@ public abstract partial class AnswerFlowTests
         {
             var approvals = new ClaudeApprovalQuestions(new ClaudeApprovalBroker());
             var service = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), answers: Answerer()) { ReadOnly = () => probe.Reason, ClaudeApprovals = approvals };
-            host.Hub.Handler = service.HandleAsync;
+            // Through RemoteAuthorization (pins off) as on a host, so the phone is a person by the relay's listing of its kind.
+            using var authorization = new RemoteAuthorization(false, new TrustedPeerStore(Path.Combine(f.Root, "trust"), host.Key.Public, () => host.Relay.AccountId));
+            host.Hub.Handler = authorization.Handler(service);
             var wait = approvals.Register(Id, "r-1", "Bash: git push", [])!;
             var question = approvals.For(Id)!.Id;
 
@@ -28,6 +30,36 @@ public abstract partial class AnswerFlowTests
             var ch = await OpenAsync();
             Assert.Equal("delivered", (await AnswerAsync(ch, new { decision = "approve" }, question: question)).Outcome);
             Assert.Equal("allow", await wait.WaitAsync(Patience));
+            Assert.Empty(injector.Plans);
+        }
+
+        // #9634 review: the intercept settled a held prompt without the answer service's gates. Each one refuses it, and it keeps waiting.
+        [Fact]
+        public async Task A_held_Claude_approval_is_refused_while_agent_ha_bridge_is_running_and_keeps_waiting()
+        {
+            probe.Reason = "agent-ha-bridge is running for this user";
+            await RefusedWhileGated(Answerer(), probe.Reason);
+        }
+
+        [Fact]
+        public async Task A_held_Claude_approval_is_refused_on_a_read_only_host_and_keeps_waiting()
+        {
+            const string ReadOnly = "this machine is read-only (delivery.readOnly)";
+            await RefusedWhileGated(new AnswerService(source, f.Processes, new ReadOnlyGate(probe, ReadOnly), new NoGuard(), injector, new AnswerOptions { CopilotHome = f.CopilotHome }), ReadOnly);
+        }
+
+        async Task RefusedWhileGated(AnswerService answerer, string why)
+        {
+            var approvals = new ClaudeApprovalQuestions(new ClaudeApprovalBroker());
+            var service = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), answers: answerer) { ClaudeApprovals = approvals };
+            host.Hub.Handler = service.HandleAsync;
+            var wait = approvals.Register(Id, "r-1", "Bash: git push", [])!;
+            var question = approvals.For(Id)!.Id;
+
+            var ch = await OpenAsync();
+            Assert.Equal(("refused", why), await AnswerAsync(ch, new { decision = "approve" }, question: question));
+            Assert.False(wait.IsCompleted);
+            Assert.Equal(question, approvals.For(Id)?.Id);
             Assert.Empty(injector.Plans);
         }
 

@@ -22,6 +22,10 @@ public interface ISessionAnswerer
     // denied from other devices here (permissions.remoteApproval on).
     bool ApprovesPermissions => false;
 
+    // Why nothing may be answered for another device now, or null. AnswerAsync refuses with it first;
+    // a prompt the host settles without typing (a held Claude approval) is refused with it too.
+    string? Blocked() => null;
+
     // watch: hears the delivery's stages as it goes (DeliveryWatch), for a caller that reports them.
     // confirmed: the confirmation an answer carried, as the host's relay path checks it (#803); only
     // there is one made, so Approve on an approval the host escaped anything in goes from nowhere else.
@@ -210,6 +214,10 @@ public sealed class AnswerService : ISessionAnswerer
     internal Task Swept { get; private set; }
 
     public bool Available => options.PlatformSupported && probe.Recent() is null;
+
+    public string? Blocked() => options.PlatformSupported ? probe.Active() : Unsupported;
+
+    const string Unsupported = "answering is not supported on this platform yet; answer at the machine";
 
     public bool ApprovesPermissions => Available && options.CopilotRemoteApproval;
 
@@ -626,8 +634,7 @@ public sealed class AnswerService : ISessionAnswerer
     {
         try
         {
-            if (!options.PlatformSupported) { return Refused("answering is not supported on this platform yet; answer at the machine"); }
-            if (probe.Active() is { } active) { return Refused(active); }
+            if (Blocked() is { } blocked) { return Refused(blocked); }
             var session = source.GetForDelivery(request.Id);
             trace.Observe(session, request.Question);
             if (session is null) { return Stale("the session has ended"); }
@@ -2162,6 +2169,8 @@ public sealed class UnsupportedPlatformAnswerer : ISessionAnswerer
 {
     public bool Available => false;
 
+    public string? Blocked() => "answering is not supported on this platform yet; answer at the machine";
+
     public Task<AnswerResult> AnswerAsync(AnswerRequest request, CancellationToken cancellationToken = default, DeliveryWatch? watch = null, IEscapedConfirmation? confirmed = null, string? sender = null) =>
-        Task.FromResult(new AnswerResult(AnswerOutcome.Refused, "answering is not supported on this platform yet; answer at the machine"));
+        Task.FromResult(new AnswerResult(AnswerOutcome.Refused, Blocked()));
 }
