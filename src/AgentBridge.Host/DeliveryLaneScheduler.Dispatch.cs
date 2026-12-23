@@ -577,6 +577,7 @@ internal sealed partial class DeliveryLaneScheduler
             // box. The journal keeps each reserved id unconfirmed (a handoff never returns to enqueued) and each member is offered
             // again under a fresh id, as a cleared park is, a bounded number of times in a row.
             List<(Authority Authority, DeliveryHeader Header, string Body, bool Durable)> redeliver = [];
+            List<string> outcomes = [];
             var generation = 0;
             lock (sync)
             {
@@ -592,7 +593,9 @@ internal sealed partial class DeliveryLaneScheduler
                     var state = result.Outcome == AnswerOutcome.Delivered && result.Stage != ReplyStage.Queued && !journal.Uncertain ? DeliveryState.Delivered : DeliveryState.Unconfirmed;
                     var reason = again ? result.Reason is { Length: > 0 } nothing ? $"{NothingTyped}; {nothing}" : NothingTyped
                         : !typedUnconfirmed ? result.Reason : result.Reason is { Length: > 0 } why ? $"{TypedUnconfirmed}; {why}" : TypedUnconfirmed;
-                    if (journal.Write(session, member.Header, member.Item.Body, state, reason: reason) != DeliveryState.Delivered)
+                    var written = journal.Write(session, member.Header, member.Item.Body, state, reason: reason);
+                    outcomes.Add(Outcome(session, member.Header, written, reason));
+                    if (written != DeliveryState.Delivered)
                     {
                         unconfirmed.Add(member.Header);
                         if (again && fences.TryGetValue((session, member.Header.Id), out var fence))
@@ -602,6 +605,7 @@ internal sealed partial class DeliveryLaneScheduler
                 }
                 if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); redeliver.Clear(); }
             }
+            foreach (var line in outcomes) { Log?.Invoke(line); }
             if (unconfirmed.Count == 0) { return LaneResult.HandedOff; }
             if (redeliver.Count > 0)
             {
@@ -660,6 +664,11 @@ internal sealed partial class DeliveryLaneScheduler
         void Unconfirmed(DeliveryHeader header) =>
             notice(new(session, header, $"Target {session}: handoff unconfirmed; no retry.", DeliveryNoticeCause.Unconfirmed));
     }
+
+    // #6258: the Offer's "accepted" line is not delivery; each typed request gets one line naming its journal outcome.
+    static string Outcome(string session, DeliveryHeader header, DeliveryState? state, string? reason) =>
+        $"lane deliver: to {session} request {header.Id}: {(state ?? DeliveryState.Unconfirmed).ToString().ToLowerInvariant()}"
+        + (state != DeliveryState.Delivered && reason is { Length: > 0 } ? $" ({reason})" : "");
 
     // #5875: a head that alone exceeds the visible composer was retried every 2 s and held the lane forever.
     // Nothing was typed, so it is refused once, terminally, with a named code; later items drain.
