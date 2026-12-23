@@ -3,7 +3,7 @@ using System.Text.RegularExpressions;
 
 namespace AgentBridge.Quality;
 
-// The landing train's landing (docs/design/landing-train.md, section 4 steps 4 and 5; slice T5). It squash-merges a
+// The landing train's landing (docs/design/landing-train.md, section 4 steps 4 and 5; slice T5b). It squash-merges a
 // candidate's members in order, and only what the pull request ring tested: before the first merge everything
 // merge-step requires of one merge holds for every member, and after each merge main must be exactly the commit that
 // merge made, with the tree the candidate has at that step. The fence is a read then a write (section 4): it finds a
