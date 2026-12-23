@@ -741,7 +741,9 @@ See [the audit log](../host-config.md#the-agent-audit-log).
 
 ### `agent.receipt` (AP5-lite)
 
-Pipe foundation A is merged; sender B is **NOT YET BUILT**, so normal hosts refuse this op as unavailable.
+Pipe foundation A and sender B (#8954) are built. Lookup failure codes are `lookup:off`, `lookup:timeout`,
+`lookup:unsupported` (the target is not known to answer a probe; nothing sent), `lookup:refused` (it refused the probe),
+`lookup:bad-answer`, `lookup:mismatch` (another text's hash), `lookup:channel` and `lookup:unavailable`.
 The lookup/result contract below specifies the separate sender slice, not rollout clearance.
 
 Windows only, pipe only, after `agent.hello` with a live session credential;
@@ -857,7 +859,7 @@ No credential is asked for: the keeper's identity is the pipe client's process i
 anything in the request or its executable's path (a keeper usually runs from the runtime copy outside the installation, [host-launch.md](../host-launch.md)). The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
 from the process the launch row already holds. `version` is the keeper protocol version; any other than the host's is refused
 `version` (Engineering's L5 condition 3: refused, never half-served). The reply is
-`{ "result": "registered", "account", "store", "copilot", "codex"? }` (the account id, the store root and the Copilot executable the keeper runs; `codex`, the Codex executable, only on a host that serves Codex keepers (X4), and a keeper launched to run Codex on a host that named none starts nothing; nothing
+`{ "result": "registered", "account", "store", "copilot", "codex"? }` (the account id, the store root and `copilot`, the full path of the host's Copilot executable; `codex`, the full path of its Codex executable, only on a host that serves Codex keepers (X4). The keeper runs the one its launch's `--agent` chose, and a keeper launched to run Codex on a host that named none starts nothing; nothing
 secret, the launch's account is put in the keeper's environment at spawn) or `{ "result": "refused", "reason", "message" }`.
 The switch `agents.headless.copilot` admits new launches only: an admitted keeper registers, and replays its ack, while it is off.
 Reasons: `version` (also for a keeper that sends no `version`), `headless-off` (the headless launch path is not composed on this host and `agents.headless.copilot` is off; the message
@@ -1283,11 +1285,14 @@ that cannot be looked at, or whose verb is missing or not plain lowercase (for e
 The stable MCP shim (#7455, `src/AgentBridge.McpShim`, `agent-bridge-mcp --pointer <file> --install <folder>`)
 is what Copilot, Claude and Codex run, from a copy outside the installation, since Update.exe ends every
 process inside it: `<profile>\runtime\mcp`, private to the user (a protected DACL granting only them), holds
-`<sha256>\agent-bridge-mcp.exe`, replaced only when it no longer matches its name or is not private to the user
-(a copy that cannot be replaced is never registered; the host then registers itself), and `host.json`, the pointer: the serving host's path and
+`current\agent-bridge-mcp.exe`, the one path every registration names (#8935), so no update can leave a registration
+naming a copy that is gone. A host start whose shim differs puts its copy there with one rename; while a CLI runs the
+copy the rename fails and the older shim, which still starts the host its pointer names, stays until a later start.
+A copy that is a link or that someone else may write is replaced, and one that cannot be is never registered (the host
+then registers itself). The folder also holds `host.json`, the pointer: the serving host's path and
 the SHA-256 of `agent-bridge-host.exe` and `agent-bridge-host.dll`. Each host start rewrites the pointer when the
-folder exists, and deletes older copies no ownership record names and no CLI still runs; it deletes none when a
-record cannot be read. The startup refresh
+folder exists, and deletes the `<sha256>` folders hosts before #8935 registered once no registration names them and no
+CLI still runs them; it deletes none when a record or config cannot be read. The startup refresh
 moves an owned Copilot entry to the shim; Claude and Codex entries move at their next setup, which also adopts an
 unowned entry that runs the host directly, as before. The shim relays
 stdio to `agent-bridge-host mcp`, started only from the host its pointer names inside `--install`, with every
@@ -1314,3 +1319,9 @@ apply to a profile with no account, or one signed in before its relay was saved,
 `agent-bridge-host sign-in`. A refused token or proof (4001,
 4002) leaves the host refused, waiting for a sign-in, and trying the relay again after 2, 4,
 8 and 16 minutes, then every 30. `serve --local-only` never uses the relay.
+
+There is one relay. A release host (built with `-p:AgentBridgeRelease=true`) signs in to and
+connects to `https://relay.slipgates.com` only: a different relay in relay.txt, `--relay`,
+`AGENT_BRIDGE_RELAY` or a pipe sign-in is not used, and `serve` logs one line saying so. A token
+issued elsewhere is then refused there, and the person signs in again. Development and CI builds
+keep the override.
