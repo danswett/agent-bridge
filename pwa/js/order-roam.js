@@ -158,12 +158,15 @@ export async function orderSealer({ key, account, deviceId, floors, now = Date.n
 export async function startOrderRoam({ records, identity, account, kept, floors, order, clock }) {
   // A start called while a stop is still forgetting the key waits for it, so the stop never
   // deletes, or the start keep, what the other one meant.
+  // A stop called while it waits is a later off than this on, so it wins (#9559 review).
+  const called = generation(account);
   for (let p; (p = stopping.get(account));) { await p; }
   // A stop that overtook this start wins: its relay and kept-key steps are refused from then on,
   // so it neither comes up nor keeps anything, and it never deletes what a later start kept.
   // A first create's manifest write may commit once sent, so that create keeps its key and writes its
   // own wrap whatever a stop does, and the stop waits for it before forgetting the key.
   const began = generation(account), token = crypto.randomUUID();
+  if (began !== called) { return { state: 'unavailable', reason: 'stopped', sync: null }; }
   let mark, bootstrap = null, booted = () => {}, committed = false, uncertain = false, lost = false;
   const overtaken = async () => generation(account) !== began || await marked(floors) !== mark;
   // A create whose manifest write lost stays open until the keyring's reread settles its unused
@@ -262,15 +265,18 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
   }
   if (got.state !== 'ready') { return { state: got.state, reason: got.reason ?? null, sync: null }; }
   const sealer = await orderSealer({ key: got.key, account, deviceId: identity.deviceId, floors, fence: began, mark });
-  // The generation is read again once the mark read returns: a stop in this window may have finished during it.
-  if (await overtaken() || generation(account) !== began) { return stopped; }
   // The record is published under the floor lock after one more look at the stored stop mark, so
   // a stop in any window either lands first and refuses it or waits until the put has finished.
   const publish = {
     get: raw.get,
     put: (...args) => exclusive(floors, account, async () => { if (await overtaken()) { refuseStopped(); } return raw.put(...args); }),
   };
-  return { state: 'ready', reason: null, sync: createOrderSync({ transport: orderTransport(publish), sealer, order, clock }) };
+  // The last stop-mark look and the handoff run under the floor lock, so a stop in any window either lands
+  // first and refuses it or forgets the key only after it, fencing the engine (#9559 review). The generation
+  // is read again once the mark read returns: a stop in this window may have finished during it.
+  const sync = await exclusive(floors, account, async () => (await overtaken() || generation(account) !== began ? null
+    : createOrderSync({ transport: orderTransport(publish), sealer, order, clock }))).catch(() => null);
+  return sync ? { state: 'ready', reason: null, sync } : stopped;
 }
 
 // Turning roaming off forgets this device's key and floors but its counter reservation, so off and
