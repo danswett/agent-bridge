@@ -680,12 +680,31 @@ public sealed class McpServerTests
     [Theory]
     [InlineData("refused: unknownRequest: no retained send", "unknown", "unknownRequest", 2)]
     [InlineData("refused: auditUnwritable: audit failed", "error", "auditUnwritable", 3)]
-    [InlineData("The host did not answer agent.receipt in time.", "error", "unavailable", 3)]
+    [InlineData("agent.receipt isn't available on this host", "error", "unavailable", 3)]
     public async Task Read_send_receipt_reports_a_host_refusal_as_cli_send_status_does(string message, string shown, string code, int exit)
     {
         var conn = new Conn("agent:m/s", "sessions.read") { Answer = _ => throw new McpToolException(message, McpFailure.Refused) };
         var answer = (await RunAsync(With(conn), Call(2, "read_send_receipt", $$"""{"request":"{{Sent}}"}""")))[0]["result"]!["structuredContent"]!;
         Assert.Equal((shown, code, exit), ((string?)answer["outcome"], (string?)answer["code"], (int?)answer["exit_code"]));
+    }
+
+    // A timeout or closed pipe reaches MCP as McpHost.Guard's Unavailable failure and the CLI as the raw transport exception;
+    // both doors answer the same machine-readable hostUnavailable.
+    [Theory]
+    [InlineData("timeout")]
+    [InlineData("closed")]
+    public async Task Read_send_receipt_reports_a_transport_failure_as_cli_send_status_does(string how)
+    {
+        var conn = new Conn("agent:m/s", "sessions.read") { Answer = _ => throw new McpToolException(how, McpFailure.Unavailable) };
+        var answer = (await RunAsync(With(conn), Call(2, "read_send_receipt", $$"""{"request":"{{Sent}}"}""")))[0]["result"]!["structuredContent"]!;
+
+        var output = new StringWriter();
+        var cli = await SendStatusCommands.RunAsync(["send", "status", "--request", Sent], "", output, TextWriter.Null, "token", (op, _) =>
+            op != "agent.receipt" ? Task.FromResult(JsonSerializer.SerializeToElement(new { }))
+            : how == "timeout" ? throw new TimeoutException() : throw new IOException("pipe closed"));
+        var printed = JsonNode.Parse(output.ToString())!;
+        Assert.Equal((3, "error", "hostUnavailable"), (cli, (string?)printed["outcome"], (string?)printed["code"]));
+        Assert.Equal((cli, (string?)printed["outcome"], (string?)printed["code"]), ((int?)answer["exit_code"], (string?)answer["outcome"], (string?)answer["code"]));
     }
 
     [Theory]
