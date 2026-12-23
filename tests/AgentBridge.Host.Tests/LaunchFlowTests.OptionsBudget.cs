@@ -20,7 +20,7 @@ public sealed partial class LaunchFlowTests
         public readonly ManualResetEventSlim Release = new();
         public readonly System.Collections.Concurrent.ConcurrentQueue<string?> Checked = new();
         public readonly TaskCompletionSource<string> Logged = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public readonly SemaphoreSlim HeadlessAsked = new(0);
+        public readonly System.Threading.Channels.Channel<bool> Chosen = System.Threading.Channels.Channel.CreateUnbounded<bool>();
     }
 
     // newest first: App (checked), API (the stuck one when hold), App (older).
@@ -45,7 +45,8 @@ public sealed partial class LaunchFlowTests
             PassEnded = () => held.Ended.TrySetResult(),
             InputOwnership = ownership?.Invoke(held),
             Headless = headless?.Invoke(held),
-            HeadlessOn = headless is null ? null : () => { held.HeadlessAsked.Release(); return true; },
+            HeadlessOn = headless is null ? null : () => true,
+            AdmissionChosen = reused => held.Chosen.Writer.TryWrite(reused),
             BeforeFolderCheck = (folder, _) =>
             {
                 held.Checked.Enqueue(folder);
@@ -120,6 +121,31 @@ public sealed partial class LaunchFlowTests
 
         Assert.Null(problem);
         Assert.Equal(Free, entry!.Id);
+    }
+
+    // #9595 review: unbudgeted, a transfer's pass still ends once the newest 200 approved hold enough to offer, so an older
+    // folder's stuck check behind them cannot hold it.
+    [Fact]
+    public async Task A_transfer_stops_its_pass_at_the_newest_200_approved_before_an_older_stuck_folder()
+    {
+        var (service, _, held) = await BudgetedAsync(hold: true, resumeCount: 1);
+        try
+        {
+            // Another agent's older session, in the folder whose check never returns, behind Newest and 199 more approved.
+            const string Claude = "55555555-5555-4555-8555-555555555555";
+            locator.Installed["claude"] = @"C:\fake\claude.exe";
+            ClaudeResumable(Claude, api, "Claude");
+            File.SetLastWriteTimeUtc(Path.Combine(f.ClaudeHome, "projects", "-" + Path.GetFileName(api), Claude + ".jsonl"), DateTime.UtcNow.AddDays(-1));
+            for (var i = 0; i < 199; i++) { Resumable($"44444444-4444-4444-8444-{i:D12}", app, $"Recent {i}", DateTimeOffset.UtcNow.AddMinutes(-10).AddSeconds(-i)); }
+            const string Target = "44444444-4444-4444-8444-000000000000";
+
+            var (entry, _, problem) = await service.TransferableAsync(Target).WaitAsync(Patience);
+
+            Assert.Null(problem);
+            Assert.Equal(Target, entry!.Id);
+            Assert.False(held.Reached.Task.IsCompleted);
+        }
+        finally { held.Release.Set(); }
     }
 
     // #8484 review: a live session among the newest 200 approved is never offered, so it does not count toward ending the pass either.
@@ -368,12 +394,13 @@ public sealed partial class LaunchFlowTests
         {
             var first = service.OptionsResolvedAsync();
             await admission!.Asked.Task.WaitAsync(Patience);
+            Assert.False(await held.Chosen.Reader.ReadAsync().AsTask().WaitAsync(Patience));
             time.Advance(TimeSpan.FromSeconds(60));
             await first.WaitAsync(Patience);
 
             var second = service.OptionsResolvedAsync();
-            Assert.True(await held.HeadlessAsked.WaitAsync(Patience));
-            Assert.True(await held.HeadlessAsked.WaitAsync(Patience));
+            // #9596 review: the second refresh has chosen the check still running before its budget is run out.
+            Assert.True(await held.Chosen.Reader.ReadAsync().AsTask().WaitAsync(Patience));
             time.Advance(TimeSpan.FromSeconds(60));
             var resolved = await second.WaitAsync(Patience);
 
