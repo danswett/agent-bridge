@@ -114,6 +114,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // It holds prompts as our own turn does, and its questions bind to it. Never one while ours is writing or running.
     sealed record RuntimeTurn(string Id, DateTimeOffset Since) { public readonly List<Op> Steered = []; }
     RuntimeTurn? runtime;
+    string? pendingPrompt;
     long runs;
     // #8288 row 9 (N9): background work the session still runs. `settling`: the main loop went idle (assistant.idle) but the session has not
     // (session.idle defers while background agents or attached shells are in flight, CLI 1.0.129); `agents`: subagents started and not yet
@@ -547,7 +548,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         // is refused as never sent. One going again after an error answer was marked at its first write.
         if (!turn.Op.Admission.Task.IsCompleted && !turn.Op.Marked && BeforeWrite?.Invoke(turn.Op.Key.Id) == false)
         {
-            lock (gate) { writing = null; ops.Remove(turn.Op.Key.Id); }
+            // A refused prompt is never kept (#9600 review): its turn was begun as it was taken, so it is dropped here.
+            lock (gate) { writing = null; ops.Remove(turn.Op.Key.Id); Transcript?.Abandon(session); }
+            Transcript?.Flush();
             turn.Op.Admission.TrySetResult(new(Outcome.Refused, Reason: "acp:unmarked-before-write", ProvenNoEffect: true));
             _ = Task.Run(PumpAsync);
             return;
@@ -636,7 +639,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             turn.Stall.Cancel();
             orphaned = EndUnderGate(turn.Id);
             // A prompt that goes again is begun anew in the transcript when it does; one that ended (even in an error) is kept.
-            if (stop is not null && sessionId is { } session) { Transcript?.End(session); }
+            if (sessionId is { } session) { if (stop is null) { Transcript?.Abandon(session); } else { Transcript?.End(session); } }
             Emit(stop is null ? "prompt-error" : "turn-end:" + stop, turn, stop is null or "cancelled" or "error" ? null : Processed);
             if (stop is not (null or "error")) { Recovered(); }
         }
@@ -843,6 +846,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             notice = sessionId is null || Text(p, "sessionId") != sessionId ? null : ScheduleOf(sessionId, Text(p, "type"), data);
             // #8303 HIAAC: a schedule made shows the prompt ran, so an error answering it never sends it again (that would make it twice).
             if (notice is { Fired: false } && (current ?? writing) is { } at) { at.Acted = true; }
+            // A runtime turn's prompt comes only as this notification, before its turn_start (inbox-contract §11.1, #9600 review).
+            if (Text(p, "type") == "user.message" && writing is null && current is null && runtime is null) { pendingPrompt = Text(data, "content"); }
         }
         if (notice is not null) { Scheduled?.Invoke(notice); return; }
         lock (gate)
@@ -852,7 +857,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             {
                 case "assistant.turn_start" when runtime is null:
                     runtime = new($"acp-run-{++runs}", Clock());
-                    Transcript?.Begin(TurnKind.Scheduled);
+                    Transcript?.Begin(TurnKind.Scheduled, pendingPrompt);
+                    pendingPrompt = null;
                     Emit("turn-start", null, null, turnId: runtime.Id);
                     ArmSteer();
                     return;
