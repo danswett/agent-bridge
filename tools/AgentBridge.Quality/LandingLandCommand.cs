@@ -115,10 +115,15 @@ static class LandingLandCommand
                 var objections = again.Said.Split('\n').Where(l => l.StartsWith(No, StringComparison.Ordinal)).Select(l => l[No.Length..])
                     .Where(o => !o.StartsWith("merge-rule main's merge-rule-generation checkpoint is missing or unreadable", StringComparison.Ordinal)
                         && !o.StartsWith($"merge-rule success on {head} was judged against generation {generation[..16]}, not main's current ", StringComparison.Ordinal)).ToArray();
+                // With no checkpoint on main arm-check cannot say which generation the member's merge-rule success was judged
+                // against, so that is read here: every merge-rule status on the head must still carry the batch's generation.
+                var tags = (again.Pull?["commits"]?["nodes"]?[0]?["commit"]?["status"]?["contexts"] as JsonArray ?? [])
+                    .Where(c => (string?)c?["context"] == MergeRule.StatusContext).Select(c => MergeRuleCommand.GenerationTag((string?)c?["targetUrl"])).ToArray();
                 var no = again.Oid != head ? $"its head is now {(again.Oid.Length == 0 ? "unread" : again.Oid)}"
                     : again.Armed ? "it is now armed for GitHub's auto-merge"
                     : again.State is not ("CLEAN" or "UNSTABLE" or "UNKNOWN") ? $"GitHub's merge state is now {(again.State.Length == 0 ? "unread" : again.State)}"
                     : objections.Length > 0 ? $"arm-check now says: {objections[0]}"
+                    : tags.Length == 0 || tags.Any(t => t != generation[..16]) ? $"its merge-rule success is no longer the one judged against generation {generation[..16]}"
                     : again.Rc != 0 && !again.Said.Contains(No, StringComparison.Ordinal) ? "arm-check gave no answer"
                     : null;
                 if (no is not null) return Stop($"#{pr}: {no}");

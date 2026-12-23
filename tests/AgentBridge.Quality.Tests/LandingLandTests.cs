@@ -201,6 +201,8 @@ public sealed class LandingLandTests : IDisposable
     [InlineData("armed", "it is now armed for GitHub's auto-merge")]
     [InlineData("BLOCKED", "GitHub's merge state is now BLOCKED")]
     [InlineData("head", "its head is now 9999999999999999999999999999999999999999")]
+    [InlineData("retagged", "its merge-rule success is no longer the one judged against generation 0123456789abcdef")]
+    [InlineData("untagged", "its merge-rule success is no longer the one judged against generation 0123456789abcdef")]
     public void A_later_member_whose_guards_changed_while_an_earlier_one_landed_is_not_merged(string what, string reason)
     {
         var run = Run(later: pr =>
@@ -208,6 +210,8 @@ public sealed class LandingLandTests : IDisposable
             if (what == "draft") pr["isDraft"] = true;
             else if (what == "armed") pr["autoMergeRequest"] = new JsonObject();
             else if (what == "head") pr["headRefOid"] = Hex('9');
+            else if (what is "retagged" or "untagged")
+                pr["commits"]!["nodes"]![0]!["commit"]!["status"]!["contexts"]!.AsArray().First(s => (string?)s!["context"] == "merge-rule")!["targetUrl"] = "https://run/2" + (what == "retagged" ? "?generation=fedcba9876543210" : "");
             else pr["mergeStateStatus"] = what;
         });
 
