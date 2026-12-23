@@ -1030,6 +1030,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, byte> verifying = new();
 
     public Func<LaunchRequest, string, Func<Task<LaunchResult>>, Task<LaunchResult>>? NamedLaunch { get; set; }
+    // #9752: whether NamedLaunch takes a fleet name now, read fresh for each launch.options. Null: not said, as an older host.
+    public Func<bool>? FleetNamesOn { get; set; }
 
     sealed record LaunchOwner(string Principal, string Hash);
 

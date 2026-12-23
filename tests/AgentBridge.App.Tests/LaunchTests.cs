@@ -377,6 +377,25 @@ public sealed class LaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.FleetName == "Copilot bridge 3", "a fresh suggestion past the name just taken");
     }
 
+    // #9752: a machine whose fleet names are off shows no box and says why; nothing is suggested or sent. Older hosts say nothing: on.
+    [Fact]
+    public async Task A_machine_with_fleet_names_off_hides_the_box_says_so_and_sends_none()
+    {
+        Assert.True(TestUi.Read(() => launch.ShowFleetName));
+        Assert.Equal("", TestUi.Read(() => launch.FleetNamesOffText));
+        options = options with { FleetNames = false };
+        await launch.RefreshAsync();
+        Assert.False(TestUi.Read(() => launch.ShowFleetName));
+        Assert.Equal("Fleet names are off on Test PC.", TestUi.Read(() => launch.FleetNamesOffText));
+        ui.Post(() => { launch.Prompt = "go"; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.False(Assert.Single(Sent()).TryGetProperty("fleetName", out _));
+        options = options with { FleetNames = true };
+        await launch.RefreshAsync();
+        Assert.True(TestUi.Read(() => launch.ShowFleetName));
+        Assert.Equal("", TestUi.Read(() => launch.FleetNamesOffText));
+    }
+
     [Fact]
     public async Task An_edited_or_cleared_fleet_name_survives_redraws_and_blank_sends_none()
     {
