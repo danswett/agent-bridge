@@ -229,6 +229,33 @@ public sealed class McpServerTests
         Assert.Contains("takes no effort or context", replies[2].ToJsonString());
     }
 
+    // #8971: end_when_idle and display_role map to the native launch's endWhenIdle and displayRole, as fleet launch --end-when-idle and
+    // --display-role; false is the flag left out. A bad value is refused before any call, as the CLI refuses it (never a lead, never a resume).
+    [Fact]
+    public async Task End_when_idle_and_display_role_reach_the_launch_and_bad_values_are_refused_before_any_call()
+    {
+        var conn = new Conn("agent:m/s", "sessions.read", "sessions.launch");
+        conn.Answer = op => JsonSerializer.SerializeToNode(new FleetLaunchReceipt(Guid.Parse((string)conn.Data.Last()!["request"]!), Guid.Empty, 0,
+            new(LaunchOutcome.Started) { Session = "s9" }, "ask", true, null, null), ProtocolJson.Options);
+        var replies = await RunAsync(With(conn),
+            Call(1, "launch_agent_session", """{"agent":"copilot","workspace":"repos","end_when_idle":true,"display_role":"builder"}"""),
+            Call(2, "launch_agent_session", """{"agent":"copilot","workspace":"repos","end_when_idle":false}"""),
+            Call(3, "launch_agent_session", """{"agent":"copilot","workspace":"repos","end_when_idle":"yes"}"""),
+            Call(4, "launch_agent_session", """{"agent":"copilot","workspace":"repos","display_role":"chief"}"""),
+            Call(5, "launch_agent_session", """{"agent":"copilot","workspace":"repos","end_when_idle":true,"display_role":"lead"}"""),
+            Call(6, "launch_agent_session", """{"agent":"copilot","resume":"old-session","end_when_idle":true}"""),
+            Call(7, "launch_agent_session", """{"agent":"copilot","resume":"old-session","display_role":"helper"}"""));
+        Assert.Equal(["session.launch", "session.launch"], conn.Ops);
+        Assert.Equal((true, "builder"), ((bool?)conn.Data[0]!["endWhenIdle"], (string?)conn.Data[0]!["displayRole"]));
+        Assert.Null(conn.Data[1]!["endWhenIdle"]);
+        Assert.Equal("started", (string?)replies[0]["result"]!["structuredContent"]!["outcome"]);
+        Assert.Contains("end_when_idle must be a boolean", replies[2].ToJsonString());
+        Assert.Contains("display_role must be lead, builder, reviewer or helper", replies[3].ToJsonString());
+        Assert.Contains("end_when_idle is refused for a lead", replies[4].ToJsonString());
+        Assert.Contains("end_when_idle is only for a new session", replies[5].ToJsonString());
+        Assert.Contains("display_role is only for a new session", replies[6].ToJsonString());
+    }
+
     // Chief P0 (Dec 13): find_fleet_session by an exact name reads every fleet.list page, as sessions find --name does; never fleet.find.
     [Theory]
     [InlineData("SG Lead", null, "ambiguous")]
