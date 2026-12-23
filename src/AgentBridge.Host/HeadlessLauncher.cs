@@ -557,7 +557,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 var (busy, all) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
                 if (busy is not null)
                 {
-                    var why = $"headless session {busy[..Math.Min(8, busy.Length)]} is in a turn";
+                    var why = $"headless session {busy[..Math.Min(8, busy.Length)]} {InTurn(busy)}";
                     log($"not stopping for the update yet: {why}");
                     throw new TurnsBusyException(1, why);
                 }
@@ -703,6 +703,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         finally { suspending.Release(); }
     }
 
+    // Why a session holds an update, for the log the owner reads: its keeper's open turn, or work in flight its keeper has not said is done.
+    // A turn report older than KeeperTurnReport.Stale is not said to be running: its keeper stopped confirming it.
+    string InTurn(string session) => Channels.TurnOf(session, clock()) is { } open
+        ? $"is in a turn (open since {open.Turn.Since.UtcDateTime:HH:mm:ss}Z)"
+        : Channels.ReportedTurnOf(session) is { } last
+            ? $"last reported a turn open since {last.Turn.Since.UtcDateTime:HH:mm:ss}Z and has since stopped confirming its state"
+            : "has work in flight its keeper has not reported finished";
     Dictionary<Guid, string> Connected(InboxStore current) => Channels.Connected()
         .Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: not null } ? (r, k) : default)
         .Where(k => k.k is not null).ToDictionary(k => k.r, k => k.k);
