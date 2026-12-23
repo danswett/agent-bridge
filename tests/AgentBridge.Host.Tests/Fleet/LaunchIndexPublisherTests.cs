@@ -27,6 +27,130 @@ public sealed class LaunchIndexPublisherTests
         }
     });
 
+    static LaunchStatus Row(string request, string principal, string outcome = "starting", bool registered = false, string? session = null, string? account = null) =>
+        new(request, outcome, session, "ask", registered, DateTimeOffset.UnixEpoch) { Principal = principal, Account = account };
+
+    IEnumerable<JsonElement> Puts => sent.Where(m => m.GetProperty("t").GetString() == "launch-index-put");
+
+    [Fact]
+    public async Task A_remote_launch_is_put_for_this_machine_naming_its_caller_once_per_change_and_again_to_reobserve()
+    {
+        using var publisher = Publisher();
+        rows = [Row(Request, $"agent:{Caller}/caller-session"), Row(Local, $"agent:{Me}/local"), Row(Session, "person:phone")];
+
+        await publisher.PublishAsync();
+        var put = Assert.Single(Puts);
+        Assert.Equal((Me, Caller, "caller-session", Request, 1L, "starting"), (put.GetProperty("machine").GetString(), put.GetProperty("callerDevice").GetString(),
+            put.GetProperty("principal").GetString(), put.GetProperty("requestId").GetString(), put.GetProperty("revision").GetInt64(), put.GetProperty("outcome").GetString()));
+        // The journal's committed outcome time travels with it (review, d0a4d4db).
+        Assert.Equal(DateTimeOffset.UnixEpoch, put.GetProperty("changedAt").GetDateTimeOffset());
+
+        await publisher.PublishAsync();
+        Assert.Single(Puts);
+        rows = [Row(Request, $"agent:{Caller}/caller-session", "started", registered: true, session: Session.ToUpperInvariant())];
+        await publisher.PublishAsync();
+        var started = Puts.Last();
+        // No activation ID in this host's journal yet: registered is never published true.
+        Assert.Equal((2L, "started", Session, JsonValueKind.Null), (started.GetProperty("revision").GetInt64(), started.GetProperty("outcome").GetString(),
+            started.GetProperty("sessionId").GetString(), started.GetProperty("registered").ValueKind));
+        time.Advance(LaunchIndexPublisher.Reobserve);
+        await publisher.PublishAsync();
+        Assert.Equal(3, Puts.Count());
+    }
+
+    [Fact]
+    public async Task A_stale_put_resumes_at_the_relays_revision_and_a_row_nobody_opened_is_retried_then_left()
+    {
+        using var publisher = Publisher();
+        rows = [Row(Request, $"agent:{Caller}/caller-session")];
+        replies.Enqueue(new { error = "stale", revision = 4 });
+        await publisher.PublishAsync();
+        await publisher.PublishAsync();
+        Assert.Equal([1L, 4L], Puts.Select(p => p.GetProperty("revision").GetInt64()));
+
+        rows = [Row(Local, $"agent:{Caller}/caller-session")];
+        replies.Enqueue(new { error = "no-row" });
+        await publisher.PublishAsync();
+        time.Advance(LaunchIndexPublisher.NoRowFor);
+        replies.Enqueue(new { error = "no-row" });
+        await publisher.PublishAsync();
+        await publisher.PublishAsync();
+        Assert.Equal(2, Puts.Count(p => p.GetProperty("requestId").GetString() == Local));
+    }
+
+    // L2 review: two callers may use one request ID; each scope keeps its own revision.
+    [Fact]
+    public async Task Two_callers_with_one_request_id_are_published_apart()
+    {
+        using var publisher = Publisher();
+        rows = [Row(Request, $"agent:{Caller}/one")];
+        await publisher.PublishAsync();
+        rows = [Row(Request, $"agent:{Caller}/one"), Row(Request, $"agent:{Caller}/two")];
+        await publisher.PublishAsync();
+        rows = [Row(Request, $"agent:{Caller}/two", "failed")];
+        await publisher.PublishAsync();
+        Assert.Equal([("one", 1L), ("two", 1L), ("two", 2L)], Puts.Select(p => (p.GetProperty("principal").GetString()!, p.GetProperty("revision").GetInt64())));
+    }
+
+    // Review (#7270): a relay conflict on a stale `starting` keeps the launch's later outcome publishable.
+    [Fact]
+    public async Task A_conflict_does_not_swallow_the_launchs_later_outcome()
+    {
+        using var publisher = Publisher();
+        rows = [Row(Request, $"agent:{Caller}/caller-session", "unconfirmed")];
+        await publisher.PublishAsync();
+        rows = [Row(Request, $"agent:{Caller}/caller-session", "starting")];
+        replies.Enqueue(new { error = "conflict" });
+        await publisher.PublishAsync();
+        await publisher.PublishAsync();
+        rows = [Row(Request, $"agent:{Caller}/caller-session", "started")];
+        await publisher.PublishAsync();
+        Assert.Equal(["unconfirmed", "starting", "started"], Puts.Select(p => p.GetProperty("outcome").GetString()));
+    }
+
+    // Review (#7270): a journal row past the relay's launch horizon is expired evidence, never put into a row opened late.
+    [Fact]
+    public async Task A_row_past_the_launch_horizon_is_not_published()
+    {
+        using var publisher = Publisher();
+        rows = [Row(Request, $"agent:{Caller}/caller-session", "failed")];
+        time.Advance(LaunchStatusLedger.Retention);
+        await publisher.PublishAsync();
+        Assert.Empty(Puts);
+    }
+
+    // Review (#7270): after a sign-in to another account, what the journal held under the account before is never published.
+    [Fact]
+    public async Task Facts_from_the_account_before_are_not_published_after_a_sign_in()
+    {
+        using var publisher = Publisher();
+        publisher.Bind("account-a");
+        rows = [Row(Request, $"agent:{Caller}/one")];
+        await publisher.PublishAsync();
+        rows = [Row(Request, $"agent:{Caller}/one", "started"), Row(Request, $"agent:{Caller}/unsent")];
+        publisher.Bind("account-b");
+        rows = [.. rows, Row(Request, $"agent:{Caller}/two")];
+        await publisher.PublishAsync();
+        time.Advance(LaunchIndexPublisher.Reobserve);
+        await publisher.PublishAsync();
+        Assert.Equal(["one", "two", "two"], Puts.Select(p => p.GetProperty("principal").GetString()));
+    }
+
+    // Review (#9551): a fact recovered at start is published only under the account the journal recorded it for (#9570); one
+    // recorded with no account is never published under whoever signs in.
+    [Fact]
+    public async Task Facts_recovered_at_start_are_published_only_under_their_recorded_account()
+    {
+        using var publisher = Publisher();
+        rows = [Row(Request, $"agent:{Caller}/legacy"), Row(Request, $"agent:{Caller}/of-a", account: "account-a")];
+        publisher.Bind("account-b");
+        rows = [.. rows, Row(Request, $"agent:{Caller}/new", account: "account-b")];
+        await publisher.PublishAsync();
+        publisher.Bind("account-a");
+        await publisher.PublishAsync();
+        Assert.Equal(["new", "of-a"], Puts.Select(p => p.GetProperty("principal").GetString()));
+    }
+
     // Review (#9551): the journal reads the bound account under its own lock while Bind reads the journal under the publisher's,
     // so the account is read without the publisher's lock.
     [Fact]
@@ -61,6 +185,29 @@ public sealed class LaunchIndexPublisherTests
         var b = For("account-b");
         publisher.Attach(b);
         Assert.Same(b, publisher.Attached);
+    }
+
+    // Review (#9551): puts held behind the two-at-a-time limit are checked again when they go, for the account and the horizon.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_put_held_behind_the_limit_is_dropped_after_a_sign_in_or_past_the_horizon(bool signIn)
+    {
+        var held = new TaskCompletionSource();
+        var puts = 0;
+        using var publisher = new LaunchIndexPublisher(() => rows, () => Me, time, null, async (message, _) =>
+        {
+            if (Interlocked.Increment(ref puts) <= 2) { await held.Task; }
+            return JsonSerializer.SerializeToElement(new { error = (string?)null });
+        });
+        publisher.Bind("account-a");
+        rows = [Row(Request, $"agent:{Caller}/one"), Row(Request, $"agent:{Caller}/two"), Row(Request, $"agent:{Caller}/three")];
+        var publishing = publisher.PublishAsync();
+        for (var i = 0; Volatile.Read(ref puts) < 2 && i < 500; i++) { await Task.Delay(10); }
+        if (signIn) { publisher.Bind("account-b"); } else { time.Advance(LaunchStatusLedger.Retention); }
+        held.SetResult();
+        await publishing;
+        Assert.Equal(2, puts);
     }
 
     // Review (sonnet, dd0ff89b): an open the relay leaves unanswered ends at its own wait without failing; the caller's cancel is
