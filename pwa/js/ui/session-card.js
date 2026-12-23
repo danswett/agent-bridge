@@ -694,8 +694,6 @@ export class SessionCard {
     e.reasoningText = h('p', { class: 'plain' });
     e.reasoning = h('details', { class: 'reasoning', hidden: true }, h('summary', null, 'Show reasoning'), e.reasoningText);
     e.reasoning.addEventListener('toggle', () => {
-      // Reading a disclosure spends any pending initial-history placement.
-      this.#placed = true;
       e.reasoning.querySelector('summary').textContent = e.reasoning.open ? 'Hide reasoning' : 'Show reasoning';
     });
     e.truncated = h('p', { class: 'note truncated', hidden: true }, 'Earlier text not shown: the response was longer than the machine sends.');
@@ -1472,6 +1470,7 @@ export class SessionCard {
     if (selected) {
       if (this.#fromRow) {
         this.#placed = false;
+        this.#bottomed = false;
         this.#follow.open();
       }
       this.#openTurns();
@@ -1635,6 +1634,8 @@ export class SessionCard {
   #historyPage = 0;
   #follow;
   #placed = false;
+  // A draw pinned this view; a disclosure read first spends #placed without pinning (#9573).
+  #bottomed = false;
 
   // Read input that reached the scroller before its scroll event was dispatched.
   #sticking() {
@@ -1657,8 +1658,21 @@ export class SessionCard {
     sc.addEventListener('keydown', (ev) => { if (['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' '].includes(ev.key)) { gesture(); } });
     this.els.scroll.addEventListener('scroll', () => {
       this.#sticking();
+      // A placed view that comes back to the bottom may be pinned there again (#9697).
+      if (this.#placed && this.#follow.reading) { this.#bottomed = true; }
       if (performance.now() - gestureAt < 1000) { this.#nearTop(); }
-    }, { passive: true });
+    }, { passive: true });    // Any reasoning disclosure, live or stored, spends a pending initial placement. Opening one moves the
+    // view off the pin; closing one can return it to the bottom with no scroll event (WebKit) (#9697).
+    sc.addEventListener('toggle', (ev) => {
+      if (!ev.target.matches?.('details.reasoning, details.history-reasoning')) { return; }
+      this.#placed = true;
+      this.#bottomed = false;
+      if (!ev.target.open) {
+        this.#follow.read();
+        this.#bottomed = this.#follow.reading;
+      }
+    }, true);
+
     this.#unwatch = this.historyStore.watch(this.hostId, this.#s.id, (_snapshot, change) => {
       if (change.kind === 'newest') { this.#historyPage++; }
       this.#drawTurns();
@@ -1733,7 +1747,8 @@ export class SessionCard {
     const probe = (doc.elementsFromPoint?.(box.left + box.width / 2, box.top + 1) ?? []).find((el) => el !== sc && sc.contains(el));
     const at = probe?.getBoundingClientRect().top;
     change();
-    if (!probe?.isConnected || !sc.contains(probe)) { return; }
+    // A probe hidden by the change has no box; its 0 is not a move (#9574).
+    if (!probe?.isConnected || !sc.contains(probe) || !probe.getClientRects().length) { return; }
     const moved = probe.getBoundingClientRect().top - at;
     if (Math.abs(moved) < 1) { return; }
     const was = sc.scrollTop;
@@ -1816,13 +1831,17 @@ export class SessionCard {
     if (this.#sticking() && drawn && sc.getClientRects().length && !held) {
       // WebKit re-pins a placed view to the bottom; answers that slide with it are the app's move,
       // not the reader's scroll, so they take no click for a moment (#9554).
-      const repin = this.#placed && pinned && !(this.#s.question && this.collapse?.covered() > 0) && !browserAnchors(sc.ownerDocument);
+      // Only a view this draw pinned re-pins: one a disclosure placed first stays put (#9573).
+      const repin = this.#placed && this.#bottomed && pinned && !(this.#s.question && this.collapse?.covered() > 0) && !browserAnchors(sc.ownerDocument);
       const before = sc.scrollTop;
       // A scroll the app makes leaves the header as it was.
       const follow = () => this.#follow.after(!this.#placed || repin);
       if (repin && this.collapse) { this.collapse.appScroll(follow); } else { follow(); }
       if (repin && sc.scrollTop !== before) { this.#moves?.kept(sc, sc.scrollTop - before); }
-      if (full.phase !== 'loading' || full.turns.length) { this.#placed = true; }
+      if (full.phase !== 'loading' || full.turns.length) {
+        if (!this.#placed) { this.#bottomed = true; }
+        this.#placed = true;
+      }
     }
     // Replacement can move the question after the history anchor aimed its smooth scroll.
     this.#keepRevealed();

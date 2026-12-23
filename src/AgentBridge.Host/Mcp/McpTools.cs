@@ -25,6 +25,21 @@ public static class McpTools
     public static async Task<JsonObject> PipeAsync(IMcpCalls host, string op, JsonObject data, CancellationToken ct = default) =>
         Node(await host.CallAsync(op, data, ct: ct)) as JsonObject ?? throw new McpToolException($"Invalid {op} response.");
 
+    // turn.cancel (#8972). Every answer carries the request key, the tool's own when the caller gave none, so a lost or late answer
+    // (unconfirmed) can be resent under the SAME key; the host's refusals stay errors in its words.
+    public static async Task<JsonObject> CancelTurnAsync(IMcpCalls host, string session, string? request, CancellationToken ct = default)
+    {
+        request ??= Guid.NewGuid().ToString("D");
+        JsonObject answer;
+        try { answer = await PipeAsync(host, TurnCancelOp.Op, new JsonObject { ["request"] = request, ["session"] = session }, ct); }
+        catch (Exception e) when (e is McpToolException { Kind: McpFailure.Unavailable } or JsonException)
+        {
+            return new JsonObject { ["request"] = request, ["outcome"] = "unconfirmed", ["reason"] = "unavailable" };
+        }
+        answer["request"] = request;
+        return answer;
+    }
+
     public static async Task<JsonObject> ResumeAsync(IMcpCalls host, JsonObject data, CancellationToken ct = default)
     {
         try
