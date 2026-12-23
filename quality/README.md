@@ -272,6 +272,15 @@ the same head, and so does every later push while it stays ready. A draft's gate
 ring 1's on the same head: nothing merges on the fast ring alone.
 A docs-only draft runs just `plan` and the gate.
 
+**A landing train's candidate** (docs/design/landing-train.md, slice T4; nothing opens one yet). The train will test a
+batch as a pull request from `landing/NAME` into main, so the ring every pull request gets tests the batch's tree. The
+plan job's `LANDING_CANDIDATE` value (an expression, no script) knows that pull request by its author and its head branch together, both from
+the event: the login in the repository variable `AB_LANDING_TRAIN_LOGIN` (unset, none is a candidate; the author must be a bot, so a person's login set there matches nothing), this
+repository, and a `landing/` head. No label and nothing in the tree can claim it. A candidate skips two plan steps only:
+the wait for review receipts below, and the size cap above (it is several reviewed pull requests at once). Every job, gate
+and runner choice is the same as for any ready pull request. A candidate is never merged: the merge rule is unchanged, so
+it still requires receipts on the head and still applies the size cap (`CiMainPathTests`).
+
 **Test after review** (owner order; off unless the repository variable `AB_CI_TEST_AFTER_REVIEW` is `true`, so it is
 switched without a PR). A ready same-repo PR also runs only the fast ring until both review receipts, the
 `independent-review` and `independent-review-2` statuses at `success`, are on its head. The plan's
@@ -2330,15 +2339,16 @@ request or touches main, it needs a token that may write contents, and no workfl
 `agent-bridge-quality landing-verdict` (slice T5) reads what the pull request ring said about a candidate, which is tested
 as a pull request from `landing/NAME` into main. It is `green` only when that pull request is open at the candidate's tip,
 main has not moved, GitHub's test merge of it has main and the tip as parents and the candidate's own tree (so the tree the
-ring tested is the tree landing will put on main), every CI pull request run of the tip is finished, and each of
-those runs made a `quality-gate` and an `app-gate` check run that succeeded: `quality-gate` leaves the app's packaging and
-tests to `app-gate`, so neither alone is the ring's answer, and a run answers only for itself (one that finished with no jobs
-is `red` whatever an older run's gates say). While a run of the tip is unfinished the verdict is `pending` and the gates are
-not read, since a re-run keeps the earlier attempt's gates in view until the new attempt makes its own; the runs are read
-again after the gates, and a run that changed in between is `pending` too. A test merge GitHub has not rebuilt yet is
-`pending`; a gate that finished otherwise, or a finished run with no such gate, is `red`; anything that is not this candidate
-on this main is `void`. An unreadable answer, a full page of runs or gates included (one page is read), is exit 1 and no
-verdict. It only reads, and no workflow runs it yet (`LandingVerdictTests`).
+ring tested is the tree landing will put on main), every CI pull request run of the tip is finished, and the latest
+attempt of each of those runs has a `quality-gate` and an `app-gate` job that succeeded: `quality-gate` leaves the app's
+packaging and tests to `app-gate`, so neither alone is the ring's answer. The gates are read as the jobs of the run's latest
+attempt, not as check runs on the tip, because a re-run keeps the earlier attempt's check runs in view: a run answers only for
+itself and only by that attempt, so one that finished with no jobs, or a re-run cancelled before it made its gates, is `red`
+whatever an earlier attempt or an older run said. While a run of the tip is unfinished the verdict is `pending` and no job is
+read; the runs are read again after the jobs, and a run that changed in between is `pending` too. A test merge GitHub has not
+rebuilt yet is `pending`; a gate that finished otherwise is `red`; anything that is not this candidate on this main is `void`.
+An unreadable answer, a full page of runs or more jobs than it pages through included, is exit 1 and no verdict. It only
+reads, and no workflow runs it yet (`LandingVerdictTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
