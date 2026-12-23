@@ -692,7 +692,7 @@ async Task<int> ServeAsync(HostHandover handover)
             }, Log);
         }, log: Log, alive: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open is { HasExited: false }; },
         terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; })
-    { Profiles = Path.GetDirectoryName(identity.Folder) };
+    { Profiles = Path.GetDirectoryName(identity.Folder), Gate = deliveryGate };
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
     headless.Recover();
     // L5 activation cut 2: replies, lane mail and the first prompt to an inbox-owned session are inbox appends, and its keeper is woken.
@@ -1563,6 +1563,23 @@ async Task<int> ServeAsync(HostHandover handover)
         return null;
     };
     tail.Run("lane pump", () => lanePump?.Start());
+    // #8439 part 2: a keeper on an older release than this host's is refreshed at idle, one at a time (HeadlessLauncher.RefreshAsync).
+    if (local is not null)
+    {
+        tail.Run("keeper refresh", () => _ = Task.Run(async () =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromMinutes(1), stop.Token);
+                    await headless.RefreshAsync(hostVersion, launcher.ResumeRefreshedAsync, stop.Token);
+                }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
+                catch (Exception e) when (e is not OutOfMemoryException) { Log($"[keeper-release] a keeper refresh stopped: {e.GetType().Name}"); }
+            }
+        }));
+    }
     tail.Done();
     // The try covers the loop below; its body is left at its old indent so this stays a small diff.
     try
