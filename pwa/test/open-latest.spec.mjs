@@ -152,3 +152,78 @@ for (const disclosure of [false, true]) {
     }
   });
 }
+
+// Something new at the end, laid out in the same task as a redraw: not growth of observed content.
+const below = (page, id) => page.evaluate(async (id) => {
+  const view = document.querySelector(`.session-view[data-id="${id}"]`);
+  const grown = document.createElement('div');
+  grown.style.height = '200px';
+  view.querySelector('.stream').append(grown);
+  const d = window.agentBridgeDemo;
+  const s = d.host.get(id);
+  d.upsert({ ...s, updatedAt: new Date(Date.now() + 9000).toISOString() });
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+}, id);
+
+async function reasoningSession(page, response) {
+  await page.setViewportSize({ width: 1100, height: 900 });
+  await page.goto('?demo=1&static=1#/sessions');
+  await page.waitForSelector('html[data-demo-ready]');
+  await page.evaluate((response) => {
+    const d = window.agentBridgeDemo;
+    const s = d.host.get('019a1b2c-codex-example');
+    const long = (w) => Array.from({ length: 60 }, (_, i) => `${w} ${i + 1}.`).join('\n\n');
+    d.upsert({
+      ...s, status: 'working', question: null, updatedAt: new Date(Date.now() + 1000).toISOString(),
+      activity: { ...s.activity, response: response ?? long('Paragraph'), reasoning: long('Thought'), userMessage: null, currentTool: null },
+    });
+  }, response);
+  return '019a1b2c-codex-example';
+}
+
+test('webkit: reasoning opened after the view is placed stays put through a machine refresh (#9697)', async ({ page, browserName }) => {
+  test.skip(browserName !== 'webkit', 'Only WebKit re-pins a placed view on redraw.');
+  const id = await reasoningSession(page);
+  const v = await open(page, id);
+  const pane = v.locator('.stream-scroll');
+  await expect.poll(() => gap(pane)).toBeLessThan(4);
+  await motionsDone(page);
+  await pane.evaluate((el) => { el.querySelector('details.reasoning').open = true; });
+  await expect(pane).toContainText('Hide reasoning');
+  await motionsDone(page);
+  const held = await pane.evaluate((el) => el.scrollTop);
+  expect(held).toBeGreaterThan(0);
+  await page.evaluate(() => {
+    const d = window.agentBridgeDemo;
+    const link = d.hosts.link('demo');
+    link.machine = { ...link.machine, name: 'Workstation' };
+    d.page.refresh();
+  });
+  await expect(v).toContainText('Workstation');
+  await motionsDone(page);
+  expect(await pane.evaluate((el) => el.scrollTop)).toBe(held);
+});
+
+test('webkit: reasoning opened before placement, then a streamed response back at the bottom, keeps what comes after it in sight (#9697)', async ({ page, browserName }) => {
+  test.skip(browserName !== 'webkit', 'Only WebKit re-pins a placed view on redraw.');
+  const id = await reasoningSession(page, 'Short.');
+  const pane = page.locator(`.session-view[data-id="${id}"] .stream-scroll`);
+  await page.locator(`.session[data-id="${id}"] .row-main`).evaluate((el) => {
+    el.click();
+    document.querySelector('.session-view[data-id="019a1b2c-codex-example"] details.reasoning').open = true;
+  });
+  await expect(pane).toContainText('Hide reasoning');
+  await motionsDone(page);
+  expect(await pane.evaluate((el) => el.scrollTop)).toBe(0);
+  await page.evaluate((id) => {
+    const d = window.agentBridgeDemo;
+    const s = d.host.get(id);
+    const long = Array.from({ length: 30 }, (_, i) => `Streamed ${i + 1}.`).join('\n\n');
+    d.upsert({ ...s, activity: { ...s.activity, response: long }, updatedAt: new Date(Date.now() + 3000).toISOString() });
+  }, id);
+  await expect(pane).toContainText('Streamed 30.');
+  await expect.poll(() => gap(pane)).toBeLessThan(4);
+  await motionsDone(page);
+  await below(page, id);
+  await expect.poll(() => gap(pane)).toBeLessThan(4);
+});

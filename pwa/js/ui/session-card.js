@@ -694,8 +694,9 @@ export class SessionCard {
     e.reasoningText = h('p', { class: 'plain' });
     e.reasoning = h('details', { class: 'reasoning', hidden: true }, h('summary', null, 'Show reasoning'), e.reasoningText);
     e.reasoning.addEventListener('toggle', () => {
-      // Reading a disclosure spends any pending initial-history placement.
+      // Reading a disclosure spends any pending initial-history placement, and moves the view off the pin (#9697).
       this.#placed = true;
+      this.#bottomed = false;
       e.reasoning.querySelector('summary').textContent = e.reasoning.open ? 'Hide reasoning' : 'Show reasoning';
     });
     e.truncated = h('p', { class: 'note truncated', hidden: true }, 'Earlier text not shown: the response was longer than the machine sends.');
@@ -1660,6 +1661,8 @@ export class SessionCard {
     sc.addEventListener('keydown', (ev) => { if (['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' '].includes(ev.key)) { gesture(); } });
     this.els.scroll.addEventListener('scroll', () => {
       this.#sticking();
+      // A placed view that comes back to the bottom may be pinned there again (#9697).
+      if (this.#placed && this.#follow.reading) { this.#bottomed = true; }
       if (performance.now() - gestureAt < 1000) { this.#nearTop(); }
     }, { passive: true });
     this.#unwatch = this.historyStore.watch(this.hostId, this.#s.id, (_snapshot, change) => {
