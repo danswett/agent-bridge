@@ -12,16 +12,33 @@ internal sealed class RelayMessageOutcomeOutbox(string folder, Action<string> lo
 {
     internal delegate Task<(string? State, string? Error)> Report(Guid request, string session, string outcome, string? reason, CancellationToken ct);
     // Account is the relay account whose connection acknowledged the request; only that account's connection reports it.
-    sealed record Tracked(Guid Request, string Session, string Principal, string Account, string? Committed);
+    // Pending marks a record written before its lane offer answered; a record without it (any older file) is admitted.
+    sealed record Tracked(Guid Request, string Session, string Principal, string Account, string? Committed, bool Pending = false);
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     readonly string root = PrivateFolder.Ensure(Path.Combine(folder, "relay-message-outcomes"),
         "the relay outcome outbox", "no relay message session outcome is reported");
     readonly SemaphoreSlim pass = new(1, 1);
 
     // Called before the host acknowledges, so no acknowledged request is ever untracked; an existing record (a reoffer's) is kept.
-    internal void Track(Guid request, string session, string principal, string account)
+    internal void Track(Guid request, string session, string principal, string account, bool pending = false)
     {
-        if (!File.Exists(FileOf(request))) { Save(new(request, session, principal, account, null)); }
+        if (!File.Exists(FileOf(request))) { Save(new(request, session, principal, account, null, pending)); }
+    }
+
+    // The lane holds the request: its record is owed whatever the journal later says.
+    internal void Admit(Guid request)
+    {
+        // A failed write keeps it pending, which still reports: the journal knows the request now.
+        try { if (Read(FileOf(request), quiet: true) is { Pending: true } owed) { Save(owed with { Pending = false }); } }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"relay message {request:D}: outcome record stays pending ({e.GetType().Name})"); }
+    }
+
+    // The lane refused the request, so the host never held it: a record no offer admitted is not owed.
+    internal void Retract(Guid request)
+    {
+        // A failed delete leaves a pending record the journal does not know, which reports nothing.
+        try { if (Read(FileOf(request), quiet: true) is { Pending: true } owed) { Forget(owed, null); } }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"relay message {request:D}: refused offer's outcome record kept ({e.GetType().Name})"); }
     }
 
     // The journal refuses a drop or refusal after any handoff, so only those prove that nothing could have been sent. Typing it
@@ -48,7 +65,12 @@ internal sealed class RelayMessageOutcomeOutbox(string folder, Action<string> lo
             var sent = 0;
             foreach (var path in Directory.EnumerateFiles(root, "*.json"))
             {
-                if (Read(path) is not { } owed || owed.Account != account || Map(status(owed.Request, owed.Session, new DeliverySender(owed.Principal))) is not { } next) { continue; }
+                if (Read(path) is not { } owed || owed.Account != account) { continue; }
+                var known = status(owed.Request, owed.Session, new DeliverySender(owed.Principal));
+                // An offer still unanswered (or one a crash cut off before its refusal) has nothing in the journal yet: that is
+                // not uncertainty about a delivery, so nothing is reported until an offer admits it.
+                if (owed.Pending && known is { State: DeliveryOfferState.Refused, Code: "unknownRequest" }) { continue; }
+                if (Map(known) is not { } next) { continue; }
                 if (next.Outcome == "uncertain" && owed.Committed == "uncertain") { continue; }
                 // The relay refuses a failure after uncertainty, and nothing later can be learned: stop.
                 if (next.Outcome == "failed" && owed.Committed == "uncertain") { Forget(owed, "a failure after uncertainty"); continue; }
@@ -69,8 +91,9 @@ internal sealed class RelayMessageOutcomeOutbox(string folder, Action<string> lo
         finally { pass.Release(); }
     }
 
-    Tracked? Read(string path)
+    Tracked? Read(string path, bool quiet = false)
     {
+        if (quiet && !File.Exists(path)) { return null; }
         try
         {
             var owed = JsonSerializer.Deserialize<Tracked>(File.ReadAllBytes(path), Json);

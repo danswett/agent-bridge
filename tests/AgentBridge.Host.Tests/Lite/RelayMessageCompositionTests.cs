@@ -92,7 +92,12 @@ public sealed class RelayMessageCompositionTests : IDisposable
     public void Dispose()
     {
         key.Dispose(); sender.Dispose(); target.Dispose(); signer.Dispose();
-        if (Directory.Exists(folder)) { Directory.Delete(folder, recursive: true); }
+        // A dispatch thread may still be admitting a record when a test returns; retry until its write settles.
+        for (var attempt = 0; Directory.Exists(folder); attempt++)
+        {
+            try { Directory.Delete(folder, recursive: true); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException && attempt < 50) { Thread.Sleep(20); }
+        }
     }
 
     [Fact]
@@ -393,6 +398,35 @@ public sealed class RelayMessageCompositionTests : IDisposable
         socket.Raise(Frame(Guid.NewGuid()));
         await Until(() => socket.Types().Contains("message-ack"));
         Assert.Equal(1, trackedAtOffer);
+    }
+
+    // #7394 thread: a busy refusal never admitted the request, so it owes no outcome; the relay's retry still reports its own.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task A_refused_offer_reports_no_outcome_and_its_retry_still_does()
+    {
+        Directory.CreateDirectory(folder);
+        DeliveryOfferStatus? lane = new(DeliveryOfferState.Refused, "no such request", "unknownRequest");
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true },
+            Parts() with { Status = (_, _, _) => lane, Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow) })!;
+        var socket = new Socket(Self);
+        await composed.AttachAsync(socket, CancellationToken.None);
+        var request = Guid.NewGuid();
+        handoff.Answer = DeliveryOfferState.Refused;
+        socket.Raise(Frame(request));
+        for (var i = 0; i < 200 && (handoff.Offers.Count == 0 || composed.RoutingHeld != 0); i++) { await Task.Delay(25); }
+        Assert.Single(handoff.Offers);
+        Assert.Equal(0, await composed.ReportOutcomesAsync(CancellationToken.None));
+        Assert.DoesNotContain("message-outcome", socket.Types());
+
+        handoff.Answer = DeliveryOfferState.Queued;
+        socket.Raise(Frame(request));
+        await Until(() => socket.Types().Contains("message-ack"));
+        lane = new(DeliveryOfferState.Delivered);
+        var sent = 0;
+        for (var i = 0; i < 100 && sent == 0; i++) { sent = await composed.ReportOutcomesAsync(CancellationToken.None); if (sent == 0) { await Task.Delay(10); } }
+        Assert.Equal(1, sent);
+        var report = socket.Sent.Single(f => f.GetProperty("t").GetString() == "message-outcome");
+        Assert.Equal((request, "delivered"), (report.GetProperty("request").GetGuid(), report.GetProperty("outcome").GetString()));
     }
 
     // S9b: a pass that fails on the filesystem is logged and the next tick runs another; it never ends the reporting loop.
