@@ -1246,6 +1246,12 @@ export class LaunchPanel {
     return new Set([...live, ...this.#sentNames]);
   }
 
+  // Each registry update reconciles the names sent, however the box stands: blank or hidden for a resume, it checks nothing (#9699 review).
+  fleetNamesRead() {
+    this.#takenNames();
+    this.#drawNameError();
+  }
+
   // A new session's box starts with "<agent> <workspace>" past every taken name; a redraw for the same pair, or after an edit, leaves it be.
   #suggestName() {
     const e = this.els;

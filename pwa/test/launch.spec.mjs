@@ -325,6 +325,36 @@ test.describe('on a phone', () => {
     await expect(error).toBeHidden();
   });
 
+  // #9699 review: each registry update reconciles the names sent, so one listed and dropped while the box is blank or Resume is picked is free.
+  test('a sent fleet name is freed by the registry while the box is blank or a resume is picked', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    const error = panel(page).locator('#launch-fleet-name-error');
+    const registry = (...names) => page.evaluate((n) => {
+      const c = window.agentBridgeDemo.connection;
+      c.registry = { snapshot: () => [{ id: 'm', live: true, record: { sessions: n.map((name) => ({ name })) } }], nextExpiry: () => Infinity };
+      c.emit('registry', c.registry);
+    }, names);
+    for (const name of ['SG Blank', 'SG Resumed']) {
+      await field(page, 'fleetName').fill(name);
+      await field(page, 'prompt').fill('Go.');
+      await launchButton(page).tap();
+      await expect(status(page)).toHaveText('Session started in a new worktree.');
+      await go(page, 'launch');
+    }
+    await field(page, 'fleetName').fill('');
+    await registry('SG Blank');
+    await registry();
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await registry('SG Resumed');
+    await registry();
+    await field(page, 'resume').selectOption('');
+    for (const name of ['SG Blank', 'SG Resumed']) {
+      await field(page, 'fleetName').fill(name);
+      await expect(error).toBeHidden();
+    }
+  });
+
   test('resuming a session reopens it in its own folder: no workspace is sent, and it leaves the list', async ({ page }) => {
     await openDemo(page);
     await openPanel(page);

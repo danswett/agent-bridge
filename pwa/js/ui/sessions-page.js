@@ -1237,6 +1237,7 @@ export class SessionsPage {
     const presence = connection.presence;
     // A card's Running rows and Health come from the roster only (#7658): no session store or load feed.
     const cards = new Map((connection.registry?.snapshot() ?? []).map((e) => [e.id, rosterCard(e)]));
+    this.launchPanel?.fleetNamesRead();
     // A record leaves its live window with no frame to say so: drawn again when it would read differently.
     if (this.bandTimer) { clearTimeout(this.bandTimer); }
     const expiry = connection.registry?.nextExpiry?.() ?? Infinity;
