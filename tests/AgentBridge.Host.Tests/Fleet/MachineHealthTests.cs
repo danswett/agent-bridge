@@ -145,8 +145,46 @@ public sealed class MachineHealthTests
 
     JsonElement Frame(JsonElement? record = null, bool online = true) =>
         JsonSerializer.SerializeToElement(new { machine = world.Id("H"), online, record = record ?? sent });
-    MachineHealth? Listed(RelayFleetRoster reader, JsonElement frame) =>
-        Assert.Single(FleetList.Pack("test", reader.Read([frame]), false, time.GetUtcNow())[0].Machines).Health;
+    MachineHealth? Listed(RelayFleetRoster reader, JsonElement frame) => Machine(reader, frame).Health;
+    FleetListMachine Machine(RelayFleetRoster reader, JsonElement frame) =>
+        Assert.Single(FleetList.Pack("test", reader.Read([frame]), false, time.GetUtcNow())[0].Machines);
+
+    // #6219: a machine that went offline or stopped reporting keeps its last signed version and update state as lastKnown, each with
+    // when it was observed; it is never current health, and an unverified or future record says nothing.
+    [Fact]
+    public async Task An_offline_or_silent_machine_shows_its_last_known_version_and_update_state()
+    {
+        updates.Report(app, new UpdateReport(new UpdateState { CheckedAt = Start }));
+        await Publisher().PollAsync(Put, relaySupportsHealth: true);
+        var at = time.GetUtcNow();
+        var version = sent.GetProperty("health").GetProperty("hostVersion").GetProperty("value").GetString()!;
+        var reader = new RelayFleetRoster(() => roster, time);
+        var live = Machine(reader, Frame());
+        Assert.NotNull(live.Health);
+        Assert.Null(live.LastKnown);
+
+        var offline = Machine(reader, Frame(online: false));
+        Assert.Null(offline.Health);
+        Assert.Equal(new FleetLastKnown(new(version, at), new("current", at)), offline.LastKnown);
+        var json = JsonSerializer.Serialize(offline, AgentBridge.Protocol.ProtocolJson.Options);
+        Assert.Contains("\"lastKnown\":{\"hostVersion\":{\"value\":\"" + version + "\"", json);
+        Assert.DoesNotContain("\"health\"", json);
+
+        time.Advance(TimeSpan.FromHours(2));
+        var silent = Machine(reader, Frame());
+        Assert.Null(silent.Health);
+        Assert.Equal(at, silent.LastKnown!.UpdateState!.ObservedAt);
+
+        Assert.Null(Machine(new(time: time), Frame(online: false)).LastKnown);
+        var tampered = JsonNode.Parse(sent.GetRawText())!.AsObject();
+        tampered["health"]!["hostVersion"]!["value"] = "9.9.9";
+        Assert.Null(Machine(new(() => roster, time), Frame(JsonSerializer.SerializeToElement(tampered), online: false)).LastKnown);
+        var future = JsonNode.Parse(sent.GetRawText())!.AsObject();
+        future["health"]!["hostVersion"]!["observedAt"] = time.GetUtcNow().AddSeconds(61).ToString("O");
+        future["health"]!["updateState"]!["observedAt"] = time.GetUtcNow().AddSeconds(61).ToString("O");
+        var signed = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(future), World.Keys("H").Sign.Sign);
+        Assert.Null(Machine(new(() => roster, time), Frame(signed, online: false)).LastKnown);
+    }
 
     [Fact]
     public async Task A_403_raises_signed_roster_attention_until_a_real_successful_pass()
