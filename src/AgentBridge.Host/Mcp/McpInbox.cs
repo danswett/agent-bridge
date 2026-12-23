@@ -31,7 +31,8 @@ public static class McpInbox
         if (!reply.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String
             || !reply.TryGetProperty("page", out var page) || page.ValueKind != JsonValueKind.String)
         { throw new McpToolException("The host's inbox reply was not understood."); }
-        var structured = new JsonObject { ["page"] = page.GetString() };
+        // The text goes in structuredContent too: a client that shows only structuredContent must never see a cursor without messages.
+        var structured = new JsonObject { ["text"] = text.GetString(), ["page"] = page.GetString() };
         if (reply.TryGetProperty("through", out var through)) { structured["through"] = JsonNode.Parse(through.GetRawText()); }
         if (reply.TryGetProperty("more", out var more)) { structured["more"] = JsonNode.Parse(more.GetRawText()); }
         var result = new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text.GetString() }), ["structuredContent"] = structured };
