@@ -107,6 +107,9 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     long cursor;
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public string SessionId => sessionId;
+    public Func<DateTimeOffset> Clock { get; init; } = () => DateTimeOffset.UtcNow;
+    public (string Turn, DateTimeOffset Since, int Held)? Running => null;
+    public AgentBridge.Inbox.Keeper.KeeperTurn? TurnReport => null;
     // The handshake must be answered within this, or negotiation fails with a TimeoutException (as CopilotAcpAdapter). Null: no bound.
     // The handshake is the initialize request answered with success and nothing more: the capability the receipts depend on
     // (msg_lifecycle_v1) is not in that answer. The runtime declares it on system/init, written only once a turn starts (OnTurnInit).
