@@ -43,11 +43,12 @@ internal static class McpShimStage
 
     // The command to register: the staged shim when this host is installed and staging works, else the host itself.
     // keep: what other registrations name (their ownership records' text), so a copy one of them still runs from stays.
-    public static McpCommand Prepare(string profile, string hostFolder, IEnumerable<string?> keep, Action<string> log, Func<string?>? runtime = null)
+    public static McpCommand Prepare(string profile, string hostFolder, IEnumerable<string?> keep, Action<string> log, Func<string?>? runtime = null,
+        Action<string>? runtimeLog = null)
     {
         var host = Path.Combine(hostFolder, HostExe);
         if (!OperatingSystem.IsWindows() || InstallRoot(hostFolder) is not { } install) { return McpCommand.Direct(host); }
-        try { return Stage(profile, hostFolder, install, keep, runtime); }
+        try { return Stage(profile, hostFolder, install, keep, runtime, runtimeLog); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             log($"[{DirectCode}] The MCP shim could not be staged, so the host is registered as its own MCP server: {e.Message}");
@@ -66,7 +67,7 @@ internal static class McpShimStage
         return image?.Executable;
     }
 
-    static McpCommand Stage(string profile, string hostFolder, string install, IEnumerable<string?> keep, Func<string?>? runtime)
+    static McpCommand Stage(string profile, string hostFolder, string install, IEnumerable<string?> keep, Func<string?>? runtime, Action<string>? runtimeLog)
     {
         var source = Path.Combine(hostFolder, CallerGuard.McpShimExecutable);
         if (!File.Exists(source)) { throw new IOException("the installation has no MCP shim"); }
@@ -95,14 +96,14 @@ internal static class McpShimStage
             finally { File.Delete(temp); }
         }
         var pointer = Path.Combine(folder, PointerFile);
-        WritePointer(pointer, Path.Combine(hostFolder, HostExe), Hashes(hostFolder), Runtime(runtime, hostFolder));
+        WritePointer(pointer, Path.Combine(hostFolder, HostExe), Hashes(hostFolder), Runtime(runtime, hostFolder, runtimeLog));
         Sweep(folder, keep);
         return new(copy, ["--pointer", pointer, "--install", install]);
     }
 
     // The copy is held to the installed files' hashes, never its own, so a copy altered before it was staged is passed over; its
     // startup configuration too (a startup hook could be named there). Without a copy, the pointer names only the installed host, as before.
-    static (string Host, Dictionary<string, string> Hashes)? Runtime(Func<string?>? runtime, string hostFolder)
+    static (string Host, Dictionary<string, string> Hashes)? Runtime(Func<string?>? runtime, string hostFolder, Action<string>? log)
     {
         if (runtime?.Invoke() is not { } own) { return null; }
         try
@@ -114,7 +115,11 @@ internal static class McpShimStage
             }
             return (own, hashes);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log?.Invoke($"MCP host runtime copy left out of the shim's pointer: the installed files could not be hashed: {e.Message}");
+            return null;
+        }
     }
 
     static Dictionary<string, string> Hashes(string folder) => new()

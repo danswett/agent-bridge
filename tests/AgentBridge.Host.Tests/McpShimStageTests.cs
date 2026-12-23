@@ -92,6 +92,28 @@ public sealed class McpShimStageTests : IDisposable
         Assert.Empty(problems);
     }
 
+    // #8713 review: a runtime copy whose installed files cannot be hashed is left out of the pointer and said, so the caller does not keep it.
+    [WindowsFact("the MCP shim is staged only on Windows")]
+    public void A_runtime_copy_whose_files_cannot_be_hashed_is_said_not_silently_dropped()
+    {
+        var copy = Path.Combine(root, "session-console", "ABC123", "agent-bridge-host.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(copy)!);
+        File.WriteAllText(copy, "copied exe");
+        var config = Path.Combine(Current, "agent-bridge-host.runtimeconfig.json");
+        File.WriteAllText(config, "{}");
+        var said = new List<string>();
+
+        using (new FileStream(config, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            McpShimStage.Prepare(Profile, Current, [], problems.Add, () => copy, said.Add);
+        }
+
+        using var written = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(Profile, "runtime", "mcp", McpShimStage.PointerFile)));
+        Assert.False(written.RootElement.TryGetProperty("runtime", out _));
+        Assert.Single(said);
+        Assert.Empty(problems);
+    }
+
     [WindowsFact("the MCP shim is staged only on Windows")]
     public void A_slots_host_names_the_installation_above_the_slots_and_anything_uninstalled_registers_itself()
     {
