@@ -19,14 +19,15 @@ public sealed class LandingLandTests : IDisposable
 
     // change edits member N's snapshot. squash: the tree GitHub's squash of #7 and #8 gets. racedAfter: the member after
     // whose merge something else writes main. failing: a call kind, or "merge8", that GitHub refuses. built: the members
-    // the candidate's commits name, where they are not the ones asked for.
+    // the candidate's commits name, where they are not the ones asked for. madeOn: the parent of #7's squash, where it
+    // is not main.
     (int Exit, string Log, string Calls) Run(Action<int, JsonNode, JsonNode>? change = null, string gates = "3 quality-gate=completed=success app-gate=completed=success", string? squash = null, int racedAfter = 0,
-        string failing = "", string? tipParents = null, string mainNow = Main + " SUCCESS " + Generation, string members = "7@" + Head + ",8@" + Head, string? built = null)
+        string failing = "", string? tipParents = null, string mainNow = Main + " SUCCESS " + Generation, string members = "7@" + Head + ",8@" + Head, string? built = null, string? madeOn = null)
     {
         var main = Main;
         var trees = (squash ?? $"{T1} {T2}").Split(' ');
         var wrote = (built ?? members).Split(',').Select(m => $"landing: #{m.Split('@')[0]} at {m.Split('@')[1]}").ToArray();
-        var commits = new Dictionary<string, string> { [C1] = $"{T1} {Main} {wrote[0]}", [Tip] = $"{T2} {tipParents ?? C1} {wrote[^1]}", [Tested] = $"{T2} {Main},{Tip}", [M7] = trees[0] + " " + Main, [M8] = trees[1] + " " + M7 };
+        var commits = new Dictionary<string, string> { [C1] = $"{T1} {Main} {wrote[0]}", [Tip] = $"{T2} {tipParents ?? C1} {wrote[^1]}", [Tested] = $"{T2} {Main},{Tip}", [M7] = trees[0] + " " + (madeOn ?? Main), [M8] = trees[1] + " " + M7 };
         (int, string, string) Gh(IReadOnlyList<string> a)
         {
             var all = string.Join(' ', a);
@@ -112,10 +113,11 @@ public sealed class LandingLandTests : IDisposable
     }
 
     // The step trees are the candidate's, read before any merge. A squash with another tree stops the landing there, and
-    // after the last member that is the after-check: main's tree is not the tree that was tested.
+    // after the last member that is the after-check: main's tree is not the tree that was tested. On the expected parent
+    // that is GitHub's squash differing from the candidate's, and is not said as a race.
     [Theory]
-    [InlineData(true, "stopped after 1 of 2: #7's merge commit has tree eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee, not the candidate's 4444444444444444444444444444444444444444 at that step")]
-    [InlineData(false, "stopped after 2 of 2: #8's merge commit has tree eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee, not the candidate's 5555555555555555555555555555555555555555 at that step")]
+    [InlineData(true, "stopped after 1 of 2: #7's merge commit has tree eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee, not the candidate's 4444444444444444444444444444444444444444 at that step, on the expected parent: GitHub's squash is not the candidate's")]
+    [InlineData(false, "stopped after 2 of 2: #8's merge commit has tree eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee, not the candidate's 5555555555555555555555555555555555555555 at that step, on the expected parent: GitHub's squash is not the candidate's")]
     public void A_squash_whose_tree_is_not_the_candidates_at_that_step_stops_the_landing(bool first, string line)
     {
         var run = Run(squash: first ? $"{Else} {T2}" : $"{T1} {Else}");
@@ -125,16 +127,29 @@ public sealed class LandingLandTests : IDisposable
         Assert.Contains("complete=false\n", File.ReadAllText(outputs), StringComparison.Ordinal);
     }
 
-    // O6's race is judged on the squash commit itself: a wrong tree is said as that even when main has moved on since,
-    // so it is never counted as the later write a right squash can be followed by.
-    [Fact]
-    public void A_squash_with_another_tree_is_said_as_that_even_when_main_moved_on_after_it()
+    // O6's race is judged on the squash commit itself, and needs both: another parent and another tree. It is said as
+    // that even when main has moved on since, so it is never counted as the later write a right squash can be followed by.
+    [Theory]
+    [InlineData(0, "")]
+    [InlineData(7, "; main is now eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")]
+    public void A_squash_made_on_another_parent_with_another_tree_is_the_race_whatever_main_is_now(int racedAfter, string after)
     {
-        var run = Run(squash: $"{Else} {T2}", racedAfter: 7);
+        var run = Run(squash: $"{Else} {T2}", madeOn: Tested, racedAfter: racedAfter);
 
         Assert.Equal(0, run.Exit);
-        Assert.EndsWith($"landing: stopped after 1 of 2: #7's merge commit has tree {Else}, not the candidate's {T1} at that step; main is now {Else}\n", run.Log, StringComparison.Ordinal);
+        Assert.EndsWith($"landing: stopped after 1 of 2: raced: #7's merge commit was made on {Tested}, not {Main}, and has tree {Else}, not the candidate's {T1} at that step{after}\n", run.Log, StringComparison.Ordinal);
         Assert.DoesNotContain("merge8", run.Calls, StringComparison.Ordinal);
+    }
+
+    // Another parent with the candidate's tree is still not the main the next merge was tested on: it stops, not as a race.
+    [Fact]
+    public void A_squash_made_on_another_parent_with_the_candidates_tree_stops_and_is_not_said_as_a_race()
+    {
+        var run = Run(madeOn: Tested);
+
+        Assert.Equal(0, run.Exit);
+        Assert.EndsWith($"landing: stopped after 1 of 2: #7's merge commit was made on {Tested}, not {Main}, though its tree is the candidate's at that step\n", run.Log, StringComparison.Ordinal);
+        Assert.DoesNotContain("raced", run.Log, StringComparison.Ordinal);
     }
 
     // The candidate's commits name the member and head each was built from. A list in another order, or with a head

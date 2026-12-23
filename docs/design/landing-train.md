@@ -226,11 +226,13 @@ What stops when it is on:
   tested candidate: the only atomic form. It needs the automation App allowed to update main without a pull request,
   and members would show as closed with a comment naming their commit, not as merged. The fast-forward stays an
   option, to be decided from two counts under `on`, kept apart: landings that stopped before a merge because main had
-  moved (nothing untested reached main), and races: a squash whose own commit, as GitHub returned it, does not have
-  the candidate's tree at that step, which means its parent was not the main the candidate was built on (an untested
-  tree did reach main). The second is the race this decision is about. A main that some other write advanced after a
-  squash that did land the expected tree is not that race: the same check on live main finds it and stops the train,
-  and it is reported apart from both counts.
+  moved (nothing untested reached main), and races: a squash whose own commit, as GitHub returned it, has both a
+  parent that is not the expected one (main as the candidate was built on, or the squash before it) and a tree that
+  is not the candidate's at that step (an untested tree did reach main). The second is the race this decision is
+  about. Two other misses stop the train and are reported apart from both counts: a squash on the expected parent
+  whose tree is not the candidate's (GitHub's squash differs from the candidate's, section 11; no outside write), and
+  a main that some other write advanced after a squash that did land the expected tree, found by the same check on
+  live main.
 - For the Chief, not the owner: the variable `AB_LANDING_TRAIN_LOGIN` (#9377) names the train's bot login. It must be
   the automation App's bot, never a person's login.
 

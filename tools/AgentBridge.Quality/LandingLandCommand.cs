@@ -112,11 +112,18 @@ static class LandingLandCommand
             output.WriteLine($"landing: landed #{pr} at {head} as {made}");
             // The fence for the next merge, and after the last one the after-check: main is that commit, with the step's tree.
             if (!Regex.IsMatch(made, $@"\A{Sha}\z")) return Stop($"GitHub named no merge commit for #{pr}", 1);
-            // The merge commit's own tree is judged first, whatever main is now: a wrong tree is the race (an untested tree
-            // reached main); a main that moved on after a right one is a later write, and is said apart.
+            // The merge commit itself is judged first, whatever main is now, and three misses are said apart (O6): made on
+            // another parent with another tree is the race (something wrote main before it, an untested tree reached main);
+            // another tree on the expected parent is GitHub's squash differing from the candidate's, no race; and a main
+            // that moved on after a right merge is a later write.
             if (Read("git/ref/heads/main", ".object.sha") is not { } now) return Stop("main could not be read", 1);
-            if (Read("git/commits/" + made, ".tree.sha") is not { } tree) return Stop($"#{pr}'s merge commit could not be read", 1);
-            if (tree != trees[i]) return Stop($"#{pr}'s merge commit has tree {tree}, not the candidate's {trees[i]} at that step{(now == made ? "" : $"; main is now {now}")}");
+            if (Read("git/commits/" + made, ".tree.sha + \" \" + ([.parents[].sha] | join(\",\"))") is not { } commit) return Stop($"#{pr}'s merge commit could not be read", 1);
+            var (tree, parent, expected) = (commit.Split(' ')[0], commit.Split(' ').ElementAtOrDefault(1) ?? "", i == 0 ? main : (string)landed[i - 1]!["commit"]!);
+            var after = now == made ? "" : $"; main is now {now}";
+            if (parent != expected)
+                return Stop(tree != trees[i] ? $"raced: #{pr}'s merge commit was made on {parent}, not {expected}, and has tree {tree}, not the candidate's {trees[i]} at that step{after}"
+                    : $"#{pr}'s merge commit was made on {parent}, not {expected}, though its tree is the candidate's at that step{after}");
+            if (tree != trees[i]) return Stop($"#{pr}'s merge commit has tree {tree}, not the candidate's {trees[i]} at that step, on the expected parent: GitHub's squash is not the candidate's{after}");
             if (now != made) return Stop($"main is {now}, not #{pr}'s merge commit {made}: something else wrote main after it");
         }
         return Done(0, $"landing: complete main={landed[^1]!["commit"]} tree={trees[^1]}", complete: true);

@@ -2358,8 +2358,9 @@ candidate's main and one generation), and runs the merge step's own last check o
 commit, the checkpoint and its poster, the recomputed generation). So a batch lands only where the merge step would have
 merged its first member. After each merge main must be exactly the commit that merge made, with the candidate's tree at
 that step; at the first miss, or a refused merge, it stops and merges nothing more, and says how many landed. The merge
-commit's own tree is judged first, so a squash with another tree is said as that even when main has moved on since, and a
-main something else wrote after a right squash is said apart. That check
+commit itself is judged first, whatever main is now, and three misses are said apart: made on another parent with another
+tree is the race O6 counts (`raced:`); another tree on the expected parent is GitHub's squash differing from the candidate's;
+and a main something else wrote after a right squash is a later write. That check
 is a read after a write: it finds a main something else wrote, it does not prevent one, and what then is on main is an
 ordinary untested merge that main's own run tests (docs/design/landing-train.md, section 4). After the last member the
 same check is the after-check: main's tree is the tree the ring tested. No workflow runs it yet (`LandingLandTests`).
