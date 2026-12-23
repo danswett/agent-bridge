@@ -713,8 +713,6 @@ public sealed class SessionService
         // A confirmation is checked as coming from the device on the other end of a channel through
         // the relay, and from nowhere else: on this machine's pipe it is none, and refused as such.
         var confirmed = channel is SecureChannel secure && EscapedApprovals is { } escaped ? escaped.For(secure.PeerId, request) : null;
-        // A resend of a held prompt's answer, which the broker no longer lists once it is settled (docs/host-answers.md step 3).
-        if (ClaudeApprovals is not null && HeldRecalled(request, channel.PeerId) is { } recalled) { return recalled; }
         if (ClaudeApprovals is { } broker && broker.Listed(request.Question) is { } listed)
         {
             // What every answer meets before anything is settled (AnswerService.DeliverCoreAsync): the machine read-only as it is now (G5),
@@ -731,7 +729,6 @@ public sealed class SessionService
             var principal = channel is SecureChannel person ? $"person:{person.PeerId}" : "person:local";
             var held = HeldAnswer(broker, listed, asked?.Question, request, principal, confirmed);
             terminal?.Invoke(held.Outcome);
-            HeldRemember(request, channel.PeerId, held);
             if (held.Outcome == AnswerOutcome.Delivered) { TakeBack(takeBack, answer: true); }
             return held;
         }
@@ -745,46 +742,6 @@ public sealed class SessionService
             TakeBack(takeBack, answer: true);
         }
         return progress ? result with { Timings = watch.Timings } : result;
-    }
-
-    // What a held prompt's answers came to (docs/host-answers.md step 3), in memory only: a held prompt does not outlive the host. Each
-    // request UUID's outcome for the sender, session and question it was first admitted for, and a prompt's first delivered answer, for
-    // 15 minutes, so a resend gets that outcome once the broker has let the prompt go; anything else is a request of its own.
-    sealed record HeldOutcome(string Sender, string Session, string Question, byte[] Digest, AnswerResult Result, DateTimeOffset At);
-    static readonly TimeSpan HeldMemory = TimeSpan.FromMinutes(15);
-    const int HeldMemoryCap = 4096;
-    readonly Dictionary<string, HeldOutcome> heldByRequest = new(StringComparer.Ordinal);
-    readonly Dictionary<(string Session, string Question), HeldOutcome> heldFirst = new();
-
-    static bool Owns(HeldOutcome held, AnswerRequest request, string sender) =>
-        held.Sender == sender && string.Equals(held.Session, request.Id, StringComparison.OrdinalIgnoreCase) && held.Question == request.Question;
-
-    void HeldForget(DateTimeOffset now)
-    {
-        foreach (var (key, held) in heldByRequest.ToList()) { if (now - held.At >= HeldMemory) { heldByRequest.Remove(key); } }
-        foreach (var (key, held) in heldFirst.ToList()) { if (now - held.At >= HeldMemory) { heldFirst.Remove(key); } }
-    }
-
-    AnswerResult? HeldRecalled(AnswerRequest request, string sender)
-    {
-        lock (heldByRequest)
-        {
-            HeldForget(Time.GetUtcNow());
-            if (heldByRequest.TryGetValue(request.Request, out var mine) && Owns(mine, request, sender)) { return mine.Result; }
-            return heldFirst.TryGetValue((request.Id.ToLowerInvariant(), request.Question), out var first) && Owns(first, request, sender)
-                && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(first.Digest, AnswerDigest.Of(request)) ? first.Result : null;
-        }
-    }
-
-    void HeldRemember(AnswerRequest request, string sender, AnswerResult result)
-    {
-        var held = new HeldOutcome(sender, request.Id, request.Question, AnswerDigest.Of(request), result, Time.GetUtcNow());
-        lock (heldByRequest)
-        {
-            HeldForget(held.At);
-            if (heldByRequest.Count < HeldMemoryCap) { heldByRequest.TryAdd(request.Request, held); }
-            if (result.Outcome == AnswerOutcome.Delivered && heldFirst.Count < HeldMemoryCap) { heldFirst.TryAdd((request.Id.ToLowerInvariant(), request.Question), held); }
-        }
     }
 
     // An answer to a Claude permission prompt the host holds (#1003 C1): only to the one listed for that session now, checked as any

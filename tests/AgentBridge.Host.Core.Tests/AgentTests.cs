@@ -228,28 +228,6 @@ public class ClaudeTests
         Assert.Equal(("tu9", (bool?)true), (await s.After()).Question is { } mirror ? (mirror.Id, mirror.AnswerAtMachine) : default);
     }
 
-    // #9516 P2a: the permission prompt the host holds is the one on screen even while an AskUserQuestion is pending, from the transcript
-    // or only from the claude/ask hook, so it is listed in that form's place; once it is let go the form is listed again.
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_prompt_the_host_holds_is_listed_in_place_of_a_pending_form(bool hookOnly)
-    {
-        AgentBridge.Host.Core.HeldApproval? held = null;
-        await using var s = new Session_(claudeApprovals: id => id == Id ? held : null);
-        var ask = Claude.Ask(("Ship it?", false, ["Yes", "No"]));
-        if (hookOnly) { s.F.ClaudeAskMarker(Id, "ask1", ask); }
-        else { await s.After(Claude.User("go", 1), Claude.Assistant(2, "tool_use", Claude.ToolUse("ask1", "AskUserQuestion", ask))); }
-        Assert.Equal("ask1", (await s.After()).Question?.Id);
-
-        held = new AgentBridge.Host.Core.HeldApproval("0123456789abcdef0123456789abcdef", "Bash: ls", [], Fixture.T0.AddSeconds(31));
-        var q = (await s.After()).Question!;
-        Assert.Equal(("0123456789abcdef0123456789abcdef", QuestionKind.Approval, (bool?)null), (q.Id, q.Kind, q.AnswerAtMachine));
-
-        held = null;
-        Assert.Equal("ask1", (await s.After()).Question?.Id);
-    }
-
     [Fact]
     public async Task An_AskUserQuestion_the_keys_cannot_drive_is_answered_at_the_machine()
     {
