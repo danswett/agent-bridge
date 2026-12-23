@@ -44,6 +44,7 @@ public sealed class ApnsTransport(HttpClient http, IApnsSigner? signer, TimeProv
     {
         if (signer is null) { return new(ApnsDelivery.Configuration, "no APNs signing key is configured"); }
         notice ??= new();
+        if (notice.CollapseId is { } id && Encoding.UTF8.GetByteCount(id) > 64) { return new(ApnsDelivery.Rejected, "collapse id over 64 bytes"); }
         var jwt = ProviderToken(signer);
         using var message = new HttpRequestMessage(HttpMethod.Post, new Uri(request.Origin, "/3/device/" + request.Token))
         { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = new ByteArrayContent(request.Body) };
