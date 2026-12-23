@@ -25,8 +25,12 @@ namespace AgentBridge.Inbox.Adapters.Claude;
 // AnswerAsync, with the request's own control_response. NOTHING IS EVER ANSWERED WITHOUT A PERSON: no allow or deny by default, by
 // rule or after a wait, so a turn that asks waits until someone answers, and every message queued behind it waits with it. The
 // runtime's permission_suggestions (such as switching the session to accept edits) are never offered and never applied.
-public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionId, int capacity = ClaudeStreamJsonAdapter.Capacity) : IInboxAdapter, IQuestionSource
+// #8493: a turn whose result line is lost would stay open for ever; one the runtime writes nothing for faults turn-silent (TurnSettle), report-only.
+public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionId, int capacity = ClaudeStreamJsonAdapter.Capacity,
+    Func<TimeSpan, CancellationToken, Task>? wait = null) : IInboxAdapter, IQuestionSource
 {
+    readonly Func<TimeSpan, CancellationToken, Task> after = wait ?? Task.Delay;
+    public Func<DateTimeOffset> Clock { get; init; } = () => DateTimeOffset.UtcNow;
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     // What a request may hold and still be shown whole (C6). Past any of these it is not opened and not cut down: request-unopened.
     public const int MaxQuestions = 16, MaxOptions = 32, MaxTextChars = 4096, MaxRequestInputChars = MaxInputBytes;

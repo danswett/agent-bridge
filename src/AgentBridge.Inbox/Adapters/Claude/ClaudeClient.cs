@@ -29,6 +29,10 @@ public sealed class ClaudeClient(IAcpLines lines)
     // control_cancel_request: the runtime withdrew a request of its own (its turn was interrupted). It must never be answered afterwards.
     public event Action<string>? Withdrawn;
     public event Action<ClaudeToolResult>? ToolResult;
+    // #8493: every JSON line the runtime writes is activity, which keeps an open turn from faulting turn-silent: the session the line names
+    // (null if none) and the tool calls it starts (an assistant tool_use block) and finishes (a tool_result block), since a long tool writes
+    // nothing while it runs. Raised before the line's own event.
+    public event Action<ClaudeActivity>? Activity;
     public event Action? Closed;
     public Task RunAsync() => Task.Run(async () =>
     {
@@ -45,6 +49,7 @@ public sealed class ClaudeClient(IAcpLines lines)
                 catch (JsonException) { continue; }
                 using var parsed = doc;
                 var m = doc.RootElement;
+                Activity?.Invoke(new(null, [], []));
                 switch (Text(m, "type"))
                 {
                     // The runtime also echoes our own control_response lines back; their request ids are never pending, so they fall through.
@@ -141,6 +146,7 @@ public sealed record ClaudeControlRequest(string RequestId, string? Subtype, Jso
 // What the runtime decided about one tool call, from a tool result's tool_result_meta: Decision is "accept" or "reject"; Source says who
 // decided ("user_temporary" and "user_reject" for an answer of ours, "config" for the owner's own rules).
 public sealed record ClaudeToolResult(string ToolUseId, string Decision, string? Source, string? SessionId);
+public sealed record ClaudeActivity(string? SessionId, IReadOnlyList<string> Started, IReadOnlyList<string> Finished);
 public sealed record ClaudeInitialize(string Subtype, string? Hooks);
 // {"subtype":"interrupt"}: ends the turn that is running. Its answer's still_queued lists the messages left waiting, which then run.
 public sealed record ClaudeInterrupt(string Subtype);
