@@ -172,10 +172,12 @@ public static partial class CopilotFormScreen
         // One row only: a box whose words wrapped, or that the CLI cut with an ellipsis, is not read.
         if (text.Length > rule.Length - 3 || text.Any(char.IsControl) || text.EndsWith('…')) { return null; }
         var start = new ScreenCell(2, bottom + 2);
-        // The form's top rule down to the field's heading (the question among them) are held too, so a replacement prompt is not answered.
+        // The form's top rule down to the field's heading (the question among them) are held too, so a replacement prompt is not answered;
+        // and the key hints down to the form's bottom rule, which Locate read, so a form whose hints changed is not typed into.
         return new(bottom + 2, text, text == OtherPlaceholder && cursor == start, start, rule.Length - 2,
             [.. Enumerable.Range(headed[0] - 1, field - headed[0] + 2).Select(r => new ScreenRow(r, rows[r].TrimEnd(' '))),
-                new(labels[0], rows[labels[0]].TrimEnd(' ')), new(bottom, rule), new(bottom + 1, rule), new(bottom + 2, row), new(bottom + 3, rule)]);
+                new(labels[0], rows[labels[0]].TrimEnd(' ')), .. Enumerable.Range(hints, bottom - hints).Select(r => new ScreenRow(r, rows[r].TrimEnd(' '))),
+                new(bottom, rule), new(bottom + 1, rule), new(bottom + 2, row), new(bottom + 3, rule)]);
     }
 
     // Null when the rows show this form at field `index`; otherwise why not, said as a reason
