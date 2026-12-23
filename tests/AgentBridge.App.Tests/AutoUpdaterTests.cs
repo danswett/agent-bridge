@@ -33,6 +33,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     // probe's, #238) advances this clock itself.
     readonly FakeTimeProvider held = new(Make.T0);
     readonly List<string> log = [];
+    // The connection's own log, said when a wait for it runs out (#8319).
+    readonly System.Collections.Concurrent.ConcurrentQueue<string> linkLog = new();
     readonly string app = Path.Combine(Path.GetTempPath(), "abu-" + Guid.NewGuid().ToString("N")[..8]);
     // The app's folder when it is a slot of an installation built under `app`.
     string? appFolder;
@@ -821,7 +823,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         host.Start();
         connection = linkConnect is { } connect
             ? new HostConnection(connect, linkUi ?? new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) }
-            : host.Connect(new LockedDispatcher(), start: false);
+            : host.Connect(new LockedDispatcher(), start: false, log: l => linkLog.Enqueue($"{DateTime.UtcNow:HH:mm:ss.fff} {l}"));
         connection.Start();
         manager = new HostManager(new InstallLayout(appFolder ?? app, host.Folder, "test"), tasks, processes,
             ct => managerConnect?.Invoke(ct) ?? LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct), userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
@@ -2991,7 +2993,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     {
         connection = new(_ => throw new InvalidOperationException("no host connection expected"), new LockedDispatcher());
         manager = new(new InstallLayout(app, host.Folder, "test"), tasks, processes,
-            _ => Task.FromException<LocalChannel>(new IOException("fake absent host")));
+            _ => Task.FromException<LocalChannel>(new IOException("fake absent host")))
+        { StartTimeout = TimeSpan.FromMilliseconds(200), Poll = TimeSpan.FromMilliseconds(10) };
         auto = new(shared ?? new ObservedUpdater(updater, time), connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
     }
 
@@ -5928,6 +5931,42 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.True(updater.Applied);
         Assert.Equal(3, host.Sent(HostOps.Stop).Count);
         Assert.Equal(("0.1.0", betweenTurns ? null : Press), (prefs.UpdatedFrom, prefs.UpdateRequest));
+    }
+
+    // #9035 (vm0X, 16325 to 16349): the host refused every stop for a delivery, so every try ended silently after the
+    // first hold, and nothing said so. Each hold is logged, and holds refusing every try past their bound are "Needs you".
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_install_held_by_delivery_on_every_try_is_logged_each_time_and_told_as_Needs_you_within_its_bound()
+    {
+        updaterUi = new Recording([]);
+        InstallBetweenTurns();
+        await StartAsync();
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+
+        await TwoIdleTicksAsync();
+        await Wait.UntilAsync(() => auto.State.Waiting?.Contains(AutoUpdater.DeliveryHold) == true, "the install held by delivery");
+        var started = time.GetUtcNow();
+        while (time.GetUtcNow() - started < AutoUpdater.DeliveryHoldAtMost)
+        {
+            var stops = host.Sent(HostOps.Stop).Count;
+            Assert.DoesNotContain("Needs you", auto.State.Waiting ?? "");
+            time.Advance(TimeSpan.FromMinutes(5));
+            await auto.TickAsync();
+            await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count > stops && auto.State.Phase == UpdatePhase.Waiting, "the install held again");
+        }
+
+        Assert.False(updater.Applied);
+        Assert.Single(log, l => l.Contains($"waiting to install 0.2.0: {AutoUpdater.DeliveryHold}"));
+        Assert.Equal(host.Sent(HostOps.Stop).Count - 1, log.Count(l => l.Contains("auto-update: still waiting to install 0.2.0 (held ", StringComparison.Ordinal)));
+        Assert.StartsWith("Needs you: the update to 0.2.0", auto.State.Waiting);
+        Assert.Contains(AutoUpdater.DeliveryHold, auto.State.Waiting);
+
+        // The delivery finishes: the next try installs, and nothing is left to tell.
+        host.StopsWhenAsked();
+        time.Advance(TimeSpan.FromMinutes(5));
+        await auto.TickAsync();
+        await Wait.UntilAsync(() => updater.Applied, "the install after delivery");
     }
 
     [Theory]

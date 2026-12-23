@@ -36,12 +36,13 @@ internal sealed class FleetRoleLaunchAdapter : IDisposable
             var machine = readMachine() ?? throw new FleetLaunchDenied("authority-unavailable");
             var caller = FleetRoleAuthorization.CaptureLocal(credentials, credential, launcher, machine.Account, machine.Receiver);
             var (settings, problem) = HostSettings.Load(audit.Profile);
-            if (problem is not null || settings.SectionProblems.Any()) { throw new FleetLaunchDenied("policy"); }
+            if (problem is not null || settings.LaunchProblemsBlocking.Any()) { throw new FleetLaunchDenied("settings"); }
             if (AgentLaunchRequestCheck.Check(JsonSerializer.SerializeToElement(request, ProtocolJson.Options),
                 settings.Launch.Agent(request.Agent ?? "").ExtraArgs, fleet: true) is not null
                 || settings.Agents.Excludes(caller.Subject.Session)
                 || settings.Agents.ExcludedWorkspaces.Contains(request.Workspace ?? "")
-                || request.Permissions == "allowAll" && settings.Agents.InboundLocal.Launch?.AllowAllLaunch != true)
+                // #9067 (owner u74): the allowAll opt-in is enforced only while restrictions are on.
+                || request.Permissions == "allowAll" && settings.Agents.Restrictions && settings.Agents.InboundLocal.Launch?.AllowAllLaunch != true)
             { throw new FleetLaunchDenied("scope"); }
             if (credentials.FleetGrant.Disk.Refusal() is not null) { throw new FleetLaunchDenied("diskLow"); }
             return new(caller, settings.Agents.FleetRoleLaunch, machine,
