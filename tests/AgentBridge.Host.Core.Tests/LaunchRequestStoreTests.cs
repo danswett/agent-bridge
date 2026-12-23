@@ -169,6 +169,7 @@ public sealed class LaunchRequestStoreTests : IDisposable
         {
             Request = "done",
             Claim = "repo/issue",
+            Assignment = new() { Project = "slipgates", Repository = "danswett/agent-bridge", WorkItems = [9062], Prs = [] },
             EndWhenIdle = true,
             DisplayRole = "builder",
             QueueDeadline = _time.GetUtcNow().AddMinutes(10),
@@ -188,6 +189,7 @@ public sealed class LaunchRequestStoreTests : IDisposable
         Assert.Equal(outcome, receipt.State);
         Assert.Equal(queued.QueuedAt.AddHours(2), receipt.ChangedAt);
         Assert.Equal(metadata.Claim, receipt.Claim);
+        Assert.Equal(metadata.Assignment, receipt.Assignment);
         Assert.Equal(metadata.EndWhenIdle, receipt.EndWhenIdle);
         Assert.Equal(metadata.DisplayRole, receipt.DisplayRole);
         Assert.Equal(metadata.QueueDeadline, receipt.QueueDeadline);
