@@ -250,18 +250,24 @@ public sealed class CopilotAcpAdapterTests
     [InlineData(true, "refused")]
     [InlineData(false, "refused")]
     [InlineData(false, "no-off")]
-    [InlineData(false, "absent")]
+    [InlineData(false, "timeout")]
     public async Task A_launch_whose_allow_all_cannot_be_matched_fails_before_any_prompt(bool allowAll, string how)
     {
-        adapter = new(new AcpClient(agent), @"C:\work") { AllowAll = allowAll };
+        var time = new Stepped();
+        adapter = new(new AcpClient(agent), @"C:\work", time: time) { AllowAll = allowAll, ConfigureWithin = TimeSpan.FromHours(1) };
         var negotiate = adapter.NegotiateAsync(default);
         agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
         var values = how == "no-off" ? new[] { "on" } : ["off", "on"];
-        agent.Reply(await agent.Next(), how == "absent" ? """{"sessionId":"sess_1"}""" : """{"sessionId":"sess_1",""" + Configs(Option("allow_all", allowAll ? "off" : "on", values))[1..]);
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1",""" + Configs(Option("allow_all", allowAll ? "off" : "on", values))[1..]);
         if (how == "refused")
         {
             var id = (await Set("allow_all", allowAll ? "on" : "off")).GetProperty("id").GetInt64();
             agent.Say($$"""{"jsonrpc":"2.0","id":{{id}},"error":{"code":-32603,"message":"no"}""" + "}");
+        }
+        if (how == "timeout")
+        {
+            await Set("allow_all", "off");
+            time.Advance(TimeSpan.FromHours(1));
         }
         var failed = await Assert.ThrowsAnyAsync<Exception>(() => negotiate.WaitAsync(HangGuard));
         Assert.StartsWith("acp:permissions-", failed.Message, StringComparison.Ordinal);
@@ -269,15 +275,18 @@ public sealed class CopilotAcpAdapterTests
         Assert.True(await agent.Silent());
     }
 
-    // A runtime that does not advertise allow_all keeps only the spawn flag (AcpPermissions) for an allowAll launch; that is logged, and the launch
-    // goes on. (An Ask launch fails instead: above.)
-    [Fact]
-    public async Task A_runtime_without_allow_all_keeps_the_spawn_flag_and_says_so()
+    // A runtime that does not advertise allow_all keeps the spawn flag alone (AcpPermissions: an Ask spawn carries no allow flag, and one that
+    // would is refused before it starts), so approvals stay as the spawn set them; that is logged, and the launch goes on (Eng m912).
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_runtime_without_allow_all_keeps_the_spawn_flag_and_says_so(bool allowAll)
     {
         var logged = new List<string>();
-        adapter = new(new AcpClient(agent), @"C:\work") { AllowAll = true, Log = logged.Add };
+        adapter = new(new AcpClient(agent), @"C:\work") { AllowAll = allowAll, Log = logged.Add };
         await Ready();
-        Assert.Equal(["allow_all=on: acp:config-not-offered"], logged);
+        Assert.Equal("sess_1", adapter.SessionId);
+        Assert.Equal([$"allow_all={(allowAll ? "on" : "off")}: acp:config-not-offered"], logged);
     }
 
     // #8308 review: a runtime turn and its permission request read while a set is in flight are neither dropped nor answered early: they are
