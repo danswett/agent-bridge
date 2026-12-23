@@ -3847,14 +3847,16 @@ only, the same fields and rules; the native form is that track's decision.
      attachments where the agent has `attachments`, as **Today**.
 
 2. **Machine** (Q4, #7710). Always shown and named, even when it is the only machine: a picker
-   with one entry, so the person reads where it will run. **Today** both clients hide it with one.
+   with one entry, so the person reads where it will run.
    - **Order, in both clients:** this machine first; then the other online machines by name; then
      the offline and unavailable ones by name (case-insensitive, then id). First place never makes
      this machine choosable: unavailable, it is disabled like any other.
    - **An unavailable machine** stays listed, disabled, with its reason from what the client
      already holds: "Offline · last seen 3 h ago" (no age when none is known), "Update needed"
-     (its version is older than Launch needs), "Can't take launches" (it leaves out
-     `sessions.launch`), "View only".
+     (its version is older than Launch needs; not said yet, as no client holds that signal,
+     #9627), "Can't take launches" (it leaves out
+     `sessions.launch`), "View only", "Connecting" (a machine online whose channel is opening or
+     reopening, before its hello says what it offers; the same word in both clients).
      A reason is never invented. A View only machine can still be picked, to show a folder-trust
      question waiting there read-only (rule 7); Launch sends it nothing.
    - **The chosen machine going offline** stays chosen, now with its reason; Launch says why and
