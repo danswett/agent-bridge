@@ -64,7 +64,7 @@ public sealed record AgentPolicy
     public string? ChiefRole { get; init; }
     public AgentPolicyLimits Limits { get; init; } = AgentPolicyLimits.Default;
     // agents.restrictions (#6382): Phase 1 defaults the policy gates (grants, allow-lists, pins, caller checks) off; "on" restores them.
-    // The own-account boundary and the kill switches never depend on it. A bad value is "on".
+    // The own-account boundary and the kill switches never depend on it. A bad value is the Phase-1 default "off", and is said (#6840).
     public bool Restrictions { get; init; }
 
     // "prefix" or "none"; the design forces the prefix for cross-account, so prefix is the default.
@@ -87,7 +87,7 @@ public sealed record AgentPolicy
             switch (p.Name)
             {
                 case "enabled": policy = policy with { Enabled = Switch(p.Value, "agents.enabled", problems) }; break;
-                case "restrictions": policy = policy with { Restrictions = Choice(p.Value, "agents.restrictions", ["off", "on"], "on", problems) == "on" }; break;
+                case "restrictions": policy = policy with { Restrictions = Choice(p.Value, "agents.restrictions", ["off", "on"], "off", problems) == "on" }; break;
                 case "fleetRoleLaunch":
                     policy = policy with { FleetRoleLaunch = FleetRoleLaunchPolicy.Read(p.Value, problems) };
                     break;
