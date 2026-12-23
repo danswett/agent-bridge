@@ -492,7 +492,7 @@
                                                         Style="{StaticResource AbTypeMeta}"
                                                         Foreground="{ThemeResource AbText2}"
                                                         TextWrapping="Wrap"
-                                                        AutomationProperties.AutomationId="MachineUpdates"
+                                                        AutomationProperties.AutomationId="{x:Bind local:Ui.UpdatesId(Id)}"
                                                         Text="{x:Bind Updates, Mode=OneWay}"
                                                         Visibility="{x:Bind local:Ui.Some(Updates), Mode=OneWay, FallbackValue=Collapsed}" />
                                                     <!-- Diagnose (#802): read here, copied only once the person says they reviewed it. -->
