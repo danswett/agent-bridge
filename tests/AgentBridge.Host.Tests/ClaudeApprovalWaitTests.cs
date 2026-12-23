@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBridge.Host.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -234,6 +235,31 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
         await Waiting(Id("echo ok"));
         Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, Id("echo ok"), Shown("echo ok"), "deny"));
         Assert.Equal("deny", Verdict(await ok));
+    }
+
+    // The event value itself (not the event's inner text) carries the lone surrogate escape, so the host's read of the "event" string throws, not Read's.
+    [Fact]
+    public async Task An_event_value_with_a_lone_surrogate_is_none_bad_event_and_the_connection_still_works()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await using var ch = await ConnectAsync(Serve(on: true));
+        var reply = await ch.CallAsync(Op, new { @event = new RawJson("\"\\ud800\"") });
+
+        Assert.Equal(("none", "bad-event"), (Verdict(reply), Reason(reply)));
+        var ok = ch.CallAsync(Op, new { @event = Event("echo ok") });
+        await Waiting(Id("echo ok"));
+        Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, Id("echo ok"), Shown("echo ok"), "deny"));
+        Assert.Equal("deny", Verdict(await ok));
+    }
+
+    // Written to the wire as given: the serializer would otherwise refuse, or unescape, a lone surrogate.
+    [JsonConverter(typeof(RawJsonConverter))]
+    sealed record RawJson(string Text);
+
+    sealed class RawJsonConverter : JsonConverter<RawJson>
+    {
+        public override RawJson Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) => throw new NotSupportedException();
+        public override void Write(Utf8JsonWriter writer, RawJson value, JsonSerializerOptions options) => writer.WriteRawValue(value.Text, skipInputValidation: true);
     }
 
     [Fact]
