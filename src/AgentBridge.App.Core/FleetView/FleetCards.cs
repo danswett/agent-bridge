@@ -143,6 +143,8 @@ namespace AgentBridge.App.Core
         IReadOnlyDictionary<string, FleetCanRun>? fleetCanRun;
         bool rosterCurrent;
         Task? rosterReading;
+        // The account (Fleet.Account) fleetRoster was asked for: its names are that account's only.
+        int? rosterAccount;
         readonly Lock rosterLock = new();
         bool fleetShown;
 
@@ -172,6 +174,7 @@ namespace AgentBridge.App.Core
         async Task ReadRosterOnceAsync(CancellationToken ct)
         {
             FleetRoster? read = null;
+            var account = Fleet?.Account;
             try
             {
                 var pages = new List<JsonElement>();
@@ -188,7 +191,7 @@ namespace AgentBridge.App.Core
                 fleetCanRun = await ReadCanRunAsync(ct) ?? fleetCanRun;
             }
             catch (Exception e) when (e is HostErrorException or IOException or TimeoutException or InvalidOperationException or JsonException or OperationCanceledException) { }
-            if (read is not null) { fleetRoster = read; }
+            if (read is not null) { fleetRoster = read; rosterAccount = account; }
             rosterCurrent = read is not null;
             SyncFleetCards();
             RosterRead?.Invoke();
@@ -198,9 +201,10 @@ namespace AgentBridge.App.Core
         internal event Action? RosterRead;
 
         // The fleet names live sessions hold, as the roster last read says (#7713): no read of its own, so none before the Fleet page has
-        // been shown. A stale copy is no session. Matched as the host matches them (FleetNameIndex: ordinal).
+        // been shown, and none from a roster asked for before an account switch. A stale copy is no session. Matched as the host matches them
+        // (FleetNameIndex: ordinal).
         internal IReadOnlySet<string> LiveFleetNames() =>
-            fleetRoster?.Sessions.Where(s => !s.Stale && !string.IsNullOrWhiteSpace(s.Name)).Select(s => s.Name!.Trim()).ToHashSet(StringComparer.Ordinal)
+            (rosterAccount == Fleet?.Account ? fleetRoster : null)?.Sessions.Where(s => !s.Stale && !string.IsNullOrWhiteSpace(s.Name)).Select(s => s.Name!.Trim()).ToHashSet(StringComparer.Ordinal)
             ?? new HashSet<string>(StringComparer.Ordinal);
 
         // fleet.list canRun, every page (#7654). Null when it fails: a host from before it refuses the request.
