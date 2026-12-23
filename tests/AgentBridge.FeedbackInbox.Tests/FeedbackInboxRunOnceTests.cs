@@ -95,6 +95,20 @@ public sealed class FeedbackInboxRunOnceTests
         Assert.All(store.Unclassified, r => Assert.Equal(Canary, r.PrivateContent));
     }
 
+    // #8429: the one key read serves only the configured key id. A bundle sealed to the recorded public key under any other id is
+    // refused as an invalid envelope, with nothing decrypted and no second secret read.
+    [Fact]
+    public async Task A_bundle_under_another_key_id_is_an_invalid_envelope_even_when_sealed_to_the_recorded_key()
+    {
+        blobs.Items["bundle-1"] = Envelope.Seal(Encoding.UTF8.GetBytes(Canary), "fb-unconfigured", recipient.PublicKey.Export(KeyBlobFormat.RawPublicKey), new byte[16]);
+        var reads = new List<(string, string?)>();
+        Assert.Equal(FeedbackInboxRunOnce.Done, await Run(Custody, reads: reads));
+        Assert.Equal((Secret, (string?)Version), Assert.Single(reads));
+        var record = Assert.Single(store.Unclassified);
+        Assert.Equal(("bundle-1", "invalid-envelope", (string?)null), (record.BundleName, record.UnclassifiedReason, record.PrivateContent));
+        Assert.DoesNotContain("canary", output.ToString(), StringComparison.OrdinalIgnoreCase);
+    }
+
     [Fact]
     public async Task A_missing_key_retries_and_a_public_repository_pauses_with_nothing_filed()
     {

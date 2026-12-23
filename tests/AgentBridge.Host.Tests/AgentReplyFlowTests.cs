@@ -729,6 +729,96 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(AnswerOutcome.Delivered, (await ReplyAsync(ClaudeId, "look", Upload(Png(300)))).Outcome);
     }
 
+    // #7670 review: with the cursor reported, an empty Claude box's handoff checks include its caret, which the idle check holds to
+    // the cursor read with the rows rather than failing for want of one.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_idle_only_send_with_files_types_nothing_while_a_stale_idle_screen_still_shows_a_turn(bool cursor)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        Assert.Equal(SessionStatus.Idle, source.Get(ClaudeId)!.Status);
+        if (cursor) { console.Cursor = new ScreenCell(2, 5); }
+        console.Rows = ClaudeIdle();
+        console.Rows[^1] += " · esc to interrupt";
+        var shot = Upload(Png(100));
+        ReplyRequest Send() => new() { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "look", RequireIdle = true,
+            Attachments = [new AttachmentRef { Id = shot }] };
+
+        var result = await Replier().ReplyAsync(Send(), Peer);
+
+        Assert.Equal((AnswerOutcome.Refused, ReplyRefusal.Busy, ReplyKeyDisposition.NoKeysSent), (result.Outcome, result.Refusal, result.KeyDisposition));
+        Assert.Empty(console.Plans);
+        // The file stays for a retry once the turn has ended.
+        console.Rows = ClaudeIdle();
+        await Replier().ReplyAsync(Send(), Peer);
+        Assert.NotEmpty(console.Plans);
+    }
+
+    // #7670 review: an agent's files to Claude go in the fenced handoff, so a draft, dialog or turn drawn before any key, between chunks
+    // or before Enter stops it, and the @path mentions are part of the proven text.
+    [Theory]
+    [InlineData("none")]
+    [InlineData("before")]
+    [InlineData("between")]
+    [InlineData("enter")]
+    public async Task Files_to_Claude_in_a_handoff_are_mentioned_and_a_dialog_stops_it_before_keys_between_chunks_or_before_Enter(string at)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = ClaudeIdle();
+        var words = "look " + new string('x', 120) + " end";
+        void Dialog() => console.Rows[^1] = "eNtEr To CoNfIrM · eSc To CaNcEl";
+        if (at == "before") { console.BeforeInject = Dialog; }
+        var typed = ""; var first = true;
+        console.OnInject = plan =>
+        {
+            typed += Typed(plan);
+            console.Rows = ClaudeIdle(typed);
+            if (plan.Sends.Any(s => s.Submit != SubmitKey.None))
+            {
+                var id = "toolu_" + Guid.NewGuid().ToString("N");
+                Fixture.Append(claude, ClaudePrompt(typed),
+                    Claude.Assistant(second++, "tool_use", Claude.ToolUse(id, "Read", new JsonObject { ["file_path"] = typed.Split(' ')[0][1..] })),
+                    Claude.ToolResult(id, second++));
+                return;
+            }
+            if (at == "between" && first || at == "enter" && typed.EndsWith(" end", StringComparison.Ordinal)) { console.BeforeInject = Dialog; }
+            first = false;
+        };
+        var shot = Upload(Png(100));
+
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = words,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => words,
+            Attachments = [new AttachmentRef { Id = shot }] }, Peer);
+
+        var outcome = at switch { "none" => AnswerOutcome.Delivered, "before" => AnswerOutcome.Refused, _ => AnswerOutcome.Unconfirmed };
+        Assert.Equal(outcome, result.Outcome);
+        Assert.Equal(at == "before" ? ReplyKeyDisposition.NoKeysSent : ReplyKeyDisposition.MayHaveBeenSent, result.KeyDisposition);
+        Assert.Equal(at == "none" ? 1 : 0, console.Plans.SelectMany(p => p.Plan.Sends).Count(s => s.Submit != SubmitKey.None));
+        if (at != "before") { Assert.StartsWith("@", typed); }
+        if (at is "none" or "enter") { Assert.EndsWith(" end", typed); }
+        if (at == "between") { Assert.DoesNotContain(" end", typed); }
+        // Refused before any key, the file stays for a retry.
+        if (at == "before") { Assert.Equal(1, store.Count); }
+    }
+
+    [Fact]
+    public async Task A_Codex_handoff_with_files_is_refused_before_anything_is_claimed_or_typed()
+    {
+        console.Rows = CodexIdle();
+        var shot = Upload(Png(100));
+
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "look",
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => "look",
+            Attachments = [new AttachmentRef { Id = shot }] }, Peer);
+
+        Assert.Equal((AnswerOutcome.Refused, ReplyKeyDisposition.NoKeysSent), (result.Outcome, result.KeyDisposition));
+        Assert.Empty(console.Plans);
+        Assert.Equal(1, store.Count);
+    }
+
     [Fact]
     public async Task A_Claude_reply_whose_file_is_never_read_is_unconfirmed()
     {
@@ -1318,6 +1408,51 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.True(result.ResumeHandoff is null || await result.ResumeHandoff() != ReplyResult.ResumeCleared);
     }
 
+    // #8504 item 3: a person who begins typing into the empty box between the handoff's two looks gets nothing typed on
+    // the end of their words; nothing is reserved, and the lane keeps the mail queued (Busy).
+    [Theory]
+    [InlineData(ClaudeId)]
+    [InlineData(CodexId)]
+    public async Task A_lane_handoff_types_nothing_when_someone_begins_typing_between_its_two_looks(string id)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        List<string> Shows(string typed) => id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed.Length == 0 ? null : typed);
+        console.Rows = Shows("");
+        console.AfterRead = _ => { console.Rows = Shows("why aren't"); console.AfterRead = null; };
+        var frame = "journal envelope q1 " + new string('x', 110);
+        var reserved = false;
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => { reserved = true; return frame; } }, Peer);
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.Equal(ReplyRefusal.Busy, result.Refusal);
+        Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        Assert.False(reserved);
+        Assert.Empty(console.Plans);
+        Assert.Contains(logged, l => l.Contains("changed between two looks (check=typed)", StringComparison.Ordinal));
+    }
+
+    // #8537 review (CCR r4987201999): the quiet look's wait and second read can outlast the lane's screen evidence, which the
+    // fence would then read as stale on every retry; the evidence is refreshed after the look, before the fence is checked.
+    [Theory]
+    [InlineData(ClaudeId)]
+    [InlineData(CodexId)]
+    public async Task A_lane_handoff_refreshes_its_screen_evidence_after_the_quiet_look(string id)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle(null);
+        var refreshed = clock.GetTimestamp();
+        var reserved = false;
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "journal envelope q1 short",
+            RequireIdle = true, RequireEmptyBox = true,
+            RefreshStillCurrent = () => { refreshed = clock.GetTimestamp(); return Task.CompletedTask; },
+            StillCurrent = () => clock.GetElapsedTime(refreshed) < TimeSpan.FromMilliseconds(500),
+            HandoffText = () => { reserved = true; return "journal envelope q1 short"; } }, Peer);
+        Assert.True(reserved, $"{result.Outcome}: {result.Reason}");
+        Assert.NotEmpty(console.Plans);
+    }
+
     // #8527 review (GsvUR): a box still holding the typed words that the host may not press on (Codex, or a Claude whose
     // fence moved) is read against the transcript first: once that moved past the boundary, the words may have been sent,
     // so the send is never offered again, rather than parked as unverified.
@@ -1675,6 +1810,60 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(1, store.Count);
     }
 
+    // #8710: a lite caller reads attachmentFailed from the flag, never from the reason's words.
+    [Fact]
+    public async Task A_Codex_handoff_with_attachments_is_refused_as_an_attachment_failure()
+    {
+        console.Rows = CodexIdle();
+        var result = await Replier().ReplyAsync(new ReplyRequest
+        {
+            Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "see", StillCurrent = () => true, HandoffText = () => "see",
+            Attachments = [new AttachmentRef { Id = Upload(Png(100)) }],
+        }, Peer);
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.True(result.AttachmentFailed);
+        Assert.Empty(console.Plans);
+    }
+
+    // An attachment id no upload ever had: Claim itself fails, and a Claude target has no other file check to refuse it first.
+    [Fact]
+    public async Task A_claim_failure_is_an_attachment_failure()
+    {
+        console.Rows = ClaudeIdle();
+
+        var result = await ReplyAsync(ClaudeId, "read this", Guid.NewGuid().ToString());
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.True(result.AttachmentFailed);
+        Assert.Empty(console.Plans);
+    }
+
+    [Fact]
+    public async Task A_staging_failure_is_an_attachment_failure()
+    {
+        console.Rows = ClaudeIdle();
+        store.Dispose();
+        store = new AttachmentStore(new AttachmentOptions { StagingRoot = Path.Combine(f.Root, "pro file", "attachments") }, sweep: false);
+
+        var result = await ReplyAsync(ClaudeId, "see", Upload(Png(100)));
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.True(result.AttachmentFailed);
+        Assert.Empty(console.Plans);
+    }
+
+    [Fact]
+    public async Task A_refusal_unrelated_to_attachments_is_not_an_attachment_failure()
+    {
+        console.Rows = CodexIdle();
+        var result = await Replier().ReplyAsync(new ReplyRequest
+        { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "next turn", QueueSubmit = true }, Peer);
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.False(result.AttachmentFailed);
+    }
+
     // ---- helpers ----
 
     string Upload(byte[] bytes, string name = "shot.png", bool direct = false)
@@ -1729,7 +1918,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             if (plan.Final?.Invoke() is { } why) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {why}")); }
             var rows = Rows;
             if (plan.Sends[0].Expect is { } expect && expect.Any(e => e.Row >= rows.Count || Worker.Read(rows[e.Row]) != Worker.Read(e.Text)) ||
-                plan.Sends[0].Checks?.Any(check => !check.Passes(rows)) == true)
+                plan.Sends[0].Checks?.Any(check => !check.Passes(rows, Cursor)) == true)
             {
                 return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, WorkerInjector.ScreenChanged));
             }
@@ -1746,8 +1935,11 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             if (FailReads) { throw new IOException("the console went away"); }
             var rows = Rows;
             AfterRead?.Invoke(rows);
-            return Task.FromResult(new ConsoleScreen([.. rows.Select(Worker.Read)], null));
+            return Task.FromResult(new ConsoleScreen([.. rows.Select(Worker.Read)], null) { Cursor = Cursor });
         }
+
+        // The console cursor the worker reports with the rows; none by default, as a host before #8003.
+        public ScreenCell? Cursor;
 
         // What the agent does once it has been looked at, with what was seen.
         public Action<List<string>>? AfterRead;
