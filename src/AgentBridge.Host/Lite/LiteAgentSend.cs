@@ -7,7 +7,9 @@ namespace AgentBridge.Host.Lite;
 
 // Correlation is the S12a reply marker id when the send asked for a reply and the marker remains (#5658).
 // NothingSent is true only on a refusal this host made before anything left it: an expects-reply one (#5910) or sender custody (#6399).
-public sealed record LiteSendReply(string Outcome, string? Code, string Request, Guid? Correlation = null, string? Attention = null, bool? NothingSent = null, DateTimeOffset? At = null, Guid? ReplyTo = null, int? RetryAfter = null);
+// RedirectedTo is the successor's full session id when a send to an ended id went to it (owner S54); null on a refusal or otherwise.
+public sealed record LiteSendReply(string Outcome, string? Code, string Request, Guid? Correlation = null, string? Attention = null, bool? NothingSent = null, DateTimeOffset? At = null, Guid? ReplyTo = null, int? RetryAfter = null,
+    string? RedirectedTo = null);
 
 // The agent.send pipe op: an agent that passed agent.hello asks its host to send text to a
 // session on another of the person's machines (AP5-lite L7, #1355). The sender is whoever the
@@ -104,7 +106,7 @@ public static partial class LiteAgentSend
         var files = Files(data);
         // This local audit attempt id remains distinct from the caller's optional relay request id.
         var attempt = new AgentAuditEntry("out", Guid.NewGuid().ToString("D"), credentials.PrincipalOf(caller),
-            caller.Chain, Op, $"{machine}/{session}", "attempted");
+            caller.Chain, Op, $"{machine}/{session}", "attempted") { Files = files.Count == 0 ? null : [.. files.Select(f => new AgentAuditFile(Path.GetFileName(f)))] };
         bool written;
         try { written = appendAttempt?.Invoke(attempt, text) == true; }
         catch (Exception) { throw AuditUnavailable(); }
@@ -124,7 +126,7 @@ public static partial class LiteAgentSend
         // node, which the relay admits as the holder's routed node; the audit and any reply marker are bound as before.
         var target = seat is null ? FleetSessionId.ForNode(addressee, session) ?? session : session;
         LiteOutcome outcome;
-        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, target, text, sentAt, priority.Priority, priority.Reason, request, priority.Topic, replyTo) { Seat = seat, Files = files }, ct); }
+        try { outcome = await (sender ?? new LiteOffSender()).SendAsync(caller, new LiteSendInput(machine, target, text, sentAt, priority.Priority, priority.Reason, request, priority.Topic, replyTo) { Seat = seat, Files = files, ExpectsReply = expects }, ct); }
         catch (Exception)
         {
             AppendTerminal("unconfirmed");
@@ -144,17 +146,19 @@ public static partial class LiteAgentSend
             }
             else if (outcome.Kind == LiteKind.Refused) { name = "unconfirmed"; }
         }
-        AppendTerminal(name);
+        AppendTerminal(name, outcome.Files);
         // An older host ignores expectsReply and cannot tell its refusals apart, so the CLI reads any expects-reply refusal
         // as unconfirmed unless this host vouches that nothing left it. A sender custody refusal (#6399) is vouched on every send.
         bool? nothingSent = outcome is { Kind: LiteKind.Refused, NothingSent: true } && (expects || LiteSenderOutbox.IsRefusal(outcome.Code)) ? true : null;
         return new LiteSendReply(name, outcome.Code, outcome.Request, correlation, outcome.Attention, nothingSent,
             outcome.Kind == LiteKind.Delivered ? outcome.At?.ToUniversalTime() : null, outcome.ReplyTo, outcome.Kind == LiteKind.Pending ? outcome.RetryAfter : null);
 
-        void AppendTerminal(string terminal)
+        // The terminal row adds each file's size and sha256 once the sender has read them; the attempt row knew only names.
+        void AppendTerminal(string terminal, IReadOnlyList<LiteFile>? read = null)
         {
             bool terminalWritten;
-            try { terminalWritten = appendAttempt?.Invoke(attempt with { Outcome = terminal }, text) == true; }
+            var row = read is { Count: > 0 } ? attempt with { Outcome = terminal, Files = [.. read.Select(f => new AgentAuditFile(Path.GetFileName(f.Name), f.Size, f.Sha256))] } : attempt with { Outcome = terminal };
+            try { terminalWritten = appendAttempt?.Invoke(row, text) == true; }
             catch (Exception) { throw TerminalAuditUnavailable(); }
             if (!terminalWritten) { throw TerminalAuditUnavailable(); }
         }
@@ -174,8 +178,8 @@ public static partial class LiteAgentSend
     {
         if (!data.TryGetProperty("attachments", out var list) || list.ValueKind == JsonValueKind.Null) { return []; }
         if (list.ValueKind != JsonValueKind.Array || list.GetArrayLength() > AttachmentLimits.PerReply
-            || list.EnumerateArray().Any(p => p.ValueKind != JsonValueKind.String || p.GetString() is not { Length: > 0 } path || !Path.IsPathFullyQualified(path)))
-        { throw new ArgumentException($"refused: badAttachments: attachments are at most {AttachmentLimits.PerReply} full paths to files; nothing was sent"); }
+            || list.EnumerateArray().Any(p => p.ValueKind != JsonValueKind.String || !LiteAttachments.LocalPath(p.GetString())))
+        { throw new ArgumentException($"refused: badAttachments: attachments are at most {AttachmentLimits.PerReply} full paths to files on this machine's own disks; nothing was sent"); }
         return [.. list.EnumerateArray().Select(p => p.GetString()!)];
     }
 
