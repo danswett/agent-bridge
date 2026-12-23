@@ -115,11 +115,10 @@ sealed unsafe partial class TrayIcon : IDisposable
         else { Run(cmd, open, feedback, quit); }
     }
 
-    public void ShowInfo(string text)
+    public void ShowInfo(string text, string title = "Show window")
     {
         var data = Data(0x10);
-        const string title = "Show window";
-        for (var i = 0; i < title.Length; i++) { data.InfoTitle[i] = title[i]; }
+        for (var i = 0; i < Math.Min(title.Length, 63); i++) { data.InfoTitle[i] = title[i]; }
         for (var i = 0; i < Math.Min(text.Length, 255); i++) { data.Info[i] = text[i]; }
         data.InfoFlags = 1;
         if (!Shell_NotifyIconW(NimModify, ref data)) { AppLog.Write("show window tray notification could not be displayed"); }
