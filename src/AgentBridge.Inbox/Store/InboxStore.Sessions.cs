@@ -29,7 +29,7 @@ public sealed partial class InboxStore
         command.CommandText = "PRAGMA user_version";
         var version = (long)command.ExecuteScalar()!;
         if (version is >= 1 and <= 4) { return false; }
-        if (version is not (5 or 6)) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
+        if (version is not (5 or 6 or 7)) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
         command.CommandText = "SELECT 1 FROM sessions WHERE session = $s LIMIT 1";
         command.Parameters.AddWithValue("$s", logicalSession);
         return command.ExecuteScalar() is not null;

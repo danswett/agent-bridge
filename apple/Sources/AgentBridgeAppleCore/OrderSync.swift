@@ -127,6 +127,8 @@ public final class OrderSync {
                 }
                 (version, remoteText) = (gotVersion, opened)
                 if merged == remoteText { return .synced }
+                // A put at Int64.max could never return version + 1; refuse before spending any budget.
+                guard version < Int64.max else { return .notFullySynced("remote-version") }
 
                 if let refusal = spendBudget(reserve: false) { return .notFullySynced(refusal) }
                 phase = "sealer-seal"

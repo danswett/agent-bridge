@@ -360,25 +360,33 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     // replaces an older one that has not gone yet.
     public const string WatchKey = "~watch";
 
-    public void NotifyWatch(string title, string body, IReadOnlyList<WatchNotice>? notices = null)
+    public void NotifyWatch(string title, string body, IReadOnlyList<WatchNotice>? notices = null) => NotifyNeedsYou(WatchKey, title, body, notices);
+
+    // FABLE-TURNS-REVIEW step 2 (HeldMailNotice): urgent mail held behind a headless turn past ten minutes, in the watch digest's class and
+    // kind but its own slot, so neither replaces the other.
+    public const string HeldKey = "~held";
+
+    public void NotifyHeld(string title, string body) => NotifyNeedsYou(HeldKey, title, body, null);
+
+    void NotifyNeedsYou(string key, string title, string body, IReadOnlyList<WatchNotice>? notices)
     {
         lock (gate)
         {
             var now = time.GetUtcNow();
             foreach (var sub in store.All)
             {
-                if (!MayNotify(sub) || !sub.Wants(NoticeKind.Question, WatchKey)) { continue; }
-                outbox.RemoveAll(o => o.Device == sub.Device && o.Session == WatchKey);
+                if (!MayNotify(sub) || !sub.Wants(NoticeKind.Question, key)) { continue; }
+                outbox.RemoveAll(o => o.Device == sub.Device && o.Session == key);
                 outbox.Add(new Outgoing
                 {
                     Device = sub.Device,
-                    Session = WatchKey,
+                    Session = key,
                     Kind = NoticeKind.Question,
-                    Plain = WatchMessage(sub, title, body, now),
+                    Plain = WatchMessage(sub, key, title, body, now),
                     Watch = notices?.ToArray(),
                     Ttl = (int)options.QuestionTtl.TotalSeconds,
                     Urgency = "high",
-                    Topic = PushNotice.Topic(machine.Id, WatchKey),
+                    Topic = PushNotice.Topic(machine.Id, key),
                     Created = now,
                     NotBefore = now,
                     Grant = sub.Grant,
@@ -388,14 +396,14 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         Signal();
     }
 
-    byte[] WatchMessage(PushSubscriber sub, string title, string body, DateTimeOffset at) => PushNotice.Serialize(PushNotice.Fit(new PushMessage
+    byte[] WatchMessage(PushSubscriber sub, string key, string title, string body, DateTimeOffset at) => PushNotice.Serialize(PushNotice.Fit(new PushMessage
     {
         Notification = new PushNotification
         {
             Title = title,
             Body = body,
             Navigate = PushNotice.NavigateNeedsYou(sub.App, machine.Id),
-            Tag = PushNotice.Tag(machine.Id, WatchKey),
+            Tag = PushNotice.Tag(machine.Id, key),
             Data = new PushNoticeData { Kind = NoticeKind.Question, Machine = machine.Id, Session = "", Class = NotificationClass.NeedsYou, At = at },
         },
     }));
@@ -407,7 +415,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             && s.StatusSince == n.Since && s.Question?.Id == n.Question).ToArray() : [];
         if (WatchDigest.Compose(current, WatchDigest.SessionLabel) is not { } digest) { return false; }
         outgoing.Watch = current;
-        outgoing.Plain = WatchMessage(sub, digest.Title, digest.Body, outgoing.Created);
+        outgoing.Plain = WatchMessage(sub, WatchKey, digest.Title, digest.Body, outgoing.Created);
         return true;
     }
 
