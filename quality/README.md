@@ -2368,8 +2368,8 @@ same check is the after-check: main's tree is the tree the ring tested. No workf
 an open pull request into main from this repository's `landing/NAME`, opened by the train's bot login (`--login`, which must
 end in `[bot]`). With `--mode on` and none open it takes `landing-plan`'s batch, builds it with `landing-candidate --publish on`
 and opens the pull request. With one open it reads `landing-verdict`: `pending` waits; `green` lands it with `landing-land`;
-`red` and `void` land nothing. In every case but `pending` it then closes the pull request, deletes the branch and comments
-why. Two open (a race) keeps the oldest. `--mode shadow` is a dry run to the job summary (the Chief and Engineering, Dec 22):
+`red` and `void` land nothing. In every case but `pending` it then comments why, deletes the branch and closes the pull
+request, in that order: a close that fails part way leaves the pull request open, and the next run does it again. Two open (a race) keeps the oldest. `--mode shadow` is a dry run to the job summary (the Chief and Engineering, Dec 22):
 it plans and says which members it would build a candidate for, and stops. It writes nothing to GitHub: no branch, not even
 the builder's scratch branch, and no pull request opened, closed or commented; an open candidate is left alone. So shadow
 shows batch sizes only, not conflicts, how often a batch passes or how long its run takes: nothing builds or tests a batch

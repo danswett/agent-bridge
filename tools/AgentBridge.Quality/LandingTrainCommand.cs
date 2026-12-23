@@ -66,13 +66,15 @@ static class LandingTrainCommand
             output.WriteLine($"::error::landing-train: {what}; nothing more was done");
             return 1;
         }
-        // A sub-command's run: its lines go to the log, and the one line of them that starts with what is asked for ("" if none).
+        // A sub-command's run: its lines go to the log, and the last line of them that starts with what is asked for ("" if
+        // none), read without the workflow annotation a failure is written with.
         (int Exit, string Line) Do(string says, string command, params string[] a)
         {
             using var said = new StringWriter();
             var exit = step(command, a, said);
             output.Write(said.ToString());
-            return (exit, said.ToString().ReplaceLineEndings("\n").Split('\n').LastOrDefault(l => l.StartsWith(says, StringComparison.Ordinal)) ?? "");
+            return (exit, said.ToString().ReplaceLineEndings("\n").Split('\n').Select(l => l.StartsWith("::error::", StringComparison.Ordinal) ? l[9..] : l)
+                .LastOrDefault(l => l.StartsWith(says, StringComparison.Ordinal)) ?? "");
         }
         // Candidates in a state, as "number branch tip" lines: this repository's landing/ branches, opened by the train.
         List<string[]>? Candidates(string query)
@@ -96,12 +98,15 @@ static class LandingTrainCommand
                 at = one.Groups[1].Value;
             }
         }
+        // The pull request is closed last, so a run that fails or dies part way leaves it open and the next run does the
+        // whole of this again: at worst a second comment, never a branch or a reason lost. A branch already gone is fine.
         int Close(string[] c, string why)
         {
             output.WriteLine($"landing: closing candidate #{c[0]} ({c[1]}): {why}");
-            return gh(["api", "-X", "PATCH", api + "pulls/" + c[0], "-f", "state=closed"]).Exit != 0 ? Fail($"candidate #{c[0]} could not be closed")
-                : gh(["api", "-X", "DELETE", api + "git/refs/heads/" + c[1]]).Exit != 0 ? Fail($"the branch {c[1]} could not be deleted")
-                : gh(["api", "-X", "POST", api + $"issues/{c[0]}/comments", "-f", "body=Landing train: closed. " + why]).Exit != 0 ? Fail($"candidate #{c[0]} could not be commented") : 0;
+            if (gh(["api", "-X", "POST", api + $"issues/{c[0]}/comments", "-f", "body=Landing train: closed. " + why]).Exit != 0) return Fail($"candidate #{c[0]} could not be commented");
+            if (gh(["api", "-X", "DELETE", api + "git/refs/heads/" + c[1]]) is { Exit: not 0 } kept && !(kept.Out + kept.Err).Contains("Reference does not exist", StringComparison.Ordinal))
+                return Fail($"the branch {c[1]} could not be deleted");
+            return gh(["api", "-X", "PATCH", api + "pulls/" + c[0], "-f", "state=closed"]).Exit != 0 ? Fail($"candidate #{c[0]} could not be closed") : 0;
         }
 
         if (Candidates("state=open&sort=created&direction=asc") is not { } open) return Fail("the open candidates could not be read");

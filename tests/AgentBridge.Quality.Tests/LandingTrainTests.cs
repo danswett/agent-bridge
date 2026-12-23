@@ -41,6 +41,7 @@ public sealed class LandingTrainTests
                 : method == "POST" && path.EndsWith("/comments", StringComparison.Ordinal) ? "comment " + path : method == "POST" && path == "pulls" ? "pull " + a.First(x => x.StartsWith("head=", StringComparison.Ordinal)) : "other";
             Assert.NotEqual("other", kind);
             if (method != "GET") writes.Add(kind);
+            if (failing == "gone" && method == "DELETE") return (1, "{\"message\":\"Reference does not exist\"}", "gh: Reference does not exist (HTTP 422)");
             if (failing.Split(' ').Contains(kind.Split(' ')[0])) return (1, "", "gh: refused (HTTP 500)");
             if (kind is "open" or "closed")
             {
@@ -107,7 +108,7 @@ public sealed class LandingTrainTests
 
         Assert.Equal((0, $"landing-verdict --repository o/r --pr 30 --main {Main} --tip {tip} --tree {commits[tip].Split(' ')[0]}|landing-land --repository o/r --repo DIR --pr 30 --main {Main} --tip {tip} --members 7@{H7},8@{H8} --output OUT"),
             (run.Exit, string.Join('|', steps)));
-        Assert.Equal(["close pulls/30", "delete git/refs/heads/landing/abcdefab-1", "comment issues/30/comments"], writes);
+        Assert.Equal(["comment issues/30/comments", "delete git/refs/heads/landing/abcdefab-1", "close pulls/30"], writes);
         Assert.Contains("landing: closing candidate #30 (landing/abcdefab-1): landing: complete main=x tree=y\n", run.Log, StringComparison.Ordinal);
     }
 
@@ -147,6 +148,21 @@ public sealed class LandingTrainTests
         open.Add($"30 landing/abcdefab-1 {Chain("7@" + H7)}");
         Assert.Contains("): landing: stopped after 0 of 1: why\n", Run(verdict: "green", land: "landing: stopped after 0 of 1: why").Log, StringComparison.Ordinal);
         Assert.Equal((1, 6), (Run(verdict: "green", failing: "landing-land").Exit, writes.Count));
+        // landing-land writes a failure as a workflow annotation: the reason posted is still that line, not an earlier one.
+        Assert.Contains("): landing: stopped after 1 of 2: main could not be read\n", Run(verdict: "green", land: "landing: landed #7 at x as y\n::error::landing: stopped after 1 of 2: main could not be read").Log, StringComparison.Ordinal);
+    }
+
+    // Closing is resumable: the pull request is closed last, so a write that fails leaves it open for the next run, and a
+    // branch that an earlier, interrupted close already deleted does not stop this one.
+    [Theory]
+    [InlineData("comment", 1, "comment issues/30/comments")]
+    [InlineData("delete", 1, "comment issues/30/comments|delete git/refs/heads/landing/abcdefab-1")]
+    [InlineData("gone", 0, "comment issues/30/comments|delete git/refs/heads/landing/abcdefab-1|close pulls/30")]
+    public void A_close_that_fails_part_way_leaves_the_pull_request_open_and_a_branch_already_gone_is_fine(string failing, int exit, string written)
+    {
+        open.Add($"30 landing/abcdefab-1 {Chain("7@" + H7)}");
+
+        Assert.Equal((exit, written), (Run(verdict: "red", failing: failing).Exit, string.Join('|', writes)));
     }
 
     // One candidate at a time: a race that left two keeps the oldest, whatever order GitHub lists them in.
@@ -158,7 +174,7 @@ public sealed class LandingTrainTests
 
         var run = Run();
 
-        Assert.Equal((0, "close pulls/31|delete git/refs/heads/landing/abcdefab-2|comment issues/31/comments"), (run.Exit, string.Join('|', writes)));
+        Assert.Equal((0, "comment issues/31/comments|delete git/refs/heads/landing/abcdefab-2|close pulls/31"), (run.Exit, string.Join('|', writes)));
         Assert.StartsWith("landing-verdict --repository o/r --pr 30 ", Assert.Single(steps), StringComparison.Ordinal);
     }
 
