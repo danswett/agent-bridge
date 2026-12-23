@@ -1096,7 +1096,10 @@ owner changes them too.
   or draft fact. Both apps read the host's own count, in the same words. Neither shows a figure
   while the machine's rows are not its host's word: offline, reconnecting, or back but with its
   snapshot not yet confirmed (the phone's `stale`, the app's `Machine.Current`). The app's
-  Queue tab badge and note count in the same words ("3 waiting to be typed").
+  Queue tab badge and note count in the same words ("3 waiting to be typed"). Freshness bound:
+  while synced, the figure is live, because each change is pushed with the session. A host that
+  goes silent leaves presence within about 50 s (the relay's 20 s keepalive plus its 30 s
+  timeout), and its figure is hidden from then until a whole snapshot confirms it again.
 - **Line 2 is one line,** cut short at its end; the title is too. Every fact is still in the
   session's header or Details, and the row reads in full to a screen reader (§9.2).
 
@@ -3827,8 +3830,10 @@ slice lands in both. #7717's CI gallery shows each state from fake hosts. Apple 
 only, the same fields and rules; the native form is that track's decision.
 
 1. **The short form** (Q1, #7719). In this order: **Machine**, **Agent**, **Workspace**,
-   **First message**, **Fleet name**, then **More options** and **Launch**. Today all twelve
-   or more fields show at once.
+   **First message**, **Fleet name**, then **More options** and **Launch**. **Today** both
+   clients draw this form, the summary line and the Resume a session link (#7781, #7786, #8455);
+   More options still holds Profile until #7720 (Account), and the PWA's has no May start agents
+   or Role until #7713.
    - **More options** is one disclosure holding, in this order: **Resume**, **Account**,
      **Model**, **Effort**, **Context**, **Permissions**, **Headless**, **May start agents**
      and **Role**. A control that does not apply (rules 4 to 6) is absent, not dimmed.
@@ -3931,8 +3936,10 @@ only, the same fields and rules; the native form is that track's decision.
    - **New sessions only:** absent for Resume, a transfer and a one-shot launch. A resumed
      session's title is never copied in as a fleet name.
    - **Today** in the app (L9a): the suggestion, the check and the error under the box. The
-     roster is the one the Fleet page last read, with no read of its own; names this page sent
-     count as taken until it lists them. The PWA follows in L9b.
+     roster is the one the Fleet page last read, for the account it was read for, with no read of
+     its own; names this page sent count as taken until it lists them. A started launch took the
+     box's name, or its clear: a box still showing it is suggested again, and one typed in since
+     stays. The PWA follows in L9b.
 
 6. **Account** (Q6, #7720). One **Account** picker, under More options, replaces Profile.
    - **Its entries** are the accounts the machine lists for the agent (`agents[].accounts`,
@@ -3972,7 +3979,7 @@ only, the same fields and rules; the native form is that track's decision.
 
    | Outcome | Line | Next |
    |---|---|---|
-   | `started` | none: the new session opens | The session's page, focus on its reply box (A4). Not listed yet: "Session started." with **Open session**, which opens it once it is listed (§7, late registration) |
+   | `started` | none: the new session opens | The session's page, focus on its reply box (A4). Not listed yet: "Session started." with **Open session**, which opens it once it is listed (§7, late registration). Both clients do this today. |
    | `unconfirmed`, or an outcome the client doesn't know | "Started, but not confirmed: *reason*. Check *machine* before launching again." | None. Never retried, and Launch never offers to send it again; a session that registers later reads "Session started." (§7) |
    | `busy` | The host's words, then "Try again in a moment" | Launch comes back after 2 s (§7) |
    | `refused`, no approved folder | "Not launched: no approved folder on *machine*." | **Approve a folder** (rule 7) |

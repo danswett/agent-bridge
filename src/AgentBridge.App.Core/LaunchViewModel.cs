@@ -230,7 +230,20 @@ public sealed partial class LaunchViewModel : Observable
     public IReadOnlyList<Choice> PermissionChoices { get; } = [new(LaunchProtocol.Ask, "Ask permission"), new(LaunchProtocol.AllowAll, "Allow all")];
 
     Choice? resume, agent, workspace, profile, model, effort, context, permissions;
-    public Choice? Resume { get => resume; set => Pick(ref resume, value, redraw: true); }
+    // Copilot review (#8484): the session a resume asked for, from the press (Reload choices may drop it before the refusal comes) or
+    // as a refusal named it, and whether a list has lost it since. Resume is then left unpicked, not quietly New session with the
+    // first message still there, until the person picks again. A resume that started has left the list for that reason, so it ends there.
+    string? refusedResume;
+    bool resumeGone;
+    public Choice? Resume
+    {
+        get => resume;
+        set
+        {
+            if (!filling && value is not null) { refusedResume = null; resumeGone = false; }
+            Pick(ref resume, value, redraw: true);
+        }
+    }
     public Choice? Agent { get => agent; set => Pick(ref agent, value, redraw: true); }
     public Choice? Workspace
     {
@@ -306,7 +319,16 @@ public sealed partial class LaunchViewModel : Observable
     public bool ShowForm => options is not null && !InspectOnly;
     public bool ShowResume { get; private set; }
     public bool ShowResumeIncomplete => ShowForm && options?.ResumableIncomplete is not null;
-    public string ResumeIncompleteText => ResumeIncompleteNotice;
+    public string ResumeIncompleteText => ResumeIncomplete(options?.ResumableIncomplete?.Reason);
+
+    // Eng R5 (Dec 18): a host that could not read which sessions are running says so; any other reason reads as the deadline notice.
+    // Copilot review (#8484): the cause is shown only as a bare type name; one that could carry a path or message is not.
+    public static string ResumeIncomplete(string? reason) =>
+        reason is not null && reason.StartsWith("unreadable: ", StringComparison.Ordinal) && BareTypeName().IsMatch(reason["unreadable: ".Length..])
+            ? $"Can't check running sessions: {reason["unreadable: ".Length..]}. Reload choices to try again."
+            : ResumeIncompleteNotice;
+    [System.Text.RegularExpressions.GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]*$")]
+    private static partial System.Text.RegularExpressions.Regex BareTypeName();
     public bool ShowWorkspace { get; private set; }
     public bool ShowProfile { get; private set; }
     public bool ShowModel { get; private set; }
@@ -442,6 +464,8 @@ public sealed partial class LaunchViewModel : Observable
         sourcesAsked = null;
         error = null;
         SetProblem("");
+        refusedResume = null;
+        resumeGone = false;
         loads++;
         loading = false;
         // Another machine's choices: nothing picked on the last one carries over but the prompt.
@@ -678,7 +702,9 @@ public sealed partial class LaunchViewModel : Observable
                 // session" (and launching one).
                 if (!sourcesKnown && resume is { Value: ['@', ..] } waiting && away.All(c => c.Value != waiting.Value)) { away.Add(waiting); }
                 Resumes = [new Choice("", "New session"), .. o.Resumable.Select(r => new Choice(r.Id, $"{r.Title}{(r.Workspace is { Length: > 0 } w ? $" · {w}" : "")}")), .. away];
-                resume = Keep(Resumes, resume, "");
+                var kept = Keep(Resumes, resume, "");
+                if (refusedResume is { } r && resume?.Value == r && kept?.Value != r) { resumeGone = true; }
+                resume = resumeGone ? null : kept;
                 var resumed = Resumed;
                 var brought = Brought;
                 // A session runs in an agent of its own kind, here as where it was.
@@ -710,7 +736,7 @@ public sealed partial class LaunchViewModel : Observable
                     permissions = PermissionChoices.First(p => p.Value == LaunchProtocol.AllowAll);
                     permissionsSet = true;
                 }
-                ShowResume = o.Resumable.Count > 0 || away.Count > 0;
+                ShowResume = resumeGone || o.Resumable.Count > 0 || away.Count > 0;
                 ShowWorkspace = resumed is null && o.Workspaces.Count > 0;
                 ShowProfile = a?.Profiles is not null;
                 PromptPlaceholder = a?.NeedsPrompt == true && resumed is null && brought is null ? $"{a.Label} starts on a first message: what should it do?" : "What should the session do first? (optional)";
@@ -719,6 +745,7 @@ public sealed partial class LaunchViewModel : Observable
                 NoteWarns = noAgent || noWorkspace;
                 Note = noAgent ? $"No agent is installed on {Name}: install Copilot, Claude or Codex there."
                     : noWorkspace ? $"No folder on {Name} is approved for launching yet. Use {WorkspaceApprovalHint}."
+                    : resumeGone ? "The session picked to resume is no longer offered. Pick New session or another session to resume."
                     : brought is { } b ? $"This copies the session's whole conversation, with its checkpoints and files, from {b.From.MachineName} to {Name}, where it opens as a new session in the workspace picked. It stays on {b.From.MachineName} as it was."
                     : resume is { Value: ['@', ..] } ? "Looking for that session on the account's other machines…"
                     : resumed is not null ? "A resumed session reopens in its own folder." : "";
@@ -729,7 +756,7 @@ public sealed partial class LaunchViewModel : Observable
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
             nameof(AgentNote), nameof(WorkspaceNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote), nameof(PermissionsNote),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(FleetNameError), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ResumeIncompleteText), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(FleetNameError), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);
@@ -779,6 +806,7 @@ public sealed partial class LaunchViewModel : Observable
         var launch = Settings();
         var a = AgentOf(launch.Agent);
         var problem = (launch.Agent is null ? "no agent is installed on this machine" : null)
+            ?? (resumeGone ? "the session picked to resume is no longer offered; pick New session or another session to resume" : null)
             // A session from another machine not found (yet) is never launched as a new one.
             ?? (resume is { Value: ['@', ..] } && launch.Transfer is null ? "the session picked on another machine is still being looked for; try again in a moment" : null)
             ?? (launch.Resume is null && launch.Workspace is null
@@ -818,6 +846,7 @@ public sealed partial class LaunchViewModel : Observable
         }
         SetProblem("");
         lost = null;
+        refusedResume = launch.Resume;
         lastMachine = m;
         lastVia = via;
         lastSource = from;
@@ -886,7 +915,7 @@ public sealed partial class LaunchViewModel : Observable
 
     void Open(Machine m, Delivery e)
     {
-        if (Result(e)?.Session is { } id) { main.Open(m.Key, id, untilItArrives: true); }
+        if (Result(e)?.Session is { } id) { main.Open(m.Key, id, untilItArrives: true, focus: true); }
     }
 
     // via: the Deliveries it came from, when not m's own (this machine's loopback).
@@ -908,6 +937,8 @@ public sealed partial class LaunchViewModel : Observable
         if (outcome is "started" or "unconfirmed") { Headless = true; }
         // A refusal unticks it as a failed send does (a full headless store refuses until the host's options say so): the next press is typed.
         if (outcome == "refused") { Headless = false; }
+        if (outcome == "refused" && m == machine && d.Payload is LaunchRequest { Resume: { } refused }) { refusedResume = refused; }
+        if (outcome is "started" or "unconfirmed" && m == machine && d.Payload is LaunchRequest { Resume: { } resumed } && resumed == refusedResume) { refusedResume = null; resumeGone = false; }
         if (outcome == "started")
         {
             // Only the prompt that went: one typed since for the next launch stays.
@@ -917,7 +948,8 @@ public sealed partial class LaunchViewModel : Observable
         // What it offers has changed: a resumed session is no longer resumable, a worktree counts.
         // An outcome naming a folder-trust question (a busy one, say) is listed again too: whether
         // this app may answer it is the machine's listing's word, for this machine through the relay.
-        if (m == machine && shown && (outcome is "started" or "unconfirmed" || Result(d)?.Trust is not null)) { _ = RefreshAsync(); }
+        // A refused resume may mean the Resume list offered a session it should not have (Copilot review, #8484).
+        if (m == machine && shown && (outcome is "started" or "unconfirmed" || Result(d)?.Trust is not null || outcome == "refused" && (StillHeadless(d) is not null || d.Payload is LaunchRequest { Resume: not null }))) { _ = RefreshAsync(); }
     }
 
     // An outcome this app does not know may still mean a session started, so it reads as
@@ -973,6 +1005,7 @@ public sealed partial class LaunchViewModel : Observable
             "busy" when e.Payload is LaunchRequest { Resume: not null } && e.Reason is { } w && w.StartsWith("Held:", StringComparison.Ordinal)
                 => ($"{(string.IsNullOrEmpty(machineName) ? "The machine" : machineName)} is still finding its sessions. Try Launch again in a moment.", Tone.Progress),
             "busy" => (BusyText(e.Reason), Tone.Warn),
+            "refused" when StillHeadless(e) is { } text => (text, Tone.Warn),
             "refused" => ($"Not launched: {Sentence(e.Reason ?? "the machine refused it")}", Tone.Bad),
             _ => ($"Couldn't launch{(e.Reason is { } f ? $": {Sentence(f)}" : ". Check at the machine.")}{Again(e, machineName)}", Tone.Bad),
         };
@@ -987,6 +1020,16 @@ public sealed partial class LaunchViewModel : Observable
     }
 
     static string NameOr(string? name) => string.IsNullOrEmpty(name) ? "The machine" : name;
+
+    // Chief S54 (Dec 18, owner P1): a resume of a session its keeper still holds, in plain words. A host from before says only the code, without the session.
+    const string ConsoleRetired = "unsupported:console-retired";
+    static string? StillHeadless(Delivery e)
+    {
+        var r = Result(e);
+        if (r?.Code != ConsoleRetired && e.Reason != ConsoleRetired) { return null; }
+        // Copilot review (#8484): a host from before sent the code alone for a stale keeper row or an unreadable store too, so it does not say the session runs.
+        return r?.Session is not null ? "This session is still running headless. Open it instead." : "Couldn't resume this session. If it's still in the session list, open it from there.";
+    }
 
     // What Try again sends: the launch as it was pressed, which the form may no longer show.
     static string Again(Delivery e, string? machineName)

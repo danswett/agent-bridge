@@ -59,12 +59,12 @@ public sealed partial class LaunchViewModel
         return null;
     }
 
-    // A started launch holds its name now: the box, if it still shows it, gets a fresh suggestion past it.
+    // A started launch holds its name now: the box, if it still shows it, gets a fresh suggestion past it. A launch sent with none took the
+    // clear the same way: a box still blank is suggested again. Typed since the launch went, the box stays.
     void FleetNameWent(string? held)
     {
-        if (held is null) { return; }
-        sentFleetNames.Add(held);
-        if (fleetName == held)
+        if (held is not null) { sentFleetNames.Add(held); }
+        if (fleetName == (held ?? ""))
         {
             suggesting = true;
             try { FleetName = ""; }

@@ -25,6 +25,24 @@ public static class McpTools
     public static async Task<JsonObject> PipeAsync(IMcpCalls host, string op, JsonObject data, CancellationToken ct = default) =>
         Node(await host.CallAsync(op, data, ct: ct)) as JsonObject ?? throw new McpToolException($"Invalid {op} response.");
 
+    // turn.cancel (#8972). Every answer carries the request key, the tool's own when the caller gave none, so a lost or late answer
+    // (unconfirmed) can be resent under the SAME key; the host's refusals stay errors in its words.
+    public static async Task<JsonObject> CancelTurnAsync(IMcpCalls host, string session, string? request, CancellationToken ct = default)
+    {
+        request ??= Guid.NewGuid().ToString("D");
+        JsonNode? reply;
+        try { reply = Node(await host.CallAsync(TurnCancelOp.Op, new JsonObject { ["request"] = request, ["session"] = session }, ct: ct)); }
+        catch (Exception e) when (e is McpToolException { Kind: McpFailure.Unavailable } or JsonException) { return CancelTurnUnreached(request); }
+        // A missing or non-object answer proves nothing either way, so it is unconfirmed too, and keeps the key for the resend.
+        if (reply is not JsonObject answer) { return new JsonObject { ["request"] = request, ["outcome"] = "unconfirmed", ["reason"] = "invalid-answer" }; }
+        answer["request"] = request;
+        return answer;
+    }
+
+    // No host to ask (it stopped, or never answered): unconfirmed with the key, as a lost answer is, so the resend reuses it.
+    public static JsonObject CancelTurnUnreached(string? request) =>
+        new() { ["request"] = request ?? Guid.NewGuid().ToString("D"), ["outcome"] = "unconfirmed", ["reason"] = "unavailable" };
+
     public static async Task<JsonObject> ResumeAsync(IMcpCalls host, JsonObject data, CancellationToken ct = default)
     {
         try
@@ -195,7 +213,9 @@ public static class McpTools
         var data = new FleetLaunchInput(1, id, Guid.Empty, (string?)options["name"] ?? $"MCP {id:D}",
             (string?)options["workspace"] ?? "", (string)options["agent"]!, Target: machine, Model: role is null ? (string?)options["model"] : role.Model,
             LaunchProfile: (string?)options["profile"], Effort: effort, Context: context, Permissions: permissions, Prompt: prompt,
-            DisplayRole: role?.Kind, Headless: headless, Resume: (string?)options["resume"], Replaces: (string?)options["replaces"]);
+            DisplayRole: role?.Kind ?? (string?)options["display_role"], Headless: headless, Resume: (string?)options["resume"], Replaces: (string?)options["replaces"],
+            // #8971: false is --end-when-idle left out, so the launch binds as the CLI's.
+            EndWhenIdle: options["end_when_idle"] is JsonValue ev && ev.TryGetValue<bool>(out var ends) && ends ? true : null);
         var answer = new JsonObject { ["request"] = request, ["launch_request"] = id.ToString("D"), ["registered"] = false };
         if (machine is not null) { answer["machine"] = machine; }
         FleetLaunchReceipt Read(JsonElement wire)
@@ -264,13 +284,16 @@ public static class McpTools
     // signs it as this session's credential, judges the target by the same-person rule (#5881) and audits it; every rule and code is the
     // host's. The common mapper preserves its evidence; MCP stays single-attempt so a caller timeout cannot leave a retry running.
     public static async Task<JsonObject> SendAsync(IMcpCalls host, string? machine, string? session, string text, CancellationToken ct = default,
-        string priority = "normal", string? reason = null, bool expectsReply = false, string? role = null, IReadOnlyList<string>? attachments = null)
+        string priority = "normal", string? reason = null, bool expectsReply = false, string? role = null, IReadOnlyList<string>? attachments = null,
+        string? requestId = null, string? replyTo = null)
     {
+        // As CLI send --reply-to (#8970): a malformed correlation becomes Guid.Empty, which the shared send refuses as invalidArgument.
+        Guid? thread = replyTo is null ? null : AgentLiteSender.ValidRequest(replyTo) ? Guid.Parse(replyTo) : Guid.Empty;
         // By role (R2, #6866) the target is the role's seat holder, resolved like an ID; the typed send checks the role.
         var byId = role is not null || machine is null || expectsReply || session!.Length != 29;
         using var error = new StringWriter();
-        var result = await SendCommands.ExecuteAsync(role is not null ? new(machine, null, null, text, priority, reason, expectsReply, Role: role, Attachments: attachments)
-            : new(machine, byId ? null : session, byId ? session : null, text, priority, reason, expectsReply, Attachments: attachments),
+        var result = await SendCommands.ExecuteAsync(role is not null ? new(machine, null, null, text, priority, reason, expectsReply, RequestId: requestId, ReplyTo: thread, Role: role, Attachments: attachments)
+            : new(machine, byId ? null : session, byId ? session : null, text, priority, reason, expectsReply, RequestId: requestId, ReplyTo: thread, Attachments: attachments),
             "", "default", null, CallAsync, error, ct: ct, retryBusy: false);
         var answer = JsonSerializer.SerializeToNode(result.Reply, ProtocolJson.Options)!.AsObject();
         answer["machine"] = machine;
