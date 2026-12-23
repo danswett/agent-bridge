@@ -604,6 +604,39 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         Assert.Equal(skipped, args.Contains(Launchers.SkipBypassWarning));
     }
 
+    // #9518 review: a pin revoked during the starter's own waits, after the launch's last look, starts nothing: the arguments
+    // already carry the yes, so the starter's final fence asks again and the launch is refused before the agent runs.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_person_pin_revoked_while_the_starter_waits_starts_no_Claude_with_its_warning_skipped(bool revoked)
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        screens.Rows = [" WARNING: Claude Code running in Bypass Permissions mode", "", " ❯ 1. No, exit", "   2. Yes, I accept"];
+        var store = new TrustedPeerStore(Path.Combine(f.Root, "bypass-starter"), host.Key.Public, () => host.Relay.AccountId);
+        store.Reset();
+        store.Put(client.Key.Public, TrustedPeerStore.Person, DateTimeOffset.UtcNow.AddHours(1));
+        using var pins = new RemoteAuthorization(true, store);
+        var device = Wire.DeviceId(client.Key.Public);
+        var launcher = Launcher(Config());
+        launcher.RemoteFolderTrust = true;
+        launcher.TrustDevices = [device];
+        launcher.BypassPerson = d => pins.HasRole(d, TrustedPeerStore.Person);
+        starter.Connecting = _ => { if (revoked) { store.Revoke(client.Key.Public); } };
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "claude", Workspace = "App", Prompt = "go", Permissions = LaunchProtocol.AllowAll, BypassBy = device };
+
+        var result = await launcher.LaunchAsync(request, device);
+
+        if (revoked)
+        {
+            Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+            Assert.Contains("Bypass Permissions", result.Reason);
+            Assert.Empty(starter.Specs);
+        }
+        else { Assert.Contains(Launchers.SkipBypassWarning, Assert.Single(starter.Specs).Arguments); }
+    }
+
     [Fact]
     public async Task A_Claude_launch_with_no_yes_from_a_device_keeps_its_Bypass_Permissions_warning()
     {
