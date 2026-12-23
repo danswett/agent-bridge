@@ -18,7 +18,7 @@ public sealed class CiClusterPrsTests
         var cluster = Assert.Single(clusters);
         Assert.Equal("A.Shared", cluster.Test);
         Assert.Equal([1, 2], cluster.Failures.Select(x => x.Pr));
-        Assert.Equal(new CiClusterFailure(1, "h1", "ubuntu-latest", 1, 100, 1000, Now.AddHours(-1)), cluster.Failures[0]);
+        Assert.Equal(new CiClusterFailure(1, "h1", "ubuntu-latest", 1, 100, 1000, Now.AddHours(-1), "b1"), cluster.Failures[0]);
         Assert.DoesNotContain(f.Calls, c => c[1] == $"repos/{Repo}/actions/runs/300/artifacts?per_page=100");
         Assert.Empty(s.Warnings);
         Assert.Empty(s.Incomplete);
@@ -69,12 +69,12 @@ public sealed class CiClusterPrsTests
         var (_, spent) = calls.Clusters();
         Assert.Equal(CiClusterSession.MaxCalls, calls.Calls.Count);
         Assert.Equal(["the 150-call budget was spent", .. Enumerable.Range(150, 6).Select(n => $"PR #{n} run {n * 100} test-hang-ubuntu-latest-1 not read (artifact list unreadable)")],
-            spent.Incomplete);
+            spent.Incomplete.Where(i => !i.Contains(" has no ", StringComparison.Ordinal)));
         Assert.Contains("PR #150 run 15000's artifacts unreadable (the 150-call budget is spent).", spent.Warnings);
     }
 
     [Fact]
-    public void A_missing_expired_or_oversized_artifact_names_no_tests()
+    public void A_missing_expired_or_oversized_artifact_names_no_tests_and_is_unread()
     {
         var f = new CiClusterFixture();
         f.Prs(f.Failed(1, ["T.X"]), f.Failed(2, ["T.X"]), f.Failed(3, ["T.X"]));
@@ -86,7 +86,7 @@ public sealed class CiClusterPrsTests
         Assert.Empty(clusters);
         Assert.Equal([$"repos/{Repo}/actions/artifacts/101/zip"], f.Downloads);
         Assert.StartsWith("PR #3 run 300 test-hang-ubuntu-latest-1 not read (it lists", Assert.Single(s.Warnings), StringComparison.Ordinal);
-        Assert.Equal(["PR #3 run 300 test-hang-ubuntu-latest-1 not read"], s.Incomplete);
+        Assert.Equal(["PR #2 run 200 has no test-hang-ubuntu-latest-1", "PR #3 run 300 test-hang-ubuntu-latest-1 not read"], s.Incomplete);
     }
 
     [Theory]
@@ -122,7 +122,7 @@ public sealed class CiClusterPrsTests
             """{"total_count":1,"artifacts":[{"name":"coverage-ubuntu-latest-1","id":302,"expired":false}]}""";
         var (clusters, s) = f.Clusters();
         Assert.Empty(clusters);
-        Assert.Equal(["PR #2 run 200 test-hang-ubuntu-latest-1 not read (past the run's first 100 artifacts)"], s.Incomplete);
+        Assert.Equal(["PR #2 run 200 has no test-hang-ubuntu-latest-1 (past the run's first 100 artifacts)", "PR #3 run 300 has no test-hang-ubuntu-latest-1"], s.Incomplete);
     }
 
     [Fact]
@@ -147,7 +147,7 @@ public sealed class CiClusterPrsTests
         var (_, s) = f.Clusters();
         Assert.Empty(f.Downloads);
         Assert.Equal(["PR #149 run 14900 test-hang-ubuntu-latest-1 not read (the 150-call budget is spent)."], s.Warnings);
-        Assert.Equal(["the 150-call budget was spent", "PR #149 run 14900 test-hang-ubuntu-latest-1 not read"], s.Incomplete);
+        Assert.Equal(["the 150-call budget was spent", "PR #149 run 14900 test-hang-ubuntu-latest-1 not read"], s.Incomplete.Where(i => !i.Contains(" has no ", StringComparison.Ordinal)));
     }
 
     [Fact]
