@@ -2364,6 +2364,21 @@ and a main something else wrote after a right squash is a later write. That chec
 is a read after a write: it finds a main something else wrote, it does not prevent one, and what then is on main is an
 ordinary untested merge that main's own run tests (docs/design/landing-train.md, section 4). After the last member the
 same check is the after-check: main's tree is the tree the ring tested. No workflow runs it yet (`LandingLandTests`).
+`agent-bridge-quality landing-train` (slice T5c) is the train: one step a run, with its state on GitHub only. A candidate is
+an open pull request into main from this repository's `landing/NAME`, opened by the train's bot login (`--login`, which must
+end in `[bot]`). With `--mode on` and none open it takes `landing-plan`'s batch, builds it with `landing-candidate --publish on`
+and opens the pull request. With one open it reads `landing-verdict`: `pending` waits; `green` lands it with `landing-land`;
+`red` and `void` land nothing. In every case but `pending` it then closes the pull request, deletes the branch and comments
+why. Two open (a race) keeps the oldest. `--mode shadow` is a dry run to the job summary (the Chief and Engineering, Dec 22):
+it plans and says which members it would build a candidate for, and stops. It writes nothing to GitHub: no branch, not even
+the builder's scratch branch, and no pull request opened, closed or commented; an open candidate is left alone. So shadow
+shows batch sizes only, not conflicts, how often a batch passes or how long its run takes: nothing builds or tests a batch
+until `on`. What it knows of a candidate (its
+main, members and tree) it reads from the candidate's own commits, never from a title or body, and `landing-land` judges
+every member again, at the head the verdict was read on. It does not rebuild a failing set for ever: after a red candidate
+on the same main the next batch is the first half of its members, a member that was red alone is left out until main moves
+or its head changes, and a batch that was already green on this main is not tested again. A landing that stops part way
+leaves the rest to the merge step's one merge a run. No workflow runs it yet (`LandingTrainTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
