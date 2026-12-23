@@ -331,7 +331,8 @@ Relays advertise `rosterLifecycleV1` (#5743; design/roster-contract.md "View, id
 connection, and only once the same host floor as cut 7 is confirmed (passed as off today), does a host add optional session
 `lifecycle`, and only for a session it launched from a launch request record: `{class, policyRef, endWhenIdle, keepAlive?,
 protected?}`. `policyRef` is that latest launched record's id (at most 64 of letters, digits, `-`, `_` and `.`).
-`endWhenIdle` is the record's. `class` labels the launch: `persistent` for a lead, `reviewer-once` for a reviewer that ends
+`endWhenIdle` is the record's when it gives one; left unsaid, it is `true` for a reviewer (as the stop path reads it) and
+`false` otherwise, so it is the effective value, not the record's copied. `class` labels the launch: `persistent` for a lead, `reviewer-once` for a reviewer that ends
 when idle, `builder-assignment` for a builder, and `manual` otherwise. The role is self-declared in the launch, so `class` only
 labels: no reaper, stop or keep decision may read it from this row. `keepAlive` is published only as `false`, when the session
 ends when idle; `protected` only when the host config, read again for each publication as the reaper reads it each cycle,
