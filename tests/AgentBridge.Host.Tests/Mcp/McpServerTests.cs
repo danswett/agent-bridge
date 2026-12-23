@@ -815,6 +815,27 @@ public sealed class McpServerTests
         Assert.Equal((cli, (string?)printed["outcome"], (string?)printed["code"]), ((int?)answer["exit_code"], (string?)answer["outcome"], (string?)answer["code"]));
     }
 
+    // A stopped host is a lost cancel_turn answer too: unconfirmed, naming the caller's key or the one the tool made, to resend.
+    [Fact]
+    public async Task Cancel_turn_to_a_stopped_host_is_unconfirmed_and_names_its_key()
+    {
+        const string Target = "11111111-1111-4111-8111-111111111111", Key = "22222222-2222-4222-8222-222222222222";
+        var conn = new Conn("agent:m/s", "sessions.read");
+        var calls = 0;
+        var replies = await RunAsync(() => Task.FromResult<IMcpConnection?>(calls++ == 0 ? conn : null),
+            """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""",
+            Call(2, "cancel_turn", "{\"session_id\":\"" + Target + "\",\"request_id\":\"" + Key + "\"}"), Call(3, "cancel_turn", "{\"session_id\":\"" + Target + "\"}"));
+        foreach (var (reply, key) in new[] { (replies[1], (string?)Key), (replies[2], null) })
+        {
+            var result = reply["result"]!;
+            Assert.NotEqual(true, (bool?)result["isError"]);
+            var answer = result["structuredContent"]!;
+            Assert.Equal(("unconfirmed", "unavailable"), ((string?)answer["outcome"], (string?)answer["reason"]));
+            if (key is null) { Assert.True(Guid.TryParse((string?)answer["request"], out _)); } else { Assert.Equal(key, (string?)answer["request"]); }
+        }
+        Assert.Empty(conn.Ops);
+    }
+
     // The host stopping after tool discovery leaves no connection to ask: the same hostUnavailable, not an isError text.
     [Fact]
     public async Task Read_send_receipt_reports_a_stopped_host_as_cli_send_status_does()
