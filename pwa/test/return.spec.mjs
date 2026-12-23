@@ -253,9 +253,17 @@ test('the relay link down when the grace ends puts a strip in the title row at i
   await advanceAwayClock(page, 600);
   const strip = page.locator('#connection-strip');
   await expect(strip).toBeVisible();
-  await expect(strip).toHaveAttribute('role', 'status');
-  await expect(strip).toHaveAttribute('aria-live', 'polite');
+  // The strip is unhidden with its words in it, so a live region already on the page says them (#4338 review).
+  const said = page.locator('#connection-said');
+  await expect(said).toHaveAttribute('role', 'status');
+  await expect(said).toHaveAttribute('aria-live', 'polite');
+  await expect(said).toHaveText(await strip.textContent());
+  expect(await said.evaluate((s) => getComputedStyle(s).visibility)).toBe('visible');
+  expect(await strip.getAttribute('aria-live')).toBeNull();
   expect((await head.boundingBox()).height).toBe(height);
+  await page.evaluate(() => { window.agentBridgeDemo.connection.ready = true; window.agentBridgeDemo.page.refresh(); });
+  await expect(strip).toBeHidden();
+  await expect(said).toHaveText('');
 });
 
 test('a question held for a return is aria-disabled at once, a press says Updating… that stays through 600 ms, and nothing is sent', async ({ page }) => {
@@ -318,6 +326,7 @@ test('focus on the sort control when the strip takes the title row goes to the s
   await advanceAwayClock(page, 3100);
   await expect(page.locator('#connection-strip')).toBeVisible();
   await expect(page.locator('#connection-strip')).toBeFocused();
+  await expect(page.locator('#connection-said')).toHaveText('');
 });
 
 test('a lane entry held for a return is aria-disabled at once, a press says Updating… and sends nothing, and answers again once the list is whole', async ({ page }) => {
