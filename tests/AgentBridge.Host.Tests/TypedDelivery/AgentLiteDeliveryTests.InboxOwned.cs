@@ -265,6 +265,31 @@ public sealed partial class AgentLiteDeliveryTests
         if (path == "lane") { Assert.Equal(LiteDoorbell.Unproven, (await ((ILiteReplayQuery)deliver).QueryAsync(envelope, "hi", default)).Doorbell); }
     }
 
+    // #8562 review: a same-ID replay routes nothing, so it reports the reason read when the message was routed, not the reader's proof now.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_replay_reports_the_doorbell_read_when_it_was_routed_whatever_the_reader_proves_since(bool provenFirst)
+    {
+        var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
+        using var lane = Composition(f);
+        var proven = provenFirst;
+        var deliver = InboxDeliver(f, [], lane: lane, owners: new InboxOwned("someone-else"),
+            bell: s => s == Target && !proven ? LiteDoorbell.Unproven : null);
+        var envelope = Envelope("hi", target: "agent_bridge_aaaaaaaaaaaaaaaa");
+        var routed = provenFirst ? null : LiteDoorbell.Unproven;
+
+        var first = await deliver.DeliverAsync(envelope, "hi", default);
+        proven = !provenFirst;
+        var again = await deliver.DeliverAsync(envelope, "hi", default);
+        var queried = await ((ILiteReplayQuery)deliver).QueryAsync(envelope, "hi", default);
+
+        Assert.NotEqual(LiteKind.Refused, first.Outcome);
+        Assert.Equal(routed, first.Doorbell);
+        Assert.Equal(routed, again.Doorbell);
+        Assert.Equal(routed, queried.Doorbell);
+    }
+
     [Fact]
     public async Task A_session_the_gate_does_not_name_keeps_the_typed_path()
     {

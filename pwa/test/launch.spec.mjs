@@ -738,6 +738,53 @@ test.describe('on a phone', () => {
     await expect.poll(async () => (await log(page)).length).toBe(2);
     expect((await log(page))[1]).toMatchObject({ resume: other });
   });
+
+  // #8484 review: Reload choices can drop the session while its resume is still on its way. The pick is held from the press, not
+  // only from the refusal, so the refusal arriving after it still leaves Resume unpicked.
+  test('a resume whose session leaves a list reloaded before its refusal waits for a pick', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await settled(page);
+    await script(page, { outcome: 'refused', reason: 'unsupported:console-retired', session: '02d9e5d5-6b35-49bd-b083-39572fbff648' });
+    await field(page, 'prompt').fill('Carry on with the flaky test.');
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
+    await launchButton(page).tap();
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, resumable: [] }; });
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(field(page, 'resume').locator(`option[value="${RESUMABLE}"]`)).toHaveCount(0);
+    await expect(field(page, 'resume')).toHaveJSProperty('selectedIndex', -1);
+
+    await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    await expect(field(page, 'resume')).toHaveJSProperty('selectedIndex', -1);
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Not launched: the session picked to resume is no longer offered; pick New session or another session to resume.');
+    expect(await log(page)).toHaveLength(1);
+  });
+
+  // A resume that started has left the list for that reason: the next launch is New session again, not held.
+  test('a resume that started after its session left a reloaded list does not hold the next launch', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await settled(page);
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
+    await launchButton(page).tap();
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; window.__offered = h.launchOptions.resumable; h.launchOptions = { ...h.launchOptions, resumable: [] }; });
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(field(page, 'resume').locator(`option[value="${RESUMABLE}"]`)).toHaveCount(0);
+
+    // The machine decides after the hold, against what it offers then: the session is there to resume.
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, resumable: window.__offered }; h.releaseResponses(); });
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    await openPanel(page);
+    await expect(field(page, 'resume')).toHaveValue('');
+    await field(page, 'prompt').fill('Next one.');
+    await launchButton(page).tap();
+    await expect.poll(async () => (await log(page)).length).toBe(2);
+    expect((await log(page))[1]).toMatchObject({ prompt: 'Next one.' });
+  });
 });
 
 // Bringing a session that ended on another machine (docs/protocol/v1-transfer.md): Studio PC, the

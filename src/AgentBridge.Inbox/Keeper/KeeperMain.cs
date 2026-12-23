@@ -5,12 +5,13 @@ namespace AgentBridge.Inbox.Keeper;
 // The launch a keeper runs, as the host that spawned it wrote it on the keeper's command line. It needs no other trust: only the process the
 // host spawned for this request and nonce can register (KeeperRegistration), so a keeper started by anyone else never starts a runtime.
 // Exactly these flags, each once; anything else is refused, never guessed. Resume: the session a keeper spawned again after an app update loads
-// (ACP session/load) instead of starting a new one.
+// (ACP session/load) instead of starting a new one. Effort, mode and context: what the keeper applies after the session starts (ACP session/set_config_option).
 // Agent (X4): which runtime the keeper runs. Absent on the command line it is Copilot, so a Copilot keeper's command line is exactly
 // what it was. Codex runs `codex app-server`; Plan (`--mode plan`, Codex only) starts its turns in Plan mode, an explicit launch
-// choice (owner-approved Dec 16) because Codex asks its blocking questions only there and works differently in it.
+// choice (owner-approved Dec 16) because Codex asks its blocking questions only there and works differently in it. On a Copilot
+// keeper `--mode` is Mode, the ACP mode it sets like effort and context; on a Codex keeper it is Plan, and only `plan` is taken.
 public sealed record KeeperArguments(Guid RequestId, Guid Nonce, string WorkingDirectory, string Permissions, string? Model, string? Resume = null,
-    string Agent = KeeperArguments.Copilot, bool Plan = false)
+    string Agent = KeeperArguments.Copilot, bool Plan = false, string? Effort = null, string? Mode = null, string? Context = null)
 {
     public const string Copilot = "copilot", Codex = "codex";
     const string Bad = "keeper:bad-arguments";
@@ -25,8 +26,11 @@ public sealed record KeeperArguments(Guid RequestId, Guid Nonce, string WorkingD
         List<string> args = ["--request", RequestId.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", WorkingDirectory, "--permissions", Permissions];
         if (Model is not null) { args.AddRange(["--model", Model]); }
         if (Resume is not null) { args.AddRange(["--resume", Resume]); }
+        if (Effort is not null) { args.AddRange(["--effort", Effort]); }
         if (Agent != Copilot) { args.AddRange(["--agent", Agent]); }
         if (Plan) { args.AddRange(["--mode", "plan"]); }
+        else if (Mode is not null) { args.AddRange(["--mode", Mode]); }
+        if (Context is not null) { args.AddRange(["--context", Context]); }
         return args;
     }
 
@@ -35,7 +39,7 @@ public sealed record KeeperArguments(Guid RequestId, Guid Nonce, string WorkingD
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i < args.Count; i += 2)
         {
-            if (args[i] is not ("--request" or "--nonce" or "--cwd" or "--permissions" or "--model" or "--resume" or "--agent" or "--mode") || i + 1 >= args.Count
+            if (args[i] is not ("--request" or "--nonce" or "--cwd" or "--permissions" or "--model" or "--resume" or "--effort" or "--mode" or "--context" or "--agent") || i + 1 >= args.Count
                 || !values.TryAdd(args[i], args[i + 1]))
             {
                 throw new ArgumentException(Bad, nameof(args));
@@ -46,16 +50,18 @@ public sealed record KeeperArguments(Guid RequestId, Guid Nonce, string WorkingD
             || !values.TryGetValue("--cwd", out var cwd) || !Path.IsPathFullyQualified(cwd)
             || !values.TryGetValue("--permissions", out var permissions) || permissions is not (AcpPermissions.Ask or AcpPermissions.AllowAll)
             || values.TryGetValue("--model", out var model) && string.IsNullOrWhiteSpace(model)
+            || values.TryGetValue("--effort", out var effort) && string.IsNullOrWhiteSpace(effort)
+            || values.TryGetValue("--context", out var context) && string.IsNullOrWhiteSpace(context)
             || values.TryGetValue("--resume", out var resume) && (!Guid.TryParseExact(resume, "D", out var session) || session.ToString("D") != resume)
             || values.TryGetValue("--agent", out var agent) && agent is not (Copilot or Codex)
-            // Plan is Codex's alone, and the only mode there is to ask for.
-            || values.TryGetValue("--mode", out var mode) && (mode != "plan" || agent != Codex))
+            // Plan is the only mode there is to ask a Codex keeper for; a Copilot keeper's mode is any it names (its ACP mode).
+            || values.TryGetValue("--mode", out var mode) && (agent == Codex ? mode != "plan" : string.IsNullOrWhiteSpace(mode)))
         {
             throw new ArgumentException(Bad, nameof(args));
         }
         if (agent == Codex && permissions != AcpPermissions.AllowAll) { throw new ArgumentException(CodexNeedsAllowAll, nameof(args)); }
         if (agent == Codex && resume is not null) { throw new ArgumentException(CodexResumeUnsupported, nameof(args)); }
-        return new(requestId, nonceId, cwd, permissions, model, resume, agent ?? Copilot, mode is not null);
+        return new(requestId, nonceId, cwd, permissions, model, resume, agent ?? Copilot, agent == Codex && mode is not null, effort, agent == Codex ? null : mode, context);
     }
 }
 
