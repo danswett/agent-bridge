@@ -59,9 +59,9 @@ public sealed class ResumableRetention(IResumableFolders folders, TimeProvider t
     }
 }
 
-// A session's reservation across host processes and profiles (#8616): <home>/agent-bridge-holds/<id>.hold. A resume, and the keeper that
-// runs a headless session for its whole life, open it shared; retention moves a folder only while it has the file alone, so nothing
-// another process is resuming or running is moved. A hold that cannot be taken fails closed: the resume or keeper start is refused.
+// A session's reservation across host processes and profiles (#8616): <home>/agent-bridge-holds/<id>.hold. A resume opens it
+// shared; retention moves a folder only while it has the file alone, so nothing another process is resuming is moved. A hold that
+// cannot be taken fails closed: the resume is refused.
 public static class ResumableHold
 {
     static string? PathOf(string copilotHome, string id) =>
