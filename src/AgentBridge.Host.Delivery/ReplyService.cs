@@ -1055,10 +1055,10 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
             // P1: the box emptied without a press from the host, so its words may have been sent: never offered again.
             if (left == EmptiedUnpressed)
             {
-                fragments.TryRemove(session.Id, out _);
+                Unmark(session.Id);
                 return new Attempt(Unconfirmed("the input box no longer proves the reserved text, and it emptied without the host taking anything out, so what was typed may have been sent; it is not offered again"), null, KeysWent: true);
             }
-            if (left is null) { fragments.TryRemove(session.Id, out _); } else { fragments[session.Id] = (pid, words); }
+            if (left is null) { Unmark(session.Id); } else { Mark(session.Id, pid, words, process); }
             // #8527: the transcript moved past the handoff's boundary, so what was typed may have been sent: never offered again.
             if (left == TranscriptAdvanced)
             {
@@ -1128,9 +1128,13 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
             // claudeBusyQueue (#3828, slice C): Claude's suggestion cannot be told from typed words, so the box must be positively empty or show exactly the known hint.
             // #4791: a box under a labeled rule was refused outright before, so words in one are never typed after.
             // #8504: words a stopped handoff could not take back out are never sent on with the next text, whoever's it is.
-            if (fragments.TryGetValue(session.Id, out var fragment))
+            // #9132 review: discovery may have rebound the session while this reply waited or read the screen; a stale id is refused
+            // before any mark is judged by it, so the newly bound process's mark is kept.
+            var boundNow = source.ProcessOf(session.Id);
+            if (boundNow is { Id: var rebound } && rebound != pid) { return Done(Stale("the session's process changed while the reply waited")); }
+            if (Marked(session.Id, pid, agent, boundNow))
             {
-                if (fragment.Pid != pid || box.Empty) { fragments.TryRemove(session.Id, out _); }
+                if (box.Empty) { Unmark(session.Id); }
                 else { return Done(Refused($"{name}'s input box still holds part of an agent message the host could not take back out; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
             }
             if (agent == AgentKind.Claude && SubmitGuard.ComposerRefusal(agent, box, requireEmptyBox) == ReplyRefusal.Occupied)
@@ -1202,7 +1206,7 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                     catch (Exception e)
                     {
                         // Keys have gone: the staged files must stay for the agent; a handoff's words may be in the box, so nothing joins them.
-                        if (handoff is not null) { fragments[session.Id] = (pid, plan.Composed); }
+                        if (handoff is not null) { Mark(session.Id, pid, plan.Composed, process); }
                         return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"could not read the screen of {name} {Short(session.Id)} part way through a reply", e), null, KeysWent: true);
                     }
                     if (shown is null)
@@ -1226,7 +1230,7 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                 catch (Exception e)
                 {
                     // #8527 P2: the injector may have typed part of this send before it threw, so a handoff's words may be in the box.
-                    if (handoff is not null) { fragments[session.Id] = (pid, plan.Composed); }
+                    if (handoff is not null) { Mark(session.Id, pid, plan.Composed, process); }
                     return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"the injector failed while typing a reply into {name} {Short(session.Id)}", e), null, KeysWent: true);
                 }
                 finally { timeline.InjectEnd(); }
@@ -1244,7 +1248,7 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                         var bound = (send.After?.Length ?? 0) + wrote;
                         return await StoppedAsync(plan.Composed, $"injector {result.Status}: {result.Detail}", result.Status == InjectionStatus.NothingTyped || result.TextWritten is not null ? bound : null, bound, box.Rows);
                     }
-                    if (handoff is not null && entered) { fragments[session.Id] = (pid, plan.Composed); }
+                    if (handoff is not null && entered) { Mark(session.Id, pid, plan.Composed, process); }
                     break;
                 }
                 sent = true;
