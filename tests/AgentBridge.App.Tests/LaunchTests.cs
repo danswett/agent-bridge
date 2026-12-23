@@ -392,6 +392,16 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(() => { launch.Prompt = "go"; launch.Launch(); });
         await Wait.UntilAsync(() => launch.State == "started", "started");
         Assert.False(Assert.Single(Sent()).TryGetProperty("fleetName", out _));
+        // The launch took the clear, as it takes a name: the box, still blank, is suggested again.
+        await Wait.UntilAsync(() => launch.FleetName == "Copilot bridge 2", "a fresh suggestion after the blank launch");
+        Assert.False(TestUi.Read(() => launch.HasDraft));
+
+        // Typed after the launch went, before it started: that stays.
+        held = async _ => { await Task.Delay(200); return outcome(default); };
+        ui.Post(() => { launch.FleetName = ""; launch.Prompt = "again"; launch.Launch(); });
+        ui.Post(() => launch.FleetName = "SG Later");
+        await Wait.UntilAsync(() => Sent().Length == 2 && launch.State == "started", "second started");
+        Assert.Equal("SG Later", TestUi.Read(() => launch.FleetName));
     }
 
     // ui.md 6.15 rule 1 (#7719): More options is closed the first time; while closed, what in it differs from the machine's defaults
@@ -1755,6 +1765,42 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.True(launch.CanLaunch);
         ui.Post(launch.Resend);
         Assert.Single(localHost.Sent(LaunchProtocol.Launch));
+    }
+
+    // ui.md 6.15 rule 5 (#7713): the roster's names are the account's it was read for. Another account's, read before the switch or
+    // answered after it, take no name in the box.
+    [Fact]
+    public async Task Fleet_names_from_another_accounts_roster_are_not_taken()
+    {
+        var release = new TaskCompletionSource();
+        var hold = false;
+        localHost.OnAsync("fleet.list", async _ =>
+        {
+            if (Volatile.Read(ref hold)) { await release.Task; }
+            return (object)new { machines = new object[] { new { machine = "m1", state = "online", machineName = "Test PC", complete = true } },
+                sessions = new[] { new { machine = "m1", node = "agent_bridge_0000000000000001", state = "idle", name = "Claude here", since = "2026-12-15T21:00:00Z", machineOnline = true } } };
+        });
+        await main.ReadRosterAsync();
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.ShowForm, "the form");
+        ui.Post(() => launch.FleetName = "Claude here");
+        Assert.Contains("already named Claude here", launch.FleetNameError);
+
+        var before = fleet.Account;
+        link.Switch();
+        await Wait.UntilAsync(() => fleet.Account != before, "the switch noticed");
+        Assert.Equal("", launch.FleetNameError);
+
+        // A read asked before another switch and answered after it is the last account's too.
+        Volatile.Write(ref hold, true);
+        var reading = main.ReadRosterAsync();
+        before = fleet.Account;
+        link.Switch();
+        await Wait.UntilAsync(() => fleet.Account != before, "the second switch noticed");
+        Volatile.Write(ref hold, false);
+        release.SetResult();
+        await reading;
+        Assert.Equal("", launch.FleetNameError);
     }
 
     [Fact]
