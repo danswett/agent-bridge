@@ -285,3 +285,17 @@ test('a role\'s pin is told to no machine while nobody holding it is shown', () 
   o.arrange([]);
   assert.deepEqual(o.pinnedKeys, []);
 });
+
+test('seats read while a grab holds off arranging change nothing until the list is arranged, so a pinned row moved meanwhile keeps its pin', () => {
+  const other = '33333333-3333-4333-8333-333333333333';
+  const o = new SessionOrder({ storage: new MemoryStorage() });
+  o.arrange([entry(PRED, 1), entry(SUCC, 2)]);
+  o.setPinned(orderKey('h1', PRED), true);
+  o.setPinned(orderKey('h1', SUCC), true);
+  o.arrange([entry(PRED, 1), entry(SUCC, 2)]);
+  o.setHolders(holdersFrom([seat(PRED), seat(SUCC, other)], ACCT));
+  o.move(orderKey('h1', PRED), 1);
+  const r = ids(o.arrange([entry(PRED, 1), entry(SUCC, 2)]));
+  assert.deepEqual(r.pinned, [SUCC, PRED]);
+  assert.equal(o.isPinned(orderKey('h1', PRED)), true);
+});
