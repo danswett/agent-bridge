@@ -26,8 +26,6 @@ static class LandingTrainCommand
               50). Exit 1 if GitHub couldn't be read or written.
         """;
     const string Sha = "[0-9a-f]{40}";
-    // The most candidates one main may have: each is read again on every run that plans.
-    const int Names = 100;
 
     internal delegate int Step(string command, IReadOnlyList<string> args, TextWriter output);
 
@@ -128,23 +126,9 @@ static class LandingTrainCommand
         }
 
         if (Read("git/ref/heads/main", ".object.sha") is not { } main || !Regex.IsMatch(main, $@"\A{Sha}\z")) return Fail("main could not be read");
-        // Every candidate this main has had, each asked for by its own branch name (landing/MAIN8-1, -2, ...) until one
-        // has none: a list of the repository's closed pull requests would be one page of everyone's, and would forget.
-        var same = new List<string[]>();
-        var next = 1;
-        for (; ; next++)
-        {
-            if (next > Names)
-            {
-                output.WriteLine($"landing: no batch: {Names} candidates were already built on this main; the train waits for main to move");
-                return 0;
-            }
-            if (Candidates($"state=closed&head={repository.Split('/')[0]}:landing/{main[..8]}-{next}") is not { } named) return Fail("the closed candidates could not be read");
-            if (named.Count == 0) break;
-            same.AddRange(named);
-        }
+        if (Candidates("state=closed&sort=updated&direction=desc") is not { } closed) return Fail("the closed candidates could not be read");
         // What was red on this main, newest first: a batch is halved, and a member that was red alone is left out.
-        same.Reverse();
+        var same = closed.Where(c => c[1].StartsWith($"landing/{main[..8]}-", StringComparison.Ordinal)).ToList();
         var (alone, green) = (new HashSet<string>(StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal));
         List<string>? half = null;
         foreach (var c in same)
@@ -155,8 +139,7 @@ static class LandingTrainCommand
             if (was.Members.Count == 1) alone.Add(was.Members[0]);
             else if (c == same[0]) half = was.Members.Take((was.Members.Count + 1) / 2).ToList();
         }
-        var plan = Do("landing: batch ", "landing-plan", ["--repository", repository, "--repo", dir, "--max", max.ToString(CultureInfo.InvariantCulture),
-            .. alone.Count > 0 ? new[] { "--except", string.Join(',', alone.Order(StringComparer.Ordinal)) } : [], .. summary]);
+        var plan = Do("landing: batch ", "landing-plan", ["--repository", repository, "--repo", dir, "--max", Math.Min(LandingPlanCommand.MaxMax, max + alone.Count).ToString(CultureInfo.InvariantCulture), .. summary]);
         if (Regex.Match(plan.Line, $@"\Alanding: batch main=({Sha}) generation=[0-9a-f]{{16}} members=(\S+)\z") is not { Success: true } batch) return plan.Exit;
         if (batch.Groups[1].Value != main) return Fail($"main moved from {main} while the batch was planned");
         var planned = batch.Groups[2].Value.Split(',').Select(m => m.TrimStart('#')).Where(m => !alone.Contains(m)).ToList();
@@ -172,7 +155,7 @@ static class LandingTrainCommand
             output.WriteLine("landing: no batch: this batch was already green on this main");
             return plan.Exit;
         }
-        var name = $"{main[..8]}-{next}";
+        var name = $"{main[..8]}-{same.Count + 1}";
         // A dry run stops here: it writes nothing to GitHub, not even the builder's scratch branch (Engineering, Dec 22).
         if (mode != "on")
         {
@@ -180,14 +163,6 @@ static class LandingTrainCommand
             output.WriteLine(would);
             if (summary.Length > 0) File.AppendAllText(summary[1], $"- {would}\n");
             return plan.Exit;
-        }
-        // A run that died after writing a branch and before opening its pull request left this name taken, and the builder
-        // refuses a branch that exists. No candidate is open here, so a branch of this name is that run's: it is deleted.
-        foreach (var left in new[] { "landing/" + name, "landing-scratch/" + name })
-        {
-            var gone = gh(["api", "-X", "DELETE", api + "git/refs/heads/" + left]);
-            if (gone.Exit == 0) output.WriteLine($"landing: deleted {left}, left by a run that opened no pull request");
-            else if (!(gone.Out + gone.Err).Contains("Reference does not exist", StringComparison.Ordinal)) return Fail($"the branch {left}, if an earlier run left it, could not be deleted");
         }
         var candidate = Do("landing: candidate ", "landing-candidate", ["--repository", repository, "--main", main, "--members", string.Join(',', members), "--name", name, "--publish", "on", .. summary]);
         if (candidate.Exit != 0 || !candidate.Line.EndsWith(" branch=landing/" + name, StringComparison.Ordinal)) return candidate.Exit;

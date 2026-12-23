@@ -53,18 +53,6 @@ public sealed class LandingPlanTests : IDisposable
         Assert.Contains($"#7 arm: yes head={Head}\n", run.Log, StringComparison.Ordinal);
     }
 
-    // The train's own exclusions (a member that was red alone on this main): left out at that head only, named, and it
-    // takes no place, so the batch is still filled from the candidates after it.
-    [Fact]
-    public void An_excepted_head_is_left_out_and_takes_no_place_in_the_batch()
-    {
-        var run = Run("7\n8\n9\n", extra: ["--max", "2", "--except", $"7@{Head},9@{Other}"]);
-
-        Assert.Equal(0, run.Exit);
-        Assert.Contains("landing: #7 left out: it is excepted at this head\n", run.Log, StringComparison.Ordinal);
-        Assert.EndsWith($"landing: batch main={Main} generation={Generation[..16]} members=#8@{Head},#9@{Head}\n", run.Log, StringComparison.Ordinal);
-    }
-
     [Fact]
     public void A_full_batch_reads_no_further_candidate()
     {
