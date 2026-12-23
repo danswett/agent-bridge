@@ -91,8 +91,9 @@ One train runs at a time, in the merge step (`merge-step-v1`, environment `merge
    secrets, not the merge token. The verdict is read and acted on by main's code in the merge step, never by the
    candidate's. Main's own push run still follows each batch (below); T8, which would drop it, must not apply to
    a batch that changes a workflow, an action or the Quality tool.
-4. **Land.** When the candidate's named jobs are green (the `main_green` list, read from the API as GitHub Actions'
-   check runs at their latest attempt), the job squash-merges each member in order with `expectedHeadOid`. Before each
+4. **Land.** When the candidate's pull request is green (`quality-gate` on the candidate's tip, read from the API as
+   GitHub Actions' check runs at their latest attempt; `landing-verdict`), the job squash-merges each member in order
+   with `expectedHeadOid`. Before each
    merge it reads main's head and requires its tree to equal the candidate's tree at the step before. That is the
    base fence auto-arm lacks today ("no base-sha fence exists", auto-arm.yml). A member whose head moved, or a main
    that moved, stops the landing there. Before the first merge it also requires the tree the ring tested (the
@@ -144,7 +145,8 @@ which is the rings work (validation-rings-and-release-train.md), not this docume
 
 A batch fails if any member breaks the combination or a job flakes. With an independent failure chance `f` per member,
 a batch of `K` passes with chance `(1-f)^K`: at `f` = 2%, 85% for 8 and 74% for 15; at 5%, 66% and 46%. `f` is not
-measured. Shadow mode (section 8) measures it before `K` is raised.
+measured. Shadow mode does not measure it, since it tests nothing (section 8); it is read from the first batches under
+`on`, at a small `K`, before `K` is raised.
 
 Runners: the candidate's run is one more pull request run on the pull request pools, one at a time. Main's push runs
 drop from one per merge to one per batch, on the main pools. Until T8 that run still follows each batch, so `W` for a
@@ -182,9 +184,11 @@ machine, script or session holds state, and no fleet `.ps1` is added or changed.
 One repository variable, `LANDING_TRAIN`, read on every run and set by the Chief: unset or `off` (today's behaviour,
 nothing built), `shadow`, `on`.
 
-- `shadow`: the train picks, builds and tests candidates and writes what it would have landed to the job summary. It
-  merges nothing and deletes its branch. It measures `W`, `f`, conflicts per batch and how often main's tree after the
-  real merges equals the candidate's. At least a day, and at least 30 batches.
+- `shadow`: a dry run (the Chief and Engineering, Dec 22). The train only plans: it writes the batch it would build
+  to the job summary, and names any open candidate without touching it. It writes nothing to GitHub: no branch, not
+  even the scratch branch, no pull request opened or closed, no merge, and it fetches nothing in the merge job. So it
+  shows batch sizes and who would be in them, and nothing else: `W`, `f`, conflicts per batch and tree equality are
+  first seen under `on`. Naming members of one batch that change the same paths is a later slice.
 - `on`: requires `MERGE_STEP=on` (auto-arm already stands down then). `K` and the deadline are variables.
 - Off again: set `LANDING_TRAIN=off`. A train in flight finishes its current merge call and stops, the branch is
   deleted on the next run, and the merge step returns to one pull request a run.
@@ -208,13 +212,13 @@ What stops when it is on:
   secret yet and the repository-level copy of the App key remains (#9097), and #8560 is unmerged.
 - O4: required checks on main do not change in any phase.
 - O5: #8759: hold it unmerged unless Route A is chosen.
-- O6: how much `on` must guarantee. With squash landing (the default here), an admin merge or the owner's direct push
+- O6: how much `on` must guarantee. DECIDED, owner, Dec 22 08:38 PT, relayed by the Chief: squash landing is
+  accepted for `on`. With squash landing, an admin merge or the owner's direct push
   in the window of one call can put an untested combination on main; it is found afterwards and tested by main's own
   run, as every merge is today (section 4, step 4). To rule that out, land a batch by fast-forwarding main to the
   tested candidate: the only atomic form. It needs the automation App allowed to update main without a pull request,
-  and members would show as closed with a comment naming their commit, not as merged. Recommendation: accept the
-  squash form for `on`, since it is never weaker than today, and decide on the fast-forward from the races shadow
-  mode counts. If the owner wants the guarantee before `on`, T5 waits for this decision.
+  and members would show as closed with a comment naming their commit, not as merged. The fast-forward stays an
+  option, to be decided from how often a landing stops on the fence under `on`.
 - For the Chief, not the owner: the variable `AB_LANDING_TRAIN_LOGIN` (#9377) names the train's bot login. It must be
   the automation App's bot, never a person's login.
 
@@ -226,9 +230,12 @@ What stops when it is on:
 | T2 | `landing-plan`: picks members and order from a snapshot, pure, with the member checks from #8759; prints in `shadow` | T1 |
 | T3 | the candidate builder (API only), conflict ejection, branch clean-up; `shadow` only | T2 |
 | T4 | `ci.yml`: the candidate's pull request (branch `landing/**` and the train's bot author) skips the receipt wait and the merge rule's static rules (#9377) | T3 |
-| T5 | the candidate's pull request opened and closed, the verdict, both tree checks, landing, the after-check and bisect; candidates left out of sweeps and counts; `on` | T4, O2, O3 |
+| T5a | `landing-verdict`: the ring's answer for a candidate (#9493) | T4 |
+| T5b | `landing-land`: both tree checks, landing, the after-check; in two pull requests, the first a no-change extraction from the merge step | T5a |
+| T5c | `landing-train`: the candidate's pull request opened and closed, halving after a red batch; then the merge job's step for it and candidates left out of the merge step's list | T5b; `on` needs O2, O3 |
+| T5d | the deadline, comments on members, candidates left out of sweeps and counts | T5c |
 | T6 | the batch checkpoint in `carry`; one train a run in place of one pull request a run | T5 |
-| T7 | refresh of heads whose run failed on a red main (extends #8560) | #8560 |
+| T7 | refresh of heads whose run failed on a red main (extends #8560); the merge step on main now refreshes stale heads itself (`FRESHNESS_REFRESH`), so this is only what that leaves | #8560 |
 | T8 | main accepts the candidate's run for an identical tree | Quality's written agreement (`quality/pr-result-reuse.md`) |
 | T9 | runbooks and rules: waves, push-pause and the lanes retire; `quality/README.md` and AGENTS.md record the train | T5 |
 
@@ -240,5 +247,5 @@ What stops when it is on:
 - Whether GitHub's squash of a stack's top always yields the tree the candidate built. Step 5 detects a mismatch; it
   does not prevent one.
 - The merge call has no "expected base" argument, so the fence in step 4 is a read then a write (step 4 and O6).
-  Shadow mode counts how often main moved in that window.
+  A landing that stops there says so in the job summary; shadow mode cannot count it.
 - `revert-culprit` has not been checked against a run that covers several commits (ci-runners.md says so today).
