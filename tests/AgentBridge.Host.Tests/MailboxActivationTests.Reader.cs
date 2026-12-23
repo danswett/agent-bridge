@@ -273,6 +273,8 @@ public sealed partial class MailboxActivationTests
         Assert.Equal(DeliveryOfferState.Queued, lane.Offer(person.Request, S, person.Sender, person.Body, () => true, durable: person, trust: () => true).State);
         await pump.WhenIdleAsync();
         source.Process = new(43, Started.AddSeconds(1)); source.Change();
+        // A session change wakes the pump (#7784), which reads the queue file: let it settle before the file is replaced.
+        await pump.WhenIdleAsync();
         Assert.True(opened!.Authorized(person));
         var queue = new DeliveryQueueStore(folder);
         queue.Remove(person.Request);
