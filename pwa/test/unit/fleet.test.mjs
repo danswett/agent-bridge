@@ -379,6 +379,26 @@ test('a machine whose update is under way is looked at every few seconds, and ev
   assert.equal(fleet.update('a').last.outcome, 'updated');
 });
 
+// #9105 review: a load.get that gets no answer must not keep an update under way from being looked at every few seconds.
+test('a machine whose update is under way is looked at every few seconds even when its load read gets no answer', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let now = 0;
+  const connection = fakeConnection({ a: { machine: { hostVersion: '0.4.0' }, capabilities: ['update', 'load'], update: { ...found, phase: 'downloading', progress: 10 },
+    answer: (op) => { if (op === 'load.get') { throw new HostError('load.get', 'timed out'); } return null; } } });
+  const doc = { visibilityState: 'visible', addEventListener() {} };
+  const fleet = new FleetStatus({ connection, hosts: fakeHosts(), book: new UsageBook(), me: 'me', now: () => now, doc, probeEveryMs: 60000, makeClient: fakeClient(connection) });
+  fleet.start();
+  fleet.probe();
+  await fleet.idle();
+  assert.deepEqual(connection.opened, ['a']);
+
+  now = 10000;
+  t.mock.timers.tick(10000);
+  await fleet.idle();
+  assert.deepEqual(connection.opened, ['a', 'a']);
+  fleet.clear();
+});
+
 test("a machine shown is followed on its own channel, and a press goes on that channel; another machine's on a short one", async () => {
   const { connection, hosts, fleet } = fleetWith({ b: { machine: {}, capabilities: ['update'], update: found, answer: () => ({ outcome: 'accepted' }) } });
   let onUpdate = null;

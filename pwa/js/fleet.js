@@ -424,6 +424,8 @@ export class FleetStatus {
           if (!viewed() && !forgotten()) { this.#updates.set(id, state); }
         } else if (!viewed() && !forgotten()) { this.#updates.delete(id); }
       } catch (e) { failed ??= e; }
+      // Retimed now: an update under way is looked at every few seconds even if a later read fails (#9105 review).
+      this.#retime();
       if (hello.capabilities.includes(SIGN_IN_DEVICES.capability)) {
         try {
           const read = readSignInDevices(await client.request(SIGN_IN_DEVICES.op));
@@ -437,7 +439,6 @@ export class FleetStatus {
         if (!viewed() && !forgotten()) { if (read) { this.#loads.set(id, { ...read, readAt: this.now() }); } else { this.#loads.delete(id); } }
       } else if (!viewed() && !forgotten()) { this.#loads.delete(id); }
       if (failed) { throw failed; }
-      this.#retime();
     } catch {
       if (forgotten()) { return; }
       // Not retried before its next look is due, whatever went wrong.
