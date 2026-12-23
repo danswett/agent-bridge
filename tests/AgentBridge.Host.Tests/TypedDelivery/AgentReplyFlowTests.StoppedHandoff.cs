@@ -110,7 +110,8 @@ public sealed partial class AgentReplyFlowTests
         rebound.Process = null;
         Assert.Equal(ReplyRefusal.Occupied, (await restarted.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer)).Refusal);
         rebound.Process = _ => fenced with { StartedAt = fenced.StartedAt!.Value.AddSeconds(5) };
-        Assert.NotEqual(ReplyRefusal.Occupied, (await restarted.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer)).Refusal);
+        // The fragment still shows, so the box refuses (#8801 calls that Occupied too), but no longer as the mark's.
+        Assert.DoesNotContain("could not take back out", (await restarted.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer)).Reason);
         Assert.Empty(marks.Kept);
     }
 
@@ -239,6 +240,32 @@ public sealed partial class AgentReplyFlowTests
             Assert.Equal([CodexId], new AgentBridge.Host.FragmentMarkStore(dir, _ => { }).All().Select(m => m.Session));
         }
         finally { try { Directory.Delete(dir, true); } catch (IOException) { } }
+    }
+
+    // #8504 (c), CCR r4987534367: Codex shows a pasted burst only after buffering it, two to four seconds on (docs/host-replies.md),
+    // so its box reading empty just after the stop is not yet proof: the paste that then shows stays marked, and no reply joins it.
+    [Fact]
+    public async Task A_stopped_Codex_lane_handoff_waits_out_paste_buffering_before_believing_an_empty_box()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        long? injected = null;
+        console.OnInject = _ => injected ??= clock.GetTimestamp();
+        console.AfterRead = _ =>
+        {
+            if (injected is { } at && clock.GetElapsedTime(at) > TimeSpan.FromSeconds(1)) { console.Rows = CodexIdle(frame[..100]); }
+        };
+        var service = Replier();
+        var result = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("withdraw composer-unverified", StringComparison.Ordinal));
+        console.AfterRead = null;
+        var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+        Assert.Single(console.Plans);
     }
 
     sealed class MemoryMarks : IFragmentMarks
