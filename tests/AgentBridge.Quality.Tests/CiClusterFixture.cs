@@ -1,0 +1,75 @@
+using System.Text.Json;
+
+namespace AgentBridge.Quality.Tests;
+
+/// <summary>Stand-ins for gh and artifact downloads for the CI cluster tests: nothing reaches GitHub.</summary>
+sealed class CiClusterFixture
+{
+    internal static readonly DateTimeOffset Now = new(2026, 12, 15, 12, 0, 0, TimeSpan.Zero);
+    internal const string Repo = "o/r";
+
+    internal static object Check(string name, int run, string conclusion = "FAILURE", double hoursAgo = 1) => new
+    {
+        __typename = "CheckRun", name, conclusion, completedAt = Now.AddHours(-hoursAgo).ToString("O"),
+        detailsUrl = $"https://github.com/o/r/actions/runs/{run}/job/{run}0",
+    };
+
+    internal static object Contexts(object[] checks, string? next = null) =>
+        new { pageInfo = new { hasNextPage = next is not null, endCursor = next }, nodes = checks };
+
+    internal static object Pr(int number, object[] checks, bool draft = false, bool armed = true, string? contextsNext = null) => new
+    {
+        number, isDraft = draft, autoMergeRequest = armed ? new { enabledAt = "2026-12-15T00:00:00Z" } : null, headRefOid = $"h{number}",
+        commits = new { nodes = new[] { new { commit = new { oid = $"h{number}", statusCheckRollup = new { id = $"r{number}", contexts = Contexts(checks, contextsNext) } } } } },
+    };
+
+    internal static string Graph(object[] prs, string? next = null) => JsonSerializer.Serialize(new { data = new { repository = new { pullRequests = new
+        { pageInfo = new { hasNextPage = next is not null, endCursor = next }, nodes = prs } } } });
+
+    internal static string Artifacts(params (string Name, long Id)[] artifacts) =>
+        JsonSerializer.Serialize(new { artifacts = artifacts.Select(a => new { name = a.Name, id = a.Id, expired = false, size_in_bytes = 1000 }) });
+
+    public Dictionary<string, string> Graphs { get; } = new(StringComparer.Ordinal) { [""] = Graph([]) };
+    public Dictionary<string, string> Rest { get; } = new(StringComparer.Ordinal);
+    public Dictionary<string, byte[]> Zips { get; } = new(StringComparer.Ordinal);
+    public List<IReadOnlyList<string>> Calls { get; } = [];
+    public List<string> Downloads { get; } = [];
+
+    public void Prs(params object[] prs) => Graphs[""] = Graph(prs);
+
+    internal string Gh(IReadOnlyList<string> args)
+    {
+        Calls.Add(args);
+        string Var(string name) => args.FirstOrDefault(a => a.StartsWith(name + "=", StringComparison.Ordinal))?[(name.Length + 1)..] ?? "";
+        if (args[1] == "graphql")
+            return Graphs[args.Any(a => a.Contains("node(id", StringComparison.Ordinal)) ? $"ctx:{Var("id")}:{Var("after")}" : Var("after")];
+        if (Rest.TryGetValue(args[1], out var answer)) return answer;
+        return args[1].Contains("/compare/", StringComparison.Ordinal) ? "ahead\n" : throw new InvalidOperationException($"no answer for {args[1]}");
+    }
+
+    internal byte[] Download(string path)
+    {
+        Downloads.Add(path);
+        return Zips.TryGetValue(path, out var zip) ? zip : throw new InvalidOperationException("no zip");
+    }
+
+    public CiClusterSession Session() => new(Repo, Gh, Download);
+
+    /// <summary>The clusters in the last 3 hours, and the session's warnings and unread record.</summary>
+    public (IReadOnlyList<(string Test, IReadOnlyList<CiClusterFailure> Failures)> Clusters, CiClusterSession Session) Clusters()
+    {
+        var s = Session();
+        return (CiClusterPrs.Clusters(s, Now.AddHours(-3)), s);
+    }
+
+    /// <summary>A failed product shard on PR <paramref name="pr"/> (run = pr * 100) whose test-hang artifact fails <paramref name="tests"/>.</summary>
+    public object Shard(int pr, string[] tests, double hoursAgo = 1)
+    {
+        var run = pr * 100;
+        Rest[$"repos/{Repo}/actions/runs/{run}/artifacts?per_page=100"] = Artifacts(("test-hang-ubuntu-latest-1", run + 1));
+        Zips[$"repos/{Repo}/actions/artifacts/{run + 1}/zip"] = CiClusterTrxTests.Zip([.. tests.Select(t => (t, "Failed")), ("Other.Passing", "Passed")]);
+        return Check("product (ubuntu-latest, 1/4)", run, hoursAgo: hoursAgo);
+    }
+
+    public object Failed(int pr, string[] tests, double hoursAgo = 1) => Pr(pr, [Shard(pr, tests, hoursAgo)]);
+}
