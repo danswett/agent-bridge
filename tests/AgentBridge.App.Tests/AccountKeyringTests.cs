@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 using AgentBridge.App.Core;
@@ -8,17 +9,142 @@ public sealed class AccountKeyringTests
 {
     const string Account = "12345";
 
-    // tests/fixtures/account-keyring-p1.json: rows written by pwa/js/account-keyring.js.
-    static readonly JsonNode V = JsonNode.Parse(File.ReadAllText(
-        Path.Combine(AppContext.BaseDirectory, "fixtures", "account-keyring-p1.json")))!;
-    static string T(JsonNode? n) => n!.GetValue<string>();
+    sealed class Records : IAccountRecords
+    {
+        public readonly Dictionary<string, (long Version, byte[] Body)> Rows = [];
+        public Func<string, string, RecordResult?>? Intercept;
+        // Put outcomes to report instead, in order; Committed: true writes the row first (a lost reply).
+        public readonly Queue<(string Kind, bool Committed, string Error)> PutFails = [];
+        public Task<RecordResult> GetAsync(string kind, string id) => Task.FromResult(Intercept?.Invoke(kind, id)
+            ?? (Rows.TryGetValue($"{kind}/{id}", out var r) ? new RecordResult(null, r.Version, [.. r.Body]) : new("not-found", 0, null)));
+        public Task<RecordResult> PutAsync(string kind, string id, long expected, byte[] body)
+        {
+            var version = Rows.TryGetValue($"{kind}/{id}", out var r) ? r.Version : 0;
+            if (PutFails.TryPeek(out var f) && f.Kind == kind)
+            {
+                PutFails.Dequeue();
+                if (f.Committed && version == expected) { Rows[$"{kind}/{id}"] = (version + 1, [.. body]); }
+                return Task.FromResult(new RecordResult(f.Error, 0, null));
+            }
+            if (version != expected) return Task.FromResult(new RecordResult("conflict", version, null));
+            Rows[$"{kind}/{id}"] = (version + 1, [.. body]);
+            return Task.FromResult(new RecordResult(null, version + 1, null));
+        }
+    }
 
-    static byte[] PwaManifest() => Convert.FromHexString(T(V["served"]!.AsArray().Single(r => T(r!["kind"]) == "manifest")!["body"]));
+    sealed class Store : IKeyValueStore
+    {
+        public readonly Dictionary<string, byte[]> Values = [];
+        public Task<byte[]?> GetAsync(string key) => Task.FromResult(Values.GetValueOrDefault(key));
+        public Task PutAsync(string key, byte[] value) { Values[key] = value; return Task.CompletedTask; }
+        public Task DeleteAsync(string key) { Values.Remove(key); return Task.CompletedTask; }
+    }
+
+    sealed record Device(string Id, Store Store, AccountKeyring Ring, ECDiffieHellman Key);
+
+    static Device Make(Records records, ECDiffieHellman? key = null)
+    {
+        key ??= ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
+        var p = key.ExportParameters(false);
+        var id = Codec.Hex(SHA256.HashData([4, .. p.Q.X!, .. p.Q.Y!]).AsSpan(0, 16));
+        var store = new Store();
+        return new(id, store, new AccountKeyring(records, new(id, key), Account, store), key);
+    }
+
+    static P1Manifest ManifestOf(Records r) => AccountKeyring.ReadManifest(r.Rows["manifest/p1"].Body, Account)!;
 
     [Fact]
-    public void A_manifest_that_is_not_canonical_or_names_another_account_is_refused()
+    public async Task A_device_whose_storage_was_cleared_recovers_the_key_from_its_own_wrap()
     {
-        var body = PwaManifest();
+        var records = new Records();
+        var a = Make(records);
+        var key = (await a.Ring.PullAsync()).Key!;
+        a.Store.Values.Clear();
+        var again = await a.Ring.PullAsync();
+        Assert.Equal(AccountKeyringState.Ready, again.State);
+        Assert.Equal(key.EpochKey, again.Key!.EpochKey);
+    }
+
+    [Fact]
+    public async Task A_created_manifest_whose_reply_was_lost_keeps_its_key_and_its_own_wrap()
+    {
+        var records = new Records();
+        var a = Make(records);
+        records.PutFails.Enqueue(("manifest", true, "transport"));
+        Assert.Equal(AccountKeyringState.Unavailable, (await a.Ring.PullAsync()).State);
+        var restarted = new AccountKeyring(records, new(a.Id, a.Key), Account, a.Store);
+        var got = await restarted.PullAsync();
+        Assert.Equal((AccountKeyringState.Ready, ManifestOf(records).Epoch), (got.State, got.Key!.Epoch));
+        a.Store.Values.Clear();
+        Assert.Equal(got.Key.EpochKey, (await restarted.PullAsync()).Key!.EpochKey);
+    }
+
+    // A create whose write may still land is retried with the same candidate, and dropped once another device's wins.
+    [Fact]
+    public async Task A_create_that_did_not_land_retries_its_own_candidate_and_yields_to_another_device()
+    {
+        var records = new Records();
+        var a = Make(records);
+        records.PutFails.Enqueue(("manifest", false, "transport"));
+        await a.Ring.PullAsync();
+        var staged = a.Store.Values.Single().Value;
+        var got = await a.Ring.PullAsync();
+        Assert.Equal((AccountKeyringState.Ready, Codec.Hex(staged.AsSpan(0, 16))), (got.State, got.Key!.Epoch));
+
+        var other = new Records();
+        var b = Make(other); var c = Make(other);
+        other.PutFails.Enqueue(("manifest", false, "transport"));
+        await b.Ring.PullAsync();
+        Assert.Equal(AccountKeyringState.Ready, (await c.Ring.PullAsync()).State);
+        Assert.Equal(AccountKeyringState.Waiting, (await b.Ring.PullAsync()).State);
+        Assert.Empty(b.Store.Values);
+    }
+
+    // The only holder's own wrap failed when it created the key: a later pull puts it back, so clearing storage still recovers.
+    [Fact]
+    public async Task A_failed_first_wrap_is_repaired_on_a_later_pull()
+    {
+        var records = new Records();
+        var a = Make(records);
+        records.PutFails.Enqueue(("keywrap", false, "transport"));
+        var key = (await a.Ring.PullAsync()).Key!;
+        Assert.False(records.Rows.ContainsKey($"keywrap/{a.Id}"));
+        Assert.Equal(AccountKeyringState.Ready, (await a.Ring.PullAsync()).State);
+        a.Store.Values.Clear();
+        Assert.Equal(key.EpochKey, (await a.Ring.PullAsync()).Key!.EpochKey);
+    }
+
+    [Fact]
+    public async Task A_kept_key_that_does_not_match_the_manifest_commitment_is_discarded()
+    {
+        var records = new Records();
+        var a = Make(records); var b = Make(records);
+        await a.Ring.PullAsync();
+        await b.Store.PutAsync(AccountKeyring.StoreKey(Account), [.. Convert.FromHexString(ManifestOf(records).Epoch), .. Enumerable.Repeat((byte)7, 32)]);
+        Assert.Equal(AccountKeyringState.Waiting, (await b.Ring.PullAsync()).State);
+        Assert.Empty(b.Store.Values);
+    }
+
+    [Fact]
+    public async Task Of_two_devices_creating_at_once_one_key_wins_and_the_other_device_waits_for_it()
+    {
+        var records = new Records();
+        var a = Make(records); var b = Make(records);
+        var misses = 2;
+        records.Intercept = (kind, _) => kind == "manifest" && misses-- > 0 ? new("not-found", 0, null) : null;
+        var ra = await a.Ring.PullAsync();
+        var rb = await b.Ring.PullAsync();
+        Assert.Equal([AccountKeyringState.Ready, AccountKeyringState.Waiting], new[] { ra.State, rb.State });
+        Assert.Single(ManifestOf(records).Holders);
+        Assert.Empty(b.Store.Values);
+    }
+
+    [Fact]
+    public async Task A_manifest_that_is_not_canonical_or_names_another_account_is_refused()
+    {
+        var records = new Records();
+        await Make(records).Ring.PullAsync();
+        var body = records.Rows["manifest/p1"].Body;
         Assert.NotNull(AccountKeyring.ReadManifest(body, Account));
         Assert.Null(AccountKeyring.ReadManifest(body, "999"));
         var loose = JsonNode.Parse(body)!.ToJsonString(new() { WriteIndented = true });
@@ -28,14 +154,94 @@ public sealed class AccountKeyringTests
     }
 
     [Fact]
-    public void Pwa_written_manifest_reads_and_encodes_here_byte_for_byte()
+    public async Task A_refused_relay_read_leaves_the_keyring_unavailable_without_drawing_a_key()
     {
-        var body = PwaManifest();
+        var records = new Records { Intercept = (_, _) => new("needs-device-approval", 0, null) };
+        var a = Make(records);
+        Assert.Equal(new AccountKeyringPull(AccountKeyringState.Unavailable, Reason: "needs-device-approval"), await a.Ring.PullAsync());
+        Assert.Empty(a.Store.Values);
+    }
+
+    // tests/fixtures/account-keyring-p1.json: rows written by pwa/js/account-keyring.js.
+    static readonly JsonNode V = JsonNode.Parse(File.ReadAllText(
+        Path.Combine(AppContext.BaseDirectory, "fixtures", "account-keyring-p1.json")))!;
+    static string T(JsonNode? n) => n!.GetValue<string>();
+
+    static (Records, Device) FromPwa(string rows, int scalar, Records? shared = null)
+    {
+        var records = shared ?? new Records();
+        foreach (var r in V[rows]!.AsArray().Where(_ => shared is null))
+            records.Rows[$"{T(r!["kind"])}/{T(r["id"])}"] = (r["version"]!.GetValue<long>(), Convert.FromHexString(T(r["body"])));
+        var device = V["devices"]!.AsArray().Single(d => d!["scalar"]!.GetValue<int>() == scalar)!;
+        var point = Convert.FromHexString(T(device["point"]));
+        var scalarBytes = new byte[32]; scalarBytes[^1] = (byte)scalar;
+        var key = ECDiffieHellman.Create(new ECParameters
+        {
+            Curve = ECCurve.NamedCurves.nistP256, D = scalarBytes, Q = new ECPoint { X = point[1..33], Y = point[33..65] },
+        });
+        var made = Make(records, key);
+        Assert.Equal(T(device["id"]), made.Id);
+        return (records, made);
+    }
+
+    [Fact]
+    public async Task Pwa_written_manifest_and_wraps_open_here_byte_for_byte()
+    {
+        var (records, b) = FromPwa("served", 2);
+        var body = records.Rows["manifest/p1"].Body;
         var m = AccountKeyring.ReadManifest(body, Account)!;
         Assert.Equal(body, AccountKeyring.EncodeManifest(m));
         Assert.Equal(T(V["manifestHash"]), AccountKeyring.ManifestHash(m));
         Assert.Equal(T(V["addHash"]), AccountKeyring.AddHash(Convert.FromHexString(T(V["devices"]![1]!["point"]))));
         Assert.Equal(m.Commitment, Codec.Base64Url(AccountKey.KeyCommitment(Convert.FromHexString(T(V["epochKey"])),
             new(Account, AccountKeyring.Generation, T(V["epoch"])))));
+
+        var got = await b.Ring.PullAsync();
+        Assert.Equal(AccountKeyringState.Ready, got.State);
+        Assert.Equal(T(V["epochKey"]), Codec.Hex(got.Key!.EpochKey));
+        Assert.Equal(T(V["epoch"]), got.Key.Epoch);
+    }
+
+    [Fact]
+    public async Task An_identity_whose_device_id_is_not_its_keys_publishes_nothing()
+    {
+        var records = new Records();
+        var a = Make(records);
+        var ring = new AccountKeyring(records, new(new string('0', 32), a.Key), Account, a.Store);
+        var pull = await ring.PullAsync();
+        Assert.Equal(AccountKeyringState.Unavailable, pull.State);
+        Assert.Equal("identity", pull.Reason);
+        Assert.Empty(records.Rows);
+        Assert.Empty(a.Store.Values);
+    }
+
+    // #8196 review: an identity key it cannot read is the same unusable identity, not an exception.
+    [Fact]
+    public async Task An_identity_on_another_curve_or_disposed_is_unavailable_not_thrown()
+    {
+        var records = new Records();
+        using var p384 = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP384);
+        var pull = await new AccountKeyring(records, new(new string('0', 32), p384), Account, new Store()).PullAsync();
+        Assert.Equal(("identity", AccountKeyringState.Unavailable), (pull.Reason, pull.State));
+        var a = Make(records);
+        a.Key.Dispose();
+        pull = await a.Ring.PullAsync();
+        Assert.Equal(("identity", AccountKeyringState.Unavailable), (pull.Reason, pull.State));
+        Assert.Empty(records.Rows);
+    }
+
+    // #8196 review: a device whose ask the relay refused is not waiting to be wrapped.
+    [Fact]
+    public async Task A_refused_ask_is_unavailable_with_its_reason_and_the_next_pass_asks_again()
+    {
+        var records = new Records();
+        var a = Make(records); var b = Make(records);
+        await a.Ring.PullAsync();
+        records.PutFails.Enqueue(("manifest", false, "unauthorized"));
+        var pull = await b.Ring.PullAsync();
+        Assert.Equal(("unauthorized", AccountKeyringState.Unavailable), (pull.Reason, pull.State));
+        Assert.Empty(ManifestOf(records).Pending);
+        Assert.Equal(AccountKeyringState.Waiting, (await b.Ring.PullAsync()).State);
+        Assert.Equal([b.Id], ManifestOf(records).Pending.Select(p => p.Id));
     }
 }
