@@ -207,6 +207,7 @@ public sealed partial class MainWindow : Window
 
     // In front and visible: a toast would only repeat what the window shows.
     public bool IsInFront => active && AppWindow.IsVisible;
+    public bool IsShown => AppWindow.IsVisible;
 
     internal SessionsPage Sessions => SessionsView;
     internal SettingsView SettingsPage => SettingsPane;
@@ -624,7 +625,8 @@ public sealed partial class MainWindow : Window
         RelayoutAfterCycle();
     }
 
-    void Place() => Place(WindowPlacement.Load(placementFile));
+    // Also as a take-over shows (#8404): the old window saved its place as it let go.
+    internal void Place() => Place(WindowPlacement.Load(placementFile));
 
     // MITIGATION (#7529): a cycle abandons the layout pass it was raised in, and may leave nothing to ask for another, so a
     // window resized in that pass could keep drawing only the part laid out before it (the rest black). Once the failed

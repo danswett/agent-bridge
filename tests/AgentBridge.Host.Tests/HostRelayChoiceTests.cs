@@ -19,6 +19,19 @@ public sealed class HostRelayChoiceTests
         Assert.Null(HostRelayChoice.AccountRelay(hasAccount: true, () => throw new IOException()));
     }
 
+    // One relay (owner, Dec 15): a release host goes to production whatever was configured; development and CI keep their override.
+    [Theory]
+    [InlineData("https://staging.slipgates.example/", true, "https://relay.slipgates.com/")]
+    [InlineData("https://relay.slipgates.com:8443/", true, "https://relay.slipgates.com/")]
+    [InlineData("http://relay.slipgates.com/", true, "https://relay.slipgates.com/")]
+    [InlineData("https://relay.slipgates.com.evil.example/", true, "https://relay.slipgates.com/")]
+    [InlineData("https://RELAY.slipgates.com/", true, "https://relay.slipgates.com/")]
+    [InlineData(null, true, "https://relay.slipgates.com/")]
+    [InlineData("https://staging.slipgates.example/", false, "https://staging.slipgates.example/")]
+    [InlineData(null, false, null)]
+    public void A_release_host_uses_the_one_relay(string? chosen, bool release, string? used) =>
+        Assert.Equal(used, HostRelayChoice.ForBuild(chosen is null ? null : new Uri(chosen), release)?.AbsoluteUri);
+
     [Fact]
     public void A_refused_token_is_tried_again_at_2_4_8_16_then_every_30_minutes()
     {
