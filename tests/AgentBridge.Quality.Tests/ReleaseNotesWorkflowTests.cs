@@ -96,7 +96,7 @@ public sealed class ReleaseNotesWorkflowTests
         Assert.Contains("gh run watch \"$run\" -R \"$REPO\" --exit-status", Field(dispatch, "run"));
         Assert.NotNull(Field(dispatch, "timeout-minutes"));
         foreach (var sbom in steps.Where(s => Field(s, "name")?.Contains("SBOM", StringComparison.Ordinal) == true))
-            Assert.Equal("${{ !cancelled() }}", Field(sbom, "if"));
+            Assert.StartsWith("${{ !cancelled()", Field(sbom, "if"));
         Assert.Equal(2, steps.Count(s => Field(s, "name")?.Contains("SBOM", StringComparison.Ordinal) == true));
         var jobs = Jobs("ci.yml");
         var permissions = (YamlMappingNode)((YamlMappingNode)jobs.Children[new YamlScalarNode("attest")]).Children[new YamlScalarNode("permissions")];

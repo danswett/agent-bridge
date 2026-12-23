@@ -650,7 +650,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     if (Channels.TurnOf(session, now) is null)
                     {
                         // Owned by this refresh before it is suspended: a bulk resume (the ending keeper's LinkLost) never starts it too.
-                        // #9368: given up on any outcome but a keeper that never exited (that one resumes at the next host start).
+                        // #9368: given up on any outcome but a keeper still up (never exited, or a throw while it runs): that one resumes at the next host start.
                         refreshing[request] = 0;
                         var held = false;
                         try
@@ -659,7 +659,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                             if (busy is null && suspended.Count == 1)
                             {
                                 notIdle.TryRemove(request, out _);
-                                var resumed = await EndRefreshedAsync(request, keeper, ct);
+                                var resumed = false;
+                                try { resumed = await EndRefreshedAsync(request, keeper, ct); }
+                                // A throw (a send or a wait cancelled, a failed resume) keeps the launch while its keeper is still up, so a
+                                // bulk resume never starts the session beside it; that one resumes at the next host start.
+                                catch when (Process(keeper) is { } up && alive is not null && alive(up)) { held = true; throw; }
                                 held = !resumed;
                                 return resumed ? request : null;
                             }
