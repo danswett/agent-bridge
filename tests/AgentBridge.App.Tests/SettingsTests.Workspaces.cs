@@ -174,7 +174,9 @@ public sealed partial class SettingsTests
     {
         await Connected();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        host.OnAsync(HostOps.WorkspaceAdd, async _ => { await FakeHost.Until(release.Task); return new { result = "added", restartRequired = true }; });
+        // Held until released (the finally always does), not FakeHost.Until's Patience: on a starved runner the waits below can
+        // outlast it, and the reply then lands before the reconnect it must follow (#8027).
+        host.OnAsync(HostOps.WorkspaceAdd, async _ => { await release.Task; return new { result = "added", restartRequired = true }; });
         var approval = settings.ApproveWorkspaceAsync(@"C:\projects\repo", "Project");
         try
         {

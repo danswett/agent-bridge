@@ -185,6 +185,7 @@ public static class ProtocolVectors
             .Valid("partial", session with { State = SessionLoadState.Partial, CpuPercent = null })
             .Valid("no-figure", new SessionLoad { Session = SessionId })
             .Valid("descriptors", session with { Agent = LoadAgentKind.Direct, HandleKind = LoadHandleKind.Fds })
+            .Valid("pausable", session with { Pausable = true })
             .Reads("unknown-enums", """{"session":"s-1","agent":"future","state":"future","handleKind":"future"}""");
         // The local pipe's reply (#2982): only the four figures launch admission reads, never a session list or machine totals.
         f.Record<MachineLoadFigures>(Host)
@@ -757,6 +758,11 @@ public static class ProtocolVectors
             .Valid("confirm", new StopResult(StopOutcome.Confirm, "this session is still working; the confirmation lapses in 10 s") { Confirm = "q2vU3dJ7n0x-AbC_9zYw1A", ConfirmSeconds = 10 })
             .Valid("refused", new StopResult(StopOutcome.Refused, "the session is elevated"))
             .Reads("an-unknown-outcome-reads-as-failed", """{"outcome":"paused","reason":"later"}""");
+        f.Record<PausedList>(Host)
+            .Valid("one", new PausedList([new PausedSession { Id = SessionId, Agent = AgentKind.Copilot, Title = "Fix the build", Cwd = "C:\\src\\app", PausedAt = T0 }]))
+            .Valid("none", new PausedList([]));
+        f.Record<PausedSession>(Host)
+            .Valid("minimal", new PausedSession { Id = SessionId, Agent = AgentKind.Claude, PausedAt = T0 });
         f.Record<ShowWindowRequest>(Client)
             .Valid("a-session", new ShowWindowRequest(SessionId))
             .Refused("not-an-object", "[]");
@@ -777,6 +783,14 @@ public static class ProtocolVectors
             .Valid("refused", new ClearInputResult(ClearInputOutcome.Refused, "the session is busy or asking; nothing was typed"))
             .Valid("failed", new ClearInputResult(ClearInputOutcome.Failed, "the input box did not read empty afterward"))
             .Reads("an-unknown-outcome-reads-as-failed", """{"outcome":"future","reason":"later"}""")
+            .Refused("not-an-object", "[]");
+        f.Record<ToHeadlessRequest>(Client)
+            .Valid("a-session", new ToHeadlessRequest(SessionId))
+            .Refused("not-an-object", "[]");
+        f.Record<ToHeadlessResult>(Host)
+            .Valid("converted", new ToHeadlessResult(ToHeadlessOutcome.Converted))
+            .Valid("refused", new ToHeadlessResult(ToHeadlessOutcome.Refused, "in-turn"))
+            .Reads("an-unknown-outcome-reads-as-refused", """{"outcome":"future","reason":"later"}""")
             .Refused("not-an-object", "[]");
     }
 
@@ -837,6 +851,8 @@ public static class ProtocolVectors
             .Valid("discarded", new AttachmentDiscarded(true))
             .Valid("nothing-to-discard", new AttachmentDiscarded(false));
         f.Record<AttachmentRef>(Client).Valid("one", new AttachmentRef { Id = FileA });
+        // Host-only: what a signed agent message says a file is; never sent on the wire itself.
+        f.Record<AttachmentFacts>(Host).Valid("one", new AttachmentFacts("screenshot.png", 1024, Sha));
         f.Record<BlobRef>(Client).Valid("one", blob);
     }
 
@@ -1000,7 +1016,10 @@ public static class ProtocolVectors
             .Valid("full", new LaunchOptions { Agents = [copilot, codex], Workspaces = [workspace], Resumable = [resumable], Defaults = defaults, Busy = "a launch is starting", Trust = [Trust] })
             .Valid("nothing-offered", new LaunchOptions { Defaults = new LaunchDefaults { Permissions = LaunchProtocol.Ask } })
             .Valid("some-resumable-sessions-left-out", new LaunchOptions { Agents = [copilot], Workspaces = [workspace], Resumable = [resumable], Defaults = defaults, ResumableIncomplete = new ResumableIncomplete(2, "deadline") })
+            .Valid("versioned", new LaunchOptions { Agents = [copilot], Workspaces = [workspace], Defaults = defaults, Version = 7 })
             .Reads("a-count-left-out-of-zero-reads-as-absent", """{"defaults":{"permissions":"ask"},"resumableIncomplete":{"omitted":0,"reason":"deadline"}}""");
+        // B2/B3 (#7697, #7698): what launch.options answers changed, with its version now.
+        f.Record<LaunchOptionsChanged>(Host).Valid("changed", new LaunchOptionsChanged { Version = 7 });
         f.Record<ResumableIncomplete>(Host)
             .Valid("deadline", new ResumableIncomplete(2, "deadline"))
             .Refused("none-left-out", """{"omitted":0,"reason":"deadline"}""")
@@ -1207,6 +1226,8 @@ public static class ProtocolVectors
             .Valid("the-newest-page", new HistoryRequest { Id = SessionId })
             .Valid("an-earlier-page", new HistoryRequest { Id = SessionId, Before = Cursor, Limit = 20 })
             .Valid("the-most-a-page-holds", new HistoryRequest { Id = SessionId, Limit = HistoryLimits.MaxTurns })
+            // Only the newest page answers it, and only from a host that offers sessions.history.replies (#9100).
+            .Valid("the-newest-page-with-its-replies", new HistoryRequest { Id = SessionId, Replies = true })
             .Refused("no-turns", new HistoryRequest { Id = SessionId, Limit = 0 })
             .Refused("more-than-a-page-holds", new HistoryRequest { Id = SessionId, Limit = HistoryLimits.MaxTurns + 1 })
             .Refused("a-blank-session", new HistoryRequest { Id = " " })
@@ -1263,6 +1284,12 @@ public static class ProtocolVectors
             .Valid("the-start-of-the-session", new HistoryResult { Turns = [Whole], Start = new HistoryStart { At = T0 } })
             .Valid("the-most-a-host-serves", new HistoryResult { Turns = [Whole], Start = new HistoryStart { Limited = true } })
             .Valid("no-messages-yet", new HistoryResult { Turns = [], Start = new HistoryStart { At = T0 } })
+            .Valid("the-newest-page-with-its-replies", new HistoryResult { Turns = [Scheduled], Start = new HistoryStart { At = T0 }, ReplyCount = 1, LastReply = "cmVwbHk", LastReplyTurn = TurnB })
+            // The host recorded replies, but the newest is on no turn it served (#9100).
+            .Valid("a-recorded-reply-the-page-does-not-show", new HistoryResult { Turns = [Scheduled], Before = Cursor, ReplyCount = 7, LastReply = "cmVwbHk" })
+            .Reads("a-reply-count-that-is-not-a-number", Broken(new HistoryResult { Turns = [], Before = Cursor, ReplyCount = 3 }, j => j["replyCount"] = "3"))
+            .Reads("a-last-reply-turn-that-is-not-text", Broken(new HistoryResult { Turns = [], Before = Cursor, ReplyCount = 3, LastReplyTurn = TurnB }, j => j["lastReplyTurn"] = 4))
+            .Reads("a-last-reply-that-is-not-text", Broken(new HistoryResult { Turns = [], Before = Cursor, ReplyCount = 3, LastReply = "cmVwbHk" }, j => j["lastReply"] = 5))
             .Valid("partial", new HistoryResult { Turns = [new HistoryTurn { Id = TurnA, At = T0, Unreadable = true }, Scheduled], Before = Cursor, Partial = true })
             .Valid("missing", HistoryResult.Gone)
             .Valid("stale", HistoryResult.StaleCursor)

@@ -492,6 +492,7 @@ public sealed class SendCommandsTests
     [InlineData("offline")]
     [InlineData("incomplete")]
     [InlineData("unverified")]
+    [InlineData("stale")]
     public async Task A_fresh_recheck_that_cannot_check_the_row_refuses_with_its_own_reason_not_as_a_change(string result)
     {
         using var output = new StringWriter();
@@ -530,6 +531,7 @@ public sealed class SendCommandsTests
     [InlineData("notFound")]
     [InlineData("incomplete")]
     [InlineData("unverified")]
+    [InlineData("stale")]
     public async Task Nonunique_or_unknown_ids_refuse_without_sending(string result)
     {
         using var output = new StringWriter();
@@ -698,6 +700,28 @@ public sealed class SendCommandsTests
         Assert.Equal(1, await SendCommands.RunAsync(new[] { "send" }.Concat(options).ToArray(), "unused", output, error,
             "fixture-only", (_, _) => throw new Xunit.Sdk.XunitException("must not connect")));
         Assert.Equal("refused", SingleReply(output).GetProperty("outcome").GetString());
+    }
+
+    // Agent attachments (S1): --attach names a file, resolved against the caller's directory, and is repeatable up to the reply limit.
+    [Fact]
+    public async Task Attach_sends_each_file_as_a_full_path_and_more_than_ten_are_refused()
+    {
+        JsonElement? body = null;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, await SendCommands.RunAsync([.. Normal, "--attach", "notes.txt", "--attach", Path.Combine(Path.GetTempPath(), "b.png")], "unused", output, error, "fixture-only", (op, data) =>
+        {
+            if (op == LiteAgentSend.Op) { body = JsonSerializer.SerializeToElement(data); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }));
+        Assert.Equal([Path.GetFullPath("notes.txt"), Path.Combine(Path.GetTempPath(), "b.png")],
+            body!.Value.GetProperty("attachments").EnumerateArray().Select(a => a.GetString()));
+
+        using var tooMany = new StringWriter();
+        var eleven = Enumerable.Range(0, 11).SelectMany(i => new[] { "--attach", $"f{i}.txt" });
+        Assert.Equal(1, await SendCommands.RunAsync([.. Normal, .. eleven], "unused", tooMany, error, "fixture-only",
+            (_, _) => throw new Xunit.Sdk.XunitException("must not send")));
+        Assert.Equal("invalidArgument", SingleReply(tooMany).GetProperty("code").GetString());
     }
 
     static JsonElement SingleReply(StringWriter output)
@@ -1373,6 +1397,18 @@ public sealed class SendCommandsTests
         Assert.DoesNotContain(spaced, note);
         Assert.Contains(new Uri(spaced).AbsoluteUri, note);
         Assert.Equal(note, DeliveryEnvelope.NormalizeBody(note));
+        var marked = Path.Combine(Path.GetTempPath(), "Jane [ab:Work", "a.md");
+        var markedNote = LongMessages.Note(marked, 5000);
+        Assert.DoesNotContain(marked, markedNote);
+        Assert.Equal(markedNote, DeliveryEnvelope.NormalizeBody(markedNote));
+        Assert.Equal(marked, new Uri(markedNote.Split(" in ")[1].Split(". Read")[0]).LocalPath);
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Throws<IOException>(() => LongMessages.Note(@"\\ｓｅｒｖｅｒ\share\long-messages\a.md", 5000));
+            Assert.Throws<IOException>(() => LongMessages.Note(@"\\?\C:\Users\Jane  Doe\long-messages\a.md", 5000));
+            // The URI lowercases a UNC host; on Windows that names the same file, so it is not refused.
+            Assert.Contains("file://server/share/Jane%20%20Doe/", LongMessages.Note(@"\\SERVER\share\Jane  Doe\a.md", 5000));
+        }
     }
     [Fact]
     public async Task Reading_long_input_stops_one_character_past_the_cap()

@@ -72,7 +72,7 @@ that saw it green)". Concretely:
    success, posted while main was green, must not stand while main is red. Sweeps (main's CI starting and finishing,
    the 30-minute schedule, dispatch, and every run when `FLEET_MERGERULE` is `off`) judge every open pull request.
    Sweeps and per-head runs therefore write to the same heads, and share the lock.
-3. **Admission already coalesces.** The workflow-level group (`merge-rule-admit-...`) keys a run by pull request
+3. **Admission already coalesces.** The workflow-level group (`merge-rule-admit-v2-...`) keys a run by pull request
    number or head sha, or `backstop`, `dispatch`, `sweep`, so duplicates collapse to one running and one waiting per
    key. A synchronize event can cancel its PR's earlier workflow, not just an unstarted admission. The job-level
    lock is the second, global stage; it does not prevent enclosing workflow cancellation.
@@ -84,7 +84,7 @@ per admission key (PR number or head sha, plus separate sweep kinds):
 
 ```yaml
 concurrency:
-  group: merge-rule-judge-${{ <the expression that follows "merge-rule-admit-" above, unchanged> }}
+  group: merge-rule-judge-${{ <the expression that follows "merge-rule-admit-v2-" above, unchanged> }}
   cancel-in-progress: false
 ```
 

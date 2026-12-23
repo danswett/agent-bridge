@@ -160,8 +160,10 @@ export class AnswerService {
     }
   }
 
+  // Queued is accepted, not final (#7843 G20, host-replies.md): the host still types it at its next safe point, or says why not, so it is
+  // asked about again as an unconfirmed stage is. An inbox's queued is final (#8131), so never that.
   #checkable(entry) {
-    return entry.state === 'done' && entry.outcome === 'unconfirmed' && entry.detail?.stage != null
+    return entry.state === 'done' && ((entry.outcome === 'unconfirmed' && entry.detail?.stage != null) || (entry.outcome === 'queued' && !entry.reason?.startsWith('inbox:')))
       && entry.firstSentAt !== null && this.now() - entry.firstSentAt <= this.giveUpFor(entry);
   }
 
@@ -174,7 +176,12 @@ export class AnswerService {
     const token = ++entry.token;
     let result;
     try { result = await this.send(cur.client, this.payload(entry), this.#snapshot(entry), () => {}); } catch { return; }
-    if (token !== entry.token || entry.state !== 'done' || entry.outcome !== 'unconfirmed') { return; }
+    if (token !== entry.token || entry.state !== 'done' || !['unconfirmed', 'queued'].includes(entry.outcome)) { return; }
+    if (entry.outcome === 'queued') {
+      // Only the host's word on what became of it moves it on; queued again, or busy with another, says nothing new.
+      if (['delivered', 'unconfirmed', 'refused', 'stale'].includes(result.outcome)) { this.#set(entry, { outcome: result.outcome, reason: result.reason, detail: result }); }
+      return;
+    }
     // A new reason at the same stage is news too (a late completion's error replacing a
     // mismatch), so it is shown rather than the evidence it replaced.
     if (result.outcome === 'delivered' || (result.outcome === 'unconfirmed' && (result.stage !== entry.detail?.stage || result.reason !== entry.reason))) {
@@ -215,6 +222,8 @@ export class AnswerService {
   }
 
   #set(entry, change) {
+    // One a newer submit replaced (its recheck still out) neither shows nor clears anything of the newer one's.
+    if (this.#entries.get(entry.key) !== entry) { return; }
     Object.assign(entry, change);
     if (change.state === 'done' && this.marks) { finished(entry.request, entry.outcome, entry.detail?.timings ?? null); }
     const snap = this.#snapshot(entry);

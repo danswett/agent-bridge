@@ -30,6 +30,9 @@ public sealed record ReaperDecision(string Id, string Name, string Machine, Reap
 
 public static class SessionReaperPolicy
 {
+    static readonly TimeSpan BuilderIdle = TimeSpan.FromMinutes(30), ReviewerIdle = TimeSpan.FromMinutes(60),
+        NotCleanAge = TimeSpan.FromMinutes(60);
+
     public static bool Fresh(DateTimeOffset? at, DateTimeOffset now) =>
         at is { Offset: var offset } stamp && offset == TimeSpan.Zero && stamp <= now && now - stamp <= TimeSpan.FromSeconds(90);
 
@@ -58,6 +61,26 @@ public static class SessionReaperPolicy
         return rows.Select(row => row == reserve ? row with { Eligible = false, Reason = "local reviewer reserve (one)" } : row).ToArray();
     }
 
+    // The earliest later moment at which the passage of time alone can change a reason in this snapshot: a recorded
+    // idle or verdict time being reached or crossing its threshold. Anything else changes only with new evidence.
+    public static DateTimeOffset? NextDue(ReaperSnapshot snapshot, DateTimeOffset now) =>
+        (snapshot.Sessions ?? []).SelectMany(Deadlines).Where(at => at > now).Select(at => (DateTimeOffset?)at).Min();
+
+    static IEnumerable<DateTimeOffset> Deadlines(ReaperSession row)
+    {
+        if (row.IdleSince is { Offset: var offset } idle && offset == TimeSpan.Zero)
+        {
+            yield return idle;
+            yield return idle + BuilderIdle;
+            yield return idle + ReviewerIdle;
+        }
+        if (row.VerdictAt is { Offset: var zone } verdict && zone == TimeSpan.Zero)
+        {
+            yield return verdict;
+            yield return verdict + NotCleanAge;
+        }
+    }
+
     static string Reason(ReaperSession row, ReaperSnapshot snapshot, DateTimeOffset now)
     {
         if (!snapshot.Complete || !Fresh(snapshot.At, now)) { return "unknown or stale discovery"; }
@@ -71,11 +94,11 @@ public static class SessionReaperPolicy
         if (row.OpenOwnedPr != false || row.WorkComplete != true) { return "work or PR state unproved"; }
         if (row.IdleSince is not { Offset: var offset } idle || offset != TimeSpan.Zero || idle > now)
             return "unknown idle timestamp";
-        if (now - idle < TimeSpan.FromMinutes(row.Role == ReaperRole.Reviewer ? 60 : 30)) { return "idle threshold"; }
+        if (now - idle < (row.Role == ReaperRole.Reviewer ? ReviewerIdle : BuilderIdle)) { return "idle threshold"; }
         if (row.Role == ReaperRole.Reviewer)
         {
             if (row.Verdict is not (ReaperVerdict.Clean or ReaperVerdict.NotClean) || row.VerdictAt is not { Offset: var zone } verdict
-                || zone != TimeSpan.Zero || verdict > now || (row.Verdict == ReaperVerdict.NotClean && now - verdict < TimeSpan.FromMinutes(60)))
+                || zone != TimeSpan.Zero || verdict > now || (row.Verdict == ReaperVerdict.NotClean && now - verdict < NotCleanAge))
                 return "verdict threshold or unknown";
         }
         else if (row.Git is not { Clean: true, Published: true, Contained: true, MidOperation: false, Unpushed: 0, StashCount: 0 } git

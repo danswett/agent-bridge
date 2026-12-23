@@ -279,6 +279,37 @@ nothing, and like `laneHold` it is never stamped in `fieldObservedAt`. `fleet li
 other than the dark shard reader ignore a member they lack, so it publishes live; the shard flip's reader floor must include
 this member.
 
+### Mail held behind a turn
+
+Relays advertise `rosterTurnHoldV1`. Only on that connection does a host add optional session
+`turnHold: { since, held, urgent }` while a headless session's keeper holds mail behind its open turn (FABLE-TURNS-REVIEW
+step 2). `since` is when that turn began, `held` how many messages wait (at least 1) and `urgent` how many of them are urgent
+(0 to `held`). It comes from the keeper's turn report and is absent when nothing is held or the report is more than five
+minutes old, which readers treat as none or unknown. The object has exactly those three members; anything else rejects the
+record. Counts only: no sender, text or id, and it grants nothing. It is never stamped in `fieldObservedAt`. `fleet list`
+adds a trailing `held: N behind a turn since HH:MM` column (local time, with `(U urgent)` when any are), and `--json`
+carries it on the row. Host readers other than the dark shard reader ignore a member they lack.
+
+### Replaced session
+
+Relays advertise `rosterReplacesV1`. Only on that connection does a host add optional session `replaces`: the canonical full
+session id the launcher said this launch replaces (`fleet launch --replaces`, MCP `replaces`), recorded with the launch and
+published for the process that launch started. It is never a name, never guessed and never inherited by a resume; anything
+other than a canonical session id rejects the record. Nothing acts on it yet. Like `turn` it is never stamped in
+`fieldObservedAt`, `fleet list --json` carries it on the row, and it publishes live; the shard flip's reader floor must
+include this member.
+
+### Activity times
+
+Relays advertise `rosterActivityTimesV1`. Only on that connection does a host add optional session times
+`lastActivityAt` and `lastProgressAt` (roster cut 14, #5728), each the transcript's own event time, never the host's read time
+or a file's modified time. `lastActivityAt` is the newest record of the session's own work: a prompt, a reply or a tool result.
+`lastProgressAt` is the newest time the agent itself answered: its own text, or a tool it asked for (a turn-error notice is not
+one). Either is absent where the host cannot say (an agent whose transcript does not mark its answers leaves `lastProgressAt`
+out), which readers treat as unknown; a malformed time rejects the record. They are evidence only and grant nothing, and like
+`laneHold` they are never stamped in `fieldObservedAt`. `fleet list --json` carries them on the row. Host readers other than
+the dark shard reader ignore members they lack, so they publish live; the shard flip's reader floor must include them.
+
 ### Screen and composer proof
 
 Relays advertise `rosterScreenProofV1`. Only on that connection does a host add
@@ -455,12 +486,25 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   serialized UTF-8 JSON as sent, escapes included (a default-encoded `<` is `\u003C`, six bytes), and
   `SessionRegistry.Put` refuses a record over it as `too-large`. This slice is relay ingress only; hosts
   start publishing it with claimed admission (native launcher S9).
-  Session `metadata` now admits only R1's `o` and `displayRole` group from
+  Session `metadata` admits `o` and the advertised groups from
   [the extension contract](fleet-registry-extension.md#encoding-observations-and-rejection).
-  `ready` advertises both `rosterMetadataV1` and `rosterMetadataDisplayRoleV1`.
-  The single observation must describe a person/launcher claim with `untrusted`
-  trust; a known value is `{role,roleId?}` (including `manual`, with a canonical
-  lowercase v4 UUID when present), unknown is null. Duplicate/unknown members,
+  `ready` advertises `rosterMetadataV1` and `rosterMetadataDisplayRoleV1`, so only `displayRole`
+  is admitted. The `name`, `lifecycle`, `launch` and `assignment` validators land dark (#4969 R2):
+  an unadvertised group refuses the record until the activation slice advertises its capability
+  ([roster-r2-transport.md](../design/roster-r2-transport.md)).
+  `o` holds 1..7 `untrusted` observations, each used by at
+  least one group (`partial` is refused until usage lands). `displayRole` needs a person or
+  launcher claim and a known value `{role,roleId?}` (including `manual`, with a canonical
+  lowercase v4 UUID when present); `name` needs a person, launcher or host-observed claim,
+  a known `{source}` of `person`/`launcher`/`import`, and the row's top-level `name`;
+  `lifecycle` needs a launcher claim and a known
+  `{class,policyRef,protected,keepAlive,endWhenIdle}`; `launch` needs a launcher claim or
+  host observation and lowercase UUIDs, with each session/activation pair whole and no launcher
+  pair for a person; `assignment` needs any of the three claims, ids, a sha `head` (on a ref, only
+  a PR's), at most 4 refs and a branch label that is never a path. Unknown is null.
+  Every value names its source in its observation; a reader that sees a host observation and a claim
+  disagree takes the observation. No claim authorizes, routes or seats anything. Seat, holder,
+  binding and custody stay out of metadata. Duplicate/unknown members,
   malformed tuples, wrong types, other enrichment groups and over-budget
   metadata refuse the whole record. The enclosing `metadata` key must be
   unescaped. Its budget charges 12 bytes for the canonical key/colon/comma
@@ -503,15 +547,15 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   Optional `hostChannel` (`release` or `dev`, the host's build) and `hostArch` (`x64`, `arm64` or `x86`, its process
   architecture) are `{value, observedAt}` beside `hostVersion`, on every heartbeat (owner, Dec 15: the fleet view shows each
   machine's version, channel and architecture from the roster only). They require `rosterHostBuildV1` in `ready`; other values
-  or extra fields reject the record. A reader from before them drops the whole health block, so hosts read them now and publish
-  them only once `MachineHealth.PublishHostBuild` is turned on in a later release, after every host reads them. `fleet.list`
+  or extra fields reject the record. A reader from before them drops the whole health block, so hosts read them from v0.1.14320
+  and publish them (`MachineHealth.PublishHostBuild`) only in a release after every host reads them. `fleet.list`
   carries them in `health`, and its text line appends `<channel>/<arch>` after `minimum=` when the roster has either.
   Optional `viewOnly` (`{value, observedAt}`) says why the host takes no answers, replies or launches from other devices, as
   one fixed code: `config` (`readOnly` in its config), `config-problem` (its config could not be read) or
   `agent-ha-bridge` (agent-ha-bridge runs beside it), as its hello's `readOnly`; absent when it does. Optional
   `discoveryHeld` (`{value: "held", since, observedAt}`) says its session discovery has been held since `since`, never why
-  (the host's reasons name processes). Both are for the Fleet page; they require `rosterHostStateV1` and are published dark
-  (`MachineHealth.PublishHostState`) until every host reads them, like `hostChannel`.
+  (the host's reasons name processes). Both are for the Fleet page; they require `rosterHostStateV1` and are published
+  (`MachineHealth.PublishHostState`) like `hostChannel`.
   Optional `rosterStats` (`{value, observedAt}`) is the host's own roster performance as a band word only: `ok`,
   `degraded` or `poor` (owner, Dec 15). The figures behind it (read misses, latency percentiles, staleness) never ride the
   roster; they go over E2E only. A band change wakes a publication; its observation time does not. It requires
@@ -521,7 +565,7 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   `unavailable`, always `not-measured` when stale or unavailable; `measuredAt` is when it was sampled, absent only when
   unavailable. Never a figure: CPU, memory and the heaviest sessions stay on the end-to-end load channel
   ([v1-machine-load.md](v1-machine-load.md); owner, Dec 15). Absent while the host's load sharing (`load.enabled`) is off.
-  It requires `rosterLoadBandV1` and is published dark (`MachineHealth.PublishLoadBand`), like `viewOnly`.
+  It requires `rosterLoadBandV1` and is published (`MachineHealth.PublishLoadBand`) like `viewOnly`; hosts read it from v0.1.14553.
   The publisher reserves signature room before signing once, retaining health inside
   its 16 KiB record budget while truncating least-recent sessions if needed.
   Optional session evidence is `stale, attention, openAsks, unsentLength, unsentHash,

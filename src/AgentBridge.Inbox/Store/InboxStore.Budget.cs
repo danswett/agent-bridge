@@ -20,8 +20,9 @@ public sealed class StoreBackpressureException(string reason) : IOException(reas
 // holds both through measurement, reservation and commit; usage is always remeasured from disk and durable rows, so an abandoned mutex
 // needs no ledger repair. Admission refuses with named backpressure and never evicts; progress writers (transitions, acks) wait for WAL
 // headroom, retrying the checkpoint on a timer. Readings: each session with unacknowledged work holds its protected answer/cancel/gap
-// reserve against the host payload, metadata and DB caps and its own 2 MiB; a progress record stays charged to the metadata reserve after
-// its ack, as its retained tombstone, until GC (slots replenish at ack; beyond the reserve it draws general bytes). DB usage is the logical
+// reserve against the host payload, metadata and DB caps and its own 2 MiB, which counts only live and unacknowledged operations: an acked
+// (settled) record leaves the session's bytes and slots but stays charged to host metadata and DB, and a progress record to the metadata
+// reserve, as its retained tombstone, until GC (beyond the reserve it draws general bytes). DB usage is the logical
 // size, WAL-resident pages included. WAL completion headroom is the gap between the 8 MiB admission threshold and the 16 MiB cap.
 // Deferred: GC and 24 h retention, CloseGap use of the gap reserve, principal quotas, store-path-synced.
 public sealed partial class InboxStore
@@ -36,8 +37,20 @@ public sealed partial class InboxStore
         + (2 * Id + 2 * MaxReasonBytes + 3 * Int + 2 * Cell);
     const long RevisionRows = (Id + 4 * Int + MaxReasonBytes + Cell) + (Id + 2 * Int + Cell) + (Id + 4 * Int + Cell);
     internal const long MetaPerOp = OpRows + MaxRevisions * RevisionRows;
+    // #8568: a settled operation's receipt and history are final, so its charge drops from MetaPerOp to the same row model at the strings'
+    // real sizes (session, envelope, stream origin, receipt and history reasons) and its real revision count. The keeper row keeps its bound,
+    // since a keeper may still finish its journal row after the receipt settles. min() keeps the charge from ever growing.
+    const long RealFixed = OpRows - 4 * MaxNameBytes - MaxEnvelopeBytes - Sealing - MaxReasonBytes, RevisionFixed = RevisionRows - MaxReasonBytes;
+    static readonly string RealSize = $"""
+        ({RealFixed} + 2 * length(CAST(operations.session AS BLOB)) + length(operations.envelope)
+            + coalesce((SELECT length(CAST(s.host AS BLOB)) + coalesce(length(CAST(s.session AS BLOB)), 0) FROM streams s WHERE s.stream = operations.stream), {2 * MaxNameBytes})
+            + coalesce((SELECT length(CAST(r.reason AS BLOB)) FROM receipts r WHERE r.op = operations.id), 0)
+            + (SELECT count(*) * {RevisionFixed} + coalesce(sum(length(CAST(h.reason AS BLOB))), 0) FROM receipt_history h WHERE h.op = operations.id))
+        """;
+    static readonly string RealMeta = $"UPDATE operations SET meta_bytes = min(meta_bytes, {RealSize})";
     const int Answers = 2, Cancels = 2, Gaps = 4;
-    const long ReservePayload = Answers * (MaxBody + Sealing), ReserveMetadata = (Answers + Cancels + Gaps) * MetaPerOp;
+    const long ReservePayload = Answers * (MaxBody + Sealing);
+    internal const long ReserveMetadata = (Answers + Cancels + Gaps) * MetaPerOp;
     // WAL frames are 4120 bytes; a worst-case admission measured 84 (65 body overflow pages, envelope overflow, index/table pages and
     // splits), so 448 KiB (111 frames) keeps margin; a worst-case transition or ack stays well under 64 KiB. Both are pinned by a test.
     internal const long AdmissionWal = 448 << 10, ProgressWal = 64 << 10;
@@ -50,9 +63,9 @@ public sealed partial class InboxStore
     internal const long LaunchWal = 16 << 10;
     // DB charge per store is max(physical, max(used pages, model) + reservations), so a page split inside the model charges nothing. The
     // model is BootstrapDb plus, per operation, its paged body, MetaPerOp and an envelope-overflow page, and Future (twice a revision's row
-    // bytes) per written revision: rows in B-tree pages that stay at least half full. BootstrapDb covers what that misses: 27 B-trees (25
+    // bytes) per written revision: rows in B-tree pages that stay at least half full. BootstrapDb covers what that misses: 28 B-trees (26
     // schema objects, sqlite_schema, sqlite_sequence) each with up to 4 levels of one partly filled page, and the auto_vacuum pointer-map
-    // pages (one per 819, at most 41 under max_page_count), plus MaxLaunches launch rows (request, nonce, keeper identity, time) in half-full pages, the one update-generation row, MaxOwnedSessions sessions rows with their index entries (each name stored twice), and the one transport-lease row: 215 of 220 pages. A live receipt reserves Future per unwritten revision, so a
+    // pages (one per 819, at most 41 under max_page_count), plus MaxLaunches launch rows (request, nonce, keeper identity, time) in half-full pages, the one update-generation row, MaxOwnedSessions sessions rows with their index entries (each name stored twice), and the one transport-lease row: 219 of 220 pages (keeper_schedules rows are charged physically when written). A live receipt reserves Future per unwritten revision, so a
     // transition only moves bytes from reservation to model; transitions never refuse. Each session's DB reserve covers its protected
     // answers' paged bodies and every protected answer's and cancel's rows and revisions (OpDb); a retained row keeps its share, acked or
     // not, until GC, and only a body (freed at settle) returns early.
@@ -67,7 +80,7 @@ public sealed partial class InboxStore
             coalesce(sum(max(0, $0 - p)), 0), coalesce(sum(max(0, $1 - m)), 0),
             (SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()),
             (SELECT freelist_count * page_size FROM pragma_freelist_count(), pragma_page_size()), coalesce(sum(max(0, $2 - d)), 0),
-            (SELECT coalesce(sum(($4 - revision) * $5), 0) FROM receipts WHERE state IN ({Live})),
+            (SELECT coalesce(sum(($4 - revision) * $5), 0) FROM receipts WHERE {LiveRow("")}),
             $6 + (SELECT coalesce(sum((o.payload_bytes + 4091) / 4092 * 4096 + $7 + r.revision * $5), 0) FROM operations o JOIN receipts r ON r.op = o.id)
             FROM (SELECT
             sum(CASE WHEN o.verb = 3 AND r.acked = 0 THEN o.payload_bytes ELSE 0 END) p, sum(CASE WHEN o.verb IN (2, 3) THEN max(o.meta_bytes, $8) ELSE 0 END) m,
@@ -147,25 +160,57 @@ public sealed partial class InboxStore
         var u = Measure();
         if (u.Wal + AdmissionWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
         var (answer, progress) = (f.Verb == Verb.Answer, f.Verb is Verb.Answer or Verb.CancelTurn);
-        var (ordinary, sameVerb, bytes, answerPayload, progressMeta, live, paged) = Rows("SELECT coalesce(sum(r.acked = 0 AND o.verb NOT IN (2, 3)), 0), coalesce(sum(r.acked = 0" +
-            " AND o.verb = $1), 0), coalesce(sum(o.payload_bytes + o.meta_bytes), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb = 3 THEN o.payload_bytes END), 0)," +
+        // A settled ordinary row is a tombstone: it stays charged to the host (Measure) until GC, but not to its session's quota, or a
+        // session no one acks for wedges for good after its lifetime's worth of mail (78 at the worst-case row charge). An acked row leaves it too.
+        var (ordinary, sameVerb, bytes, answerPayload, progressMeta, live, paged, liveProgressMeta) = Rows($"SELECT coalesce(sum(r.acked = 0 AND o.verb NOT IN (2, 3) AND {LiveRow()}), 0)," +
+            " coalesce(sum(r.acked = 0 AND o.verb = $1), 0), coalesce(sum(CASE WHEN r.acked = 0 AND (o.verb IN (2, 3) OR " + LiveRow() + ") THEN o.payload_bytes + o.meta_bytes END), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb = 3 THEN o.payload_bytes END), 0)," +
             " coalesce(sum(CASE WHEN o.verb IN (2, 3) THEN o.meta_bytes END), 0), coalesce(sum(r.acked = 0), 0), coalesce(sum(CASE WHEN o.verb IN (2, 3)" +
-            " THEN (o.payload_bytes + 4091) / 4092 * 4096 + $2 END), 0) FROM operations o JOIN receipts r" +
+            " THEN (o.payload_bytes + 4091) / 4092 * 4096 + $2 END), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb IN (2, 3) THEN o.meta_bytes END), 0) FROM operations o JOIN receipts r" +
             " ON r.op = o.id WHERE o.session = $0", r => (r.GetInt64(0), r.GetInt64(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), r.GetInt64(5),
-            r.GetInt64(6)), f.Destination.LogicalSessionId, (int)f.Verb, OpDb)[0];
+            r.GetInt64(6), r.GetInt64(7)), f.Destination.LogicalSessionId, (int)f.Verb, OpDb)[0];
         var (beforeP, beforeM) = live == 0 ? (0L, 0L) : (Math.Max(0, ReservePayload - answerPayload), Math.Max(0, ReserveMetadata - progressMeta));
         var (afterP, afterM) = (Math.Max(0, ReservePayload - answerPayload - (answer ? payload : 0)), Math.Max(0, ReserveMetadata - progressMeta - (progress ? MetaPerOp : 0)));
         var (beforeD, afterD) = (live == 0 ? 0 : Math.Max(0, ReserveDb - paged), Math.Max(0, ReserveDb - paged - (progress ? Paged(payload) + OpDb : 0)));
         var reserve = (MaxRevisions - 1) * Future + afterD - beforeD + afterM - beforeM;
+        // The session's own 2 MiB holds only unacknowledged work, so only unacknowledged progress draws down its protected metadata credit;
+        // the host deltas keep retained progress, as the host reservation does.
         var (needP, needM) = (u.Payload + payload + u.ReservedPayload + afterP - beforeP, u.Metadata + MetaPerOp + u.ReservedMetadata + afterM - beforeM);
+        var high = needM > limits.Metadata / 4 * 3;
+        if (Interlocked.Exchange(ref alarmed, high ? 1 : 0) == 0 && high)
+        {
+            Alarm?.Invoke($"Inbox metadata is at {needM * 100 / limits.Metadata}% of its cap: settled mail stays charged until GC, and new mail backpressures at the cap");
+        }
         return needP > limits.Payload ? "backpressure: payload" : needM > limits.Metadata ? "backpressure: metadata"
             : u.Db - Charge(own.Used, own.Model, own.Free, own.Reserved) + Charge(own.Used, own.Model + Paged(payload) + OpModel + Future, own.Free,
                 own.Reserved + reserve) > limits.Db ? "backpressure: db"
             : progress && sameVerb >= (answer ? Answers : Cancels) ? "backpressure: protected"
             : !progress && ordinary >= limits.SessionOps - Answers - Cancels - Gaps ? "backpressure: session"
-            : bytes + payload + MetaPerOp + (progress ? 0 : afterP + afterM) > limits.SessionBytes ? "backpressure: session" : null;
+            : bytes + payload + MetaPerOp + (progress ? 0 : afterP + Math.Max(0, ReserveMetadata - liveProgressMeta)) > limits.SessionBytes ? "backpressure: session" : null;
     }
 
+    // §4 headroom for new sessions' first appends, one per prompt size: the host-component checks Refusal makes for a session with no live
+    // mail (payload, metadata, and the DB model and reserve it would start to hold), summed over every prompt, so prompts held together but
+    // not yet appended cannot each claim the same room. Null when all would be admitted on those components; otherwise the refusal.
+    public string? Headroom(params long[] promptBytes)
+    {
+        var (payload, meta, model, reserve) = (0L, 0L, 0L, 0L);
+        foreach (var bytes in promptBytes)
+        {
+            payload += bytes + Sealing + ReservePayload;
+            meta += MetaPerOp + ReserveMetadata;
+            model += Paged(bytes + Sealing) + OpModel + Future;
+            reserve += (MaxRevisions - 1) * Future + ReserveDb + ReserveMetadata;
+        }
+        lock (gate)
+        {
+            var u = Measure();
+            return u.Wal + AdmissionWal > limits.WalBackpressure ? "backpressure: wal"
+                : u.Payload + payload + u.ReservedPayload > limits.Payload ? "backpressure: payload"
+                : u.Metadata + meta + u.ReservedMetadata > limits.Metadata ? "backpressure: metadata"
+                : u.Db - Charge(own.Used, own.Model, own.Free, own.Reserved) + Charge(own.Used, own.Model + model, own.Free, own.Reserved + reserve) > limits.Db
+                    ? "backpressure: db" : null;
+        }
+    }
     // Transitions and acks: wait, without writing, until the WAL plus this writer's worst case fits the cap; the checkpoint is retried each round.
     T Progress<T>(Func<T> write)
     {

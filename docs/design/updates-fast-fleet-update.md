@@ -95,8 +95,8 @@ Unknown values read as `RestartToUpdate` (:84). The phone only shows the choice 
 - A second Update now is refused `busy` only while one is queued, carried or departing (:478, `UnderWay`
   :196-206). `Carrying` excludes `Waiting` (:210): a press waiting for quiet or a usage check is
   **replaced** by a newer one, and `AutoUpdater.Ask` (:510-557) gives the replaced request no result.
-- Restart cap: Update now spends its own 1 in 6 hours first, then the 2 in 6 hours shared with
-  `manage.restart` (src/AgentBridge.Host/ManageService.cs:29-40).
+- Restart cap: none for updates (owner, Dec 14 15:09: updates are taken as often as they are offered);
+  `manage.restart` keeps its 2 in 6 hours (src/AgentBridge.Host/ManageService.cs).
 
 **After handover.** Checks before handover (checksum, lease, busy compare) keep the old version running.
 After it, `Platform.ApplyAndRestart` (Platform.cs:186) starts Update.exe and the old app exits; the new
@@ -356,10 +356,9 @@ Past 15 minutes an accepted press is not refused; it waits for a quiet machine (
 - **A Check past the limit** is answered from the machine's last check, as a press within a minute is.
 - **A limit is a plain time.** `UpdateCommandResult` gains `retryAt` (UTC) with `rate-limited`: "Not
   updated yet. Try again after 9:12 PM", in the viewer's time. An old host: "Try again in a few minutes".
-- **The restart cap is never a disabled button and never a wait:** at `restart-cap`, Update and Update all
-  send an ordinary Install, which installs at once over turns and questions (owner, Dec 11; updates never
-  wait on sessions, [no-restart](no-restart-update-architecture.md)). The cap's counters stay, but they
-  never delay a restart.
+- **No update is capped** (owner, Dec 14 15:09: machines take updates as often as they are offered):
+  Update now spends no restart slot, so `restart-cap` comes only from older hosts, where Update and
+  Update all send an ordinary Install, which installs at once over turns and questions.
 - **A failed download's Try again now** starts it once at once; the hold governs background retries.
 - **GitHub's hold** reads "checking again soon" (§2), never a limit or a time.
 
@@ -368,16 +367,15 @@ Past 15 minutes an accepted press is not refused; it waits for a quiet machine (
 **When an update is ready** gets three values (app preferences, `WhenUpdateReady`, Stores.cs:103):
 | Label | Value | Behaviour |
 |---|---|---|
-| Restart to update (default) | `RestartToUpdate` | Downloads, shows `ready`, waits for a press. |
-| Install between turns | `InstallBetweenTurns` | No running-turn or pending-question wait (#6500, #6530); idle snapshots settle briefly, unread snapshots still hold. |
+| Restart to update | `RestartToUpdate` | Downloads, shows `ready`, waits for a press. |
+| Install between turns (default since Dec 14) | `InstallBetweenTurns` | No running-turn or pending-question wait (#6500, #6530); idle snapshots settle briefly, unread snapshots still hold. |
 | Install as soon as available | `AsSoonAsReady` (new) | Installs once `ready`, through #805's lease (waits for typing or delivery in flight, not turns). Creative's pause warning sits under it. |
 
 - The third mode departs as Update now does (`DepartAsync`) with an automatic request and a planned
   announcement, so it is offered only once #815's announcement is built; `SignedPress` grants a `Legacy`
   departure only to a person's press (SignedPress.cs:15-17), and this keeps that.
-- **Restart caps.** It has its own 1 automatic restart per machine in 6 hours, and each counts in the
-  2-in-6-hours total shared with `manage.restart` and Update now (ManageService.cs:29-30). Past either,
-  it waits for the next gap, as Install between turns does.
+- **Restart caps.** None (owner, Dec 14 15:09: machines take updates as often as they are offered): no
+  update spends a slot of `manage.restart`'s cap, and no mode has an allowance of its own.
 - Automatic installs in every mode need a fresh, readable halt policy (§4).
 - A press wins over any mode. Turning `AutoUpdate` off stops checks, downloads and hints, not presses.
 - `UpdateState.mode` (read-only) lets the phone word `ready`.

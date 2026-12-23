@@ -6,6 +6,13 @@ namespace AgentBridge.Transport;
 
 public sealed record SignInResult(string Token, string AccountId, string Login);
 
+// The device flow's refusal (#7608): the relay's OAuth error for the device code, such as expired_token or access_denied. The
+// message keeps its "sign-in failed: " wording for the person; Error is what a reader classifies by.
+public sealed class SignInRefusedException(string error) : InvalidOperationException($"sign-in failed: {error}")
+{
+    public string Error { get; } = error;
+}
+
 public static class SignIn
 {
     // GitHub's device flow, through the relay: the relay holds the OAuth app's client id,
@@ -24,15 +31,28 @@ public static class SignIn
         {
             await Task.Delay(TimeSpan.FromSeconds(interval), ct);
             var r = await http.PostAsJsonAsync(new Uri(relay, "/v1/auth/token"), new { deviceCode }, ct);
-            var j = await r.Content.ReadFromJsonAsync<JsonElement>(ct);
             if (r.StatusCode == HttpStatusCode.Accepted)
             {
-                if (j.TryGetProperty("interval", out var i)) { interval = i.GetInt32(); }
+                if (await JsonOf(r, ct) is { } waiting && waiting.TryGetProperty("interval", out var i)) { interval = i.GetInt32(); }
                 continue;
             }
-            if (!r.IsSuccessStatusCode) { throw new InvalidOperationException($"sign-in failed: {j.GetProperty("error").GetString()}"); }
+            // The device flow's own refusal carries its OAuth error; any other failure (an empty 502 from the relay, say) keeps its status.
+            if (!r.IsSuccessStatusCode)
+            {
+                if (await JsonOf(r, ct) is { } failed && failed.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String)
+                { throw new SignInRefusedException(error.GetString()!); }
+                throw new HttpRequestException($"sign-in failed: the relay answered {(int)r.StatusCode}", null, r.StatusCode);
+            }
+            var j = await r.Content.ReadFromJsonAsync<JsonElement>(ct);
             return new SignInResult(j.GetProperty("token").GetString()!, j.GetProperty("accountId").GetString()!, j.GetProperty("login").GetString()!);
         }
         throw new TimeoutException("sign-in code expired");
+    }
+
+    static async Task<JsonElement?> JsonOf(HttpResponseMessage r, CancellationToken ct)
+    {
+        // An object only: anything else (empty, not JSON, null, an array) is no answer of the flow's.
+        try { return await r.Content.ReadFromJsonAsync<JsonElement>(ct) is { ValueKind: JsonValueKind.Object } j ? j : null; }
+        catch (JsonException) { return null; }
     }
 }

@@ -5,8 +5,9 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core;
 
-// One entry of a picker: what is sent, and what the person reads.
-public sealed record Choice(string Value, string Label)
+// One entry of a picker: what is sent, and what the person reads, with why a machine cannot launch
+// now (ui.md §6.15 rule 2). A Disabled one is listed but cannot be picked.
+public sealed record Choice(string Value, string Label, string? Why = null, bool Disabled = false)
 {
     public override string ToString() => Label;
 }
@@ -26,7 +27,8 @@ public sealed record Choice(string Value, string Label)
 //
 // A launched agent asking whether to trust its folder is shown here too, and answered from here
 // where the machine allows it (LaunchViewModel.Trust.cs). A machine that does not take launches
-// now (read-only: agent-ha-bridge runs there) is still listed, to show such a question read-only.
+// now is still listed with why (LaunchViewModel.Machines.cs); a View only one can be picked, and one
+// picked as it stopped stays picked, to show such a question read-only.
 public sealed partial class LaunchViewModel : Observable
 {
     public const string ApproveHint = "Settings > Project folders > Add folder in the Windows app on that machine, then restart its host and reload launch choices";
@@ -69,7 +71,9 @@ public sealed partial class LaunchViewModel : Observable
     readonly Dictionary<string, Picks> picked = new(StringComparer.Ordinal);
     // Whether the page is on screen: its choices are fetched only then.
     bool shown;
-    sealed record Picks(Choice? Resume, Choice? Agent, Choice? Workspace, Choice? Profile, Choice? Model, Choice? Effort, Choice? Context, Choice? Permissions, bool PermissionsSet, string Scope);
+    // With what is still being checked and the notes shown (LaunchViewModel.Memory), so coming back changes neither.
+    sealed record Picks(Choice? Resume, Choice? Agent, Choice? Workspace, Choice? Profile, Choice? Model, Choice? Effort, Choice? Context, Choice? Permissions, bool PermissionsSet, string Scope,
+        Dictionary<string, Choice> Seeded, Dictionary<string, string> Gone);
     string prompt = "";
     string coordinatorRole = "";
     string fleetName = "";
@@ -102,7 +106,9 @@ public sealed partial class LaunchViewModel : Observable
         this.main = main;
         this.ui = ui;
         main.MachinesUpdated += MachinesUpdated;
+        main.OfflineMachines.CollectionChanged += (_, _) => MachinesUpdated();
         MachinesUpdated();
+        WatchSummary();
     }
 
     // The loopback's launches are followed as this machine's, and what it offers redraws the page.
@@ -180,17 +186,21 @@ public sealed partial class LaunchViewModel : Observable
         _ = SourcesAsync(m, loads);
     }
 
-    // The machines that can launch now, this one first.
+    // Every machine of the account, in LaunchViewModel.Machines.cs's order; those that cannot launch now say why.
     public IReadOnlyList<Choice> Machines { get; private set; } = [];
+    // Launch is reachable while any machine is listed, even none able to launch: it says why, and
+    // shows a View only one's folder-trust question.
     public bool Available => Machines.Count > 0;
-    public bool ShowMachines => Machines.Count > 1;
+    // Named even when it is the only one (ui.md 6.15 rule 2), so the person reads where it will run.
+    public bool ShowMachines => Machines.Count > 0;
     Choice? selectedMachine;
     public Choice? SelectedMachine
     {
         get => selectedMachine;
         set
         {
-            if (filling || value is null || value.Value == selectedMachine?.Value) { return; }
+            // An unavailable machine is never picked, though the one picked may become one.
+            if (filling || value is null || value.Value == selectedMachine?.Value || value.Disabled) { return; }
             selectedMachine = value;
             wanted = value.Value;
             Raise();
@@ -225,13 +235,13 @@ public sealed partial class LaunchViewModel : Observable
     {
         get => workspace;
         // The Headless tick hides for a new worktree, and May start agents follows it.
-        set { Pick(ref workspace, value); Raise(nameof(ShowHeadless)); RaiseHeadless(); }
+        set { Pick(ref workspace, value); RaiseShowHeadless(); }
     }
     public Choice? Profile { get => profile; set => Pick(ref profile, value); }
     public Choice? Model { get => model; set => Pick(ref model, value); }
     public Choice? Effort { get => effort; set => Pick(ref effort, value); }
     public Choice? Context { get => context; set => Pick(ref context, value); }
-    public Choice? Permissions { get => permissions; set => Pick(ref permissions, value); }
+    public Choice? Permissions { get => permissions; set { Pick(ref permissions, value); RaiseShowHeadless(); } }
 
     // Whether a quit would lose a launch being written (#7004), on this page or left for another.
     public bool HasDraft => prompt.Length > 0 || coordinatorRole.Length > 0 || fleetName.Length > 0;
@@ -269,8 +279,13 @@ public sealed partial class LaunchViewModel : Observable
     // the next launch goes as a console session unless the person ticks it again.
     public bool Headless { get => headless; set { if (Set(ref headless, value)) { RaiseHeadless(); } } }
     void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); Raise(nameof(ShowEffort)); Raise(nameof(ShowContext)); }
-    public bool ShowHeadless => options?.Headless == true && Resumed is null && Brought is null && agent?.Value == "copilot"
+    void RaiseShowHeadless() { Raise(nameof(ShowHeadless)); Raise(nameof(ShowHeadlessNeedsAllowAll)); RaiseHeadless(); }
+    // #8558: a headless session cannot answer permission prompts, so the host refuses a headless Ask launch; the tick shows only with the
+    // permissions the machine names (launch.options headlessPermissions), as the PWA reads them. A host that names none holds it to nothing.
+    bool HeadlessOffered => options?.Headless == true && Resumed is null && Brought is null && agent?.Value == "copilot"
         && options.Workspaces.FirstOrDefault(w => w.Label == workspace?.Value)?.Isolate != true;
+    public bool ShowHeadless => HeadlessOffered && (options?.HeadlessPermissions is not { Length: > 0 } needs || permissions?.Value == needs);
+    public bool ShowHeadlessNeedsAllowAll => HeadlessOffered && !ShowHeadless;
     public string CountText
     {
         get
@@ -336,6 +351,7 @@ public sealed partial class LaunchViewModel : Observable
         if (filling || value is null || value == field) { return; }
         field = value;
         Raise(name);
+        Remember(name, value);
         if (redraw) { Draw(); }
     }
 
@@ -366,9 +382,7 @@ public sealed partial class LaunchViewModel : Observable
             watching.Remove(m);
         }
         WatchSessions();
-        var list = main.AllMachines.Where(m => m.Host.Can(LaunchProtocol.Capability) || ReadOnly(m) is not null)
-            .OrderBy(m => m.IsLocal ? 0 : 1)
-            .Select(m => new Choice(m.Key, m.IsLocal ? $"{m.Name} (this machine)" : m.Name)).ToList();
+        var list = MachineChoices();
         if (list.SequenceEqual(Machines))
         {
             // The same machines, but the one shown may have begun or stopped taking launches.
@@ -376,15 +390,27 @@ public sealed partial class LaunchViewModel : Observable
             Rediscover();
             return;
         }
+        var wasReady = selectedMachine is { Disabled: false };
         Machines = list;
         filling = true;
         try { Raise(nameof(Machines)); }
         finally { filling = false; }
         Raise(nameof(Available));
         Raise(nameof(ShowMachines));
-        var keep = list.FirstOrDefault(c => c.Value == wanted) ?? list.FirstOrDefault(c => c.Value == selectedMachine?.Value) ?? list.FirstOrDefault();
-        if (keep?.Value != selectedMachine?.Value) { selectedMachine = keep; Target(keep is null ? null : main.MachineOf(keep.Value)); }
-        else { selectedMachine = keep; }
+        // The machine picked stays picked while it is away, with its reason, and is ready again when
+        // back (rule 2): only one no longer listed at all gives way, to the first that can launch.
+        var keep = list.FirstOrDefault(c => c.Value == wanted) ?? list.FirstOrDefault(c => c.Value == selectedMachine?.Value)
+            ?? list.FirstOrDefault(c => c.Why is null) ?? list.FirstOrDefault(c => !c.Disabled) ?? list.FirstOrDefault();
+        // The same one, with its connection let go or a new one made, is targeted afresh: never another.
+        var next = keep is null ? null : main.MachineOf(keep.Value);
+        if (keep?.Value != selectedMachine?.Value || next != machine) { selectedMachine = keep; Target(next); }
+        else
+        {
+            selectedMachine = keep;
+            // Back, or connected at last, with no choices yet (a listing that failed while it was away).
+            if (!wasReady && keep is { Disabled: false } && options is null && shown && !loading && machine is not null) { _ = RefreshAsync(); }
+            if (InspectOnly != drawnInspect) { Draw(); }
+        }
         Raise(nameof(SelectedMachine));
         Raise(nameof(Title));
         Show();
@@ -396,10 +422,13 @@ public sealed partial class LaunchViewModel : Observable
         // Saved even after a failed reload, when the picks are still in place though not shown.
         if (machine is { } was && new[] { resume, agent, workspace, profile, model, effort, context, permissions }.Any(c => c is not null))
         {
-            picked[was.Key] = new Picks(resume, agent, workspace, profile, model, effort, context, permissions, permissionsSet, scope);
+            picked[was.Key] = new Picks(resume, agent, workspace, profile, model, effort, context, permissions, permissionsSet, scope,
+                new(seeded, StringComparer.Ordinal), new(gone, StringComparer.Ordinal));
         }
         machine = next;
-        options = null;
+        // B2 (#7697): what this machine answered last is drawn at once, never a blank form; RefreshAsync says whether to ask again.
+        options = next?.Host.LaunchOptionsCache.Options is { } cached ? Known(cached) : null;
+        WatchOptions(next);
         StopBusy();
         localTrust = null;
         sources = [];
@@ -411,8 +440,14 @@ public sealed partial class LaunchViewModel : Observable
         loading = false;
         // Another machine's choices: nothing picked on the last one carries over but the prompt.
         // What was picked on this one before is kept, for as far as it is still offered (Draw).
+        // Else what was remembered there from an earlier run (LaunchViewModel.Memory).
         if (next is not null && picked.TryGetValue(next.Key, out var p))
         {
+            seeded.Clear();
+            gone.Clear();
+            foreach (var (k, v) in p.Seeded) { seeded[k] = v; }
+            foreach (var (k, v) in p.Gone) { gone[k] = v; }
+            fresh = false;
             (resume, agent, workspace, profile, model, effort, context, permissions, permissionsSet, scope) =
                 (p.Resume, p.Agent, p.Workspace, p.Profile, p.Model, p.Effort, p.Context, p.Permissions, p.PermissionsSet, p.Scope);
         }
@@ -421,30 +456,47 @@ public sealed partial class LaunchViewModel : Observable
             resume = agent = workspace = profile = model = effort = context = permissions = null;
             permissionsSet = false;
             scope = "";
+            seeded.Clear();
+            gone.Clear();
+            fresh = true;
         }
         Raise(nameof(Title));
         Draw();
         Show();
-        if (machine is not null && shown) { _ = RefreshAsync(); }
+        if (machine is not null && shown) { _ = RefreshAsync(force: false); }
     }
+
+    // The shown machine's notices (B2): while the page is shown, a change is asked for at once; otherwise it is asked for when it opens.
+    LaunchOptionsCache? watchedOptions;
+    void WatchOptions(Machine? next)
+    {
+        if (watchedOptions is { } was) { was.Changed -= OnOptionsChanged; }
+        watchedOptions = next?.Host.LaunchOptionsCache;
+        if (watchedOptions is { } now) { now.Changed += OnOptionsChanged; }
+    }
+
+    void OnOptionsChanged() => ui.Post(() => { if (shown && machine is not null) { _ = RefreshAsync(); } });
 
     // The page was opened: a workspace approved, an agent installed or a session ended since.
     public void Opened()
     {
         shown = true;
-        if (machine is not null && !loading) { _ = RefreshAsync(); }
+        // How long ago an offline machine was seen, as of now.
+        MachinesUpdated();
+        if (machine is not null && !loading) { _ = RefreshAsync(force: false); }
     }
 
-    // launch.options again.
-    // Left for another page: the choices are fetched again when it is opened, not as machines come
-    // and go meanwhile. launch.options is costly at the host (profiles, resumable folders).
+    // Left for another page: the choices are asked for again when it is opened (a host that announces its changes only if one came),
+    // not as machines come and go meanwhile. launch.options is costly at the host (profiles, resumable folders).
     public void Closed()
     {
         shown = false;
         StopBusy();
     }
 
-    public async Task RefreshAsync()
+    // force: false (the page opened, or another machine picked) takes the held answer while it is fresh (LaunchOptionsCache); every
+    // other reason (a launch's outcome, a trust answer, a busy machine's wait) asks the machine again.
+    public async Task RefreshAsync(bool force = true)
     {
         var m = machine;
         if (m is null) { return; }
@@ -457,8 +509,19 @@ public sealed partial class LaunchViewModel : Observable
         _ = SourcesAsync(m, load);
         LaunchOptions? got = null;
         string? failed = null;
-        try { got = Known(await m.Host.ReadAsync<LaunchOptions>(LaunchProtocol.Options, timeout: OptionsTimeout)); }
-        catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or JsonException) { failed = e.Message; }
+        var cache = m.Host.LaunchOptionsCache;
+        if (!force && cache.Fresh(m.Host.Can(LaunchProtocol.Notice)) && cache.Options is { } held) { got = Known(held); }
+        else
+        {
+            try
+            {
+                var asked = cache.Generation;
+                var read = await m.Host.ReadAsync<LaunchOptions>(LaunchProtocol.Options, timeout: OptionsTimeout);
+                cache.Offer(read, asked);
+                got = Known(read);
+            }
+            catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or JsonException) { cache.Failed(); failed = e.Message; }
+        }
         // This machine's pipe lists its folder-trust questions read-only: whether this app may
         // answer one is its host's word through the relay.
         var trust = m.IsLocal ? await LocalTrustAsync(got) : null;
@@ -602,6 +665,7 @@ public sealed partial class LaunchViewModel : Observable
             }
             else
             {
+                if (fresh && Prefs is not null) { fresh = false; SeedMachine(machine); }
                 var away = sources.SelectMany(s => s.Resumable.Select(r => new Choice($"@{s.HostId}/{r.Id}", $"{r.Title} · on {s.MachineName}"))).ToList();
                 // The options can answer before the other machines do: a session picked from one
                 // on an earlier visit stays picked until they have, rather than becoming "New
@@ -615,21 +679,29 @@ public sealed partial class LaunchViewModel : Observable
                 var kind = resumed?.Agent ?? brought?.Session.Agent;
                 Agents = [.. o.Agents.Where(a => kind is null || a.Kind == kind).Select(a => new Choice(a.Id, a.Label))];
                 agent = Keep(Agents, agent, resumed?.Launcher ?? brought?.Session.Launcher ?? o.Defaults.Agent);
+                Checked(nameof(Agent), agent, kind is null);
                 var a = AgentOf(agent?.Value);
                 Workspaces = [.. o.Workspaces.Select(w => new Choice(w.Label, w.Isolate == true ? $"{w.Label} (new worktree)" : w.Label))];
                 workspace = Keep(Workspaces, workspace, o.Defaults.Workspace);
+                Checked(nameof(Workspace), workspace, resumed is null && o.Workspaces.Count > 0);
                 // Profile, model, effort and context were picked for an agent: another agent starts
-                // from its own defaults.
+                // from what was remembered for it on this machine, else its own defaults.
                 var same = scope == (a?.Id ?? "");
                 scope = a?.Id ?? "";
+                var (m0, e0, c0) = same ? (model, effort, context) : SeedAgent(a?.Id);
                 Profiles = a?.Profiles is { } ps ? [new Choice(AgentDefault, "Default profile"), .. ps.Select(p => new Choice(p, p))] : [];
                 profile = Keep(Profiles, same ? profile : null, a?.Defaults?.Profile ?? AgentDefault);
-                (Models, model, ShowModel) = Axis(a?.Models, a?.Defaults?.Model, same ? model : null);
-                (Efforts, effort, effortOffered) = Axis(a?.Efforts, a?.Defaults?.Effort, same ? effort : null);
-                (Contexts, context, contextOffered) = Axis(a?.Contexts, a?.Defaults?.Context, same ? context : null);
+                (Models, model, ShowModel) = Axis(a?.Models, a?.Defaults?.Model, m0);
+                (Efforts, effort, effortOffered) = Axis(a?.Efforts, a?.Defaults?.Effort, e0);
+                (Contexts, context, contextOffered) = Axis(a?.Contexts, a?.Defaults?.Context, c0);
+                // Checked even when the agent stops offering the whole axis: its note says why the value isn't sent.
+                Checked(nameof(Model), model);
+                Checked(nameof(Effort), effort);
+                Checked(nameof(Context), context);
+                // Allow all unless Ask was picked (rule 4): the host's default no longer decides.
                 if (!permissionsSet || permissions is null)
                 {
-                    permissions = PermissionChoices.First(p => p.Value == (o.Defaults.Permissions == LaunchProtocol.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask));
+                    permissions = PermissionChoices.First(p => p.Value == LaunchProtocol.AllowAll);
                     permissionsSet = true;
                 }
                 ShowResume = o.Resumable.Count > 0 || away.Count > 0;
@@ -649,7 +721,8 @@ public sealed partial class LaunchViewModel : Observable
         finally { filling = false; }
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(AgentNote), nameof(WorkspaceNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote), nameof(PermissionsNote),
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);

@@ -28,6 +28,8 @@ public static partial class PublicFeedbackCheck
         using var doc = JsonDocument.Parse(json, new JsonDocumentOptions { AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow });
         var root = doc.RootElement;
         if (root.ValueKind != JsonValueKind.Object) { return "malformed"; }
+        // A known id is exempt from the word rules, so an entry that is not an id (a name, a word) is refused, never trusted.
+        if (knownIds.Any(id => !KnownId().IsMatch(id))) { return "known-id"; }
         string[] fields = ["title", "body", "labels", "repro", "reportId"];
         var names = root.EnumerateObject().Select(p => p.Name).ToList();
         if (names.Count != fields.Length || names.Distinct(StringComparer.Ordinal).Count() != names.Count || !fields.All(names.Contains)) { return "malformed"; }
@@ -130,8 +132,9 @@ public static partial class PublicFeedbackCheck
         return reports == 1 ? null : "report-id";
     }
 
-    [GeneratedRegex(@"^fb-[1-9][0-9]{0,8}$")] private static partial Regex ReportId();
-    [GeneratedRegex(@"^[a-z0-9][a-z0-9:-]{0,49}$")] private static partial Regex Label();
+    [GeneratedRegex(@"^fb-[1-9][0-9]{0,8}\z")] private static partial Regex ReportId();
+    [GeneratedRegex(@"^(fb-[1-9][0-9]{0,8}|[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12})\z")] private static partial Regex KnownId();
+    [GeneratedRegex(@"^[a-z0-9][a-z0-9:-]{0,49}\z")] private static partial Regex Label();
     [GeneratedRegex(@"[""'`]|^\s*>")] private static partial Regex Quote();
     [GeneratedRegex(@"://|\bwww\.", RegexOptions.IgnoreCase)] private static partial Regex Url();
     [GeneratedRegex(@"(?<![A-Za-z])[A-Za-z]:(?=[^\s])|\\|%[A-Za-z_]+%|\$env:|\$HOME\b|~[\\/]", RegexOptions.IgnoreCase)] private static partial Regex WindowsPath();
@@ -139,12 +142,12 @@ public static partial class PublicFeedbackCheck
     [GeneratedRegex(@"\b[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}\b")] private static partial Regex Guid();
     [GeneratedRegex(@"[A-Za-z0-9_-]+")] private static partial Regex Token();
     [GeneratedRegex(@"^(?=[A-Za-z0-9-]*\d)[A-Za-z][A-Za-z0-9]*(-[A-Za-z0-9]+)+$|^[A-Z][A-Z0-9]+(-[A-Z0-9]+)+$")] private static partial Regex MachineName();
-    [GeneratedRegex(@"^[A-Za-z0-9 .,:;()?!+-]+$")] private static partial Regex Generic();
+    [GeneratedRegex(@"^[A-Za-z0-9 .,:;()?!+-]+\z")] private static partial Regex Generic();
     [GeneratedRegex(@"[A-Za-z0-9]+")] private static partial Regex Word();
     [GeneratedRegex(@"\d+(?:[ .,-]+\d+)*")] private static partial Regex Digits();
-    [GeneratedRegex(@"[A-Z][a-z0-9]*|[a-z0-9]+|[A-Z]+(?![a-z])")] private static partial Regex Part();
+    [GeneratedRegex(@"[A-Z]{2,}(?![a-z])|[A-Z][a-z0-9]*|[a-z0-9]+")] private static partial Regex Part();
     [GeneratedRegex(@"^## (Summary|Details|Frames|Report)$")] private static partial Regex Heading();
-    [GeneratedRegex(@"^(Version: [0-9]{1,4}(\.[0-9]{1,6}){1,3}(-(alpha|beta|preview)(\.?[0-9]{1,6})?)?|OS: (Windows|macOS|Linux|iOS|Android)( [0-9]{1,2})?( (x64|arm64))?|Area: [a-z][a-z -]{0,39}|Reason: [a-z0-9][a-z0-9-]{0,59}|Symptom: [a-z][a-z -]{0,59}|Exception: (System|AgentBridge|Microsoft)(\.[A-Za-z][A-Za-z0-9_]*)*\.[A-Za-z][A-Za-z0-9_]*Exception|Count: [0-9]{1,6})$")]
+    [GeneratedRegex(@"^(Version: [0-9]{1,4}(\.[0-9]{1,6}){1,3}(-(alpha|beta|preview)(\.?[0-9]{1,6})?)?|OS: (Windows|macOS|Linux|iOS|Android)( [0-9]{1,2})?( (x64|arm64))?|Area: [a-z][a-z -]{0,39}|Reason: [a-z0-9][a-z0-9-]{0,59}|Symptom: [a-z][a-z -]{0,59}|Exception: (System|AgentBridge|Microsoft)(\.[A-Za-z][A-Za-z0-9_]*)*\.[A-Za-z][A-Za-z0-9_]*Exception|Count: [0-9]{1,5})$")]
     private static partial Regex Field();
     [GeneratedRegex(@"^at AgentBridge(\.[A-Za-z_][A-Za-z0-9_]*){2,8}$")] private static partial Regex Frame();
 }

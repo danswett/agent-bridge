@@ -22,6 +22,7 @@ internal static class SessionConsoleImage
     {
         readonly object gate = new();
         Snapshot? current;
+        Held? held;
         (FileStamp Manifest, FileStamp Assembly) stamps;
 
         public Snapshot Get()
@@ -33,6 +34,8 @@ internal static class SessionConsoleImage
                 {
                     // A failed refresh must not leave the stale file list available for reuse.
                     current = null;
+                    held?.Dispose();
+                    held = null;
                     stamps = next;
                     current = describe();
                 }
@@ -41,10 +44,22 @@ internal static class SessionConsoleImage
         }
 
         public string Executable => Get().Executable;
+        // #8717: the copy is hashed once per process and then held, so later starts need not read it again.
         public Prepared Prepare()
         {
-            var image = Get();
-            return new(image, SessionConsoleImage.Prepare(image));
+            lock (gate)
+            {
+                var image = Get();
+                if (ReferenceEquals(held?.Image, image) && OperatingSystem.IsWindows())
+                {
+                    return new(image, SessionConsoleImage.Prepare(image, out _, trusted: true));
+                }
+                held?.Dispose();
+                held = null;
+                var lease = SessionConsoleImage.Prepare(image, out var verified);
+                held = verified;
+                return new(image, lease);
+            }
         }
     }
 
@@ -54,9 +69,18 @@ internal static class SessionConsoleImage
         public void Dispose() => lease.Dispose();
     }
 
-    internal sealed record Snapshot(string Source, string Folder, string[] Files)
+    // Hashes: each file's SHA-256 in the package, in the order of Files.
+    internal sealed record Snapshot(string Source, string Folder, string[] Files, byte[][]? Hashes = null)
     {
         public string Executable => Path.Combine(Folder, Host + ".exe");
+    }
+
+    // Every file of a copy, open for reading and shared only for reading: on Windows none can then be written,
+    // deleted or renamed, nor its folder moved, so a copy verified through these handles stays verified.
+    internal sealed class Held(Snapshot image, FileStream[] files) : IDisposable
+    {
+        public Snapshot Image => image;
+        public void Dispose() { foreach (var file in files) { file.Dispose(); } }
     }
 
     public static string Executable => Current.Executable;
@@ -112,23 +136,47 @@ internal static class SessionConsoleImage
             }
         }
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var hashes = new List<byte[]>();
         foreach (var file in files)
         {
             hash.AppendData(Encoding.UTF8.GetBytes(file + "\0"));
             using var input = File.OpenRead(Path.Combine(source, file));
-            hash.AppendData(SHA256.HashData(input));
+            hashes.Add(SHA256.HashData(input));
+            hash.AppendData(hashes[^1]);
         }
-        return new(source, Path.Combine(cache, Convert.ToHexString(hash.GetHashAndReset())), [.. files]);
+        return new(source, Path.Combine(cache, Convert.ToHexString(hash.GetHashAndReset())), [.. files], [.. hashes]);
     }
 
     internal static FileStream Prepare(Snapshot image)
     {
+        var lease = Prepare(image, out var verified);
+        verified.Dispose();
+        return lease;
+    }
+
+    // trusted: the caller already holds this copy verified (Windows only), so it is not read again.
+    internal static FileStream Prepare(Snapshot image, out Held verified, bool trusted = false)
+    {
+        verified = new(image, []);
         Directory.CreateDirectory(Path.GetDirectoryName(image.Folder)!);
         Prune(image);
         var held = File.Open(image.Folder + ".lease", FileMode.OpenOrCreate, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        if (trusted) { return held; }
         var staging = image.Folder + "." + Guid.NewGuid().ToString("N");
         try
         {
+            // A copy is named by its content but trusted only whole, byte for byte (#8717): a damaged one is moved
+            // aside (Prune deletes it once idle) and copied again; one in use cannot move, which throws and the
+            // caller falls back.
+            if (Directory.Exists(image.Folder))
+            {
+                if (Hold(image) is { } intact)
+                {
+                    verified = intact;
+                    return held;
+                }
+                Directory.Move(image.Folder, image.Folder + "." + Guid.NewGuid().ToString("N"));
+            }
             if (!Directory.Exists(image.Folder))
             {
                 Directory.CreateDirectory(staging);
@@ -141,10 +189,39 @@ internal static class SessionConsoleImage
                 try { Directory.Move(staging, image.Folder); }
                 catch (IOException) when (Directory.Exists(image.Folder)) { }
             }
+            verified = Hold(image) ?? throw new IOException("Session runtime copy does not match its package.");
             return held;
         }
-        catch { held.Dispose(); throw; }
+        catch { verified.Dispose(); held.Dispose(); throw; }
         finally { if (Directory.Exists(staging)) { Directory.Delete(staging, recursive: true); } }
+    }
+
+    internal static bool Intact(Snapshot image)
+    {
+        using var held = Hold(image);
+        return held is not null;
+    }
+
+    // Holds every file of the copy, then hashes each through its handle: null when one is missing or differs from
+    // its package, so a copy cut short, partly deleted or altered at the same length is never started.
+    static Held? Hold(Snapshot image)
+    {
+        if (image.Hashes is not { } hashes || hashes.Length != image.Files.Length) { return image.Files.Length == 0 ? new(image, []) : null; }
+        var files = new List<FileStream>();
+        try
+        {
+            for (var i = 0; i < image.Files.Length; i++)
+            {
+                files.Add(new FileStream(Path.Combine(image.Folder, image.Files[i]), FileMode.Open, FileAccess.Read, FileShare.Read));
+                if (!SHA256.HashData(files[^1]).AsSpan().SequenceEqual(hashes[i])) { return null; }
+            }
+            Held intact = new(image, [.. files]);
+            files.Clear();
+            return intact;
+        }
+        // A directory in place of a file is refused as access denied: damage like any other, so the copy is moved aside and copied again.
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException or UnauthorizedAccessException) { return null; }
+        finally { foreach (var file in files) { file.Dispose(); } }
     }
 
     internal static void Prune(Snapshot image)
