@@ -41,6 +41,8 @@ public sealed class FleetLaunchBindingTests : IDisposable
         // A later process of the same session (a resume) is a new activation that inherits nothing.
         Assert.Null(FleetLaunchBinding.Bind(store, [Launched()], Session, StartedAt(30), Activation));
         Assert.Null(FleetLaunchBinding.Bind(store, [Launched()], Session, StartedAt(-60), Activation));
+        // A process that started before the request was queued is not the one it launched; same host clock, no slack.
+        Assert.Null(FleetLaunchBinding.Bind(store, [Launched()], Session, StartedAt(-2.5), Activation));
         Assert.Null(FleetLaunchBinding.Bind(store, [Launched()], Session, new SessionProcess(10, null), Activation));
         Assert.Null(FleetLaunchBinding.Bind(store, [Launched(session: "c0ffee00-0000-4000-8000-000000000002")], Session, StartedAt(-1.5), Activation));
         Assert.Null(FleetLaunchBinding.Bind(store, [Launched(state: LaunchRequestState.Failed)], Session, StartedAt(-1.5), Activation));

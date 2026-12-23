@@ -198,7 +198,8 @@ evidence in `fleet-assignments.json` (#9062), keyed by activation: ids only
 once from the committed launch claim and changed only by an explicit claim or
 release from the same activation or a person. The bind happens when the
 publisher mints the activation of a process that started inside its launch's
-own window (queued to launched, five minutes' skew); a later process of the
+own window (from queued, on the same host clock, to launched plus five minutes'
+skew); an earlier process or a later process of the
 same session inherits nothing. No record, or an unusable file
 (never overwritten), means unknown, never unassigned. It is capped, oldest
 dropped and counted, publishes and enforces nothing, and is not the shared
