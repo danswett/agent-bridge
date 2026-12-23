@@ -1141,9 +1141,11 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
 - **Title:** the session name.
 - **One meta line:** glyph · status text (rule set §2.2) · machine · repo. A phone's is
   shorter (below).
-- **Actions:** icon buttons with tooltips: Pin, Details (everything removed from rows),
-  and toggle inspector. End session lives in Details on desktop, and in the overflow menu
-  on phones.
+- **Actions:** icon buttons with tooltips: Pin, then Details (everything removed from rows)
+  at two panes, or at three panes one inspector toggle in its place, as on Windows: "Hide the
+  inspector" or "Show the inspector", with whether it is open (#1247). Details is in the
+  inspector there, so no second button stands for it. End session lives in Details on
+  desktop, and in the overflow menu on phones.
 - **Phone:** Back (to the list) leads the header, and Pin, Details and End session are in its
   overflow menu.
 - **Phone: at rest (#620; the owner, 2026-11-05).** The title, one meta line and the tabs: 152
@@ -1825,8 +1827,19 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   The accepted #2144/#2146 rules also require no automatic view movement or collapse of an
   unread answer, "N new · Jump to first unread", an owner's "Waiting" or "Queued" with
   "Starts after the current run" until its own reply, and "Reply not shown. Retry" with a
-  44 px Retry button instead of a gap. Remaining unread/queue/missing-reply UX is C2, not
-  implemented or declared complete by C1; these rules supersede the older H3 wording for C2.
+  44 px Retry button instead of a gap. C2 now marks the first deferred reply turn while the
+  person is scrolled back and offers "N new · Jump to first unread". It counts reply turns
+  once, not streaming updates or prompts without replies, and jumps to the first in transcript
+  order without rejoining the latest. Reaching the bottom clears the marker and count.
+  A prompt already drawn without a reply, such as a carried notice, counts as unread when its
+  first reply arrives after the scroll back, and stays where it was drawn. The button stands
+  above Jump to latest or Question waiting, whichever shows, and like Jump to latest is lifted
+  clear of a question's options or approval buttons, or hidden if nowhere clear is left.
+  Deferred replies announce politely once per turn: "New reply" for the person's answer,
+  "Scheduled run replied" for scheduled and notification replies, with the unread count.
+  This does not complete turn-specific unread persistence, queued-owner states, missing-reply
+  UX, delivery receipts or physical installed-device verification; C1 did not declare those complete.
+  These rules supersede the older H3 wording for C2.
   It opens at the end, on the latest reply, and stays there as replies arrive until the person
   scrolls; once they scroll, a new reply never moves the view (#1635, #1646).
   In the Windows app a new reply that arrives whole and does not fit the view, from its first
@@ -2431,12 +2444,14 @@ machine, online ones first, then the account's offline machines (#213):
        counts left out. Open: one session row per session (the §5.1 row: title, state; line 2 "model ·
        effort · context"), the first five, then "Show all N" in place. Not reported: the count from
        line 2 only. "Needs you" rows open the session as in the lane (§6.1).
-       The PWA (#7658) draws these rows and counts from the sessions held in the existing
-       per-machine store, in a stable order; its rows do not open a session yet.
-       Names are available only for already-held links (All machines or the chosen machine);
-       other machines keep their reported count until selected. It opens no new link or request.
-       Empty or missing data produces no list. Last-reported names stay through the reconnect grace
-       (#950), then a still-stale machine's list is hidden. **View sessions** and **Show sessions**
+       The PWA (#7658) draws these rows and counts from each machine's live roster record
+       (`sessions[]`: id, name, state, model, effort, context tier), in a stable order; its rows do
+       not open a session yet. Every machine has names, chosen or not, with no new link or request.
+       Empty or missing data, or no live record, produces no list. A complete live record with no
+       sessions reads "No sessions running", never the host's own count. A partial one (`truncated`, the
+       legacy companion or a discovery hold, roster.md Dual view) says so: "64 idle · partial, 64 of
+       100" and "Show 64 of 100", or "partial" and "Show 64 listed" with no `total`; with no rows,
+       "100 sessions · none listed" or "Partial · none listed". **View sessions** and **Show sessions**
        keep the existing machine callback. Can run stays absent when unreported.
     6. **Launch here.** In Actions when the machine is Online and not View only. Opens the New
        session flow (§6.15) with this machine chosen. Offline, View only and "Discovery held" hide it, and a
@@ -3885,6 +3900,8 @@ only, the same fields and rules; the native form is that track's decision.
    - **Not remembered:** First message, attachments, the Resume or transfer pick and Fleet name
      (rule 5 suggests a fresh one). Headless and May start agents follow their own rules below,
      not this memory.
+   - **Today** the app remembers all of these but Account, which waits for #7720; the PWA, the
+     host default and Approve a folder follow under #7711.
    - **Permissions defaults to Allow all** (Q5, Phase 1 grantless) when nothing is remembered,
      in both clients, and the host's `launch.permissions` default becomes `allowAll` with #7711
      ([host-config.md](../host-config.md)). **Ask for permissions** stays offered, and a person's
