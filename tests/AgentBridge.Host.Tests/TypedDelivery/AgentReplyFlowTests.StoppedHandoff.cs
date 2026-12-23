@@ -422,6 +422,30 @@ public sealed partial class AgentReplyFlowTests
         finally { probe.Running = null; }
     }
 
+    // Copilot review (#9536): a lane's screen evidence lasts 3 s and the settle waits longer; the fence is refreshed before it is
+    // checked again, so a box that stayed empty is cleared and the reply typed, not refused stale on every retry.
+    [Fact]
+    public async Task A_lane_fence_expiring_during_the_paste_settle_is_refreshed_before_the_mark_is_cleared()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        var live = source.ProcessOf(CodexId)!;
+        var marks = new MemoryMarks();
+        marks.Save(new FragmentMark(CodexId, live.Id, live.StartedAt!.Value));
+        var service = Replier();
+        service.UseMarks(marks);
+        console.Rows = CodexIdle();
+        var seen = clock.GetTimestamp();
+
+        var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message",
+            StillCurrent = () => clock.GetElapsedTime(seen) < TimeSpan.FromSeconds(3),
+            RefreshStillCurrent = () => { seen = clock.GetTimestamp(); return Task.CompletedTask; } }, Peer);
+
+        Assert.NotEqual(AnswerOutcome.Stale, next.Outcome);
+        Assert.Empty(marks.Kept);
+        Assert.Single(console.Plans);
+    }
+
     sealed class WindowsListing(AgentBridge.Host.Core.Processes.IProcessInspector inner) : AgentBridge.Host.Core.Processes.IProcessInspector
     {
         public IReadOnlyList<AgentBridge.Host.Core.Processes.AgentProcess> GetAgentProcesses(AgentKind agent) => inner.GetAgentProcesses(agent);

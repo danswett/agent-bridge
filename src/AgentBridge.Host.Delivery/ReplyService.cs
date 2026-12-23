@@ -1141,6 +1141,8 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
                 // Copilot review (#9536): the settle waits seconds, so what was checked before it is checked again before the mark is cleared.
                 if (unsettled is null && box.Empty)
                 {
+                    // A lane's screen evidence expires within the settle: refreshed first, as after a quiet wait (review, #9536).
+                    await RefreshFenceAsync(refreshCurrent);
                     if (probe.Active() is { } started) { return Done(Refused(started)); }
                     if (stillCurrent?.Invoke() == false) { return Done(Stale(changedReason)); }
                     if (LaunchHeld?.Invoke(session.Id) is { } launching) { return Done(Refused(launching)); }
