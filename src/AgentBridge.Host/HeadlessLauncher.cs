@@ -506,7 +506,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         if (Launch() is not { } headless) { return Failed("no inbox store is open"); }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = session };
-        if (!pending.TryAdd(start.Key, waiting)) { return Failed("its launch is already starting"); }
+        // #8976: the launch already starting owns the row (its resumed keeper may be registered and held again before it names its session):
+        // refused, not given up.
+        if (!pending.TryAdd(start.Key, waiting)) { return "its launch is already starting"; }
         var nonce = Guid.NewGuid();
         bool started;
         try

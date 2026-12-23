@@ -867,6 +867,30 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal((true, false), (Store()!.Launch(key)!.Suspended, Store()!.Launch(key)!.ResumeFailed));
     }
 
+    // #8976 (7Hak04 follow-up): a second resume of a launch whose resumed keeper has registered and been held again before naming its session is refused
+    // without giving the row up: the launch already starting owns it, and its spawn settings are kept.
+    [Fact]
+    public async Task A_resume_of_a_launch_already_starting_is_refused_without_giving_it_up()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (key, session) = (Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+        Assert.Null(headless.Adopt(new HeadlessSuspended(key, session, @"C:\typed", null, true, 0)));
+        var candidate = Assert.Single(headless.Suspended());
+
+        var resuming = headless.ResumeAsync(Start(key), session, CancellationToken.None);
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), Keeper));
+        headless.Channels.Registered(key, new KeeperChannelsTests.Chan());
+        using var held = await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        var spawns = spawned.Count;
+        Assert.NotNull(await headless.ResumeAsync(Start(candidate.Key), candidate.Session, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(spawns, spawned.Count);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+    }
+
     async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named(HeadlessLauncher headless)
     {
         var (key, _, launching) = await Begin(headless);
