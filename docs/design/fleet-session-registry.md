@@ -475,7 +475,8 @@ id, else null) and compactions as `fleet.list` shows them (#6398);
 only `captured_at`, `rows` and `machines` appear at the root. `machines` lists every
 machine from the same registry read as `{machine, online, sessions}` (the same sanitized
 label, the live flag and its session count), so a live machine with no sessions still
-reaches the board (#6407 R-F09). Offline rows say `unknown`,
+reaches the board (#6407 R-F09). A live machine with no registry record (presence only) is
+left out: its session count is unknown, not 0. Offline rows say `unknown`,
 never live idle/working. Attempts, published/refused/unconfirmed writes, overlap
 and cleanup failures use the host log, without row contents or exception text.
 

@@ -60,6 +60,7 @@ public sealed class RosterSnapshotJobTests : IDisposable
     [Fact]
     public async Task Publishes_only_the_legacy_allow_list_and_redacts_unrecognized_names()
     {
+        roster.Machines = [Roster.Machine with { HasRegistryRecord = true }];
         await using var job = Job();
         await job.CycleAsync();
         using var json = JsonDocument.Parse(File.ReadAllText(Target));

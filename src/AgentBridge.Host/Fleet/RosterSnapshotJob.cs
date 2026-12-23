@@ -135,8 +135,9 @@ internal sealed class RosterSnapshotJob(string folder, IScopedFleetRoster roster
         }
         // Empty only when a live machine's complete record says so (#6407); no live record is no evidence, and the old file stays.
         if (rows.Count == 0 && !machines.Any(machine => machine.Online && machine.HasRegistryRecord)) { throw new InvalidDataException("empty roster"); }
-        // Every machine from the same read, so a live machine with no sessions is still on the board (#6407 R-F09).
-        var listed = machines.Select(machine => new { machine = Label(machine), online = machine.Online, sessions = machine.Sessions.Count }).ToList();
+        // Every machine from the same read, so a live machine with no sessions is still on the board (#6407 R-F09). A live one with no registry
+        // record (presence only) has no known session count, so it is not listed as live and empty.
+        var listed = machines.Where(machine => !machine.Online || machine.HasRegistryRecord).Select(machine => new { machine = Label(machine), online = machine.Online, sessions = machine.Sessions.Count }).ToList();
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new { captured_at = Stamp(now), rows, machines = listed });
         if (bytes.Length > MaxBytes) { throw new InvalidDataException("byte budget"); }
         return bytes;
