@@ -826,6 +826,19 @@ public sealed class KeeperDrainTests : IDisposable
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => timer.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
+    // #9018: a cancel that lands between the timer's delay and its next tick ends it the same way as one during the delay, not with a
+    // normal return. An already-cancelled token is that window, held open.
+    [Fact]
+    public async Task The_timer_ends_cancelled_even_when_the_cancel_lands_between_ticks()
+    {
+        using var host = Store();
+        Admit(host, E());
+        using var drain = Drain(Store(), runtime: live)!;
+        await drain.OpenAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => drain.RunAsync(TimeSpan.FromMilliseconds(20), new CancellationToken(true)));
+        Assert.Equal(0, live.Sends);
+    }
+
     // Self-review: the runtime admitted it but the journal could not record that (store backpressure): the receipt is uncertain, and this
     // runtime's own evidence for the operation still settles it, with nothing resent.
     [Fact]
