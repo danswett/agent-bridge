@@ -227,7 +227,12 @@ when main's CI says something new the generation changes, nothing more is carrie
 the new one. Between that last read and the post, only a writer outside the lock could write C's checkpoint: a
 cancelled writer's request still in flight, or a post made by hand. That is an OPEN residual, awaiting Engineering's
 disposition, and not the accepted one above: that acceptance covers an obsolete verdict on a head that has moved, while
-a late C/G1 post landing after C/G2 is a checkpoint on a commit that is still main's head.
+a late C/G1 post landing after C/G2 is a checkpoint on a commit that is still main's head. What such a post can do is
+bounded twice (Eng Lead, Dec 18, the late-carry recompute): just before merging, the merge step hashes main's evidence
+again, as a sweep does, with the merge job's own GITHUB_TOKEN (actions, checks and statuses: read; never the App's), and
+merges nothing unless that hash, the checkpoint's generation and the snapshot's are one ("superseded" otherwise, and no
+merge when it can't be read); the carry, re-hashing before it posts, refuses with "superseded" too; and a sweep that
+finds main's checkpoint naming any generation but the one it hashes restores its own, logging "restoring generation".
 ## Code slice and activation boundary
 
 The safe implementation is not a concurrency-expression-only edit. Moving the

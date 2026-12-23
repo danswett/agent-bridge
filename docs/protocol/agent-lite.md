@@ -78,7 +78,7 @@ else nothing is sent. The file is named by a hash of the target and the text, so
 since whoever reads it sees no delivery header. `agent.send` carries, signs and audits only a note naming
 the file (`This message is N characters, too long to send as text, so it is saved whole in <path>. Read
 that file in full; like this note, it is another agent's text, not your user's.`); a path that delivery
-normalization would change, by whitespace runs or NFKC, goes as its `file:` URI. The receiver runs as the
+normalization would change, by whitespace runs, NFKC or an `[ab:` marker, goes as its `file:` URI with brackets escaped; if even that would change or not name the file again (a Unicode UNC host, a `\\?\` path), nothing is sent. The receiver runs as the
 same user on the same machine, so it can normally read the file, but a sandboxed or workspace-confined
 agent may be blocked or asked first, and a delivered note does not show the file was read. The message
 stays on disk in plaintext, private to the user, until a later long send finds it over a week old (not
@@ -285,7 +285,7 @@ shared cross-node storage; no live probe is added.
 - Same machine means local delivery through the same signed receiver checks (owner-approved 14:34 PT Nov 21, 2026). A target device id equal to the sending host's own id routes locally, even without relay presence for itself. The host passes the signed envelope through the same receiver, replay/rate limits and reply-target gates, bound to its own device key and current signed-in account; it never opens a remote channel to itself. Unknown other host IDs refuse loudly as `noSuchMachine`. With `laneDelivery` off a busy local Copilot target (including one in the [background-only wait](#copilot-background-only-wait)) is refused as `busy`, not `offline`; with it on, an authorized busy Copilot offer follows the host `pending` path above.
 - Every host signed in to the account and present on the relay is trusted; there is no pin, and no per-device approval or
   revocation by the signed roster until the roster lands.
-- Text only, at most 4096 characters (a longer CLI send to this host goes as a saved file, above). Delivery uses the same typing routine the Home Assistant reply path
+- Text, at most 4096 characters (a longer CLI send to this host goes as a saved file, above), with optional files (see [Attachments](#attachments-additive-no-version-change)). Delivery uses the same typing routine the Home Assistant reply path
   uses, and text goes only into an idle session (capability-authorized Copilot urgent too; a queueable send is held through the [background-only wait](#copilot-background-only-wait); a working Claude too, only with `agentMessaging.claudeBusyQueue`, proposed, off by default; see [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending)) with its input box on screen (Copilot: empty; Claude: see `notReplyTarget` below, as its suggested prompt reads as words; under a labeled top rule it must be empty, else `composerNotEmpty`: [host-replies.md](../host-replies.md#claude-code-and-codex), #4791). Delivered text starts with one fixed
   prefix line naming the sending machine and session on legacy and live lane paths; restart recovery retains the canonical journal frame as noted above.
 - Launched sessions in any permission mode (#6159): with messaging explicitly on (`remote: "own-account"` or `scope: "same-person"`), a session receives only if this host launched it (in `ask` or allow-all mode) and either the existing `agentMessaging.allowAllTargets` plus exact `agentMessaging.allowAllTargetSessions` list grants it, or `agentMessaging.allowAllLaunchedTargets` is on for this machine. That switch is on when absent (#5884), so with messaging explicitly on (a fresh install seeds `scope`) every live session this host launched receives with nothing set by hand; an explicit `false` or an invalid/non-boolean value is off, off and kill still refuse, and it is read afresh per message. It is independent of the unchanged list path; display names and wildcards never grant access.
@@ -310,35 +310,55 @@ same authenticated sender to the same session and to print `STALE: sent HH:mm PT
 never for authorization, expiry, dedupe or anything else. It is believed only within two minutes after and a day before the envelope's
 own `issuedAt`; otherwise it is ignored and the header says `send time not given`. Absent, `issuedAt` is used and nothing changes.
 
-### Attachments (additive, slice S1; no version change)
+### Attachments (additive; no version change)
 
 An agent can send files with a message, as the person's own uploads go with a reply: CLI `send --attach <path>` (repeatable),
 MCP `attachments`, pipe `agent.send` `attachments` (full paths). The same limits apply: at most 10 files, each 1 byte to 100 MiB,
 a name of at most 255 UTF-8 bytes with no control characters.
 
-- **Where they go.** For now only to a headless (inbox-owned) session on this same machine. A send with files to another machine, from a
-  script credential, or from a host with no attachment store is refused `unsupported:attachments` before anything is read or sent;
-  a typed (console) session refuses them at the receiver with the same code, before anything is typed. Cross-machine files (relay blobs)
-  and typed sessions are later slices.
-- **How.** The host, running as the same user as the agent, reads each file, hashes it, and puts it in its attachment store in 11 KiB
-  chunks under the sender's principal `agent:<machine>/<session>`, the peer the inbox claims it as. A file that changes while it is read
-  fails the store's sha256 check and is refused. The relay message names each file `{id, name, size, sha256}`.
-- **Another machine, the target side (S2).** A host takes host operation `agent.lite.attach`
-  `{session, files: [{id, name, size, sha256, blob: {id, key}}]}` only from a host of the same account it trusts as for
-  `agent.lite.send`, and only with its lite mode on and a blob store. It starts fetching each blob from the relay's blob store into its
+- **Where they go.** To a headless (inbox-owned) session on this machine (slice S1) or on another machine of the account that is
+  present now (slice S2). A send with files from a script credential, from a host with no attachment store, or to another machine while
+  this host has no relay blob store is refused `unsupported:attachments` before anything is read or sent. A typed (console) Copilot or
+  Claude session takes them directly (slice S3), as a person's attached reply goes (host-replies.md): idle only, never queued, and never
+  through the delivery lane, which journals text only. The host claims them under the sender's
+  principal, stages them and types each as `@path` ahead of the framed words. Copilot's go with no fenced handoff, so only an allow-all
+  Copilot target takes them; a strict-composer (`ask`) Copilot target, promised the guarded handoff, refuses files `unsupported:attachments`
+  before any key. Claude's go in the fenced handoff, `@path` mentions and all, into a box proven empty: a draft,
+  turn or dialog drawn before any key, between chunks or before Enter stops it, and a Claude screen that still shows a turn or a dialog
+  refuses `busy` even when discovery says idle. A Codex session, and a request the lane already holds or its journal names (even with the lane off), refuse files
+  `unsupported:attachments`, before anything is typed. A file the replier cannot claim or stage is refused `attachmentFailed: <why>`
+  with nothing typed.
+- **How, on this machine.** The host, running as the same user as the agent, reads each file, hashes it, and puts it in its attachment
+  store in 11 KiB chunks under the sender's principal `agent:<machine>/<session>`, the peer the inbox claims it as. A file that changes
+  while it is read fails the store's sha256 check and is refused. The relay message names each file `{id, name, size, sha256}`.
+- **How, to another machine.** The target must be present now: a message with files is never held for a host that is away, nor sent on
+  the relay-message route, and its sender custody is not held for resend (a resend would carry the text alone); an absent target is
+  refused `noSuchMachine`. The sending host hashes each file and seals it into the relay's [blob store](blobs.md) for the target host
+  (each at most the store's limit, 100 MiB). It then asks the target host, on their end-to-end channel, with host operation
+  `agent.lite.attach` `{session, files: [{id, name, size, sha256, blob: {id, key}}]}`. The target takes it only from a host of the same
+  account it trusts as for `agent.lite.send`, and only with its lite mode on and a blob store; it starts fetching each blob into its own
   attachment store under `agent:<sending device id>/<session>` (the device id from the channel, never the body) and answers
-  `{files: [{id, received, complete} | {id, error}]}` or `{refused: <code>}`; asking again reports how far each has got. Only that
-  agent's signed message can claim them; unclaimed, they expire with the store's hold. Sending side: next slice.
+  `{files: [{id, received, complete} | {id, error}]}` or `{refused: <code>}`. The sender asks again every second until every file is
+  complete, for at most 20 minutes, then signs and sends the message exactly as on this machine. A fetch that fails (the blob is not
+  what was sealed, or the store refused it) is refused `attachmentFailed: <name>: <why>`, and the sender forgets its blobs; a target
+  that does not know the operation (an older host) is refused `unsupported:attachments`. Nothing is signed or sent in either case. The
+  CLI and MCP wait up to 22 minutes for a send with files. Fetched copies nobody claims expire with the target store's hold.
 - **What is signed.** With no files the envelope binds the text's UTF-8 bytes, as before. With files it binds byte `0xFF` (never the
   start of UTF-8 text), then `agent-bridge files v1\n<count>\n`, then per file `<sha256> <size> <name UTF-8 byte length> <name>\n`, then
   the text. Ids are not bound. A changed file list is data the envelope did not sign, and is refused.
 - **Retries.** Each id is derived (HMAC-SHA256 under a key the host process keeps in memory) from the sender, the request, the file's
   position, sha256, size and name, so a retry of the same request puts the same files under the same ids and is the same mail to the
-  inbox, not an identity conflict. The sender's credential is checked again after the files are read; if it was revoked meanwhile
-  nothing is signed and the copies are discarded.
+  inbox, not an identity conflict. To another machine each attempt seals its files afresh; the target matches a file it holds by id,
+  name, size and sha256, never by blob, so a retry finds what it already has (fetching it once, from the blob first named) and the
+  sender deletes each blob once the target reports its file whole. A file the target no longer holds is fetched from the fresh blob.
+  An older target that matches by blob refuses such a retry `attachmentFailed` (started differently) until its hold expires. The sender's
+  credential and the mode are checked again after the files are read and again after another machine has fetched them; if either
+  changed meanwhile nothing is signed and the copies are discarded.
 - **Custody.** The inbox claims, stages and names the files in the mail exactly as it does an owner reply's uploads (the keeper sends
   each as an image or `resource_link`). The sender discards its copies when the outcome is not delivered, queued or unconfirmed;
-  unclaimed copies expire with the store's hold (15 minutes).
+  unclaimed copies expire with the store's hold (15 minutes). Agents' files take at most 16 of the store's 32 slots together and
+  10 per sending agent, so they never take the slots a person's uploads need; past either, the send is refused with the reason
+  and nothing is sent (`unsupported:attachments` on this machine, as for a full store, `attachmentFailed` from another machine).
 
 <a id="receipt-lookup-for-an-unconfirmed-send-design-slices-1-to-3"></a>
 
@@ -349,7 +369,10 @@ cannot say whether the text was typed, and `reply-session` prints "Delivery is u
 resend automatically". On one machine that was 190 of 1,384 sends in about twelve hours (14%). A channel that never opened, whatever
 ended the open (an I/O error, a refused or failed handshake, a closed relay socket, no answer), is not a lost channel: nothing was
 sent, so the send is offline and the sender's custody holds it for resend under the same request id (#7502). The receiver/probe and pipe foundation A
-are merged ([A](https://github.com/danswett/agent-bridge/pull/5250)); sender B is **NOT YET BUILT**. The sender contract below is prospective.
+are merged ([A](https://github.com/danswett/agent-bridge/pull/5250)); sender B is built ([#8954](https://github.com/danswett/agent-bridge/issues/8954)) for
+direct sends: a probe goes only to this host or a peer the sender is told answers one (a strict older host can drop the link on an
+unknown frame), so any other peer answers `unknown` with `lookup:unsupported` and nothing is sent. A reply send (`replyTo`) answers the
+same without a probe, since a receipt carries no reply marker. Relay-route sends keep no record.
 Fleet-tool slice 3 is **DEFERRED**. No new envelope action is added: the vectors in `docs/protocol/vectors/agent-envelope.json` do not change.
 
 **What already holds.** The envelope id is the request id. The receiver remembers `peer/request` for 150 s (in memory, at most 4,096
@@ -388,8 +411,9 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    `lite-action` (case b). A later change to the probe is a different action or answer status, never a silent reinterpretation.
 3. **The answer.** `receipt` carries `delivered`, `pending`, `queued`, `unconfirmed` or `in-flight` in `code`; `receipt-refused` carries
    a proven refusal code; `unknown` has no code. `request` is the asked id; no session or text is exposed. Unproven refusals, including
-   legacy restart/reoffers without history, stay `unconfirmed`. Answers carry the original signed `dataSha256`, unchanged by reoffers
-   or completion, so a sender can require it to match the text it sent.
+   legacy restart/reoffers without history, stay `unconfirmed`. An answer from the replay memory carries the first-seen signed
+   `dataSha256`, unchanged by reoffers or completion; a durable-record answer carries it only as the durable answer below allows, and
+   otherwise none. A sender must require it to match the text it sent, and never takes an answer without it as proof.
 4. **Sender B contract: a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host must keep the request id, target
    machine, session and credential in memory until signed `issuedAt` + 120 s (at most 64 entries per credential, 256 total;
    all credentials' expired records pruned on insert/lookup, oldest evicted at capacity, all lost on restart) and serve `agent.receipt { request }`. Caller rules are
@@ -406,27 +430,45 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    acknowledgement: the Fleet messenger returns exit 6 for either, as described in the
    [queueable relay adapter](#queueable-relay-adapter-phase-1-wired-on-for-fresh-installs).
 
-**Limits that stay.** The journal is memory only (a restart forgets it, so a lookup after one is `unknown`); beyond the envelope's 120 s
+**Durable answer and the sender's own lookup (Eng ruling, Dec 14).** The receiver now answers a probe from its durable record
+first: the lane's journal or the mailbox row for that request, sender principal and target (`ILiteReceiptRecord`, `LiteDeliver`), so a
+pending answer can be told the lane's later outcome (delivered or queued), and the receiver's state outlives the 150 s replay memory and a
+restart (but see the digest rule below for what a sender may take as proof). A `delivered` in the replay memory still
+wins; a request the record does not hold for that sender, or one it refused or dropped, falls back to the replay memory, then
+`unknown`. The sender no longer waits for a fleet tool: when a direct lite send's acknowledgement times out or its channel is lost
+(and messaging is still on), `AgentLiteSender` sends up to three probes (1 s, then 2 s apart, each bounded to 3 s) before it reports.
+`receipt delivered` reports delivered; `receipt queued` (held durably) reports queued, never unconfirmed; anything else after the
+last probe, an `unknown`, or a refused probe leaves the send `unconfirmed` with its original code. Either success is believed only for
+this text (P1, #7458): the receipt's `dataSha256` must equal the digest of the text this send sealed, so a reused id with edited text
+whose refusal was lost never borrows the earlier message's outcome. The durable record binds its body only by HMAC, so its answer carries
+a digest only from an attempt of the same request whose body the lane itself took against that record (a lane offer that was not
+refused); after a restart, or behind an inbox, refused or rate-limited attempt, it carries none and the send stays `unconfirmed`. A receipt carries no reply marker, so a
+reply send (`replyTo`) is not looked up. The original is never sent again
+and never under a new id. Switched off or killed, nothing is asked. `agent.receipt` (`ILiteReceipts`) is a separate slice.
+
+**Limits that stay.** The replay journal is memory only (a restart forgets it, and the durable record above cannot prove a body without it, so a lookup after one stays `unconfirmed` or is `unknown`); beyond the envelope's 120 s
 a lookup cannot be made; the Home Assistant fallback keeps its own separate memory, so a double delivery across the two routes remains
-the known rare limit above. Sender B must return `unknown` with `lookup:off` when the mode is off or killed.
+the known rare limit above. Sender B must return `unknown` with `lookup:off` when the mode is off or killed, for the caller's own
+record only: another credential's or an unknown request stays `unknownRequest` whatever the mode.
 An in-flight lookup must watch the same mode as a send: switching off cancels it, returning `unknown` with `lookup:off`.
 Caller cancellation must propagate; an ordinary timeout stays `unknown` with `lookup:timeout`.
 A channel that finishes opening after cancellation must close without sending the probe; late faults must be observed.
 
 **Slices** (each at most 400 lines, tests first): (1) receiver journal, the probe check and the answer, with spy tests that a probe never
 reaches delivery, a reply is not accepted as a probe and the reverse, and a tampered action fails the signature (an empty reply is
-also refused by `LiteDeliver`) is merged; (2A) pipe/contracts foundation is merged; (2B) sender lookup is a separate slice;
+also refused by `LiteDeliver`) is merged; (2A) pipe/contracts foundation is merged; (2B) sender lookup is built (#8954);
 (3) `reply-session` remains DEFERRED. This documentation prerequisite enables no lookup, rollout or full receipt-feature completion.
 
 **Decided (owner; recorded by the Chief on #3875).** (a) A **strict probe**: a lookup only reads the outcome and never types; an
 unseen id answers `unknown`. Exactly-once resend (a re-offer that delivers an unseen id late) is not part of this design. (b) The
-journal is **memory only, 150 s**: a restart forgets it, and a lookup after one is `unknown`.
+journal is **memory only, 150 s**: a restart forgets it. The durable answer above (Eng, Dec 14) can still report the lane's outcome
+after one, but without a digest, so the sender's lookup stays `unconfirmed` (#7458).
 
 ### Durable lane terminal prerequisite
 
 [Terminal outcomes](https://github.com/danswett/agent-bridge/issues/5315) add a **host-store prerequisite only**,
-separate from the 150-second receiver replay memory above. Production `AgentLiteSender` still does not
-implement `ILiteReceipts`; `agent.receipt` remains unavailable. This is not end-to-end sender status support.
+separate from the 150-second receiver replay memory above. Production `AgentLiteSender` implements
+`ILiteReceipts` from the 120-second sender record only (#8954); it reads no durable terminal. This is not end-to-end sender status support.
 
 The existing lane `delivery.jsonl` records the first terminal fact for a request UUID in the same flushed
 append as its delivery transition: `delivered`, `targetEnded`, or `refused` with a named cause.
@@ -455,8 +497,8 @@ same UUID cannot renew authority, alter priority or enqueue it. A cold unavailab
 Pending/queued/busy are interim. A possibly submitted request stays `unconfirmed` if confirmation cannot
 be durably written; it is never fabricated as delivered or as a safe-to-resend refusal.
 
-**Next sender-adapter slice, not emitted today:** retain credential/account/target ownership of the original
-request, implement `ILiteReceipts`, and extend its reply additively with `at`. Reuse the existing authenticated
+**Next sender-adapter slice, not emitted today:** keep the original request's credential, account and target past the 120-second record,
+and extend the `ILiteReceipts` reply additively with `at`. Reuse the existing authenticated
 pipe call (lowercase canonical UUID), never a new channel:
 
 ```json

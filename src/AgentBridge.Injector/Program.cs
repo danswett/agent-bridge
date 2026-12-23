@@ -22,6 +22,11 @@ namespace AgentBridge.Injector;
 //   fail <stage> <code>   it stopped: usage, plan, attach, input, final, write or partial, with
 //                         the Win32 error
 //
+// An attach refused with error 1 is tried again for a short while first (ConsoleAttachRetry,
+// #6168). One that needed it says "note attach retried <n> <ms>" on stderr, in every mode: not
+// stdout, where a host from before it reads an identity as exactly two lines; a host has always
+// read stderr to its end, and one from before this drops it.
+//
 // A plan whose second line is "final" ends at an "end" line, and stdin stays open: for each
 // send, once attached with the console input open and before reading the screen, it says
 // "ready <n>" and types only if the next stdin line is "go"; anything else, or none, is
@@ -55,6 +60,8 @@ internal static unsafe partial class Program
     const string Header = SubmitKeys.Protocol;
 
     static Stream output = Stream.Null;
+    static Stream notes = Stream.Null;
+    static readonly ConsoleAttachRetry Attaching = new();
     static StreamReader? commands;
     static bool final;
 
@@ -62,6 +69,7 @@ internal static unsafe partial class Program
     {
         // Taken before any attach: these are the pipes the host gave us, and stay so.
         output = Console.OpenStandardOutput();
+        notes = Console.OpenStandardError();
         var columns = 0;
         long created = 0;
         if (args.Length is not (1 or 2 or 3 or 4) || (args.Length == 2 && args[1] != "--screen")
@@ -138,9 +146,11 @@ internal static unsafe partial class Program
 
     static string? Send(uint pid, int index, KeySend send)
     {
-        // A process holds one console at a time, and AttachConsole fails while it has one.
-        FreeConsole();
-        if (!AttachConsole(pid)) { return $"fail attach {Marshal.GetLastPInvokeError()}"; }
+        // An attach refused with error 1 is tried again inside Attach, and nowhere later (#6168):
+        // before "ready", the screen read and any write, so nothing of this send has gone and no
+        // "writing" is said until one attach has succeeded. A retry repeats only the attach,
+        // never a key, and the host's final check and the screen checks still follow it.
+        if (Attach(pid) is { } refused) { return $"fail attach {refused}"; }
         // Again after attaching: spike S1 found a registration made before AttachConsole
         // does not cover the console attached later, and a Ctrl+C typed in that window
         // would otherwise end this process mid-answer.
@@ -210,8 +220,7 @@ internal static unsafe partial class Program
             uint length = 32768;
             if (!QueryFullProcessImageNameW(process, 0, image, ref length)) { Say($"fail identity {Marshal.GetLastPInvokeError()}"); return 3; }
             var executable = new string(image, 0, (int)length);
-            FreeConsole();
-            if (!AttachConsole(pid)) { Say($"fail attach {Marshal.GetLastPInvokeError()}"); return 3; }
+            if (Attach(pid) is { } refused) { Say($"fail attach {refused}"); return 3; }
             Ignore();
             try
             {
@@ -260,10 +269,9 @@ internal static unsafe partial class Program
 
     static int Screen(uint pid)
     {
-        FreeConsole();
-        if (!AttachConsole(pid))
+        if (Attach(pid) is { } refused)
         {
-            Say($"fail attach {Marshal.GetLastPInvokeError()}");
+            Say($"fail attach {refused}");
             return 3;
         }
         Ignore();
@@ -314,10 +322,9 @@ internal static unsafe partial class Program
 
     static int WidenAttached(uint pid, short columns, bool launchSize)
     {
-        FreeConsole();
-        if (!AttachConsole(pid))
+        if (Attach(pid) is { } refused)
         {
-            Say($"fail attach {Marshal.GetLastPInvokeError()}");
+            Say($"fail attach {refused}");
             return 3;
         }
         Ignore();
@@ -434,6 +441,32 @@ internal static unsafe partial class Program
             if (written != records.Length) { return $"fail partial {written}"; }
         }
         return null;
+    }
+
+    // Attached to the console of pid, or the Win32 error: the one place the worker attaches.
+    // Every attempt frees first: a process holds one console at a time, and AttachConsole fails
+    // while it has one. Windows sometimes refuses an attach that follows this process's own
+    // detach from the same console at once (error 1), so that alone is tried again, for at most
+    // ConsoleAttachRetry.AttachBoundMs; when that runs out the error is the same 1 as before.
+    static int? Attach(uint pid)
+    {
+        var refused = Attaching.Attach(() =>
+        {
+            FreeConsole();
+            return AttachConsole(pid) ? null : Marshal.GetLastPInvokeError();
+        }, Thread.Sleep, out var retries);
+        if (retries > 0)
+        {
+            var note = Encoding.UTF8.GetBytes(string.Create(CultureInfo.InvariantCulture, $"note attach retried {retries} {retries * ConsoleAttachRetry.StepMs}\n"));
+            try
+            {
+                notes.Write(note);
+                notes.Flush();
+            }
+            // Nobody is reading; the attach is what matters.
+            catch (IOException) { }
+        }
+        return refused;
     }
 
     static void Say(string line)

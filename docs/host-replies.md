@@ -67,7 +67,9 @@ unacknowledged sessions: one checkpoint remains for each until an authoritative 
 The checkpoint is stored as the session's receipt 1 (its hash is the chain, plus a `Covered` count) and later receipts renumber
 from 2, so a build without checkpoints still loads the file and at most logs the folded prefix as inconsistent evidence.
 
-Remaining: Claude/Codex, count/last-turn metadata and served-transcript comparison ([#2144](https://github.com/danswett/agent-bridge/issues/2144) item 4).
+After each whole read of a Copilot transcript, the receipt pass also records how many replies had words and the newest one's record, which history serves as `replyCount` and `lastReply` ([v1-history](protocol/v1-history.md#replies), #9100); it keeps no text.
+
+Remaining: Claude/Codex and served-transcript comparison ([#2144](https://github.com/danswett/agent-bridge/issues/2144) item 4).
 
 ## Which agents
 
@@ -762,8 +764,8 @@ A reply refused because a complete, non-shell Copilot box holds words (refusal `
 also returns `input`: the box as the host shows it (hidden characters escaped, host `marks`),
 capped at 500 characters, `truncated`, `mode: "text"`, the SHA-256 `digest` of the whole
 escaped box, and `clearable`. Only a reply classified as a person's (the same `Steer` provenance the clear requires) gets `input` and the draft in `reason`; an agent, an MCP child or an unclassified sender gets the reason with the draft's length only (`ReplyReasons.Shared`). **Lite never shows the box:** the Lite refusal stays the content-free `composerNotEmpty`, because the box may hold a person's draft that an agent must not read; it may later say only that a person can clear it. Slice 2 only showed. `clearable` is true only for a person-class reply, for a one-row box that fits whole, to a relay device the policy `replies.clearAndSend` and the approved devices accept (slice 3b below); otherwise false. In slice 2 no key is
-sent, and nothing is cleared. A cut never splits an escape or a surrogate pair. Shell mode,
-Claude and Codex boxes carry no `input` yet. The signed clear and policy follow in later slices.
+sent, and nothing is cleared. A cut never splits an escape or a surrogate pair. Shell mode carries no `input` yet. A full Claude or Codex box refused as `Occupied` returns the same `input` to a
+person-class reply, with `clearable` always false, since only a Copilot box is cleared (#5802); everyone else gets no `input`. The signed clear and policy follow in later slices.
 
 ### Clear and send is wired (#804 slice 3b)
 

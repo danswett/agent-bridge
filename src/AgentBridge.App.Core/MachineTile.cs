@@ -23,7 +23,5 @@ public static class MachineTile
         : held ? "Discovery held: it can't start sessions now."
         : null;
 
-    public static string Fleet(int total, int online) => $"{Words.Plural(total, "machine", "machines")} · {online} online";
-
     public static bool IsWide(double width) => width >= WideFrom;
 }
