@@ -50,7 +50,26 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     readonly Dictionary<Guid, Task> retries = [];
     readonly CancellationTokenSource stopping = new();
 
-    public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct) => AppendAsync(account(), request, peer, ct, first: false);
+    // How long the session's current turn has run, or null when none is open; a queued reply then tells its sender it is held behind that
+    // turn (an ACP session takes one prompt per turn, so mail waits for the turn to end), not merely queued.
+    internal Func<string, TimeSpan?>? TurnAge { get; set; }
+
+    public async Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct)
+    {
+        var result = await AppendAsync(account(), request, peer, ct, first: false);
+        // Only mail still queued waits for the turn: an admitted one (an injected steer), one being cancelled, or one the dispatcher holds
+        // for good (revision-limit, no-effect retries spent: it does not run when the turn ends) is not held behind it.
+        return result is { Outcome: AnswerOutcome.Queued, Reason: { } reason } && reason.StartsWith(ReplyResult.InboxQueued, StringComparison.Ordinal) &&
+            reason is not (ReplyResult.InboxQueued + "provider-admitted" or ReplyResult.InboxQueued + "cancel-requested") &&
+            !reason.StartsWith(ReplyResult.InboxQueued + InboxHost.Held, StringComparison.Ordinal) &&
+            Held(request.Id) is { } age ? result with { Reason = $"{reason}; held behind a turn running {(int)age.TotalMinutes} min" } : result;
+    }
+
+    TimeSpan? Held(string session)
+    {
+        try { return TurnAge?.Invoke(session); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
 
     // Headless ask_user Q3: the open form a session's keeper reported (keeper.question), by session and bridge question id; null: not reported.
     internal Func<string, Guid, KeeperQuestions.Asked?>? OpenQuestion { get; set; }
@@ -218,9 +237,10 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     }
 
     // A claim's files, staged privately, as the prompt names them. Throws, leaving nothing staged, as AttachmentStore.Stage does.
+    // Their paths travel in JSON, not a typed @ mention, so a spaced folder keeps its long name.
     static List<InboxPromptFile> Stage(AttachmentStore files, Claim claim) =>
         // A staged name is 32 hex digits, a dash, then the safe name the person sees.
-        [.. files.Stage(claim).Select(path => new InboxPromptFile(Path.GetFullPath(path), Path.GetFileName(path)[33..],
+        [.. files.Stage(claim, mentionable: false).Select(path => new InboxPromptFile(Path.GetFullPath(path), Path.GetFileName(path)[33..],
             AttachmentFiles.MimeType(path), new FileInfo(path).Length))];
 
     // Under `staging`. At the cap the oldest entry makes room. A pending entry another reply displaces under its key is settled: released when

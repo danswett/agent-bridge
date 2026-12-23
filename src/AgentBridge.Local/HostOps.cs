@@ -105,7 +105,7 @@ public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool Plann
 
     // A person's Update (TurnWait, #8864): headless keepers between turns are held at once and those in a turn get
     // this long to finish it (never cut), retried on the host's clock; past it the stop is refused DeliveryBusy and
-    // every held keeper is given back. The host takes no longer than this whatever the app asks; the app's call
+    // the held keepers stay held for the app's retry (given back if none comes within CarryHolds). The host takes no longer than this whatever the app asks; the app's call
     // waits ReplacementCall beyond it.
     public static readonly TimeSpan PersonTurnWait = TimeSpan.FromMinutes(10);
     // An unattended auto-update gets a shorter wait (#2866): without one it needed every headless session
@@ -116,7 +116,7 @@ public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool Plann
 
     // The refusal past it: DeliveryBusy (the app retries on that prefix), with how many sessions were still in a turn.
     public static string TurnsBusy(int busy, TimeSpan wait) =>
-        $"{DeliveryBusy} ({busy} headless session{(busy == 1 ? "" : "s")} still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted, and every session held was resumed)";
+        $"{DeliveryBusy} ({busy} headless session{(busy == 1 ? "" : "s")} still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted, and those held stay held for the retry)";
     // The refusal at the stop itself (#9039): DeliveryBusy too, naming the turn that refused it.
     public static string TurnBusyNow(string why, bool resumed = false) =>
         $"{DeliveryBusy} ({why}; none was interrupted{(resumed ? ", and every session held was resumed" : "")})";

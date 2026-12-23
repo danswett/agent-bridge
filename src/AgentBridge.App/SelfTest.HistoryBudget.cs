@@ -68,8 +68,14 @@ static partial class SelfTest
                 "draws a first history turn arriving asynchronously after an empty open");
             stored.AddLive(StoredTurn(-2) with { Prompt = new HistoryPrompt { Text = "The latest exchange" } });
             Away(window, main);
-            await Choose(window, main, id, "Response");
-            check(await Until(() => coldRows.ItemsSourceView?.Count == 1, TimeSpan.FromSeconds(3)),
+            var reopened = await Choose(window, main, id, "Response");
+            // A runner's cursor resting over the transcript holds the end, and the earlier draw with it, until it leaves (#9533).
+            if (reopened is not null && GrowthField(typeof(SessionView), "follow", typeof(ConversationFollow))?.GetValue(reopened) is ConversationFollow follow
+                && typeof(ConversationFollow).GetField("over", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)?.GetValue(follow) is HashSet<uint> over)
+            {
+                foreach (var pointer in over.ToArray()) { reopened.ReleaseConversationPointer(pointer); }
+            }
+            check(await Until(() => coldRows.ItemsSourceView?.Count == 1, TimeSpan.FromSeconds(10)),
                 "draws an earlier turn when the newest held prompt is already the live exchange");
             // Initialise the shared pane before timing another session's open.
             var away = await Choose(window, main, "demo-choice", "Response");
