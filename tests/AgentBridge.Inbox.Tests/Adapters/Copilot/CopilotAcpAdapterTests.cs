@@ -750,6 +750,48 @@ public sealed class CopilotAcpAdapterTests
         Assert.DoesNotContain("question-resolved", kinds);
     }
 
+    // N7c1 (#9730): the host answers an approval as the form {"decision":"approve"|"deny"}; it selects the offered allow_once or reject_once
+    // option. A decision naming no such option, or any other field or value, has no effect and leaves the question open.
+    [Theory]
+    [InlineData("""{"decision":"approve"}""", "allow_once")]
+    [InlineData("""{"decision":"deny"}""", "reject_once")]
+    [InlineData("""{"decision":"maybe"}""", null)]
+    [InlineData("""{"decision":"approve","also":"x"}""", null)]
+    [InlineData("""{"choice":"approve"}""", null)]
+    [InlineData("""{"decision":true}""", null)]
+    public async Task A_hosts_approve_or_deny_selects_the_offered_once_option(string payload, string? option)
+    {
+        await Working();
+        AskPermission();
+        var q = await Asked();
+        var result = await adapter.AnswerAsync(q, Answer(q, payload), default);
+        if (option is null)
+        {
+            Assert.Equal((Outcome.Refused, true), (result.Outcome, result.ProvenNoEffect));
+            Assert.NotNull(adapter.Question(q));
+            Assert.True(await agent.Silent());
+            return;
+        }
+        Assert.Equal(Outcome.Answered, result.Outcome);
+        var response = await agent.Next();
+        Assert.Equal(("selected", option), (response.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString(),
+            response.GetProperty("result").GetProperty("outcome").GetProperty("optionId").GetString()));
+    }
+
+    [Theory]
+    [InlineData("approve")]
+    [InlineData("deny")]
+    public async Task A_hosts_decision_with_no_matching_once_option_fails_closed(string decision)
+    {
+        await Working();
+        agent.Say("""{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"sess_1","toolCall":{"toolCallId":"toolu_1","title":"Set-Content probe.txt hi","kind":"execute"},"options":[{"optionId":"allow_always","kind":"allow_always","name":"Always allow"},{"optionId":"reject_always","kind":"reject_always","name":"Never"}]}}""");
+        var q = await Asked();
+        var result = await adapter.AnswerAsync(q, Answer(q, $$"""{"decision":"{{decision}}"}"""), default);
+        Assert.Equal((Outcome.Refused, true), (result.Outcome, result.ProvenNoEffect));
+        Assert.NotNull(adapter.Question(q));
+        Assert.True(await agent.Silent());
+    }
+
     [Theory]
     [InlineData("unknown-question")]
     [InlineData("not-offered")]
