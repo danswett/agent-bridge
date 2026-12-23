@@ -28,9 +28,10 @@ static partial class SelfTest
             await CaptureLaunchState(window, outFile, "more-closed");
 
             launch.MoreOpen = true;
-            var resume = ById<ComboBox>(window.RootElement, "LaunchResume");
-            await Until(() => Visible(resume) && !Visible(summary), TimeSpan.FromSeconds(5));
-            check(Visible(resume) && !Visible(summary), "opens More options at Resume and drops the line beside it");
+            // The Expander builds its content on first open, so find Resume again until it's there.
+            ComboBox? resume = null;
+            await Until(() => Visible(resume = ById<ComboBox>(window.RootElement, "LaunchResume")) && !Visible(summary), TimeSpan.FromSeconds(5));
+            check(Visible(resume) && !Visible(summary), $"opens More options at Resume and drops the line beside it (resume {(resume is null ? "missing" : Visible(resume) ? "shown" : "hidden")}, summary {(Visible(summary) ? "shown" : "hidden")})");
             await CaptureLaunchState(window, outFile, "more-open");
             launch.MoreOpen = false;
             launch.Permissions = launch.PermissionChoices.First(p => p.Value == LaunchProtocol.AllowAll);
