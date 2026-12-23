@@ -196,6 +196,32 @@ public sealed partial class LaunchFlowTests
         Assert.Empty(starter.Specs);
     }
 
+    sealed class OwnsOnceTaken(string id, Func<bool> taken) : IInputOwnership
+    {
+        public bool InboxOwns(string sessionId) => sessionId == id && taken();
+    }
+
+    // #9541 review: a session its keeper takes, and that turns up live, while the resume list is read is still refused as headless with
+    // its Open target, not as the generic already-running one.
+    [Fact]
+    public async Task A_resume_whose_session_its_keeper_takes_during_the_resume_list_read_is_refused_as_still_headless()
+    {
+        var taken = false;
+        var (service, _, held) = await BudgetedAsync(hold: true, onHeld: () => { Volatile.Write(ref taken, true); Live(Stuck, 902); },
+            ownership: _ => new OwnsOnceTaken(Stuck, () => Volatile.Read(ref taken)));
+        try
+        {
+            var call = service.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Stuck, Prompt = "carry on", Permissions = "ask" }, "test");
+            await held.Reached.Task.WaitAsync(Patience);
+            held.Release.Set();
+            var refused = await call.WaitAsync(Patience);
+
+            Assert.Equal((LaunchOutcome.Refused, IInputOwnership.ConsoleRetired, Stuck), (refused.Outcome, refused.Code, refused.Session));
+            Assert.Empty(starter.Specs);
+        }
+        finally { held.Release.Set(); }
+    }
+
     // #8484 review: sessions left out at the budget and ones whose ownership could not be read are counted apart, and the log names both.
     [Fact]
     public async Task A_budget_omission_and_an_unreadable_ownership_store_are_both_reported()

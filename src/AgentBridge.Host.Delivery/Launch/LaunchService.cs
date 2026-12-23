@@ -1239,6 +1239,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (!restored) { return Refused($"session {archivedId} is archived and could not be moved back to session-state; see the log"); }
                 resolved = await ResolveAsync(ct, listResumable: true, ownership: false);
             }
+            // #9541 review: and again after the list, which leaves out a session its keeper took meanwhile and Settle would call only running.
+            if (request.Resume is { } takenId && Owned(takenId) is { } takenRefusal) { return takenRefusal; }
             // A resume not on the list while discovery is held may be of a session that is
             // running unseen; that cannot be told until a complete pass, so it waits.
             if (request.Resume is { } resumeId && source.Held is { } held
