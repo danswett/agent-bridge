@@ -774,6 +774,20 @@ An unwritable attempt or terminal audit fails closed as `refused: auditUnwritabl
 never a successful receipt. Older hosts with no op also fail closed; absence of
 support learns nothing about delivery. Fleet-tool slice 3 remains **DEFERRED**.
 
+**From the command line (#6861).** `agent-bridge-host send status --request <id> [--profile <name>]`
+asks this op with the session credential in `AGENT_BRIDGE_TOKEN`, so it can only read the caller's own
+sends, and prints one line `{ "outcome", "code", "request" }`. It sends no text and nothing it prints
+permits a resend. Exits match `send`: 0 `delivered`; 6 `queued` (a `pending` or `queued` receipt);
+1 `refused`, only for a recorded nonempty refusal code; 2 `unknown` (`in-flight`, `unconfirmed`, no
+record, `unknownRequest`, any `lookup:*` code, or an unreadable answer). Exit 3 is outcome `error`:
+the lookup itself could not be asked (`invalidArgument`, `credentialMissing`, `hostUnavailable`, or
+the host's refusal code such as `auditUnwritable`), which says nothing about the send.
+
+**From an agent's MCP tools (#6861).** `read_send_receipt` takes only `request` (the send's
+canonical lowercase UUID, refused before any pipe call otherwise), asks this same op over the
+session's already-proven connection, and answers the same `{ outcome, code, request }` with the
+command line's exit as `exit_code`. It is read-only and sends nothing.
+
 ### `inbox.read` and `inbox.commit` (#5918)
 
 The host side of the mailbox read path ([design §3](../design/doorbell-mailbox-delivery.md#3-the-read-path)).
