@@ -56,6 +56,7 @@ public sealed class ReplyViewModel : Observable
     };
     // A headless session's reply is never typed: it waits in its inbox for the session's next turn.
     const string InboxQueuedText = "queued, delivered to its inbox";
+    const string NotQueued = "Sent as urgent: this machine can't queue a reply.";
     static readonly Dictionary<string, string> ImageExtensions = new()
     {
         ["image/png"] = "png", ["image/jpeg"] = "jpg", ["image/gif"] = "gif", ["image/webp"] = "webp", ["image/heic"] = "heic", ["image/heif"] = "heif",
@@ -81,9 +82,11 @@ public sealed class ReplyViewModel : Observable
     public TurnClock Turns { get; }
     readonly string? machineName;
     int preparing;
-    (string Request, string Text, string Body, List<ReplyAttachment> Files)? sent;
+    (string Request, string Text, string Body, List<ReplyAttachment> Files, bool Urgent)? sent;
     // The last reply the host queued, to ask again after (Update).
-    (string Request, string Body)? queued;
+    (string Request, string Body, bool Urgent)? queued;
+    // #6850: the last reply sent normal (queue), to tell the person if its host steered it anyway.
+    string? normalSent;
     // The hidden reply.md of the last long reply not yet accepted: a later send lets it go.
     ReplyAttachment? longFile;
     string? handled;
@@ -187,6 +190,8 @@ public sealed class ReplyViewModel : Observable
         finally { settingText = false; }
         sent = old.sent;
         queued = old.queued;
+        normalSent = old.normalSent;
+        urgent = old.urgent;
         longFile = old.longFile;
         replaced = old.Busy ? [old] : [];
         old.successor = this;
@@ -216,6 +221,9 @@ public sealed class ReplyViewModel : Observable
         Raise(nameof(SendEnabled));
         }
     }
+
+    bool urgent;
+    public bool Urgent { get => urgent; set => Set(ref urgent, value); }
 
     public bool CanAttach => attach && current() && !Held && !Pending && Attachments.Count + Reserved < AttachmentLimits.PerReply;
     public bool ShowAttach => attach;
@@ -314,7 +322,7 @@ public sealed class ReplyViewModel : Observable
         // each change of the session's status asks again what became of it (Deliveries.RecheckAsync).
         if (moved && queued is { } q && deliveries.Get(Key) is { State: DeliveryState.Done, Outcome: "queued" } e && e.Request == q.Request)
         {
-            _ = deliveries.RecheckAsync(Key, Ops.SessionReply, r => Request(r, q.Body, []));
+            _ = deliveries.RecheckAsync(Key, Ops.SessionReply, r => Request(r, q.Body, [], q.Urgent));
         }
     }
 
@@ -461,8 +469,10 @@ public sealed class ReplyViewModel : Observable
         longFile = hidden;
         foreach (var f in files) { f.Offered = true; }
         var sentText = text;
-        var entry = deliveries.Submit(Key, Ops.SessionReply, r => Request(r, body, files), _ => false, payload: files, before: (call, progress) => UploadAsync(call, files, progress), replayAfterRestart: false);
-        sent = (entry.Request, sentText, body, files);
+        var asUrgent = urgent;
+        var entry = deliveries.Submit(Key, Ops.SessionReply, r => Request(r, body, files, asUrgent), _ => false, payload: files, before: (call, progress) => UploadAsync(call, files, progress), replayAfterRestart: false);
+        sent = (entry.Request, sentText, body, files, asUrgent);
+        normalSent = asUrgent ? null : entry.Request;
         Turns.Sent();
         keepRoom = true;
         // Sent inside the last one's check: Send shows this one's ring, not that check.
@@ -474,7 +484,7 @@ public sealed class ReplyViewModel : Observable
     public void Resend()
     {
         if (!ShowResend || deliveries.Get(Key) is not { State: DeliveryState.Failed, Payload: List<ReplyAttachment> files } || sent is null) { return; }
-        var sentText = sent.Value.Body;
+        var (sentText, asUrgent) = (sent.Value.Body, sent.Value.Urgent);
         // The line's room again, as Send kept it: typing after the failure let it go, and the check
         // of a resend that delivers showed with the line collapsing under it (#625, Copilot 4487937147).
         if (!keepRoom)
@@ -482,15 +492,17 @@ public sealed class ReplyViewModel : Observable
             keepRoom = true;
             Raise(nameof(ShowStatus));
         }
-        deliveries.Resend(Key, Ops.SessionReply, r => Request(r, sentText, files), (call, progress) => UploadAsync(call, files, progress));
+        deliveries.Resend(Key, Ops.SessionReply, r => Request(r, sentText, files, asUrgent), (call, progress) => UploadAsync(call, files, progress));
     }
 
-    ReplyRequest Request(string request, string body, IReadOnlyList<ReplyAttachment> files) => new()
+    // #6850: normal waits for the session's turn (queue); urgent steers it now, as every reply did before.
+    ReplyRequest Request(string request, string body, IReadOnlyList<ReplyAttachment> files, bool urgent = false) => new()
     {
         Id = sessionId,
         Request = request,
         Text = QuestionViewModel.WellFormed(body),
         Attachments = files.Count > 0 ? [.. files.Select(f => new AttachmentRef { Id = f.Id })] : null,
+        Mode = urgent ? ReplyMode.Steer : ReplyMode.Queue,
     };
 
     // Each file from wherever the host has got to with it, so one already there costs one
@@ -603,7 +615,7 @@ public sealed class ReplyViewModel : Observable
                 if (longFile is { } l && s.Files.Contains(l)) { longFile = null; }
                 if (e.Outcome == "delivered") { ShowCheck(); ImagesSent?.Invoke(SentImages(e.Result, s.Files)); }
                 // Kept to ask again with: a queued reply is text only, and the same words with the same request.
-                else if (s.Files.Count == 0) { queued = (e.Request, s.Body); }
+                else if (s.Files.Count == 0) { queued = (e.Request, s.Body, s.Urgent); }
             }
             else if (e.Outcome == "unconfirmed")
             {
@@ -657,11 +669,19 @@ public sealed class ReplyViewModel : Observable
                 return Said("failed", $"Couldn't send it: {e.Reason ?? "the machine said no"}.", Tone.Bad);
         }
         var outcome = e.Outcome is { } o && OutcomeText.ContainsKey(o) ? o : "unconfirmed";
-        if (outcome == "delivered") { return new("delivered", "", null, Tone.None, ReceiptMark.Check, "Reply delivered"); }
+        // An older host reads no mode and steers; one that did queue it says so (ReplyResult.Mode).
+        var steered = e.Request == normalSent && outcome is "delivered" or "queued" && !(e.Result.ValueKind == JsonValueKind.Object
+            && e.Result.TryGetProperty("mode", out var m) && m.ValueKind == JsonValueKind.String && m.GetString() == "queue");
+        if (outcome == "delivered")
+        {
+            return steered ? new("delivered", NotQueued, null, Tone.Warn, ReceiptMark.Check, $"Reply delivered. {NotQueued}")
+                : new("delivered", "", null, Tone.None, ReceiptMark.Check, "Reply delivered");
+        }
         var t = OutcomeText[outcome];
         if (outcome == "refused" && e.Reason is { } r) { t = $"The machine refused this reply: {r}."; }
         if (outcome == "unconfirmed" && e.Reason is { } u) { t += $" ({u})"; }
         if (outcome == "queued" && e.Reason?.StartsWith(ReplyResult.InboxQueued, StringComparison.Ordinal) == true) { t = InboxQueuedText; }
+        if (outcome == "queued" && steered && t != InboxQueuedText) { return new("queued", t, "as urgent: this machine can't queue a reply", Tone.Progress, ReceiptMark.None, $"Reply: {t}. {NotQueued}"); }
         return Said(outcome, t, outcome == "queued" ? Tone.Progress : outcome == "refused" ? Tone.Bad : Tone.Warn);
     }
 }

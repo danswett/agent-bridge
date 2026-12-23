@@ -1068,6 +1068,7 @@
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <TextBlock Margin="8,0,0,0" VerticalAlignment="Center" Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" Text="{x:Bind Card.Reply.BytesText, Mode=OneWay}" />
                             <Button
@@ -1076,8 +1077,17 @@
                                 MinHeight="32"
                                 Visibility="{x:Bind local:Ui.Show(Card.Reply.ShowResend), Mode=OneWay, FallbackValue=Collapsed}"
                                 Click="OnResendReply" />
-                            <Button
+                            <!-- #6850: a reply waits for the session's turn unless the person makes it urgent. -->
+                            <ToggleButton
                                 Grid.Column="2"
+                                Content="Urgent"
+                                MinHeight="32"
+                                Margin="4,0,0,0"
+                                AutomationProperties.AutomationId="ReplyUrgent"
+                                ToolTipService.ToolTip="Urgent replies interrupt the session now; others wait for its turn"
+                                IsChecked="{x:Bind Card.Reply.Urgent, Mode=TwoWay, FallbackValue=False}" />
+                            <Button
+                                Grid.Column="3"
                                 Style="{StaticResource AbIconButton}"
                                 AutomationProperties.AutomationId="Attach"
                                 AutomationProperties.Name="Attach files"
@@ -1088,7 +1098,7 @@
                                 <ContentControl Style="{StaticResource AbIconAttach}" Width="16" Height="16" />
                             </Button>
                             <Button
-                                Grid.Column="3"
+                                Grid.Column="4"
                                 Width="32"
                                 Height="32"
                                 Padding="0"

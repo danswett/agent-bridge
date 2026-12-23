@@ -1502,7 +1502,7 @@ public sealed class CardTests : IAsyncLifetime
         replying.Reply!.Text = "";
         Assert.Equal("an answer or reply in it is still on its way", UpdateQuit.Refusal(cards, deliveries));
 
-        reply.SetResult(new ReplyResult(AnswerOutcome.Delivered));
+        reply.SetResult(new ReplyResult(AnswerOutcome.Delivered) { Mode = ReplyMode.Queue });
         await Wait.UntilAsync(() => !deliveries.AnyOnItsWay, "delivered");
         Assert.Null(UpdateQuit.Refusal(cards, deliveries));
     }
@@ -1518,7 +1518,7 @@ public sealed class CardTests : IAsyncLifetime
 
         Assert.Null(UpdateQuit.Refusal([], deliveries));
         Assert.Equal("an answer or reply in it is still on its way", UpdateQuit.Refusal([], [deliveries, other]));
-        reply.SetResult(new ReplyResult(AnswerOutcome.Delivered));
+        reply.SetResult(new ReplyResult(AnswerOutcome.Delivered) { Mode = ReplyMode.Queue });
         await Wait.UntilAsync(() => !other.AnyOnItsWay, "delivered");
     }
     [Fact]
@@ -1639,7 +1639,7 @@ public sealed class CardTests : IAsyncLifetime
         r.Send();
         await Wait.UntilAsync(() => host.Sent(Ops.SessionReply).Count == 1, "the reply");
         r.Text = "Look at this and then this";
-        reply.SetResult(new ReplyResult(AnswerOutcome.Delivered));
+        reply.SetResult(new ReplyResult(AnswerOutcome.Delivered) { Mode = ReplyMode.Queue });
 
         await Wait.UntilAsync(() => r.StatusMark == ReceiptMark.Check, "delivered");
         Assert.Equal("and then this", r.Text);
@@ -1672,6 +1672,47 @@ public sealed class CardTests : IAsyncLifetime
         Assert.Equal(start.GetProperty("attachment").GetString(), sent.GetProperty("attachments")[0].GetProperty("id").GetString());
         Assert.Equal("", r.Text);
         Assert.Empty(r.Attachments);
+    }
+
+    // #6850: a reply goes normal (queue) unless the person makes it urgent (steer); a host that ignored the mode says so.
+    [Theory]
+    [InlineData(false, "queue", "queue", "")]
+    [InlineData(true, "steer", "steer", "")]
+    [InlineData(false, "queue", null, "Sent as urgent: this machine can't queue a reply.")]
+    [InlineData(false, "queue", "steer", "Sent as urgent: this machine can't queue a reply.")]
+    public async Task A_reply_goes_normal_unless_urgent_and_says_when_the_host_did_not_queue_it(bool urgent, string asked, string? used, string shown)
+    {
+        host.On(Ops.SessionReply, _ => new ReplyResult(AnswerOutcome.Delivered) { Mode = used switch { "queue" => ReplyMode.Queue, "steer" => ReplyMode.Steer, _ => null } });
+        var r = new ReplyViewModel(Make.Session(), attach: false, deliveries, connection, machineName: "Test PC");
+        Assert.False(r.Urgent);
+        r.Urgent = urgent;
+        r.Text = "carry on";
+        r.Send();
+
+        await Wait.UntilAsync(() => r.StatusMark == ReceiptMark.Check, "delivered");
+        Assert.Equal(asked, Assert.Single(host.Sent(Ops.SessionReply)).GetProperty("mode").GetString());
+        Assert.Equal(shown, r.StatusText);
+    }
+
+    [Fact]
+    public async Task A_queued_normal_reply_a_host_put_in_the_urgent_lane_says_so_and_a_resend_keeps_its_mode()
+    {
+        host.On(Ops.SessionReply, _ => throw new InvalidOperationException("the host failed after reading it"));
+        var r = new ReplyViewModel(Make.Session(), attach: false, deliveries, connection, machineName: "Test PC") { Urgent = true, Text = "stop" };
+        r.Send();
+        await Wait.UntilAsync(() => r.ShowResend, "the failure");
+        r.Urgent = false;
+        host.On(Ops.SessionReply, _ => new ReplyResult(AnswerOutcome.Queued) { Mode = ReplyMode.Steer });
+        r.Resend();
+
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionReply).Count == 2 && r.StatusText.StartsWith("queued", StringComparison.Ordinal), "queued");
+        Assert.Equal("steer", host.Sent(Ops.SessionReply)[1].GetProperty("mode").GetString());
+        Assert.Equal("queued, will type when the session is ready", r.StatusText);
+
+        var n = new ReplyViewModel(Make.Session("s2"), attach: false, deliveries, connection, machineName: "Test PC") { Text = "later" };
+        n.Send();
+        await Wait.UntilAsync(() => n.StatusText.StartsWith("queued", StringComparison.Ordinal), "queued");
+        Assert.Equal("queued, will type when the session is ready · as urgent: this machine can't queue a reply", n.StatusText);
     }
 
     [Fact]
@@ -1730,7 +1771,7 @@ public sealed class CardTests : IAsyncLifetime
         r.Send();
         Assert.Equal((true, false, false), (r.ShowStatus, r.SendRest, r.SendCheck));
         await Wait.UntilAsync(() => host.Sent(Ops.SessionReply).Count == 1, "the reply");
-        reply.SetResult(new ReplyResult(AnswerOutcome.Delivered));
+        reply.SetResult(new ReplyResult(AnswerOutcome.Delivered) { Mode = ReplyMode.Queue });
 
         await Wait.UntilAsync(() => r.SendCheck && r.StatusMark == ReceiptMark.Check, "Send's check");
         Assert.Equal(("", "", false, true), (r.StatusText, r.Text, r.SendRest, r.ShowStatus));
@@ -1777,7 +1818,7 @@ public sealed class CardTests : IAsyncLifetime
     public async Task A_reply_sent_again_after_typing_keeps_the_lines_room_through_its_check()
     {
         var calls = 0;
-        host.On(Ops.SessionReply, _ => ++calls == 1 ? throw new InvalidOperationException("the host failed") : new ReplyResult(AnswerOutcome.Delivered));
+        host.On(Ops.SessionReply, _ => ++calls == 1 ? throw new InvalidOperationException("the host failed") : new ReplyResult(AnswerOutcome.Delivered) { Mode = ReplyMode.Queue });
         var r = new ReplyViewModel(Make.Session(), attach: false, deliveries, connection, machineName: "Test PC");
 
         r.Text = "carry on";
@@ -1838,7 +1879,7 @@ public sealed class CardTests : IAsyncLifetime
             r.Send();
             await Wait.UntilAsync(() => host.Sent(Ops.SessionReply).Count == 1, "the reply");
             r.Text = draft;
-            result.SetResult(new ReplyResult(AnswerOutcome.Queued, "unreadable composer"));
+            result.SetResult(new ReplyResult(AnswerOutcome.Queued, "unreadable composer") { Mode = ReplyMode.Queue });
             await Wait.UntilAsync(() => !r.Pending && r.StatusText.Length > 0, "queued acceptance");
 
             Assert.Equal("queued, will type when the session is ready", r.StatusText);
@@ -1857,7 +1898,7 @@ public sealed class CardTests : IAsyncLifetime
     public async Task A_queued_reply_is_asked_after_with_the_same_request_when_the_session_moves_and_its_line_clears_once_typed()
     {
         var calls = 0;
-        host.On(Ops.SessionReply, _ => ++calls == 1 ? new ReplyResult(AnswerOutcome.Queued, null) : calls == 2 ? new ReplyResult(AnswerOutcome.Queued, null) : new ReplyResult(AnswerOutcome.Delivered, null));
+        host.On(Ops.SessionReply, _ => ++calls == 1 ? new ReplyResult(AnswerOutcome.Queued, null) { Mode = ReplyMode.Queue } : calls == 2 ? new ReplyResult(AnswerOutcome.Queued, null) { Mode = ReplyMode.Queue } : new ReplyResult(AnswerOutcome.Delivered, null) { Mode = ReplyMode.Queue });
         var working = Make.Session() with { Status = SessionStatus.Working };
         var r = new ReplyViewModel(working, attach: false, deliveries, connection);
         try
