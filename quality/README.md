@@ -74,6 +74,21 @@ exit codes. It reads files only; the scheduled workflow still owns both read-onl
 The `stale-pwa` catalog suite runs `StalePwaCommandTests` and `StalePwaWorkflowTests`
 in CI's existing product job; no separate PowerShell script or light-job test remains.
 
+### Merge-rule freeze alarm
+
+`agent-bridge-quality merge-rule-freeze --repository OWNER/REPO [--success-minutes 90] [--queued-minutes 30]`
+reads merge-rule's runs with `gh api` (read-only) and exits 1, with `::error` lines and step-summary
+lines, when no merge-rule judge job (`merge-rule-sweep-v1` or `merge-rule-scoped-v1`) succeeded in the window
+(a green run whose backstop skipped the judge does not count), a run failed to start (`startup_failure`) in it,
+a run has had zero jobs past the queued limit (admission held, as on Dec 17), or a run's queued, pending
+or waiting job is past that limit (no runner, or held by a lock). Downstream merge-step and carry jobs are
+not judged. Runs older than 6 hours are skipped as ghosts (Dec 7's zero-job runs GitHub will not cancel, Dec 17's
+holder); a freeze that outlives that is still caught by the judge window. A read is retried once; a lasting failure fails closed (UNKNOWN).
+`merge-rule-freeze.yml` runs it every 15 minutes on a hosted runner;
+it never cancels, judges or posts. A full hosted queue delays that run too, so a fleet tick with `gh`
+signed in runs the same command locally:
+`dotnet run --project tools/AgentBridge.Quality -c Release -- merge-rule-freeze --repository danswett/agent-bridge`.
+
 ### Offline package release notes
 
 `agent-bridge-quality release-notes render --snapshot input.json --commit COMMIT --out notes.md [--most N]`
@@ -2273,7 +2288,8 @@ commit of `history`), each lowered to merge-rule's `size_cap` hard limit for the
 `sensitive_paths` match on a current or previous path, or merge-rule's security marks), unless
 both receipts are clean. Clean is matched positively (fail closed): state success, a description
 starting with the context's `auto_arm.receipt_prefixes` entry (only ever `gpt-` and `claude-sonnet-`),
-any version, then ` CLEAN FULL exact head`, and no `NOT CLEAN` or Opus in any case; Copilot never counts.
+any version and separator, then `CLEAN FULL`, with any sha it names (`@sha` or `at sha`) a prefix of the
+head, and no `NOT CLEAN`, Opus, DELTA, REMERGE, CARRY, PARTIAL or other qualifier in any case; Copilot never counts.
 A sensitive change over 400 still arms, with a warning. The
 native-clients lint red is merge-rule's checks' concern, not this command's. It arms nothing itself.
 
