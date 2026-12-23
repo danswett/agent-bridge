@@ -35,7 +35,7 @@ public interface ILiteLink
 
 // AP5-lite L3 (#728, #1351): sends a signed own-agent envelope to a present host of the same account (no pin) and reports
 // one typed outcome. Never resends, and never reports delivered without the receiver's acknowledgement.
-public sealed class AgentLiteSender(
+public sealed partial class AgentLiteSender(
     ILiteMode mode, ILiteLink link, Func<AgentCredential, bool> credentialLive, Func<(IEnvelopeSigner Sign, byte[] Point)?> signer,
     byte[] staticPublic, TimeProvider? time = null, TimeSpan? ackTimeout = null, TimeSpan? watchEvery = null) : ILiteSender
 {
@@ -56,6 +56,7 @@ public sealed class AgentLiteSender(
     readonly byte[] fileKey = RandomNumberGenerator.GetBytes(32);
     static readonly string Zero12 = Codec.Base64Url(new byte[12]);
     readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> seen = new(StringComparer.Ordinal);
+    readonly LiteReceiptRecords receipts = new(time ?? TimeProvider.System);
 
     // Records which hosts are present now for this account and forgets any not seen for Remembered (memory only: a sender restart forgets).
     internal void Observe()
@@ -301,7 +302,7 @@ public sealed class AgentLiteSender(
 
     LiteSender From(string account, AgentCredential caller, bool script) =>
         new(account, link.Self, Codec.Base64Url(SHA256.HashData(staticPublic)), caller.Session, script ? "" : instance,
-            Codec.Base64Url(SHA256.HashData(Encoding.UTF8.GetBytes(caller.Id))[..16]), script ? "" : "agent", script ? "" : "agent-bridge",
+            Tag(caller), script ? "" : "agent", script ? "" : "agent-bridge",
             script ? "script" : "agent", script ? caller.Principal : null);
 
     // LiteSenderResend: a held item proven never to have left is sent again under its request id, re-sealed for the principal it was
@@ -322,11 +323,11 @@ public sealed class AgentLiteSender(
         Func<bool> Open, Func<string, string, object, CancellationToken, Task<LiteAck>> send, CancellationToken ct, string heldText = HeldText, int? retryAfter = null,
         IReadOnlyList<LiteFile>? files = null)
     {
-        LiteOutcome Out(LiteKind kind, string? code) => new(kind, code, request) { NothingSent = kind == LiteKind.Refused };
         files ??= [];
         var data = LiteAttachments.Bind(input.Text, files);
         byte[] envelope;
         var issuedAt = time.GetUtcNow().ToUnixTimeSeconds();
+        LiteOutcome Out(LiteKind kind, string? code) => Remember(new(kind, code, request) { NothingSent = kind == LiteKind.Refused }, from, peerId, input.Session, issuedAt, data, input.ReplyTo is not null);
         try { envelope = LiteProfile.Seal(from, new LiteTarget(peerId, input.Session, Zero12), request, data, issuedAt, key.Sign); }
         catch (EnvelopeException) { return Out(LiteKind.Refused, Malformed); }
 
@@ -349,6 +350,8 @@ public sealed class AgentLiteSender(
         }
         var watcher = WatchAsync();
         LiteOutcome Unconfirmed(string code) => Out(LiteKind.Unconfirmed, switchedOff || !Open() ? ModeSwitchedOff : code);
+        // A receiver refusal: an expects-reply caller reads it unconfirmed (it may follow typing), so its record is kept for a lookup.
+        LiteOutcome Refusal(string code) => input.ExpectsReply ? Remember(new(LiteKind.Refused, code, request), from, peerId, input.Session, issuedAt, data, input.ReplyTo is not null, keep: true) : new(LiteKind.Refused, code, request);
         try
         {
             var message = new Dictionary<string, object?>
@@ -364,7 +367,7 @@ public sealed class AgentLiteSender(
             if (switchedOff || !Open()) { return Out(LiteKind.Unconfirmed, ModeSwitchedOff); }
             // An off receiver refuses before parsing the envelope, so it has no verified request id.
             // Still a receiver refusal, so NothingSent stays false like the "refused" arm below (#5910).
-            if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return new(LiteKind.Refused, LiteReceiver.Off, request); }
+            if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return Refusal(LiteReceiver.Off); }
             if (ack.Request != request) { return Out(LiteKind.Unconfirmed, BadAck); }
             if (input.ReplyTo is not null && ack.ReplyTo != input.ReplyTo && ack.Status is "delivered" or "pending" or "queued")
             { return Out(LiteKind.Unconfirmed, BadAck); }
@@ -375,7 +378,7 @@ public sealed class AgentLiteSender(
                 "queued" => Out(LiteKind.Queued, ack.Code),
                 "unconfirmed" => Out(LiteKind.Unconfirmed, ack.Code),
                 // The receiver's refusal is not proof nothing was typed (a fault or MayHaveBeenSent refusal), so NothingSent stays false.
-                "refused" => new(LiteKind.Refused, ack.Code ?? "refused", request),
+                "refused" => Refusal(ack.Code ?? "refused"),
                 _ => Out(LiteKind.Unconfirmed, BadAck),
             }) with { Attention = AgentBridge.Protocol.LaneDeliveryStop.IsText(ack.Attention) ? ack.Attention : null, ReplyTo = ack.ReplyTo,
                 Doorbell = LiteDoorbell.IsCode(ack.Doorbell) && ack.Status is "delivered" or "pending" or "queued" or "unconfirmed" ? ack.Doorbell : null };
@@ -459,7 +462,7 @@ public sealed class AgentLiteSender(
     public static AgentLiteSender ForHost(string profileFolder, ILiteMode mode, ILiteLink link, AgentCredentials? credentials, byte[] staticPublic, LiteSenderOutbox? outbox = null,
         Func<AttachmentStore?>? files = null, ILiteBlobs? blobs = null) =>
         new(mode, OperatingSystem.IsWindows() ? new CustodialLiteLink(link, outbox ?? new LiteSenderOutbox(profileFolder)) : link,
-            c => credentials?.IsLive(c) == true, HostSigner(profileFolder, mode), staticPublic) { Files = files, Blobs = blobs, Requests = link as IFleetLaunchLink };
+            c => credentials?.IsLive(c) == true, HostSigner(profileFolder, mode), staticPublic) { Files = files, Blobs = blobs, Requests = link as IFleetLaunchLink, Probes = link };
 
     // The agent signing key is made on first use while the mode is on (no pin or setup step), then held.
     // A damaged key file is refused, never replaced.

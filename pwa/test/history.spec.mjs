@@ -237,6 +237,83 @@ test('a drawn history prompt names its sender machine once that name is known, k
   expect(drawn.name).toBe('From: s-9 on BUILD-HOST-B, Hide prompt');
 });
 
+// #4581: a turn's replies after a notice the agent woke to (no prompt of its own) stay apart in the live exchange, each
+// earlier one ended by its time and a rule under it, where they used to run together.
+test('replies in the latest turn are kept apart by a rule with the time each was sent', async ({ page }) => {
+  await page.goto('?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const id = 'apart-replies';
+  const replies = ['The watcher is running again.', 'Here is where things stand.'];
+  await page.evaluate(({ id, replies }) => {
+    const d = window.agentBridgeDemo;
+    const parts = replies.map((text, i) => ({ id: `r${i}`, kind: 'response', text, at: `2026-12-05T20:0${i * 5}:00Z` }));
+    d.host.historyTurns.set(id, [{ id: 't1', kind: 'person', at: '2026-12-05T19:59:00Z', prompt: { from: 'person', text: 'Watch it.' }, parts }]);
+    d.upsert({ id, agent: 'copilot', title: 'Apart replies', status: 'idle', updatedAt: parts[1].at,
+      activity: { turn: 't1', kind: 'person', responseTurn: 't1', responseId: 'r1', userMessage: 'Watch it.', response: replies[1], turnCount: 1 } });
+  }, { id, replies });
+  const v = await open(page, id);
+  const breaks = v.locator('.response .reply-break');
+  await expect(breaks).toHaveCount(1);
+  await expect(breaks.locator('.msg-time time')).toHaveAttribute('datetime', '2026-12-05T20:00:00Z');
+  const order = await v.locator('.response').evaluate((r) => [...r.children].map((n) => (n.classList.contains('reply-break') ? '|' : n.textContent)));
+  expect(order).toEqual([replies[0], '|', replies[1]]);
+  expect(await breaks.evaluate((n) => getComputedStyle(n).borderBottomStyle)).toBe('solid');
+});
+
+// #4581 review: a streaming reply redraws the live replies, and an earlier reply's time the person
+// has focused (its exact time showing) stays that same button, still focused, with its popover open.
+test('a focused earlier reply time keeps its focus and popover while a later reply streams', async ({ page }) => {
+  await page.goto('?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const id = 'streaming-replies';
+  const stored = ['The watcher is running again.', 'Here is where things stand.'];
+  await page.evaluate(({ id, stored }) => {
+    const d = window.agentBridgeDemo;
+    const parts = stored.map((text, i) => ({ id: `r${i}`, kind: 'response', text, at: `2026-12-05T20:0${i * 5}:00Z` }));
+    d.host.historyTurns.set(id, [{ id: 't1', kind: 'person', at: '2026-12-05T19:59:00Z', prompt: { from: 'person', text: 'Watch it.' }, parts }]);
+    d.upsert({ id, agent: 'copilot', title: 'Streaming replies', status: 'running', updatedAt: parts[1].at,
+      activity: { turn: 't1', kind: 'person', responseTurn: 't1', responseId: 'r1', userMessage: 'Watch it.', response: stored[1], turnCount: 1 } });
+  }, { id, stored });
+  const v = await open(page, id);
+  const first = v.locator('.response .reply-break').first().locator('.msg-time');
+  await expect(v.locator('.response .reply-break')).toHaveCount(1);
+  // Focused, not clicked: WebKit, like Safari, does not focus a button on a click.
+  await first.focus();
+  await expect(first).toBeFocused();
+  await expect(page.locator('.msg-time-pop')).toBeVisible();
+  await first.evaluate((b) => { window.heldTime = b; });
+  for (const response of ['Still', 'Still streaming', 'Still streaming, nearly done.']) {
+    await page.evaluate(({ id, response }) => window.agentBridgeDemo.upsert({ id, agent: 'copilot', title: 'Streaming replies', status: 'running',
+      updatedAt: '2026-12-05T20:06:00Z', activity: { turn: 't1', kind: 'person', responseTurn: 't1', responseId: 'r2', userMessage: 'Watch it.', response, turnCount: 1 } }), { id, response });
+    await page.waitForTimeout(250);
+  }
+  await expect(v.locator('.response .reply-break')).toHaveCount(2);
+  await expect(v.locator('.response')).toContainText('Still streaming, nearly done.');
+  expect(await page.evaluate(() => window.heldTime.isConnected && document.activeElement === window.heldTime)).toBe(true);
+  await expect(page.locator('.msg-time-pop')).toBeVisible();
+});
+
+// #4581 review: replies past the 50 kept drop the oldest, so the rest move up. A rule follows the
+// reply whose time it shows, by id, not by place: the focused one keeps its node and its instant.
+test('a focused reply time stays with its reply when an older reply is dropped', async ({ page }) => {
+  await page.goto('?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const held = await page.evaluate(async () => {
+    const { drawReplies } = await import('/js/ui/history-view.js');
+    const div = document.createElement('div');
+    document.body.append(div);
+    const at = (i) => `2026-12-05T20:0${i}:00Z`;
+    const reply = (i) => ({ id: `r${i}`, text: `Reply ${i}`, at: at(i) });
+    drawReplies(div, [reply(0), reply(1), reply(2)]);
+    const time = (iso) => [...div.querySelectorAll('.reply-break .msg-time')].find((b) => b.dataset.at === iso);
+    const before = time(at(1));
+    drawReplies(div, [reply(1), reply(2)]);
+    const after = time(at(1));
+    return { same: before === after, connected: before.isConnected, at: before.dataset.at, rules: div.querySelectorAll('.reply-break').length };
+  });
+  expect(held).toEqual({ same: true, connected: true, at: '2026-12-05T20:01:00Z', rules: 1 });
+});
+
 // #8869: the latest turn holds a question, so the history draws its streaming reply. Each update
 // is drawn through the card's pacing (#2736), and a draw still waiting is dropped with the view.
 test('the latest question turn\'s streaming reply is paced, and dropped with the view', async ({ page }) => {
