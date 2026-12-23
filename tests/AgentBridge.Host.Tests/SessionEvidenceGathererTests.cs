@@ -364,4 +364,44 @@ public sealed class SessionEvidenceGathererTests
         }
         Assert.All(listed, id => Assert.Equal(SessionHealthEvidence.Unknown, gatherer.Current.Sessions[id].Evidence));
     }
+
+    [Fact]
+    public async Task Contradictory_and_missing_reads_keep_the_reducers_guards_and_only_the_age_restarts()
+    {
+        var id = listed[0];
+        listed.RemoveRange(1, 2);
+        SessionHealthObservation? next = null;
+        special = (_, _) => Task.FromResult(next);
+        var gatherer = Gatherer();
+        SessionHealthObservation Fact(long revision, bool ended) =>
+            new(id, Source, revision, revision, clock.GetUtcNow(), clock.GetUtcNow().AddMinutes(1))
+            { Complete = true, ExitedAndQuiescent = ended, Working = !ended };
+        async Task<SessionHealthState> Tick(SessionHealthObservation? fact)
+        {
+            next = fact;
+            clock.Advance(TimeSpan.FromSeconds(30));
+            return (await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait)).Sessions[id];
+        }
+
+        var ended = await Tick(Fact(1, ended: true));
+        Assert.Equal(SessionHealthKind.Ended, ended.Kind);
+        // Ended is terminal: consecutive contradictory reads never revive the session.
+        foreach (var revision in new long[] { 2, 3 })
+        {
+            var contradicted = await Tick(Fact(revision, ended: false));
+            Assert.Equal((SessionHealthKind.Ended, SessionHealthEvidence.Unknown, 1L, ended.LastVerifiedAt),
+                (contradicted.Kind, contradicted.Evidence, contradicted.Revision, contradicted.LastVerifiedAt));
+        }
+
+        var missing = await Tick(null);
+        missing = await Tick(null);
+        Assert.Equal((SessionHealthKind.Ended, ended.LastVerifiedAt), (missing.Kind, missing.LastVerifiedAt));
+        Assert.Null(missing.Age);
+
+        // A stale revision is still refused after a gap.
+        Assert.Equal(1L, (await Tick(Fact(0, ended: true))).Revision);
+        var recovered = await Tick(Fact(4, ended: true));
+        Assert.Equal((SessionHealthEvidence.Current, TimeSpan.Zero), (recovered.Evidence, recovered.Age));
+        Assert.Equal(clock.GetUtcNow(), recovered.EnteredAt);
+    }
 }
