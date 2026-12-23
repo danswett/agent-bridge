@@ -151,3 +151,14 @@ private func keyring(_ records: MemoryRecords, _ device: NoiseKeyPair, _ store: 
     await records.refuseManifestPuts(nil)
     #expect(try await keyring(records, NoiseKeyPair()).pull() == .waiting)
 }
+
+/// A commitment matches only as exactly 32 equal bytes: a short or long one never does, even as a prefix (#8259 review).
+@Test func aCommitmentMatchesOnlyAsExactly32EqualBytes() {
+    let commitment = Data((0 ..< 32).map { UInt8($0) })
+    #expect(AccountKey.sameCommitment(commitment, Data(commitment)))
+    #expect(!AccountKey.sameCommitment(commitment, Data(commitment.prefix(31))))
+    #expect(!AccountKey.sameCommitment(commitment + Data([0]), commitment + Data([0])))
+    #expect(!AccountKey.sameCommitment(Data(), Data()))
+    var other = commitment; other[31] ^= 1
+    #expect(!AccountKey.sameCommitment(commitment, other))
+}
