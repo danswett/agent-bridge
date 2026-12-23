@@ -2,9 +2,10 @@
 // takes, keyed by the Phase 1 keyring (account-key.md §6). Trust is the relay's same-account
 // person admission; Phase 2 adds roster admission in the keyring, not here. Nothing here talks to
 // a socket or storage directly: records and the floor store are passed in.
-import { P1 } from './account-keyring.js';
+import { Keyring, P1 } from './account-keyring.js';
 import { deriveRecordKey } from './account-key.js';
 import { chainFields, open, seal } from './record-seal.js';
+import { createOrderSync } from './order-sync.js';
 import { hex } from './roster/codec.js';
 
 const RECORD = Object.freeze({ kind: 'order', id: 'p1' });
@@ -45,12 +46,29 @@ function exclusive(floors, account, fn, { lockless = false } = {}) {
   chains.set(floors, done.catch(() => {}));
   return done;
 }
-// Each stop bumps its account's generation and marks the floor store (stop); work begun under an
-// older one does not persist, and sealers check both.
+// Each stop bumps its account's generation, whatever handles it was given; work begun under an
+// older one does not persist. Kept-key operations a start began are tracked, so a stop drains them.
+// Other tabs share only the stores, so a stop also marks the floor store (stop) and sealers check it.
 const stops = new Map();
 const generation = (account) => stops.get(account) ?? 0;
 const refuseStopped = () => { throw Object.assign(new Error('stopped'), { code: 'stopped' }); };
+const inFlight = new Map();
+const stopping = new Map();
+function tracked(account, op) {
+  const all = inFlight.get(account) ?? new Set();
+  const settled = Promise.resolve(op).catch(() => {});
+  inFlight.set(account, all.add(settled));
+  settled.then(() => all.delete(settled));
+}
 const marked = async (floors) => (await floors.get())?.stop ?? 0;
+function fenced(target, names, account, began, track = false) {
+  return Object.fromEntries(names.map((name) => [name, (...args) => {
+    if (generation(account) !== began) { refuseStopped(); }
+    const op = target[name](...args);
+    if (track) { tracked(account, op); }
+    return op;
+  }]));
+}
 
 const highest = (a, b) => (b !== undefined && BigInt(b) > BigInt(a ?? '0') ? b : a);
 
@@ -117,4 +135,70 @@ export async function orderSealer({ key, account, deviceId, floors, now = Date.n
       return new TextDecoder('utf-8', { fatal: true }).decode(r.plaintextBytes);
     },
   });
+}
+
+// One person's roaming order: { state, reason, sync }. state is 'ready' with sync the
+// order-sync.js engine, 'waiting' for a device no holder has wrapped to yet, or 'unavailable'.
+export async function startOrderRoam({ records, identity, account, kept, floors, order, clock }) {
+  // A start called while a stop is still forgetting the key waits for it, so the stop never
+  // deletes, or the start keep, what the other one meant.
+  for (let p; (p = stopping.get(account));) { await p; }
+  // A stop that overtook this start wins: its relay and kept-key steps are refused from then on,
+  // so it neither comes up nor keeps anything, and it never deletes what a later start kept.
+  const began = generation(account);
+  let mark;
+  const overtaken = async () => generation(account) !== began || await marked(floors) !== mark;
+  const raw = fenced(records, ['get', 'put'], account, began);
+  // The keyring's relay writes run under the floor lock while the stored stop mark is this start's,
+  // so another window's stop refuses them.
+  const relay = {
+    get: raw.get,
+    put: (kind, id, version, body) => exclusive(floors, account, async () => { if (await marked(floors) !== mark) { refuseStopped(); } return raw.put(kind, id, version, body); }),
+  };
+  // A stop in another window shares only the stores: each kept-key write runs under the floor lock, which
+  // that stop forgets the key and marks the store under, and only while the stored stop mark is this start's.
+  const write = (name) => (...args) => exclusive(floors, account, async () => { if (await marked(floors) !== mark) { refuseStopped(); } return kept[name](...args); });
+  const store = fenced({ get: (...args) => kept.get(...args), put: write('put'), delete: write('delete') }, ['get', 'put', 'delete'], account, began, true);
+  const stopped = { state: 'unavailable', reason: 'stopped', sync: null };
+  let got;
+  try {
+    mark = await exclusive(floors, account, () => marked(floors));
+    got = await new Keyring({ records: relay, identity, account, store }).pull();
+  } catch { return await overtaken().catch(() => true) ? stopped : { state: 'unavailable', reason: 'keyring', sync: null }; }
+  if (await overtaken()) { return stopped; }
+  if (got.state !== 'ready') { return { state: got.state, reason: got.reason ?? null, sync: null }; }
+  const sealer = await orderSealer({ key: got.key, account, deviceId: identity.deviceId, floors, fence: began, mark });
+  // The generation is read again once the mark read returns: a stop in this window may have finished during it.
+  if (await overtaken() || generation(account) !== began) { return stopped; }
+  // The record is published under the floor lock after one more look at the stored stop mark, so
+  // a stop in any window either lands first and refuses it or waits until the put has finished.
+  const publish = {
+    get: raw.get,
+    put: (...args) => exclusive(floors, account, async () => { if (await overtaken()) { refuseStopped(); } return raw.put(...args); }),
+  };
+  return { state: 'ready', reason: null, sync: createOrderSync({ transport: orderTransport(publish), sealer, order, clock }) };
+}
+
+// Turning roaming off forgets this device's key and floors but its counter reservation, so off and
+// on never reuses a counter; the record stays for other devices. It also bumps the stored stop mark,
+// which fences sealers other windows started.
+// It fences any start, engine or sealer of the account begun before it, through any handle. The
+// key goes after the kept-key writes those began, and floors clear under the floor-update lock.
+export function stopOrderRoam({ account, kept, floors }) {
+  stops.set(account, generation(account) + 1);
+  // Stops run in turn, so a start that waits for the latest waits for every earlier one.
+  const prior = stopping.get(account);
+  const run = (async () => {
+    await prior;
+    await Promise.all(inFlight.get(account) ?? []);
+    await exclusive(floors, account, async () => {
+      const s = await floors.get();
+      await kept.delete();
+      await floors.put({ ...(s?.next ? { next: s.next } : {}), stop: (s?.stop ?? 0) + 1 });
+    }, { lockless: true });
+  })();
+  const settled = run.catch(() => {});
+  stopping.set(account, settled);
+  settled.then(() => { if (stopping.get(account) === settled) { stopping.delete(account); } });
+  return run;
 }
