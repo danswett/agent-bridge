@@ -169,8 +169,10 @@ public sealed partial class FleetPublisherTests
         {
             var disconnected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var run = publication.RunAsync(Put, disconnected.Task, relaySupportsAwaitingAnswer: supports);
+            // #8326: the bound only catches a hang. Every wait in RunAsync is cancelled on disconnect, but its continuations need the thread
+            // pool, which a loaded Windows runner held past 5 s; the states asserted below are what the test proves.
             try { Assert.False(run.IsCompleted); }
-            finally { disconnected.SetResult(); await run.WaitAsync(TimeSpan.FromSeconds(5)); }
+            finally { disconnected.SetResult(); await run.WaitAsync(TimeSpan.FromSeconds(30)); }
         }
         await Connect(true);
         Assert.Equal("awaitingAnswer", Assert.Single(Published(sent[^1])).GetProperty("state").GetString());

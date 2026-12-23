@@ -36,6 +36,18 @@ public sealed class UiCallbacksSourceTests
         Assert.True(all.Count(l => l.Text.Contains("TryEnqueueGuarded(", StringComparison.Ordinal)) > 40);
     }
 
+    // #8992 (one VM, Dec 19 and again Dec 20): the update tick's XAML DispatcherTimer stopped firing after a layout cycle the app survived,
+    // and with it every check until a restart. The tick is the updater's own clock (AutoUpdater.StartClock), never a XAML timer.
+    [Fact]
+    public void The_update_tick_is_never_a_XAML_DispatcherTimer()
+    {
+        var app = AppLines().Where(l => l.File == "App.xaml.cs").ToList();
+        Assert.DoesNotContain(app, l => Regex.IsMatch(l.Text, @"autoUpdater\.TickAsync\(\)") && l.Text.Contains(".Tick +=", StringComparison.Ordinal));
+        Assert.DoesNotContain(app, l => l.Text.Contains("updateTimer", StringComparison.Ordinal));
+        Assert.Contains(app, l => l.Text.Contains("autoUpdater.StartClock();", StringComparison.Ordinal));
+        Assert.Contains(app, l => l.Text.Contains("autoUpdater?.StopClock();", StringComparison.Ordinal));
+    }
+
     // #7605 (7 crash reports, 0x88000FA8 from SettingsView.AnnounceOffers): Settings' announcements wait for their list's own layout pass and
     // never force one. An UpdateLayout queued in a callback that landed inside a layout pass raised a layout cycle, and a few in a row end the app.
     [Theory]

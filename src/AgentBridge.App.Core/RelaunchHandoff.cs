@@ -136,9 +136,11 @@ public sealed class ProfileLock : IDisposable
 
     // Null when another start holds the lock (it is asked to show its window unless quiet). Beside a stood-down start
     // (recovery) it is taken anyway: the app holding the lock is one that will not show.
-    public static ProfileLock? TryClaim(string name, bool quiet, bool recovery = false)
+    // Started by slots off (handover names the profile): the app it replaces is told, and the lock is waited for as it closes.
+    public static ProfileLock? TryClaim(string name, bool quiet, bool recovery = false, string? handover = null)
     {
         var mutex = new Mutex(true, $@"Local\{name}", out var mine);
+        if (!mine && handover is not null) { AppHandover.Confirm(handover); mine = AppHandover.Claim(mutex, AppHandover.Wait); }
         var show = new EventWaitHandle(false, EventResetMode.AutoReset, $@"Local\{name}.show");
         if (mine || recovery) { return new ProfileLock(mutex, show, mine); }
         if (!quiet) { show.Set(); }

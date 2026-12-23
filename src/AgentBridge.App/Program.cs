@@ -98,6 +98,18 @@ public static class Program
             new App(options, single, installed);
         });
         ToastActivator.Stop();
+        // Slots off, an app that did not confirm the handover, one from before #8955 (#8945 d): the lock let go first, then it starts.
+        if (App.RestartWith is { } restart)
+        {
+            single.Dispose();
+            try
+            {
+                var start = new System.Diagnostics.ProcessStartInfo(restart) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(restart)! };
+                foreach (var a in SettingsViewModel.SlotsOffRestartArguments(options.Profile, options.Background)) { start.ArgumentList.Add(a); }
+                System.Diagnostics.Process.Start(start)?.Dispose();
+            }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException or InvalidOperationException) { AppLog.Write($"slots off: {restart} did not start: {e.Message}"); }
+        }
         // Said in the self-test's log: on CI, a run whose result showed no failure once ended with
         // exit code 1, and this tells the app's own code from what happened after it.
         if (options.SelfTest is not null) { AppLog.Write($"self-test: the app ends with exit code {App.ExitCode}"); }
@@ -153,7 +165,7 @@ sealed class SingleInstance : IDisposable
     {
         // The self-test runs beside anything, and claims nothing.
         var name = options.SelfTest is not null ? $"AgentBridgeApp.selftest.{Environment.ProcessId}" : options.Demo ? "AgentBridgeApp.demo" : $"AgentBridgeApp.{options.Profile}";
-        var held = ProfileLock.TryClaim(name, quiet: options.Background || options.ToastActivated);
+        var held = ProfileLock.TryClaim(name, quiet: options.Background || options.ToastActivated, handover: options.Handover && options.SelfTest is null ? options.Profile : null);
         return held is null ? null : new SingleInstance(name, held);
     }
 

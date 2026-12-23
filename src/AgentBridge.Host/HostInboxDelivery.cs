@@ -46,6 +46,7 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     readonly Dictionary<(string Session, Guid Request), Staged> staged = []; // under `staging`
     readonly SemaphoreSlim staging = new(1, 1);
     readonly ConcurrentDictionary<Guid, (string Prompt, string Peer, string Account, DateTimeOffset At, DateTimeOffset? Committed)> held = new();
+    readonly object holding = new(); // Hold's room check and add (#8568)
     readonly Dictionary<Guid, Task> retries = [];
     readonly CancellationTokenSource stopping = new();
 
@@ -149,7 +150,9 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         if (request.Clear is not null || !Guid.TryParseExact(request.Request, "D", out var key)) { return await replies.ReplyAsync(request, peer, ct); }
         if (Attachments is not { } files) { return new(AnswerOutcome.Refused, "this host does not take attachments; send the reply without them"); }
         var from = peer ?? "";
-        var ids = string.Join(",", request.Attachments!.Select(a => a.Id.ToLowerInvariant()));
+        // A signed send's file facts are part of what it is: different facts under the same ids claim afresh, so the store checks them.
+        var ids = string.Join("\n", request.Attachments!.Select(a => a.Signed is { } s
+            ? $"{a.Id.ToLowerInvariant()}\0{s.Size}\0{s.Sha256}\0{s.Name}" : a.Id.ToLowerInvariant()));
         await staging.WaitAsync(ct);
         try
         {
@@ -242,7 +245,8 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     const string AgentPeer = "agent:";
 
     // Before the keeper is spawned, for a non-empty prompt. A request already held keeps its first prompt. False: nothing is held for this
-    // launch, and the launcher refuses it (#7803) instead of starting a session whose instructions can never arrive.
+    // launch, and the launcher refuses it (#7803) instead of starting a session whose instructions can never arrive: no account, too many
+    // held, or no room in the store for the new session's first append (#8568).
     public bool Hold(Guid launch, string prompt, string peer)
     {
         var now = clock();
@@ -250,8 +254,22 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         if (held.ContainsKey(launch)) { return true; } // a repeat is not refused for a prompt that is held
         if (account() is not { Length: > 0 } owner) { log($"inbox: launch {launch:D}'s first prompt was not held: no account is signed in"); return false; }
         if (held.Count >= MaxHeld) { log($"inbox: launch {launch:D}'s first prompt was not held: {MaxHeld} launches are waiting for their keepers"); return false; }
-        held.TryAdd(launch, (prompt, peer, owner, now, null));
-        return true;
+        // #8568: a store with no room for a new session's first append would refuse the keeper's append for good, so the launch is refused
+        // now (NotHeld) rather than answered Started. The room is checked for this prompt plus every prompt already held for the account and not
+        // yet appended, and the hold is added under the same lock, so two launches cannot both be held on room for one. A store that cannot be
+        // read here is left to the append, as before.
+        lock (holding)
+        {
+            if (held.ContainsKey(launch)) { return true; }
+            var prompts = held.Values.Where(h => h.Account == owner).Select(h => (long)System.Text.Encoding.UTF8.GetByteCount(h.Prompt))
+                .Append(System.Text.Encoding.UTF8.GetByteCount(prompt)).ToArray();
+            string? full = null;
+            try { full = inbox.OrCreate()?.Headroom(prompts); }
+            catch (Exception e) when (e is not OutOfMemoryException) { }
+            if (full is not null) { log($"inbox: launch {launch:D}'s first prompt was not held: {full}"); return false; }
+            held.TryAdd(launch, (prompt, peer, owner, now, null));
+            return true;
+        }
     }
 
     // After keeper.session commits the session, on each ack (a retry's too). Null when nothing is held for the launch. Busy is retried a few
