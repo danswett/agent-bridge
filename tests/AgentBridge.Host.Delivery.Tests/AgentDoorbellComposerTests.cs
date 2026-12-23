@@ -315,7 +315,7 @@ public sealed class AgentDoorbellComposerTests
         screen.Input = Ring + " and more"; Assert.False(composer.ClearOwn(S, Ring, () => true, mine));
         screen.Input = start;
         Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true)); // the Enter recovery owns nothing here
-        Assert.False(composer.ClearOwn(S, Ring, () => true, (7, mine.Item2 + 1))); // another incarnation's ring
+        Assert.False(composer.ClearOwn(S, Ring, () => true, (7, mine.Item2 + TimeSpan.FromSeconds(2).Ticks))); // another incarnation's ring
         Assert.False(composer.ClearOwn(S, Ring, () => false, mine)); // the fence
         set(SessionStatus.Working); Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); set(SessionStatus.Idle);
         screen.Below = agent == AgentKind.Claude ? "  Enter to confirm \u00B7 Esc to cancel" : "  Press enter to confirm or esc to cancel";
@@ -326,6 +326,22 @@ public sealed class AgentDoorbellComposerTests
         screen.Input = start; move!();
         Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); // the process restarted since the ring
         Assert.Equal(start, screen.Input);
+    }
+
+    // #8939: a ring's incarnation is journaled; a restarted host re-estimates the same process's start up to about a second off. Within
+    // SessionProcess.StartSlack it is still this incarnation's ring and is cleared; past it the ring is another process's and is refused.
+    [Theory]
+    [InlineData(AgentKind.Claude, 400, true)]
+    [InlineData(AgentKind.Codex, -400, true)]
+    [InlineData(AgentKind.Claude, 1500, false)]
+    public void A_ring_journaled_before_a_restart_that_re_estimates_the_start_is_cleared_only_within_the_slack(AgentKind agent, int offsetMs, bool same)
+    {
+        var (composer, screen, _) = Open(agent);
+        screen.Cursor = true;
+        var start = Ring[..20]; screen.Input = start;
+        var ring = (7, new DateTimeOffset(2026, 12, 13, 9, 0, 0, TimeSpan.Zero).AddMilliseconds(offsetMs).UtcTicks);
+        Assert.Equal(same, composer.ClearOwn(S, Ring, () => true, ring));
+        Assert.Equal(same ? "" : start, screen.Input);
     }
 
     // #8354 review: a space typed after the ring's start is not the ring's (the trim hides it; the cursor past it shows it), a cursor
