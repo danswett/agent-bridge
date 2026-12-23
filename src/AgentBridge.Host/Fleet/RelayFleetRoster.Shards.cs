@@ -86,10 +86,11 @@ public sealed partial class RelayFleetRoster
     static readonly HashSet<string> SessionMembers = [.. RosterFieldCatalog.Fields.Select(f => f.Name)];
 
     // The catalog's checks, except that metadata takes every group the host validates, as ReadSession does: the catalog's
-    // metadata check is relay ingress, which admits only advertised groups (#4969 R2).
+    // metadata check is relay ingress, which admits only advertised groups (#4969 R2). Shard rows are the relay's own bytes, not
+    // re-encoded, so the budget is on those bytes.
     static readonly Func<JsonElement, bool> IngressMetadata = RosterFieldCatalog.Fields.Single(f => f.Name == "metadata").Valid;
     static readonly IReadOnlyList<Func<JsonElement, bool>> RowChecks = [.. RosterFieldCatalog.Checks.Where(c => c != IngressMetadata),
-        row => !row.TryGetProperty("metadata", out var m) || SessionMetadata(m, row) is var _];
+        row => !row.TryGetProperty("metadata", out var m) || RosterRoleMetadata.Read(m, row.TryGetProperty("name", out _), RosterRoleMetadata.Groups) is var _];
 
     static bool SessionRow(JsonElement row)
     {
