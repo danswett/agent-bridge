@@ -1248,6 +1248,22 @@ public sealed partial class FleetStopTests : IDisposable
         var receipt = await EndByRecord(Provenance((_, _) => false));
         Assert.Equal(("ended", null, 0), (receipt.Outcome, receipt.Reason, injector.Calls));
     }
+    // #6783: a finished session whose row still carries a stale error, or whose attention the end does not recognise,
+    // is ended by the record and never refused on that state; a working one stays under the recovery rule above.
+    [Theory]
+    [InlineData(SessionStatus.Idle, AttentionKind.Error)]
+    [InlineData(SessionStatus.Idle, AttentionKind.SignInNeeded)]
+    [InlineData(SessionStatus.Errored, null)]
+    [InlineData(SessionStatus.Errored, AttentionKind.Error)]
+    public async Task A_finished_session_with_stale_or_unknown_attention_is_ended_not_refused_on_its_state(SessionStatus status, AttentionKind? kind)
+    {
+        source.Sessions[0] = source.Sessions[0] with
+        { Status = status, Attention = kind is { } k ? new Attention { Kind = k, Since = started, Agent = AgentKind.Copilot } : null };
+        control.ExitOnTyping = false;
+        var receipt = await EndByRecord(Provenance((_, _) => false));
+        Assert.Equal(("ended", null), (receipt.Outcome, receipt.Reason));
+        Assert.True(control.Opens > 0);
+    }
     // Self-review (Dec 15): the rule is rechecked at every fence. A session that turns working once authorized is refused (only an
     // explicit force ends it), and one that stops being idle just before /exit is ended without a key typed.
     [Fact]
