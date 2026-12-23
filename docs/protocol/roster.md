@@ -539,7 +539,9 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   least one group; only `usage` takes a `partial` one. `displayRole` needs a person or
   launcher claim and a known value `{role,roleId?}` (including `manual`, with a canonical
   lowercase v4 UUID when present); `name` needs a person, launcher or host-observed claim,
-  a known `{source}` of `person`/`launcher`/`import`, and the row's top-level `name`;
+  a known `{source}` of `person`/`launcher`/`import`, and the row's top-level `name`, or a person's
+  clear: a person claim with `{source:"person",cleared:true}` on a row with no top-level `name`
+  (`cleared` is only ever `true`);
   `lifecycle` needs a launcher claim and a known
   `{class,policyRef,protected,keepAlive,endWhenIdle}`; `launch` needs a launcher claim or
   host observation and lowercase UUIDs, with each session/activation pair whole and no launcher

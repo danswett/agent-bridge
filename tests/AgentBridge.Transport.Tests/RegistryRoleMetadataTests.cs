@@ -235,6 +235,35 @@ public sealed class RegistryRoleMetadataTests
         Assert.Equal("bad-record", Direct($$"""{"o":[[1,"{{At}}","host-observed","untrusted","known"]],"displayRole":[0,{"role":"lead"}]}"""));
     }
 
+    // R3b (#4971): a person's clear is a versioned tombstone, so a reconnect cannot bring the old name back. It is a person's
+    // own claim, and it describes a row that carries no name.
+    public const string Cleared = $$"""{"o":[[4,"{{At}}","person-claim","untrusted","known"]],"name":[0,{"source":"person","cleared":true}]}""";
+
+    [Fact]
+    public void A_cleared_name_is_a_persons_tombstone_on_a_row_with_no_name()
+    {
+        using var doc = JsonDocument.Parse(Cleared);
+        Assert.Equal(Cleared, RosterRoleMetadata.Read(doc.RootElement, named: false, RosterRoleMetadata.Groups)?.GetRawText());
+        Assert.Null(RosterFields.Check(Record(Cleared), "machine", out _, out _, out _));
+        Assert.Equal("bad-record", RosterFields.Check(Record(Cleared, name: "builder-7"), "machine", out _, out _, out _));
+    }
+
+    [Theory]
+    [InlineData("\"cleared\":true", "\"cleared\":false")]
+    [InlineData("\"cleared\":true", "\"cleared\":1")]
+    [InlineData("\"cleared\":true", "\"cleared\":null")]
+    [InlineData("\"source\":\"person\"", "\"source\":\"launcher\"")]
+    [InlineData("\"source\":\"person\"", "\"source\":\"import\"")]
+    [InlineData("\"person-claim\"", "\"host-observed\"")]
+    [InlineData("\"person-claim\"", "\"launcher-claim\"")]
+    public void A_clear_that_is_not_a_persons_own_refuses_the_whole_record(string before, string after)
+    {
+        Assert.Null(Direct(Cleared, named: false));
+        var changed = Cleared.Replace(before, after);
+        Assert.NotEqual(Cleared, changed);
+        Assert.Equal("bad-record", Direct(changed, named: false));
+    }
+
     [Theory]
     [InlineData("reviewer")]
     [InlineData("builder")]
