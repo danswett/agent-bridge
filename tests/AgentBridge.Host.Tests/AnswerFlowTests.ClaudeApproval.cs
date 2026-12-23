@@ -1,0 +1,44 @@
+using System.Text.Json;
+using AgentBridge.Host;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using Xunit;
+
+// #1003 C1: sessions.answer for a Claude permission prompt the host holds, end to end through the relay. The broker settles it, never the answer
+// service: a person's device through the relay may; this machine's pipe may not, and the prompt keeps waiting.
+public abstract partial class AnswerFlowTests
+{
+    public sealed partial class Early : AnswerFlowTests
+    {
+        [Fact]
+        public async Task A_held_Claude_approval_is_settled_by_a_persons_device_through_the_relay_and_never_from_the_pipe()
+        {
+            var approvals = new ClaudeApprovalQuestions(new ClaudeApprovalBroker());
+            var service = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), answers: Answerer()) { ReadOnly = () => probe.Reason, ClaudeApprovals = approvals };
+            host.Hub.Handler = service.HandleAsync;
+            var wait = approvals.Register(Id, "r-1", "Bash: git push", [])!;
+            var question = approvals.For(Id)!.Id;
+
+            var piped = await service.HandleAsync(new PipeChannel(), Ops.SessionAnswer, JsonSerializer.SerializeToElement(new { id = Id, question, request = Guid.NewGuid().ToString(), fields = new { decision = "approve" } }));
+            var refused = Assert.IsType<AnswerResult>(piped);
+            Assert.Equal((AnswerOutcome.Refused, AnswerService.AnswerRequiresPerson), (refused.Outcome, refused.Reason));
+            Assert.False(wait.IsCompleted);
+
+            var ch = await OpenAsync();
+            Assert.Equal("delivered", (await AnswerAsync(ch, new { decision = "approve" }, question: question)).Outcome);
+            Assert.Equal("allow", await wait.WaitAsync(Patience));
+            Assert.Empty(injector.Plans);
+        }
+
+        sealed class PipeChannel : IProtocolChannel
+        {
+            public string PeerId => "local-1234";
+            public string PeerName => "agent";
+            public string PeerKind => "local";
+            public bool IsOpen => true;
+            public Task Closed => Task.Delay(Timeout.Infinite);
+            public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
+        }
+    }
+}

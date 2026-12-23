@@ -297,7 +297,7 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
     }
 
     [Fact]
-    public void The_host_does_not_construct_the_op_so_the_feature_stays_off()
+    public void The_host_constructs_the_op_only_when_the_setting_is_on()
     {
         var dir = AppContext.BaseDirectory;
         while (dir is not null && !Directory.Exists(Path.Combine(dir, "src", "AgentBridge.Host"))) { dir = Path.GetDirectoryName(dir); }
@@ -306,8 +306,10 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
             .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}") && !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}"))
             .Where(f => File.ReadAllText(f).Contains("ClaudeApprovalWait", StringComparison.Ordinal))
             .Select(Path.GetFileName).Order(StringComparer.Ordinal).ToList();
-        Assert.Equal(["ClaudeApprovalWait.cs", "LocalApi.cs"], users);
+        Assert.Equal(["ClaudeApprovalWait.cs", "LocalApi.cs", "Program.cs"], users);
         Assert.DoesNotContain("new ClaudeApprovalWait", File.ReadAllText(Path.Combine(dir!, "src", "AgentBridge.Host", "LocalApi.cs")), StringComparison.Ordinal);
+        // #1003 C1: Program hands the op over only when ForHost (permissions.claudeApproval, Windows) gave the listing.
+        Assert.Contains("approvalWait: claudeApprovals is null ? null : new ClaudeApprovalWait(claudeApprovals)", File.ReadAllText(Path.Combine(dir!, "src", "AgentBridge.Host", "Program.cs")), StringComparison.Ordinal);
     }
 
     sealed class Callers : ICallerGuard

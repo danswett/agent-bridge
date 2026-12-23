@@ -638,6 +638,8 @@ public sealed class AnswerService : ISessionAnswerer
                 return Refused("approving Copilot permission prompts from another device is turned off on this machine (permissions.remoteApproval); answer at the machine");
             }
             if (question.AnswerAtMachine == true) { return Refused(Undrivable(session, question) ?? AtMachine(session.Agent, question)); }
+            // A Claude permission prompt is answered only through the host's broker (#1003), by a person's device; nothing here ever types into one.
+            if (session.Agent == AgentKind.Claude && question.Kind == QuestionKind.Approval) { return Refused(AnswerRequiresPerson); }
             if (session.Agent is not (AgentKind.Copilot or AgentKind.Claude or AgentKind.Codex))
             {
                 return Refused($"answering is not supported for {session.Agent.ToString().ToLowerInvariant()} yet; answer at the machine");

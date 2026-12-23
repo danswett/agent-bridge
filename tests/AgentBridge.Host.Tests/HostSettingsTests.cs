@@ -208,6 +208,22 @@ public sealed class HostSettingsTests : IDisposable
         Assert.Equal(on, With(text).Settings.PhoneSignIn);
     }
 
+    // #1003 C1: holding Claude's permission prompts for a person is off unless set exactly true, never on a read-only host, and Windows only.
+    [Theory]
+    [InlineData("{}", false)]
+    [InlineData("{\"permissions\":{\"claudeApproval\":false}}", false)]
+    [InlineData("{\"permissions\":{\"claudeApproval\":true}}", true)]
+    [InlineData("{\"permissions\":{\"claudeApproval\":\"true\"}}", false)]
+    [InlineData("{\"permissions\":{\"claudeApproval\":true},\"delivery\":{\"readOnly\":true}}", false)]
+    [InlineData("{", false)]
+    public void Holding_Claude_approvals_for_a_person_is_off_unless_the_machine_sets_it_true(string text, bool on)
+    {
+        Assert.False(HostSettings.Default.ClaudeApproval);
+        var settings = With(text).Settings;
+        Assert.Equal(on, ClaudeApprovalQuestions.ForHost(settings, windows: true) is not null);
+        Assert.Null(ClaudeApprovalQuestions.ForHost(settings, windows: false));
+    }
+
     [Fact]
     public void The_apps_switch_writes_sign_in_from_devices_beside_the_other_permissions()
     {

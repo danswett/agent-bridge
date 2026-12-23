@@ -11,7 +11,7 @@ namespace AgentBridge.Host;
 // prompt is never replaced by a second registration; there is no verdict after the deadline (checked here, not left to the timer); and a command that
 // would be shown cut (over PreviewMax) is never answerable. The text passed in is the exact text SHOWN, after any escaping: the broker does no escaping.
 // Resolve trusts its CALLER for the principal (the sessions.answer path must pass only the authenticated one) and uses the wall clock (TimeProvider) for the deadline.
-// Nothing constructs this yet: no pipe op, no hook, no registration, and the setting stays off.
+// Constructed only through ClaudeApprovalQuestions.ForHost, when permissions.claudeApproval is on (#1003 C1); the hook client is C2.
 internal sealed partial class ClaudeApprovalBroker
 {
     public const int PreviewMax = 300;

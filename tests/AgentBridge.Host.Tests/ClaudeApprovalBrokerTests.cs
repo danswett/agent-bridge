@@ -176,7 +176,7 @@ public sealed class ClaudeApprovalBrokerTests
     }
 
     [Fact]
-    public void Nothing_outside_the_broker_and_its_tests_refers_to_it_so_the_feature_is_off()
+    public void Only_the_op_and_the_listing_refer_to_the_broker_and_only_the_setting_constructs_it()
     {
         var dir = AppContext.BaseDirectory;
         while (dir is not null && !Directory.Exists(Path.Combine(dir, "src", "AgentBridge.Host"))) { dir = Path.GetDirectoryName(dir); }
@@ -185,8 +185,10 @@ public sealed class ClaudeApprovalBrokerTests
             .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}") && !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}"))
             .Where(f => File.ReadAllText(f).Contains("ClaudeApprovalBroker", StringComparison.Ordinal))
             .Select(Path.GetFileName).ToList();
-        // The op that waits on it (ClaudeApprovalWait, #1003 PR B) is the one more place, and nothing constructs either: the feature stays off.
-        Assert.Equal(["ClaudeApprovalBroker.cs", "ClaudeApprovalWait.cs"], users.Order(StringComparer.Ordinal).ToList());
+        // The op that waits on it (ClaudeApprovalWait, #1003 PR B) and the listing of what it holds (ClaudeApprovalQuestions, C1); the host makes one only through
+        // ForHost, which is null unless permissions.claudeApproval is on.
+        Assert.Equal(["ClaudeApprovalBroker.cs", "ClaudeApprovalQuestions.cs", "ClaudeApprovalWait.cs"], users.Order(StringComparer.Ordinal).ToList());
+        Assert.DoesNotContain("new ClaudeApprovalBroker", File.ReadAllText(Path.Combine(dir!, "src", "AgentBridge.Host", "ClaudeApprovalWait.cs")), StringComparison.Ordinal);
     }
 
     // A clock whose timers never fire by themselves: the deadline then rests on what Resolve itself checks.

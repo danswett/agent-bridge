@@ -641,6 +641,14 @@ async Task<int> ServeAsync(HostHandover handover)
     // Shown only while the session is inbox-owned: not once released, nor under another account's store.
     source.KeeperAttention = id => keeperAttentions.Get(id) is { } raised && Owned(id) ? raised : null;
     bool Owned(string id) { try { return hostInbox.Owns(id); } catch (Exception) { return false; } }
+    // #1003 C1: a Claude permission prompt held for a person's answer is listed as the session's approval while it waits. Only with permissions.claudeApproval on (Windows).
+    var claudeApprovals = ClaudeApprovalQuestions.ForHost(settings, OperatingSystem.IsWindows());
+    if (claudeApprovals is not null)
+    {
+        claudeApprovals.Changed = id => _ = source.HeldApprovalChangedAsync(id).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        source.HeldApproval = claudeApprovals.For;
+        Log("permissions.claudeApproval is on: Claude permission prompts wait for a person's answer through the relay");
+    }
     // Before the source starts, so a headless session listed at start already reads as its fleet name. Only a title: a store that
     // can't be read leaves it the agent's own, where typing fails closed (InboxInputOwnership).
     source.FleetTitle = fleetNames.HeadlessTitle(id => { try { return hostInbox.Owns(id); } catch (Exception) { return false; } });
@@ -1103,6 +1111,7 @@ async Task<int> ServeAsync(HostHandover handover)
         G5 = g5,
         TrustAnswers = trustAnswers,
         EscapedApprovals = escapedApprovals,
+        ClaudeApprovals = claudeApprovals,
         ReplyClear = replyClear,
         Updates = updates,
         Restore = () => restore.Notice,
@@ -1487,6 +1496,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))),
             keeperAttention: new KeeperAttentionOp(headless.Launch, keeperAttentions),
             keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel),
+            approvalWait: claudeApprovals is null ? null : new ClaudeApprovalWait(claudeApprovals),
             clearEnded: d => source.Held is not null ? throw new InvalidOperationException("refused: discovery is held, so which sessions ended is unknown; try again shortly")
                 : hostInbox.ClearEnded(d, s => source.Get(s) is not null, headless.Channels.Connected))), Log); }
     catch (EndpointInUseException e)

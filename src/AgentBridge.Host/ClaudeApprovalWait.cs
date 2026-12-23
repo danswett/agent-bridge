@@ -13,15 +13,18 @@ public sealed record ApprovalWaitReply(string Verdict, string? Reason = null);
 // #1003 PR B (docs/design/claude-approval-channel.md): the pipe op approval.wait. The hook sends the raw PermissionRequest event ({ "event": "<JSON text>" }, at most
 // 16384 characters); the HOST reads the session, tool and input from it, derives the request id (the hook's formula) and builds the text shown (after escaping, as the app shows
 // it), which the broker digests, so a person's answer is bound to what the host showed. The caller check is agent.hello's (a live session credential, classified an agent),
-// not a new process walk, and the event must name THAT session. Off: LocalApi is handed this only when the host is; nothing hands it today.
+// not a new process walk, and the event must name THAT session. Off: LocalApi is handed this only when permissions.claudeApproval is on (ClaudeApprovalQuestions.ForHost);
+// a prompt held is listed as an approval question while it waits (#1003 C1).
 public sealed class ClaudeApprovalWait
 {
     public const string Op = "approval.wait";
     public const int MaxEvent = 16 * 1024;
     const string Hook = "PermissionRequest";
-    readonly ClaudeApprovalBroker broker;
+    readonly ClaudeApprovalQuestions questions;
 
-    internal ClaudeApprovalWait(ClaudeApprovalBroker broker) => this.broker = broker;
+    internal ClaudeApprovalWait(ClaudeApprovalBroker broker) : this(new ClaudeApprovalQuestions(broker)) { }
+
+    internal ClaudeApprovalWait(ClaudeApprovalQuestions questions) => this.questions = questions;
 
     static ApprovalWaitReply None(string reason) => new("none", reason);
 
@@ -41,15 +44,15 @@ public sealed class ClaudeApprovalWait
         if (parts is not { } p) { return None("bad-event"); }
         var (session, tool, input, command) = p;
         if (!string.Equals(session, caller.Session, StringComparison.OrdinalIgnoreCase)) { return None("caller"); }
-        var shown = ShownText.Reveal($"{tool}: {command ?? input}".Replace("\r\n", "\n"), rightToLeft: true);
+        var (shown, marks) = ShownText.RevealMarked($"{tool}: {command ?? input}".Replace("\r\n", "\n"), rightToLeft: true);
         // Cut when shown, so it can never be answered: no wait for an answer that cannot come.
         if (shown.Length > ClaudeApprovalBroker.PreviewMax) { return None("truncated"); }
-        var verdict = broker.Register(caller.Session, RequestId(session, tool, input), shown);
+        var verdict = questions.Register(caller.Session, RequestId(session, tool, input), shown, marks);
         if (verdict is null) { return None("busy"); }
         // The hook going away ends its wait with no verdict, so nobody answers a prompt nobody is waiting for.
         if (await Task.WhenAny(verdict, channel.Closed) != verdict)
         {
-            broker.Withdraw(caller.Session);
+            questions.Withdraw(caller.Session);
             return None("timeout");
         }
         return await verdict is { } answer ? new ApprovalWaitReply(answer) : None("timeout");

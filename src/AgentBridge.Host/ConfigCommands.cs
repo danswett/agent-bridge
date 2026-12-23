@@ -27,7 +27,7 @@ public static class ConfigCommands
     // Settable keys, by dotted path. Anything else is refused, so a typo is never written.
     static readonly string[] Keys =
     [
-        "permissions.remoteApproval", "permissions.trustedPeers", "permissions.remoteManage", "permissions.escapedApproval", "permissions.escapedApprovalDevices", "permissions.phoneSignIn", "push.enabled", "delivery.readOnly",
+        "permissions.remoteApproval", "permissions.trustedPeers", "permissions.remoteManage", "permissions.escapedApproval", "permissions.escapedApprovalDevices", "permissions.phoneSignIn", "permissions.claudeApproval", "push.enabled", "delivery.readOnly",
         "sessions.restoreOnStart", "fleet.share", "load.enabled",
         "agents.fleetRoleLaunch", "agents.headless.copilot", "agents.headless.cancelStuckTurns", "agents.roster.shareMetadata",
         "launch.enabled", "launch.hiddenConsole", "launch.defaultWorkspace", "launch.defaultAgent", "launch.permissions",

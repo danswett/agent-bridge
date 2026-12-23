@@ -258,6 +258,8 @@ public sealed class SessionService
     // Approve on an approval the host escaped anything in, confirmed from a person's device through
     // the relay only (EscapedApprovals, #803).
     public EscapedApprovals? EscapedApprovals { get; init; }
+    // The Claude permission prompts the host holds (#1003 C1): null unless permissions.claudeApproval is on.
+    internal ClaudeApprovalQuestions? ClaudeApprovals { get; init; }
     // Clear and send (#804): offered in hello to a person's approved device while replies.clearAndSend is confirm. Nothing acts on a clear yet (3b).
     public ReplyClearConfirmations? ReplyClear { get; init; }
 
@@ -690,6 +692,13 @@ public sealed class SessionService
         var request = data.Deserialize<AnswerRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.answer needs an id, a question and a request");
         var (watch, progress) = Watch(request.Progress);
         if (answers is null) { return new AnswerResult(AnswerOutcome.Refused, "this host does not take answers; answer at the machine"); }
+        // A Claude permission prompt the host holds (#1003 C1) is settled by the broker, never typed: only a person's device through the relay may.
+        if (ClaudeApprovals?.Answer(ClaudeApprovalQuestions.PrincipalOf(channel), request,
+            channel is SecureChannel held && EscapedApprovals is { } escapes ? escapes.For(held.PeerId, request) : null) is { } claude)
+        {
+            if (claude.Outcome == AnswerOutcome.Delivered) { push?.Answered(channel.PeerId, request.Id, request.Question); }
+            return claude;
+        }
         Action<AnswerOutcome>? Prepare(Guid operation, Session session, Question question)
         {
             if (AnswerGate(session, question, operation, "person-client") is not { } gate) { return null; }
