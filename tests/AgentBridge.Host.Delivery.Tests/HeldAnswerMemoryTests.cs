@@ -147,6 +147,35 @@ public sealed class HeldAnswerMemoryTests : IDisposable
         }
     }
 
+    // #9517 review: the same answer resent under a new UUID while the first still waits (its audit write, the broker) joins that first one,
+    // is given its outcome, and the prompt is settled once.
+    [Fact]
+    public async Task The_same_held_answer_resent_under_a_new_UUID_while_the_first_is_in_flight_joins_it()
+    {
+        var (answers, injector, request, source) = await Start(Path.Combine(f.Root, "attempts.json"));
+        await using var _ = source as IAsyncDisposable;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new ManualResetEventSlim();
+        var settled = 0;
+        AnswerResult Settle(Guid key)
+        {
+            Interlocked.Increment(ref settled);
+            entered.TrySetResult();
+            release.Wait(TimeSpan.FromSeconds(10));
+            return new(AnswerOutcome.Delivered);
+        }
+
+        var first = answers.HeldAsync(request, "phone", Settle);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var resent = answers.HeldAsync(request with { Request = Guid.NewGuid().ToString("D") }, "phone", Settle);
+        release.Set();
+
+        Assert.Equal(AnswerOutcome.Delivered, (await first).Outcome);
+        Assert.Equal(AnswerOutcome.Delivered, (await resent).Outcome);
+        Assert.Equal(1, settled);
+        Assert.Equal(0, injector.Calls);
+    }
+
     [Theory]
     [InlineData("7")]
     [InlineData("0b7f3a529c1e4d2a8f615e4b3c2a1d90")]

@@ -48,7 +48,7 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
         f.Dispose();
     }
 
-    void Serve(long maxBytes = AgentAuditLog.MaxBytes)
+    void Serve(long maxBytes = AgentAuditLog.MaxBytes, bool person = true)
     {
         var audit = new AgentAuditLog(Profile, maxBytes: maxBytes);
         var service = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), answers: new AnswerService(source, f.Processes, new NoProbe(), new NoGuard(), typist, new AnswerOptions
@@ -59,7 +59,8 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
             ClaudeApprovals = broker,
             ReadOnlyNow = () => readOnly,
         };
-        host.Hub.Handler = (channel, op, data) => service.HandleAsync(channel, op, data, null, audit);
+        // As RemoteAuthorization says it for the relay channel: a person's device, or (person: false) another host on the account.
+        host.Hub.Handler = (channel, op, data) => service.HandleAsync(channel, op, data, null, audit, person: person);
     }
 
     List<AuditCommands.Row> Rows() => Directory.Exists(Profile) ? GateAuditProjection.Load(Profile).Rows : [];
@@ -131,6 +132,23 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
 
         Assert.Equal("refused", outcome);
         Assert.StartsWith("auditUnwritable", reason);
+        Assert.False(verdict.IsCompleted);
+        Assert.NotNull(broker.Held(Id));
+        Assert.Equal(0, typist.Calls);
+    }
+
+    // #9516 review: another host on the account reaches the host over the relay too, but is not a person, so it never settles a held prompt.
+    [Fact]
+    public async Task Another_host_through_the_relay_is_refused_and_the_prompt_still_held()
+    {
+        Serve(person: false);
+        var (verdict, question) = await HoldAsync();
+        var ch = await OpenAsync();
+
+        var (outcome, reason) = await AnswerAsync(ch, question, "approve", Guid.NewGuid().ToString());
+
+        Assert.Equal("refused", outcome);
+        Assert.StartsWith("a Claude permission prompt is answered only from a person's", reason);
         Assert.False(verdict.IsCompleted);
         Assert.NotNull(broker.Held(Id));
         Assert.Equal(0, typist.Calls);

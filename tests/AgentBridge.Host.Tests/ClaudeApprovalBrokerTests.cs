@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Parsing;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -275,6 +276,29 @@ public sealed class ClaudeApprovalBrokerTests
         Assert.Equal(AnswerOutcome.Refused, approve.Outcome);
         Assert.NotNull(broker.Held("s-1"));
         Assert.Equal(AnswerOutcome.Delivered, SessionService.HeldAnswer(broker, listed, question, Decide("s-1", listed.Item4.Id, "deny"), Person, null).Outcome);
+    }
+
+    // #9517 review: the confirmation is asked again once the intent is written, just before the verdict; one that lapsed in between refuses
+    // with a refused terminal, and the prompt stays held.
+    [Fact]
+    public void A_confirmation_that_lapses_during_the_audit_write_refuses_before_the_verdict()
+    {
+        var (shown, marks) = ShownText.RevealMarked("Bash: echo ‮ safe", rightToLeft: true);
+        var listed = Hold(shown, marks);
+        var question = Listing(listed.Item4);
+        var confirmed = new Lapsing();
+        AnswerOutcome? terminal = null;
+        var result = SessionService.HeldAnswer(broker, listed, question, Decide("s-1", listed.Item4.Id, "approve"), Person, confirmed, null, _ => o => terminal = o);
+        Assert.Equal((AnswerOutcome.Refused, "lapsed"), (result.Outcome, result.Reason));
+        Assert.Equal(2, confirmed.Calls);
+        Assert.Equal(AnswerOutcome.Refused, terminal);
+        Assert.NotNull(broker.Held("s-1"));
+    }
+
+    sealed class Lapsing : IEscapedConfirmation
+    {
+        public int Calls;
+        public string? Check(Question question) => ++Calls > 1 ? "lapsed" : null;
     }
 
     // G5 (#9077): read-only or agent-ha-bridge active refuses a held answer before any verdict and before the audit, and again just before Resolve.

@@ -236,14 +236,30 @@ public sealed class AnswerService : ISessionAnswerer
     {
         ArgumentNullException.ThrowIfNull(settle);
         if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Task.FromResult(Refused("request must be a UUID")); }
+        var prompt = (request.Id, request.Question);
         var by = new AttemptLedger.Owner(sender, request.Id, request.Question);
         Task<AnswerResult> AsAnother() => HeldAsync(request with { Request = Guid.NewGuid().ToString("D") }, sender, settle, watch);
-        // After a restart, as SameAnswerBefore does: the ledger's receipt or claim is its owner's alone, and an unowned one is nobody's.
-        if (!requests.Knows(key) && ledger.Known(key, out var kept) && kept != by) { return AsAnother(); }
-        // The same memory and owner a typed answer's request has, so one the prompt no longer lists goes to AnswerAsync and is given this outcome.
-        return requests.Once(key, watch, () => new DeliveryTimeline(options.Time, "answer", key, log), _ => Task.FromResult(Held()),
-            result => log($"held answer {key.ToString()[..8]} to {Short(request.Id)}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Reason is null ? "" : $" ({result.Reason})")}"),
-            owner: by, foreign: AsAnother);
+        // As AnswerOnceAsync (#9517 review): finding the prompt's first answer and registering this one as it are one step, so the same
+        // answer resent under a new UUID while the first still waits for its audit write joins that first one rather than being refused.
+        // The ledger's receipt or claim from before a restart stays its owner's alone (SameAnswerBefore). The verdict runs off the gate.
+        lock (firstGate)
+        {
+            var first = SameAnswerBefore(prompt, key, ledger.Keyed(AnswerDigest.Of(request)), sender, out var foreign);
+            if (foreign) { return AsAnother(); }
+            if (first is not null && !requests.Knows(first.Request)) { return ReadAgain(first, true); }
+            var flow = first?.Request ?? key;
+            var outcome = requests.Once(flow, watch, () => new DeliveryTimeline(options.Time, "answer", flow, log),
+                _ => Task.FromResult(first is null ? Held() : AsRetried(first.Last ?? Unconfirmed(DeliveryReasons.AnswerNotConfirmed), true)),
+                result =>
+                {
+                    log($"held answer {flow.ToString()[..8]} to {Short(request.Id)}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Reason is null ? "" : $" ({result.Reason})")}");
+                    Settled(prompt, flow, result);
+                },
+                owner: by, foreign: AsAnother);
+            // Refused to start: nothing ran, so nothing is the first.
+            if (first is null && !requests.Knows(key) && firstAnswers.TryGetValue(prompt, out var mine) && mine.Request == key && !mine.Restored) { firstAnswers.Remove(prompt); }
+            return outcome;
+        }
 
         // Claimed before the broker is given the verdict, as a typed answer is before its first key: one released is then never
         // reported refused for want of a write (the claim keeps it unconfirmed), and one the broker did not take leaves the prompt open.

@@ -387,7 +387,7 @@ public sealed class SessionService
                     return hello;
                 }
             case Ops.SessionAnswer:
-                return await AnswerAsync(channel, data, actionAudit, untracedAnswer);
+                return await AnswerAsync(channel, data, actionAudit, Person, untracedAnswer);
             case Ops.SessionReply:
                 return await ReplyAsync(channel, data, replyIntent);
             case Ops.AttachmentStart or Ops.AttachmentChunk or Ops.AttachmentDiscard when attachments is not null:
@@ -688,7 +688,7 @@ public sealed class SessionService
 
     // untraced: whether the local caller is one the host could not trace to a person (CallerKind.Other). Its answer goes under a sender
     // that says so (AnswerService.Untraced), which an approval to a headless session refuses; anything else it may answer as before.
-    async Task<AnswerResult> AnswerAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit, Func<bool>? untraced = null)
+    async Task<AnswerResult> AnswerAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit, Func<bool> person, Func<bool>? untraced = null)
     {
         // A request without an id, question or request UUID fails as a request; anything
         // that can be read gets an outcome.
@@ -715,7 +715,9 @@ public sealed class SessionService
         var confirmed = channel is SecureChannel secure && EscapedApprovals is { } escaped ? escaped.For(secure.PeerId, request) : null;
         if (ClaudeApprovals is { } broker && broker.Listed(request.Question) is { } listed)
         {
-            var principal = channel is SecureChannel person ? $"person:{person.PeerId}" : "person:local";
+            // A person's device only (#9516 review): another host on the account through the relay is a secure channel too, and is given a
+            // principal the broker refuses, as an agent's pipe is.
+            var principal = channel is SecureChannel relay ? person() ? $"person:{relay.PeerId}" : $"host:{relay.PeerId}" : "person:local";
             var asked = source.Get(request.Id);
             // G5 as every typed answer takes it: the machine read-only as it is now (ServeReadOnly), again just before the verdict.
             string? readOnlyNow() => ReadOnlyNow is { } now ? now() : ReadOnly?.Invoke() ?? G5?.Active();
@@ -755,7 +757,10 @@ public sealed class SessionService
         if (readOnly?.Invoke() is { } off) { return new(AnswerOutcome.Refused, off); }
         Action<AnswerOutcome>? terminal = null;
         if (prepare is not null && (terminal = prepare(question)) is null) { return new(AnswerOutcome.Refused, "auditUnwritable: the approval audit could not be written; nothing was sent"); }
-        var result = readOnly?.Invoke() is { } nowOff ? new AnswerResult(AnswerOutcome.Refused, nowOff) : Settle();
+        // G5 and the confirmation again just before the verdict (#9517 review): either can lapse during the durable audit write.
+        var result = readOnly?.Invoke() is { } nowOff ? new AnswerResult(AnswerOutcome.Refused, nowOff)
+            : AnswerService.EscapedRefusal(question, request, confirmed) is { } lapsed ? new AnswerResult(AnswerOutcome.Refused, lapsed)
+            : Settle();
         terminal?.Invoke(result.Outcome);
         return result;
 
