@@ -240,8 +240,9 @@ export class LaunchPanel {
   // The form's own complaint about what is picked (#press): { text, tone }. It stays until a setting
   // changes, not until the machine's next list redraws the panel (ui.md §7).
   #localLine = null;
-  // Copilot review (#8484), as the app's: the session a refused resume named, and whether the list reloaded after it has lost it.
-  // Resume is then left unpicked, not quietly New session with the first message still there, until the person picks again.
+  // Copilot review (#8484), as the app's: the session a resume asked for, from the press (Reload choices may drop it before the
+  // refusal comes) or as a refusal named it, and whether a list has lost it since. Resume is then left unpicked, not quietly New
+  // session with the first message still there, until the person picks again. A resume that started has left the list for that reason.
   #refusedResume = null;
   #resumeGone = false;
   // The launch request whose "Try again in a moment" has been timed, and the one whose line is over.
@@ -1001,6 +1002,7 @@ export class LaunchPanel {
     }
     this.#jumped = null;
     this.#localLine = null;
+    this.#refusedResume = launch.resume ?? null;
     this.launched(target.hostId);
     this.service.submit({ hostId: target.hostId, launch });
   }
@@ -1297,6 +1299,7 @@ export class LaunchPanel {
     if (failed || started) { this.#headlessFor = { copilot: started, codex: false }; this.#drawHeadless(); }
     if (entry?.state !== 'done') { return; }
     if (entry.outcome === 'refused' && entry.answer?.resume && hostId === this.#target?.hostId) { this.#refusedResume = entry.answer.resume; }
+    if (started && hostId === this.#target?.hostId && entry.answer?.resume && entry.answer.resume === this.#refusedResume) { this.#refusedResume = null; this.#resumeGone = false; }
     if (entry.outcome === 'started') { this.els.prompt.value = ''; this.#drawCount(); this.#clearName(entry.answer?.fleetName); this.#openSession(false); }
     // What it offers has changed: a resumed session is no longer resumable, a worktree counts. A
     // busy that names a folder-trust question may name one that can be answered now, which the
