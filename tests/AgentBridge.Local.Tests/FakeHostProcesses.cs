@@ -69,6 +69,7 @@ sealed class FakeHostProcesses : IHostProcesses
     public readonly List<string> Journal = [];
     public readonly List<string> Log = [];
     public InstallState Record;
+    public bool RecordCannotBeWritten;
     // What the old host does with the ask. The default is the worst polite answer: yes, and then it stays.
     public Func<Running, CancellationToken, Task> OnAsk = (_, _) => Task.CompletedTask;
     // What a host of a version says of itself, by how long it has run; versions not listed serve at once.
@@ -95,6 +96,7 @@ sealed class FakeHostProcesses : IHostProcesses
         return seen;
     }
 
+    public HostSwitcher Switcher() => new(this, Write, Time, Log.Add);
 
     public void PowerBackOn() { crashed = false; CrashAfter = null; }
 
@@ -117,7 +119,7 @@ sealed class FakeHostProcesses : IHostProcesses
     public InstallState? Write(InstallState expected, InstallState next)
     {
         Guard();
-        if (expected != Record) { return null; }
+        if (RecordCannotBeWritten || expected != Record) { return null; }
         Record = next with { Generation = Record.Generation + 1 };
         Did("write");
         return Record;
