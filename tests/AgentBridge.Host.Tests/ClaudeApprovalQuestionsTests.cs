@@ -112,6 +112,30 @@ public sealed class ClaudeApprovalQuestionsTests
         Assert.Equal("deny", await wait);
     }
 
+    // Q12 P1: an answer that found the old registration and then, before it settles, sees that registration end and an identical prompt (same
+    // request, same text, so the same digest) take its place must not settle the replacement: nobody answered the new question's id.
+    [Fact]
+    public async Task An_answer_to_a_registration_replaced_by_an_identical_one_before_it_settles_is_stale_and_settles_nothing()
+    {
+        var first = Hold("Bash: rm \u202Etxt.exe");
+        var old = questions.For(Session)!;
+        Task<string?>? second = null;
+        var replace = new Replacing(() => { questions.Withdraw(Session); second = Hold("Bash: rm \u202Etxt.exe"); });
+
+        var result = questions.Answer(Person, Answer(old.Id, "approve"), replace)!;
+
+        Assert.Equal(AnswerOutcome.Stale, result.Outcome);
+        Assert.Null(await first);
+        Assert.NotNull(second);
+        Assert.False(second!.IsCompleted);
+        await HostWait.UntilAsync(() => questions.For(Session) is { } now && now.Id != old.Id, "the replacement to be listed under its own id");
+    }
+
+    sealed class Replacing(Action between) : IEscapedConfirmation
+    {
+        public string? Check(Question question) { between(); return null; }
+    }
+
     [Fact]
     public async Task No_answer_by_the_deadline_never_allows_and_the_prompt_is_no_longer_listed()
     {
