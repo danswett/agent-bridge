@@ -143,6 +143,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // update replacing the last ("commands" event when it changes). Empty until the agent lists any.
     IReadOnlyList<string> commands = [];
     public IReadOnlyList<string> Commands { get { lock (gate) { return commands; } } }
+    public AcpUsage? Usage => null;
     // Whether text's first token is a listed slash command ("/compact now"): such a message is never steered (SteerAsync, Op.Command).
     public bool IsCommand(string text)
     {
@@ -1126,6 +1127,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     void Resolved(string call, Resolving r) { resolving.Remove(call); if (answers.ContainsKey(r.Op)) { answerResolved.Add(r.Op); } Emit("question-resolved", null, AnswerResolved, r.Question, r.Op); }
     static Task<AdapterResult> Done(Outcome outcome, string reason, ReceiptState? state = null) => Task.FromResult(new AdapterResult(outcome, Reason: reason, ProvenNoEffect: true, State: state));
 }
+
+// #8288 row 10 (N10a): the session's usage as the runtime last reported it. Used and Size (tokens in the context window, and its size) come
+// from usage_update; LastCall from the latest assistant.usage, a subagent's included. A part never reported is null: unknown, never 0.
+public sealed record AcpUsage(long? Used, long? Size, AcpCall? LastCall);
+public sealed record AcpCall(string? Model, long? InputTokens, long? OutputTokens, long? CacheReadTokens, long? CacheWriteTokens);
 
 // An open permission question as a person sees it: what the tool call would do, and the options the agent offered (allow once, always
 // allow, deny, ...). Answering means choosing one optionId.
