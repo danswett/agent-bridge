@@ -1,4 +1,4 @@
-﻿using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
