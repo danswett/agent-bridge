@@ -17,7 +17,7 @@ internal sealed class RelayMessageSender(RelayMessageOutbox outbox, Func<string,
     IRelayMessagePut relay, TimeProvider? time = null, TimeSpan? timeout = null, TimeSpan? watchEvery = null)
 {
     // The lite path's unpinned target instance; pinning a target incarnation waits on O1.
-    internal const string AnyInstance = "AAAAAAAAAAAAAAAA", KeyUnavailable = "keyUnavailable";
+    internal const string AnyInstance = "AAAAAAAAAAAAAAAA", KeyUnavailable = "keyUnavailable", HandoffUnconfirmed = "handoff unconfirmed";
 
     // The seal callback had no signing key for a new capsule: refused, nothing held or put.
     internal sealed class NoSignerException : Exception;
@@ -73,6 +73,8 @@ internal sealed class RelayMessageSender(RelayMessageOutbox outbox, Func<string,
         if (switchedOff || !on()) { return Unconfirmed(AgentLiteSender.ModeSwitchedOff); }
         if (receipt?.Correlation != new RelayMessageCorrelation(binding.Account, binding.TargetHost, binding.Request, binding.TargetSession))
         { return Unconfirmed(AgentLiteSender.BadAck); }
+        // O3: a confirmed delivery wins; otherwise a possibly typed handoff, or a late outcome after expiry, is never safe to resend.
+        if (receipt is not RelayMessageAtSession && (receipt.Uncertain || receipt.Late is not null)) { return Unconfirmed(HandoffUnconfirmed); }
         return receipt switch
         {
             RelayMessageQueued => Out(LiteKind.Queued, null),
