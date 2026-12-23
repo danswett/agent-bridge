@@ -76,5 +76,7 @@ C ships in three PRs, each off unless `permissions.claudeApproval` is true (defa
   Built, second half (#9069): set up registers `PermissionRequest` (`claude permission`, timeout 120 s) only with the setting on, on Windows,
   and not read-only, and a set up with it off removes it (set up again after changing it). The decision-file contract and its tests are deleted.
 - **C3, surfaces.** `host-answers.md`, the app's Approve/Deny on a Claude prompt, and push, from the listing in C1. No change to the protocol's shape.
+  Built (#9070): no client change was needed, since the apps draw any approval's Approve/Deny and push follows the session's question. Documented in
+  `host-answers.md`, `host-config.md` and `parity.md`.
 
 Never: an allow without a person's relay-authenticated answer, a timeout or default allow, or "remember".
