@@ -189,6 +189,24 @@ test('a launch the machine would refuse is caught before it is sent, in the mach
   assert.equal(checkLaunch({ resume: 'x', fleetName: 'SG Headless 1' }), 'fleetName is only for a new session');
 });
 
+// ui.md 6.15 rule 5 (#7713), as the app's LaunchViewModel.FleetName: the live names the registry holds, a suggestion past them, the check.
+test('a fleet name is suggested from the agent and workspace past the names live sessions hold, and a taken one is refused', () => {
+  const machine = (live, ...names) => ({ id: 'm', live, record: { sessions: names.map((name, i) => ({ id: `s${i}`, name })) } });
+  const taken = launch.liveFleetNames([machine(true, 'Copilot bridge', ' copilot bridge 2 ', null, 7), machine(false, 'Copilot bridge 2'), { id: 'x', live: true, record: null }]);
+  assert.deepEqual([...taken].sort(), ['Copilot bridge', 'copilot bridge 2']);
+  assert.equal(launch.suggestFleetName('Copilot', 'bridge', new Set()), 'Copilot bridge');
+  // Ordinal, as the host's FleetNameIndex: case differs, no collision; a stale copy is no session.
+  assert.equal(launch.suggestFleetName('Copilot', 'bridge', taken), 'Copilot bridge 2');
+  assert.equal(launch.suggestFleetName('Claude Code', 'C:\\src\\my repo!', new Set()), 'Claude Code C src my repo');
+  assert.equal(launch.suggestFleetName('Codex', 'w'.repeat(80), new Set()), `Codex ${'w'.repeat(55)}`);
+  assert.equal(launch.suggestFleetName('!!', '', new Set()), null);
+  const all = new Set(['A', ...Array.from({ length: 98 }, (_, i) => `A ${i + 2}`)]);
+  assert.equal(launch.suggestFleetName('A', null, all), null);
+  assert.equal(launch.fleetNameProblem('SG (bad) name!', taken), 'a fleet name is 1 to 64 letters, digits, spaces or _.+()- characters');
+  assert.equal(launch.fleetNameProblem('Copilot bridge', taken), 'a live session is already named Copilot bridge; pick another fleet name');
+  assert.equal(launch.fleetNameProblem('Copilot bridge 2', taken), null);
+});
+
 test('a transfer is refused in the host\'s words for its source, session or missing command', () => {
   const transfer = { from: '3f9a2c71b0de4a5f8c6d7e8f9a0b1c2d', session: REQUEST, command: { body: 'a', by: 'b', mac: 'c' } };
   const check = (changes) => checkLaunch({ workspace: 'B', transfer: { ...transfer, ...changes } });

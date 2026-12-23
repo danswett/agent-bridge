@@ -3928,6 +3928,9 @@ only, the same fields and rules; the native form is that track's decision.
      spaces or `_.+()-`, no space at either end, and no live session of that name in the roster
      the client holds. The error is under the box and tied to it; the host stays the authority,
      and no client asks the network to check.
+   - **Today** in the PWA (L9b): the suggestion, the check and the error under the box. The names
+     are the fleet registry's the page already holds, live machines only, with no read of its own;
+     names this page sent count as taken until it lists them.
    - **New sessions only:** absent for Resume, a transfer and a one-shot launch. A resumed
      session's title is never copied in as a fleet name.
 

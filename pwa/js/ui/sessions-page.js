@@ -23,7 +23,7 @@ import { LaunchService } from '../launch-service.js';
 import { LaunchOptionsCache } from '../launch-options-cache.js';
 import { VIEW_ONLY, launchWhy, machineChoices, rosterChoice } from '../launch-machines.js';
 import { awayWords } from '../details-rows.js';
-import { LAUNCH, TRUST, readLaunchOptionsChanged } from '../launch.js';
+import { LAUNCH, TRUST, liveFleetNames, readLaunchOptionsChanged } from '../launch.js';
 import { TRANSFER, transferSourcesOf } from '../transfer.js';
 import { Capabilities } from '../protocol.js';
 import { AttachmentLimits } from '../attachments.js';
@@ -247,6 +247,7 @@ export class SessionsPage {
       waiting: (on) => this.shell?.setAttention('launch', on),
       sessions: (hostId) => hosts.sessions.list().filter((e) => e.hostId === hostId).map((e) => e.session.id),
       session: (hostId, id) => hosts.sessions.get(hostId, id),
+      fleetNames: () => liveFleetNames(connection.registry?.snapshot() ?? []),
     });
     this.launchOptions.watch((hostId) => this.launchPanel.cacheChanged(hostId));
     this.order = new SessionOrder({ storage });

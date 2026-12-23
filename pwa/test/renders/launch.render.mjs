@@ -6,8 +6,8 @@ import { eachLook, openDemo, shoot } from './shoot.mjs';
 // hosts, so a reviewer sees each state without a signed-in desktop or a real machine. These are
 // the baseline, named launch-current-*; each approved Launch slice (docs/design/ui.md, Launch)
 // adds its launch-target-* captures here as it lands, never before. Not drawn yet, because the
-// page has no such UX: the short form with More options, remembered per-machine choices, a
-// suggested Fleet name, offline machines in the picker with their reason, Allow all by default,
+// page has no such UX: the short form with More options, remembered per-machine choices,
+// offline machines in the picker with their reason, Allow all by default,
 // Account with credits, Role and May start agents. The cold-waiting capture is today's page
 // hiding the whole form until the machine answers, which the approved target changes. Captures,
 // not a pixel gate: nothing compares them. Nothing here reaches a real host, account or folder;

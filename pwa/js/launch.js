@@ -48,6 +48,36 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // The host's fleet name rule (FleetNames.IsValidName): the host checks it, and duplicates, again.
 export const FLEET_NAME = /^[A-Za-z0-9 _.+()-]{1,64}$/;
 
+// The fleet names live sessions hold, as the registry last read says (ui.md 6.15 rule 5, #7713): a stale copy holds none.
+export function liveFleetNames(snapshot) {
+  const names = new Set();
+  for (const m of snapshot ?? []) {
+    if (m?.live !== true) { continue; }
+    for (const s of m.record?.sessions ?? []) {
+      const n = typeof s?.name === 'string' ? s.name.trim() : '';
+      if (n) { names.add(n); }
+    }
+  }
+  return names;
+}
+
+// "<agent> <workspace>", kept to the host's characters, then " 2" to " 99" past a taken name; null when all are taken.
+export function suggestFleetName(agentLabel, workspace, taken) {
+  const stem = `${agentLabel ?? ''} ${workspace ?? ''}`.replace(/[^A-Za-z0-9_.+()-]+/g, ' ').trim().slice(0, 61).trim();
+  if (!stem) { return null; }
+  for (let i = 1; i <= 99; i++) {
+    const name = i === 1 ? stem : `${stem} ${i}`;
+    if (!taken.has(name)) { return name; }
+  }
+  return null;
+}
+
+// Null when the box's (trimmed) name can be launched; otherwise why not. The host checks both again.
+export function fleetNameProblem(name, taken) {
+  if (!FLEET_NAME.test(name)) { return 'a fleet name is 1 to 64 letters, digits, spaces or _.+()- characters'; }
+  return taken.has(name) ? `a live session is already named ${name}; pick another fleet name` : null;
+}
+
 export const LaunchOutcomes = Object.freeze(['started', 'unconfirmed', 'busy', 'refused', 'failed']);
 // Something may have started: an outcome from a newer host is never read as refused.
 export const readLaunchOutcome = (v) => (LaunchOutcomes.includes(v) ? v : 'unconfirmed');
