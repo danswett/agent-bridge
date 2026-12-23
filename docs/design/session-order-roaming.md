@@ -173,6 +173,12 @@ Call `pull()` on reconnect or after the write-budget window to drain coalesced e
 Wire/union overflow and conflicting tombstone-day metadata fail closed without dropping
 local edits. This adds no adapter, title schema, trust decision or sync activation.
 
+`SessionOrder.syncStore()` (S6a) is the store. Only a person's move or pin writes row registers,
+keying unkeyed rows of that list in drawn order (or re-keying it when keys disagree); placements
+and ended-session drops stay local. `write` only stages the merged record, and `applyBatch` folds
+it in and redraws: registered rows take their register's order in the slots they hold, and
+unregistered rows stay put. A move made while a record is staged wins the list it moves in.
+
 A remote change never moves a row under the pointer, during a drag, or with a row menu open, and
 never while a row is grabbed (#1209). It applies as one batch when the pointer leaves the list or on
 refresh, with `shift` motion; instant with reduced motion. Focus stays on its row. Nothing is
