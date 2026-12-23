@@ -35,23 +35,40 @@ public sealed class SessionReaperStopIntentsTests
         var operation = Guid.NewGuid();
         var history = new SessionReaperStopHistory([StopOf(operation, 1, "intent", "attempted"), StopOf(operation, 2, phase, outcome)], true, 0, false);
         var intent = SessionReaperStopIntents.Project(() => history, () => 0, Now)![Target];
-        Assert.Equal((state, operation.ToString("D"), 2L), (intent.State, intent.Id, intent.Revision));
+        Assert.Equal((state, operation.ToString("D"), 2L), (intent!.State, intent.Id, intent.Revision));
         Assert.True(AgentBridge.Protocol.RosterStopIntent.ValidRow(System.Text.Json.JsonSerializer.SerializeToElement(new { stopIntent = intent },
             AgentBridge.Protocol.ProtocolJson.Options)));
     }
 
     // A stop refused before its target was bound records the caller's request UUID as the target: a caller that picks another
-    // session's id as its request must not publish that session as reserved over its real latest intent.
+    // session's id as its request must not publish that session as reserved over its real latest intent; it is unknown, never reserved.
     [Fact]
-    public void An_unbound_refusal_naming_another_session_as_its_request_publishes_nothing_for_it()
+    public void An_unbound_refusal_naming_another_session_as_its_request_never_publishes_it_as_reserved()
     {
         var operation = Guid.NewGuid();
         var forged = StopOf(Guid.NewGuid(), 3, "terminal", "refused") is var row ? row with { Request = Target, Gate = row.Gate! with { ActorKind = "agent" } } : null!;
         var history = new SessionReaperStopHistory([StopOf(operation, 1, "intent", "attempted"), StopOf(operation, 2, "terminal", "ended"), forged], true, 0, false);
-        var intent = SessionReaperStopIntents.Project(() => history, () => 0, Now)![Target];
-        Assert.Equal(("ended", operation.ToString("D"), 2L), (intent.State, intent.Id, intent.Revision));
-        Assert.Empty(SessionReaperStopIntents.Project(() => new([forged], true, 0, false), () => 0, Now)!);
+        Assert.Null(SessionReaperStopIntents.Project(() => history, () => 0, Now)![Target]);
+        Assert.Null(Assert.Single(SessionReaperStopIntents.Project(() => new([forged], true, 0, false), () => 0, Now)!).Value);
         Assert.Equal([Target], Read(new([forged], true, 0, false)));
+    }
+
+    // An older host let a fleet end's request equal its session, so its bound rows look like an unbound refusal: a bound attempt is
+    // published as itself, and a refusal that may be bound makes the session unknown, never known none.
+    [Fact]
+    public void A_historical_fleet_stop_whose_request_equals_its_session_is_never_published_as_none()
+    {
+        var operation = Guid.NewGuid();
+        StopRowOf(1, "intent", "attempted", out var attempted);
+        var history = new SessionReaperStopHistory([attempted], true, 0, false);
+        Assert.Equal(("attempted", operation.ToString("D")), SessionReaperStopIntents.Project(() => history, () => 0, Now)![Target] is { } i ? (i.State, i.Id) : default);
+        StopRowOf(2, "terminal", "refused", out var refused);
+        var projected = SessionReaperStopIntents.Project(() => new([attempted, refused], true, 0, false), () => 0, Now)!;
+        Assert.True(projected.TryGetValue(Target, out var unknown));
+        Assert.Null(unknown);
+
+        void StopRowOf(long sequence, string phase, string outcome, out AuditCommands.Row row) =>
+            row = StopOf(operation, sequence, phase, outcome) is var r ? r with { Request = Target, Gate = r.Gate! with { ActorKind = "agent" } } : null!;
     }
 
     // Only the fleet end writes its request as an unbound target, and it refuses a request equal to its session: a person or Home Assistant
@@ -61,7 +78,7 @@ public sealed class SessionReaperStopIntentsTests
     {
         var operation = Guid.NewGuid();
         var history = new SessionReaperStopHistory([StopOf(operation, 1, "intent", "attempted") with { Request = Target }], true, 0, false);
-        Assert.Equal("attempted", SessionReaperStopIntents.Project(() => history, () => 0, Now)![Target].State);
+        Assert.Equal("attempted", SessionReaperStopIntents.Project(() => history, () => 0, Now)![Target]!.State);
     }
 
     [Fact]

@@ -108,11 +108,13 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
         // The check behind a "policy" refusal, a fixed word for the host log: the wire keeps the one code older clients know.
         string? why = null;
         string Policy(string check) { why = check; return "policy"; }
+        // #9129: the same for "scope", which a peer that does not know the finer codes must still receive.
+        string Scope(string check) { why = check; return "scope"; }
         FleetStopReceipt Noted(FleetStopReceipt receipt, string? session)
         {
             if (receipt.Outcome != "ended")
             {
-                log?.Invoke($"fleet end {Short(session)}: {receipt.Outcome} {receipt.Reason ?? "none"}{(receipt.Reason == "policy" && why is not null ? $" ({why})" : "")}");
+                log?.Invoke($"fleet end {Short(session)}: {receipt.Outcome} {receipt.Reason ?? "none"}{(receipt.Reason is "policy" or "scope" && why is not null ? $" ({why})" : "")}");
             }
             return receipt;
         }
@@ -263,8 +265,12 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             {
                 // A held tree's recovery whose root has exited (proven on its held handle) keeps the exact target it bound.
                 var found = sessions.GrantTarget(selected) ?? (rootExited && intent is not null ? target : null);
-                if (found is null || target is not null && target != found || source.Held is not null
-                    || string.Equals(found.Session, subject.Session, StringComparison.OrdinalIgnoreCase) || !FleetGrantLaunch.Local(input.Target, device)) { return "scope"; }
+                // #9129: a discovery hold (an unrecognised process somewhere on this machine) refuses only a target the host cannot place;
+                // one whose process the host knows is ended as a person's end is, StopService checking its process again before dispatch.
+                if (found is null) { return Scope(source.Held is not null ? "discovery-held" : "no-process"); }
+                if (target is not null && target != found) { return Scope("process-changed"); }
+                if (string.Equals(found.Session, subject.Session, StringComparison.OrdinalIgnoreCase)) { return Scope("self"); }
+                if (!FleetGrantLaunch.Local(input.Target, device)) { return Scope("not-local"); }
                 target = found;
                 if (Machine() is { } machine) { return machine; }
                 return input.Force != true && (source.GetForStop(found.Session) ?? (rootExited ? recoverySession : null)) is { Status: SessionStatus.Working } busy && !StopService.Recoverable(busy)
@@ -364,7 +370,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             }
             var result = await stops.StopAuditedAsync(new() { Id = target!.Session, Request = input.Request.ToString() },
                 (pid, at) => Dispatch(pid, at, false), principal: principal, onReplay: () => replayed = true,
-                personConfirmation: false, fleetRecovery: recovery, beforeTreeDispatch: (pid, at) => Dispatch(pid, at, true), voidDispatch: Void, force: forced, agentEnd: byRecord && !recovery);
+                personConfirmation: false, fleetRecovery: recovery, beforeTreeDispatch: (pid, at) => Dispatch(pid, at, true), voidDispatch: Void, force: forced, agentEnd: byRecord && !recovery, byRecord: byRecord);
             var uncertainRecovery = recovery && intent is not null && result.Outcome != StopOutcome.Ended;
             var reason = uncertainRecovery ? denial == "audit-unavailable" ? denial : "still-running"
                 : denial ?? (result.Outcome == StopOutcome.Confirm || result.Reason == StopService.ComposerRefusal ? "person-required"

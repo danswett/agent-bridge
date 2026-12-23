@@ -40,6 +40,7 @@ public static class RosterFieldCatalog
     public static readonly RosterFieldGroup TurnHold = new("turnHold", RosterTurnHold.RelayCapability);
     public static readonly RosterFieldGroup Replaces = new("replaces", RosterReplaces.RelayCapability);
     public static readonly RosterFieldGroup StopIntent = new("stopIntent", RosterStopIntent.RelayCapability);
+    public static readonly RosterFieldGroup ActivityTimes = new("activityTimes", RosterActivityTimes.RelayCapability);
     public static readonly RosterFieldGroup Lifecycle = new("lifecycle", RosterLifecycle.RelayCapability);
 
     // Whole-row readers check cross-member rules, so every member of a group shares one instance and runs it once.
@@ -52,6 +53,7 @@ public static class RosterFieldCatalog
     static readonly Func<JsonElement, bool> DurableErrorValid = Guard(RosterDurableError.ValidRow);
     static readonly Func<JsonElement, bool> ExecutionIdentityValid = Guard(RosterExecutionIdentity.ValidRow);
     static readonly Func<JsonElement, bool> StopIntentValid = Guard(RosterStopIntent.ValidRow);
+    static readonly Func<JsonElement, bool> ActivityTimesValid = Guard(RosterActivityTimes.ValidRow);
     static readonly Func<JsonElement, bool> LifecycleValid = Guard(RosterLifecycle.ValidRow);
 
     // In check order.
@@ -70,6 +72,7 @@ public static class RosterFieldCatalog
         new(RosterTurn.Member, Turn, 'S', Host, Guard(RosterTurn.ValidRow)),
         new(RosterTurnHold.Member, TurnHold, 'S', Host, Guard(RosterTurnHold.ValidRow)),
         new(RosterReplaces.Member, Replaces, 'V', Host, Guard(RosterReplaces.ValidRow)),
+        .. RosterActivityTimes.Members.Select(m => new RosterField(m, ActivityTimes, 'E', Host, ActivityTimesValid)),
         new("model", ModelContext, 'E', Host, ModelContextValid),
         new("contextUse", ModelContext, 'E', Host, ModelContextValid),
         // Before the evidence check, so a refused durable group is trimmed first and a durable error then fails as a lane error.
@@ -84,7 +87,7 @@ public static class RosterFieldCatalog
         .. RosterExecutionIdentity.Members.Select(m => new RosterField(m, ExecutionIdentity, 'E', Host, ExecutionIdentityValid)),
         .. RosterStopIntent.Members.Select(m => new RosterField(m, StopIntent, 'E', Host, StopIntentValid)),
         .. RosterLifecycle.Members.Select(m => new RosterField(m, Lifecycle, 'V', Host, LifecycleValid)),
-        new("metadata", Metadata, 'V', Host, Guard(row => !row.TryGetProperty("metadata", out var m) || RosterRoleMetadata.Read(m) is var _)),
+        new("metadata", Metadata, 'V', Host, Guard(row => !row.TryGetProperty("metadata", out var m) || RosterRoleMetadata.Read(m, row.TryGetProperty("name", out _)) is var _)),
         // GetString throws on a lone surrogate, which must refuse the record, not drop the socket.
         new("claim", Claim, 'V', Host, Guard(row => !row.TryGetProperty("claim", out var c) || c.ValueKind == JsonValueKind.String && LaunchClaims.Valid(c.GetString()))),
         // Printable ASCII only: a name is display text from an untrusted source.

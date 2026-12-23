@@ -28,19 +28,23 @@ internal static class SessionReaperStopIntents
     // (journal sequence): the stop operation's id, its state and that sequence. Null when the journal cannot be verified, so the
     // roster says unknown; a session with no stop row is absent from the map and published as known none. A refused or busy stop
     // stays reserved, as the reaper keeps it: a reservation is never released. A fleet end (an agent row) refused before its target was
-    // bound names the caller's own request UUID as its target (FleetStopCommands), so it says nothing of any session and is left out:
-    // otherwise a caller could pick another session's id as its request and publish that session as reserved. A bound fleet row can never
-    // match, as a request equal to its session is refused; person and Home Assistant rows always name their session.
-    internal static IReadOnlyDictionary<string, RosterStopIntentValue>? Project(Func<SessionReaperStopHistory> read, Func<int> pendingUnaudited,
+    // bound names the caller's own request UUID as its target (FleetStopCommands), so a caller could pick another session's id as its
+    // request: such a refusal never publishes that session as reserved. A host before that check let a bound fleet end's request equal
+    // its session, so the same row may be that session's real refusal: the session is unknown (a null value), never known none. Any
+    // other fleet row naming its request is bound, as only a refusal is written unbound; person and Home Assistant rows always name
+    // their session.
+    internal static IReadOnlyDictionary<string, RosterStopIntentValue?>? Project(Func<SessionReaperStopHistory> read, Func<int> pendingUnaudited,
         DateTimeOffset now)
     {
         if (Verified(read, pendingUnaudited, now) is not { } history) { return null; }
-        return history.Rows.Where(row => row.Action == "session.stop"
-                && !(row.Gate!.ActorKind == "agent" && string.Equals(row.Target, row.Request, StringComparison.OrdinalIgnoreCase)))
+        return history.Rows.Where(row => row.Action == "session.stop")
             .GroupBy(row => row.Target!, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.MaxBy(row => row.Gate!.Sequence)! is var last
+            .ToDictionary(g => g.Key, g => g.Any(MaybeUnbound) ? null : g.MaxBy(row => row.Gate!.Sequence)! is var last
                 ? new RosterStopIntentValue(StateOf(last.Outcome), last.Gate!.Operation.ToString("D"), last.Gate.Sequence) : RosterStopIntent.None,
                 StringComparer.OrdinalIgnoreCase);
+
+        static bool MaybeUnbound(AuditCommands.Row row) => row.Gate!.ActorKind == "agent" && row.Outcome == "refused"
+            && string.Equals(row.Target, row.Request, StringComparison.OrdinalIgnoreCase);
     }
 
     // The journal's stop outcomes on the contract's states: ended applied; an intent written or awaiting confirmation reserved; a
@@ -55,17 +59,17 @@ internal static class SessionReaperStopIntents
 
     // The projection for publication, read at most every 30 s (the journal check hashes the audit history under its lock), with the
     // time it was verified: a cached reading is published with that time as its observation, never the publish time.
-    internal static Func<(IReadOnlyDictionary<string, RosterStopIntentValue> Rows, DateTimeOffset At)?> Cached(AgentAuditLog audit, TimeProvider time)
+    internal static Func<(IReadOnlyDictionary<string, RosterStopIntentValue?> Rows, DateTimeOffset At)?> Cached(AgentAuditLog audit, TimeProvider time)
     {
         var gate = new Lock();
-        ((IReadOnlyDictionary<string, RosterStopIntentValue> Rows, DateTimeOffset At)? Value, long At)? last = null;
+        ((IReadOnlyDictionary<string, RosterStopIntentValue?> Rows, DateTimeOffset At)? Value, long At)? last = null;
         return () =>
         {
             lock (gate)
             {
                 var at = time.GetTimestamp();
                 if (last is { } held && time.GetElapsedTime(held.At, at) < TimeSpan.FromSeconds(30)) { return held.Value; }
-                (IReadOnlyDictionary<string, RosterStopIntentValue> Rows, DateTimeOffset At)? value = null;
+                (IReadOnlyDictionary<string, RosterStopIntentValue?> Rows, DateTimeOffset At)? value = null;
                 var now = time.GetUtcNow();
                 try { value = Project(() => Load(audit), () => audit.PendingUnaudited, now) is { } rows ? (rows, now) : null; }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException) { }
