@@ -18,6 +18,17 @@ public sealed class AgentLaunchRequestCheckTests
         Assert.Null(AgentLaunchRequestCheck.Check(Request(), []));
 
     [Theory, InlineData(true), InlineData(false)]
+    public void Only_a_fleet_launch_may_ask_for_plan_mode_and_only_for_a_headless_codex_session(bool fleet)
+    {
+        Assert.Equal(fleet ? null : "An agent launch cannot set headless; an ungranted fleet launch can.",
+            AgentLaunchRequestCheck.Check(Request("\"agent\":\"codex\",\"headless\":true,\"plan\":true"), [], fleet));
+        Assert.Equal("An agent launch cannot set plan; an ungranted fleet launch can.", AgentLaunchRequestCheck.Check(Request("\"agent\":\"codex\",\"plan\":true"), []));
+        Assert.NotNull(AgentLaunchRequestCheck.Check(Request("\"agent\":\"copilot\",\"headless\":true,\"plan\":true"), [], fleet: true));
+        Assert.NotNull(AgentLaunchRequestCheck.Check(Request("\"agent\":\"codex\",\"plan\":true"), [], fleet: true));
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void Only_a_fleet_launch_may_ask_for_a_headless_copilot_session(bool fleet) =>
         Assert.Equal(fleet ? null : "An agent launch cannot set headless; an ungranted fleet launch can.",
             AgentLaunchRequestCheck.Check(Request("\"agent\":\"copilot\",\"headless\":true"), [], fleet));
