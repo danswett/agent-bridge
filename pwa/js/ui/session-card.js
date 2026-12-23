@@ -417,6 +417,15 @@ export function watchMoves({ holder, controls, also = [], skip = () => false, mo
     },
     // Where they are now, as the place to measure moves from (a new set of answers drawn).
     settle() { was = null; read(false); },
+    // The app scrolled el by `by` to keep what a reader sees in place where the browser doesn't
+    // (WebKit): not a scroll to take off, as anchoring isn't. Whatever moved anyway (something
+    // that changed between the top of the view and the answers) is read now. Says whether it moved.
+    kept(el, by) {
+      let i = 0;
+      for (let below = holder; below.parentElement && below.parentElement !== el; below = below.parentElement) { i += 1; }
+      if (was && wasBy[i]) { wasBy[i][0] += by; }
+      return read(true) === true;
+    },
     // Read now, as a click comes (#491): something laid out since the last frame's read (an update
     // in the task just before the click) is found before the click is let through, not a frame
     // later. Nothing the person did is exempt here. Says whether it found a move.
@@ -1731,7 +1740,7 @@ export class SessionCard {
     const keep = () => { sc.scrollTop = was + moved; };
     if (this.collapse) { this.collapse.appScroll(keep); } else { keep(); }
     this.#follow.remember();
-    this.#moves?.settle();
+    this.#moves?.kept(sc, sc.scrollTop - was);
   }
   #drawTurns() {
     const full = this.historyStore.get(this.hostId, this.#s.id);
