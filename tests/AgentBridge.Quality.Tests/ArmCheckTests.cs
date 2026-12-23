@@ -308,6 +308,7 @@ public sealed class ArmCheckTests : IDisposable
     [InlineData("independent-review-2", "claude-sonnet-5.5: CLEAN FULL exact head HEAD8")]
     [InlineData("independent-review-2", "claude-sonnet-5.5: CLEAN, FULL, no P1")]
     [InlineData("independent-review-2", "claude-sonnet-5.5 CLEAN FULL exact head (carried from bbbbbbbb)")]
+    [InlineData("independent-review-2", "claude-sonnet-5.5 CLEAN FULL exact head (carried from BBBBBBBB)")]
     public void Guard2_a_clean_full_read_arms_in_any_receipt_form_reviewers_post(string context, string description) =>
         Clear(Run(pr => Status(pr, context)["description"] = description
             .Replace("HEAD40", Head, StringComparison.Ordinal).Replace("HEAD8", Head[..8], StringComparison.Ordinal)));
@@ -328,8 +329,22 @@ public sealed class ArmCheckTests : IDisposable
     [InlineData("independent-review-2", "claude-sonnet-5.5: CLEAN CARRY, no P1")]
     [InlineData("independent-review-2", "claude-sonnet-5.5 CLEAN REMERGE-DIFF exact head HEAD40")]
     [InlineData("independent-review-2", "claude-sonnet-5.5: FULL CLEAN, no P1")]
+    [InlineData("independent-review", "gpt-6.1-sol CLEAN FULL @DEADBEEF")]
+    [InlineData("independent-review", "gpt-6.1-sol CLEAN FULL exact head B886e37F384EDB51c5f63dec8770bc81aae2d81d")]
+    [InlineData("independent-review-2", "claude-sonnet-5.5 CLEAN FULL at 0483DE72 (carried from bbbbbbbb)")]
     public void Guard2_a_wrong_sha_or_a_partial_read_is_not_clean(string context, string description) =>
         No("receipt-not-clean", Run(pr => Status(pr, context)["description"] = description.Replace("HEAD40", Head, StringComparison.Ordinal)));
+
+    // Hex case never matters: the head sha in any case arms, a different sha in any case doesn't.
+    [Theory]
+    [InlineData("gpt-6.1-sol CLEAN FULL @abcdef12", true)]
+    [InlineData("gpt-6.1-sol CLEAN FULL @ABCDEF12", true)]
+    [InlineData("gpt-6.1-sol CLEAN FULL exact head AbCdEf1234567890abcdef1234567890ABCDEF12", true)]
+    [InlineData("gpt-6.1-sol CLEAN FULL @ABCDEF13", false)]
+    [InlineData("gpt-6.1-sol CLEAN FULL @DEADBEEF", false)]
+    public void Guard2_a_named_sha_is_compared_to_the_head_in_any_case(string description, bool clean) =>
+        Assert.Equal(clean, new AutoArmConfig().Clean(new StatusFact("independent-review", "success", description, "danswett", DateTimeOffset.UnixEpoch),
+            "abcdef1234567890abcdef1234567890abcdef12"));
 
     [Theory]
     [InlineData("independent-review")]
