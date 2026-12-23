@@ -22,15 +22,15 @@ static partial class SelfTest
             launch.Permissions = launch.PermissionChoices.First(p => p.Value == LaunchProtocol.Ask);
             launch.MoreOpen = false;
             var summary = ById<TextBlock>(window.RootElement, "LaunchMoreSummary");
-            await Until(() => summary is { ActualHeight: > 0 }, TimeSpan.FromSeconds(5));
-            check(summary is { ActualHeight: > 0 } && summary.Text.Contains("Ask permission", StringComparison.Ordinal),
+            await Until(() => Visible(summary), TimeSpan.FromSeconds(5));
+            check(Visible(summary) && summary!.Text.Contains("Ask permission", StringComparison.Ordinal),
                 $"names a choice that differs from the default beside the closed More options ({summary?.Text})");
             await CaptureLaunchState(window, outFile, "more-closed");
 
             launch.MoreOpen = true;
             var resume = ById<ComboBox>(window.RootElement, "LaunchResume");
-            await Until(() => resume is { ActualHeight: > 0 } && summary is not { ActualHeight: > 0 }, TimeSpan.FromSeconds(5));
-            check(resume is { ActualHeight: > 0 } && summary is not { ActualHeight: > 0 }, "opens More options at Resume and drops the line beside it");
+            await Until(() => Visible(resume) && !Visible(summary), TimeSpan.FromSeconds(5));
+            check(Visible(resume) && !Visible(summary), "opens More options at Resume and drops the line beside it");
             await CaptureLaunchState(window, outFile, "more-open");
             launch.MoreOpen = false;
             launch.Permissions = launch.PermissionChoices.First(p => p.Value == LaunchProtocol.AllowAll);
