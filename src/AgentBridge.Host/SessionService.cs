@@ -360,7 +360,7 @@ public sealed class SessionService
 
     internal async Task<object?> HandleAsync(IProtocolChannel channel, string op, JsonElement data, Func<HelloResult, HelloResult>? shape,
         AgentAuditLog? actionAudit, GateLaunchIngress? launchIngress = null, Func<ReplyIntent>? replyIntent = null, bool person = false, Func<bool>? personNow = null,
-        Func<string?>? personTrust = null)
+        Func<string?>? personTrust = null, Func<bool>? untracedAnswer = null)
     {
         // Asked when it is used, never kept: a pipe that takes a credential (agent.hello) is no longer the person's.
         bool Person() => personNow?.Invoke() ?? person;
@@ -382,7 +382,7 @@ public sealed class SessionService
                     return hello;
                 }
             case Ops.SessionAnswer:
-                return await AnswerAsync(channel, data, actionAudit);
+                return await AnswerAsync(channel, data, actionAudit, untracedAnswer);
             case Ops.SessionReply:
                 return await ReplyAsync(channel, data, replyIntent);
             case Ops.AttachmentStart or Ops.AttachmentChunk or Ops.AttachmentDiscard when attachments is not null:
@@ -688,7 +688,9 @@ public sealed class SessionService
         public int FocusCount;
     }
 
-    async Task<AnswerResult> AnswerAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit)
+    // untraced: whether the local caller is one the host could not trace to a person (CallerKind.Other). Its answer goes under a sender
+    // that says so (AnswerService.Untraced), which an approval to a headless session refuses; anything else it may answer as before.
+    async Task<AnswerResult> AnswerAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit, Func<bool>? untraced = null)
     {
         // A request without an id, question or request UUID fails as a request; anything
         // that can be read gets an outcome.
@@ -713,8 +715,9 @@ public sealed class SessionService
         // A confirmation is checked as coming from the device on the other end of a channel through
         // the relay, and from nowhere else: on this machine's pipe it is none, and refused as such.
         var confirmed = channel is SecureChannel secure && EscapedApprovals is { } escaped ? escaped.For(secure.PeerId, request) : null;
-        var result = audit is null ? await answers.AnswerAsync(request, watch: watch, confirmed: confirmed, sender: channel.PeerId)
-            : await answers.AnswerAuditedAsync(request, Prepare, watch: watch, confirmed: confirmed, sender: channel.PeerId);
+        var sender = untraced?.Invoke() == true ? AnswerService.Untraced(channel.PeerId) : channel.PeerId;
+        var result = audit is null ? await answers.AnswerAsync(request, watch: watch, confirmed: confirmed, sender: sender)
+            : await answers.AnswerAuditedAsync(request, Prepare, watch: watch, confirmed: confirmed, sender: sender);
         // Typed from this device: it needs no notification that the question was answered.
         if (result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed)
         {
