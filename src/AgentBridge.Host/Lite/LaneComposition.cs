@@ -388,6 +388,14 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal IDisposable? TryEnterDelivery() => gate.TryEnterDelivery();
 
     public DeliveryOfferStatus? Status(Guid request, string target, DeliverySender sender) => Built?.Query(request, target, sender);
+    // The relay outcome outbox's look: a journal that could not open latches a refusal for the run, so an acked
+    // request is reported uncertain (mailbox-damaged) rather than skipped forever as unknown.
+    internal DeliveryOfferStatus? RelayStatus(Guid request, string target, DeliverySender sender)
+    {
+        bool latched;
+        lock (sync) { latched = scheduler is null && refusal is not null && !disposed; }
+        return latched ? new(DeliveryOfferState.Refused, "lane delivery journal could not be opened", "mailbox-damaged") : Status(request, target, sender);
+    }
     internal DeliveryOfferStatus? Replay(Guid request, string target, DeliverySender sender, string body) =>
         Built is { } lane && lane.BoundTarget(request, sender) is not null ? lane.Offer(request, target, sender, body, () => false) : null;
 

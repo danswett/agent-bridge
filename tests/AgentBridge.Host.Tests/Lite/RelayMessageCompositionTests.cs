@@ -40,7 +40,8 @@ public sealed class RelayMessageCompositionTests : IDisposable
     {
         public readonly List<RelayLaneMessage> Offers = [];
         public DeliveryOfferState Answer = DeliveryOfferState.Queued;
-        public DeliveryOfferStatus Offer(RelayLaneMessage message) { lock (Offers) { Offers.Add(message); } return new(Answer); }
+        public Action<RelayLaneMessage>? Observing;
+        public DeliveryOfferStatus Offer(RelayLaneMessage message) { Observing?.Invoke(message); lock (Offers) { Offers.Add(message); } return new(Answer); }
     }
     // A signed-in relay socket that answers every message control as the relay would.
     sealed class Socket(string device) : IRelayMessageSocket
@@ -375,6 +376,23 @@ public sealed class RelayMessageCompositionTests : IDisposable
         socket.Raise(Frame(Guid.NewGuid()));
         await Until(() => socket.Types().Contains("message-ack"));
         Assert.Equal(1, trackedAtAck);
+    }
+
+    // #7394 thread: the offer wakes dispatch, which may deliver before the ack; a crash then must not lose the owed outcome.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task The_outcome_is_tracked_before_the_lane_is_offered()
+    {
+        Directory.CreateDirectory(folder);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true },
+            Parts() with { Status = (_, _, _) => null, Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow) })!;
+        var socket = new Socket(Self);
+        var owed = Path.Combine(folder, "relay-message-outcomes");
+        int? trackedAtOffer = null;
+        handoff.Observing = _ => trackedAtOffer = Directory.Exists(owed) ? Directory.EnumerateFiles(owed, "*.json").Count() : 0;
+        await composed.AttachAsync(socket, CancellationToken.None);
+        socket.Raise(Frame(Guid.NewGuid()));
+        await Until(() => socket.Types().Contains("message-ack"));
+        Assert.Equal(1, trackedAtOffer);
     }
 
     // S9b: a pass that fails on the filesystem is logged and the next tick runs another; it never ends the reporting loop.

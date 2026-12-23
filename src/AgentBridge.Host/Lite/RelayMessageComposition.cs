@@ -217,8 +217,8 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         public async Task AckAsync(Guid request, CancellationToken cancellation)
         {
             if (!owner.sessions.TryRemove(request, out var route)) { throw new InvalidOperationException("no session for that request"); }
-            // S9b: the session outcome is owed from the moment the relay may hold the ack, so it is tracked first. A failure to
-            // track throws before any ack is sent (the relay offers the request again); a refused ack's record ends on not-found.
+            // S9b: the offer already tracked the outcome; this is a no-op then, and still guards an ack whose offer did not.
+            // A failure to track throws before any ack is sent (the relay offers the request again); a refused ack's record ends on not-found.
             owner.outcomes?.Track(request, route.Session, route.Principal, route.Account);
             var result = await owner.Bound().AckAsync(request, route.Session, cancellation);
             if (result.Error is { } error) { throw new InvalidOperationException($"ack refused: {error}"); }
@@ -237,7 +237,13 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         public DeliveryOfferStatus Offer(RelayLaneMessage message)
         {
             DeliveryOfferStatus status;
-            try { status = inner.Offer(message); }
+            try
+            {
+                // The offer wakes dispatch, so the outcome is owed before it: a crash after the offer still reports. A record
+                // for an offer that is never acked ends on the relay's not-found, as a refused ack's does.
+                if (owner.sessions.TryGetValue(message.Request, out var route)) { owner.outcomes?.Track(message.Request, route.Session, route.Principal, route.Account); }
+                status = inner.Offer(message);
+            }
             catch { owner.sessions.TryRemove(message.Request, out _); throw; }
             if (status.State is not (DeliveryOfferState.Queued or DeliveryOfferState.Delivered)) { owner.sessions.TryRemove(message.Request, out _); }
             return status;

@@ -305,6 +305,20 @@ public sealed class LaneCompositionTests : IDisposable
     }
 
     [Fact]
+    public void A_journal_that_cannot_open_reports_relay_outcomes_uncertain_instead_of_unknown_forever()
+    {
+        open = () => throw new InvalidDataException("bad journal");
+        using var lane = Create();
+        Assert.Equal(LaneStatus.Refused, lane.Resolve().Status);
+        var request = Guid.NewGuid();
+        Assert.Null(lane.Status(request, "t", new("user")));
+        var status = lane.RelayStatus(request, "t", new("user"));
+        Assert.Equal(DeliveryOfferState.Refused, status?.State);
+        Assert.Equal("mailbox-damaged", status?.Code);
+        Assert.Equal(("uncertain", (string?)null), RelayMessageOutcomeOutbox.Map(status));
+    }
+
+    [Fact]
     public async Task Notices_reach_subscribers_in_order_after_the_scheduler_lock_with_the_journal_state_and_a_failing_subscriber_is_isolated()
     {
         open = Memory;
