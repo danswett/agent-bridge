@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { orderSealer, orderTransport, startOrderRoam, stopOrderRoam } from '../../js/order-roam.js';
 import { canonical, fromMergeForm } from '../../js/order-record.js';
-import { hex } from '../../js/roster/codec.js';
+import { base64Url, hex } from '../../js/roster/codec.js';
+import { encodeManifest, readManifest } from '../../js/account-keyring.js';
 
 // Node 22 (CI) has no Web Locks, and the sealer refuses to write floors without one. This queues each
 // name's tasks in turn, as a browser's exclusive lock does.
@@ -668,4 +669,64 @@ test('a start after overlapping stops waits for every one of them (#8193 review)
   await older; await newer;
   const started = await starting;
   assert.equal(await a.kept.get() !== null, started.state === 'ready', `state ${started.state} with a key ${await a.kept.get() ? '' : 'not '}kept`);
+});
+
+test('a create reconciling a lost reply wraps to no pending device after another window\'s stop (#9560 review)', async () => {
+  const other = await import('../../js/order-roam.js?ctx2');
+  const records = relayRecords(), a = await device(records), c = await device(records), put = records.put;
+  let first = true;
+  records.put = async (...args) => {
+    if (!(args[0] === 'manifest' && args[2] === 0 && first)) { return put(...args); }
+    first = false;
+    await put(...args);
+    // The create committed; before its reply comes back, c asks to be wrapped to and another window stops.
+    const row = records.rows.get('manifest/p1'), m = await readManifest(row.body, ACCOUNT);
+    records.rows.set('manifest/p1', { version: row.version + 1, body: encodeManifest({ ...m, pending: [{ id: c.deviceId, dh: base64Url(c.identity.key.public) }] }) });
+    await other.stopOrderRoam({ account: ACCOUNT, kept: a.kept, floors: a.floors }).catch(() => {});
+    return { error: 'transport', version: 0, body: null };
+  };
+  await a.start();
+  assert.equal(records.rows.has(`keywrap/${c.deviceId}`), false, 'no wrap to the pending device after the stop');
+  assert.ok(records.rows.has(`keywrap/${a.deviceId}`), 'the creator still wraps its own key');
+});
+
+test('an older start\'s late failed probe never reclaims a hold a later start took over and released (#9560 review)', async () => {
+  const other = await import('../../js/order-roam.js?ctx2');
+  const records = relayRecords(), a = await device(records), put = records.put, get = records.get, probe = gate();
+  let failing = true, failed = 0, armed = true;
+  records.put = async (...args) => {
+    if (failing && args[0] === 'keywrap' && args[1] === a.deviceId) { failed++; return { error: 'transport', version: 0, body: null }; }
+    return put(...args);
+  };
+  // The start's last recovery probe, after its second failed self-wrap, reads no wrap and is held there.
+  records.get = async (...args) => {
+    const v = await get(...args);
+    if (armed && failed === 2 && args[0] === 'keywrap' && args[1] === a.deviceId) { armed = false; probe.reached(); await probe.held; }
+    return v;
+  };
+  const starting = a.start();
+  await probe.arrived;
+  failing = false;
+  await other.stopOrderRoam({ account: ACCOUNT, kept: a.kept, floors: a.floors }).catch(() => {});
+  const later = await other.startOrderRoam({ records, identity: a.identity, account: ACCOUNT, kept: a.kept, floors: a.floors, order: textStore(), clock: { now: () => 0 } });
+  assert.equal(later.state, 'ready');
+  assert.equal((await a.floors.get())?.hold, undefined, 'the later start repaired the wrap and released the hold');
+  probe.open();
+  await starting;
+  assert.notEqual(await a.kept.get(), null, 'the later ready start keeps its key');
+});
+
+test('a stop after another tab recovered the key drops this tab\'s own stale hold (#9560 review)', async () => {
+  const other = await import('../../js/order-roam.js?ctx2');
+  const records = relayRecords(), a = await device(records), put = records.put;
+  let failing = true;
+  records.put = async (...args) => (failing && args[0] === 'keywrap' && args[1] === a.deviceId ? { error: 'transport', version: 0, body: null } : put(...args));
+  await a.start();
+  assert.ok((await a.floors.get())?.hold, 'a create with no wrap to show for it holds its key');
+  failing = false;
+  assert.equal((await other.startOrderRoam({ records, identity: a.identity, account: ACCOUNT, kept: a.kept, floors: a.floors, order: textStore(), clock: { now: () => 0 } })).state, 'ready');
+  assert.equal((await a.floors.get())?.hold, undefined, 'the other tab repaired the wrap and released the hold');
+  await stopOrderRoam(a);
+  assert.equal(await a.kept.get(), null, 'a recoverable key goes');
+  assert.equal((await a.floors.get())?.hold, undefined);
 });
