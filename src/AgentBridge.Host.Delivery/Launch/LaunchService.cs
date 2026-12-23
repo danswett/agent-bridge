@@ -395,7 +395,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // Resumes between their request and their launch's end, counted per session and held by file for other host processes
-    // (ResumableHold): ResumableRetention leaves them alone.
+    // (ResumableHold): ResumableRetention leaves them alone. A keeper holds its session the same way for as long as it runs it.
     readonly Dictionary<string, int> resuming = new(StringComparer.OrdinalIgnoreCase);
 
     // How long a resume waits out a move before it is refused (tests shorten it).
