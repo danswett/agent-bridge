@@ -431,7 +431,7 @@ and `agentMessaging.allowAllLaunchedTargets` set to `null` turns that grant off 
 | `launch.defaultProfile` | first | The profile a launch gets when it names none |
 | `launch.resumeCount` | `12` | How many resumable sessions to offer, up to 50; `0` offers none |
 | `launch.resumableKeep` | `0` | How many of the newest Copilot sessions stay resumable. Every 6 hours the host counts the older ones it would move, never delete, to `session-state-archive` beside `session-state`, and logs that count; it moves none yet. It never counts a live, waiting, launched, suspended or inbox-owned headless, or recently active session. A session archived by hand is moved back when it is resumed. `0` turns it off; otherwise at least `50`, or it is ignored with a problem |
-| `launch.resumableMinAgeDays` | `14` | How many days a session past `resumableKeep` must have been quiet before it is counted; at least `1`, or it is ignored with a problem |
+| `launch.resumableMinAgeDays` | `14` | How many days a session past `resumableKeep` must have been quiet before it is counted; at least `1`, or it is ignored with a problem. `config set` refuses to write an invalid value for either key; one already in the file only warns when `config set` or `workspace remove` changes another setting; an app workspace approval refuses over it |
 | `launch.queue.maxQueued`, `launch.queue.waitSeconds` | `32`, `600` | Agent launches only: how many may wait, first in, first out, for their start turn (1 to 32), and how long one waits (1 to 600 s) while a launch ahead of it or a startup question or held discovery holds it. Beyond the bound a launch is `refused queue-full`; at the deadline it is `failed queue-timeout`, with nothing started. A person's launch is still `busy` |
 | `launch.agents.<id>.path` | found | The agent's executable, when it is not where it is usually found (PATH, then its installer's folder). A path that does not exist means the agent is not installed |
 | `launch.agents.<id>.model`, `effort`, `context` | none | What a launch that does not say is started with. None means the agent's own default. `agency` uses `copilot`'s |
@@ -572,7 +572,7 @@ neither boolean nor null, is the same configuration problem.
 ## Script credentials at the machine
 
 Script credentials are managed in the Slipgates app (Settings > Script credentials). `agent-bridge-host scripts add|revoke|grant-fleet|revoke-fleet <name> [--profile <name>]` changes nothing and produces no stdout: outside agent sessions it writes an app-only notice to stderr and exits 4, or a usage message and exit 2 for invalid arguments; inside an agent session it refuses first with exit 4.
-The app needs a host serving the same profile at the same elevation. Agent sessions, credentialed
+The app needs a host of the same user serving the same profile, and not an elevated host if the app is not elevated. Agent sessions, credentialed
 connections, the relay and other local programs cannot manage script credentials. This is a
 same-user safety rail, not a security boundary ([local pipe](protocol/local-pipe.md#who-may-manage-the-host)).
 Names are 1 to 64 ASCII letters, digits, `.`, `_` or `-`, excluding `.` and `..`.

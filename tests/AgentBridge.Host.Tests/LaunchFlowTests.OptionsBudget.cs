@@ -1,4 +1,4 @@
-﻿using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
@@ -227,6 +227,28 @@ public sealed partial class LaunchFlowTests
         var title = refused.Reason!.Split('\'')[1];
         Assert.Equal(LaunchProtocol.MaxLabel, title.Length);
         Assert.EndsWith("...", title);
+    }
+
+    sealed class OwnsOnceTaken(string id, Func<bool> taken) : IInputOwnership
+    {
+        public bool InboxOwns(string sessionId) => sessionId == id && taken();
+    }
+
+    // #9541 review: a session its keeper takes, and that turns up live, while the resume list is read is still refused as headless with
+    // its Open target, not as the generic already-running one.
+    [Fact]
+    public async Task A_resume_whose_session_its_keeper_takes_during_the_resume_list_read_is_refused_as_still_headless()
+    {
+        var taken = false;
+        // #9584: a resume by id reads no resume list, so the keeper takes the session during the resolve's agent lookup instead.
+        var (service, _, _) = await BudgetedAsync(hold: false, ownership: _ => new OwnsOnceTaken(Stuck, () => Volatile.Read(ref taken)));
+        locator.Finding = () => { if (!Volatile.Read(ref taken)) { Volatile.Write(ref taken, true); Live(Stuck, 902); } };
+
+        var refused = await service.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Stuck, Prompt = "carry on", Permissions = "ask" }, "test").WaitAsync(Patience);
+
+        Assert.True(Volatile.Read(ref taken));
+        Assert.Equal((LaunchOutcome.Refused, IInputOwnership.ConsoleRetired, Stuck), (refused.Outcome, refused.Code, refused.Session));
+        Assert.Empty(starter.Specs);
     }
 
     // #8484 review: sessions left out at the budget and ones whose ownership could not be read are counted apart, and the log names both.

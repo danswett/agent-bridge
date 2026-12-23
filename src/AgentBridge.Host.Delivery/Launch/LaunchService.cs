@@ -1240,6 +1240,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 return Refused($"session {archivedId} is archived and could not be moved back to session-state; see the log");
             }
+            // #9541 review: and again after the list, which leaves out a session its keeper took meanwhile and Settle would call only running.
+            if (request.Resume is { } takenId && Owned(takenId) is { } takenRefusal) { return takenRefusal; }
             // Any resume is looked up among every stored session (owner, Dec 15: an agent's fleet resume as a person's).
             if (request.Resume is { } restoreId)
             {
@@ -2274,9 +2276,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var prompt = plan.Prompt;
             if (claim is not null)
             {
-                if (attachments!.StagingRoot.Any(char.IsWhiteSpace)) { return Refused("the host's attachment folder has a space in its path, which an @ mention cannot carry; nothing was started"); }
                 IReadOnlyList<string> staged;
-                try { staged = attachments.Stage(claim); }
+                try { staged = attachments!.Stage(claim); }
+                catch (SpacedFolderException e) { return Refused($"{e.Message}; nothing was started"); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
                 {
                     log($"launch {Short(key)}: the attachments could not be staged privately: {e.Message}");
