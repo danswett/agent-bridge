@@ -72,6 +72,25 @@ public sealed class CallerGuardTests
     }
 
     [Fact]
+    public void A_complete_chain_with_no_agent_in_it_is_the_app_or_host_command_line_even_when_an_agent_parent_was_lost()
+    {
+        // The accepted residual of #8488: ProcessChain.Walk ends complete at a parent that has
+        // gone or whose id was reused, so an agent's detached child reaches Classify as this
+        // one-process chain. Pinned, not endorsed: a positive-person check (C1) is still owed.
+        const string host = @"C:\Users\me\AppData\Local\AgentBridge\current\agent-bridge-host.exe";
+        var known = new KnownProcess(20, T0, "the copilot session 1a2b3c4d");
+
+        Assert.Equal(CallerKind.App, Guard(known).Classify([P(30, App, 9)]).Kind);
+        // The pipe's guard (Program.cs) has no desktop-shell check, so the host's own program is its command line too.
+        Assert.Equal(CallerKind.HostCli, new CallerGuard(() => [known], App, hostImage: host).Classify([P(31, host, 9)]).Kind);
+        // Where the desktop shell must be the direct parent (GrantCommands), the orphan is nobody.
+        Assert.Equal(CallerKind.Other, new CallerGuard(() => [known], null, hostImage: host, desktopShell: () => P(4, @"C:\Windows\explorer.exe")).Classify([P(31, host, 9)]).Kind);
+        // What still holds: the same chain cut short, or with the agent still above it, is not the app.
+        Assert.Equal(CallerKind.Other, Guard(known).Classify(new ProcessAncestry([P(30, App, 9)], Complete: false)).Kind);
+        Assert.Equal(CallerKind.Agent, Guard(known).Classify([P(30, App, 9), P(20, @"C:\nodejs\node.exe")]).Kind);
+    }
+
+    [Fact]
     public void The_hosts_MCP_server_under_the_shim_is_the_agent_above_it_and_under_a_shim_with_no_agent_above_it_is_nobody()
     {
         const string host = @"C:\Users\me\AppData\Local\AgentBridge\current\agent-bridge-host.exe";
@@ -134,6 +153,51 @@ public sealed class CallerGuardTests
         // A whole chain: a svchost that is not the Task Scheduler (DcomLaunch, say) sits under services.exe and wininit.exe.
         else if (top == "services") { chain.Add(P(8, @"C:\Windows\System32\services.exe", 1)); chain.Add(P(2, @"C:\Windows\System32\wininit.exe", 0)); }
         else if (top.Length > 0) { chain.Add(P(8, top, 1)); }
+
+        var caller = guard.Classify(chain);
+
+        Assert.Equal(person ? CallerKind.HostCli : CallerKind.Other, caller.Kind);
+        if (!person) { Assert.StartsWith("host command line with no person present", caller.Description); }
+    }
+
+    // #8813: a console opened inside an ssh login (session 0) still has sshd above it. Only an sshd
+    // reached before any unattended launcher or svchost counts, and the session must still be readable.
+    [Theory]
+    [InlineData(true, 0, "conhost|sshd|services")]
+    [InlineData(true, 0, "OpenConsole|conhost|sshd|services")]
+    [InlineData(true, 1, "conhost|sshd|services")]
+    [InlineData(false, -1, "conhost|sshd")]
+    [InlineData(false, 0, "conhost")]
+    [InlineData(false, 0, "conhost|services")]
+    [InlineData(false, 0, "taskhostw|sshd")]
+    [InlineData(false, 0, "conhost|taskhostw|sshd")]
+    [InlineData(false, 0, "conhost|scheduler|sshd")]
+    [InlineData(false, 0, "conhost|svchost|sshd")]
+    [InlineData(false, 0, "conhost|unreadable|sshd")]
+    [InlineData(false, 0, "conhost|nameonly|sshd")]
+    [InlineData(false, 0, "conhost|spoofed|sshd")]
+    [InlineData(false, 0, "conhost|spoofed|services")]
+    public void An_ssh_login_counts_through_a_console_opened_inside_it(bool person, int session, string above)
+    {
+        const string host = @"C:\Users\me\AppData\Local\AgentBridge\current\agent-bridge-host.exe";
+        var guard = new CallerGuard(() => [], App, hostImage: host,
+            sessionOf: _ => session < 0 ? null : (uint)session, scheduler: () => 7);
+        List<PeerProcess> chain = [P(30, host, 9), P(25, @"C:\Program Files\PowerShell\7\pwsh.exe", 5)];
+        var id = 20;
+        foreach (var name in above.Split('|'))
+        {
+            chain.Add(name switch
+            {
+                "scheduler" => P(7, @"C:\Windows\System32\svchost.exe", 1),
+                "sshd" => P(id--, @"C:\Windows\System32\OpenSSH\sshd.exe", 2),
+                // Only the image Windows OpenSSH installs counts, not any file named sshd.exe.
+                "spoofed" => P(id--, @"C:\Users\me\tools\OpenSSH\sshd.exe", 2),
+                "unreadable" => new PeerProcess(id--, T0, null),
+                // An image query that failed leaves the snapshot's bare name (ProcessChain.Windows).
+                "nameonly" => new PeerProcess(id--, T0, "cmd.exe"),
+                _ => P(id--, $@"C:\Windows\System32\{name}.exe", 2),
+            });
+        }
 
         var caller = guard.Classify(chain);
 

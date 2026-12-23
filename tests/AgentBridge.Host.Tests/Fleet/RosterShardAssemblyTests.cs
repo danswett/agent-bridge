@@ -164,6 +164,39 @@ public sealed class RosterShardAssemblyTests
         Apply(mixed[1]);
         Assert.Equal(1, resyncs);
     }
+    // #9117 review: a shard row is checked with every group the host validates, not only the ones the relay advertises.
+    [Fact]
+    public void A_shard_row_carrying_any_validated_metadata_group_keeps_the_machine_and_its_metadata()
+    {
+        string[] metadata = [AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Shared, AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Provenance,
+            AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Meter];
+        var rows = metadata.Select((m, i) =>
+        {
+            var row = JsonNode.Parse(AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Record(m, i == 0 ? "builder-7" : null).GetProperty("sessions")[0].GetRawText())!;
+            row["id"] = $"{i + 1:x16}";
+            row["node"] = $"agent_bridge_{i + 1:x16}";
+            return ($"session-{i + 1:x64}", row.ToJsonString());
+        }).ToList();
+        var machine = Read(Pages([.. rows, ("launch", """{"v":1}""")], pages: 2));
+        Assert.False(machine.Truncated);
+        Assert.Equal(3, machine.Sessions.Count);
+        Assert.All(machine.Sessions, s => Assert.NotNull(s.Metadata));
+    }
+
+    // #9118 review: shard rows read metadata as ReadSession does, so a group the host does not know keeps the machine.
+    [Fact]
+    public void A_shard_row_with_a_group_the_host_does_not_know_keeps_the_machine_and_drops_the_group()
+    {
+        var shared = AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Shared;
+        var row = JsonNode.Parse(AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Record(shared.Insert(shared.Length - 1, AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Future), "builder-7")
+            .GetProperty("sessions")[0].GetRawText())!;
+        row["id"] = $"{1:x16}";
+        row["node"] = $"agent_bridge_{1:x16}";
+        var machine = Read(Pages([($"session-{1:x64}", row.ToJsonString()), ("launch", """{"v":1}""")], pages: 1));
+        Assert.False(machine.Truncated);
+        Assert.Equal(shared, Assert.Single(machine.Sessions).Metadata!.Value.GetRawText());
+    }
+
     [Theory]
     [InlineData("{}")]
     [InlineData("""{"id":"00000000000000aa","node":null,"state":"idle","since":"2026-12-12T08:00:00Z"}""")]

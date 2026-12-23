@@ -18,11 +18,12 @@ public sealed class FleetCardsTests : IAsyncLifetime
     HostConnection local = null!;
     MainViewModel main = null!;
     Func<JsonElement, object?> roster = _ => throw new HostErrorException("refused: not yet");
-    readonly List<JsonElement> asked = [];
+    Func<JsonElement, object?> canRun = _ => throw new HostErrorException("refused: unknown field canRun");
+    readonly List<JsonElement> asked = [], askedCanRun = [];
 
     public async Task InitializeAsync()
     {
-        localHost.On("fleet.list", d => { asked.Add(d.Clone()); return roster(d); });
+        localHost.On("fleet.list", d => d.TryGetProperty("canRun", out _) ? Record(askedCanRun, d, canRun) : Record(asked, d, roster));
         localHost.Start();
         local = localHost.Connect();
         var cards = new CardContext { Deliveries = new Deliveries(local, InlineDispatcher.Instance, clock), Folds = new FoldStore(null), Capabilities = () => local.Capabilities, Host = local, Time = clock };
@@ -35,6 +36,12 @@ public sealed class FleetCardsTests : IAsyncLifetime
         await local.DisposeAsync();
         await localHost.DisposeAsync();
         File.Delete(cacheFile);
+    }
+
+    static object? Record(List<JsonElement> log, JsonElement d, Func<JsonElement, object?> reply)
+    {
+        log.Add(d.Clone());
+        return reply(d);
     }
 
     static object Page(int index, int count, int rows, string? next, object[] sessions) => new
@@ -76,6 +83,29 @@ public sealed class FleetCardsTests : IAsyncLifetime
         Assert.Equal("Last seen 2m ago", main.FleetCards[2].Line2);
     }
 
+    // Showing the page starts a read; a read asked for while it runs ends with it, never at once with no roster (the self-test's
+    // "a card for every machine" waited on the read the page started, and on a slow runner got the old list beside the cards).
+    [Fact]
+    public async Task A_read_asked_for_while_one_runs_ends_when_that_read_does()
+    {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        localHost.OnAsync("fleet.list", async d =>
+        {
+            if (d.TryGetProperty("canRun", out _)) { throw new HostErrorException("refused: unknown field canRun"); }
+            asked.Add(d.Clone());
+            await gate.Task;
+            return Page(0, 1, 1, null, [S(There, 1)]);
+        });
+        main.FleetShown = true;
+        await Wait.UntilAsync(() => asked.Count == 1, "the page's read");
+        var second = main.ReadRosterAsync();
+        Assert.False(second.IsCompleted, "a read asked for while one runs ended before the roster came");
+        gate.SetResult();
+        await second;
+        Assert.Equal(["Lab", "Studio", "Laptop"], main.FleetCards.Select(c => c.Name));
+        Assert.Single(asked);
+    }
+
     [Fact]
     public async Task Running_is_a_disclosure_closed_when_narrow_and_its_state_outlasts_a_refresh()
     {
@@ -101,6 +131,59 @@ public sealed class FleetCardsTests : IAsyncLifetime
         await main.ReadRosterAsync();
         Assert.Same(lab, main.FleetCards.Single(c => c.Name == "Lab"));
         Assert.Equal((true, 7), (lab.RunningOpen, lab.RunningRows.Count));
+    }
+
+    // #7655 (rule 4): Can run from every page of fleet.list canRun, each agent as its host lists it; hidden where not reported; a failed
+    // read keeps the last answer; closed by default when narrow.
+    [Fact]
+    public async Task Can_run_comes_from_every_canRun_page_and_a_failed_read_keeps_it()
+    {
+        roster = _ => Page(0, 1, 0, null, []);
+        canRun = d => d.TryGetProperty("cursor", out _)
+            ? new { machines = new object[] { new { machine = Away, agents = new object[] { new { id = "codex", models = new[] { "gpt-5" } } } } } }
+            : (object)new
+            {
+                machines = new object[]
+                {
+                    new { machine = There, agents = new object[]
+                    {
+                        new { id = "copilot", models = new[] { "gpt-5", "claude-sonnet-4.5" }, efforts = new[] { "low", "high" }, contexts = Array.Empty<string>() },
+                        new { id = "some-new-agent", models = Array.Empty<string>() },
+                        new { id = 7 },
+                    } },
+                    new { machine = Here, agents = Array.Empty<object>() },
+                    new { machine = 5, agents = Array.Empty<object>() },
+                },
+                next = There,
+            };
+        await main.ReadRosterAsync();
+        Assert.Equal(["""{"canRun":true}""", $$"""{"canRun":true,"cursor":"{{There}}"}"""], askedCanRun.Select(a => a.GetRawText()));
+        var lab = main.FleetCards.Single(c => c.Name == "Lab");
+        Assert.Equal((true, "2 agents · 2 models", true), (lab.HasCanRun, lab.CanRunLine, lab.CanRunOpen));
+        Assert.Equal([new FleetCanRunAgent("Copilot", "Models: gpt-5, claude-sonnet-4.5", "Efforts: low, high", null), new FleetCanRunAgent("some-new-agent", null, null, null)], lab.CanRunAgents);
+        Assert.False(main.FleetCards.Single(c => c.Name == "Studio").HasCanRun);
+        Assert.False(main.FleetCards.Single(c => c.Name == "Laptop").HasCanRun);
+
+        canRun = _ => throw new HostErrorException("refused: unknown field canRun");
+        main.FleetNarrow = true;
+        await main.ReadRosterAsync();
+        Assert.Same(lab, main.FleetCards.Single(c => c.Name == "Lab"));
+        Assert.Equal("2 agents · 2 models", lab.CanRunLine);
+        lab.CanRunOpen = false;
+        Assert.Equal((0, "Can run, 2 agents · 2 models, collapsed"), (lab.CanRunAgents.Count, lab.CanRunName));
+    }
+
+    [Fact]
+    public async Task Can_run_is_closed_on_a_narrow_page()
+    {
+        roster = _ => Page(0, 1, 0, null, []);
+        canRun = _ => new { machines = new object[] { new { machine = There, agents = new object[] { new { id = "claude" } } } } };
+        main.FleetNarrow = true;
+        await main.ReadRosterAsync();
+        var lab = main.FleetCards.Single(c => c.Name == "Lab");
+        Assert.Equal((false, "1 agent", 0), (lab.CanRunOpen, lab.CanRunLine, lab.CanRunAgents.Count));
+        lab.CanRunOpen = true;
+        Assert.Equal("Claude", Assert.Single(lab.CanRunAgents).Name);
     }
 
     // Rule 14 (#7737 review): a refresh keeps the rows the page drew, so a focused row's button survives it; a changed row is replaced in
@@ -131,33 +214,28 @@ public sealed class FleetCardsTests : IAsyncLifetime
         Assert.Equal((0, 0), (rows.Count, lab.PreviewSlots));
     }
 
-    // #7737 review: this app's connection makes an ordinary hello, so the host refuses fleet.list (FleetList.Authorize). The page keeps
-    // its machine rows and their summary until a roster is read; once one has been, a refusal keeps the cards, nothing confirmed.
+    // #8867: the roster is the page's only source, so there is no machine-row fallback. Until a roster is read the page has no cards
+    // and no summary (never the machine rows' count); once one has been, a refused read keeps the cards, nothing confirmed.
     [Fact]
-    public async Task A_refused_roster_keeps_the_machine_rows_until_one_is_read()
+    public async Task Until_a_roster_is_read_the_page_has_no_cards_and_no_summary()
     {
-        roster = _ => throw new HostErrorException("refused: fleet.list is for an agent connection that has passed agent.hello");
-        var raised = new List<string?>();
-        main.PropertyChanged += (_, e) => raised.Add(e.PropertyName);
+        roster = _ => throw new HostErrorException("refused: fleet.list");
         await main.ReadRosterAsync();
         Assert.Single(asked);
-        Assert.False(main.FleetCardsShown);
         Assert.Empty(main.FleetCards);
         Assert.NotEmpty(main.MachineRows);
-        Assert.Equal(main.FleetSummary, main.FleetPageSummary);
-        Assert.DoesNotContain(nameof(MainViewModel.FleetCardsShown), raised);
+        Assert.Equal("", main.FleetPageSummary);
 
         var refused = roster;
         roster = _ => Page(0, 1, 1, null, [S(Here, 1)]);
         await main.ReadRosterAsync();
-        Assert.True(main.FleetCardsShown);
-        Assert.Contains(nameof(MainViewModel.FleetCardsShown), raised);
         Assert.Equal(3, main.FleetCards.Count);
+        Assert.Equal("3 machines · 2 online", main.FleetPageSummary);
 
         roster = refused;
         await main.ReadRosterAsync();
-        Assert.True(main.FleetCardsShown);
         Assert.Equal(3, main.FleetCards.Count);
+        Assert.Equal("3 machines · 2 online", main.FleetPageSummary);
     }
 
     // Rule 5 (#7737 review): a Needs you row opens its session as the lane does (§6.1), by the roster's full session id; a row

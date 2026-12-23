@@ -6,9 +6,13 @@ using Xunit;
 
 [Trait("Category", "Network")]
 [Trait("Category", "Process")]
+[Collection(WallClockTimingCollection.Name)]
 public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
 {
     const string Principal = "agent:test/parent";
+    // Every launch here creates a real git worktree, which a loaded release runner can take past the fixture's 10 s (#9040;
+    // trains 50723290100 and 50751316476). Each use is an upper bound, so a longer one only slows a failure.
+    static new readonly TimeSpan Patience = TimeSpan.FromSeconds(90);
 
     LaunchService Service(bool isolated = true, int limit = 10, Func<WorkspaceConfig, WorktreeResult, string, string?>? check = null, string? workspaceDirectory = null,
         int queueMax = 32, TimeSpan? queueWait = null, TimeProvider? time = null)
