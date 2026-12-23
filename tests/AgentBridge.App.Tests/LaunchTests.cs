@@ -1438,6 +1438,16 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.Null(await Transfers.AskAsync(ch, null, LaptopId, "Laptop", TimeSpan.FromSeconds(5), CancellationToken.None));
     }
 
+    // One that serves but whose channel proved no key cannot be signed for: that is a failure to answer, never an empty offer.
+    [Fact]
+    public async Task A_serving_machine_asked_over_a_channel_that_proved_no_key_fails_rather_than_offering_nothing()
+    {
+        remoteHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo(LaptopId, "Laptop", "windows", "0.1.0"), [Capabilities.SessionsRead, TransferProtocol.ServeCapability]));
+        await using var ch = await LocalClient.ConnectAsync(remoteHost.Endpoint, TimeSpan.FromSeconds(5), CancellationToken.None);
+
+        await Assert.ThrowsAsync<IOException>(() => Transfers.AskAsync(ch, null, LaptopId, "Laptop", TimeSpan.FromSeconds(5), CancellationToken.None));
+    }
+
     [Fact]
     public async Task A_session_from_a_third_machine_is_brought_to_another_with_a_command_signed_for_the_machine_it_is_on()
     {
