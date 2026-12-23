@@ -49,7 +49,7 @@ public sealed class ClaudeClient(IAcpLines lines)
                 catch (JsonException) { continue; }
                 using var parsed = doc;
                 var m = doc.RootElement;
-                Activity?.Invoke(new(null, [], []));
+                Activity?.Invoke(new(Text(m, "session_id"), Blocks(m, "assistant", "tool_use", "id"), Blocks(m, "user", "tool_result", "tool_use_id")));
                 switch (Text(m, "type"))
                 {
                     // The runtime also echoes our own control_response lines back; their request ids are never pending, so they fall through.
@@ -134,6 +134,10 @@ public sealed class ClaudeClient(IAcpLines lines)
     // A capability list is an array of strings; anything else names nothing.
     static IReadOnlyList<string> Names(JsonElement e) => e.ValueKind == JsonValueKind.Array ? [.. e.EnumerateArray().Where(c => c.ValueKind == JsonValueKind.String).Select(c => c.GetString()!)] : [];
     static JsonElement Kept(JsonElement e) => e.ValueKind == JsonValueKind.Undefined ? default : e.Clone();
+    // The ids a line of that type names in its message.content blocks of that kind: tool calls started (assistant tool_use) or finished (user tool_result).
+    static IReadOnlyList<string> Blocks(JsonElement m, string type, string kind, string id) =>
+        Text(m, "type") == type && Prop(Prop(m, "message"), "content") is { ValueKind: JsonValueKind.Array } content
+            ? [.. content.EnumerateArray().Where(b => Text(b, "type") == kind).Select(b => Text(b, id)).OfType<string>()] : [];
 }
 // command_lifecycle: the state ("queued", "started", "completed", "cancelled") of the message written under that uuid.
 public sealed record ClaudeLifecycle(string Uuid, string State, string? SessionId);
