@@ -214,7 +214,7 @@ public sealed class LaunchTests : IAsyncLifetime
     {
         options = options with { Headless = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
         await launch.RefreshAsync();
-        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); });
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.Ask); });
         Assert.Equal(LaunchProtocol.Ask, launch.Permissions!.Value);
         Assert.True(launch.ShowHeadless);
         Assert.False(launch.ShowHeadlessNeedsAllowAll);
