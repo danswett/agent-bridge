@@ -382,3 +382,48 @@ test('late text of turn A stays under A, in order, while B and C arrive; B and C
   assert.equal(held[1].live.response ?? null, null);
   assert.equal(held[2].live.response ?? null, null);
 });
+
+// #9100: how many replies the host recorded, asked for with the newest page only, of a host that offers it.
+for (const offered of [true, false]) {
+  test(`the newest page ${offered ? 'asks for' : 'does not ask for'} the host's reply count, and an earlier page never does`, async () => {
+    const asked = [];
+    const at = new Date().toISOString();
+    const page = (n, before) => ({ turns: [{ id: turn(n), at, prompt: { text: `p${n}` }, parts: [], partsMore: 0, truncated: false, unreadable: false }], before, start: before ? null : { at, limited: false }, partial: false, replyCount: offered ? 4 : null, lastReply: offered ? 'cmVwbHk' : null, lastReplyTurn: offered ? turn(n) : null });
+    const client = {
+      closed: false,
+      capabilities: [HISTORY.capability, ...(offered ? [HISTORY.repliesCapability] : [])],
+      history: async (id, options) => { asked.push(options); return options.before ? page(1, null) : page(2, 'c1'); },
+    };
+    const store = new HistoryStore({ current: () => ({ client }) });
+    const opened = await store.open('h', ID);
+    assert.deepEqual(opened.replies, offered ? { count: 4, lastReply: 'cmVwbHk', lastTurn: turn(2) } : null);
+    await store.loadEarlier('h', ID);
+    assert.deepEqual(asked.map((o) => o.replies), [offered ? true : undefined, undefined]);
+    assert.deepEqual(store.get('h', ID).replies, offered ? { count: 4, lastReply: 'cmVwbHk', lastTurn: turn(2) } : null, 'an earlier page keeps the newest page\'s count');
+  });
+}
+
+// #9126 review (Q2): a stale earlier cursor walks back from the newest page, which says the replies now.
+test('the newest page a stale cursor walks back from replaces the reply count the store held', async () => {
+  const at = new Date().toISOString();
+  const t = (n) => ({ id: turn(n), at, prompt: { text: `p${n}` }, parts: [], partsMore: 0, truncated: false, unreadable: false });
+  const newest = [
+    { turns: [t(2)], before: 'c1', start: null, partial: false, replyCount: 1, lastReply: 'r1', lastReplyTurn: turn(2) },
+    { turns: [t(2), t(3)], before: 'c2', start: null, partial: false, replyCount: 2, lastReply: 'r2', lastReplyTurn: turn(3) },
+  ];
+  const asked = [];
+  const client = {
+    closed: false,
+    capabilities: [HISTORY.capability, HISTORY.repliesCapability],
+    history: async (id, options) => {
+      asked.push(options);
+      if (options.before === 'c1') { return { stale: true }; }
+      return newest.shift();
+    },
+  };
+  const store = new HistoryStore({ current: () => ({ client }) });
+  assert.deepEqual((await store.open('h', ID)).replies, { count: 1, lastReply: 'r1', lastTurn: turn(2) });
+  await store.loadEarlier('h', ID);
+  assert.deepEqual(asked.map((o) => o.before ?? null), [null, 'c1', null]);
+  assert.deepEqual(store.get('h', ID).replies, { count: 2, lastReply: 'r2', lastTurn: turn(3) });
+});
