@@ -15,6 +15,7 @@ public sealed class HeadlessHistoryTests
         using var fixture = new Fixture();
         Fixture.Append(fixture.CopilotSession(Typed, 100), Copilot.User("typed", 1), Copilot.Assistant("done", 2), Copilot.TurnEnd(3));
         fixture.Processes.Run(AgentKind.Copilot, 100);
+        Listed(fixture, Headless, 101);
         await using var source = fixture.Source();
         await source.RefreshAsync();
         var asked = new List<(string, string?, int)>();
@@ -36,7 +37,9 @@ public sealed class HeadlessHistoryTests
     public async Task A_headless_page_is_redacted_for_a_reader_that_is_not_the_person()
     {
         using var fixture = new Fixture();
+        Listed(fixture, Headless, 101);
         await using var source = fixture.Source();
+        await source.RefreshAsync();
         var question = new Question { Id = "q1", Kind = QuestionKind.Approval, Message = "run it?", AskedAt = DateTimeOffset.UnixEpoch, Input = "secret" };
         var kept = new HistoryResult
         {
@@ -46,4 +49,46 @@ public sealed class HeadlessHistoryTests
         var page = (HistoryResult)(await service.HandleAsync(null!, HistoryProtocol.Op, JsonSerializer.SerializeToElement(new { id = Headless }, ProtocolJson.Options)))!;
         Assert.Null(page.Turns!.Single().Parts.Single().Question!.Input);
     }
+
+    // #8316 review: a session discovery no longer lists is missing, as session.get says, though its keeper kept a transcript.
+    [Fact]
+    public async Task A_session_no_longer_listed_is_missing_though_its_keeper_kept_a_transcript()
+    {
+        using var fixture = new Fixture();
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var asked = 0;
+        var service = new SessionService(source, new MachineInfo("machine1", "Fixture", "windows", "0.1.0")) { HeadlessHistory = (_, _, _) => { asked++; return Kept(); } };
+        var page = (HistoryResult)(await service.HandleAsync(null!, HistoryProtocol.Op, JsonSerializer.SerializeToElement(new { id = Headless }, ProtocolJson.Options)))!;
+        Assert.True(page.Missing);
+        Assert.Null(page.Turns);
+        Assert.Equal(0, asked);
+    }
+
+    // #8316 review: the keeper's transcript is read off the relay's dispatcher, which serves every peer's frames.
+    [Fact]
+    public async Task The_kept_transcript_is_read_off_the_callers_thread()
+    {
+        using var fixture = new Fixture();
+        Listed(fixture, Headless, 101);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        using var reading = new ManualResetEventSlim();
+        var service = new SessionService(source, new MachineInfo("machine1", "Fixture", "windows", "0.1.0"))
+        {
+            HeadlessHistory = (_, _, _) => { reading.Wait(TimeSpan.FromSeconds(5)); return Kept(); },
+        };
+        var pending = service.HandleAsync(null!, HistoryProtocol.Op, JsonSerializer.SerializeToElement(new { id = Headless }, ProtocolJson.Options));
+        Assert.False(pending.IsCompleted);
+        reading.Set();
+        Assert.Equal("kept", ((HistoryResult)(await pending.WaitAsync(TimeSpan.FromSeconds(10)))!).Turns!.Single().Prompt!.Text);
+    }
+
+    static void Listed(Fixture fixture, string id, int pid)
+    {
+        Fixture.Append(fixture.CopilotSession(id, pid), Copilot.User("own", 1), Copilot.TurnEnd(2));
+        fixture.Processes.Run(AgentKind.Copilot, pid);
+    }
+
+    static HistoryResult Kept() => new() { Turns = [new HistoryTurn { Id = "k1", Kind = TurnKind.User, At = DateTimeOffset.UnixEpoch, Prompt = new HistoryPrompt { Text = "kept" } }] };
 }

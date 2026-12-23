@@ -525,7 +525,7 @@ public sealed class SessionService
         if (HistoryProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
         var limit = request.Limit ?? HistoryLimits.DefaultTurns;
         // A headless session's page is its keeper's, redacted for another reader as any other's is (#8316 review).
-        var headless = HeadlessHistory?.Invoke(request.Id, request.Before, limit);
+        var headless = HeadlessHistory is { } keeper ? await source.KeptHistoryAsync(request.Id, () => keeper(request.Id, request.Before, limit)) : null;
         var result = headless ?? await source.HistoryAsync(request.Id, request.Before, limit);
         // Only a reader that asked sees the new fields (#9100): a stricter one never meets them.
         if (headless is null && request.Replies == true && request.Before is null && source.ServesReplies) { result = source.WithReplies(request.Id, result); }
