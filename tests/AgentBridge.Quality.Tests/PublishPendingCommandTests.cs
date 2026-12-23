@@ -276,7 +276,7 @@ public sealed class PublishPendingCommandTests
         // Main's line: Head, then Sha (the latest release, v0.1.19).
         public string Releases = Release("v0.1.19", minutes: 5 * 60), Dispatches = "", Main = Head, R0 = Ring(Head), Full = PublishPendingCommandTests.Full(Head),
             Daily = Whole(9, "success"), Rings = "", Tagged = Sha, Plan = """{"name":"plan","conclusion":"success"}""", DailyJobs = "", Compare = "ahead", Trains = "",
-            Commits = Commit(Head, Sha) + "\n" + Commit(Sha, Older, 6);
+            Commits = Commit(Head, Sha) + "\n" + Commit(Sha, Older, 6), Workflows = "";
         public List<string[]> Calls = [];
         public string Check(string train = "true")
         {
@@ -288,7 +288,8 @@ public sealed class PublishPendingCommandTests
         {
             Calls.Add(args.ToArray());
             var path = args[1] == "-X" ? args[3] : args[1];
-            return (0, path.StartsWith("repos/o/r/releases?", StringComparison.Ordinal) ? Releases :
+            return (0, args[^1] == PublishPendingCommand.WorkflowChanges ? Workflows :
+                path.StartsWith("repos/o/r/releases?", StringComparison.Ordinal) ? Releases :
                 path.Contains("event=workflow_dispatch&status=completed", StringComparison.Ordinal) ? Rings :
                 path.Contains("event=workflow_dispatch", StringComparison.Ordinal) ? Dispatches :
                 path.StartsWith("repos/o/r/actions/runs/7/jobs?", StringComparison.Ordinal) ? Plan :
@@ -356,6 +357,21 @@ public sealed class PublishPendingCommandTests
         new Train { Commits = Line(), R0 = rings, Full = full, Dispatches = Dispatch("Release train " + Older) }
             .Waits($"the train ran for {Older} already (run 7, failure); it waits for a newer green commit");
         new Train { Compare = "diverged" }.Waits($"{Head} doesn't follow v0.1.19's commit (diverged)");
+        // #9490: a train of a commit behind a workflow change runs main's workflow on older tools; it waits, and the head itself is never compared.
+        var skewed = new Train { Commits = Line(), R0 = rings, Full = full, Workflows = ".github/workflows/ci.yml" };
+        skewed.Waits($"the train waits: main's workflows changed after {Older} (.github/workflows/ci.yml), and a train runs main's workflow on its commit (#9490); it waits for a green commit after them");
+        Assert.Contains(skewed.Calls, c => c.SequenceEqual(["api", $"repos/o/r/compare/{Older}...{Head}", "--jq", PublishPendingCommand.WorkflowChanges]));
+        var atHead = new Train { Workflows = ".github/workflows/ci.yml" };
+        Assert.StartsWith($"dispatched the release train for {Head}", atHead.Check());
+        Assert.DoesNotContain(atHead.Calls, c => c[^1] == PublishPendingCommand.WorkflowChanges);
+    }
+
+    [Fact]
+    [Trait("Category", "Process")]
+    public void The_release_guard_reads_the_same_workflow_changes_as_the_train()
+    {
+        var ci = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"));
+        Assert.Contains($"--jq '{PublishPendingCommand.WorkflowChanges}'", ci, StringComparison.Ordinal);
     }
     // The permanent win-arm64 waiver (#2454): Dec 15, one app-installer (win-arm64) failure in the daily ring held the train 20 hours.
     [Fact]

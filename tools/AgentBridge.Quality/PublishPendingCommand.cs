@@ -14,6 +14,8 @@ static class PublishPendingCommand
     internal static readonly TimeSpan TrainInterval = TimeSpan.FromHours(4);
     // How far behind main's head the train may reach for a green commit (Eng R3, Dec 17).
     static readonly TimeSpan MaxBehind = TimeSpan.FromHours(8);
+    // A compare's workflow files (#9490), or its whole list when GitHub cut it at 300 and one may hide; ci.yml's plan guard reads the same.
+    internal const string WorkflowChanges = """if (.files | length) >= 300 then "over 300 files" else ([.files[].filename | select(startswith(".github/workflows/"))] | join(" ")) end""";
     [QualityCommand("publish-pending", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) =>
         Run(args, output, Execute, () => DateTimeOffset.Now, Thread.Sleep);
@@ -291,6 +293,14 @@ static class PublishPendingCommand
         {
             var ancestry = Call(["api", $"{root}/compare/{released}...{candidate}", "--jq", ".status"], $"couldn't compare {candidate} with {latest}'s commit").Trim();
             if (ancestry != "ahead") return $"{candidate} doesn't follow {latest}'s commit ({ancestry})";
+        }
+        // #9490: the train runs main's workflow on the candidate's checkout, so a workflow changed since then passes options the candidate's
+        // tools don't know (8304b85: --first-classes, every shard red). The plan guard refuses it too; here the train waits instead.
+        if (candidate != head)
+        {
+            var changed = Call(["api", $"{root}/compare/{candidate}...{head}", "--jq", WorkflowChanges], $"couldn't compare {candidate} with main's head {head}").Trim();
+            if (changed.Length > 0)
+                return $"the train waits: main's workflows changed after {candidate} ({changed}), and a train runs main's workflow on its commit (#9490); it waits for a green commit after them";
         }
         Call(["api", "-X", "POST", $"{root}/actions/workflows/{workflow}/dispatches", "-f", "ref=main", "-f", "inputs[release]=train", "-f", "inputs[use_ab_ci]=true",
             "-f", $"inputs[commit]={candidate}"], "dispatching the release train failed");
