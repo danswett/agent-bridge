@@ -123,7 +123,14 @@ public sealed class MachineUpdateViewModel : Observable
     internal string? NowRequest => nowRequest;
     internal UpdateCommandResult? NowResult { get; private set; }
     internal UpdateState? Shown => State;
-    internal bool Checking => busy || State?.Phase == UpdatePhase.Checking;
+    internal bool Checking => busy || State?.Phase == UpdatePhase.Checking || CheckAsked;
+    internal bool NowInFlight => nowInFlight;
+    // A check the machine accepted, until it is seen to finish (#8208). The host answers with its last reported state before its
+    // app takes the ask, so that answer says nothing: the check ends with a newer checkedAt, a last naming it, or its request
+    // seen and then gone (v1-update.md), or with the connection.
+    (string Request, long Connection, DateTimeOffset? CheckedAt, bool Seen)? asked;
+    bool CheckAsked => asked is { } a && a.Connection == machine.Host.ConnectionNumber && machine.Host.Update is var s
+        && s?.Last?.Request != a.Request && s?.CheckedAt == a.CheckedAt && !(a.Seen && s?.Request != a.Request);
     bool NowAvailable => !retired && !busy && !machine.IsLocal && !machine.Offline
         && machine.Host.State == LinkState.Connected && machine.Host.Can(UpdateProtocol.Capability)
         && State is { CanUpdateNow: true, Available: not null };
@@ -256,6 +263,11 @@ public sealed class MachineUpdateViewModel : Observable
                 replyOf = before;
                 replyConnection = connection;
             }
+            if (op == UpdateProtocol.Check && result.Outcome == UpdateAck.Accepted && connection == machine.Host.ConnectionNumber)
+            {
+                asked = (command.Request!, connection, before?.CheckedAt, false);
+                asked = CheckAsked ? asked.Value with { Seen = machine.Host.Update?.Request == command.Request } : null;
+            }
             requestNote = result.Outcome == UpdateAck.Accepted && command.Now is not null && result.State is null or { Phase: UpdatePhase.Idle };
             note = result.Outcome == UpdateAck.Accepted ? requestNote ? "Update requested." : null
                 : command.Now is not null ? result.Outcome == UpdateAck.Confirm ? null : UpdateNowWords.NotUpdated(result.Code, result.RetryAt ?? State?.UpdateNowAt)
@@ -286,6 +298,7 @@ public sealed class MachineUpdateViewModel : Observable
     internal void Changed()
     {
         if (!NowCurrent) { Close(); }
+        if (asked is { } a) { asked = !CheckAsked ? null : a with { Seen = a.Seen || machine.Host.Update?.Request == a.Request }; }
         Raise(nameof(CanUpdateNow));
         Raise(nameof(Name));
         Raise(nameof(StatusText));
