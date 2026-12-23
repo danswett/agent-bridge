@@ -46,6 +46,21 @@ public sealed class LiteDeliver(
     internal bool ClaimDirect(Guid request, object token) { lock (laning) { return !laning.ContainsKey(request) && directs.TryAdd(request, token); } }
     internal bool ClaimLane(Guid request) { lock (laning) { if (directs.ContainsKey(request)) { return false; } Laning(request, 1); return true; } }
     internal bool DirectHeld(Guid request) => directs.ContainsKey(request);
+    // #8562 review: the doorbell reason read as each lane request was routed. A same-ID replay routes nothing, so it reports this one, not
+    // the reader's proof now. In memory and bounded: after a restart or an eviction a replay reports none, never a reason that did not apply.
+    internal const int RoutedDoorbellsMax = 1024;
+    readonly Dictionary<(Guid, DeliverySender), string?> routedDoorbells = [];
+    readonly Queue<(Guid, DeliverySender)> routedOrder = new();
+    void RoutedDoorbell(Guid request, DeliverySender sender, string? doorbell)
+    {
+        lock (routedDoorbells)
+        {
+            if (!routedDoorbells.TryAdd((request, sender), doorbell)) { return; }
+            routedOrder.Enqueue((request, sender));
+            while (routedOrder.Count > RoutedDoorbellsMax) { routedDoorbells.Remove(routedOrder.Dequeue()); }
+        }
+    }
+    string? RoutedDoorbellOf(Guid request, DeliverySender sender) { lock (routedDoorbells) { return routedDoorbells.GetValueOrDefault((request, sender)); } }
     internal DeliveryLaneScheduler? Lane { get; init; }
     internal AgentBridge.Host.Fleet.Grants.GrantAudience? Receiver { get; init; }
     // Unset or off, delivery keeps the legacy path.
@@ -179,14 +194,14 @@ public sealed class LiteDeliver(
             $"{body.Principal.Machine}/{body.Principal.SenderId}");
         var request = Guid.Parse(body.Request);
         // The notice is kept by request id alone, so only a dropped or unconfirmed answer takes it: a refused reuse of the id learns nothing.
-        LiteDelivery Told(DeliveryOfferStatus status)
+        LiteDelivery Told(DeliveryOfferStatus status, string? doorbell)
         {
             if (status.State is DeliveryOfferState.Refused or DeliveryOfferState.Dropped)
             { LiteRefusals.Log(log, target, body.Request, LiteRefusalCause.Lane); }
             // Audit item 6: a host-wide stop outranks the lane's own reason. Read after Query: its stop lock never nests in the lane's.
             if (status.Overdue && Composition?.DeliveryStopped is { } stop) { status = status with { Deferral = new("lane-stopped", stop.Since) }; }
             // Told answers only Offer outcomes except a refused query: any state but refused or dropped took this body against the journal.
-            var told = FromLane(status) with { LaneBody = status.State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped), Doorbell = DoorbellOff(id) };
+            var told = FromLane(status) with { LaneBody = status.State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped), Doorbell = doorbell };
             return status.State is DeliveryOfferState.Dropped or DeliveryOfferState.Unconfirmed && Notices?.Describe(request) is { } notice
                 ? told with { Code = notice } : told;
         }
@@ -210,8 +225,8 @@ public sealed class LiteDeliver(
             if (history.BoundTarget(request, sender) is { } bound && NamesNode(bound, target)) { id = bound; }
             var prior = history.Query(request, id, sender);
             // A false fence forbids new admission while Offer verifies the existing body's HMAC.
-            if (prior.State != DeliveryOfferState.Refused) { return Told(Offer(request, id, sender, laneBody, () => false)); }
-            if (query) { return Told(prior); }
+            if (prior.State != DeliveryOfferState.Refused) { return Told(Offer(request, id, sender, laneBody, () => false), RoutedDoorbellOf(request, sender)); }
+            if (query) { return Told(prior, RoutedDoorbellOf(request, sender)); }
             if (Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
         }
         if (lane is not null) { Resolve(); }
@@ -263,7 +278,10 @@ public sealed class LiteDeliver(
             // Owner P0, messages never time out: mail the mailbox files skips the read (Offer never sizes filed mail). It waited on the
             // injector's One behind typing and screen reads, gate allowed to queued up to 21 s (Dec 14), past the sender's ack timeout.
             var fit = lane.Files(durable, sender, priority) ? null : await ComposerFitAsync(pid, ct);
-            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, fit));
+            var offered = Offer(request, id, sender, laneBody, Current, Revoked, durable, fit);
+            var bell = DoorbellOff(id);
+            if (offered.State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped)) { RoutedDoorbell(request, sender, bell); }
+            return Told(offered, bell);
             }
             finally { Laning(request, -1); }
         }

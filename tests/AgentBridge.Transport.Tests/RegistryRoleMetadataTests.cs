@@ -75,6 +75,9 @@ public sealed class RegistryRoleMetadataTests
         Assert.Equal("bad-record", Direct(changed));
     }
 
+    const string Long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; // "o/" + Long is one past the 128-character cap
+    const string Seg100 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const string Seg101 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; // one past a segment's 100
     const string U1 = "00000000-0000-4000-8000-000000000001", U2 = "00000000-0000-4000-8000-000000000002", Sha = "0123456789abcdef0123456789abcdef01234567";
     const string Launch = $$"""{"requestId":"{{U1}}","launcherKind":"agent","launcherSessionId":"{{U2}}","launcherActivationId":"{{U1}}","leadSessionId":"{{U2}}","leadActivationId":"{{U1}}"}""";
     const string Work = $$"""{"project":"agent-bridge","provider":"github","repository":"danswett_agent-bridge","refs":[{"kind":"pr","id":"8837","head":"{{Sha}}"},{"kind":"issue","id":"4969"}],"branch":"builder/roster-4969","head":"{{Sha}}","worktreeId":"wt_1","statusRef":"s1"}""";
@@ -87,6 +90,10 @@ public sealed class RegistryRoleMetadataTests
     [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","known"]],"launch":[0,{"requestId":"{{U1}}","launcherKind":"person","leadSessionId":"{{U2}}","leadActivationId":"{{U1}}"}]}""")]
     [InlineData($$"""{"o":[[1,"{{At}}","person-claim","untrusted","known"]],"assignment":[0,{"project":"p","provider":"ado","repository":"r","refs":[]}]}""")]
     [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","unknown"]],"assignment":[0,null]}""")]
+    // R4b-1 (#8950): a repository is an id or an owner/name label, as the committed work claim holds it.
+    [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","known"]],"assignment":[0,{"project":"p","provider":"github","repository":"danswett/agent-bridge","refs":[]}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","known"]],"assignment":[0,{"project":"p","provider":"github","repository":"my-org/x.github.io","refs":[]}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","known"]],"assignment":[0,{"project":"p","provider":"github","repository":"o/{{Seg100}}","refs":[]}]}""")]
     public void Launch_and_assignment_metadata_is_retained_losslessly(string metadata)
     {
         using var doc = JsonDocument.Parse(metadata);
@@ -103,7 +110,19 @@ public sealed class RegistryRoleMetadataTests
     [InlineData($"\"requestId\":\"{U1}\"", "\"requestId\":\"000000000000400080000000000000001\"")]
     [InlineData("\"host-observed\",\"untrusted\"", "\"person-claim\",\"untrusted\"")]
     [InlineData("\"provider\":\"github\"", "\"provider\":\"gitlab\"")]
-    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"danswett/agent-bridge\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"danswett/agent/bridge\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"../agent-bridge\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"danswett/..\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"danswett/.git\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"/agent-bridge\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"danswett/\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"danswett\\\\agent-bridge\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"https://github.com/danswett/agent-bridge\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"danswett.x\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"o/" + Long + "\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"" + Seg101 + "/x\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"x/" + Seg101 + "\"")]
+    [InlineData("\"project\":\"agent-bridge\"", "\"project\":\"danswett/agent-bridge\"")]
     [InlineData("\"kind\":\"issue\"", "\"kind\":\"commit\"")]
     [InlineData("\"id\":\"4969\"}", "\"id\":\"4969\",\"head\":\"" + Sha + "\"}")]
     [InlineData("\"id\":\"4969\"}", "\"id\":\"4969\",\"title\":\"x\"}")]
