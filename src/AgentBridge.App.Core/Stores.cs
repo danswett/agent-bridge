@@ -254,8 +254,21 @@ public sealed record AppPreferences
     // started (#384). Never set for an upgrader, whose file already exists.
     public bool GuidePending { get; init; }
 
-    // A missing file is a first run. An unreadable one is not: it belongs to someone who has used the app.
-    public static bool IsFirstRun(string path) => !File.Exists(path);
+    // A missing file is a first run, and so is one holding only the migration's marker, which a first start saves before
+    // anything else (#8782 review). An unreadable one is not: it belongs to someone who has used the app.
+    public static bool IsFirstRun(string path)
+    {
+        if (!File.Exists(path)) { return true; }
+        try
+        {
+            return JsonNode.Parse(File.ReadAllText(path)) is JsonObject { Count: 1 } file
+                && file.Single() is var only
+                && string.Equals(only.Key, JsonNamingPolicy.CamelCase.ConvertName(nameof(UpdateWhenMigrated)), StringComparison.OrdinalIgnoreCase)
+                && only.Value?.GetValueKind() == JsonValueKind.True;
+        }
+        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException or ArgumentException or InvalidOperationException) { return false; }
+    }
+
     // Not now on the card for an agent installed after the bridge (#231): the version each agent
     // was dismissed at, by agent id. A different version is a new offer; the row's own Set up stays.
     public IReadOnlyDictionary<string, string>? AgentOffersDismissed { get; init; }

@@ -322,6 +322,25 @@ public sealed class InstallWindowTests
         finally { File.Delete(file); }
     }
 
+    // #8782 review: the marker a first start saves before anything else still reads as a first run, so a first start that
+    // stopped before saving its guide opens Get started next time. Anything more in the file is an existing install.
+    [Fact]
+    public void A_file_holding_only_the_marker_is_still_a_first_run()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            AppPreferences.Load(file);
+            Assert.True(AppPreferences.IsFirstRun(file));
+
+            File.WriteAllText(file, """{"updateWhenMigrated":true,"toasts":false}""");
+            Assert.False(AppPreferences.IsFirstRun(file));
+            File.WriteAllText(file, """{"updateWhenMigrated":false}""");
+            Assert.False(AppPreferences.IsFirstRun(file));
+        }
+        finally { File.Delete(file); }
+    }
+
     // #8782 review: an ordinary save waits while another app session holds the file for its migration's read, comparison
     // and write.
     [Fact]
