@@ -1502,6 +1502,7 @@ function machineTile({ name, header = null, raw, health, now, sessions = [], ros
   return h('section', { class: 'machine-tile', 'aria-label': name }, header, h('div', { class: 'tile-body' },
     machineHealth(health),
     h('p', { class: 'tile-measured' }, measurementAge(health, now)),
+    roster && !roster.verified ? h('p', { class: 'tile-unverified', title: 'Sessions and health from an unsigned roster record' }, 'Unverified') : null,
     h('div', { class: 'tile-running' }, toggle, contents),
     h('div', { class: 'tile-actions' },
       why ? h('p', { class: 'tile-actions-note' }, why)

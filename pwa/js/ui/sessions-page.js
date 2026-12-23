@@ -1218,7 +1218,7 @@ export class SessionsPage {
       facts: this.facts,
       sessions: (id) => cards.get(id)?.sessions ?? [],
       health: (id) => cards.get(id)?.health ?? null,
-      roster: (id) => { const c = cards.get(id); return c ? { complete: c.complete, total: c.total } : null; },
+      roster: (id) => { const c = cards.get(id); return c ? { complete: c.complete, total: c.total, verified: c.verified } : null; },
       known: connection.known ?? null,
       forget: this.forget,
       updates: this.updates,
