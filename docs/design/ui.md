@@ -1141,9 +1141,11 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
 - **Title:** the session name.
 - **One meta line:** glyph · status text (rule set §2.2) · machine · repo. A phone's is
   shorter (below).
-- **Actions:** icon buttons with tooltips: Pin, Details (everything removed from rows),
-  and toggle inspector. End session lives in Details on desktop, and in the overflow menu
-  on phones.
+- **Actions:** icon buttons with tooltips: Pin, then Details (everything removed from rows)
+  at two panes, or at three panes one inspector toggle in its place, as on Windows: "Hide the
+  inspector" or "Show the inspector", with whether it is open (#1247). Details is in the
+  inspector there, so no second button stands for it. End session lives in Details on
+  desktop, and in the overflow menu on phones.
 - **Phone:** Back (to the list) leads the header, and Pin, Details and End session are in its
   overflow menu.
 - **Phone: at rest (#620; the owner, 2026-11-05).** The title, one meta line and the tabs: 152
@@ -1825,8 +1827,19 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   The accepted #2144/#2146 rules also require no automatic view movement or collapse of an
   unread answer, "N new · Jump to first unread", an owner's "Waiting" or "Queued" with
   "Starts after the current run" until its own reply, and "Reply not shown. Retry" with a
-  44 px Retry button instead of a gap. Remaining unread/queue/missing-reply UX is C2, not
-  implemented or declared complete by C1; these rules supersede the older H3 wording for C2.
+  44 px Retry button instead of a gap. C2 now marks the first deferred reply turn while the
+  person is scrolled back and offers "N new · Jump to first unread". It counts reply turns
+  once, not streaming updates or prompts without replies, and jumps to the first in transcript
+  order without rejoining the latest. Reaching the bottom clears the marker and count.
+  A prompt already drawn without a reply, such as a carried notice, counts as unread when its
+  first reply arrives after the scroll back, and stays where it was drawn. The button stands
+  above Jump to latest or Question waiting, whichever shows, and like Jump to latest is lifted
+  clear of a question's options or approval buttons, or hidden if nowhere clear is left.
+  Deferred replies announce politely once per turn: "New reply" for the person's answer,
+  "Scheduled run replied" for scheduled and notification replies, with the unread count.
+  This does not complete turn-specific unread persistence, queued-owner states, missing-reply
+  UX, delivery receipts or physical installed-device verification; C1 did not declare those complete.
+  These rules supersede the older H3 wording for C2.
   It opens at the end, on the latest reply, and stays there as replies arrive until the person
   scrolls; once they scroll, a new reply never moves the view (#1635, #1646).
   In the Windows app a new reply that arrives whole and does not fit the view, from its first
@@ -2428,7 +2441,11 @@ machine, online ones first, then the account's offline machines (#213):
        go working, idle, needs you, ending, error, not confirmed, a state it does not know reading
        "not confirmed" (count) and "Not confirmed yet" (row); its rows do
        not open a session yet. Every machine has names, chosen or not, with no new link or request.
-       Empty or missing data, or no live record, produces no list. **View sessions** and **Show sessions**
+       Empty or missing data, or no live record, produces no list. A complete live record with no
+       sessions reads "No sessions running", never the host's own count. A partial one (`truncated`, the
+       legacy companion or a discovery hold, roster.md Dual view) says so: "64 idle · partial, 64 of
+       100" and "Show 64 of 100", or "partial" and "Show 64 listed" with no `total`; with no rows,
+       "100 sessions · none listed" or "Partial · none listed". **View sessions** and **Show sessions**
        keep the existing machine callback. Can run stays absent when unreported.
     6. **Launch here.** In Actions when the machine is Online and not View only. Opens the New
        session flow (§6.15) with this machine chosen. Offline, View only and "Discovery held" hide it, and a

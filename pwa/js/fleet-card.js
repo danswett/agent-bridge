@@ -9,22 +9,29 @@ function running(state) {
 }
 
 const text = (v) => (typeof v === 'string' && v ? v : null);
+// The record is the relay's, unsigned: a row without a usable id is dropped, not the whole card.
+const rowId = (s) => (typeof s?.id === 'string' && s.id ? s.id : Number.isInteger(s?.id) ? String(s.id) : null);
 
 // entry: a FleetRegistryView snapshot entry, or undefined. null unless the relay holds a live record.
 export function rosterCard(entry) {
   const record = entry?.live ? entry.record : null;
   if (!record) { return null; }
-  const sessions = (Array.isArray(record.sessions) ? record.sessions : []).map((s) => ({
-    id: String(s.id), title: text(s.name), running: running(s.state),
+  const sessions = (Array.isArray(record.sessions) ? record.sessions : []).filter((s) => s && typeof s === 'object' && rowId(s)).map((s) => ({
+    id: rowId(s), title: text(s.name), running: running(s.state),
     model: text(s.model), effort: text(s.effort), context: text(s.contextTier),
   }));
-  // complete: the record holds every session; a truncated one is only the newest rows (roster.md).
-  return { sessions, health: loadBand(record.health?.load), complete: record.truncated !== true };
+  // A legacy companion or a discovery hold is partial (roster.md, Dual view): its rows are not all.
+  const complete = record.truncated !== true;
+  // A total under the retained rows ("64 of 10") is malformed: the partial total is unknown.
+  const total = !complete && Number.isInteger(record.total) && record.total >= sessions.length ? record.total : null;
+  return { sessions, health: loadBand(record.health?.load), complete, total };
 }
 
 // The host's health band and when it was measured; never a figure (roster.md, `health.load`).
+// A stale reading is the valid not-measured band and keeps when it was last measured; an unsupported band is
+// wholly unmeasured: no state or time, never "not measured, updated N s ago".
 function loadBand(load) {
-  const word = ['healthy', 'tight', 'full'].includes(load?.value) ? load.value : 'not-measured';
-  const at = Date.parse(load?.measuredAt ?? '');
-  return { word, state: text(load?.state), measuredAt: Number.isFinite(at) ? at : null };
+  if (!['healthy', 'tight', 'full', 'not-measured'].includes(load?.value)) { return { word: 'not-measured', state: null, measuredAt: null }; }
+  const at = Date.parse(load.measuredAt ?? '');
+  return { word: load.value, state: text(load.state), measuredAt: Number.isFinite(at) ? at : null };
 }
