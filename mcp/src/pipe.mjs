@@ -131,7 +131,12 @@ export class PipeClient {
     if (!entry) return;
     this.pending.delete(message.re);
     if (message.ok) entry.resolve(message.result);
-    else entry.reject(new PipeError(scrubHostText(message.error ?? 'The host refused the request.', this.sentToken), 'refused'));
+    else {
+      const error = new PipeError(scrubHostText(message.error ?? 'The host refused the request.', this.sentToken), 'refused');
+      // #8966: a host error without the refused: prefix is operational; the CLI's fleet verbs exit 6 for it, not 5.
+      error.operational = !String(message.error ?? '').startsWith('refused:');
+      entry.reject(error);
+    }
   }
 
   #onClose() {

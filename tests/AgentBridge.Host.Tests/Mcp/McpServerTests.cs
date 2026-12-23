@@ -640,6 +640,96 @@ public sealed class McpServerTests
         Assert.Equal<int?>([6, 1], absent.Select(Code));
     }
 
+    // #8966 S2: fleet list, sessions find and fleet options (SessionsFindCommands.Report): arguments 2, any refusal 5, anything else 6.
+    [Fact]
+    public async Task Fleet_reads_fail_with_the_fleet_list_find_and_options_exit_codes()
+    {
+        static int? Code(JsonNode reply) => (int?)reply["result"]!["structuredContent"]?["exit_code"];
+        const string Machine = "{\"machine\":\"0123456789abcdef0123456789abcdef\"}";
+        var host = new Conn("agent:m/s", "fleet.list", "launch.options") { Answer = _ => throw new McpToolException("refused: no", McpFailure.Refused) };
+        var replies = await RunAsync(With(host), Call(1, "list_fleet_sessions"), Call(2, "find_fleet_session", "{\"name\":\"a\",\"fresh\":true}"),
+            Call(3, "find_fleet_session", "{\"sessionId\":\"0123456789abcdef\"}"), Call(4, "get_launch_options", Machine));
+        Assert.All(replies, r => Assert.True((bool?)r["result"]!["isError"]));
+        Assert.Equal<int?>([5, 2, 5, 5], replies.Select(Code));
+        var absent = await RunAsync(With(null), Call(1, "list_fleet_sessions"), Call(2, "get_launch_options", Machine));
+        Assert.Equal<int?>([6, 6], absent.Select(Code));
+    }
+
+    // #8966 S2: CLI send exits 1 for every failure before sending (usage, credential, not sent); after sending, outcomes are results.
+    [Fact]
+    public async Task A_send_that_fails_before_sending_carries_the_send_verbs_exit_code_1()
+    {
+        static int? Code(JsonNode reply) => (int?)reply["result"]!["structuredContent"]?["exit_code"];
+        var replies = await RunAsync(With(new Conn("agent:m/s")), Call(1, "send_to_agent_session", "{\"text\":\"hi\"}"));
+        var absent = await RunAsync(With(null), Call(1, "send_to_agent_session", "{\"session_id\":\"11111111-1111-4111-8111-111111111111\",\"text\":\"hi\"}"));
+        Assert.All(replies.Concat(absent), r => Assert.True((bool?)r["result"]!["isError"]));
+        Assert.Equal<int?>([1, 1], replies.Concat(absent).Select(Code));
+    }
+
+    // #8966 S2: fleet roles exits 2 for usage and 1 for a catalog it cannot read; MCP's other failures take 1 too.
+    [Fact]
+    public async Task A_failed_role_catalog_read_carries_the_fleet_roles_exit_codes()
+    {
+        static int? Code(JsonNode reply) => (int?)reply["result"]!["structuredContent"]?["exit_code"];
+        var replies = await RunAsync(With(new Conn("agent:m/s")), Call(1, "list_fleet_roles", "{\"x\":1}"));
+        var absent = await RunAsync(With(null), Call(1, "list_fleet_roles"));
+        Assert.All(replies.Concat(absent), r => Assert.True((bool?)r["result"]!["isError"]));
+        Assert.Equal<int?>([2, 1], replies.Concat(absent).Select(Code));
+    }
+
+    // #8966 S2, on the production connection: a rejected token stays a refusal (5, not "not running" 6), a host error without the
+    // refused: prefix is operational (6), and a find by session id checks the id and device pin before the host (2), as the CLI.
+    // An operational agent.hello failure ("down") is a host error too (6), while resume keeps its pre-send code (4).
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData("bad", "get_launch_options", "{}", 5)]
+    [InlineData("down", "get_launch_options", "{}", 6)]
+    [InlineData("down", "list_agent_sessions", "{}", 1)]
+    [InlineData("down", "resume_agent_session", "{\"version\":1,\"request\":\"22222222-2222-4222-8222-222222222222\",\"session\":\"11111111-1111-4111-8111-111111111111\"}", 4)]
+    [InlineData("bad", "list_agent_sessions", "{}", 1)]
+    [InlineData("bad", "resume_agent_session", "{\"version\":1,\"request\":\"22222222-2222-4222-8222-222222222222\",\"session\":\"11111111-1111-4111-8111-111111111111\"}", 4)]
+    [InlineData("tok", "get_launch_options", "{}", 6)]
+    [InlineData("tok", "list_fleet_sessions", "{}", 5)]
+    [InlineData("tok", "find_fleet_session", "{\"sessionId\":\"Old name\"}", 2)]
+    [InlineData("tok", "find_fleet_session", "{\"sessionId\":\"0123456789abcdef\",\"machine\":\"m\"}", 2)]
+    [InlineData("tok", "find_fleet_session", "{\"sessionId\":\"0123456789abcdef\",\"bogus\":true}", 2)]
+    [InlineData("tok", "find_fleet_session", "{}", 2)]
+    [InlineData("down", "find_fleet_session", "{}", 2)]
+    public async Task On_the_stdio_connection_a_failure_keeps_the_kind_its_CLI_verb_reports(string token, string tool, string args, int exit)
+    {
+        var root = Directory.CreateTempSubdirectory("mcp-kind-").FullName;
+        var endpoint = LocalEndpoint.For(Directory.CreateDirectory(Path.Combine(root, "default")).FullName);
+        var ops = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        await using var host = LocalServer.Start(endpoint, (_, op, data) =>
+        {
+            ops.Enqueue(op);
+            return op switch
+            {
+                "agent.hello" when data.GetProperty("token").GetString() == "bad" => throw new InvalidOperationException("refused: invalidToken"),
+                "agent.hello" when data.GetProperty("token").GetString() == "down" => throw new InvalidOperationException("registry-get: disk"),
+                "agent.hello" => Task.FromResult<object?>(new { principal = "agent:m/s" }),
+                "launch.options" => throw new InvalidOperationException("registry-get: disk"),
+                "fleet.list" => throw new InvalidOperationException("refused: no"),
+                _ => Task.FromResult<object?>(new { protocol = 1, machine = new { id = "00000000000000000000000000000001", name = "test", os = "windows", hostVersion = "0" }, capabilities = new[] { "sessions.read", "launch.options", "fleet.list" } }),
+            };
+        });
+        var (input, output) = (new Pipe(), new Pipe());
+        var running = McpServer.RunStdioAsync(k => k == "AGENT_BRIDGE_ROOT" ? root : k == "AGENT_BRIDGE_TOKEN" ? token : null, input.Reader.AsStream(), output.Writer.AsStream());
+        var send = new StreamWriter(input.Writer.AsStream()) { AutoFlush = true };
+        var receive = new StreamReader(output.Reader.AsStream());
+        await send.WriteLineAsync(List);
+        var listed = Names(JsonNode.Parse((await receive.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!);
+        await send.WriteLineAsync(Call(2, tool, args));
+        var reply = JsonNode.Parse((await receive.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!;
+        send.Close();
+        Assert.Equal(0, await running.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(token != "tok", listed.Length == 0);
+        Assert.True((bool?)reply["result"]!["isError"]);
+        Assert.Equal(exit, (int?)reply["result"]!["structuredContent"]?["exit_code"]);
+        if (exit == 2) { Assert.DoesNotContain("fleet.find", ops); }
+        Directory.Delete(root, true);
+    }
+
     [Fact]
     public async Task A_host_that_fails_a_call_gives_an_error_result_with_its_words_and_the_server_goes_on()
     {
