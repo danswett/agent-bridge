@@ -633,6 +633,63 @@ test.describe('on a phone', () => {
     await expect(panel(page).locator('.launch-form')).toBeHidden();
     expect(await page.evaluate(() => window.agentBridgeDemo.calls)).not.toContain('launch.options');
   });
+
+  // Copilot review (#8484): a resume refused as still running headless while the choices are not in yet (a page reloaded with it on its
+  // way) keeps its Open session in view, though the form is hidden, and it opens the session the reply names.
+  test('a resume refused as still running headless before the choices arrive keeps Open session in view', async ({ page }) => {
+    await openDemo(page, '&machines=2');
+    await openPanel(page);
+    await settled(page);
+    const running = '02d9e5d5-6b35-49bd-b083-39572fbff648';
+    await script(page, { outcome: 'refused', reason: 'unsupported:console-retired', session: running });
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
+    await launchButton(page).tap();
+    // Picked again with nothing kept and its choices held: as a page reloaded with the launch on its way.
+    await page.evaluate(() => {
+      const p = window.agentBridgeDemo.page;
+      const was = p.launchTarget.bind(p);
+      window.__held = [];
+      p.launchTarget = (id) => {
+        const t = was(id);
+        return id !== 'demo' ? t : { ...t, cached: () => null, load: () => t.load().then((o) => new Promise((go) => { window.__held.push(() => go(o)); })) };
+      };
+    });
+    await field(page, 'machine').selectOption('demo-laptop');
+    await field(page, 'machine').selectOption('demo');
+    await expect(panel(page).locator('.launch-form')).toBeHidden();
+    await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
+    await expect(status(page)).toHaveText('This session is still running headless. Open it instead.');
+    await expect(panel(page)).toBeVisible();
+    await expect(panel(page).locator('.launch-form')).toBeHidden();
+    await panel(page).getByRole('button', { name: 'Open session' }).tap();
+    await expect(view(page, running)).toBeInViewport();
+    await page.evaluate(() => { for (const go of window.__held.splice(0)) { go(); } });
+  });
+
+  // Copilot review (#8484), as the app's: the session a refused resume named, gone from the reloaded list, is not quietly swapped for New
+  // session with its first message still there: Launch sends nothing until New session or another session is picked.
+  test('a refused resume whose session leaves the list waits for a pick before launching again', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await settled(page);
+    await script(page, { outcome: 'refused', reason: 'unsupported:console-retired', session: '02d9e5d5-6b35-49bd-b083-39572fbff648' });
+    await field(page, 'prompt').fill('Carry on with the flaky test.');
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, resumable: [] }; });
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    await expect(field(page, 'resume').locator(`option[value="${RESUMABLE}"]`)).toHaveCount(0);
+    await expect(field(page, 'resume')).toHaveJSProperty('selectedIndex', -1);
+
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Not launched: the session picked to resume is no longer offered; pick New session or another session to resume.');
+    expect(await log(page)).toHaveLength(1);
+    await field(page, 'resume').selectOption('');
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page))[1]).toMatchObject({ prompt: 'Carry on with the flaky test.' });
+  });
 });
 
 // Bringing a session that ended on another machine (docs/protocol/v1-transfer.md): Studio PC, the

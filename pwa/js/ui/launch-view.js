@@ -240,6 +240,10 @@ export class LaunchPanel {
   // The form's own complaint about what is picked (#press): { text, tone }. It stays until a setting
   // changes, not until the machine's next list redraws the panel (ui.md §7).
   #localLine = null;
+  // Copilot review (#8484), as the app's: the session a refused resume named, and whether the list reloaded after it has lost it.
+  // Resume is then left unpicked, not quietly New session with the first message still there, until the person picks again.
+  #refusedResume = null;
+  #resumeGone = false;
   // The launch request whose "Try again in a moment" has been timed, and the one whose line is over.
   #busyFor = null;
   #busyEnded = null;
@@ -338,15 +342,16 @@ export class LaunchPanel {
       e.fields.agent, e.fields.workspace, e.resumeLink, e.fields.prompt, e.fields.fleetName, e.more,
       h('div', { class: 'row' },
         e.launch = h('button', { type: 'submit', class: 'button launch-button' }, 'Launch'),
-        e.resend = h('button', { type: 'button', class: 'button secondary resend', hidden: true, onclick: () => this.#resend() }, 'Try again'),
-        e.open = h('button', { type: 'button', class: 'button secondary launch-open', hidden: true, onclick: () => this.#openSession(true) }, 'Open session')));
+        e.resend = h('button', { type: 'button', class: 'button secondary resend', hidden: true, onclick: () => this.#resend() }, 'Try again')));
+    // Beside the outcome, not in the form: an outcome can come while the form is hidden, its choices not in yet (Copilot review, #8484).
+    e.open = h('button', { type: 'button', class: 'button secondary launch-open', hidden: true, onclick: () => this.#openSession(true) }, 'Open session');
     e.reload = h('button', { type: 'button', class: 'button secondary launch-reload', hidden: true, onclick: () => this.refresh() }, 'Reload choices');
     // The form's own complaint is about what was picked: a change of a setting ends it.
     for (const type of ['change', 'input']) { e.form.addEventListener(type, (ev) => { this.#settingChanged(ev); this.#drawMore(); }); }
     // Only a person's pick fires change: what a draw puts in place is never remembered.
     e.form.addEventListener('change', (ev) => this.#remember(ev.target));
     e.status = h('p', { class: 'answer-status launch-status', role: 'status', 'aria-live': 'polite' });
-    e.body.replaceChildren(e.machineField, e.note, e.age, e.busy, e.trust, e.form, e.status, h('div', { class: 'row' }, e.reload));
+    e.body.replaceChildren(e.machineField, e.note, e.age, e.busy, e.trust, e.form, e.status, h('div', { class: 'row' }, e.open, e.reload));
   }
 
   get open() { return this.#open; }
@@ -447,6 +452,8 @@ export class LaunchPanel {
     this.#cancelJump();
     this.#selection++;
     this.#localLine = null;
+    this.#refusedResume = null;
+    this.#resumeGone = false;
     this.#target = target;
     // What the machine last said, kept from a background ask: shown at once, with its age.
     // A machine held (#269) when picked shows its held note, not a form: its choices are asked
@@ -828,7 +835,10 @@ export class LaunchPanel {
     }
 
     const away = this.#remote.flatMap((m) => m.resumable.map((r) => [`@${m.hostId}/${r.id}`, `${r.title} · on ${m.machineName}`]));
+    const was = e.resume.value;
     LaunchPanel.#fill(e.resume, [['', 'New session'], ...o.resumable.map((r) => [r.id, `${r.title}${r.workspace ? ` · ${r.workspace}` : ''}`]), ...away], '');
+    if (this.#refusedResume && was === this.#refusedResume && e.resume.value !== was) { this.#resumeGone = true; }
+    if (this.#resumeGone) { e.resume.selectedIndex = -1; }
     const resume = this.#resumable();
     const agents = resume ? o.agents.filter((a) => a.kind === resume.agent) : o.agents;
     // A machine newly picked starts from what was remembered on it (ui.md 6.15 rule 4), checked against what it offers now.
@@ -859,7 +869,7 @@ export class LaunchPanel {
     // Allow all unless Ask was picked here (rule 4): the host's default no longer decides.
     if (e.permissions.dataset.scope !== 'set') { e.permissions.value = mem.permissions === ASK ? ASK : ALLOW_ALL; e.permissions.dataset.scope = 'set'; }
 
-    e.fields.resume.hidden = o.resumable.length === 0 && away.length === 0;
+    e.fields.resume.hidden = !this.#resumeGone && o.resumable.length === 0 && away.length === 0;
     e.resumeLink.hidden = e.fields.resume.hidden;
     e.fields.agent.hidden = false;
     // A session from another machine has no folder here: it opens in the workspace picked.
@@ -947,6 +957,7 @@ export class LaunchPanel {
     const launch = this.settings();
     const agent = this.#agent(launch.agent);
     const problem = (!launch.agent ? 'no agent is installed on this machine' : null)
+      ?? (this.#resumeGone ? 'the session picked to resume is no longer offered; pick New session or another session to resume' : null)
       ?? (!launch.resume && !launch.workspace
         ? this.#options.workspaces.length ? 'pick a workspace' : `no approved folder on ${target.machineName || 'this machine'}; ${approveRoute(target.machineName || 'this machine', target.os)}`
         : null)
@@ -961,6 +972,7 @@ export class LaunchPanel {
       ?? (agent?.needsPrompt && !launch.resume && !launch.transfer && !launch.prompt ? `${agent.label} starts its session only on a first message; give it a prompt` : null);
     if (problem) {
       this.#local({ text: `Not launched: ${sentence(problem)}`, tone: 'bad' });
+      if (this.#resumeGone) { this.#resumeASession(); }
       return;
     }
     if (launch.transfer) {
@@ -1204,6 +1216,7 @@ export class LaunchPanel {
   // §6.15 rule 8): the launch itself stays as it came, and only that request's words are put away,
   // so a later redraw of the same outcome does not say them again.
   #settingChanged(ev) {
+    if (ev?.type === 'change' && ev.target === this.els.resume) { this.#refusedResume = null; this.#resumeGone = false; }
     const entry = this.#target ? this.service.get(this.#target.hostId) : null;
     const refusal = entry?.state === 'done' && entry.outcome === 'refused' && entry.request !== this.#dismissed.get(entry.hostId) ? classifyRefusal(entry.reason, entry.detail?.code) : null;
     const named = refusal?.kind === 'notOffered' && ev?.target != null && ev.target === this.els[refusal.control];
@@ -1280,6 +1293,7 @@ export class LaunchPanel {
     const started = entry?.state === 'done' && ['started', 'unconfirmed'].includes(entry.outcome);
     if (failed || started) { this.#headlessFor = { copilot: started, codex: false }; this.#drawHeadless(); }
     if (entry?.state !== 'done') { return; }
+    if (entry.outcome === 'refused' && entry.answer?.resume && hostId === this.#target?.hostId) { this.#refusedResume = entry.answer.resume; }
     if (entry.outcome === 'started') { this.els.prompt.value = ''; this.#drawCount(); this.#clearName(entry.answer?.fleetName); this.#openSession(false); }
     // What it offers has changed: a resumed session is no longer resumable, a worktree counts. A
     // busy that names a folder-trust question may name one that can be answered now, which the
