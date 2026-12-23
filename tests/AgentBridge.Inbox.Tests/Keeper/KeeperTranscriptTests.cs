@@ -494,6 +494,50 @@ public sealed class KeeperTranscriptTests
         finally { Directory.Delete(folder, true); }
     }
 
+    // Responses at their cap beside reasoning at its cap: the lost part may be only a thought, so the answer must still be the same (#9599 review:
+    // 51 thoughts interleaved with 50 responses, the first "OK", replayed with "NOT OK" first).
+    [Fact]
+    public void Responses_at_their_cap_still_need_the_same_answer_when_only_reasoning_was_lost()
+    {
+        var folder = Folder();
+        try
+        {
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            void Speak(Action<JsonElement> apply, string first)
+            {
+                for (var i = 0; i < AgentBridge.Protocol.HistoryLimits.TextsPerTurn; i++)
+                {
+                    apply(Update("agent_thought_chunk", "t"));
+                    apply(Update("agent_message_chunk", i == 0 ? first : "a"));
+                }
+                apply(Update("agent_thought_chunk", "t"));
+            }
+            var kept = new KeeperTranscript(folder);
+            foreach (var (prompt, answer) in new[] { ("p0", "a"), ("p1", "b") })
+            {
+                kept.Begin(AgentBridge.Protocol.TurnKind.User, prompt);
+                kept.Apply(Update("agent_message_chunk", answer));
+                kept.End("sess_1");
+            }
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "x");
+            Speak(u => kept.Apply(u), "OK");
+            kept.End("sess_1");
+            kept.Flush();
+            var before = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.Equal(1, before[^1].PartsMore);
+            var resumed = new KeeperTranscript(folder);
+            resumed.BeginReplay();
+            resumed.ApplyReplay(Update("user_message_chunk", "x"));
+            Speak(resumed.ApplyReplay, "NOT OK");
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            var after = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.Equal<string>(["a", "b", "OK", "NOT OK"], after.Select(t => t.Parts.First(p => p.Kind == AgentBridge.Protocol.HistoryPartKind.Response).Text!));
+            Assert.Equal(before.Select(t => t.Id), after.Take(3).Select(t => t.Id));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     // A transcript that cannot be read now (not one that is gone) is never taken for an empty one, so a new turn never overwrites it (#9599 review).
     [Fact]
     public void An_unreadable_transcript_is_never_overwritten()

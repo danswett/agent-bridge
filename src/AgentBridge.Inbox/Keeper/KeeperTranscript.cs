@@ -157,7 +157,10 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         var fitted = lost && ProtocolJson.ByteCount(saved) * 2 >= HistoryLimits.MaxTurnBytes;
         var lostTools = fitted || lost && savedTools.Length >= HistoryLimits.ToolsPerTurn;
         var lostSaid = fitted && savedTools.Length == 0 && Count(saved, HistoryPartKind.Reasoning) == 0
+            // PartsMore does not say which kind the cap dropped, so responses at their cap count as lost only when no other kind is at its
+            // cap too. When it is ambiguous, stay strict: a mismatch appends the replay, which may duplicate but never overwrites.
             || lost && Count(saved, HistoryPartKind.Response) >= HistoryLimits.TextsPerTurn
+                && Count(saved, HistoryPartKind.Reasoning) < HistoryLimits.TextsPerTurn && savedTools.Length < HistoryLimits.ToolsPerTurn
             || saved.Parts.Any(p => p.Kind == HistoryPartKind.Response && p.Truncated == true);
         var toolsMatch = lostTools ? Within(savedTools, replayTools) : savedTools.SequenceEqual(replayTools);
         if (lostSaid)
