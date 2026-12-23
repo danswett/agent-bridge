@@ -146,15 +146,18 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
         if (receipt is null) { return new(AnswerOutcome.Busy, refused ?? "inbox:refused"); }
         if (receipt.State == IdentityConflict && !IsRetry(inbox, envelope)) { return Refused("identity-conflict"); }
         wake(session);
-        return (inbox.Outcome(key)?.Receipt ?? receipt) switch
-        {
-            { Reconciling: true } or { State: CancelUnknown } => new(AnswerOutcome.Unconfirmed, "cancel-unknown"),
-            { State: Cancelled } => new(AnswerOutcome.Delivered),
-            { State: CancelRequested } => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + "cancel-requested"),
-            { State: AlreadyCompleted or TargetEnded or RejectedStale } r => new(AnswerOutcome.Stale, r.Reason ?? r.State.ToString()),
-            var r => Refused(r.Reason ?? r.State.ToString()),
-        };
+        return CancelOutcome(inbox.Outcome(key)?.Receipt ?? receipt);
     }
+
+    // What a turn cancel's receipt tells its sender: also how a retry reports the first one's retained outcome (HostInboxDelivery.CancelRetry).
+    public static ReplyResult CancelOutcome(Receipt receipt) => receipt switch
+    {
+        { Reconciling: true } or { State: CancelUnknown } => new(AnswerOutcome.Unconfirmed, "cancel-unknown"),
+        { State: Cancelled } => new(AnswerOutcome.Delivered),
+        { State: CancelRequested } => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + "cancel-requested"),
+        { State: AlreadyCompleted or TargetEnded or RejectedStale } r => new(AnswerOutcome.Stale, r.Reason ?? r.State.ToString()),
+        var r => Refused(r.Reason ?? r.State.ToString()),
+    };
 
     // Everything its sender set matches but when it was made, which a later envelope always changes. Another sender, destination or text is not.
     static bool IsRetry(InboxStore inbox, Envelope env) => inbox.Sent(env.Fields.OperationId) is { } first && first.Origin == env.Origin &&

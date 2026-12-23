@@ -160,16 +160,23 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         }
     }
 
-    // The turn cancel first admitted under this request key: the session, turn and epoch it was fenced on and who sent it, so a retry
-    // reports that first receipt even after the turn ended (TurnCancelOp). Null when there is none or the store cannot be read.
-    public (string Session, string Turn, Guid Epoch, Origin Origin)? FirstCancel(Guid key)
+    // A retry of a turn cancel first admitted under this request key, by the same caller for the same session (TurnCancelOp): it reports that
+    // first cancel's retained outcome even after its turn ended, and with no read-only gate or wake, since it admits nothing new. Null when the
+    // key is not such a cancel, so the caller fences a new one on the current turn; busy when the store cannot be read, as no custody is known.
+    public ReplyResult? CancelRetry(Guid key, string session, Origin origin)
     {
         try
         {
-            return inbox.OrCreate()?.Sent(key) is ({ Verb: Verb.CancelTurn, ExpectedTurnId: { } turn, Destination: { RuntimeEpoch: { } epoch } to }, var origin)
-                ? (to.LogicalSessionId, turn, epoch, origin) : null;
+            if (inbox.OrCreate() is not { } store) { return new(AnswerOutcome.Busy, Unavailable); }
+            if (store.Sent(key) is not ({ Verb: Verb.CancelTurn, ExpectedTurnId: { } turn, Destination: { RuntimeEpoch: { } epoch } to }, var first)
+                || !string.Equals(to.LogicalSessionId, session, StringComparison.OrdinalIgnoreCase) || first != origin) { return null; }
+            return store.Outcome(key) is { } outcome ? InboxReplies.CancelOutcome(outcome.Receipt) : Cancel(to.LogicalSessionId, key, turn, epoch, origin);
         }
-        catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException)) { return null; }
+        catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
+        {
+            log($"inbox: a turn cancel retry for {session} did not complete ({e.GetType().Name})");
+            return new(AnswerOutcome.Busy, Unavailable);
+        }
     }
 
     // A reply with attachments: its files staged and named in the append, or why not. One at a time, so a retry racing its first try never
