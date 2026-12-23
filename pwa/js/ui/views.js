@@ -1411,6 +1411,27 @@ function announceUpdates(list, updates, hosts) {
 }
 
 const drawnMachineHealth = new WeakMap();
+const saidMachineHealth = new WeakMap();
+
+// A Health word that changes is said once, politely, with its machine (ui.md a11y); the first draw
+// and age refreshes say nothing. Like announceUpdates, the region sits beside the redrawn list.
+function announceHealth(list, machines, healths) {
+  const words = new Map(machines.map((d) => [d.id, healths.get(d.id)?.word ?? 'not-measured']));
+  const before = saidMachineHealth.get(list);
+  saidMachineHealth.set(list, words);
+  if (!list.parentElement) { return; }
+  // Present and empty from the first draw, so a screen reader hears its first words (ui.md A6).
+  let region = list.parentElement.querySelector(':scope > .machine-health-announce');
+  if (!region) {
+    region = h('p', { class: 'sr-only machine-health-announce', 'aria-live': 'polite' });
+    list.after(region);
+  }
+  if (!before) { return; }
+  const said = machines.filter((d) => before.has(d.id) && before.get(d.id) !== words.get(d.id))
+    .map((d) => `${d.name ?? d.id}: Health ${(HEALTH_WORDS[words.get(d.id)] ?? HEALTH_WORDS['not-measured'])[1]}`);
+  if (!said.length) { return; }
+  region.textContent = said.join('. ');
+}
 
 // The roster's band (fleet-card.js): its word, each with a shape-distinct icon, and how old it is.
 const HEALTH_WORDS = {
@@ -1594,6 +1615,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   const leftNow = [...restarting].filter((id) => !offline.some((k) => k.id === id));
   const rows = new Map([...hosts, ...offline, ...leftNow.map((id) => ({ id }))].map((d) => [d.id, updateRow(updates, d.id, d.name, now, together, hosts.some((host) => host.id === d.id))]));
   announceUpdates(list, updates, hosts);
+  announceHealth(list, [...hosts, ...offline], healths);
   const signInRows = new Map(hosts.map((d) => [d.id, signInRow(signInDevices?.(d.id))]));
   const diagnoses = new Map(hosts.map((d) => [d.id, diagnoseRow(diagnose, d.id, d.name)]));
   const updating = hosts.filter((d) => rows.get(d.id).el);
@@ -1614,14 +1636,16 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   // update of every machine shown, and a button replaced between a tap's touch and its release
   // takes no click: a tap at startup, with every machine sending its sessions, was lost.
   const key = JSON.stringify([current, together, allSaid, updates?.updatingAll === true, hosts.map((d) => [d.id, d.name, lines.get(d.id).key, rows.get(d.id).key, signInRows.get(d.id).key, diagnoses.get(d.id).key,
-    runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context]), healths.get(d.id)?.word ?? null, rosters.get(d.id)]),
+    runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context]), rosters.get(d.id)]),
     // lastSeen itself, not only how it reads: Forget sends it, to tell a machine that came back.
     offline.map((k) => [k.id, k.name, k.lastSeen, k.start ?? null, ago(k.lastSeen, now), forget?.stateOf(k.id) ?? null, rows.get(k.id).key]), !!forget, [...restarting], leftNow.map((id) => [id, rows.get(id).key])]);
-  const ageKey = JSON.stringify(hosts.map((d) => { const b = loads.get(d.id); return [d.id, measurementAge(healths.get(d.id), now), b?.state, b?.cpu, b?.memory]; }));
+  const ageKey = JSON.stringify(hosts.map((d) => { const b = loads.get(d.id); return [d.id, healths.get(d.id)?.word ?? null, measurementAge(healths.get(d.id), now), b?.state, b?.cpu, b?.memory]; }));
   if (drawnAs.get(list) === key) {
     if (drawnMachineHealth.get(list) !== ageKey) {
-      // An age or load change must not remove a button between pointer down and release.
+      // A band, age or load change must not remove a button between pointer down and release.
       for (const row of list.children) {
+        const id = row.dataset.deviceId;
+        if (healths.has(id)) { row.querySelector('.tile-health')?.replaceWith(machineHealth(healths.get(id))); }
         const age = row.querySelector('.tile-measured');
         if (age) { age.textContent = measurementAge(healths.get(row.dataset.deviceId), now); }
         // Bars come, change and go here too: a first record or a refused feed keeps the controls.

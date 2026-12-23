@@ -171,6 +171,33 @@ test('the Fleet card draws CPU and Memory from the bridge load record, and none 
   assert.equal(byClass(runningTile([]), 'machine-load').length, 0, 'no load record, no bars');
 });
 
+test('Fleet draws again when a live roster band goes stale with no frame to say so (#8913)', () => {
+  const pageSource = readFileSync(new URL('../../js/ui/sessions-page.js', import.meta.url), 'utf8')
+    .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
+  const timers = [];
+  const draw = vm.runInNewContext(`${pageSource}\nSessionsPage.prototype.drawMachines`, {
+    renderMachines: () => 1, renderMachineTabs() {}, rosterCard: () => null,
+    setTimeout: (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
+    clearTimeout: (t) => { if (t) { t.cleared = true; } },
+  }, { filename: 'sessions-page.js' });
+  let expiry = 30_000, draws = 0;
+  const page = {
+    hosts: { staleOf: () => null, link: () => null, away: () => [] }, $: () => ({}),
+    connection: { presence: [], registry: { snapshot: () => [], nextExpiry: () => expiry } },
+  };
+  page.drawMachines = () => { draws++; draw.call(page); };
+  draw.call(page);
+  assert.deepEqual(timers.map((t) => [t.ms, t.cleared]), [[30_000, false]]);
+  expiry = 12_000;
+  timers[0].fn();
+  assert.equal(draws, 1, 'the band is read again when it would read differently');
+  assert.deepEqual(timers.map((t) => [t.ms, t.cleared]), [[30_000, true], [12_000, false]]);
+  expiry = Infinity;
+  draw.call(page);
+  assert.deepEqual(timers.map((t) => t.cleared), [true, true], 'nothing to expire, no timer');
+  assert.equal(timers.length, 2);
+});
+
 test('Fleet cards take Running rows and Health only from a live roster record, never a host list', () => {
   const pageSource = readFileSync(new URL('../../js/ui/sessions-page.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');

@@ -468,6 +468,55 @@ test.describe('live load wiring', () => {
   }
 });
 
+test.describe('roster health band', () => {
+  test('a band change during a press updates the word in place and keeps the press', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await openDemo(page);
+    await go(page, 'machines');
+    const band = (value) => page.evaluate(({ value, id }) => {
+      const { connection, page: p } = window.agentBridgeDemo;
+      const at = new Date().toISOString();
+      connection.registry = { snapshot: () => [{ id, live: true, record: { machine: id, health: { load: { value, state: 'fresh', measuredAt: at } } } }], nextExpiry: () => Infinity };
+      p.drawMachines();
+    }, { value, id: LAPTOP });
+    const tile = page.locator(`#machine-list [data-device-id="${LAPTOP}"]`);
+    await band('healthy');
+    await expect(tile.locator('.tile-health-word')).toHaveText('Healthy');
+    const action = page.locator(`#machine-list [data-device-id="${SHADOW}"] .machine-view`);
+    await action.scrollIntoViewIfNeeded();
+    const held = await action.elementHandle(), box = await action.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await band('tight');
+    await expect(tile.locator('.tile-health-word')).toHaveText('Tight');
+    expect(await held.evaluate((el) => el.isConnected)).toBe(true);
+    await page.mouse.up();
+    await expect(page).toHaveURL(/#\/sessions$/);
+    expect(await page.evaluate(() => window.agentBridgeDemo.hosts.selection)).toBe(SHADOW);
+  });
+
+  test('a band change is said once, politely, with its machine, and a refresh is not', async ({ page }) => {
+    await openDemo(page);
+    await go(page, 'machines');
+    const band = (value) => page.evaluate(({ value, id }) => {
+      const { connection, page: p } = window.agentBridgeDemo;
+      const at = new Date().toISOString();
+      connection.registry = { snapshot: () => [{ id, live: true, record: { machine: id, health: { load: { value, state: 'fresh', measuredAt: at } } } }], nextExpiry: () => Infinity };
+      p.drawMachines();
+    }, { value, id: LAPTOP });
+    const region = page.locator('#machine-list ~ .machine-health-announce');
+    // Present and empty from the first draw, before its first words (#8925 review), so the first change is heard.
+    await expect(region).toHaveAttribute('aria-live', 'polite');
+    await expect(region).toHaveText('');
+    await band('healthy');
+    await band('full');
+    await expect(region).toHaveText(/^.+: Health Full$/);
+    await region.evaluate((el) => { el.textContent = ''; });
+    await band('full');
+    await expect(region).toHaveText('');
+  });
+});
+
 test.describe('held update clocks', () => {
   test.use({ timezoneId: 'Asia/Tokyo' });
   test('a legacy hold shows a quiet age and checking again soon in another time zone', async ({ page }) => {
