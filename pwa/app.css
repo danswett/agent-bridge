@@ -1824,7 +1824,8 @@ summary {
 .reply-tools { display: flex; align-items: center; justify-content: flex-end; gap: var(--ab-space-1); padding: 0 var(--ab-space-1) var(--ab-space-1); }
 .reply-box .attach { margin-right: auto; color: var(--ab-text2); }
 /* #6850: Urgent, pressed, sends the reply now rather than at the session's turn. */
-.reply-box .urgent { min-height: 32px; padding: 0 var(--ab-space-2); }
+.reply-box .urgent { min-height: 32px; padding: 0 var(--ab-space-2); gap: var(--ab-space-1); }
+.reply-box .urgent .icon { width: 16px; height: 16px; flex: none; }
 .reply-box .urgent[aria-pressed="true"] { color: var(--ab-bridge); background: var(--ab-selected); font-weight: 600; }
 @media (forced-colors: active) { .reply-box .urgent[aria-pressed="true"] { outline: 2px solid Highlight; } }
 .reply-box .attach .attach-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
@@ -2151,7 +2152,9 @@ summary {
   .reply .attachments { grid-column: 1 / -1; grid-row: 1; padding: var(--ab-space-2) var(--ab-space-1); }
   .reply-tools { display: contents; }
   .reply-box .attach { grid-column: 1; grid-row: 2; margin: 0; }
-  .reply-box .urgent { grid-column: 2; grid-row: 2; min-height: var(--tap); }
+  /* A phone draws Urgent as its bolt alone, square as Attach, so the box keeps its width. */
+  .reply-box .urgent { grid-column: 2; grid-row: 2; width: var(--tap); min-height: var(--tap); padding: 0; justify-content: center; }
+  .reply-box .urgent .urgent-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .reply .text-wrap { grid-column: 3; grid-row: 2; margin: 0 var(--ab-space-1); }
   .reply .reply-input {
     height: var(--tap); min-height: 92px; max-height: 164px; padding: 10px 0; line-height: 24px;
@@ -2281,7 +2284,8 @@ summary {
   :root[data-platform="ios"][data-standalone="true"] .reply .attachments { grid-column: 1 / -1; grid-row: 1; }
   :root[data-platform="ios"][data-standalone="true"] .reply-box .attach { grid-column: 1; grid-row: 2; margin: 0; }
   :root[data-platform="ios"][data-standalone="true"] .reply-tools { display: contents; }
-  :root[data-platform="ios"][data-standalone="true"] .reply-box .urgent { grid-column: 2; grid-row: 2; min-height: var(--tap); }
+  :root[data-platform="ios"][data-standalone="true"] .reply-box .urgent { grid-column: 2; grid-row: 2; width: var(--tap); min-height: var(--tap); padding: 0; justify-content: center; }
+  :root[data-platform="ios"][data-standalone="true"] .reply-box .urgent .urgent-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   :root[data-platform="ios"][data-standalone="true"] .reply .text-wrap { grid-column: 3; grid-row: 2; }
   :root[data-platform="ios"][data-standalone="true"] .reply .reply-input { min-height: 92px; }
   :root[data-platform="ios"][data-standalone="true"] .reply .send { grid-column: 4; grid-row: 2; }

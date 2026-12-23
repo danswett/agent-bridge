@@ -63,7 +63,7 @@ test.describe('on a phone', () => {
     await expect(reply.locator('.receipt-live')).toHaveText('Reply delivered');
     await expect(reply).toHaveAttribute('data-reply', 'delivered');
     await expect(input).toHaveValue('');
-    expect(await log(page)).toEqual([{ id: IDLE, request: expect.stringMatching(UUID), text: 'Looks good.\nNow open the PR – please 🚀', progress: true }]);
+    expect(await log(page)).toEqual([{ id: IDLE, request: expect.stringMatching(UUID), text: 'Looks good.\nNow open the PR – please 🚀', mode: 'queue', progress: true }]);
     expect((await typed(page)).map((t) => t.said)).toEqual(['Looks good. Now open the PR – please 🚀']);
     // The host's upsert: the session is working on it, and it is your latest message.
     await expect(card(page, IDLE)).toHaveAttribute('data-status', 'working');
@@ -248,14 +248,36 @@ test.describe('on a phone', () => {
     await box(page, IDLE).getByRole('textbox', { name: 'Reply' }).fill('x');
     const sizes = await box(page, IDLE).evaluate((f) => [...f.querySelectorAll('button:not([hidden]), textarea')]
       .map((e) => ({ what: e.className || e.tagName, h: e.getBoundingClientRect().height })));
-    // The box, Send and Attach.
-    expect(sizes.length).toBe(3);
+    // The box, Send, Attach and Urgent.
+    expect(sizes.length).toBe(4);
     for (const s of sizes) { expect(s.h, s.what).toBeGreaterThanOrEqual(44); }
   });
 });
 
 test.describe('outcomes', () => {
   test.use({ viewport: { width: 390, height: 664 } });
+
+  // #6850: a reply is normal unless Urgent is pressed. An older host that names no mode steered a
+  // normal reply, and the reply says so; an urgent one goes as steer, and Urgent stays pressed.
+  test('a normal reply an older host steered says so, and Urgent sends steer and stays pressed', async ({ page }) => {
+    await openDemo(page);
+    const reply = box(page, IDLE);
+    const input = reply.getByRole('textbox', { name: 'Reply' });
+    const urgent = reply.getByRole('button', { name: 'Urgent' });
+    await expect(urgent).toHaveAttribute('aria-pressed', 'false');
+    await script(page, { outcome: 'delivered', mode: null });
+    await input.fill('first');
+    await reply.getByRole('button', { name: 'Send' }).click();
+    await expect(reply.locator('.receipt-live')).toHaveText("Reply: Sent as urgent: this machine can't queue a reply.");
+
+    await urgent.click();
+    await expect(urgent).toHaveAttribute('aria-pressed', 'true');
+    await input.fill('second');
+    await reply.getByRole('button', { name: 'Send' }).click();
+    await expect(reply.locator('.receipt-live')).toHaveText('Reply delivered');
+    expect((await log(page)).map((r) => r.mode)).toEqual(['queue', 'steer']);
+    await expect(urgent).toHaveAttribute('aria-pressed', 'true');
+  });
 
   test('queued accepts a working session reply without claiming delivery or restoring sent text on reopen', async ({ page }) => {
     await openDemo(page);
@@ -585,7 +607,7 @@ test.describe('progress', () => {
     await releaseBefore(page, 'typing');
     await expect(live).toHaveText('Reply delivered');
     await expect(reply.getByRole('button', { name: 'Send' })).toHaveClass(/\bchecked\b/);
-    expect(await log(page)).toEqual([{ id: IDLE, request: expect.stringMatching(UUID), text: 'carry on' }]);
+    expect(await log(page)).toEqual([{ id: IDLE, request: expect.stringMatching(UUID), text: 'carry on', mode: 'queue' }]);
     const [timing] = await page.evaluate(() => window.agentBridgeDemo.timings());
     expect(timing).toMatchObject({ kind: 'reply', outcome: 'delivered', host: null });
     expect(timing.client.map(([mark]) => mark)).toEqual(['sent', 'result']);

@@ -760,7 +760,11 @@ export class DemoHost {
     const step = this.#replyScript.shift() ?? 'delivered';
     const scripted = typeof step === 'string' ? { outcome: step } : step;
     const delivery = this.#delivery(progress);
-    const result = this.#delivered(delivery, (typed) => this.#decideReply(data, scripted, typed));
+    // As a current host, it says how it delivered: the mode asked for (#6850). A step with mode
+    // null is an older host's answer, which names none.
+    const mode = 'mode' in scripted ? scripted.mode : ['queue', 'steer'].includes(data?.mode) ? data.mode : null;
+    const result = this.#delivered(delivery, (typed) => this.#decideReply(data, scripted, typed))
+      .then((r) => (mode && ['delivered', 'queued', 'unconfirmed'].includes(r.outcome) ? { ...r, mode } : r));
     this.replies.set(request, delivery);
     result.then((r) => { if (!scripted.drop) { reply(delivery.told(r, delivery.start, !!progress)); } });
   }

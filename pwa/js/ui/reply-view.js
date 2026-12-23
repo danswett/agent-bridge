@@ -364,7 +364,7 @@ export class ReplyBox {
       type: 'button', class: 'button secondary urgent', 'aria-pressed': 'false',
       title: 'Urgent replies interrupt the session now; others wait for its turn',
       onclick: () => { this.#urgent = !this.#urgent; e.urgent.setAttribute('aria-pressed', String(this.#urgent)); },
-    }, 'Urgent');
+    }, icon('urgent'), h('span', { class: 'urgent-label' }, 'Urgent'));
     e.send = h('button', { type: 'submit', class: 'button send', 'aria-label': 'Send', title: replyReturnHint() }, designIcon('send', { cls: 'ab-icon-20' }));
     e.resend = h('button', { type: 'button', class: 'button secondary resend', hidden: true, onclick: () => this.#resend() }, 'Try again');
     e.cancel = h('button', { type: 'button', class: 'button secondary cancel', hidden: true, onclick: () => this.#cancel() }, 'Cancel');
