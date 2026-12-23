@@ -194,9 +194,9 @@ public static class RosterRoleMetadata
 
     static bool IsSha(string s) => s.Length is 40 or 64 && s.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
 
-    // An id, or an owner/name label as a provider names it (#8950): two segments of [A-Za-z0-9_.-], neither starting with `.`, never a path or URL.
+    // An id, or an owner/name label as a provider names it (#8950): two 1-100 character segments of [A-Za-z0-9_.-], neither starting with `.`, 128 characters in all, never a path or URL.
     static bool IsRepository(string s) => IsId(s) || s.Length <= 128 && s.Split('/') is [var owner, var name]
-        && new[] { owner, name }.All(seg => seg.Length > 0 && seg[0] != '.'
+        && new[] { owner, name }.All(seg => seg.Length is > 0 and <= 100 && seg[0] != '.'
             && seg.All(c => c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' or '.' or '-'));
 
     // A branch label: slash-separated segments of [A-Za-z0-9_.-], none `.` or `..`, never a path.
