@@ -561,7 +561,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 {
                     var why = $"headless session {busy[..Math.Min(8, busy.Length)]} {InTurn(busy)}";
                     log($"not stopping for the update yet: {why}");
-                    throw new TurnsBusyException(1, why);
+                    throw new TurnsBusyException(1, why, inTurn: [busy]);
                 }
                 suspended = all;
             }
@@ -577,7 +577,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     log($"not stopping for the update yet: {busy.Count} headless session(s) began a turn while it waited");
                     GiveBack(current, holds);
                     throw new TurnsBusyException(busy.Count,
-                        $"{busy.Count} headless session{(busy.Count == 1 ? "" : "s")} began a turn while the update waited", resumed: true);
+                        $"{busy.Count} headless session{(busy.Count == 1 ? "" : "s")} began a turn while the update waited", resumed: true, inTurn: busy);
                 }
                 foreach (var h in holds) { keepers[h.Request] = h.Keeper; }
                 suspended = [.. holds.Select(h => h.Request)];
@@ -742,17 +742,17 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
         try
         {
-            var (until, busy) = (clock() + wait, 0);
+            var (until, busy) = (clock() + wait, (IReadOnlyList<string>)[]);
             while (true)
             {
                 // The bound first (Q17): a last turn that ends only past it still refuses the stop.
-                if (busy > 0 && clock() >= until)
+                if (busy.Count > 0 && clock() >= until)
                 {
-                    log($"not stopping for the update: {busy} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted, "
+                    log($"not stopping for the update: {busy.Count} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted, "
                         + $"and the {holds.Count} held stay held for its retry (up to {CarryHolds.TotalMinutes:0.#} min)");
                     Carry(current, holds);
                     holds = [];
-                    throw new TurnsBusyException(busy, wait);
+                    throw new TurnsBusyException(busy.Count, wait, busy);
                 }
                 // Ha3Fr: a launch a refresh owns is left to it (its replacement may be registered but not yet named); the update's own
                 // suspension waits on the refresh (suspending) and then finds it again.
@@ -760,9 +760,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     .Where(k => !refreshing.ContainsKey(k.Key) && holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
                 holds.AddRange(held);
                 Holding(held);
-                busy = inTurn.Count;
-                TurnWaiting = busy == 0 ? null : (busy, until);
-                if (busy == 0) { return new(this, current, holds); }
+                busy = inTurn;
+                TurnWaiting = busy.Count == 0 ? null : (busy.Count, until);
+                if (busy.Count == 0) { return new(this, current, holds); }
                 await Task.Delay(KeeperCheck, ct);
             }
         }
@@ -885,9 +885,11 @@ public sealed record KeeperSuspension(IReadOnlyList<KeeperProcess> Ended, bool C
 
 // HeadlessLauncher.HoldTurnsAsync past its bound (#8864): how many headless sessions were still in a turn; the holds are kept for the retry.
 // SuspendForUpdateAsync (#9039): the turn that refused the stop, named, rather than the plain DeliveryBusy.
-public sealed class TurnsBusyException : Exception
+public sealed class TurnsBusyException : SessionsInTurnException
 {
-    public TurnsBusyException(int busy, TimeSpan wait) : base(HostStopRequest.TurnsBusy(busy, wait)) { Busy = busy; }
-    public TurnsBusyException(int busy, string why, bool resumed = false) : base(HostStopRequest.TurnBusyNow(why, resumed)) { Busy = busy; }
+    // #9044: inTurn, the sessions in a turn by id, go beside the refusal's reason on the wire.
+    public TurnsBusyException(int busy, TimeSpan wait, IReadOnlyList<string>? inTurn = null) : base(HostStopRequest.TurnsBusy(busy, wait), inTurn ?? []) { Busy = busy; }
+    public TurnsBusyException(int busy, string why, bool resumed = false, IReadOnlyList<string>? inTurn = null)
+        : base(HostStopRequest.TurnBusyNow(why, resumed), inTurn ?? []) { Busy = busy; }
     public int Busy { get; }
 }

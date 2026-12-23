@@ -1432,6 +1432,20 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Equal(0, Volatile.Read(ref stops));
     }
 
+    // #9044: an update's stop refused for headless turns carries their session ids beside the reason (inTurn), through HostControl and the pipe.
+    [Fact]
+    public async Task An_update_stop_refused_for_turns_names_the_sessions_in_them_beside_the_reason()
+    {
+        var refused = new TurnsBusyException(2, HostStopRequest.PersonTurnWait, ["session-a", "session-b"]);
+        prepareUpdateStop = _ => throw refused;
+        var ch = await ConnectAsync();
+
+        var e = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Stop, new HostStopRequest(PlannedReplacement: true, TurnWait: HostStopRequest.PersonTurnWait)));
+        Assert.Equal(refused.Message, e.Message);
+        Assert.Equal(["session-a", "session-b"], e.InTurn);
+        Assert.Equal(0, Volatile.Read(ref stops));
+    }
+
     static bool IsDisposed(CancellationTokenSource source)
     {
         try { _ = source.Token; return false; }
