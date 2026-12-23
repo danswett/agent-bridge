@@ -153,12 +153,11 @@ deduplication and uncertainty rules; this note adds no retry permission.
 
 ## Implementation (Eng grant, Dec 13 2026)
 
-Cuts, dark behind `launchIndexV1`: L1a the store, L1b the relay messages, L2 the host publisher, L3 the reader. Phase 1
-indexes host-originated remote launches only (person-device and local launches are out; a miss is HOLD). The launch
-travels host to host end to end, so the caller's host opens the row and the relay derives `Q.callerScopeKey` (HMAC under
-a token-key-derived key of the account, the socket's device and the host's agent principal, never returned). The target
-updates only its own machine's row, naming the caller device and signed principal; any mismatch answers exactly as no
-row, so a target never creates or chooses a scope.
+Cuts, dark behind `launchIndexV1`: L1a store, L1b relay messages, L2 host publisher, L3 reader. Phase 1 indexes
+host-originated remote launches only (others are out; a miss is HOLD). The launch travels host to host end to end, so
+the caller's host opens the row and the relay derives `Q.callerScopeKey` (HMAC of the account, the socket's device and
+the host's agent principal, never returned). The target updates only its own machine's row, naming the caller device and
+signed principal; any mismatch answers exactly as no row, so a target never creates or chooses a scope.
 
 L1a (`TableRoleSeatStore.LaunchIndex.cs`): `L~` and alias `A~` rows on the seat table under the account fence `F`. Opens
 are idempotent and never overwrite (expired rows included), capped per opener device and per account; long-expired rows
@@ -172,11 +171,13 @@ changedAt?, sessionId?, activationId?, permissions?, registered?, sourceRequestI
 machine; `launch-index-get {machine, requestId | sourceRequestId, principal?}` for the sender's own scope, answering
 `answer`, `view {generation, revision, complete, at}` and per-`Q.` path observations (60-second life).
 
-L2 (`LaunchIndexPublisher`): the caller opens the row before the envelope goes (best effort, 2 seconds, kill switch
-rechecked). The target puts each remote launch from its journal for its own machine with the journal's outcome time, on
-change and every 20 seconds, two at a time; a `stale` put resumes at the relay's revision, and a row nobody opened is
-left after 60 seconds. A row opened but refused before the target journals it stays `starting` until it expires (HOLD).
-The journal has no activation ID yet, so `Q.registered` is never published true until a later slice binds one.
+L2 (`LaunchIndexPublisher`) and L3 (`launch.index`, [local-pipe.md](../protocol/local-pipe.md)): the caller opens the
+row before the envelope goes (best effort, 2 s, kill rechecked); the target puts each remote launch from its journal,
+with its outcome time, on change and every 20 s; a row opened but refused stays `starting` until it expires (HOLD).
+`Q.registered` is true only with the activation the fleet publisher bound (under `rosterDurableErrorV1`) to a process
+started no later than the launch reported started. The caller's read gets the recovery decision by its exact key, judged
+on relay store time; only a fresh, registered, bound `started` row is `started`, every gap is `hold`, and there is no
+relaunch path.
 
 ## Acceptance cases (bounded fakes, not live hosts or load tests)
 

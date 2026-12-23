@@ -1038,6 +1038,7 @@ async Task<int> ServeAsync(HostHandover handover)
         cliVersion: new AgentBridge.Host.Fleet.FleetCliVersions(options.CopilotHome, hostMeter.Time.For("FleetCliVersions")).Of,
         // FABLE-TURNS-REVIEW step 2: mail a headless keeper holds behind its open turn, from its fresh turn report.
         turnHold: id => headless.Channels.TurnOf(id, DateTimeOffset.UtcNow) is { Turn: var t } ? (t.Since, t.Held, t.Urgent) : null);
+    launchIndex.ActivationOf = fleetPublication.ActivationOf;
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetPublication.Published = rosterStats.Published;
     fleetNames.Committed += fleetPublication.MetadataCommitted;
@@ -1381,6 +1382,7 @@ async Task<int> ServeAsync(HostHandover handover)
         // #5551 S3 row 3 (owner, Dec 12): a remote launch starts only after its source host signs, at the start slot, that the
         // original caller is still live and permitted (fleet.launch.revalidate); otherwise it is refused and nothing starts.
         grantPipe.RemoteSlotProof = new AgentBridge.Host.Lite.LaunchSlotChallenger(liteLink, liteMode, hostSigner) { Log = Log }.ProveAsync;
+        grantPipe.IndexRead = launchIndex.ReadAsync;
         var placementFolder = Path.Combine(identity.Folder, "fleet-placement");
         try { Directory.CreateDirectory(placementFolder); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log($"fleet placement ledger unavailable: {e.GetType().Name}"); }

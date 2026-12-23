@@ -9,7 +9,7 @@ namespace AgentBridge.Transport.Tests;
 public sealed class LaunchIndexIngressTests
 {
     const string Account = "account-a", Caller = "00112233445566778899aabbccddeeff", Target = "0123456789abcdef0123456789abcdef", Third = "fedcba9876543210fedcba9876543210";
-    const string Request = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", Session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc", Activation = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const string Request = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", Session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc", Activation = "dddddddddddddddddddddddddddddddd";
     const string Agent = "agent:builder-1";
     readonly RoleSeatTestTable table = new();
     readonly TableRoleSeatStore store;
@@ -59,6 +59,7 @@ public sealed class LaunchIndexIngressTests
         Assert.Contains(found.GetProperty("request").GetProperty("observations").EnumerateArray(), o => o.GetProperty("path").GetString() == "Q.activationId"
             && o.GetProperty("quality").GetString() == "known");
         Assert.DoesNotContain(Caller, found.GetRawText());
+        Assert.Equal(table.Now, found.GetProperty("view").GetProperty("at").GetDateTimeOffset()); // the store's time, for the reader's freshness
 
         // Another principal or device reading answers exactly as a request nobody opened.
         var none = (await Send(Caller, "launch-index-get", new { machine = Target, requestId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee", principal = Agent })).GetRawText();

@@ -10,7 +10,7 @@ public sealed class TableLaunchIndexTests
 {
     const string Account = "account-a", Machine = "0123456789abcdef0123456789abcdef", Other = "fedcba9876543210fedcba9876543210", Caller = "00112233445566778899aabbccddeeff";
     const string Request = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", Source = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", Second = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
-    const string Session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc", Activation = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    const string Session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc", Activation = "dddddddddddddddddddddddddddddddd";
     static readonly string Scope = new('1', 64), OtherScope = new('2', 64);
     readonly RoleSeatTestTable table = new();
     readonly TableRoleSeatStore store;
