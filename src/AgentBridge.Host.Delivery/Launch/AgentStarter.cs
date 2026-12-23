@@ -23,7 +23,20 @@ public sealed record StartSpec(string Executable, IReadOnlyList<string> Argument
 
 public sealed class StartLapsedException(string reason) : Exception(reason);
 
-internal sealed class SessionConsoleUnavailableException(Exception inner) : IOException($"session console runtime is unavailable ({inner.GetType().Name})", inner);
+internal sealed class SessionConsoleUnavailableException(Exception inner) : IOException($"session console runtime is unavailable ({Detail(inner)})", inner)
+{
+    // #6134: what failed and on which file, for a log: each path cut to its leaf, so no folder (a user's name) is said.
+    internal static string Detail(Exception e) =>
+        e.GetType().Name + ": " + System.Text.RegularExpressions.Regex.Replace(
+            System.Text.RegularExpressions.Regex.Replace(e.Message, @"'([^']*[\\/][^']*)'", m => "'" + Leaf(m.Groups[1].Value) + "'"),
+            @"(?:[A-Za-z]:[\\/]|\\\\|(?<![^\s(])/)(?:[^\s'""\\/]+[\\/])*", "");
+
+    static string Leaf(string path)
+    {
+        var p = path.TrimEnd('\\', '/');
+        return p[(p.LastIndexOfAny(['\\', '/']) + 1)..];
+    }
+}
 
 internal static class ConsoleStartup
 {
