@@ -318,8 +318,8 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.False(Sent().Last().TryGetProperty("coordinatorRole", out _));
     }
 
-    // The Fleet name box: a typed name goes with a new session, trimmed, and clears once it started; blank sends nothing; one the host
-    // would refuse is not sent.
+    // The Fleet name box: a typed name goes with a new session and clears once it started; blank sends nothing; one the host would refuse,
+    // a space at either end among them (ui.md 6.15 rule 5), is said under the box and not sent.
     [Fact]
     public async Task A_typed_fleet_name_is_sent_with_a_new_session_and_blank_or_invalid_is_not()
     {
@@ -327,6 +327,10 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Contains("fleet name", TestUi.Read(() => launch.Problem));
         Assert.Empty(Sent());
         ui.Post(() => { launch.FleetName = " SG Headless 1 "; launch.Launch(); });
+        Assert.Equal("a fleet name has no space at either end.", TestUi.Read(() => launch.FleetNameError));
+        Assert.Contains("no space at either end", TestUi.Read(() => launch.Problem));
+        Assert.Empty(Sent());
+        ui.Post(() => { launch.FleetName = "SG Headless 1"; launch.Launch(); });
         await Wait.UntilAsync(() => launch.State == "started", "started");
         Assert.Equal("SG Headless 1", Assert.Single(Sent()).GetProperty("fleetName").GetString());
         await Wait.UntilAsync(() => launch.FleetName == "Copilot bridge", "the name sent replaced by a fresh suggestion, so a second launch is not refused as a duplicate");
