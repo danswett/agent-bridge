@@ -161,6 +161,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public bool TakesImages { get; private set; }
     // _meta.steering.supported from initialize (Copilot CLI 1.0.128; the pre-standard ACP steering extension): held mail may join a running turn.
     public bool Steers { get; private set; }
+    // #9730 N7a: _meta["github.com/copilot"].approveReadOnlyShellCommands as initialize echoed it (CLI 1.0.129): read-only shell commands run
+    // without a permission request. Off, or not said, each one asks.
+    public bool ApprovesReadOnlyShell { get; private set; }
+    // Where negotiation facts worth a line go (the keeper's log); null: none.
+    public Action<string>? Log { get; init; }
     // The agent's session id from session/new (or the loaded one); null until negotiated, and after a failed load. The keeper reports it to
     // the host (keeper.session) before any prompt.
     public string? SessionId { get { lock (gate) { return sessionId; } } }
@@ -202,6 +207,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             && prompts.TryGetProperty("image", out var image) && image.ValueKind == JsonValueKind.True;
         Steers = init.TryGetProperty("_meta", out var meta) && meta.ValueKind == JsonValueKind.Object && meta.TryGetProperty("steering", out var steer)
             && steer.ValueKind == JsonValueKind.Object && steer.TryGetProperty("supported", out var on) && on.ValueKind == JsonValueKind.True;
+        var readOnly = meta.ValueKind == JsonValueKind.Object && meta.TryGetProperty("github.com/copilot", out var copilot) && copilot.ValueKind == JsonValueKind.Object
+            && copilot.TryGetProperty("approveReadOnlyShellCommands", out var echo) ? echo.ValueKind : JsonValueKind.Undefined;
+        ApprovesReadOnlyShell = readOnly == JsonValueKind.True;
+        if (!ApprovesReadOnlyShell)
+        {
+            Log?.Invoke($"acp: read-only shell commands will each ask for permission (approveReadOnlyShellCommands: {(readOnly == JsonValueKind.False ? "false" : "absent")})");
+        }
         if (resume is not null)
         {
             // The load replays the session's history as session/update before it answers; sessionId is set only after, so none of it is

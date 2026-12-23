@@ -1077,6 +1077,29 @@ public sealed class CopilotAcpAdapterTests
         await negotiate;
     }
 
+    // #9730 N7a (#8288 row 7): read-only shell commands are approved without asking, through Copilot's ACP opt-in; the runtime echoes the
+    // effective value, and a runtime that leaves it off (or does not say) is logged once, as each such command will then ask.
+    [Theory]
+    [InlineData("""{"github.com/copilot":{"approveReadOnlyShellCommands":true}}""", true, null)]
+    [InlineData("""{"github.com/copilot":{"approveReadOnlyShellCommands":false}}""", false, "false")]
+    [InlineData("{}", false, "absent")]
+    public async Task Initialize_opts_in_to_approving_read_only_shell_commands_and_logs_once_when_the_runtime_leaves_it_off(string echo, bool on, string? logged)
+    {
+        var log = new List<string>();
+        adapter = new(new AcpClient(agent), @"C:\work") { Log = log.Add };
+        var negotiate = adapter.NegotiateAsync(default);
+        var init = await agent.Next();
+        var meta = init.GetProperty("params").GetProperty("clientCapabilities").GetProperty("_meta").GetProperty("github.com/copilot");
+        Assert.Equal(JsonValueKind.True, meta.GetProperty("approveReadOnlyShellCommands").ValueKind);
+        agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[],"_meta":""" + echo + "}");
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1"}""");
+        await negotiate;
+        await adapter.NegotiateAsync(default);
+        Assert.Equal(on, adapter.ApprovesReadOnlyShell);
+        if (logged is null) { Assert.Empty(log); }
+        else { Assert.Contains($"approveReadOnlyShellCommands: {logged}", Assert.Single(log)); }
+    }
+
     [Fact]
     public async Task A_turn_the_runtime_starts_holds_prompts_until_it_settles_and_is_reported_as_a_turn()
     {
