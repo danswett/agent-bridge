@@ -383,7 +383,7 @@ public sealed class SessionService
                     return hello;
                 }
             case Ops.SessionAnswer:
-                return await AnswerAsync(channel, data, actionAudit, untracedAnswer);
+                return await AnswerAsync(channel, data, actionAudit, untracedAnswer, Person);
             case Ops.SessionReply:
                 return await ReplyAsync(channel, data, replyIntent);
             case Ops.AttachmentStart or Ops.AttachmentChunk or Ops.AttachmentDiscard when attachments is not null:
@@ -684,7 +684,7 @@ public sealed class SessionService
 
     // untraced: whether the local caller is one the host could not trace to a person (CallerKind.Other). Its answer goes under a sender
     // that says so (AnswerService.Untraced), which an approval to a headless session refuses; anything else it may answer as before.
-    async Task<AnswerResult> AnswerAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit, Func<bool>? untraced = null)
+    async Task<AnswerResult> AnswerAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit, Func<bool>? untraced = null, Func<bool>? person = null)
     {
         // A request without an id, question or request UUID fails as a request; anything
         // that can be read gets an outcome.
@@ -698,7 +698,7 @@ public sealed class SessionService
         {
             return new AnswerResult(AnswerOutcome.Refused, blocked) { Code = AnswerReasons.Code(blocked) };
         }
-        if (ClaudeApprovals?.Answer(ClaudeApprovalQuestions.PrincipalOf(channel), request,
+        if (ClaudeApprovals?.Answer(ClaudeApprovalQuestions.PrincipalOf(channel, person?.Invoke() == true), request,
             channel is SecureChannel held && EscapedApprovals is { } escapes ? escapes.For(held.PeerId, request) : null) is { } claude)
         {
             if (claude.Outcome == AnswerOutcome.Delivered) { push?.Answered(channel.PeerId, request.Id, request.Question); }
