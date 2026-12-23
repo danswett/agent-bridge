@@ -20,6 +20,8 @@ public sealed partial class LaunchViewModel
     IReadOnlySet<string> TakenFleetNames()
     {
         var taken = new HashSet<string>(main.LiveFleetNames(), StringComparer.Ordinal);
+        // Once the roster lists a sent name it alone says, so the name is free again when that session leaves it.
+        sentFleetNames.ExceptWith(taken);
         taken.UnionWith(sentFleetNames);
         return taken;
     }
