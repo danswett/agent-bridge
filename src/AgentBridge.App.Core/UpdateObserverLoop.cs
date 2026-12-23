@@ -19,12 +19,27 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
     public TimeSpan RollbackReserve { get; init; } = TimeSpan.FromSeconds(20);
     // Called after each look's first read of the transaction, before the lock (diagnostics and tests).
     public Action? Looked { get; init; }
+    // This observer, by pid and exact start: it acknowledges each record a committer publishes, before that committer may
+    // move the pointer (UpdateAcknowledgment). None acknowledges nothing.
+    public UpdateObserver.Identity? Self { get; init; }
 
     // HostsFor: how one switch's processes are asked, found and started (ObserverHosts); Alive: whether that exact
     // process may still run (unreadable is running); LauncherPassesSwitch: the recorded old launcher is a slot hostw the
     // root alias started, so it passes 75 up as Switch; HelperRunning: whether the registered committer helper still runs.
     public sealed record Adapters(Func<UpdateTransaction.Record, SwitchCompletion.Hosts> HostsFor, Func<int, long, bool> Alive,
         UpdateReconciler.RecoveryActions Recovery, Func<UpdateTransaction.Pair, bool> LauncherPassesSwitch, Func<int, long, bool> HelperRunning);
+
+    // Whether this record's own committer still holds custody: its handoff, alive (exact start) and inside its writer deadline.
+    bool OwnerWaiting(UpdateTransaction.Record record, Func<int, long, bool> running)
+    {
+        try
+        {
+            return new BaselineHandoff(root, time).Read() is { Phase: BaselineHandoff.Phase.Handoff } handoff
+                && handoff.Transaction == record.Transaction && handoff.Generation == record.Generation
+                && time.GetUtcNow() < handoff.WriterDeadline && running(handoff.HelperPid, handoff.HelperStarted);
+        }
+        catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { return false; }
+    }
 
     public async Task RunAsync(Adapters adapters, CancellationToken ct)
     {
@@ -50,6 +65,41 @@ public sealed class UpdateObserverLoop(string root, string profileFolder, TimePr
                 return await completion.ResumeRecoveryAsync(transaction, RollbackReserve, adapters.HostsFor(transaction), adapters.Recovery, ct);
             case UpdateTransaction.Phase.FailedRecovery:
                 return "failed-recovery";
+        }
+        // A record published but its pointer not yet moved: its committer holds the lock and waits for this observer to say
+        // it observes it, which it does without the lock.
+        if (transaction is { Phase: UpdateTransaction.Phase.PendingHealth } pending && Self is { } self)
+        {
+            long? pointer;
+            try { pointer = new SlotPointer(root).Generation(); }
+            catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { pointer = pending.Generation; }
+            var acks = new UpdateAcknowledgment(root, time);
+            if (pointer != pending.Generation && !acks.Acknowledged(pending, self))
+            {
+                // One that cannot be written just now (the committer reading it) is tried again shortly; still failing, this
+                // look ends without waiting on the lock the committer holds, so the next one comes inside its writer budget.
+                for (var attempt = 1; ; attempt++)
+                {
+                    try
+                    {
+                        acks.Acknowledge(pending, self);
+                        log($"update observer: acknowledged generation {pending.Generation}");
+                        break;
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    {
+                        if (attempt >= 3)
+                        {
+                            log($"update observer: not acknowledged yet: {e.Message}");
+                            // Only a live owner inside its writer deadline is waiting on it; a dead or expired one is
+                            // reconciliation's (an abort), which this look goes on to.
+                            if (OwnerWaiting(pending, adapters.HelperRunning)) { return "ack-pending"; }
+                            break;
+                        }
+                    }
+                    await Task.Delay(TimeSpan.FromMilliseconds(50), time, ct);
+                }
+            }
         }
         string found;
         UpdateTransaction.Record? published = null;
