@@ -121,9 +121,11 @@ public sealed partial class UpdateHoldsListTests
             Problems(Doc(ok, two, "| H3 | `src/A.cs` | t | told | x | UA | #1 | | |"), exists, [], 2));
     }
 
-    // The list sits under no_test_paths and the tags in any scanned file: each change must still run this check.
+    // The list sits under no_test_paths and the tags in any scanned file: each change must still run this check. So must a
+    // change to a Markdown file, which some holds name as a Site (H37, H74, H77; #9178).
     [Theory]
     [InlineData("docs/design/update-holds.md")]
+    [InlineData("docs/app-windows.md")]
     [InlineData("src/AgentBridge.App.Core/AutoUpdater.cs")]
     [InlineData("src/AgentBridge.App/MainWindow.xaml")]
     [InlineData("build/pack-app.ps1")]
