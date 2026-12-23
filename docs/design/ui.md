@@ -1096,7 +1096,10 @@ owner changes them too.
   or draft fact. Both apps read the host's own count, in the same words. Neither shows a figure
   while the machine's rows are not its host's word: offline, reconnecting, or back but with its
   snapshot not yet confirmed (the phone's `stale`, the app's `Machine.Current`). The app's
-  Queue tab badge and note count in the same words ("3 waiting to be typed").
+  Queue tab badge and note count in the same words ("3 waiting to be typed"). Freshness bound:
+  while synced, the figure is live, because each change is pushed with the session. A host that
+  goes silent leaves presence within about 50 s (the relay's 20 s keepalive plus its 30 s
+  timeout), and its figure is hidden from then until a whole snapshot confirms it again.
 - **Line 2 is one line,** cut short at its end; the title is too. Every fact is still in the
   session's header or Details, and the row reads in full to a screen reader (§9.2).
 
