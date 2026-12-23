@@ -1018,11 +1018,22 @@ mailbox wired; activation is #5865), `request` (a field other than `session`, `r
 `session` or `reader`, or `verbs` not an array of at most 8 strings), `reader` (not `inbox-reader v1` with
 `read`), `unattributed` (no live agent credential), `session-mismatch`, `ancestry-unreadable` or
 `ancestry-ambiguous`. A closed pipe is never acknowledged. Re-registering the same live pipe reconciles its
-bound incarnation and re-advertises its proof. The MCP server requires an explicit `registered: true`;
-a refusal or an older host's error leaves the session typed, not permanently abandoned. On each connection
-it retries after 1, 2, 4, 8, 16, then at most 30 seconds, and renews acknowledged registrations every 30
-seconds until the pipe closes. A successful same-pipe inbox read also reconciles registration immediately;
-it never creates CLI proof.
+bound incarnation and re-advertises its proof; when that incarnation is still proven, it answers
+`{ "registered": true }` without resolving ancestry again or writing a log line (#7699). The MCP server
+requires an explicit `registered: true`; a refusal or an older host's error leaves the session typed, not
+permanently abandoned.
+
+A host whose hello capabilities include `inbox.register.signal` (#7699, given to agent and plain callers
+when a mailbox is wired) tells the pipe when to register again with the pipe event
+`inbox.register`, which carries no data. It sends that event to a registered pipe that is not
+proven, either because it was refused for a transient reason (`unavailable`, `ancestry-unreadable`,
+`ancestry-ambiguous`) or because its proof was dropped while the process was briefly unknown. It sends it
+when the mailbox opens or the proofs settle, at most once per session incarnation, and again after the
+next register. A permanent refusal or a closed pipe is never signalled. Against such a host the MCP server
+registers once per connection, registers again only when it drains that event, and reconciles after a
+same-pipe inbox read only while unacknowledged. Against an older host it retries after 1, 2, 4, 8, 16, then
+at most 30 seconds, and renews acknowledged registrations every 30 seconds until the pipe closes, and a
+successful same-pipe inbox read reconciles registration immediately. Neither path creates CLI proof.
 
 ### The MCP server (`mcp/`)
 
