@@ -15,6 +15,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     readonly ConcurrentDictionary<Guid, IProtocolChannel> channels = new();
     // Each connected keeper's last turn report (keeper.turn), with when it came; forgotten with its connection or when its turn ends.
     readonly ConcurrentDictionary<Guid, (KeeperTurn Turn, DateTimeOffset At)> turns = new();
+    // N10b (#9758): each connected keeper's last known usage, with when it came; forgotten with its connection or a report without it.
+    readonly ConcurrentDictionary<Guid, (KeeperUsage Usage, DateTimeOffset At)> usages = new();
     public Action<string> Log { get; init; } = _ => { };
 
     // Each connected keeper's release as the host read it at registration (KeeperRegisterOp.PipeRelease); null when it could not be read.
@@ -44,7 +46,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         {
             lock (gate)
             {
-                if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); releases.TryRemove(request, out var _); }
+                if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); usages.TryRemove(request, out var _); releases.TryRemove(request, out var _); }
                 ending.TryRemove(new(request, channel));
             }
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
@@ -83,6 +85,9 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         }
         if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
         { return Refused("not-registered", "no keeper is registered for that request on this connection"); }
+        // N10b (#9758, Eng m906): usage {used, size}, in a turn or between turns. Absent is unknown, never 0, and so is a malformed one: usage only
+        // informs a display, so it never costs the turn report its hold and cancel rest on.
+        if (Usage(data) is { } use) { usages[request] = (use, now); } else { usages.TryRemove(request, out _); }
         turns.TryGetValue(request, out var was);
         if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
         {
@@ -107,7 +112,17 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     public (KeeperTurn Turn, DateTimeOffset At)? TurnOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report : null;
 
-    public AgentBridge.Protocol.ContextWindowUse? ContextOf(string session, DateTimeOffset now) => null;
+    // N10b: a session's context use from its keeper's fresh usage report; null when unknown, with no keeper connected or once stale.
+    public AgentBridge.Protocol.ContextWindowUse? ContextOf(string session, DateTimeOffset now) =>
+        launchOf(session) is { } request && usages.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale
+            ? new(report.Usage.Size, report.Usage.Used, 100.0 * report.Usage.Used / report.Usage.Size, "complete") : null;
+
+    // Other members, which a newer keeper may add (lastCall, §11.4), are ignored.
+    static KeeperUsage? Usage(JsonElement data) =>
+        data.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object
+        && u.TryGetProperty("used", out var a) && a.ValueKind == JsonValueKind.Number && a.TryGetInt64(out var used)
+        && u.TryGetProperty("size", out var b) && b.ValueKind == JsonValueKind.Number && b.TryGetInt64(out var size)
+        && used >= 0 && size > 0 && used <= size ? new(used, size) : null;
 
     // The open turn last reported, however old: what the log names as holding an update.
     public (KeeperTurn Turn, DateTimeOffset At)? ReportedTurnOf(string session) =>

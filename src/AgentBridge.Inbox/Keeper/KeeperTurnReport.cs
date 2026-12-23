@@ -29,6 +29,8 @@ public static class KeeperTurnReport
             ["held"] = t?.Held ?? 0, ["urgent"] = t?.Urgent ?? 0, ["epoch"] = t?.Epoch?.ToString("D"),
         };
         if (t?.Oldest is { } o) { data["oldest"] = new JsonObject { ["op"] = o.Op.ToString("D"), ["since"] = o.Since.ToString("O", CultureInfo.InvariantCulture) }; }
+        // N10b (#9758, Eng m906): usage rides here until §11.4 lands, left out when unknown (never 0 or null) as oldest is.
+        if (usage is { } u) { data["usage"] = new JsonObject { ["used"] = u.Used, ["size"] = u.Size }; }
         return data;
     }
 
@@ -43,29 +45,31 @@ public static class KeeperTurnReport
     public static bool Due(KeeperTurn? now, object? channel, (KeeperTurn? Turn, object? Channel, DateTimeOffset At)? last, DateTimeOffset at) =>
         last is not { } l || !ReferenceEquals(l.Channel, channel) || l.Turn != now || at - l.At >= Refresh;
 
+    // N10b: and a change in the session's usage, in a turn or between turns.
     public static bool Due(KeeperTurn? now, KeeperUsage? usage, object? channel, (KeeperTurn? Turn, KeeperUsage? Usage, object? Channel, DateTimeOffset At)? last, DateTimeOffset at) =>
-        Due(now, channel, last is { } l ? (l.Turn, l.Channel, l.At) : null, at);
+        last is not { } l || l.Usage != usage || Due(now, channel, (l.Turn, l.Channel, l.At), at);
 
-    public static Task RunAsync(Func<KeeperTurn?> turn, Func<KeeperUsage?> usage, Func<object?> channel, Func<KeeperTurn?, KeeperUsage?, CancellationToken, Task<string?>> send,
+    public static Task RunAsync(Func<KeeperTurn?> turn, Func<object?> channel, Func<KeeperTurn?, CancellationToken, Task<string?>> send,
         Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct) =>
-        RunAsync(turn, channel, (t, c) => send(t, usage(), c), clock, log, every, ct);
+        RunAsync(turn, () => null, channel, (t, _, c) => send(t, c), clock, log, every, ct);
 
-    public static async Task RunAsync(Func<KeeperTurn?> turn, Func<object?> channel, Func<KeeperTurn?, CancellationToken, Task<string?>> send,
-        Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct)
+    // The usage sent is the one read for the decision, so a change is never lost between them.
+    public static async Task RunAsync(Func<KeeperTurn?> turn, Func<KeeperUsage?> usage, Func<object?> channel,
+        Func<KeeperTurn?, KeeperUsage?, CancellationToken, Task<string?>> send, Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct)
     {
-        (KeeperTurn? Turn, object? Channel, DateTimeOffset At)? last = null;
+        (KeeperTurn? Turn, KeeperUsage? Usage, object? Channel, DateTimeOffset At)? last = null;
         var failing = false;
         try
         {
             while (true)
             {
-                var (now, over, at) = (turn(), channel(), clock());
-                if (over is not null && Due(now, over, last, at))
+                var (now, over, use, at) = (turn(), channel(), usage(), clock());
+                if (over is not null && Due(now, use, over, last, at))
                 {
                     string? refused;
-                    try { refused = await send(now, ct); }
+                    try { refused = await send(now, use, ct); }
                     catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { refused = e.GetType().Name; }
-                    last = refused is null ? (now, over, at) : null;
+                    last = refused is null ? (now, use, over, at) : null;
                     // One line per run of failures, not one a pass: the next change or connection tries again.
                     if (refused is not null && !failing) { log($"keeper: the turn report was not taken ({refused}); retrying"); }
                     failing = refused is not null;
