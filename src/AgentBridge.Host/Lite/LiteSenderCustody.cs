@@ -332,7 +332,8 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
             if (resend && !custody.IsIdle(item.Request)) { throw new LiteCustodyException(Stale); }
             // Custody keeps an id bound to its message until explicit settlement.
             var fresh = custody.Hold(item);
-            var clean = (fresh || custody.IsIdle(item.Request)) && Resendable(item);
+            // A message with attachments is never resent: the resend re-seals the text alone, and the files are staged for this attempt only.
+            var clean = (fresh || custody.IsIdle(item.Request)) && Resendable(item) && !(request is IDictionary<string, object?> m && m.ContainsKey("attachments"));
             try { custody.Attempting(item.Request); }
             catch { if (fresh && !flights.ContainsKey(item.Request)) { custody.Release(item.Request); } throw; }
             if (!flights.TryGetValue(item.Request, out flight!)) { flights[item.Request] = flight = new() { Fresh = fresh, Clean = clean }; }

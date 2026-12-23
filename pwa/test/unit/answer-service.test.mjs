@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AnswerService } from '../../js/answer-service.js';
+import { keepAnswers } from '../../js/answer-state.js';
+import { accountStore } from '../../js/signin.js';
 import { HostClient, HostError } from '../../js/host-client.js';
 import { finished, recentTimings, tapped } from '../../js/timing.js';
 import { readAnswerResult } from '../../js/protocol.js';
@@ -472,4 +474,86 @@ test('an answer is on its way while it is sent and while a resend waits, and not
   service.submit({ hostId: 'h1', sessionId: 's1', questionId: 'q2', answer: ANSWER });
   assert.equal(service.get('h1', 's1', 'q2').state, 'waiting');
   assert.equal(service.busy, false);
+});
+// ---- An answer on its way across a reload (#7843 G20) ----
+
+function kept() {
+  const values = new Map();
+  const storage = {
+    get length() { return values.size; },
+    key: (i) => [...values.keys()][i],
+    getItem: (k) => values.get(k) ?? null,
+    setItem: (k, v) => values.set(k, v),
+    removeItem: (k) => values.delete(k),
+  };
+  let n = 0, time = 1000;
+  const conn = { client: Object.assign(fakeClient(), { instance: 'run-1' }), hostId: 'h1' };
+  const make = () => keepAnswers(new AnswerService({ current: () => conn.client && { client: conn.client, hostId: conn.hostId }, uuid: () => `r${++n}`,
+    retryMs: 5, now: () => time }), { storage, account: 'a' });
+  const submit = (service) => service.submit({ hostId: 'h1', sessionId: 's1', questionId: 'q1', answer: ANSWER });
+  return { conn, make, submit, storage, values, elapse: (ms) => { time += ms; } };
+}
+
+test('an answer on its way when the page closed is asked again with the same request of the same run of the host, and then forgotten', async () => {
+  const k = kept();
+  k.submit(k.make());
+  assert.equal(k.values.size, 1);
+  const reloaded = k.make();
+  assert.equal(reloaded.get('h1', 's1', 'q1').state, 'waiting');
+  k.conn.client = Object.assign(fakeClient(), { instance: 'run-1' });
+  reloaded.ready('h1');
+  assert.deepEqual(k.conn.client.calls.map((c) => c.data), [{ id: 's1', question: 'q1', request: 'r1', fields: { answer: 'a' } }]);
+  k.conn.client.last().resolve({ outcome: 'delivered', reason: null });
+  await flush();
+  assert.equal(reloaded.get('h1', 's1', 'q1').outcome, 'delivered');
+  assert.equal(k.values.size, 0);
+});
+
+test('a kept answer is never sent to another run of the host, or to one that does not say which it is: it reads unconfirmed', async () => {
+  for (const instance of ['run-2', null]) {
+    const k = kept();
+    k.submit(k.make());
+    const reloaded = k.make();
+    k.conn.client = Object.assign(fakeClient(), { instance });
+    reloaded.ready('h1');
+    await flush();
+    assert.equal(k.conn.client.calls.length, 0);
+    assert.equal(reloaded.get('h1', 's1', 'q1').outcome, 'unconfirmed');
+    assert.match(reloaded.get('h1', 's1', 'q1').reason, /restarted before its outcome came back/);
+    assert.equal(k.values.size, 0);
+  }
+});
+
+test('a kept answer past its resend time reads unconfirmed at once and sends nothing', () => {
+  const k = kept();
+  k.submit(k.make());
+  k.elapse(9 * 60000 + 1);
+  const reloaded = k.make();
+  assert.equal(reloaded.get('h1', 's1', 'q1').outcome, 'unconfirmed');
+  assert.match(reloaded.get('h1', 's1', 'q1').reason, /page closed/);
+  assert.equal(k.values.size, 0);
+});
+
+test('a queued answer asked about again is not kept a second time', async () => {
+  const k = kept(), service = k.make();
+  k.submit(service);
+  k.conn.client.last().resolve({ outcome: 'queued', reason: null });
+  await flush();
+  assert.equal(k.values.size, 0);
+  service.ready('h1');
+  assert.equal(k.conn.client.calls.length, 2);
+  assert.equal(k.values.size, 0);
+});
+
+test('a kept answer that cannot be read is dropped, and a change of sign-in clears the account\'s answers', async () => {
+  for (const exit of ['sign-out', 'account switch']) {
+    const k = kept(), answers = () => [...k.values.keys()].filter((key) => key.startsWith('agent-bridge.app.answers:'));
+    await accountStore.save({ accountId: 'a', token: 'fixture-only' }, k.storage);
+    k.submit(k.make());
+    k.storage.setItem('agent-bridge.app.answers:"a":["h1","s2","q2"]', '{bad');
+    k.make();
+    assert.equal(answers().length, 1);
+    await (exit === 'sign-out' ? accountStore.clear(k.storage) : accountStore.save({ accountId: 'b', token: 'fixture-only' }, k.storage));
+    assert.deepEqual(answers(), []);
+  }
 });

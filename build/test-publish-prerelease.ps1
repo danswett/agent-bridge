@@ -201,6 +201,9 @@ function global:gh {
         $base, $head = $a[1].Substring("repos/$repo/compare/".Length) -split '\.\.\.'
         $from = [array]::IndexOf($global:PpMain, $base); $to = [array]::IndexOf($global:PpMain, $head)
         if ($from -lt 0 -or $to -lt 0) { 'diverged' } elseif ($to -gt $from) { 'ahead' } elseif ($to -eq $from) { 'identical' } else { 'behind' }
+    } elseif ($a[0] -eq 'api' -and $a[1] -like "repos/$repo/compare/*" -and $a -contains '.ahead_by') {
+        $base, $head = $a[1].Substring("repos/$repo/compare/".Length) -split '\.\.\.'
+        [Math]::Max(0, [array]::IndexOf($global:PpMain, $head) - [array]::IndexOf($global:PpMain, $base))
     } else { throw "stand-in gh: unexpected $($a -join ' ')" }
 }
 
@@ -617,6 +620,8 @@ Check "A commit publishes even after main's later commits changed the app, and t
     Assert (-not ($global:PpCalls | Where-Object { $_ -like 'selector*' })) "the selector was read: $($global:PpCalls -join '; ')"
     Assert (@(Uploads).Count -eq 2 -and -not (Uploads | Where-Object { $_ -notlike "*--tag v0.1.600 --targetCommitish $commit *" })) "uploads: $(Uploads)"
     Assert ($plan -notlike '*main has moved on*') "plan: $plan"
+    # The train may release a commit behind main's head (Fable plan 6.1): the notes say how far.
+    Assert ($global:PpPublishedBody -like "*built from main at $commit, 1 commits behind main's head $descendant*") "notes: $global:PpPublishedBody"
     # Then B's run, 40 minutes on (past the release spacing), publishes its higher version over A's
     # release: B follows A's commit.
     $global:PpTagSha['v0.1.600'] = $commit

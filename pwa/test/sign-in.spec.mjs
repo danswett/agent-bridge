@@ -140,6 +140,19 @@ test('Agent error Details shows the cause, type and last activity, then removes 
   await expect(details.locator('.fact-attention, .fact-error-type, .fact-last-activity')).toHaveCount(0);
 });
 
+// On a failure, what the fake clock held then: its time and every timer still pending (#6457). It
+// reads Playwright's own clock internals, so it is best-effort and says null when they change.
+test.afterEach(async ({ page }, testInfo) => {
+  if (testInfo.status === testInfo.expectedStatus) { return; }
+  const clock = await page.evaluate(() => {
+    const c = globalThis.__pwClock?.controller;
+    if (!c?._now || !c._timers) { return null; }
+    const timers = [...c._timers.values()].map((t) => ({ type: t.type, delay: t.delay, callAt: t.callAt, createdAt: t.createdAt })).sort((a, b) => a.callAt - b.callAt);
+    return { now: Date.now(), time: c._now.time, ticks: c._now.ticks, realTime: !!c._realTime, timers };
+  }).catch((e) => ({ error: String(e) }));
+  await testInfo.attach('fake-clock.json', { body: JSON.stringify(clock, null, 2), contentType: 'application/json' });
+});
+
 test.afterEach(async ({ page }) => {
   expect(await page.evaluate(() => window.__cspViolations ?? [])).toEqual([]);
 });
@@ -444,9 +457,9 @@ for (const attempt of ['retry', 'start']) {
     await signIn(page).click();
     const retry = sheet(page).getByRole('button', { name: 'Try again to sign in to Copilot on DEV-VM1' });
     await expect(retry).toBeVisible();
-    // Freeze before sending the cancel, not after its response happens to arrive.
-    await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000);
-    // Hold the real cancel response until the capability change has reached the client. Held on
+    // The clock keeps running: a pauseAt jump here raced the fake clock's own real-time runner, and
+    // the cancel's send was left beyond the steps that followed (#6457). Its reply can't arrive
+    // early anyway: it is held until the capability change has reached the client. Held on
     // every client, not only the one routed now: one opened afresh before Escape would send the
     // cancel unheld, and the start straight after it.
     await page.evaluate(() => {
@@ -468,8 +481,8 @@ for (const attempt of ['retry', 'start']) {
     }
     await expect(sheet(page).locator('.sign-in-starting')).toBeVisible();
     // The cancel reaches the machine and no second start goes with it; then its reply is held.
-    await runClockUntil(page, () => window.agentBridgeDemo.signInLog.map((l) => l.op).join(), 'signin.start,signin.cancel', { step: 1 });
-    await runClockUntil(page, () => window.__signInCancelReplyHeld, true, { step: 1 });
+    await expect.poll(() => page.evaluate(() => window.agentBridgeDemo.signInLog.map((l) => l.op).join())).toBe('signin.start,signin.cancel');
+    await expect.poll(() => page.evaluate(() => window.__signInCancelReplyHeld)).toBe(true);
     await page.evaluate(() => {
       const h = window.agentBridgeDemo.host;
       const data = { flow: 'late-flow', agent: 'copilot', userCode: 'LATE-CODE', verificationUri: 'https://github.com/login/device', expiresAt: new Date(Date.now() + 600000).toISOString() };
