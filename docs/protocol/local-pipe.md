@@ -125,15 +125,6 @@ the connection closes:
 
 ## Who may manage the host
 
-`host.launchFolder` (also its capability) is local-App-only, with fresh caller checks.
-`{}` previews `{ "path", "baseline" }` without writing. Exactly those fields plus
-`"confirmed": true` and a request UUID approve the configured worktree parent as the
-live default workspace and open Copilot there in `ask` mode. Changed settings,
-roots, aliases and links are refused; permission defaults and CLI config stay unchanged.
-The person then answers the CLI's question on Launch: the local-only `"remember"`
-choice of `launch.trust.answer` selects Copilot's persistent option, with the same
-full-screen and fresh-authority checks. Ordinary Trust remains session-only.
-
 `host.agents.fleetRoleLaunch` reads with exactly `{}` or sets with exactly
 `{ "value": { "enabled": bool, "livePerMachine": 1..60,
 "launchesPerCallerPerHour": 1..60, "leadRoles": ["Chief"] } }`.
@@ -218,11 +209,6 @@ exact folder only, never one below it. The result is `{ "result": "removed", "la
 for them to review), `not-approved` (the folder is not on the list), `not-a-path`, `unwritable`, `busy`, `invalid-request` or `config-unreadable`. A
 removal keeps every other setting and folder as written. Nothing is approved, trusted, restarted or launched; a removal applies after a restart. Both are
 a person's act, refused with `person-only` as `host.workspace.add` is, and every `remove` outcome writes one host-log audit line. Capability `host.workspaces`, in hello for the app only.
-
-`launch.trust.answer` is App-only: `{ "request": UUID, "question": id, "choice": "trust" | "remember" | "quit" }`.
-It needs fresh App ancestry with no agent/script credential before every key, never a CLI or agent
-claim. It needs no relay or remote-trust setting; read-only and exact-screen verification remain.
-Only that caller is offered `launch.trust`; see [folder trust](v1-launch.md#folder-trust).
 
 `host.roster.pin` (#3450, same-PC trust) takes exactly `{ "account", "generation",
 "genesis", "heads", "device" }` from the signed-in app's own verified roster and answers
