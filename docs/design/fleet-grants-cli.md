@@ -130,6 +130,11 @@ error too, so an ordinary end never terminates a parked lane.
 `fleet launch` takes flags, or `--json <path|->` with the same fields. Unknown
 fields, enum values and versions exit 2. An empty or syntactically invalid `--json` path also
 emits a structured `bad-argument` refusal (exit 2) without contacting the host.
+A `--json` launch takes the same defaults as flags: no `version` is 1 and no `grant` is the
+all-zero (grantless) grant. A `bad-argument` refusal names its first offending JSON field or
+flag when one is known, as `"field"` in the object and a `fleet launch: bad field <name>` line on
+stderr; a field that breaks a `resume` or `headless` rule is reported as `resume` or `headless`.
+A serializer's own message is never shown.
 
 With flags, `--prompt-file <path|->` supplies the opening prompt instead of
 `--prompt`; `-` reads stdin. It cannot be combined with `--prompt` or `--json`.
@@ -352,7 +357,7 @@ Refusals exit 5 unless noted. Each is a stable lowercase kebab-case string.
 | `kill-switch` | Account-wide kill switch, `launch.enabled` off or equivalent off state |
 | `diskLow` | Under 1 GiB free on the profile's disk; nothing was started (free space that cannot be read does not refuse). Written camelCase as agent-launch-scope.md names it; a CLI older than this change rejects an unknown reason as an invalid receipt |
 | `peer-not-trusted` | The target is not a trusted own peer (same-account relay presence bound to the device key), for a launch or a remote `fleet end`; the sender refuses before anything is sent |
-| `target-not-found`, `target-ambiguous`, `target-stale`, `roster-incomplete` | Local `fleet end` only (#9129): the fleet roster has no live row for the session, more than one, a stale one (still stale, not ended, or cached from an offline machine after `fleet.find`'s retries), or was cut short; nothing was sent. These used to be `scope`. On stderr, and in the MCP `end_agent_session` answer's `next` field, a line says what to check; a batch, which exits 0 once completed, prints one such line per refused session, prefixed with that session. A `scope` a target sends stays `scope` on the wire; its host log names the check that refused it (`no-process`, `process-changed`, `discovery-held`, `self`, `not-local`) |
+| `target-not-found`, `target-ambiguous`, `target-stale`, `roster-incomplete` | Local `fleet end` only (#9129): the fleet roster has no live row for the session, more than one, a stale one (still stale, not ended, or cached from an offline machine after `fleet.find`'s retries), or was cut short; nothing was sent. These used to be `scope`. On stderr, and in the MCP `end_agent_session` answer's `next` field, a line says what to check; a batch, which exits 0 once completed, prints one such line per refused session, prefixed with that session. A `scope` a target sends stays `scope` on the wire; its host log names the check that refused it (`no-process`, `process-changed`, `discovery-held`, `self`, `not-local`). A discovery hold (an unrecognised agent process) refuses only a target the host cannot place; a session whose process the host already knows still ends, a hung or errored one recovered as without a hold |
 | `person-required` | The existing stopper needs person confirmation; the agent never obtains `--confirm` |
 | `standing` | No longer sent (owner, Dec 15); an older host's `fleet end` of a worker not launched with `--end-when-idle` |
 | `working` | `fleet end` by the host's record (all-zero grant) of a working (mid-turn) session without `--force`; nothing was sent to it |

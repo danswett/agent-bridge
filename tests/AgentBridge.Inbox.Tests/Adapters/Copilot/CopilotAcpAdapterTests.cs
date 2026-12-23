@@ -1,4 +1,4 @@
-using System.Runtime.CompilerServices;
+﻿using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -364,10 +364,13 @@ public sealed class CopilotAcpAdapterTests
         Runtime("assistant.turn_start", """{"turnId":"0"}""");
         await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start").AsTask().WaitAsync(HangGuard);
         void Succeed() { Runtime("assistant.idle"); Runtime("assistant.turn_start", """{"turnId":"1"}"""); Assert.True(SpinWait.SpinUntil(() => adapter.Running?.Turn == "acp-run-2", HangGuard)); }
-        if (beforeWrite == true) { adapter.BeforeWrite = _ => { adapter.BeforeWrite = null; Succeed(); return true; }; }
+        // The mark runs off the caller's thread: the run is succeeded only once it is seen, never assumed from a quiet wire.
+        var marked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (beforeWrite == true) { adapter.BeforeWrite = _ => { adapter.BeforeWrite = null; Succeed(); marked.SetResult(); return true; }; }
         var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
         if (beforeWrite == true)
         {
+            await marked.Task.WaitAsync(HangGuard);
             Assert.True(await agent.Silent());
             Runtime("assistant.idle");
             agent.Reply(await Prompted("now"), """{"stopReason":"end_turn"}""");
@@ -1117,6 +1120,44 @@ public sealed class CopilotAcpAdapterTests
         await Prompted("next");
     }
 
+    // #8442 review (H1w_S): a schedule event for our session is runtime activity like any other top-level event, so it clears turn-silent.
+    [Fact]
+    public async Task A_schedule_event_during_a_silent_turn_clears_its_silence()
+    {
+        await Silenced();
+        await Quiet(CopilotAcpAdapter.SilentAfter);
+        Assert.Equal("turn-silent", Silent());
+        Runtime("session.schedule_created", """{"id":1,"intervalMs":3600000,"prompt":"report","recurring":true}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "fault:turn-silent", "turn-heard"], await Events(5));
+        Assert.Null(Silent());
+    }
+    // #8288 row 1 (N1b): the runtime's schedules are raised for the ledger, during our own turn as well, and never another session's or a subagent's.
+    [Fact]
+    public async Task The_runtimes_schedules_and_their_fires_are_raised_for_the_ledger()
+    {
+        var seen = new List<AgentBridge.Inbox.Keeper.ScheduleNotice>();
+        adapter.Scheduled += n => { lock (seen) { seen.Add(n); } };
+        var prompt = await Working("/every 1h report");
+        Runtime("session.schedule_created", """{"id":1,"intervalMs":3600000,"prompt":"report","recurring":true,"origin":"user"}""");
+        Runtime("session.schedule_created", """{"id":2,"prompt":"tidy","recurring":true,"selfPaced":true}""");
+        Runtime("session.schedule_created", """{"id":3,"intervalMs":60000,"prompt":"x","recurring":false}""", session: "sess_2");
+        Runtime("session.schedule_created", """{"id":4,"intervalMs":60000,"prompt":"x","recurring":false}""", agentId: "sub-1");
+        Runtime("session.schedule_created", """{"id":5,"recurring":false}"""); // no prompt, no interval: not a schedule
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn"], await Events(3));
+        Runtime("user.message", """{"content":"report","source":"schedule-1"}""");
+        Runtime("user.message", """{"content":"hi","source":"user"}""");
+        Runtime("user.message", """{"content":"x","source":"schedule-+1"}""");
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start" && e.TurnId == "acp-run-1").AsTask().WaitAsync(HangGuard);
+        lock (seen)
+        {
+            Assert.Equal<string>(["1 made report 3600000 recurring", "2 made tidy  recurring", "1 fired   once"],
+                seen.Select(n => $"{n.RuntimeId} {(n.Fired ? "fired" : "made")} {n.Prompt} {n.IntervalMs} {(n.Recurring ? "recurring" : "once")}"));
+            Assert.All(seen, n => Assert.Equal(("sess_1", adapter.RuntimeEpoch), (n.Session, n.Epoch)));
+        }
+    }
+
     // #8353 keeper-turn-never-ends (CLI 1.0.129 probe): with background work left running, the CLI holds the prompt's response until session.idle,
     // which may never come; the prompt's own top-level assistant.idle ends its turn after IdleSettleAfter, and the late response is ignored.
     async Task<(JsonElement Prompt, Guid Op)> Idled(string text, Action<Func<Task>>? settleRuns = null)
@@ -1484,45 +1525,6 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal("unknown", (await Events(3))[^1]);
         Assert.True(await agent.Silent());
         Assert.False(clock.Armed(CopilotAcpAdapter.IdleSettleAfter));
-    }
-
-    // #8442 review (H1w_S): a schedule event for our session is runtime activity like any other top-level event, so it clears turn-silent.
-    [Fact]
-    public async Task A_schedule_event_during_a_silent_turn_clears_its_silence()
-    {
-        await Silenced();
-        await Quiet(CopilotAcpAdapter.SilentAfter);
-        Assert.Equal("turn-silent", Silent());
-        Runtime("session.schedule_created", """{"id":1,"intervalMs":3600000,"prompt":"report","recurring":true}""");
-        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "fault:turn-silent", "turn-heard"], await Events(5));
-        Assert.Null(Silent());
-    }
-
-    // #8288 row 1 (N1b): the runtime's schedules are raised for the ledger, during our own turn as well, and never another session's or a subagent's.
-    [Fact]
-    public async Task The_runtimes_schedules_and_their_fires_are_raised_for_the_ledger()
-    {
-        var seen = new List<AgentBridge.Inbox.Keeper.ScheduleNotice>();
-        adapter.Scheduled += n => { lock (seen) { seen.Add(n); } };
-        var prompt = await Working("/every 1h report");
-        Runtime("session.schedule_created", """{"id":1,"intervalMs":3600000,"prompt":"report","recurring":true,"origin":"user"}""");
-        Runtime("session.schedule_created", """{"id":2,"prompt":"tidy","recurring":true,"selfPaced":true}""");
-        Runtime("session.schedule_created", """{"id":3,"intervalMs":60000,"prompt":"x","recurring":false}""", session: "sess_2");
-        Runtime("session.schedule_created", """{"id":4,"intervalMs":60000,"prompt":"x","recurring":false}""", agentId: "sub-1");
-        Runtime("session.schedule_created", """{"id":5,"recurring":false}"""); // no prompt, no interval: not a schedule
-        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
-        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn"], await Events(3));
-        Runtime("user.message", """{"content":"report","source":"schedule-1"}""");
-        Runtime("user.message", """{"content":"hi","source":"user"}""");
-        Runtime("user.message", """{"content":"x","source":"schedule-+1"}""");
-        Runtime("assistant.turn_start", """{"turnId":"0"}""");
-        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start" && e.TurnId == "acp-run-1").AsTask().WaitAsync(HangGuard);
-        lock (seen)
-        {
-            Assert.Equal<string>(["1 made report 3600000 recurring", "2 made tidy  recurring", "1 fired   once"],
-                seen.Select(n => $"{n.RuntimeId} {(n.Fired ? "fired" : "made")} {n.Prompt} {n.IntervalMs} {(n.Recurring ? "recurring" : "once")}"));
-            Assert.All(seen, n => Assert.Equal(("sess_1", adapter.RuntimeEpoch), (n.Session, n.Epoch)));
-        }
     }
 
     [Fact]

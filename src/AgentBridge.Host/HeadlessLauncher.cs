@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.Processes;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Inbox.Keeper;
 using AgentBridge.Inbox.Launch;
@@ -447,13 +448,16 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     }
 
     // The launches an app update suspended, each with its spawn settings; one whose settings were not kept is given up here.
-    public IReadOnlyList<HeadlessSuspended> Suspended()
+    public IReadOnlyList<HeadlessSuspended> Suspended() => SuspendedWhere(key => !refreshing.ContainsKey(key));
+    public HeadlessSuspended? Refreshed(Guid key) => SuspendedWhere(k => k == key).FirstOrDefault();
+
+    IReadOnlyList<HeadlessSuspended> SuspendedWhere(Func<Guid, bool> take)
     {
         if (Existing() is not { } current) { return []; }
         var found = new List<HeadlessSuspended>();
         foreach (var (key, session) in current.SuspendedLaunches())
         {
-            if (holding.ContainsKey(key)) { continue; }
+            if (holding.ContainsKey(key) || !take(key)) { continue; }
             if (ReadSpawn(key, session) is { } kept) { found.Add(kept); } else { GiveUpResume(key, session, "its spawn settings were not kept"); }
         }
         return found;
@@ -540,6 +544,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // an abandoned stop. Busy throws TurnsBusyException naming the turn (#9039); null if the keepers could not be suspended.
     public async Task<KeeperSuspension?> SuspendForUpdateAsync(TurnHold? held = null, CancellationToken ct = default)
     {
+        if (!suspending.Wait(0)) { held?.Dispose(); log("not stopping for the update yet: a headless keeper is being refreshed"); return null; }
         List<KeeperHold> holds = [];
         try
         {
@@ -552,7 +557,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 var (busy, all) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
                 if (busy is not null)
                 {
-                    var why = $"headless session {busy[..Math.Min(8, busy.Length)]} is in a turn";
+                    var why = $"headless session {busy[..Math.Min(8, busy.Length)]} {InTurn(busy)}";
                     log($"not stopping for the update yet: {why}");
                     throw new TurnsBusyException(1, why);
                 }
@@ -593,8 +598,122 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             log($"not stopping for the update yet: headless keepers could not be suspended ({e.GetType().Name})");
             return null;
         }
+        finally { suspending.Release(); }
     }
 
+    // #8439 part 2: taken by an update's suspension and by a refresh, so one keeper at most is refreshed at a time and never beside an update.
+    readonly SemaphoreSlim suspending = new(1, 1);
+    // Older keepers seen in a turn, from when; one past NeverIdleAfter is reported once (reported), never ended (#8600 open).
+    readonly ConcurrentDictionary<Guid, DateTimeOffset> notIdle = new();
+    readonly ConcurrentDictionary<Guid, byte> reported = new();
+    // Launches a refresh suspended; Suspended leaves them out until their own keeper exited and the refresh resumed them (or the host restarts).
+    readonly ConcurrentDictionary<Guid, byte> refreshing = new();
+    // Launches a refresh passed over because their spawn settings were not kept (reported once each).
+    readonly ConcurrentDictionary<Guid, byte> unkept = new();
+    // The host's delivery gate (Program); null in tests that do not share one.
+    public DeliveryGate? Gate { get; init; }
+    public static readonly TimeSpan NeverIdleAfter = TimeSpan.FromMinutes(30);
+    // How long a refreshed keeper has to exit after its end before the refresh stops waiting (the session then resumes at the next host start).
+    public TimeSpan RefreshExit { get; init; } = TimeSpan.FromMinutes(1);
+
+    // #8439 part 2: one connected keeper on a release older than current, between turns, is suspended (none while its session has a turn in
+    // flight), asked to end and, once it has exited, resumed alone by resume. The launch refreshed, or null. A keeper in a turn is left
+    // as it is; one never between turns past NeverIdleAfter is reported once. Null too when the keeper had not exited in RefreshExit.
+    public async Task<Guid?> RefreshAsync(string current, Func<Guid, CancellationToken, Task> resume, CancellationToken ct)
+    {
+        if (!suspending.Wait(0)) { return null; }
+        try
+        {
+            if (Existing() is not { } store) { return null; }
+            var older = Channels.Releases(current).Older;
+            foreach (var gone in notIdle.Keys.Except(older)) { notIdle.TryRemove(gone, out _); reported.TryRemove(gone, out _); unkept.TryRemove(gone, out _); }
+            var now = clock();
+            foreach (var request in older)
+            {
+                if (store.Launch(request) is not { Registered: true, Keeper: { } keeper, Session: { } session }) { continue; }
+                // Ha3GQ: a launch whose spawn settings were never kept could not be resumed, so its healthy keeper is never ended for a refresh.
+                if (ReadSpawn(request, session) is null)
+                {
+                    if (unkept.TryAdd(request, 0)) { log($"[keeper-release] launch {request:D}: its spawn settings were not kept; it is not refreshed"); }
+                    continue;
+                }
+                // Ha3Ek: the session's delivery claim is held from the suspension to the resume, so a person's end (StopService) is busy
+                // meanwhile rather than satisfied by this keeper's exit and then undone by the resume.
+                var claim = Guid.NewGuid();
+                if (Gate is { } claims && !claims.TryClaim(session, claim)) { continue; }
+                var claimed = Gate is not null;
+                try
+                {
+                    // Q2: the candidate was taken before the claim; a keeper a person's end (claimed and released first) already asked to end, or
+                    // that closed since, is exiting, never resumed. A reconnect since on the current release needs no refresh.
+                    if (!Channels.Live(request) || !Channels.Releases(current).Older.Contains(request)) { continue; }
+                    if (Channels.TurnOf(session, now) is null)
+                    {
+                        // Owned by this refresh before it is suspended: a bulk resume (the ending keeper's LinkLost) never starts it too.
+                        // #9368: given up on any outcome but a keeper still up (never exited, or a throw while it runs): that one resumes at the next host start.
+                        refreshing[request] = 0;
+                        var held = false;
+                        try
+                        {
+                            var (busy, suspended) = store.SuspendAll([(request, keeper)]);
+                            if (busy is null && suspended.Count == 1)
+                            {
+                                notIdle.TryRemove(request, out _);
+                                var resumed = false;
+                                try { resumed = await EndRefreshedAsync(request, keeper, ct); }
+                                // A throw (a send or a wait cancelled, a failed resume) keeps the launch while its keeper is still up, so a
+                                // bulk resume never starts the session beside it; that one resumes at the next host start.
+                                catch when (Process(keeper) is { } up && alive is not null && alive(up)) { held = true; throw; }
+                                held = !resumed;
+                                return resumed ? request : null;
+                            }
+                        }
+                        finally { if (!held) { refreshing.TryRemove(request, out _); } }
+                    }
+                }
+                finally { if (claimed) { Gate!.Release(session, claim); } }
+                var since = notIdle.GetOrAdd(request, now);
+                if (now - since >= NeverIdleAfter && reported.TryAdd(request, 0))
+                {
+                    log($"[keeper-release] launch {request:D} on release {Channels.ReleaseOf(request) ?? "unknown"} has not been between turns for" +
+                        $" {(now - since).TotalMinutes:0} min; it is not refreshed while a turn is open");
+                }
+            }
+            return null;
+
+            // True once resumed; false when its keeper had not exited in RefreshExit (the launch then stays the refresh's).
+            async Task<bool> EndRefreshedAsync(Guid request, string keeper, CancellationToken ct)
+            {
+                var release = Channels.ReleaseOf(request) ?? "unknown";
+                using (var bound = new CancellationTokenSource(EndSend)) { await Channels.EndAsync(request, bound.Token); }
+                if (Process(keeper) is { } process && alive is not null)
+                {
+                    var until = clock() + RefreshExit;
+                    while (alive(process))
+                    {
+                        if (clock() >= until)
+                        {
+                            log($"[keeper-release] launch {request:D}: its keeper on release {release} has not exited; its session resumes at the next host start");
+                            return false;
+                        }
+                        await Task.Delay(KeeperCheck, ct);
+                    }
+                }
+                log($"[keeper-release] launch {request:D}: its keeper on release {release} ended between turns; resuming it on {current}");
+                await resume(request, ct);
+                return true;
+            }
+        }
+        finally { suspending.Release(); }
+    }
+
+    // Why a session holds an update, for the log the owner reads: its keeper's open turn, or work in flight its keeper has not said is done.
+    // A turn report older than KeeperTurnReport.Stale is not said to be running: its keeper stopped confirming it.
+    string InTurn(string session) => Channels.TurnOf(session, clock()) is { } open
+        ? $"is in a turn (open since {open.Turn.Since.UtcDateTime:HH:mm:ss}Z)"
+        : Channels.ReportedTurnOf(session) is { } last
+            ? $"last reported a turn open since {last.Turn.Since.UtcDateTime:HH:mm:ss}Z and has since stopped confirming its state"
+            : "has work in flight its keeper has not reported finished";
     Dictionary<Guid, string> Connected(InboxStore current) => Channels.Connected()
         .Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: not null } ? (r, k) : default)
         .Where(k => k.k is not null).ToDictionary(k => k.r, k => k.k);
@@ -617,7 +736,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     log($"not stopping for the update: {busy} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted");
                     throw new TurnsBusyException(busy, wait);
                 }
-                var (inTurn, held) = current.SuspendIdle([.. Connected(current).Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
+                // Ha3Fr: a launch a refresh owns is left to it (its replacement may be registered but not yet named); the update's own
+                // suspension waits on the refresh (suspending) and then finds it again.
+                var (inTurn, held) = current.SuspendIdle([.. Connected(current)
+                    .Where(k => !refreshing.ContainsKey(k.Key) && holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
                 holds.AddRange(held);
                 Holding(held);
                 busy = inTurn.Count;
