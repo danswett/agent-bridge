@@ -135,6 +135,41 @@ public sealed class LaunchIndexPublisherTests
         Assert.Equal(["one", "two", "two"], Puts.Select(p => p.GetProperty("principal").GetString()));
     }
 
+    // Review (#9551): the journal keeps no account, so what it held when the host started is never published under whoever signs in.
+    [Fact]
+    public async Task Facts_recovered_at_start_are_not_published()
+    {
+        using var publisher = Publisher();
+        rows = [Row(Request, $"agent:{Caller}/recovered")];
+        publisher.Bind("account-b");
+        rows = [.. rows, Row(Request, $"agent:{Caller}/new")];
+        await publisher.PublishAsync();
+        Assert.Equal(["new"], Puts.Select(p => p.GetProperty("principal").GetString()));
+    }
+
+    // Review (#9551): puts held behind the two-at-a-time limit are checked again when they go, for the account and the horizon.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_put_held_behind_the_limit_is_dropped_after_a_sign_in_or_past_the_horizon(bool signIn)
+    {
+        var held = new TaskCompletionSource();
+        var puts = 0;
+        using var publisher = new LaunchIndexPublisher(() => rows, () => Me, time, null, async (message, _) =>
+        {
+            if (Interlocked.Increment(ref puts) <= 2) { await held.Task; }
+            return JsonSerializer.SerializeToElement(new { error = (string?)null });
+        });
+        publisher.Bind("account-a");
+        rows = [Row(Request, $"agent:{Caller}/one"), Row(Request, $"agent:{Caller}/two"), Row(Request, $"agent:{Caller}/three")];
+        var publishing = publisher.PublishAsync();
+        for (var i = 0; Volatile.Read(ref puts) < 2 && i < 500; i++) { await Task.Delay(10); }
+        if (signIn) { publisher.Bind("account-b"); } else { time.Advance(LaunchStatusLedger.Retention); }
+        held.SetResult();
+        await publishing;
+        Assert.Equal(2, puts);
+    }
+
     // Review (sonnet, dd0ff89b): an open the relay leaves unanswered ends at its own wait without failing; the caller's cancel is
     // the caller's and propagates.
     [Fact]

@@ -32,8 +32,12 @@ public sealed class LaunchIndexPublisher : IDisposable
     // published under the next. Keyed as sent is; guarded by gate.
     readonly Dictionary<string, string?> origins = new(StringComparer.Ordinal);
     readonly Lock gate = new();
+    // An origin no account has: facts the journal held when the host started (it keeps no account), never published (review, #9551).
+    const string Recovered = "\0recovered";
     string? account;
     bool bound;
+    // Moves with every account change: a batch built under one account sends nothing after it, and records nothing (review, #9551).
+    long generation;
     RelayClient? relay;
     int publishing;
 
@@ -51,19 +55,24 @@ public sealed class LaunchIndexPublisher : IDisposable
     public void Attach(RelayClient? connection) => Volatile.Write(ref relay, connection);
 
     // Program binds the signed-in account at start and again on a sign-in, before the connection starts over: every fact the
-    // journal holds then is the account before's, and what was sent for it is forgotten.
+    // journal holds then is the account before's (at start, an unknown one's), and what was sent for it is forgotten. The
+    // connection is the account before's too, so none is used until the next is attached.
     public void Bind(string? to)
     {
         lock (gate)
         {
-            if (bound && to != account)
+            if (!bound || to != account)
             {
-                foreach (var row in read()) { origins.TryAdd(Key(row), account); }
+                foreach (var row in read()) { origins.TryAdd(Key(row), bound ? account : Recovered); }
                 sent.Clear();
+                generation++;
+                if (bound) { Volatile.Write(ref relay, null); }
             }
             (account, bound) = (to, true);
         }
     }
+
+    bool Current(long batch) { lock (gate) { return batch == generation; } }
 
     static string Key(LaunchStatus row) => row.Principal + "\n" + row.Request;
 
@@ -75,7 +84,7 @@ public sealed class LaunchIndexPublisher : IDisposable
         wait.CancelAfter(OpenWait);
         string? error;
         // The open's own wait ending is a timeout, logged; the caller's cancel is the caller's and goes on to it; anything else is logged by type only.
-        try { error = Error(await RequestAsync(id => new { t = "launch-index-open", id, machine = targetDevice, requestId, principal = session }, wait.Token)); }
+        try { error = Error(await RequestAsync(id => new { t = "launch-index-open", id, machine = targetDevice, requestId, principal = session }, wait.Token, Volatile.Read(ref relay))); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { error = "timeout"; }
         catch (Exception e) when (e is not OperationCanceledException) { error = $"failed: {e.GetType().Name}"; }
         if (error is not null) { log?.Invoke($"launch index: open {error}"); }
@@ -94,8 +103,11 @@ public sealed class LaunchIndexPublisher : IDisposable
             var now = time.GetUtcNow();
             // Keyed by principal and request: two callers may use the same request ID, each in its own scope.
             var due = new List<(string Key, LaunchStatus Row, string Caller, string Session)>();
+            long batch;
+            RelayClient? link;
             lock (gate)
             {
+                (batch, link) = (generation, Volatile.Read(ref relay));
                 foreach (var row in rows)
                 {
                     var key = Key(row);
@@ -107,16 +119,19 @@ public sealed class LaunchIndexPublisher : IDisposable
                 foreach (var gone in origins.Keys.Except(rows.Select(Key)).ToList()) { origins.Remove(gone); }
             }
             await Parallel.ForEachAsync(due, new ParallelOptions { MaxDegreeOfParallelism = Concurrency, CancellationToken = ct },
-                async (d, token) => await PutAsync(d.Key, d.Row, me, d.Caller, d.Session, token));
+                async (d, token) => await PutAsync(d.Key, d.Row, me, d.Caller, d.Session, batch, link, token));
+            if (!Current(batch)) { return; }
             foreach (var gone in sent.Keys.Except(due.Select(d => d.Key))) { sent.TryRemove(gone, out _); }
         }
         catch (Exception e) when (e is not OperationCanceledException) { log?.Invoke($"launch index: publish failed: {e.GetType().Name}"); }
         finally { Volatile.Write(ref publishing, 0); }
     }
 
-    async Task PutAsync(string key, LaunchStatus row, string me, string caller, string session, CancellationToken ct)
+    async Task PutAsync(string key, LaunchStatus row, string me, string caller, string session, long batch, RelayClient? link, CancellationToken ct)
     {
         var now = time.GetUtcNow();
+        // Review (#9551): a put that waited behind the limit goes only under the account it was built for and inside the horizon.
+        if (!Current(batch) || now - row.Time >= LaunchStatusLedger.Retention) { return; }
         var registered = row.Registered ? (bool?)null : false;
         var sessionId = row.Session is { } s && Guid.TryParse(s, out var g) ? g.ToString("D") : null;
         var state = string.Join('|', row.Outcome, sessionId, row.Permissions, registered, row.SourceRequest);
@@ -129,8 +144,10 @@ public sealed class LaunchIndexPublisher : IDisposable
         {
             t = "launch-index-put", id, machine = me, callerDevice = caller, principal = session, requestId = row.Request, revision,
             outcome = row.Outcome, sessionId, permissions = row.Permissions, registered, sourceRequestId = row.SourceRequest, changedAt = row.Time,
-        }, ct);
+        }, ct, link);
         var first = last?.First ?? now;
+        // A reply from the account before is not this account's to keep.
+        if (!Current(batch)) { return; }
         sent[key] = Error(reply) switch
         {
             null => new(revision + 1, state, now, first, false),
@@ -151,12 +168,13 @@ public sealed class LaunchIndexPublisher : IDisposable
         return caller.Length == 32 && caller.All(char.IsAsciiHexDigit) && !caller.Equals(me, StringComparison.OrdinalIgnoreCase) && session.Length > 0;
     }
 
-    async Task<JsonElement?> RequestAsync(Func<long, object> message, CancellationToken ct)
+    // A put goes only on the connection its batch was built with (review, #9551); an open, on the one attached now.
+    async Task<JsonElement?> RequestAsync(Func<long, object> message, CancellationToken ct, RelayClient? link)
     {
         try
         {
             if (send is not null) { return await send(message, ct); }
-            return Volatile.Read(ref relay) is { } r && r.Capabilities.Contains(Capability) ? await r.SeatRequestAsync(message, ct) : null;
+            return link is not null && link.Capabilities.Contains(Capability) ? await link.SeatRequestAsync(message, ct) : null;
         }
         catch (Exception e) when (e is TimeoutException or IOException or System.Net.WebSockets.WebSocketException or ObjectDisposedException) { return null; }
     }

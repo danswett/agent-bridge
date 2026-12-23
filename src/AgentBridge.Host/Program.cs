@@ -907,7 +907,7 @@ async Task<int> ServeAsync(HostHandover handover)
     using var roleSeats = new AgentBridge.Host.Fleet.RoleSeatClient(log: Log);
     // The launch-request index (launchIndexV1): this host's remote launches, opened as caller and published as target.
     using var launchIndex = new AgentBridge.Host.Fleet.LaunchIndexPublisher(() => launcher.LaunchStatuses(), () => Wire.DeviceId(identity.Key.Public), log: Log);
-launchIndex.Bind(identity.Account?.AccountId);
+    launchIndex.Bind(identity.Account?.AccountId);
     var replyClear = new ReplyClearConfirmations(identity.Key, settings.ClearAndSend,
         EscapedApprovals.Devices(settings.EscapedApprovalDevices, () => launcher.RemoteFolderTrust, () => launcher.TrustDevices), Log) { Trust = trustedPeers };
     // Before the connector, which launches from the card through it.
@@ -1769,6 +1769,8 @@ launchIndex.Bind(identity.Account?.AccountId);
                     samePcPin.AccountChanged(() =>
                     {
                         peerUsage?.Bind(identity.Account!.AccountId);
+                        // Review (#9551): a sign-in from another process changes the account too.
+                        launchIndex.Bind(identity.Account!.AccountId);
                         signedInRelay = SavedRelay(identity) ?? signedInRelay;
                         PublishCredential();
                         Log($"signed in as {identity.Account!.Login} by another process");
