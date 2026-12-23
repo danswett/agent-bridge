@@ -333,6 +333,12 @@ public sealed class AutoUpdater
         {
             lock (asks) { if (!DeferInstallForTpm()) { installTpmDeferred = null; } }
             if (host.State != LinkState.Connecting) { Interlocked.Increment(ref linkLeftConnecting); }
+            // A status since the refusal that no longer carries it: what held the update is over, and is no longer named.
+            if (heldBy is { } held && host.Status is { } seen && !ReferenceEquals(seen, heldSeen) && seen.StopRefused?.Request != held.Request)
+            {
+                (heldBy, lastProbe) = (null, lastProbe is null ? null : DeliveryHold);
+                Changed();
+            }
         };
         Resume();
         // A release an earlier run downloaded and the person has not restarted into yet: ready now,
@@ -552,7 +558,7 @@ public sealed class AutoUpdater
         // Due, but held for a usage probe on the host (#238): without it, devices read the gap or
         // an install deadline while every look waited on the probe.
         return (discoveryHeld ? checksHeld : null) ?? StatusRetryWaiting ?? NeedsYou(now) ?? lastWhyNot
-            ?? (Pending is { } to && DeliveryRetryAt(to, now) is { } retry ? $"{DeliveryHold}{deliveryHoldDetail}; retrying at {retry.ToLocalTime():t}" : null)
+            ?? (Pending is { } to && DeliveryRetryAt(to, now) is { } retry ? $"{HoldWords}; retrying at {retry.ToLocalTime():t}" : null)
             ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
     }
 
@@ -2068,6 +2074,7 @@ public sealed class AutoUpdater
                     why = confirmed ? await RestartToUpdateCoreAsync(confirm, consent) : NotNow;
                 }
             }
+            if (why == DeliveryHold && heldBy is { } by) { why = $"{StillBusy}{by.Says()}"; }
             // Declining ends the press this restart was answering (not a newer one) as cancelled.
             if (declined && why == NotNow)
             {
@@ -2290,6 +2297,14 @@ public sealed class AutoUpdater
     int localRestart;
     CancellationTokenSource? deliveryWait;
     public bool WaitingForDelivery => deliveryWait is not null;
+    // What the host said it was waiting on when it last refused to stop for the update; null from an older host, which says only
+    // DeliveryBusy. Kept in memory: after the app restarts, a retry still due is worded as before until the host is asked again.
+    StopRefusal? heldBy; HostStatus? heldSeen;
+    string HoldWords => heldBy is { } why ? why.Says() : DeliveryHold + deliveryHoldDetail;
+    // The local press's wait, in a person's words ("Waiting for <session> to finish its turn before updating"); null when not waiting or not told.
+    public string? DeliveryWaitFor => deliveryWait is null ? null : heldBy?.Waiting();
+    // A local press that ended still held, with what held it: an expected wait to try again after, never "an unexpected error".
+    public const string StillBusy = "this machine was still busy: ";
     public void CancelDeliveryWait() => deliveryWait?.Cancel();
 
     sealed class LocalInstall
@@ -2496,7 +2511,6 @@ public sealed class AutoUpdater
         catch (HostRefusedException e) when (departed is null && e.Message.StartsWith(HostStopRequest.DeliveryBusy, StringComparison.Ordinal))
         {
             deliveryHoldDetail = e.Message[HostStopRequest.DeliveryBusy.Length..];
-            var hold = DeliveryHold + deliveryHoldDetail;
             var p = prefs();
             var previous = p.UpdateDeliveryRetry;
             var attempts = previous?.Release == to && previous.Source == sourceKey ? Math.Clamp(previous.Attempts, 0, 3) + 1 : 1;
@@ -2511,7 +2525,9 @@ public sealed class AutoUpdater
                 UpdateDeliveryRetry = new(to, sourceKey, attempts, retryAt),
             });
             installing = false;
-            lastProbe = DeliveryHold;
+            // What the host said was busy, when it says (HostStatus.StopRefused): new words log the full line again.
+            (heldBy, heldSeen) = (e.Stop, host.Status);
+            lastProbe = HoldWords;
             if (!deliveryHeldStreak || deliveryHeldFor != to)
             {
                 deliveryHeldFor = to;
@@ -2521,14 +2537,14 @@ public sealed class AutoUpdater
             deliveryHeldCount++;
             deliveryHeldLast = true;
             // #9035: each later hold is logged too, so a stall that never reaches Update.exe is visible.
-            if (deliveryHoldLoggedFor != to)
+            if (deliveryHoldLoggedFor != $"{to}: {HoldWords}")
             {
-                log($"auto-update: waiting to install {to}: {hold}");
-                deliveryHoldLoggedFor = to;
+                log($"auto-update: waiting to install {to}: {HoldWords}");
+                deliveryHoldLoggedFor = $"{to}: {HoldWords}";
             }
             else
             {
-                log($"auto-update: still waiting to install {to} (held {deliveryHeldCount} times since {deliveryHeldSince.ToLocalTime():t}): {hold}; retrying at {retryAt.ToLocalTime():t}");
+                log($"auto-update: still waiting to install {to} (held {deliveryHeldCount} times since {deliveryHeldSince.ToLocalTime():t}): {HoldWords}; retrying at {retryAt.ToLocalTime():t}");
             }
             HoldOver(); Changed(); return local ? DeliveryHold : NotNow;
         }

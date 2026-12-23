@@ -553,7 +553,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 if (busy is not null)
                 {
                     var why = $"headless session {busy[..Math.Min(8, busy.Length)]} is in a turn";
-                    log($"not stopping for the update yet: {why}");
+                    Refuse(new(StopRefusalKind.HeadlessTurn, Session: busy, Name: NameOf(busy)));
                     throw new TurnsBusyException(1, why);
                 }
                 suspended = all;
@@ -567,7 +567,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 Holding(late);
                 if (busy.Count > 0)
                 {
-                    log($"not stopping for the update yet: {busy.Count} headless session(s) began a turn while it waited");
+                    Refuse(new(StopRefusalKind.HeadlessTurn, Session: busy[0], Name: NameOf(busy[0])), $" ({busy.Count} began a turn while it waited)");
                     GiveBack(current, holds);
                     throw new TurnsBusyException(busy.Count,
                         $"{busy.Count} headless session{(busy.Count == 1 ? "" : "s")} began a turn while the update waited", resumed: true);
@@ -583,16 +583,34 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 .ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default)));
             var missed = sent.Count(s => !s);
             var ended = suspended.Select(request => Process(keepers[request])).OfType<KeeperProcess>().ToList();
-            log(missed == 0 ? $"suspended {ended.Count} headless keeper(s) for the update; the new host resumes their sessions"
-                : $"not stopping for the update yet: {missed} suspended headless keeper(s) could not be asked to end; all are resumed once they have exited");
+            if (missed == 0) { log($"suspended {ended.Count} headless keeper(s) for the update; the new host resumes their sessions"); }
+            else { Refuse(new(StopRefusalKind.KeepersNotSuspended), $": {missed} suspended keeper(s) could not be asked to end; all are resumed once they have exited"); }
             return new(ended, missed == 0);
         }
         catch (Exception e) when (e is not OutOfMemoryException and not TurnsBusyException)
         {
             if (holds.Count > 0 && Existing() is { } current) { GiveBack(current, holds); }
-            log($"not stopping for the update yet: headless keepers could not be suspended ({e.GetType().Name})");
+            Refuse(new(StopRefusalKind.KeepersNotSuspended), $" ({e.GetType().Name})");
             return null;
         }
+    }
+
+    // Why an update's stop is refused here, for the app (HostStatus.StopRefused), and a session's fleet name for it. The log line carries
+    // the same words (StopRefusal.Says), so what a person reads in the app is what host.log says. A hook that fails changes nothing.
+    public Action<StopRefusal>? StopRefused { get; set; }
+    public Func<string, string?>? SessionName { get; set; }
+
+    string? NameOf(string session)
+    {
+        try { return SessionName?.Invoke(session); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
+
+    void Refuse(StopRefusal why, string detail = "")
+    {
+        log($"not stopping for the update yet: {why.Says()}{detail}");
+        try { StopRefused?.Invoke(why); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"the update stop's refusal could not be reported: {e.GetType().Name}"); }
     }
 
     Dictionary<Guid, string> Connected(InboxStore current) => Channels.Connected()
@@ -609,15 +627,17 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         try
         {
             var (until, busy) = (clock() + wait, 0);
+            IReadOnlyList<string> inTurn = [];
             while (true)
             {
-                // The bound first (Q17): a last turn that ends only past it still refuses the stop.
+                // The bound first (Q17): a last turn that ends only past it still refuses the stop, naming the turn it waited for (#8389).
                 if (busy > 0 && clock() >= until)
                 {
-                    log($"not stopping for the update: {busy} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted");
+                    Refuse(new(StopRefusalKind.HeadlessTurn, Session: inTurn[0], Name: NameOf(inTurn[0])),
+                        $" ({busy} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted)");
                     throw new TurnsBusyException(busy, wait);
                 }
-                var (inTurn, held) = current.SuspendIdle([.. Connected(current).Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
+                (inTurn, var held) = current.SuspendIdle([.. Connected(current).Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
                 holds.AddRange(held);
                 Holding(held);
                 busy = inTurn.Count;

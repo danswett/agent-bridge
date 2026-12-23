@@ -1,4 +1,5 @@
 using AgentBridge.Host.Delivery;
+using AgentBridge.Local;
 
 namespace AgentBridge.Host;
 
@@ -24,6 +25,17 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
     {
         try { StopAborted?.Invoke(); }
         catch (Exception ex) { log($"the lane pump did not abort its stop: {ex.GetType().Name}"); }
+    }
+
+    // Why a stop was refused, for the app (HostStatus.StopRefused); the log line carries the same words. A hook that fails changes nothing.
+    public Action<StopRefusal>? Refused { get; set; }
+
+    void Refuse(StopRefusalKind kind)
+    {
+        var why = new StopRefusal(kind);
+        log($"the host was not stopped: {why.Says()}");
+        try { Refused?.Invoke(why); }
+        catch (Exception ex) { log($"the stop's refusal could not be reported: {ex.GetType().Name}"); }
     }
 
     public CancellationToken RestartToken()
@@ -53,12 +65,14 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
     // The stop's ownership, taken before anything else: another stop, or a restart's commit, is refused until Release.
     CancellationTokenSource? Reserve()
     {
+        CancellationTokenSource? interrupt = null;
         lock (state)
         {
-            if (stopping) { return null; }
-            stopping = true;
-            return restart;
+            if (!stopping) { stopping = true; interrupt = restart; }
         }
+        // Said outside the lock; this refusal used to be silent, in the log too.
+        if (interrupt is null) { Refuse(StopRefusalKind.StopUnderWay); }
+        return interrupt;
     }
 
     async Task<IDisposable?> FenceAsync(CancellationTokenSource interrupt, TimeSpan? wait, CancellationToken cancellation)
@@ -76,7 +90,7 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
                 BeginPumpStop();
                 return new StopLease(this, lease);
             }
-            log("the host was not stopped: a delivery or typing is still in progress");
+            Refuse(gate.HasUncertainWorker ? StopRefusalKind.WorkerUncertain : StopRefusalKind.Delivery);
             Release();
             return null;
         }

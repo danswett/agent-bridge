@@ -85,6 +85,8 @@ public sealed class AppUpdateViewModel : Observable
     readonly Action<string>? refused;
     readonly Func<bool> waiting;
     readonly Action? cancel;
+    // What the wait is for, as the host said it (AutoUpdater.DeliveryWaitFor); null when it did not say.
+    readonly Func<string?> waitingFor;
     readonly Func<bool> older;
     readonly Func<Task<string?>>? rebootstrap;
     string? problem;
@@ -101,8 +103,9 @@ public sealed class AppUpdateViewModel : Observable
     // current updater (SlotMigration.Older), and the press that updates them (SlotMigration.Rebootstrap), null once done.
     public AppUpdateViewModel(Func<string?> ready, Func<Func<string, Task<bool>>?, Task<string?>> restart, Func<string?>? updating = null,
         Func<(string? App, string? Host)>? versions = null, Action<string>? refused = null, Func<bool>? waiting = null, Action? cancel = null,
-        Func<bool>? older = null, Func<Task<string?>>? rebootstrap = null)
+        Func<bool>? older = null, Func<Task<string?>>? rebootstrap = null, Func<string?>? waitingFor = null)
     {
+        this.waitingFor = waitingFor ?? (() => null);
         this.older = older ?? (() => false);
         this.rebootstrap = rebootstrap;
         this.ready = ready;
@@ -116,7 +119,7 @@ public sealed class AppUpdateViewModel : Observable
 
     public static AppUpdateViewModel For(AutoUpdater auto, Func<bool>? older = null, Func<Task<string?>>? rebootstrap = null) =>
         new(() => auto.Ready, auto.RestartToUpdateAsync, () => auto.Updating, () => auto.Versions, auto.LogManualRefusal, () => auto.WaitingForDelivery, auto.CancelDeliveryWait,
-            older, rebootstrap);
+            older, rebootstrap, () => auto.DeliveryWaitFor);
 
     // The Updating screen (#1167): the window's content while the release is handed to Velopack,
     // only where the window was open when the install began. Its words are the screen's whole say:
@@ -168,7 +171,7 @@ public sealed class AppUpdateViewModel : Observable
     // The button stays while a restart is being checked, so it keeps keyboard focus, and the
     // confirmation dialog has it to return to (ui.md §9.1 A4); RestartAsync ignores a second press.
     public bool Offered => restarting || Version is not null || OffersRebootstrap;
-    public string Message => waiting() ? "Waiting for delivery to finish before retrying the update. You can cancel this restart."
+    public string Message => waiting() ? $"{waitingFor() ?? "Waiting for delivery to finish before retrying the update"}. You can cancel this restart."
         : restarting ? (rebootstrapping ? "Updating startup files\u2026" : "Restarting to update\u2026")
         : OffersRebootstrap ? (bootstrapProblem is { } b ? $"The startup files weren't updated because {b}" : OlderBootstrap)
             + (Version is { } after ? $" Version {after} installs once they are." : "")
@@ -184,7 +187,7 @@ public sealed class AppUpdateViewModel : Observable
     public bool Failed => !restarting && (OffersRebootstrap ? bootstrapProblem is not null : problem is not null || couldNot is not null);
     public string ActionLabel => waiting() ? "Cancel restart" : Failed && (Version is not null || OffersRebootstrap) ? "Try again"
         : OffersRebootstrap ? "Update startup files" : "Restart to update";
-    public string ActionStatus => waiting() ? "Waiting for delivery" : rebootstrapping ? "Updating startup files\u2026" : restarting ? "Restarting\u2026" : "";
+    public string ActionStatus => waiting() ? (waitingFor() is null ? "Waiting for delivery" : "Waiting to update") : rebootstrapping ? "Updating startup files\u2026" : restarting ? "Restarting\u2026" : "";
 
     // The bar's words, and Settings' (ui.md §8: what it is and the next step, nothing to explain).
     public static string Ready(string version) => $"Version {version} is ready. Restart to update.";
@@ -194,8 +197,10 @@ public sealed class AppUpdateViewModel : Observable
     public static string DidNotInstall(string why, bool again)
     {
         var reason = Reason(why);
+        // A hold is an expected wait whose reason is the whole story: no "Details", and what it means for the person instead.
+        var held = why == AutoUpdater.DeliveryHold || why.StartsWith(AutoUpdater.StillBusy, StringComparison.Ordinal);
         var said = $"The update didn't install because {reason}{(again ? "" : $"; {Product.Name} offers it again once it is downloaded")}."
-            + (reason == why ? "" : $" Details: {why}");
+            + (held ? " Nothing was interrupted; try again once that has finished." : reason == why ? "" : $" Details: {why}");
         // Another process in the package stops only the legacy install, which replaces current; a slot install does not.
         return why.Contains(InPackage, StringComparison.Ordinal) ? $"{said.TrimEnd('.')}. {SlotInstallsHint}" : said;
     }
@@ -222,6 +227,10 @@ public sealed class AppUpdateViewModel : Observable
         _ when why.Contains(UpdateBlockedException.Prefix, StringComparison.Ordinal) => "another program is holding a file in the installation",
         _ when why.Contains(InstallationFiles.Unknown, StringComparison.Ordinal) => "Windows file holders could not be checked; no file holder was confirmed",
         _ when why.StartsWith("installing ", StringComparison.Ordinal) && why.Contains(" failed: ", StringComparison.Ordinal) => "the installer reported an error",
+        // The host would not stop yet (HostStopRequest.DeliveryBusy): what it said was busy, or, from a host that does not say, the
+        // things it may have been. On Dec 18 this read "of an unexpected error" for a session's turn the update was right to wait for.
+        _ when why.StartsWith(AutoUpdater.StillBusy, StringComparison.Ordinal) => why[AutoUpdater.StillBusy.Length..],
+        _ when why == AutoUpdater.DeliveryHold => "a delivery, typing or a headless session's turn was still in progress on this machine",
         _ => "of an unexpected error",
     };
 

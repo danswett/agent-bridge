@@ -23,8 +23,8 @@ public sealed class HeadlessLauncherTests : IDisposable
     InboxStore? Store() => account is null ? null : store ??= InboxStore.Open(root, account, () => DateTimeOffset.UtcNow);
 
     HeadlessLauncher Open(TimeSpan? wait = null, Func<KeeperProcess, bool>? alive = null, Func<int, AgentBridge.Local.ProcessAncestry>? ancestry = null,
-        Func<KeeperProcess>? starts = null, bool composed = true, Func<DateTimeOffset>? clock = null) => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, clock: clock, alive: alive, ancestry: ancestry)
+        Func<KeeperProcess>? starts = null, bool composed = true, Func<DateTimeOffset>? clock = null, Action<string>? log = null) => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, clock: clock, log: log, alive: alive, ancestry: ancestry)
     { CommitWait = wait ?? TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) }, composed);
 
     static HeadlessStart Start(Guid key, Action<string>? committed = null, Action? ended = null) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
@@ -804,6 +804,78 @@ public sealed class HeadlessLauncherTests : IDisposable
     }
 
     static async Task Until(Func<bool> done) { for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(10); } Assert.True(done()); }
+
+    // Dec 18: an update waited all day on one headless session's turn, which only host.log named. The refusal carries the session and its name.
+    [Fact]
+    public async Task An_update_refused_for_a_session_in_a_turn_names_that_session_in_the_refusal_and_in_the_log()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (headless, lines, refusals) = Refusing();
+        var (key, session, channel) = await Named(headless);
+        headless.SessionName = id => id == session ? "Harbor" : null;
+        var op = Turn(session, admitted: false);
+        var queued = Store()!.Outcome(op)!.Value;
+        Assert.Null(Store()!.Transition(op, queued.Revision, queued.Receipt.Uncertain(AgentBridge.Inbox.Host.InboxHost.Dispatching)));
+
+        Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync())).Busy);
+
+        var refusal = Assert.Single(refusals);
+        Assert.Equal((AgentBridge.Local.StopRefusalKind.HeadlessTurn, session, "Harbor"), (refusal.Kind, refusal.Session, refusal.Name));
+        Assert.Equal($"headless session Harbor ({session[..8]}) is in a turn", refusal.Says());
+        Assert.Contains($"not stopping for the update yet: {refusal.Says()}", lines);
+        Assert.Equal("Waiting for Harbor to finish its turn before updating", refusal.Waiting());
+        Assert.Empty(channel.Sent);
+        Assert.True(Store()!.Launch(key)!.Registered);
+    }
+
+    // The same refusal when the keepers cannot be suspended: said as that, never as a delivery.
+    [Fact]
+    public async Task An_update_whose_keepers_could_not_be_asked_to_end_is_refused_as_keepers_not_suspended()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (headless, lines, refusals) = Refusing();
+        headless.Channels.Registered((await Named(headless)).Key, new KeeperChannelsTests.Chan { Fails = new IOException("pipe broken") });
+
+        Assert.False((await headless.SuspendForUpdateAsync())!.Complete);
+
+        Assert.Equal(AgentBridge.Local.StopRefusalKind.KeepersNotSuspended, Assert.Single(refusals).Kind);
+        Assert.Contains(lines, l => l.StartsWith($"not stopping for the update yet: {refusals[0].Says()}: 1 suspended keeper(s) could not be asked to end", StringComparison.Ordinal));
+    }
+
+    // #8389 review (Jx1): a person's update that waited out its bound reports the turn it waited for, named, as SuspendForUpdateAsync's busy
+    // turn does, so the app says which session held it up and not only how many.
+    [Fact]
+    public async Task A_persons_update_past_its_bound_reports_the_turn_it_waited_for_by_name()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var now = new DateTimeOffset(2026, 12, 21, 21, 0, 0, TimeSpan.Zero);
+        var (lines, refusals) = (new List<string>(), new List<AgentBridge.Local.StopRefusal>());
+        var headless = Open(clock: () => now, log: lines.Add);
+        headless.StopRefused = refusals.Add;
+        var busy = await Named(headless);
+        headless.SessionName = s => s == busy.Session ? "SG Builder" : null;
+        Turn(busy.Session);
+
+        var waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        await Until(() => headless.TurnWaiting is not null);
+        Assert.Empty(refusals);
+        now = now.AddMinutes(10);
+        Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => waiting)).Busy);
+
+        var refused = Assert.Single(refusals);
+        Assert.Equal((AgentBridge.Local.StopRefusalKind.HeadlessTurn, busy.Session, "SG Builder"), (refused.Kind, refused.Session, refused.Name));
+        Assert.Contains(lines, l => l == $"not stopping for the update yet: {refused.Says()} (1 headless session(s) still in a turn after 10 min; none was interrupted)");
+    }
+
+    // A launcher with what it logs and the refusals it reports.
+    (HeadlessLauncher, List<string>, List<AgentBridge.Local.StopRefusal>) Refusing()
+    {
+        var (lines, refusals) = (new List<string>(), new List<AgentBridge.Local.StopRefusal>());
+        var headless = Open(log: lines.Add);
+        headless.StopRefused = refusals.Add;
+        return (headless, lines, refusals);
+    }
+
     // Convert to headless: a typed session whose console exited is adopted as a launch born suspended, inbox-owned, with its spawn settings
     // kept, and resumed as an update's is. A second adoption of the session is refused and keeps nothing.
     [Fact]
