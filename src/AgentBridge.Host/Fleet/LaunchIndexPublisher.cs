@@ -28,6 +28,12 @@ public sealed class LaunchIndexPublisher : IDisposable
     // Test seam: answers a request in place of the relay connection.
     readonly Func<Func<long, object>, CancellationToken, Task<JsonElement?>>? send;
     readonly ConcurrentDictionary<string, Sent> sent = new(StringComparer.Ordinal);
+    // Each journal fact belongs to the account it was first seen under (review, #7270): one from the account before is never
+    // published under the next. Keyed as sent is; guarded by gate.
+    readonly Dictionary<string, string?> origins = new(StringComparer.Ordinal);
+    readonly Lock gate = new();
+    string? account;
+    bool bound;
     RelayClient? relay;
     int publishing;
 
@@ -43,6 +49,23 @@ public sealed class LaunchIndexPublisher : IDisposable
     }
 
     public void Attach(RelayClient? connection) => Volatile.Write(ref relay, connection);
+
+    // Program binds the signed-in account at start and again on a sign-in, before the connection starts over: every fact the
+    // journal holds then is the account before's, and what was sent for it is forgotten.
+    public void Bind(string? to)
+    {
+        lock (gate)
+        {
+            if (bound && to != account)
+            {
+                foreach (var row in read()) { origins.TryAdd(Key(row), account); }
+                sent.Clear();
+            }
+            (account, bound) = (to, true);
+        }
+    }
+
+    static string Key(LaunchStatus row) => row.Principal + "\n" + row.Request;
 
     // The caller's open, before the envelope goes: the relay derives the scope from this socket's device and the session. Any
     // failure is logged by code only and the launch goes on; the index then has no row, which a reader treats as HOLD.
@@ -68,11 +91,20 @@ public sealed class LaunchIndexPublisher : IDisposable
         {
             if (self() is not { } me) { return; }
             var rows = read();
+            var now = time.GetUtcNow();
             // Keyed by principal and request: two callers may use the same request ID, each in its own scope.
             var due = new List<(string Key, LaunchStatus Row, string Caller, string Session)>();
-            foreach (var row in rows)
+            lock (gate)
             {
-                if (Remote(row.Principal, me, out var caller, out var session)) { due.Add((row.Principal + "\n" + row.Request, row, caller, session)); }
+                foreach (var row in rows)
+                {
+                    var key = Key(row);
+                    if (!origins.TryGetValue(key, out var origin)) { origins[key] = origin = account; }
+                    // Past the relay's launch horizon (the journal's own retention) a row is expired evidence: a late open must not revive it.
+                    if (origin == account && now - row.Time < LaunchStatusLedger.Retention && Remote(row.Principal, me, out var caller, out var session))
+                    { due.Add((key, row, caller, session)); }
+                }
+                foreach (var gone in origins.Keys.Except(rows.Select(Key)).ToList()) { origins.Remove(gone); }
             }
             await Parallel.ForEachAsync(due, new ParallelOptions { MaxDegreeOfParallelism = Concurrency, CancellationToken = ct },
                 async (d, token) => await PutAsync(d.Key, d.Row, me, d.Caller, d.Session, token));
@@ -89,7 +121,9 @@ public sealed class LaunchIndexPublisher : IDisposable
         var sessionId = row.Session is { } s && Guid.TryParse(s, out var g) ? g.ToString("D") : null;
         var state = string.Join('|', row.Outcome, sessionId, row.Permissions, registered, row.SourceRequest);
         sent.TryGetValue(key, out var last);
-        if (last is { Done: true } || last is not null && last.State == state && now - last.At < Reobserve) { return; }
+        // Done holds only the state it was refused for: a conflict on a stale `starting` must not swallow the `started` after it. A row
+        // nobody opened (no state kept) stays left alone.
+        if (last is { Done: true } && (last.State == state || last.State.Length == 0) || last is { Done: false } && last.State == state && now - last.At < Reobserve) { return; }
         var revision = last?.Revision ?? 1;
         var reply = await RequestAsync(id => new
         {

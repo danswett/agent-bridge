@@ -91,6 +91,50 @@ public sealed class LaunchIndexPublisherTests
         Assert.Equal([("one", 1L), ("two", 1L), ("two", 2L)], Puts.Select(p => (p.GetProperty("principal").GetString()!, p.GetProperty("revision").GetInt64())));
     }
 
+    // Review (#7270): a relay conflict on a stale `starting` keeps the launch's later outcome publishable.
+    [Fact]
+    public async Task A_conflict_does_not_swallow_the_launchs_later_outcome()
+    {
+        using var publisher = Publisher();
+        rows = [Row(Request, $"agent:{Caller}/caller-session", "unconfirmed")];
+        await publisher.PublishAsync();
+        rows = [Row(Request, $"agent:{Caller}/caller-session", "starting")];
+        replies.Enqueue(new { error = "conflict" });
+        await publisher.PublishAsync();
+        await publisher.PublishAsync();
+        rows = [Row(Request, $"agent:{Caller}/caller-session", "started")];
+        await publisher.PublishAsync();
+        Assert.Equal(["unconfirmed", "starting", "started"], Puts.Select(p => p.GetProperty("outcome").GetString()));
+    }
+
+    // Review (#7270): a journal row past the relay's launch horizon is expired evidence, never put into a row opened late.
+    [Fact]
+    public async Task A_row_past_the_launch_horizon_is_not_published()
+    {
+        using var publisher = Publisher();
+        rows = [Row(Request, $"agent:{Caller}/caller-session", "failed")];
+        time.Advance(LaunchStatusLedger.Retention);
+        await publisher.PublishAsync();
+        Assert.Empty(Puts);
+    }
+
+    // Review (#7270): after a sign-in to another account, what the journal held under the account before is never published.
+    [Fact]
+    public async Task Facts_from_the_account_before_are_not_published_after_a_sign_in()
+    {
+        using var publisher = Publisher();
+        publisher.Bind("account-a");
+        rows = [Row(Request, $"agent:{Caller}/one")];
+        await publisher.PublishAsync();
+        rows = [Row(Request, $"agent:{Caller}/one", "started"), Row(Request, $"agent:{Caller}/unsent")];
+        publisher.Bind("account-b");
+        rows = [.. rows, Row(Request, $"agent:{Caller}/two")];
+        await publisher.PublishAsync();
+        time.Advance(LaunchIndexPublisher.Reobserve);
+        await publisher.PublishAsync();
+        Assert.Equal(["one", "two", "two"], Puts.Select(p => p.GetProperty("principal").GetString()));
+    }
+
     // Review (sonnet, dd0ff89b): an open the relay leaves unanswered ends at its own wait without failing; the caller's cancel is
     // the caller's and propagates.
     [Fact]
