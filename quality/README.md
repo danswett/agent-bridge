@@ -904,6 +904,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Lite lanes, replies, submit guard) unless it also changes a test under
      `tests/AgentBridge.Host.Tests/TypedDelivery/` or its description says `no outcome change`.
      An incomplete file list fails closed. Those files are also in `sensitive_paths` and CODEOWNERS.
+   - **Design line (owner order, Dec 17):** `design_line` in [`merge-rule.yml`](merge-rule.yml)
+     fails a fully read pull request created at or after `enforced_from` (Dec 18, 2026, 00:00 PT)
+     unless its description has a `Design:` line naming the governing doc (a `docs/design/` or
+     `docs/protocol/` path or blob URL), an issue (`#123` or its URL), or `no change, <reason>`.
+     A named doc must be at the head (a typo fails) and changed in the diff, unless the line also says
+     `no change, <reason>`, as in `Design: docs/design/x.md - no change, <reason>`. Older pull
+     requests aren't judged, so the open backlog isn't blocked; editing the description re-judges.
    - `merge-rule` is a commit status that main's copy of `.github/workflows/merge-rule.yml` posts
      on each open pull request's head, from `agent-bridge-quality merge-rule` (`MergeRule.cs`) and
      the rules in [`merge-rule.yml`](merge-rule.yml): main green, that is its newest completed
@@ -2101,8 +2108,8 @@ request is otherwise reviewed.
 
 - **What fails over is the reviewer's model quota.** Review sessions run under the
   `dswett_microsoft` (EMU) Copilot entitlement. GitHub refuses that account any write on this
-  repository, so receipts post only through `independent_review.posters` (`danswett`, and the
-  receipts App below), and the EMU account is not on that list.
+  repository, so receipts post only through `independent_review.posters` (`danswett`, the
+  receipts App and the reviewer App below), and the EMU account is not on that list.
 - **A quota stall** is any of: a reviewer session returning a quota, rate-limit, billing, 429 or
   401 error; no receipt on a ready head 20 minutes after it was asked for. An optional Copilot
   review that hasn't completed within 20 minutes is dropped from the wait, never waited for.
@@ -2139,6 +2146,9 @@ and since 2026-11-21 (owner decision, option A) it is also the identity reviewer
 each reader posts its own receipt comment (naming its model family) and sets its own
 `independent-review` or `independent-review-2` status on the exact head, through the approved
 per-command route. Quality spot-checks them and alone gates, arms and merges.
+Since 2026-12-19 (pipeline update, owner option B) the reviewer GitHub App `slipgates-reviewers`
+is a poster too: reviewer readers post their receipt comments and statuses through it once it holds
+Commit statuses (write), and danswett stays the fallback.
 To roll back, revoke the App's key or suspend it in GitHub settings; nothing else depends on it.
 
 The native publisher is `dotnet run --project tools/AgentBridge.Quality --
@@ -2214,6 +2224,13 @@ A native GitHub stack lands by its top only (owner, Dec 17, 2026: "by top only, 
 - **Cost.** One stacks read before and one after, and for each layer one light and one full read plus a compare, per
   judgement of a top; a layer read at a head is not read again in the same run. A scoped run about a pull request into `main`
   makes one stacks read, to learn whether it is a stack's lowest layer.
+- **A sweep that never drains.** While stack tops are judged a sweep makes at most 3 passes. One still not drained then (a
+  re-read that keeps failing, with no problem to stop on) ends incomplete: a warning in the log and the summary, no
+  checkpoint, a non-zero exit, as a sweep with a problem ends; the next event or the cron sweeps again. With the rule off a
+  sweep repeats while main keeps changing under it, as before. With the rule on, heavy traffic on main can therefore end a
+  sweep (`--all`; a scoped run keeps its own bound) after three passes with exit 1 and no checkpoint, where it used to keep
+  going until main was quiet: a delay until the next sweep, not a freeze. The re-read before a post reads only that head's
+  pull requests.
 - **One head's lock.** A run started with `--head-lock` (`MERGE_RULE_HEAD_LOCK`) posts only on the head it locked: an event
   about a layer then leaves the top to the sweep.
 - **Not yet.** `pull_request_target` still starts runs only for pull requests into `main` (it runs the base branch's copy of
@@ -2294,6 +2311,18 @@ the merge's tree on the candidate's tip, which is the parent and tree GitHub's s
 member that conflicts or adds nothing is left out; any other failure stops the build with nothing published. The scratch
 branch is deleted at the end, and only `--publish on` with main unmoved creates `landing/NAME`. It never merges a pull
 request or touches main, it needs a token that may write contents, and no workflow runs it yet (`LandingCandidateTests`).
+`agent-bridge-quality landing-verdict` (slice T5) reads what the pull request ring said about a candidate, which is tested
+as a pull request from `landing/NAME` into main. It is `green` only when that pull request is open at the candidate's tip,
+main has not moved, GitHub's test merge of it has main and the tip as parents and the candidate's own tree (so the tree the
+ring tested is the tree landing will put on main), every CI pull request run of the tip is finished, and each of
+those runs made a `quality-gate` and an `app-gate` check run that succeeded: `quality-gate` leaves the app's packaging and
+tests to `app-gate`, so neither alone is the ring's answer, and a run answers only for itself (one that finished with no jobs
+is `red` whatever an older run's gates say). While a run of the tip is unfinished the verdict is `pending` and the gates are
+not read, since a re-run keeps the earlier attempt's gates in view until the new attempt makes its own; the runs are read
+again after the gates, and a run that changed in between is `pending` too. A test merge GitHub has not rebuilt yet is
+`pending`; a gate that finished otherwise, or a finished run with no such gate, is `red`; anything that is not this candidate
+on this main is `void`. An unreadable answer, a full page of runs or gates included (one page is read), is exit 1 and no
+verdict. It only reads, and no workflow runs it yet (`LandingVerdictTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
