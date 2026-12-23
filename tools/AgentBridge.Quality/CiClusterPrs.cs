@@ -16,9 +16,9 @@ internal sealed class CiClusterSession(string repository, Func<IReadOnlyList<str
     public string Repository { get; } = repository;
     public List<string> Warnings { get; } = [];
     public List<string> Incomplete { get; } = [];
-    /// <summary>Every test failing on an armed PR in the window, clustered or not, and each PR's first failure line for a test.</summary>
+    /// <summary>Every test failing on an armed PR in the window, clustered or not, and each failed job's first failure line for a test.</summary>
     public HashSet<string> Failing { get; } = new(StringComparer.Ordinal);
-    public Dictionary<(int Pr, string Test), string> FirstLines { get; } = [];
+    public Dictionary<(long Job, string Test), string> FirstLines { get; } = [];
     readonly StrongBox<long> inflated = new();
     int calls, prLeft = MaxDownloads, mainLeft = MaxDownloads;
 
@@ -176,7 +176,7 @@ static partial class CiClusterPrs
                 {
                     named.Add((f, test));
                     s.Failing.Add(test);
-                    if (lines.TryGetValue(test, out var line)) s.FirstLines.TryAdd((f.Pr, test), line);
+                    if (lines.TryGetValue(test, out var line)) s.FirstLines.TryAdd((f.Job, test), line);
                 }
             }
             catch (Exception e) when (IsReadFailure(e))

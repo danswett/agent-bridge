@@ -163,7 +163,7 @@ public sealed class CiClusterIssueTests
         var s = new CiClusterFixture().Session();
         var failures = Enumerable.Range(1, 50).Select(pr =>
         {
-            s.FirstLines[(pr, "T.X")] = new string('m', 5000);
+            s.FirstLines[(pr * 1000L, "T.X")] = new string('m', 5000);
             return new CiClusterFailure(pr, $"h{pr}", "ubuntu-latest", 1, pr * 100, pr * 1000, CiClusterFixture.Now, new string('b', 5000));
         }).ToList();
         var body = CiClusterIssue.Body(new CiClusterFinding("T.X", "PR-LOCAL", failures, null, CiClusterFixture.Now), s, 3);
@@ -173,8 +173,23 @@ public sealed class CiClusterIssueTests
     }
 
     [Fact]
-    public void Untrusted_test_names_stay_inside_the_marker_and_the_issue_text()
+    public void Each_row_shows_its_own_jobs_first_failure_line_when_one_pr_fails_a_test_in_two_jobs()
     {
+        var s = new CiClusterFixture().Session();
+        s.FirstLines[(1001L, "T.X")] = "ubuntu message";
+        s.FirstLines[(1002L, "T.X")] = "windows message";
+        var failures = new List<CiClusterFailure>
+        {
+            new(1, "h1", "ubuntu-latest", 1, 100, 1001, CiClusterFixture.Now, "b1"),
+            new(1, "h1", "windows-latest", 2, 100, 1002, CiClusterFixture.Now, "b1"),
+        };
+        var body = CiClusterIssue.Body(new CiClusterFinding("T.X", "PR-LOCAL", failures, null, CiClusterFixture.Now), s, 3);
+        Assert.Contains("(ubuntu-latest 1)](https://github.com/o/r/actions/runs/100/job/1001) | ubuntu message |", body, StringComparison.Ordinal);
+        Assert.Contains("(windows-latest 2)](https://github.com/o/r/actions/runs/100/job/1002) | windows message |", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Untrusted_test_names_stay_inside_the_marker_and_the_issue_text()    {
         Assert.Matches("^<!-- ci-cluster:A_B_____x_:[0-9a-f]{12} -->$", M("A B-->\n<x>"));
         Assert.NotEqual(M("T(a.b)"), M("T(a,b)"));
         Assert.NotEqual(M(new string('x', 200) + "1"), M(new string('x', 200) + "2"));

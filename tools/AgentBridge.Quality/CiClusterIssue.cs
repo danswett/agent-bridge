@@ -135,7 +135,7 @@ static partial class CiClusterIssue
         foreach (var f in c.Failures.Take(MaxRows))
         {
             var row = $"| #{f.Pr} | {CiClusterTrx.Cell(Clip(f.Branch, MaxCell))} | [run {f.Run} ({f.Os} {f.Shard})](https://github.com/{repo}/actions/runs/{f.Run}/job/{f.Job}) |"
-                + (local ? $" {CiClusterTrx.Cell(Clip(s.FirstLines.GetValueOrDefault((f.Pr, c.Test), "not recorded"), MaxCell))} |\n" : "\n");
+                + (local ? $" {CiClusterTrx.Cell(Clip(s.FirstLines.GetValueOrDefault((f.Job, c.Test), "not recorded"), MaxCell))} |\n" : "\n");
             if (text.Length + row.Length > MaxBody) break;
             text.Append(row);
             listed++;
