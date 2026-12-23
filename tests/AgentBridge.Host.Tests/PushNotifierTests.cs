@@ -1148,6 +1148,30 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal(0, notifier.Pending);
     }
 
+    // Session watch S3 (#6584): a queued R2 is kept while its idle episode is current, a queued R3 while the session is still gone.
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task A_queued_idle_or_missing_watch_is_kept_only_while_still_true(bool changed)
+    {
+        var idle = S("aaaaaaaa-1111", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, idle);
+        Subscribe(Phone);
+        sender.Connected = false;
+        notifier.NotifyWatch("2 sessions need you", "x", [new WatchNotice(WatchRule.Idle, idle.Id, null, TimeSpan.FromMinutes(21), false) { Since = idle.StatusSince },
+            new WatchNotice(WatchRule.Missing, "bbbbbbbb-2222", null, TimeSpan.FromMinutes(1), false)]);
+        if (changed)
+        {
+            source.Sessions.Clear();
+            source.Sessions.Add(idle with { Status = SessionStatus.Working });
+            source.Sessions.Add(S("bbbbbbbb-2222", SessionStatus.Working));
+        }
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+
+        if (changed) { Assert.Empty(Received()); return; }
+        Assert.Equal("1 idle with work, 1 missing: aaaaaaaa, bbbbbbbb", Assert.Single(Received()).Notification.GetProperty("body").GetString());
+    }
+
     [Fact]
     public async Task A_queued_watch_digest_is_rebuilt_with_only_the_prompts_still_waiting()
     {

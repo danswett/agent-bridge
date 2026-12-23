@@ -411,8 +411,13 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     bool RefreshWatch(Outgoing outgoing, PushSubscriber sub)
     {
         if (outgoing.Watch is not { } notices) { return true; } // The separate "watch stopped" notice has no prompt episode.
-        var current = source.Held is null ? notices.Where(n => source.Get(n.Session) is { Status: SessionStatus.Waiting } s
-            && s.StatusSince == n.Since && s.Question?.Id == n.Question).ToArray() : [];
+        // Each notice is kept only while what it says is still true: the same prompt, the same idle episode (R2), still gone (R3).
+        var current = source.Held is null ? notices.Where(n => (n.Rule, source.Get(n.Session)) switch
+        {
+            (WatchRule.Missing, var s) => s is null,
+            (WatchRule.Idle, var s) => s is { Status: SessionStatus.Idle } && s.StatusSince == n.Since,
+            (_, var s) => s is { Status: SessionStatus.Waiting } && s.StatusSince == n.Since && s.Question?.Id == n.Question,
+        }).ToArray() : [];
         if (WatchDigest.Compose(current, WatchDigest.SessionLabel) is not { } digest) { return false; }
         outgoing.Watch = current;
         outgoing.Plain = WatchMessage(sub, WatchKey, digest.Title, digest.Body, outgoing.Created);

@@ -1,5 +1,7 @@
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Restore;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Core.Watch;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using Xunit;
@@ -41,6 +43,37 @@ public sealed class OwnerRecordStoreTests : IDisposable
         Assert.Null(Open().Read(Session, T));
         Assert.Empty(Directory.GetFiles(root, "*", SearchOption.AllDirectories));
     }
+
+    // #6584: the watch reads owners through the store, so only a trusted agent launch is ever owned; a person, script or restore
+    // launch gets no R2 or R3 at all, and an ended record owns nothing.
+    [Theory]
+    [InlineData("phone", false)]
+    [InlineData("script:0123456789abcdef0123456789abcdef/dispatcher", false)]
+    [InlineData(RestoreRecorder.RestorePrincipal, false)]
+    [InlineData(Agent, true)]
+    public void The_watch_owns_only_a_trusted_agent_launch(string principal, bool owned)
+    {
+        Open().Record(Session, principal, T);
+        Assert.Equal(owned ? Agent : null, Open().OwnerOf(Session, T));
+        Assert.Null(Open().OwnerOf(Session, T.AddSeconds(1)));
+
+        var sent = new List<string>();
+        var processes = new Dictionary<string, SessionProcess> { [Session] = new(40, T) };
+        var live = new List<Session> { new() { Id = Session, Agent = AgentKind.Copilot, Status = SessionStatus.Working, StatusSince = T, UpdatedAt = T, Activity = new() } };
+        var owners = new WatchOwners(id => processes.GetValueOrDefault(id), Open().OwnerOf, new NoEnds(), Open().Ended, () => T.AddHours(1));
+        var loop = SessionWatchLoop.Create(() => live, () => false, new() { Rules = new HashSet<WatchRule> { WatchRule.Missing } },
+            (_, body, _) => sent.Add(body), () => T.AddHours(1), _ => { }, owners);
+        loop.Pass();
+        live.Clear();
+        processes.Clear();
+        loop.Pass();
+        Assert.Equal(owned ? ["1 missing: 22222222"] : [], sent);
+
+        Open().Ended(Session, T, T.AddHours(2));
+        Assert.Null(Open().OwnerOf(Session, T));
+    }
+
+    sealed class NoEnds : ISessionEnds { public bool? Ended(AgentKind agent, string id) => null; }
 
     [Theory]
     [InlineData("phone", false)]
