@@ -131,4 +131,22 @@ public sealed partial class LaunchFlowTests
             if (held.Reached.Task.IsCompletedSuccessfully) { await held.Ended.Task.WaitAsync(Patience); }
         }
     }
+
+    // #8170 read: a resume is held from retention while the resume list is read, not only once it starts, so a folder check that
+    // waits cannot let retention archive the folder the launch is about to resume.
+    [Fact]
+    public async Task A_resume_waiting_on_a_folder_check_is_already_held_from_retention()
+    {
+        var (service, _, held) = await BudgetedAsync(hold: true);
+        // Vetoed at dispatch, so nothing starts once the check is let go.
+        var launch = service.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Resume = Stuck }, "test", () => "test veto");
+        try
+        {
+            await held.Reached.Task.WaitAsync(Patience);
+            Assert.True(service.LaunchHolds(Stuck));
+        }
+        finally { held.Release.Set(); }
+        Assert.Equal(LaunchOutcome.Refused, (await launch.WaitAsync(Patience)).Outcome);
+        Assert.Empty(starter.Specs);
+    }
 }
