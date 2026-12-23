@@ -46,6 +46,7 @@ export const sessionMembers = Object.freeze([
   "agentKind",
   "cliVersion",
   "hostVersion",
+  "stopIntent",
   "metadata",
   "claim",
   "name",

@@ -74,6 +74,21 @@ exit codes. It reads files only; the scheduled workflow still owns both read-onl
 The `stale-pwa` catalog suite runs `StalePwaCommandTests` and `StalePwaWorkflowTests`
 in CI's existing product job; no separate PowerShell script or light-job test remains.
 
+### Merge-rule freeze alarm
+
+`agent-bridge-quality merge-rule-freeze --repository OWNER/REPO [--success-minutes 90] [--queued-minutes 30]`
+reads merge-rule's runs with `gh api` (read-only) and exits 1, with `::error` lines and step-summary
+lines, when no merge-rule judge job (`merge-rule-sweep-v1` or `merge-rule-scoped-v1`) succeeded in the window
+(a green run whose backstop skipped the judge does not count), a run failed to start (`startup_failure`) in it,
+a run has had zero jobs past the queued limit (admission held, as on Dec 17), or a run's queued, pending
+or waiting job is past that limit (no runner, or held by a lock). Downstream merge-step and carry jobs are
+not judged. Runs older than 6 hours are skipped as ghosts (Dec 7's zero-job runs GitHub will not cancel, Dec 17's
+holder); a freeze that outlives that is still caught by the judge window. A read is retried once; a lasting failure fails closed (UNKNOWN).
+`merge-rule-freeze.yml` runs it every 15 minutes on a hosted runner;
+it never cancels, judges or posts. A full hosted queue delays that run too, so a fleet tick with `gh`
+signed in runs the same command locally:
+`dotnet run --project tools/AgentBridge.Quality -c Release -- merge-rule-freeze --repository danswett/agent-bridge`.
+
 ### Offline package release notes
 
 `agent-bridge-quality release-notes render --snapshot input.json --commit COMMIT --out notes.md [--most N]`
@@ -2273,7 +2288,8 @@ commit of `history`), each lowered to merge-rule's `size_cap` hard limit for the
 `sensitive_paths` match on a current or previous path, or merge-rule's security marks), unless
 both receipts are clean. Clean is matched positively (fail closed): state success, a description
 starting with the context's `auto_arm.receipt_prefixes` entry (only ever `gpt-` and `claude-sonnet-`),
-any version, then ` CLEAN FULL exact head`, and no `NOT CLEAN` or Opus in any case; Copilot never counts.
+any version and separator, then `CLEAN FULL`, with any sha it names (`@sha` or `at sha`) a prefix of the
+head, and no `NOT CLEAN`, Opus, DELTA, REMERGE, CARRY, PARTIAL or other qualifier in any case; Copilot never counts.
 A sensitive change over 400 still arms, with a warning. The
 native-clients lint red is merge-rule's checks' concern, not this command's. It arms nothing itself.
 
@@ -2311,6 +2327,18 @@ the merge's tree on the candidate's tip, which is the parent and tree GitHub's s
 member that conflicts or adds nothing is left out; any other failure stops the build with nothing published. The scratch
 branch is deleted at the end, and only `--publish on` with main unmoved creates `landing/NAME`. It never merges a pull
 request or touches main, it needs a token that may write contents, and no workflow runs it yet (`LandingCandidateTests`).
+`agent-bridge-quality landing-verdict` (slice T5) reads what the pull request ring said about a candidate, which is tested
+as a pull request from `landing/NAME` into main. It is `green` only when that pull request is open at the candidate's tip,
+main has not moved, GitHub's test merge of it has main and the tip as parents and the candidate's own tree (so the tree the
+ring tested is the tree landing will put on main), every CI pull request run of the tip is finished, and each of
+those runs made a `quality-gate` and an `app-gate` check run that succeeded: `quality-gate` leaves the app's packaging and
+tests to `app-gate`, so neither alone is the ring's answer, and a run answers only for itself (one that finished with no jobs
+is `red` whatever an older run's gates say). While a run of the tip is unfinished the verdict is `pending` and the gates are
+not read, since a re-run keeps the earlier attempt's gates in view until the new attempt makes its own; the runs are read
+again after the gates, and a run that changed in between is `pending` too. A test merge GitHub has not rebuilt yet is
+`pending`; a gate that finished otherwise, or a finished run with no such gate, is `red`; anything that is not this candidate
+on this main is `void`. An unreadable answer, a full page of runs or gates included (one page is read), is exit 1 and no
+verdict. It only reads, and no workflow runs it yet (`LandingVerdictTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
