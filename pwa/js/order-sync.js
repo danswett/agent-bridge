@@ -25,6 +25,8 @@ export function createOrderSync({ transport, sealer, order, clock }) {
   }
   let version = 0, remoteText = null, staged = false, flight = null, again = false;
   let result = Object.freeze({ state: 'waiting', reason: null }), writes = [], lastTime = -Infinity;
+  // A record staged before a reload is still owed its batch.
+  try { staged = typeof order.pending === 'function' && order.pending() === true; } catch { staged = false; }
   const report = (state, reason = null) => { result = Object.freeze({ state, reason }); return result; };
   const fail = (reason) => report('not-fully-synced', reason);
   const validVersion = (n) => Number.isSafeInteger(n) && n >= 0;
