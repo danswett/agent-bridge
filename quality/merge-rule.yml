@@ -93,7 +93,6 @@ size_cap:
     - { pr: 8132, head: d364a7312892539c23bb86f1148e63a55f03e9e5, reason: "QL R11b Dec 21 size grant (sensitive; merge growth, stacked, measured vs main), 702 WHOLE, exact head only, void on growth" }
     - { pr: 8226, head: be1abfa1ec72c70829cf18fc4bec2669b4b8ff43, reason: "QL R11b Dec 21 size grant (sensitive; merge growth, stacked, measured vs main), 763 WHOLE, exact head only, void on growth" }
     - { pr: 8510, head: e9fdc6cc17f5bd46c242ce4902eb391803a44e71, reason: "QL R11b Dec 21 size grant (sensitive via docs/protocol; Copilot real-bug growth), 569 WHOLE, exact head only, void on growth" }
-    - { pr: 9132, head: ac53dd1e53ae283c986fdecf90a1ab5a8e4400fe, reason: "QL R11b Dec 22 size grant for the exact head: 545 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 7276, head: 59c9724fd75c30db9aaf70219e503eefae0ccd3e, reason: "QL R11b Dec 22 size grant for the exact head: 569 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8195, head: 33213d471152a5df60447f94a842ccf3195706f4, reason: "QL R11b Dec 22 size grant for the exact head: 643 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8593, head: 10553db6e71584908ddce1343f6e3ed8bf18a8b3, reason: "QL R11b Dec 22 size grant for the exact head: 520 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
@@ -121,7 +120,6 @@ size_cap:
     - { pr: 4338, head: 3487a4130063c9dafb85ad45ad7fd8fbee8bad90, reason: "QL R11b Dec 22 size grant for the exact head: 455 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8196, head: 04aef3dded17b6cfc76fb3e003d2454a8c9243ec, reason: "QL R11b Dec 22 size grant for the exact head: 737 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 2981, head: 26806efcb15f6f554796968de291ab0f835415e3, reason: "QL R11b Dec 22 size grant for the exact head: 824 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
-    - { pr: 8782, head: 6ea4c376126532f9345bf395281cc4193e5d1d94, reason: "QL R12 Dec 22 size grant for the exact head: 740 WHOLE sensitive, needs two-family reads, exact head only, void on growth" }
     - { pr: 2981, head: 3186e4d7a2854ba463f2fca02a0b74a78b9d76c9, reason: "QL R12 Dec 22 size grant for the exact head: 998 WHOLE sensitive, needs two-family reads, exact head only, void on growth" }
     - { pr: 4338, head: c42ca650969acd962800782ad3ca798725063a59, reason: "QL R12 Dec 22 size grant for the exact head: 520 WHOLE sensitive, needs two-family reads, exact head only, void on growth" }
     - { pr: 8458, head: 05524ab832b33ddb308757786ec4311048b0dc39, reason: "Chief S56 Dec 22 size grant for the exact head: 1820 WHOLE sensitive, needs two-family reads, exact head only, void on growth" }
