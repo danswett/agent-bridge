@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Lite;
@@ -61,6 +61,7 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
         {
             Relay = new RelayMessageSender(outbox, resolve ?? (host => { resolved++; Assert.Equal(Target, host); return (target.Public, 7); }), relay,
                 watchEvery: TimeSpan.FromMilliseconds(20)),
+            ReceiptPeers = _ => true,
         };
     RelayMessageOutbox Outbox() => new(folder, Assert.Fail);
     LiteSendInput Input(string text = "hello over the relay", string? request = null) => new(Target, Session, text, Request: request);
@@ -136,6 +137,56 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
         Assert.All(relay.Puts, p => Assert.Equal(Guid.ParseExact(first.Request, "D"), p.Binding.Request));
         Assert.Equal(relay.Puts[0].Capsule, relay.Puts[1].Capsule);
         Assert.Equal(1, resolved);
+    }
+
+    // #7468: agent.receipt can ask about a relay-route send left unconfirmed, as about a direct one: one probe, never a re-put.
+    [WindowsFact(WindowsOnly)]
+    public async Task A_relay_route_send_left_unconfirmed_can_be_asked_about_later()
+    {
+        using var outbox = Outbox();
+        relay.Answer = _ => throw new IOException("socket lost after the put left");
+        var sender = Sender(outbox);
+        var sent = await sender.SendAsync(Caller, Input(), default);
+        Assert.Equal(LiteKind.Unconfirmed, sent.Kind);
+
+        var reply = await sender.ReceiptAsync(Caller, sent.Request, default);
+
+        Assert.Equal(new LiteReceiptReply("unknown", AgentLiteSender.LookupChannel, sent.Request), reply);
+        Assert.Equal((1, 1), (link.Opened, relay.Puts.Count));
+    }
+
+    // #7468: each credential keeps its own relay-route record; another sending under the same request id does not take this one's away.
+    [WindowsFact(WindowsOnly)]
+    public async Task Two_credentials_with_one_request_id_each_keep_their_own_receipt()
+    {
+        using var outbox = Outbox();
+        relay.Answer = _ => throw new IOException("socket lost after the put left");
+        var sender = Sender(outbox);
+        var other = Caller with { Id = "cred-2" };
+        var request = Guid.NewGuid().ToString("D");
+        await sender.SendAsync(Caller, Input(request: request), default);
+        await sender.SendAsync(other, Input(request: request), default);
+
+        Assert.NotNull(await sender.ReceiptAsync(Caller, request, default));
+        Assert.NotNull(await sender.ReceiptAsync(other, request, default));
+    }
+
+    // #7468: an expects-reply relay-route send the receiver refused is reported unconfirmed, so it is kept for agent.receipt as a direct
+    // one is; the same refusal without expects-reply is final and is not.
+    [WindowsTheory(WindowsOnly)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_expects_reply_send_a_receiver_refused_can_be_asked_about_later(bool expects)
+    {
+        using var outbox = Outbox();
+        relay.Answer = c => new RelayMessageRefused(c, "quota");
+        var sender = Sender(outbox);
+        var sent = await sender.SendAsync(Caller, Input() with { ExpectsReply = expects }, default);
+        Assert.Equal((LiteKind.Refused, false), (sent.Kind, sent.NothingSent));
+
+        var reply = await sender.ReceiptAsync(Caller, sent.Request, default);
+
+        Assert.Equal(expects ? new LiteReceiptReply("unknown", AgentLiteSender.LookupChannel, sent.Request) : null, reply);
     }
 
     [WindowsFact(WindowsOnly)]

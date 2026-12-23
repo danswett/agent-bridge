@@ -129,10 +129,15 @@ public sealed partial class AgentLiteSender(
         {
             // Signed only when the outbox prepares a new capsule: a retry of one it holds re-puts that capsule without the key.
             var relayFrom = From(account, caller, script);
-            return await relay.SendAsync(account, machine, caller.Session, input, request,
-                (text, issuedAt) => LiteProfile.Seal(relayFrom, new LiteTarget(input.Machine, input.Session, Zero12), request, text, issuedAt,
+            var sealedAt = time.GetUtcNow().ToUnixTimeSeconds();
+            var put = await relay.SendAsync(account, machine, caller.Session, input, request,
+                (text, issuedAt) => LiteProfile.Seal(relayFrom, new LiteTarget(input.Machine, input.Session, Zero12), request, text, sealedAt = issuedAt,
                     (signer() ?? throw new RelayMessageSender.NoSignerException()).Sign),
                 Open, () => credentialLive(caller), ct).ConfigureAwait(false);
+            // #7468: kept like a direct send's, so a relay-route send left unconfirmed (or a receiver refusal an expects-reply caller
+            // reads as unconfirmed) can be asked about later; the receiver finds it under its relay principal.
+            return Remember(put, relayFrom, input.Machine, input.Session, sealedAt, LiteAttachments.Bind(input.Text, []), reply: false,
+                keep: put is { Kind: LiteKind.Refused, NothingSent: false } && input.ExpectsReply);
         }
         Observe();
         var ids = input.Machine == link.Self ? [link.Self]
