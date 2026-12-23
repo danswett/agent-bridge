@@ -146,10 +146,10 @@ public interface IFleetLink : IAsyncDisposable
     Task<IClientChannel> OpenAsync(string hostId, CancellationToken ct);
     // The relay's blob store, for a reply's files over 256 KiB to these machines; none in a stand-in.
     IBlobStore? Blobs => null;
-    // Session transfer (Transfers): what the account's machines other than target hand on, and a
-    // command this app signs for one of them. None in a stand-in.
-    Task<IReadOnlyList<TransferSource>> TransferSourcesAsync(string target, CancellationToken ct) => Task.FromResult<IReadOnlyList<TransferSource>>([]);
+    // Session transfer (Transfers): a command this app signs for the machine a session is on. None in a stand-in.
     SignedCommand? SignTransfer(TransferSource from, string session, string to) => null;
+    // The key a transfer is signed for: the one a channel's handshake proved for that machine, null when none was.
+    byte[]? TransferKey(string hostId, byte[]? proved) => proved;
     // The account's machines that are offline, as the relay's roster remembers them; null while
     // the relay keeps none (an older relay), so none can be forgotten either.
     IReadOnlyList<KnownMachine>? Offline => null;
@@ -244,7 +244,7 @@ public sealed class Fleet : IAsyncDisposable
     public int Account => account;
 
     // Every host the relay last said is online, this machine's own among them, as one value that
-    // changes when they do: the hosts session transfer asks (TransferSourcesAsync).
+    // changes when they do: the hosts session transfer may draw on (LaunchViewModel).
     public string Presence { get; private set; } = "";
     // Raised on the UI thread when Presence changes.
     public event Action? PresenceChanged;
@@ -264,9 +264,17 @@ public sealed class Fleet : IAsyncDisposable
 
     public void Start() => link.Start();
 
-    public Task<IReadOnlyList<TransferSource>> TransferSourcesAsync(string target, CancellationToken ct) => link.TransferSourcesAsync(target, ct);
     public Task<string?> ForgetAsync(string machineId, CancellationToken ct) => link.ForgetAsync(machineId, ct);
     public SignedCommand? SignTransfer(TransferSource from, string session, string to) => link.SignTransfer(from, session, to);
+    public byte[]? TransferKey(string hostId, byte[]? proved) => link.TransferKey(hostId, proved);
+
+    // A machine asked over a short channel of its own what it hands on (Transfers.FromCachesAsync).
+    public async Task<TransferSource?> AskTransferAsync(string hostId, string name, TimeSpan timeout, CancellationToken ct)
+    {
+        await using var ch = await link.OpenAsync(hostId, ct);
+        var key = link.TransferKey(hostId, ch is RelayClientChannel { Channel.PeerStatic: { } k } ? [.. k] : null);
+        return await Transfers.AskAsync(ch, key, hostId, name, timeout, ct);
+    }
     public SignedCommand? SignTrust(byte[]? machinePublic, string machine, string question, string choice, string request) => link.SignTrust(machinePublic, machine, question, choice, request);
     public SignedCommand? SignUpdateNow(byte[]? machinePublic, string machine, string release, UpdateBusy? accept, string request, bool uncheckedPolicy = false)
     {
@@ -788,31 +796,6 @@ public sealed class RelayFleetLink : IFleetLink
             throw new HostNotRunningException($"the machine did not answer through the relay ({e.Message})", e);
         }
     }
-
-    // Every host in the relay's presence but the target (this machine's own included: it can be a
-    // source too), asked at once, each over a short channel of its own.
-    public async Task<IReadOnlyList<TransferSource>> TransferSourcesAsync(string target, CancellationToken ct)
-    {
-        if (current is not { } c) { return []; }
-        var hosts = c.Relay.Presence.Where(p => p.Kind == "host" && p.Id != target && p.Id != c.Relay.DeviceId).ToList();
-        var found = await Task.WhenAll(hosts.Select(async h =>
-        {
-            try
-            {
-                await using var ch = await OpenAsync(h.Id, ct);
-                return await Transfers.AskAsync(ch, ch is RelayClientChannel { Channel.PeerStatic: { } k } ? [.. k] : null, h.Id, h.Name, SourceOptionsTimeout, ct);
-            }
-            catch (Exception e) when (e is not OutOfMemoryException)
-            {
-                log($"{h.Name} offered no sessions to bring over: {e.Message}");
-                return null;
-            }
-        }));
-        return [.. found.OfType<TransferSource>()];
-    }
-
-    // launch.options can take a minute on a slow machine (LaunchViewModel.OptionsTimeout).
-    public TimeSpan SourceOptionsTimeout { get; init; } = TimeSpan.FromSeconds(90);
 
     // Signed with this app's own device key, for the machine the session is on: only for the key its link's handshake proved for it.
     public SignedCommand? SignTransfer(TransferSource from, string session, string to) =>
