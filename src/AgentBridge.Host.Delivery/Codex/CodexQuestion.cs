@@ -137,14 +137,18 @@ public static class CodexQuestionRollout
     static readonly long[] Windows = [4L << 20, 64L << 20, long.MaxValue];
     public const string Tool = "request_user_input";
 
-    public static CodexCallState Find(string path, string callId)
+    public static CodexCallState Find(string path, string callId) => Find(path, callId, null);
+
+    // With a mark, taken of the same open file each window was read in: a later read through it reads on only in the file the
+    // call was found in, never one put in its place between the find and a mark taken by opening the path again (#8041 review).
+    internal static CodexCallState Find(string path, string callId, JsonlMark? mark)
     {
         var length = Jsonl.Length(path);
         CodexCallState? state = null;
         foreach (var window in Windows)
         {
             var from = window >= length ? 0 : length - window;
-            state = Scan(path, callId, from, requireStart: true);
+            state = Scan(path, callId, from, requireStart: true, mark);
             if (state.Arguments is not null || from == 0) { break; }
         }
         return state!;
@@ -152,13 +156,17 @@ public static class CodexQuestionRollout
 
     public static CodexCallState Since(string path, string callId, long from) => Scan(path, callId, from, requireStart: false);
 
-    static CodexCallState Scan(string path, string callId, long from, bool requireStart)
+    // Read on only in the file the call was found in (JsonlMark): another file at the same path, even with the same bytes,
+    // is not Readable, then or ever again (#8041 review).
+    internal static CodexCallState Since(string path, string callId, long from, JsonlMark mark) => Scan(path, callId, from, requireStart: false, mark);
+
+    static CodexCallState Scan(string path, string callId, long from, bool requireStart, JsonlMark? mark = null)
     {
         var id = Encoding.UTF8.GetBytes($"\"{callId}\"");
         JsonElement? arguments = null;
         Dictionary<string, IReadOnlyList<string>>? answers = null;
         var (started, ended) = (!requireStart, false);
-        if (Jsonl.Lines(path, from, skipFirst: requireStart, Line) is not { } scannedTo) { return new(null, null, false, from, Readable: false); }
+        if (Jsonl.Lines(path, from, skipFirst: requireStart, Line, mark) is not { } scannedTo) { return new(null, null, false, from, Readable: false); }
         return new(arguments, started ? answers : null, started && ended, scannedTo);
 
         void Line(ReadOnlySpan<byte> bytes, long start)

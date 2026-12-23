@@ -437,6 +437,14 @@ public sealed class AnswerService : ISessionAnswerer
                         || (ClaudeOther.Asked(form, asked) ? ClaudeOther.Expected(form, asked) : ClaudePlanner.Plan(form, asked).Plan) is not { } plan) { return Task.FromResult<AnswerResult?>(null); }
                     return Task.FromResult(LateClaude(at.Transcript, at.Call, at.Offset, plan, timeline));
                 };
+            case "codex":
+                // A Codex question (#7947): only what Codex has recorded for the call since; nothing is typed again.
+                return () =>
+                {
+                    if (CodexQuestionRollout.Find(at.Transcript, at.Call).Arguments is not { } arguments || CodexQuestionForm.Read(arguments).Ask is not { } ask
+                        || asked.Fields is null || !asked.Fields.TryGetValue(ask.Id, out var chosen) || chosen.ValueKind != System.Text.Json.JsonValueKind.String) { return Task.FromResult<AnswerResult?>(null); }
+                    return Task.FromResult(LateCodexQuestion(at.Transcript, at.Call, at.Offset, null, new(new KeyPlan([]), ask.Id, [chosen.GetString()!]), timeline));
+                };
             default:
                 return null;
         }
@@ -485,7 +493,7 @@ public sealed class AnswerService : ISessionAnswerer
     {
         if (source.GetForDelivery(by.Session) is not { } session) { return removed.ContainsKey(by.Session); }
         if (session.Question?.Id is { } asked && (asked == at.Call || asked == by.Question)) { return false; }
-        AgentKind? agent = at.Agent switch { "copilot" => AgentKind.Copilot, "claude" => AgentKind.Claude, _ => null };
+        AgentKind? agent = at.Agent switch { "copilot" => AgentKind.Copilot, "claude" => AgentKind.Claude, "codex" => AgentKind.Codex, _ => null };
         return agent is { } kind && source.Held?.Agents.Contains(kind) != true;
     }
 
@@ -1981,8 +1989,113 @@ public sealed class AnswerService : ISessionAnswerer
     // so the question is rebuilt from the fresh marker and its id must still be this one.
     // The session's listing is no help there: it is refreshed by a watcher or a poll, and can
     // still show the approval that was answered after the marker has moved on.
+    // #7947: one of the options of Codex's blocking question (request_user_input, Plan mode), by its call id in the rollout.
+    // Read on screen in the typing turn and typed only into the prompt as it is read there: Down from the row that is marked
+    // to the chosen one, then Enter once the mark is read on it (CodexQuestionPlanner). Never a digit, which selects and
+    // submits at once, and never a walk counted from the top, which the wrapping list does not have (both seen live on
+    // codex-cli 0.172.0). Delivered when the call's output records exactly that option under the question's id.
+    async Task<AnswerResult> CodexQuestionAsync(Session session, Question question, AnswerRequest request, DeliveryTimeline timeline, AttemptLedger.Owner by)
+    {
+        if (source.Files(session.Id)?.Transcript is not { Length: > 0 } rollout) { return Refused("the session's transcript is not known; answer at the machine"); }
+        if (Target(session, AgentKind.Codex) is { } unfit) { return unfit; }
+        var pid = session.ProcessId!.Value;
+
+        timeline.Checked();
+        await gate.WaitToTypeAsync();
+        timeline.Turn();
+        CodexQuestionPlan plan;
+        long from;
+        JsonlMark watch, late;
+        InjectionResult typed;
+        var attempt = AttemptLedger.Key("codex", session.Id, question.Id);
+        try
+        {
+            if (probe.Active() is { } active) { return Refused(active); }
+            if (source.Get(session.Id)?.Question?.Id != question.Id) { return Stale("the session is no longer asking that question"); }
+            watch = new JsonlMark();
+            var call = CodexQuestionRollout.Find(rollout, question.Id, watch);
+            if (!call.Readable) { return Refused("the session's transcript could not be read, so nothing is typed; answer at the machine"); }
+            if (call.Arguments is not { } arguments) { return Stale("the session's transcript no longer shows that question"); }
+            if (call.Answers is not null || call.Ended) { return Stale("the question has already been answered"); }
+            from = call.ScannedTo;
+            // Every later read is of the file the call was found in, marked as it was read, not opened again: another file at
+            // that path, even with the same length and question under another call id, is not read as this one (#8041 review).
+            late = watch.Copy();
+            // The call still open, read again from the rollout after the screen and as each key goes: a call answered at the
+            // machine and asked again under another id draws the same screen, which cannot tell them apart.
+            string? StillAsked()
+            {
+                if (probe.Active() is { } busy) { return busy; }
+                if (source.Get(session.Id)?.Question?.Id != question.Id) { return "the session is no longer asking that question"; }
+                var now = CodexQuestionRollout.Since(rollout, question.Id, from, watch);
+                if (!now.Readable) { return "the session's transcript could not be read, or is not the one the question was read from"; }
+                return now.Answers is not null || now.Ended ? "the question has already been answered" : null;
+            }
+            var (ask, unreadable) = CodexQuestionForm.Read(arguments);
+            if (ask is null) { return Refused(unreadable!); }
+            if (question.Fields is not [{ Type: FieldType.Choice, Options: { } listed } field] || field.Name != ask.Id || !listed.Select(o => o.Value).SequenceEqual(ask.Options, StringComparer.Ordinal)
+                // The words the client was shown too: the question, its header and each option's description (#8041 review).
+                || QuestionMapper.FromCodexRequestUserInput(question.Id, arguments, question.AskedAt) is not { Fields: [var shown] } read
+                || read.Message != question.Message || (shown.Title, shown.Description) != (field.Title, field.Description))
+            { return Refused("the question's form reads differently here than the client was shown; answer at the machine"); }
+            if (request.Fields is null || !request.Fields.TryGetValue(ask.Id, out var chosen) || chosen.ValueKind != System.Text.Json.JsonValueKind.String)
+            { return Refused($"\"{ask.Id}\": choose one of the question's options, or answer at the machine"); }
+            if (await ReadRowsAsync(pid) is not { } rows) { return Refused("the session's screen could not be read, so nothing is typed; answer at the machine"); }
+            var (screen, unseen) = CodexQuestionScreen.Read(rows, ask);
+            if (screen is null) { return Refused(unseen!); }
+            var (planned, problem) = CodexQuestionPlanner.Option(ask, screen, chosen.GetString()!);
+            if (planned is null) { return Refused(problem!); }
+            if (StillAsked() is { } gone) { return Stale(gone); }
+            plan = planned with { Keys = planned.Keys with { Proceed = StillAsked, Final = StillAsked } };
+
+            if (Claim(attempt, request, by, new("codex", rollout, question.Id, from), question.AskedAt, timeline) is { } claimed) { return Refused(claimed); }
+            typed = await TypeAsync(pid, plan.Keys, timeline);
+        }
+        finally { gate.DoneTyping(); }
+
+        log($"typed into {Short(session.Id)} (pid {pid}): {plan.Keys.Describe()} -> {typed.Status} {typed.Detail}");
+        AnswerResult result;
+        if (Settle(typed, attempt) is { } settled) { result = settled; }
+        else
+        {
+            try { result = await ConfirmCodexQuestionAsync(rollout, question.Id, from, watch, plan, timeline); }
+            catch (Exception e) { result = Failed(AnswerOutcome.Unconfirmed, $"the answer typed into {Short(session.Id)} could not be checked", e); }
+        }
+        if (result.Outcome == AnswerOutcome.Unconfirmed) { Recheckable(request, () => Task.FromResult(LateCodexQuestion(rollout, question.Id, from, late, plan, timeline))); }
+        return result;
+    }
+
+    static AnswerResult? LateCodexQuestion(string rollout, string callId, long from, JsonlMark? mark, CodexQuestionPlan plan, DeliveryTimeline timeline)
+    {
+        var state = mark is null ? CodexQuestionRollout.Since(rollout, callId, from) : CodexQuestionRollout.Since(rollout, callId, from, mark);
+        if (state.Answers is not { } recorded) { return null; }
+        var (matched, reason) = CodexQuestionVerifier.Check(plan, recorded);
+        return matched ? Delivered(timeline) : Unconfirmed(reason!, AnswerStage.Recorded);
+    }
+
+    // Watches the rollout for the call's output. No key follows the plan's own: nothing here presses anything again.
+    async Task<AnswerResult> ConfirmCodexQuestionAsync(string rollout, string callId, long from, JsonlMark mark, CodexQuestionPlan plan, DeliveryTimeline timeline)
+    {
+        var started = options.Time.GetTimestamp();
+        while (true)
+        {
+            using var written = options.Writes?.Next(rollout);
+            var state = CodexQuestionRollout.Since(rollout, callId, from, mark);
+            if (mark.Replaced) { return Unconfirmed("the session's transcript is not the one the question was read from"); }
+            if (state.Answers is { } recorded)
+            {
+                var (matched, reason) = CodexQuestionVerifier.Check(plan, recorded);
+                return matched ? Delivered(timeline) : Unconfirmed(reason!, AnswerStage.Recorded);
+            }
+            if (state.Ended) { return Unconfirmed("the question was interrupted before Codex recorded an answer"); }
+            if (options.Time.GetElapsedTime(started) >= options.ConfirmTimeout) { return Unconfirmed(NotRecorded); }
+            await TranscriptWrites.WaitAsync(written, options.PollInterval, options.Time);
+        }
+    }
+
     async Task<AnswerResult> CodexAsync(Session session, Question question, AnswerRequest request, DeliveryTimeline timeline, IEscapedConfirmation? confirmed, AttemptLedger.Owner by)
     {
+        if (question.Kind == QuestionKind.Form) { return await CodexQuestionAsync(session, question, request, timeline, by); }
         if (question.Kind != QuestionKind.Approval) { return Refused("this Codex prompt can only be answered at the machine"); }
         if (CodexApprovalId.Parse(question.Id) is not { } parsed) { return Refused("this Codex approval can only be answered at the machine"); }
         if (source.Files(session.Id)?.Registration is not { Length: > 0 } registration) { return Refused("the session's approval record is not known; answer at the machine"); }

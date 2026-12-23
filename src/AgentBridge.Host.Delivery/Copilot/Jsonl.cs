@@ -135,6 +135,9 @@ internal sealed class JsonlMark
         return mark;
     }
 
+    // Another mark of the same file at the same offset, for a second watch that must not move this one.
+    public JsonlMark Copy() => (JsonlMark)MemberwiseClone();
+
     // Forgets the file, and that it was replaced: the next read is a first one.
     public void Reset() => (taken, Replaced, id, at, head, edge) = (false, false, null, 0, [], []);
 
