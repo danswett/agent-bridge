@@ -1844,7 +1844,9 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     {
         console.Rows = ClaudeIdle();
         store.Dispose();
-        store = new AttachmentStore(new AttachmentOptions { StagingRoot = Path.Combine(f.Root, "pro file", "attachments") }, sweep: false);
+        // A file where the staging folder should be: a spaced folder now stages by its short name (#1015).
+        File.WriteAllText(Path.Combine(f.Root, "blocker"), "");
+        store = new AttachmentStore(new AttachmentOptions { StagingRoot = Path.Combine(f.Root, "blocker", "attachments") }, sweep: false);
 
         var result = await ReplyAsync(ClaudeId, "see", Upload(Png(100)));
 
