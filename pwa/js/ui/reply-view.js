@@ -114,7 +114,10 @@ export function describeReply(entry, { machineName, stalled = false } = {}) {
       // A headless session's reply is never typed: it waits in its inbox (reason "inbox:…", ReplyResult.InboxQueued).
       if (outcome === 'queued' && entry.reason?.startsWith('inbox:')) { text = 'queued, delivered to its inbox'; }
       const line = said(outcome, text, outcome === 'queued' ? 'progress' : outcome === 'refused' ? 'bad' : 'warn');
-      if (outcome === 'queued' && steered && !entry.reason?.startsWith('inbox:')) { line.more = "as urgent: this machine can't queue a reply"; }
+      if (outcome === 'queued' && steered && !entry.reason?.startsWith('inbox:')) {
+        line.more = "as urgent: this machine can't queue a reply";
+        line.speech += `, ${line.more}`;
+      }
       return line;
     }
   }
@@ -480,6 +483,10 @@ export class ReplyBox {
     // The link gone with the question it led to: focus goes to the words, not the top of the page.
     if (linked && (e.held.hidden || !e.held.contains(e.toQuestion)) && !e.input.disabled) { e.input.focus(); }
     e.attach.hidden = !this.#attach;
+    // A reply on its way (one restored after a reload too) shows the choice it was sent with, which stays for the next.
+    const entry = this.entry;
+    if (pending && entry && !this.#claiming) { this.#urgent = entry.answer?.urgent === true; }
+    e.urgent.setAttribute('aria-pressed', String(this.#urgent));
     e.urgent.disabled = held || pending;
     e.attach.disabled = held || pending || this.#files.length + this.#preparing >= AttachmentLimits.perReply;
     for (const b of e.files.querySelectorAll('button.remove')) { b.disabled = pending; }

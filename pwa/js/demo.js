@@ -510,7 +510,11 @@ export class DemoHost {
   scriptReplies(outcomes) { this.#replyScript.push(...outcomes); }
 
   // What became of the replies it queued, as its journal then answers a repeat of one.
-  settleQueued(result) { for (const d of this.replies.values()) { const was = d.result; d.result = was.then((r) => r.outcome === 'queued' ? result : r); } }
+  // A queued reply keeps the mode it was queued under (#6850).
+  settleQueued(result) {
+    const settled = (r) => (r.mode && ['delivered', 'queued', 'unconfirmed'].includes(result.outcome) ? { ...result, mode: r.mode } : result);
+    for (const d of this.replies.values()) { const was = d.result; d.result = was.then((r) => r.outcome === 'queued' ? settled(r) : r); }
+  }
 
   scriptStops(outcomes) { this.#stopScript.push(...outcomes); }
 
@@ -765,6 +769,8 @@ export class DemoHost {
     const mode = 'mode' in scripted ? scripted.mode : ['queue', 'steer'].includes(data?.mode) ? data.mode : null;
     const result = this.#delivered(delivery, (typed) => this.#decideReply(data, scripted, typed))
       .then((r) => (mode && ['delivered', 'queued', 'unconfirmed'].includes(r.outcome) ? { ...r, mode } : r));
+    // A repeat of the request is told this, the mode with it.
+    delivery.result = result;
     this.replies.set(request, delivery);
     result.then((r) => { if (!scripted.drop) { reply(delivery.told(r, delivery.start, !!progress)); } });
   }

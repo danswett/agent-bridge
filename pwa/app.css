@@ -1826,6 +1826,8 @@ summary {
 /* #6850: Urgent, pressed, sends the reply now rather than at the session's turn. */
 .reply-box .urgent { min-height: 32px; padding: 0 var(--ab-space-2); gap: var(--ab-space-1); }
 .reply-box .urgent .icon { width: 16px; height: 16px; flex: none; }
+/* A touch-only screen from 760 (a tablet's browser) keeps the 44 px target (ui.md §9.1 A11), as Send does. */
+@media (pointer: coarse) and (not (any-pointer: fine)) { .reply-box .urgent { min-height: var(--tap); } }
 .reply-box .urgent[aria-pressed="true"] { color: var(--ab-bridge); background: var(--ab-selected); font-weight: 600; }
 @media (forced-colors: active) { .reply-box .urgent[aria-pressed="true"] { outline: 2px solid Highlight; } }
 .reply-box .attach .attach-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }

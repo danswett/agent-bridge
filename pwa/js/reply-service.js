@@ -115,7 +115,7 @@ export class ReplyService extends AnswerService {
     // A reply the host said was not confirmed is shown so again, files or not, and nothing is sent (#5796).
     const terminal = !reason && record.unconfirmed !== undefined;
     const entry = super.restore({
-      ...record, answer: { text: record.text, attachments: [], urgent: record.urgent === true },
+      ...record, answer: { text: record.text, attachments: [], urgent: record.urgent !== false },
       outcome: reason || terminal ? 'unconfirmed' : null, reason: terminal ? record.unconfirmed : reason,
     });
     if (reason) { this.#restoring = this.#state.settle(entry, true); }
@@ -172,7 +172,7 @@ export class ReplyService extends AnswerService {
           return this.#recover(record, true);
         }
         const entry = super.submit({
-          hostId, sessionId, questionId: REPLY, answer: { text: record.text, attachments, urgent: record.urgent === true },
+          hostId, sessionId, questionId: REPLY, answer: { text: record.text, attachments, urgent: record.urgent !== false },
           request: record.request, firstSentAt: record.firstSentAt,
         });
         this.#keep(record, entry);

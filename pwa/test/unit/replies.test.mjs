@@ -318,6 +318,8 @@ test('a normal reply a machine sent as urgent says so; an urgent one, or one it 
   }
   const queued = done('queued', false, null);
   assert.deepEqual([queued.text, queued.more], ['queued, will type when the session is ready', "as urgent: this machine can't queue a reply"]);
+  assert.equal(queued.speech, "Reply: queued, will type when the session is ready, as urgent: this machine can't queue a reply");
+  assert.equal(done('queued', false, 'queue').speech, 'Reply: queued, will type when the session is ready');
   assert.equal(done('queued', false, 'queue').more, null);
   assert.equal(done('queued', false, null, 'inbox:queued').more, null);
 });

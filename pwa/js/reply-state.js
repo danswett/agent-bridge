@@ -89,7 +89,8 @@ export class ReplyState {
         const record = {
           hostId: entry.hostId, sessionId: entry.sessionId, questionId: '', request: uuid(),
           text: entry.text, attachments: entry.attachments.map((file) => file.id), firstSentAt: this.now(),
-          ...(entry.urgent ? { urgent: true } : {}),
+          // #6850: always said, so a record from before urgent (none; it was sent as steer) reads as urgent.
+          urgent: entry.urgent === true,
         };
         this.storage.setItem(key(this.account, entry), JSON.stringify(record));
         return record;

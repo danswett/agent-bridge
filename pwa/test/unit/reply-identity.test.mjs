@@ -44,12 +44,28 @@ function fixture() {
   };
 }
 
+test('#6850: a reply keeps its urgency through a reload, and one saved before urgent was a choice steers', async () => {
+  for (const [urgent, saved, mode] of [[true, true, 'steer'], [false, false, 'queue'], [false, undefined, 'steer']]) {
+    const f = fixture(), first = f.make();
+    await first.submit({ ...slot, text: 'once', urgent });
+    await flush();
+    assert.equal(f.pending().urgent, urgent);
+    if (saved === undefined) { const { urgent: _, ...old } = f.pending(); f.storage.setItem(key, JSON.stringify(old)); }
+    first.clear();
+    f.reconnect();
+    const reloaded = f.make();
+    reloaded.ready();
+    await flush();
+    assert.deepEqual([f.calls[0].mode, f.calls.at(-1).mode, reloaded.get('h1', 's1').answer.urgent], [urgent ? 'steer' : 'queue', mode, mode === 'steer'], `${saved}`);
+  }
+});
+
 test('a reload after losing the final response reconciles the original payload and one host copy', async () => {
   const f = fixture(), first = f.make();
   await first.submit({ ...slot, text: 'once' });
   await flush();
   const saved = f.pending();
-  assert.deepEqual(saved, { ...slot, questionId: '', request: 'request-1', text: 'once', attachments: [], firstSentAt: 1000 });
+  assert.deepEqual(saved, { ...slot, questionId: '', request: 'request-1', text: 'once', attachments: [], firstSentAt: 1000, urgent: false });
   first.clear();
   f.reconnect();
   const reloaded = f.make();
