@@ -6,8 +6,9 @@
   "      (--main) the main commit it was built on, COMMIT (--tip) and TREE its tip and tree, as",
   "      landing-candidate printed them. void: the pull request is not open, is not that branch at that",
   "      tip, main has moved, or GitHub's test merge of it has another tree than TREE. pending: GitHub has",
-  "      not built the test merge of this main and tip yet, or quality-gate has not finished on the tip.",
-  "      green: every latest quality-gate check run GitHub Actions made on the tip succeeded. red: one did",
-  "      not. Prints \"landing: verdict <green|red|pending|void> pr=#N tip=<commit>\" and the reason; FILE",
+  "      not built the test merge of this main and tip yet, or a CI run of the tip is unfinished or was",
+  "      run again while it was read. green: every CI run of the tip is finished and each latest",
+  "      quality-gate and app-gate check run they made succeeded. red: one did not, or a finished run made",
+  "      none. Prints \"landing: verdict <green|red|pending|void> pr=#N tip=<commit>\" and the reason; FILE",
   "      (--summary) gets that line, FILE (--output) gets verdict=. Exit 1 if GitHub couldn't be read."
 ]}
