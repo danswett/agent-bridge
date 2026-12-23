@@ -1096,7 +1096,10 @@ owner changes them too.
   or draft fact. Both apps read the host's own count, in the same words. Neither shows a figure
   while the machine's rows are not its host's word: offline, reconnecting, or back but with its
   snapshot not yet confirmed (the phone's `stale`, the app's `Machine.Current`). The app's
-  Queue tab badge and note count in the same words ("3 waiting to be typed").
+  Queue tab badge and note count in the same words ("3 waiting to be typed"). Freshness bound:
+  while synced, the figure is live, because each change is pushed with the session. A host that
+  goes silent leaves presence within about 50 s (the relay's 20 s keepalive plus its 30 s
+  timeout), and its figure is hidden from then until a whole snapshot confirms it again.
 - **Line 2 is one line,** cut short at its end; the title is too. Every fact is still in the
   session's header or Details, and the row reads in full to a screen reader (§9.2).
 
@@ -3932,6 +3935,11 @@ only, the same fields and rules; the native form is that track's decision.
      and no client asks the network to check.
    - **New sessions only:** absent for Resume, a transfer and a one-shot launch. A resumed
      session's title is never copied in as a fleet name.
+   - **Today** in the app (L9a): the suggestion, the check and the error under the box. The
+     roster is the one the Fleet page last read, for the account it was read for, with no read of
+     its own; names this page sent count as taken until it lists them. A started launch took the
+     box's name, or its clear: a box still showing it is suggested again, and one typed in since
+     stays. The PWA follows in L9b.
 
 6. **Account** (Q6, #7720). One **Account** picker, under More options, replaces Profile.
    - **Its entries** are the accounts the machine lists for the agent (`agents[].accounts`,
@@ -3971,7 +3979,7 @@ only, the same fields and rules; the native form is that track's decision.
 
    | Outcome | Line | Next |
    |---|---|---|
-   | `started` | none: the new session opens | The session's page, focus on its reply box (A4). Not listed yet: "Session started." with **Open session**, which opens it once it is listed (§7, late registration). **Today** both clients open the new session; the app does not yet focus its reply box (its launch path calls `MainViewModel.Open` without `focus`) |
+   | `started` | none: the new session opens | The session's page, focus on its reply box (A4). Not listed yet: "Session started." with **Open session**, which opens it once it is listed (§7, late registration). Both clients do this today. |
    | `unconfirmed`, or an outcome the client doesn't know | "Started, but not confirmed: *reason*. Check *machine* before launching again." | None. Never retried, and Launch never offers to send it again; a session that registers later reads "Session started." (§7) |
    | `busy` | The host's words, then "Try again in a moment" | Launch comes back after 2 s (§7) |
    | `refused`, no approved folder | "Not launched: no approved folder on *machine*." | **Approve a folder** (rule 7) |
