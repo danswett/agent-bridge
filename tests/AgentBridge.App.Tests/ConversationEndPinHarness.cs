@@ -322,7 +322,7 @@ namespace AgentBridge.App
         sealed class ProbeDelegates
         {
             public Core.DelegateLines? GapAfter(string id) => null;
-            public void Place(IReadOnlyList<Core.TurnMark> marks, string? liveTurn, bool start) { }
+            public void Place(IReadOnlyList<Core.TurnMark> marks, string? liveTurn, bool start, IReadOnlyCollection<string>? retained = null) { }
         }
         sealed record ProbeRow(string Key);
         sealed class ProbeList : Microsoft.UI.Xaml.FrameworkElement

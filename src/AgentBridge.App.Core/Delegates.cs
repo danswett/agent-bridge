@@ -610,11 +610,18 @@ public sealed class DelegatesViewModel : Observable
 
     // The messages shown, in order, each with its sent time; the latest message, whose gap is the
     // live exchange's lines; and whether the session's start is shown, so nothing is Earlier.
-    public void Place(IReadOnlyList<TurnMark> shown, string? liveTurn, bool start)
+    // Retained is every turn the history still holds, drawn or not: a gap whose turn has left it
+    // goes, so a long session's gaps don't grow without bound; one merely undrawn keeps its state.
+    public void Place(IReadOnlyList<TurnMark> shown, string? liveTurn, bool start, IReadOnlyCollection<string>? retained = null)
     {
         marks = [.. shown];
         this.liveTurn = liveTurn;
         this.start = start;
+        if (retained is not null)
+        {
+            var kept = retained as ISet<string> ?? retained.ToHashSet(StringComparer.Ordinal);
+            foreach (var id in gaps.Keys.Where(id => id != liveGap && !kept.Contains(id)).ToArray()) { gaps.Remove(id); }
+        }
         SyncEvents(session.Subagents ?? [], ctx.Time.GetUtcNow());
     }
 

@@ -723,6 +723,24 @@ public sealed class DelegatesTests : IAsyncLifetime
         Assert.Empty(Lines(TestUi.Read(() => d.GapAfter("t1"))));
     }
 
+    // A gap goes once its turn leaves the history held (the 500-turn trim), so gaps don't grow
+    // without bound; a turn still held but not drawn keeps its gap, fold and all (#8934 review).
+    [Fact]
+    public async Task A_gap_goes_when_its_turn_leaves_the_history_but_stays_while_merely_undrawn()
+    {
+        var d = await Show(Across(1));
+        ui.Post(() => d.Place([new("t1", Now.AddMinutes(-30)), new("t2", Now.AddMinutes(-10))], liveTurn: "t2", start: false));
+        var t1 = TestUi.Read(() => d.GapAfter("t1"));
+        ui.Post(() => t1.Open = true);
+
+        ui.Post(() => d.Place([new("t2", Now.AddMinutes(-10))], liveTurn: "t2", start: false, retained: ["t1", "t2"]));
+        Assert.Same(t1, TestUi.Read(() => d.GapAfter("t1")));
+        Assert.True(TestUi.Read(() => t1.Open));
+
+        ui.Post(() => d.Place([new("t2", Now.AddMinutes(-10))], liveTurn: "t2", start: false, retained: ["t2"]));
+        Assert.NotSame(t1, TestUi.Read(() => d.GapAfter("t1")));
+    }
+
     // A new message moves the live exchange's lines into the gap after the message before it: they
     // stay the same lines, open and expanded as the person left them, and the new live fold starts
     // closed rather than taking the old one's state (#8934 review).

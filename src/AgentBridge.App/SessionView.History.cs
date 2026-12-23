@@ -206,7 +206,8 @@ public sealed partial class SessionView
         if (Card is not { } card) { return; }
         var marks = turns.Skip(from).Select(t => new TurnMark(t.Id, t.At == default ? null : t.At)).ToList();
         // Only the session's real start ends Earlier: not a limited start, nor one whose oldest turns were trimmed since.
-        card.Delegates.Place(marks, card.LiveTurn, start: from == 0 && history is { Start.Limited: not true, Start: not null, OldestDropped: false });
+        card.Delegates.Place(marks, card.LiveTurn, start: from == 0 && history is { Start.Limited: not true, Start: not null, OldestDropped: false },
+            retained: turns.Select(t => t.Id).ToHashSet(StringComparer.Ordinal));
     }
     (string Id, double Top)? ReadingHistory()
     {
