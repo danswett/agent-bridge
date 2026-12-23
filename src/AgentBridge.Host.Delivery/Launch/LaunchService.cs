@@ -2202,8 +2202,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 && !verifying.ContainsKey(key) && options.InboxReadAtLaunch?.Invoke(fleet) == true) { prompt = FleetInboxPrompt.For(sessionId, options.HostProfile, prompt); }
             // #1008: Claude's Bypass Permissions warning goes unasked only when the person said yes to it from their own approved device for this
             // launch (SessionService checked the command); an agent's, a fleet or a pipe launch keeps it for a person at the machine.
+            bool StillBypasses(string device) => RemoteFolderTrust && TrustDevices.Contains(device) && BypassPerson?.Invoke(device) != false;
             var bypassBy = plan.AllowAll && plan.Launcher.Tuning == "claude" && plan.BypassBy is { } by && by == principal && agentPrincipal is null && !fleet && !restoring
-                && RemoteFolderTrust && TrustDevices.Contains(by) && BypassPerson?.Invoke(by) != false ? by : null;
+                && StillBypasses(by) ? by : null;
+            // #9518 review: the arguments carry the yes, so a pin revoked or a device unapproved during the starter's own waits
+            // refuses the start at its final fence (Stale, below) rather than run Claude with the warning skipped.
+            Func<string?>? bypassFresh = bypassBy is null ? null
+                : () => StillBypasses(bypassBy) ? null : "Claude's Bypass Permissions yes from this device lapsed before the start; nothing was started";
             if (bypassBy is not null) { log($"launch {Short(key)}: Claude's Bypass Permissions warning accepted from device {bypassBy[..Math.Min(8, bypassBy.Length)]}"); }
             var args = Launchers.Arguments(plan.Launcher, sessionId, plan.Resume is not null || newId is not null, plan.Model, plan.Effort, plan.Context, plan.AllowAll,
                 extras, plan.Profile, prompt, plan.OneShot, name: plan.Name ?? "", bypassAccepted: bypassBy is not null);
@@ -2343,7 +2348,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // The starter asks again (StartSpec.StillFresh) after its own waits, with the agent created but not yet resumed.
             LaunchResult? lapsed = null;
             Started started;
-            string? Stale() => proofFresh is null ? null : proofFresh() is var fresh && queueLeft.Value?.Invoke() <= TimeSpan.Zero ? "queue-timeout" : fresh;
+            string? Stale() => (proofFresh is null ? null : proofFresh() is var fresh && queueLeft.Value?.Invoke() <= TimeSpan.Zero ? "queue-timeout" : fresh) ?? bypassFresh?.Invoke();
             // #7492: evidence whose window passed only through this host's own waits (`unavailable`, the queue deadline still open) is
             // proved again once, by a fresh challenge, at whichever look first finds it so: here or the starter's last look, before the
             // agent runs. Never a retry of a lost reply; a kill switch, a deadline, a refusal or a second lapse still refuses.
@@ -2402,7 +2407,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     return Settle(lapsed);
                 }
                 // The bootstrap waits for registration before resuming the suspended client.
-                started = await starter.StartAsync(proofFresh is null ? spec : spec with { StillFresh = () => { lock (pendingGate) { return Stale(); } }, Reprove = ProvedAgainAsync }, identity =>
+                started = await starter.StartAsync(proofFresh is null && bypassFresh is null ? spec : spec with { StillFresh = () => { lock (pendingGate) { return Stale(); } }, Reprove = ProvedAgainAsync }, identity =>
                 {
                     lock (pendingGate)
                     {
