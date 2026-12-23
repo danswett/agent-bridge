@@ -61,6 +61,23 @@ public sealed class FileFeedbackProcessedReceiptsTests : IDisposable
         Assert.False(await receipts.ContainsAsync("2026/12/14/another", CancellationToken.None));
     }
 
+    // #7449: a receipt left empty (a crash before its flush) does not count, and recording again repairs it, so the bundle
+    // stops replaying on every poll.
+    [Fact]
+    public async Task An_empty_receipt_is_repaired_when_recorded_again()
+    {
+        var receipts = new FileFeedbackProcessedReceipts(root, Container);
+        await receipts.RecordAsync("a", CancellationToken.None);
+        var file = Assert.Single(Directory.GetFiles(root, "*.receipt", SearchOption.AllDirectories));
+        File.WriteAllBytes(file, []);
+        Assert.False(await receipts.ContainsAsync("a", CancellationToken.None));
+
+        await receipts.RecordAsync("a", CancellationToken.None);
+
+        Assert.True(await receipts.ContainsAsync("a", CancellationToken.None));
+        Assert.Single(Directory.GetFiles(root, "*", SearchOption.AllDirectories));
+    }
+
     // The container's folder is the worker's alone: owner-only on Unix; on Windows, no inherited access and only this identity.
     [Fact]
     public async Task The_receipt_folder_is_private_to_the_worker()

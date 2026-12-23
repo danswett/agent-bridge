@@ -17,9 +17,10 @@ public sealed class FeedbackFailureTests
     static FeedbackBundle Bundle() => new(new byte[] { 1, 2, 3 }, new byte[16], T0, Array.Empty<FeedbackItem>());
     static FeedbackSendResult.Failed Fail(FeedbackRetry retry, TimeSpan? after = null, FeedbackFailureReason reason = FeedbackFailureReason.Offline) => new(reason, retry, after);
 
-    static FeedbackSendViewModel Ready(FakeSender sender, Func<DateTimeOffset>? now = null, Action<string, bool>? announce = null)
+    // A test's clock is both the wall clock and, from T0, the monotonic one, unless it gives the monotonic one apart.
+    static FeedbackSendViewModel Ready(FakeSender sender, Func<DateTimeOffset>? now = null, Action<string, bool>? announce = null, Func<TimeSpan>? elapsed = null)
     {
-        var vm = new FeedbackSendViewModel(sender, null, now, announce);
+        var vm = new FeedbackSendViewModel(sender, null, now, announce, elapsed ?? (now is null ? null : () => now() - T0));
         vm.Ready(Bundle());
         return vm;
     }
@@ -133,6 +134,90 @@ public sealed class FeedbackFailureTests
         Assert.True(vm.CanRetry);
         Assert.Equal("", vm.RetryHint);
         Assert.Equal(1, sender.Calls);
+    }
+
+    // #7700 (Battery B5): the screen's only timed change is Try again opening at RetryAt, so it wakes once then, not every second.
+    [Fact]
+    public async Task The_next_timed_change_is_due_at_RetryAt_and_none_otherwise()
+    {
+        var clock = T0;
+        var sender = new FakeSender().Then(Fail(FeedbackRetry.AfterDelay, TimeSpan.FromSeconds(30), FeedbackFailureReason.RateLimited)).Then(Fail(FeedbackRetry.WhenOnline));
+        var vm = Ready(sender, () => clock);
+        Assert.Null(vm.RetryDueIn);
+        await vm.SendAsync();
+        Assert.Equal(TimeSpan.FromSeconds(30), vm.RetryDueIn);
+        clock = T0.AddSeconds(20);
+        Assert.Equal(TimeSpan.FromSeconds(10), vm.RetryDueIn);
+        clock = T0.AddSeconds(30);
+        Assert.Null(vm.RetryDueIn);
+        Assert.True(vm.CanRetry);
+        await vm.RetryAsync();
+        Assert.Null(vm.RetryDueIn);
+    }
+
+    // The wait is timed on a monotonic clock: the wall clock moved either way, at any moment, neither opens Try again early nor
+    // shuts it again, and the one wake stays due when the wait ends.
+    [Fact]
+    public async Task A_wall_clock_moved_either_way_does_not_move_the_wait()
+    {
+        var wall = T0;
+        var mono = TimeSpan.Zero;
+        var vm = Ready(new FakeSender().Then(Fail(FeedbackRetry.AfterDelay, TimeSpan.FromMinutes(10), FeedbackFailureReason.RateLimited)), () => wall, elapsed: () => mono);
+        await vm.SendAsync();
+        wall = T0.AddMinutes(11);
+        Assert.False(vm.CanRetry);
+        Assert.Equal(TimeSpan.FromMinutes(10), vm.RetryDueIn);
+        mono = TimeSpan.FromMinutes(10);
+        wall = T0.AddHours(-1);
+        Assert.True(vm.CanRetry);
+        Assert.Null(vm.RetryDueIn);
+        Assert.Equal("", vm.RetryHint);
+    }
+
+    // The draw and the next wake read the clock apart: a change that falls between them is drawn now,
+    // or woken for, never neither (Try again left disabled with nothing due).
+    [Fact]
+    public async Task A_retry_opening_between_the_wake_and_the_draw_is_never_missed()
+    {
+        var clock = T0;
+        var vm = Ready(new FakeSender().Then(Fail(FeedbackRetry.AfterDelay, TimeSpan.FromSeconds(1), FeedbackFailureReason.RateLimited)), () => clock);
+        await vm.SendAsync();
+        clock = T0.AddMilliseconds(999);
+        bool? drawn = null;
+        TimeSpan? armed = null;
+        var reads = 0;
+        var wake = new DueWake(() => { var d = vm.RetryDueIn; if (++reads == 1) { clock = T0.AddSeconds(1); } return d; }, a => armed = a,
+            () => { drawn = vm.CanRetry; if (++reads == 1) { clock = T0.AddSeconds(1); } });
+        wake.Changed();
+        Assert.True(drawn == true || armed is not null, $"drawn {drawn}, armed {armed}");
+    }
+
+    // #7700: a window minimised or hidden in the tray arms no wake, whatever changes meanwhile; shown
+    // again, it draws the state at once and arms only the wait that is left.
+    [Fact]
+    public async Task A_hidden_window_arms_no_wake_and_shown_again_draws_now_and_arms_what_is_left()
+    {
+        var mono = TimeSpan.Zero;
+        var vm = Ready(new FakeSender().Then(Fail(FeedbackRetry.AfterDelay, TimeSpan.FromSeconds(10), FeedbackFailureReason.RateLimited)), () => T0, elapsed: () => mono);
+        await vm.SendAsync();
+        TimeSpan? armed = null;
+        bool? drawn = null;
+        var wake = new DueWake(() => vm.RetryDueIn, a => armed = a, () => drawn = vm.CanRetry);
+        wake.Changed();
+        Assert.Equal(TimeSpan.FromSeconds(10), armed);
+        wake.Shown = false;
+        Assert.Null(armed);
+        mono = TimeSpan.FromSeconds(4);
+        wake.Changed();
+        Assert.Null(armed);
+        wake.Shown = true;
+        Assert.Equal(TimeSpan.FromSeconds(6), armed);
+        wake.Shown = false;
+        mono = TimeSpan.FromSeconds(11);
+        drawn = null;
+        wake.Shown = true;
+        Assert.Null(armed);
+        Assert.True(drawn);
     }
 
     [Fact]
