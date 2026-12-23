@@ -276,6 +276,22 @@ test('a live holder\'s own pin and group survive another role cycling through 30
   assert.equal(o.groupFor(orderKey('h1', PRED)), g);
 });
 
+test('a role\'s group outlasts a vacancy longer than 30 days, so its successor still joins it', () => {
+  let now = Date.UTC(2026, 11, 1);
+  const o = new SessionOrder({ storage: new MemoryStorage(), now: () => now });
+  const g = o.createGroup('Builders');
+  o.setHolders(holdersFrom([seat(PRED)], ACCT));
+  o.arrange([entry(PRED, 1)]);
+  o.setGroup(orderKey('h1', PRED), g);
+  o.setHolders(new Map());
+  o.arrange([]);
+  now += 31 * 86400000;
+  o.arrange([entry('a', 3)]);
+  o.setHolders(holdersFrom([seat(SUCC)], ACCT));
+  o.arrange([entry('a', 3), entry(SUCC, 9, 'h2')]);
+  assert.equal(o.groupFor(orderKey('h2', SUCC)), g);
+});
+
 test('a role\'s pin is told to no machine while nobody holding it is shown', () => {
   const o = new SessionOrder({ storage: new MemoryStorage() });
   o.setHolders(holdersFrom([seat(PRED)], ACCT));
@@ -284,4 +300,30 @@ test('a role\'s pin is told to no machine while nobody holding it is shown', () 
   assert.deepEqual(o.pinnedKeys, [orderKey('h1', PRED)]);
   o.arrange([]);
   assert.deepEqual(o.pinnedKeys, []);
+});
+
+test('a vacant role keeps its place through the 300-row trim, for its successor', () => {
+  const o = new SessionOrder({ storage: new MemoryStorage() });
+  o.setHolders(holdersFrom([seat(PRED)], ACCT));
+  o.arrange([entry(PRED, 1)]);
+  const others = Array.from({ length: 300 }, (_, i) => entry(`s${i}`, 2));
+  o.arrange(others);
+  o.setHolders(holdersFrom([seat(SUCC)], ACCT));
+  assert.equal(ids(o.arrange([...others, entry(SUCC, 59)])).sessions.at(-1), SUCC);
+});
+
+test('vacant roles\' rows are bounded too: the oldest go first, so the record never grows without end', () => {
+  const storage = new MemoryStorage();
+  const o = new SessionOrder({ storage });
+  const role = (i) => `${ACCT}/00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+  for (let i = 0; i < 450; i++) {
+    o.setHolders(new Map([[`x${i}`, role(i)]]));
+    o.arrange([entry(`x${i}`, 1)]);
+  }
+  o.arrange([]);
+  const order = JSON.parse(storage.getItem('agent-bridge.app.order')).order;
+  const roles = order.filter((k) => k.startsWith('role\n'));
+  assert.equal(roles.length, 100);
+  assert.equal(roles[0], roleKey(role(449)), 'the newest stays');
+  assert.equal(roles.includes(roleKey(role(349))), false, 'the oldest go');
 });
