@@ -564,6 +564,120 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal(Tone.Warn, launch.StatusTone);
     }
 
+    // Chief S54 (Dec 18, owner P1): plain words in place of the code, and the session to open; a host from before sends the code alone.
+    [Theory]
+    [InlineData(true, "This session is still running headless. Open it instead.")]
+    // #8484 review: an older host sent the code alone for a stale row or an unreadable store too, so it does not say the session runs.
+    [InlineData(false, "Couldn't resume this session. If it's still in the session list, open it from there.")]
+    public async Task A_resume_of_a_session_still_running_headless_says_so_and_offers_to_open_it(bool current, string expected)
+    {
+        outcome = _ => current
+            ? new LaunchResult(LaunchOutcome.Refused, "This session is still running headless. Open it instead.") { Code = "unsupported:console-retired", Session = "headless-1" }
+            : new LaunchResult(LaunchOutcome.Refused, "unsupported:console-retired");
+        ui.Post(launch.Launch);
+
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        Assert.Equal((expected, Tone.Warn, current), (launch.StatusText, launch.StatusTone, launch.ShowOpen));
+    }
+
+    // #8484 review: the refusal means the Resume list was stale, so the choices reload and the session drops off it.
+    [Fact]
+    public async Task A_still_headless_refusal_reloads_the_choices()
+    {
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > 0 && launch.CanReload, "first choices");
+        var asked = Volatile.Read(ref optionsAsked);
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "This session is still running headless. Open it instead.") { Code = "unsupported:console-retired", Session = "headless-1" };
+        ui.Post(launch.Launch);
+
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > asked, "choices reloaded");
+    }
+
+    // #8484 review: any refused resume may mean the list offered a session it should not have (an unreadable store, a stale keeper row).
+    [Fact]
+    public async Task A_refused_resume_reloads_the_choices()
+    {
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > 0 && launch.CanReload, "first choices");
+        var asked = Volatile.Read(ref optionsAsked);
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "Can't check running sessions: IOException");
+        ui.Post(() => { launch.Resume = Pick(launch.Resumes, "old-1"); launch.Launch(); });
+
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > asked, "choices reloaded");
+    }
+
+    // Copilot review (#8484): the session a refused resume named, gone from the reloaded list, is not quietly swapped for New session
+    // with its first message still there: Launch sends nothing until New session or another session is picked.
+    [Fact]
+    public async Task A_refused_resume_whose_session_leaves_the_list_waits_for_a_pick_before_launching_again()
+    {
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > 0 && launch.CanReload, "first choices");
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "This session is still running headless. Open it instead.") { Code = "unsupported:console-retired", Session = "headless-1" };
+        options = options with { Resumable = [] };
+        ui.Post(() => { launch.Prompt = "Carry on with the flaky test"; launch.Resume = Pick(launch.Resumes, "old-1"); launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        await Wait.UntilAsync(() => launch.Resumes.Count == 1, "the session gone from the list");
+
+        Assert.Null(launch.Resume);
+        ui.Post(launch.Launch);
+        await Wait.UntilAsync(() => launch.Problem.Length > 0, "not launched");
+        Assert.Equal("Not launched: the session picked to resume is no longer offered; pick New session or another session to resume.", launch.Problem);
+        Assert.Single(Sent());
+
+        outcome = _ => new LaunchResult(LaunchOutcome.Started) { Session = "new-1" };
+        ui.Post(() => { launch.Resume = Pick(launch.Resumes, ""); launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.Equal("Carry on with the flaky test", Sent()[1].GetProperty("prompt").GetString());
+    }
+
+    // #8484 review: Reload choices can drop the session while its resume is still on its way. The pick is held from the press, not
+    // only from the refusal, so the refusal arriving after it still leaves Resume unpicked.
+    [Fact]
+    public async Task A_resume_whose_session_leaves_a_list_reloaded_before_its_refusal_waits_for_a_pick()
+    {
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > 0 && launch.CanReload, "first choices");
+        var gate = new TaskCompletionSource();
+        held = async _ =>
+        {
+            await FakeHost.Until(gate.Task);
+            return new LaunchResult(LaunchOutcome.Refused, "This session is still running headless. Open it instead.") { Code = "unsupported:console-retired", Session = "headless-1" };
+        };
+        ui.Post(() => { launch.Prompt = "Carry on with the flaky test"; launch.Resume = Pick(launch.Resumes, "old-1"); launch.Launch(); });
+        await Wait.UntilAsync(() => Sent().Length == 1, "sent");
+        options = options with { Resumable = [] };
+        await launch.RefreshAsync();
+        Assert.Null(launch.Resume);
+
+        gate.SetResult();
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        ui.Post(launch.Launch);
+        await Wait.UntilAsync(() => launch.Problem.Length > 0, "not launched");
+        Assert.Equal("Not launched: the session picked to resume is no longer offered; pick New session or another session to resume.", launch.Problem);
+        Assert.Single(Sent());
+    }
+
+    // A resume that started has left the list for that reason: the next launch is New session again, not held.
+    [Fact]
+    public async Task A_resume_that_started_after_its_session_left_a_reloaded_list_does_not_hold_the_next_launch()
+    {
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > 0 && launch.CanReload, "first choices");
+        var gate = new TaskCompletionSource();
+        held = async _ => { await FakeHost.Until(gate.Task); return new LaunchResult(LaunchOutcome.Started) { Session = "old-1" }; };
+        ui.Post(() => { launch.Resume = Pick(launch.Resumes, "old-1"); launch.Launch(); });
+        await Wait.UntilAsync(() => Sent().Length == 1, "sent");
+        options = options with { Resumable = [] };
+        await launch.RefreshAsync();
+
+        gate.SetResult();
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        await Wait.UntilAsync(() => launch.Resume?.Value == "", "New session");
+        held = null;
+        outcome = _ => new LaunchResult(LaunchOutcome.Started) { Session = "new-1" };
+        ui.Post(launch.Launch);
+        await Wait.UntilAsync(() => Sent().Length == 2, "launched");
+        Assert.Equal("", launch.Problem);
+    }
+
     [Fact]
     public async Task A_launch_whose_response_is_lost_is_sent_again_with_the_same_request_and_starts_once()
     {
@@ -678,6 +792,21 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal("Some sessions weren't checked in time. Reload choices to try again.", launch.ResumeIncompleteText);
         Assert.True(launch.ShowReload && launch.CanReload);
         Assert.Equal("Reload choices", launch.ReloadText);
+    }
+
+    [Fact]
+    public async Task An_unreadable_ownership_store_says_running_sessions_could_not_be_checked()
+    {
+        options = options with { Resumable = [], ResumableIncomplete = new(2, "unreadable: IOException") };
+        await launch.RefreshAsync();
+
+        Assert.True(launch.ShowResumeIncomplete);
+        Assert.Equal("Can't check running sessions: IOException. Reload choices to try again.", launch.ResumeIncompleteText);
+        // #8484 review: a cause that is not a bare type name may carry a path or message, so it is never shown.
+        Assert.Equal(LaunchViewModel.ResumeIncomplete("deadline"), LaunchViewModel.ResumeIncomplete(@"unreadable: C:\Users\me\inbox.db is locked"));
+        // #8484 review: a bare type name of any length is shown, as the host sends it uncut.
+        var longName = string.Concat(Enumerable.Repeat("Long", 30)) + "Exception";
+        Assert.Equal($"Can't check running sessions: {longName}. Reload choices to try again.", LaunchViewModel.ResumeIncomplete($"unreadable: {longName}"));
     }
 
     [Fact]
