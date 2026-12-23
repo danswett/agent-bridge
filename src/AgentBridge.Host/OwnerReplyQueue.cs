@@ -101,10 +101,22 @@ internal sealed class OwnerReplyQueue
         var accepting = true;
         bool Current() => fence.Current() && (!accepting || ingress());
         // #6850: the owner's queue mode asks for the normal lane, which waits for the turn; steer (or none) stays urgent.
-        Task<ReplyResult> Admit() => Task.FromResult(Result(lane.Offer(id, request.Id, sender, saved.Body, Current, fence.Revoked,
-            priority: request.Mode == ReplyMode.Queue ? new DeliveryPriorityRequest() : null, durable: saved, composerFit: fit)));
-        try { return replier is ReplyService { History: { } history }
-            ? await history.DeliverAsync(request, authority.Peer, Admit, queued: true) : await Admit(); }
+        var admitted = false;
+        Task<ReplyResult> Admit()
+        {
+            admitted = true;
+            return Task.FromResult(Result(lane.Offer(id, request.Id, sender, saved.Body, Current, fence.Revoked,
+                priority: request.Mode == ReplyMode.Queue ? new DeliveryPriorityRequest() : null, durable: saved, composerFit: fit)));
+        }
+        try
+        {
+            var result = replier is ReplyService { History: { } history }
+                ? await history.DeliverAsync(request, authority.Peer, Admit, queued: true) : await Admit();
+            // #6850 review: an overlapping retry in another mode claimed the UUID first (the claim binds the mode). Its lane offer is
+            // this reply's answer; the lane itself still refuses another sender, target or body.
+            return !admitted && result.Outcome == AnswerOutcome.Refused
+                && lane.Replay(id, request.Id, sender, request.Text ?? "") is { } recorded ? Result(recorded) : result;
+        }
         finally { accepting = false; }
     }
 
