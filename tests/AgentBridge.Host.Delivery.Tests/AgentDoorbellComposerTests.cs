@@ -64,7 +64,7 @@ public sealed class AgentDoorbellComposerTests
     {
         var screen = new Screen(agent); var state = status;
         var process = new SessionProcess(7, new DateTimeOffset(2026, 12, 13, 9, 0, 0, TimeSpan.Zero));
-        moved?.Invoke(() => process = process with { StartedAt = process.StartedAt!.Value.AddSeconds(1) });
+        moved?.Invoke(() => process = process with { StartedAt = process.StartedAt!.Value.AddSeconds(2) });
         Session Now() => new() { Id = S, Agent = agent, Status = state, StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new Activity { Turn = turn?.Invoke() }, ProcessId = 7,
             Question = question is null ? null : new Question { Id = "q", Kind = QuestionKind.Approval, Message = question, AskedAt = DateTimeOffset.UnixEpoch } };
         return (new CopilotDoorbellComposer(_ => Now(), _ => process, screen, agents: agents), screen, s => state = s);
