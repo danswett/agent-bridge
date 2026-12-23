@@ -21,7 +21,10 @@
 #
 # Each folder is one Velopack channel, read from the assets.<channel>.json vpk pack wrote there:
 # x64's `win`, the channel every copy installed before Arm64 builds reads, and Arm64's
-# `win-arm64` (build/app-channels.ps1). A release carries both, so publishing needs both.
+# `win-arm64` (build/app-channels.ps1). A release carries both, so publishing needs both, unless
+# -Omit win-arm64 -OmitReason <why> leaves Arm64 out (CI, when its installed self-test failed, #8412):
+# the notes say why, no Beta manifest points at it, and Arm64's copies, next delta base and kept
+# release stay on the last release that carries Arm64. x64's `win` is never left out.
 #
 # Needs gh and vpk 1.2.161, and GH_TOKEN with contents: write unless -DryRun. Publishing also
 # needs tools/AgentBridge.Quality built in Release for the offline release-spacing command.
@@ -47,7 +50,11 @@ param(
     [switch]$RequireSignature,
     [string]$SignerEku,
     [switch]$SkipSpacing,
-    [string]$SkipSpacingReason
+    [string]$SkipSpacingReason,
+    # Channels this release goes out without, and why (#8412: an Arm64 package whose installed
+    # self-test failed is not published). Their copies stay where they are.
+    [string[]]$Omit = @(),
+    [string]$OmitReason
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -57,7 +64,16 @@ if (-not $DryRun -and $MainHead -cnotmatch '^[0-9a-f]{40}$') {
 # The override is logged with who ran it and why, in the run and the release notes, on one line.
 $SkipSpacingReason = ($SkipSpacingReason -replace '\p{C}+', ' ').Trim()
 if ($SkipSpacing -and -not $SkipSpacingReason) { throw '-SkipSpacing needs -SkipSpacingReason: why this critical fix may not wait' }
+$OmitReason = ($OmitReason -replace '\p{C}+', ' ').Trim()
+$Omit = @($Omit | Where-Object { $_ })
+if ($Omit -and -not $OmitReason) { throw '-Omit needs -OmitReason: why the release goes out without that architecture' }
 . (Join-Path $PSScriptRoot 'app-channels.ps1')
+$omitted = @(foreach ($name in $Omit) {
+        $t = Get-AppChannelByName $name
+        # x64's upload creates the release, and every copy installed before Arm64 builds reads it.
+        if ($t.Channel -ceq 'win') { throw "x64's win channel is never left out of a release" }
+        $t
+    })
 if ($RequireSignature) {
     . (Join-Path $PSScriptRoot 'app-signing.ps1')
     Assert-AppSignerEku $SignerEku
@@ -101,8 +117,15 @@ function Invoke-GhRetry {
 }
 
 function Get-Release {
-    @(Invoke-GhRetry api "repos/$Repository/releases?per_page=100" --paginate --jq '.[] | {id, tag_name, draft, prerelease, published_at}' |
+    @(Invoke-GhRetry api "repos/$Repository/releases?per_page=100" --paginate --jq '.[] | {id, tag_name, draft, prerelease, published_at, feeds: [.assets[].name | select(test("^releases\\..+\\.json$"))]}' |
             Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json })
+}
+
+# The release versions, newest first, that carry a channel's feed: after a release that left it out
+# (-Omit), that channel's copies are still on the last one that has it.
+function Get-ChannelRelease([string]$channel) {
+    @($releases | Where-Object { -not $_.draft -and @($_.feeds) -contains "releases.$channel.json" } |
+            ForEach-Object { Get-TagVersion $_.tag_name } | Where-Object { $_ } | Sort-Object -Descending)
 }
 
 function Remove-Release([long]$id) {
@@ -157,12 +180,15 @@ $duplicate = @($builds | Group-Object Channel | Where-Object Count -GT 1)
 if ($duplicate) { throw "the $($duplicate[0].Name) channel is given twice" }
 # x64 first: its upload creates the draft the others join, and it is the one existing copies read.
 $builds = @($AppChannels.Values | ForEach-Object { $c = $_.Channel; $builds | Where-Object Channel -CEQ $c })
+$both = @($omitted | Where-Object { $_.Channel -cin $builds.Channel })
+if ($both) { throw "$($both[0].Channel) is both given and left out (-Omit)" }
 if (-not $DryRun) {
     # A release without one architecture would leave that architecture's copies a version behind,
-    # and its next delta without a base.
-    $absent = @($AppChannels.Values | Where-Object { $_.Channel -cnotin $builds.Channel } | ForEach-Object { "$($_.Channel) ($($_.Runtime))" })
+    # and its next delta without a base, unless it is left out on purpose (-Omit).
+    $absent = @($AppChannels.Values | Where-Object { $_.Channel -cnotin $builds.Channel -and $_.Channel -cnotin @($omitted | ForEach-Object Channel) } | ForEach-Object { "$($_.Channel) ($($_.Runtime))" })
     if ($absent) { throw "a release carries every architecture; no folder for $($absent -join ', ')" }
 }
+foreach ($o in $omitted) { Write-Plan -Warn "$tag goes out without $($o.Channel): $OmitReason; its copies stay on the last release that has it" }
 foreach ($b in $builds) {
     # A channel's feed is all its installed copies read, so a package for another machine in it
     # would be installed over every one of them.
@@ -204,7 +230,7 @@ if ($published) {
     Write-Plan "$tag is already published; nothing to upload"
     # A previous attempt may have published the app but failed to upload the site's manifest.
     # This signal is not 'published': a retry must not attest rebuilt packages as the old ones.
-    if (-not $DryRun -and $env:GITHUB_OUTPUT -and @($releases | Where-Object { -not $_.draft -and $_.prerelease -and $_.tag_name -ceq $tag }).Count -eq 1) {
+    if (-not $DryRun -and $env:GITHUB_OUTPUT -and -not $omitted -and @($releases | Where-Object { -not $_.draft -and $_.prerelease -and $_.tag_name -ceq $tag }).Count -eq 1) {
         Add-Content -Path $env:GITHUB_OUTPUT -Value "manifest-tag=$tag"
     }
 } elseif ($newer) {
@@ -297,11 +323,11 @@ function Test-Delta($b, [string]$basePath) {
 function Update-Delta($b) {
     # The app job built its delta from whatever release was latest when it packed. Another merge
     # may have published since (this runs under the publish lock, so that one is now final), and a
-    # delta from an older base would fail on every copy that took it. Check it against the latest
-    # release's package of the same channel, rebuild it from that one if it is wrong or missing,
-    # and report why when neither works.
+    # delta from an older base would fail on every copy that took it. Check it against the package of
+    # the latest release that carries the same channel (one left out by -Omit doesn't), rebuild it
+    # from that one if it is wrong or missing, and report why when neither works.
     Reset-Work
-    $latest = $released | Select-Object -First 1
+    $latest = Get-ChannelRelease $b.Channel | Select-Object -First 1
     if (-not $latest) { return 'there is no earlier release' }
     $baseName = Get-AppAssetName $b.Channel 'Full' $latest
     $basePath = Join-Path $b.Dir $baseName
@@ -434,6 +460,7 @@ if ($publishing) {
         $notes = @(
             "Pre-release of the $AppProductName Windows app and host, built from main at $Commit$(if ($behind) { ", $behind commits behind main's head $MainHead" })$run."
             $(if ($spacingNote) { ''; $spacingNote })
+            $(foreach ($o in $omitted) { ''; "No $(if ($o.Machine -eq 'arm64') { 'Arm64' } else { $o.Machine }) ($($o.Channel)) package in this release: $OmitReason. Its copies stay on the release they have, and take the next one that carries it." })
             ''
             $changeNotes
             ''
@@ -454,7 +481,9 @@ if ($publishing) {
         # For CI's attest job: these assets are this run's, so its SBOMs describe them. A run that
         # uploads nothing (a re-run, or an older version) leaves it unset and attests nothing.
         if ($env:GITHUB_OUTPUT) {
-            Add-Content -Path $env:GITHUB_OUTPUT -Value @('published=true', "manifest-tag=$tag")
+            # The Beta download page shows the newest release with every installer, so one left out
+            # keeps the page on the last whole release; manifest-tag would only fail on it.
+            Add-Content -Path $env:GITHUB_OUTPUT -Value @('published=true'; if (-not $omitted) { "manifest-tag=$tag" })
         }
     }
     Write-Plan "$(if ($DryRun) { 'would publish' } else { 'published' }) $tag as a pre-release ($($builds.Channel -join ', '))"
@@ -473,10 +502,14 @@ catch {
 }
 $pre = @($current | Where-Object { $_.prerelease -and -not $_.draft } | ForEach-Object {
         $v = Get-TagVersion $_.tag_name
-        if ($v) { [pscustomobject]@{ Id = $_.id; Tag = $_.tag_name; Version = $v } }
+        if ($v) { [pscustomobject]@{ Id = $_.id; Tag = $_.tag_name; Version = $v; Feeds = @($_.feeds) } }
     })
-if ($DryRun -and $publishing) { $pre += [pscustomobject]@{ Id = $null; Tag = $tag; Version = $semver } }
-$old = @($pre | Sort-Object Version -Descending | Select-Object -Skip $Keep)
+if ($DryRun -and $publishing) { $pre += [pscustomobject]@{ Id = $null; Tag = $tag; Version = $semver; Feeds = @($builds | ForEach-Object { "releases.$($_.Channel).json" }) } }
+$pre = @($pre | Sort-Object Version -Descending)
+# Each channel's newest release stays, however many releases left it out since (-Omit): its copies'
+# next delta is from it, and Setup for that architecture is in it.
+$lastOf = @(foreach ($c in $AppChannels.Values) { $pre | Where-Object { $_.Feeds -contains "releases.$($c.Channel).json" } | Select-Object -First 1 -ExpandProperty Tag })
+$old = @($pre | Select-Object -Skip $Keep | Where-Object { $_.Tag -cnotin $lastOf })
 $failed = 0
 foreach ($o in $old) {
     Write-Plan "deleting the pre-release $($o.Tag) and its assets (the tag stays)"
@@ -487,6 +520,6 @@ foreach ($o in $old) {
         Write-Plan -Warn "the pre-release $($o.Tag) was not deleted ($($_.Exception.Message)); the next publish deletes it"
     }
 }
-Write-Plan "$([Math]::Min($pre.Count, $Keep)) pre-release(s) kept, $($old.Count - $failed) deleted$(if ($failed) { ", $failed left for the next publish" })"
+Write-Plan "$($pre.Count - $old.Count) pre-release(s) kept, $($old.Count - $failed) deleted$(if ($failed) { ", $failed left for the next publish" })"
 # A pruning failure above is a warning; see the comment at the listing.
 $global:LASTEXITCODE = 0

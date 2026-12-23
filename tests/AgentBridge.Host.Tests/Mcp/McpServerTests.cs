@@ -114,10 +114,10 @@ public sealed class McpServerTests
         var unattributed = await RunAsync(With(new Conn(null, "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
         Assert.Equal(["list_agent_sessions", "read_agent_session"], Names(unattributed[0]));
         var agent = await RunAsync(With(new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "read_machine_load", "list_fleet_roles", "end_agent_session", "resume_agent_session", "wait_for_launch"], Names(agent[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "read_send_receipt", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "read_machine_load", "list_fleet_roles", "end_agent_session", "resume_agent_session", "wait_for_launch"], Names(agent[0]));
         // agent.send needs no capability, only the accepted principal: a real agent's hello offers sessions.read and usage alone.
         var readOnly = await RunAsync(With(new Conn("agent:m/s", "sessions.read")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "read_machine_load", "list_fleet_roles"], Names(readOnly[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "read_send_receipt", "read_machine_load", "list_fleet_roles"], Names(readOnly[0]));
     }
 
     // #6401 (F05): agents message through one path, send_to_agent_session (agent.send). The legacy reply tool typed straight into a
@@ -689,7 +689,7 @@ public sealed class McpServerTests
             return Names(JsonNode.Parse((await receive.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!);
         }
         Assert.Empty(await Listed());
-        await using (Serve()) { Assert.Equal(["send_to_agent_session", "read_machine_load", "list_fleet_roles"], await Listed()); }
+        await using (Serve()) { Assert.Equal(["send_to_agent_session", "read_send_receipt", "read_machine_load", "list_fleet_roles"], await Listed()); }
         await using (Serve())
         {
             for (var i = 0; i < 100 && tokens.Count < 2; i++) { await Task.Delay(50); await Listed(); }
@@ -711,5 +711,77 @@ public sealed class McpServerTests
                         Call(11, "send_to_agent_session", """{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":"x"}"""));
                     string[] allowed = ["sessions.list", "session.get", "session.launch", "launch.options", "usage.get", "fleet.end", "agent.send"];
         Assert.All(conn.Ops, op => Assert.Contains(op, allowed));
+    }
+
+    // #6861 S2: read_send_receipt asks agent.receipt on the already-authenticated connection, with the request alone, and answers
+    // what CLI send status prints, with its exit code. Nothing it answers is a resend, and an own-send miss is unknown, never refused.
+    const string Sent = "0f8fad5b-d9cb-469f-a165-70867728950e";
+
+    [Theory]
+    [InlineData("delivered", null, "delivered", null, 0)]
+    [InlineData("queued", "Mailbox: queued.", "queued", "Mailbox: queued.", 6)]
+    [InlineData("refused", "noSuchSession", "refused", "noSuchSession", 1)]
+    [InlineData("unconfirmed", null, "unknown", "unconfirmed", 2)]
+    [InlineData("unknown", "lookup:timeout", "unknown", "lookup:timeout", 2)]
+    public async Task Read_send_receipt_asks_agent_receipt_alone_and_answers_as_cli_send_status(string outcome, string? code, string shown, string? shownCode, int exit)
+    {
+        var receipt = new JsonObject { ["outcome"] = outcome, ["code"] = code, ["request"] = Sent };
+        var conn = new Conn("agent:m/s", "sessions.read") { Answer = _ => receipt.DeepClone() };
+        var replies = await RunAsync(With(conn), Call(2, "read_send_receipt", $$"""{"request":"{{Sent}}"}"""));
+        var result = replies[0]["result"]!;
+        Assert.NotEqual(true, (bool?)result["isError"]);
+        Assert.Equal(["agent.receipt"], conn.Ops);
+        Assert.Equal(new JsonObject { ["request"] = Sent }.ToJsonString(), conn.Data[0]!.ToJsonString());
+        var answer = result["structuredContent"]!;
+        Assert.Equal((shown, shownCode, Sent, exit), ((string?)answer["outcome"], (string?)answer["code"], (string?)answer["request"], (int?)answer["exit_code"]));
+
+        var output = new StringWriter();
+        var cli = await SendStatusCommands.RunAsync(["send", "status", "--request", Sent], "", output, TextWriter.Null, "token",
+            (op, _) => Task.FromResult(op == "agent.receipt" ? JsonSerializer.SerializeToElement(receipt) : JsonSerializer.SerializeToElement(new { })));
+        var printed = JsonNode.Parse(output.ToString())!;
+        Assert.Equal((exit, (string?)answer["outcome"], (string?)answer["code"]), (cli, (string?)printed["outcome"], (string?)printed["code"]));
+    }
+
+    [Theory]
+    [InlineData("refused: unknownRequest: no retained send", "unknown", "unknownRequest", 2)]
+    [InlineData("refused: auditUnwritable: audit failed", "error", "auditUnwritable", 3)]
+    [InlineData("agent.receipt isn't available on this host", "error", "unavailable", 3)]
+    public async Task Read_send_receipt_reports_a_host_refusal_as_cli_send_status_does(string message, string shown, string code, int exit)
+    {
+        var conn = new Conn("agent:m/s", "sessions.read") { Answer = _ => throw new McpToolException(message, McpFailure.Refused) };
+        var answer = (await RunAsync(With(conn), Call(2, "read_send_receipt", $$"""{"request":"{{Sent}}"}""")))[0]["result"]!["structuredContent"]!;
+        Assert.Equal((shown, code, exit), ((string?)answer["outcome"], (string?)answer["code"], (int?)answer["exit_code"]));
+    }
+
+    // A timeout or closed pipe reaches MCP as McpHost.Guard's Unavailable failure and the CLI as the raw transport exception;
+    // both doors answer the same machine-readable hostUnavailable.
+    [Theory]
+    [InlineData("timeout")]
+    [InlineData("closed")]
+    public async Task Read_send_receipt_reports_a_transport_failure_as_cli_send_status_does(string how)
+    {
+        var conn = new Conn("agent:m/s", "sessions.read") { Answer = _ => throw new McpToolException(how, McpFailure.Unavailable) };
+        var answer = (await RunAsync(With(conn), Call(2, "read_send_receipt", $$"""{"request":"{{Sent}}"}""")))[0]["result"]!["structuredContent"]!;
+
+        var output = new StringWriter();
+        var cli = await SendStatusCommands.RunAsync(["send", "status", "--request", Sent], "", output, TextWriter.Null, "token", (op, _) =>
+            op != "agent.receipt" ? Task.FromResult(JsonSerializer.SerializeToElement(new { }))
+            : how == "timeout" ? throw new TimeoutException() : throw new IOException("pipe closed"));
+        var printed = JsonNode.Parse(output.ToString())!;
+        Assert.Equal((3, "error", "hostUnavailable"), (cli, (string?)printed["outcome"], (string?)printed["code"]));
+        Assert.Equal((cli, (string?)printed["outcome"], (string?)printed["code"]), ((int?)answer["exit_code"], (string?)answer["outcome"], (string?)answer["code"]));
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("""{"request":"0F8FAD5B-D9CB-469F-A165-70867728950E"}""")]
+    [InlineData("""{"request":"not-a-uuid"}""")]
+    [InlineData("""{"request":"0f8fad5b-d9cb-469f-a165-70867728950e","session_id":"s"}""")]
+    public async Task Read_send_receipt_refuses_a_bad_request_before_asking_the_host(string args)
+    {
+        var conn = new Conn("agent:m/s", "sessions.read");
+        var replies = await RunAsync(With(conn), Call(2, "read_send_receipt", args));
+        Assert.True((bool?)replies[0]["result"]!["isError"]);
+        Assert.Empty(conn.Ops);
     }
 }

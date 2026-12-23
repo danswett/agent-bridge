@@ -29,6 +29,9 @@ public sealed class LiteDeliver(
 
     // Audit item 5: the receipt says when this host has stopped lane delivery; typed outcomes and codes are unchanged.
     string? ILiteAttention.Attention => Composition?.DeliveryStopped is { } stop ? LaneDeliveryStop.Text(stop.Reason, stop.Since) : null;
+    // #8536: the doorbell-off code for the session a send is routed to, read as it is routed (#8562 review); null when it rings or is unknown.
+    internal Func<string, string?>? DoorbellFor { get; init; }
+    string? DoorbellOff(string session) { try { return DoorbellFor is { } bell ? bell(session) : Composition?.DoorbellOff(session); } catch (Exception e) when (e is not OutOfMemoryException) { return null; } }
 
     readonly TimeProvider time = clock ?? TimeProvider.System;
     static readonly TimeSpan SettleMargin = TimeSpan.FromMilliseconds(100);
@@ -183,7 +186,7 @@ public sealed class LiteDeliver(
             // Audit item 6: a host-wide stop outranks the lane's own reason. Read after Query: its stop lock never nests in the lane's.
             if (status.Overdue && Composition?.DeliveryStopped is { } stop) { status = status with { Deferral = new("lane-stopped", stop.Since) }; }
             // Told answers only Offer outcomes except a refused query: any state but refused or dropped took this body against the journal.
-            var told = FromLane(status) with { LaneBody = status.State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped) };
+            var told = FromLane(status) with { LaneBody = status.State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped), Doorbell = DoorbellOff(id) };
             return status.State is DeliveryOfferState.Dropped or DeliveryOfferState.Unconfirmed && Notices?.Describe(request) is { } notice
                 ? told with { Code = notice } : told;
         }
@@ -316,6 +319,8 @@ public sealed class LiteDeliver(
         }
         // The slot is taken before the rate token is spent, so a held or full refusal never burns the window and so never turns into busy (receipt 7110190967 P1-1).
         if (!WithinRate(id)) { store?.Release(body.Request, peer); return Refused(LiteCodes.Busy, LiteRefusalCause.TargetCap); }
+        // The doorbell reason is read as the message is routed to typing, not once the keys have gone (#8562 review).
+        var doorbell = DoorbellOff(id);
         // ReplyService runs StillCurrent again after waiting for the shared typing slot and once more
         // just before the injector starts. The host rechecks kill, remote, current grant, process generation and account at both fences.
         var keysWent = false;
@@ -375,7 +380,7 @@ public sealed class LiteDeliver(
                 result.Refusal == ReplyRefusal.Asking ? LiteRefusalCause.Question : null),
         };
         // The wire code stays a refusal, but one the replier does not prove NoKeysSent may have typed, so its receipt must never say refused (#3891).
-        return delivery is { Typed: false, Outcome: null } && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent ? delivery with { MayHaveTyped = true } : delivery;
+        return (delivery is { Typed: false, Outcome: null } && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent ? delivery with { MayHaveTyped = true } : delivery) with { Doorbell = doorbell };
 
         LiteDelivery Refused(string code, LiteRefusalCause? cause = null)
         {
@@ -528,19 +533,35 @@ public sealed class LiteDeliver(
         Durable = status.State == DeliveryOfferState.Queued,
     };
 
-    // Any gate allowing is enough; one that throws allows nothing.
+    // Any gate allowing is enough; one that throws allows nothing. #9135: a refusal a later gate overrides (restrictions off) is logged once
+    // per target, gate and reason, not on every send (one VM logged 232); refused by every gate, each refusal is logged.
+    readonly HashSet<string> overridden = [];
     async Task<bool> AllowedAsync(VerifiedEnvelope envelope, string target)
     {
+        List<(string Line, string Once)>? refused = null;
         foreach (var gate in gates)
         {
+            var line = $"lite deliver: to {Clean(target)} request {Clean(envelope.Body.Request)} gate {gate.GetType().Name}: ";
             try
             {
                 var decision = await gate.CheckAsync(envelope, target);
-                log($"lite deliver: to {Clean(target)} request {Clean(envelope.Body.Request)} gate {gate.GetType().Name}: {(decision.Allowed ? "allowed" : "refused")}{(decision.Reason is { } reason ? ": " + Clean(reason) : "")}");
-                if (decision.Allowed) { return true; }
+                var reason = decision.Reason is { } r ? ": " + Clean(r) : "";
+                if (decision.Allowed)
+                {
+                    foreach (var (refusal, once) in refused ?? [])
+                    {
+                        bool first;
+                        lock (overridden) { if (overridden.Count >= 4096) { overridden.Clear(); } first = overridden.Add(once); }
+                        if (first) { log(refusal + " (overridden; logged once for this session)"); }
+                    }
+                    log(line + "allowed" + reason);
+                    return true;
+                }
+                (refused ??= []).Add((line + "refused" + reason, $"{target}\n{gate.GetType().Name}\n{reason}"));
             }
-            catch (Exception e) when (e is not OperationCanceledException) { log($"lite deliver: to {Clean(target)} request {Clean(envelope.Body.Request)} gate {gate.GetType().Name}: failed: {e.GetType().Name}"); }
+            catch (Exception e) when (e is not OperationCanceledException) { (refused ??= []).Add((line + "failed: " + e.GetType().Name, $"{target}\n{gate.GetType().Name}\n{e.GetType().Name}")); }
         }
+        foreach (var (line, _) in refused ?? []) { log(line); }
         return false;
     }
 
