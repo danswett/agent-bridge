@@ -183,7 +183,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 if (byRecord && settings.Agents.Restrictions && caller.Credential is { } c && (c.Depth != 0 || c.LaunchId == AgentCredentials.AdoptedLaunch)) { return Policy("restrictions-caller"); }
                 return settings.ReadOnly || sessions.ReadOnly?.Invoke() is not null || !settings.Agents.Enabled || !settings.Launch.Enabled ? "kill-switch" : null;
             }
-            var (rows, complete) = GateAuditProjection.Load(folder);
+            var (rows, complete) = GateAuditProjection.Load(folder, lockTiming: audit.LockTiming);
             if (!complete) { return Refused("audit-unavailable"); }
             // The request id is bound by its durable intent row, so a restart (an empty in-memory memory) never
             // dispatches it again, and a retry after the stop ended returns what was recorded instead of

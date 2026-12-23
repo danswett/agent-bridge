@@ -1202,7 +1202,8 @@ public sealed partial class FleetStopTests : IDisposable
         StopService? stopper = null, Func<string, bool>? oneShot = null, Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null, List<string>? logs = null) => new(Folder, key, () => "123", Device, credentials,
         new(source, new(Device, "fixture", "windows", "1"), stops: stopper ?? stops, launcher: launcher ?? new Worker(fleetWorker)), source, stopper ?? stops,
         inspect: pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
-        stopAudit: auditFailure ? new(Folder, maxBytes: 0) : null, log: logs is null ? null : logs.Add)
+        // #9506: concurrent batch rows contend for the audit lock; a deadline that never expires keeps a slow runner from refusing audit-unavailable.
+        stopAudit: auditFailure ? new(Folder, maxBytes: 0) : new(Folder) { LockTiming = new AuditLockTiming(() => 0, () => Thread.Sleep(20)) }, log: logs is null ? null : logs.Add)
         { IsRemote = remote is null ? null : target => target is not null && target != Device, RemoteEnd = remote };
     Task<FleetStopReceipt> EndByRecord(FleetStopCommands handler, string? session = null, string? target = null, bool force = false) => handler.HandleAsync(caller,
         JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, session ?? id, target, Force: force ? true : null), ProtocolJson.Options));
