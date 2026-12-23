@@ -14,8 +14,8 @@ public sealed partial class LaunchViewModel
     // Names this page's launches took, until the roster lists them.
     readonly HashSet<string> sentFleetNames = new(StringComparer.Ordinal);
 
-    // Said under the box while its name can't be launched.
-    public string FleetNameError => ShowFleetName && fleetName.Trim() is { Length: > 0 } n && FleetNameProblem(n) is { } p ? Sentence(p) : "";
+    // Said under the box while its name can't be launched. The name is checked as typed: a space at either end is refused, not trimmed.
+    public string FleetNameError => ShowFleetName && !string.IsNullOrWhiteSpace(fleetName) && FleetNameProblem(fleetName) is { } p ? Sentence(p) : "";
 
     IReadOnlySet<string> TakenFleetNames()
     {
@@ -25,7 +25,8 @@ public sealed partial class LaunchViewModel
     }
 
     string? FleetNameProblem(string name) =>
-        !ValidFleetName(name) ? "a fleet name is 1 to 64 letters, digits, spaces or _.+()- characters"
+        name.StartsWith(' ') || name.EndsWith(' ') ? "a fleet name has no space at either end"
+        : !ValidFleetName(name) ? "a fleet name is 1 to 64 letters, digits, spaces or _.+()- characters"
         : TakenFleetNames().Contains(name) ? $"a live session is already named {name}; pick another fleet name" : null;
 
     void SuggestFleetName()
@@ -60,7 +61,7 @@ public sealed partial class LaunchViewModel
     {
         if (held is null) { return; }
         sentFleetNames.Add(held);
-        if (fleetName.Trim() == held)
+        if (fleetName == held)
         {
             suggesting = true;
             try { FleetName = ""; }

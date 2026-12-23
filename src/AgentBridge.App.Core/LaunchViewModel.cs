@@ -766,7 +766,7 @@ public sealed partial class LaunchViewModel : Observable
             Context = ShowContext ? context?.Value : null,
             Prompt = string.IsNullOrWhiteSpace(prompt) ? null : prompt,
             CoordinatorRole = ShowCoordinatorRole && !string.IsNullOrWhiteSpace(coordinatorRole) ? coordinatorRole.Trim() : null,
-            FleetName = ShowFleetName && !string.IsNullOrWhiteSpace(fleetName) ? fleetName.Trim() : null,
+            FleetName = ShowFleetName && !string.IsNullOrWhiteSpace(fleetName) ? fleetName : null,
             AgentScope = ShowMayStartAgents && mayStartAgents ? AgentProtocol.ScopeReadReplyLaunch : null,
             Headless = ShowHeadless && headless ? true : null,
         };
