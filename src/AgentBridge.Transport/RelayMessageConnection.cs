@@ -55,6 +55,9 @@ internal sealed class RelayMessageConnection(string account, string device,
 
     public RelayMessageClose Closed { get { lock (gate) { return closed; } } }
 
+    // The relay account this connection signs in as.
+    public string Account => account;
+
     // Raised on the socket's receive loop for a delivery addressed to this device.
     public event Action<RelayMessageDelivery>? Delivered;
 

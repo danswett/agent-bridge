@@ -48,6 +48,7 @@ public sealed class RelayMessageCompositionTests : IDisposable
         public readonly List<JsonElement> Sent = [];
         public bool Disposed;
         public Func<Guid, string, object>? PutAnswer;
+        public Action<string?>? Sending;
         public string AccountId => Account;
         public string DeviceId => device;
         public Task Completion { get; } = new TaskCompletionSource().Task;
@@ -55,8 +56,9 @@ public sealed class RelayMessageCompositionTests : IDisposable
         public Task SendMessageControlAsync(object control, CancellationToken ct)
         {
             var frame = JsonSerializer.SerializeToElement(control);
-            lock (Sent) { Sent.Add(frame); }
             var type = frame.GetProperty("t").GetString();
+            Sending?.Invoke(type);
+            lock (Sent) { Sent.Add(frame); }
             object answer = type == "message-subscribe" ? new { t = "message-result", state = "subscribed" }
                 : PutAnswer?.Invoke(frame.GetProperty("request").GetGuid(), frame.GetProperty("host").GetString()!)
                 ?? new { t = "message-result", request = frame.GetProperty("request").GetGuid(), host = frame.GetProperty("host").GetString(), state = "queued" };
@@ -344,7 +346,6 @@ public sealed class RelayMessageCompositionTests : IDisposable
         await composed.AttachAsync(socket, CancellationToken.None);
         var request = Guid.NewGuid();
         socket.Raise(Frame(request));
-        // Tracked once the relay's answer to the ack is in, which is after the ack is sent.
         var owed = Path.Combine(folder, "relay-message-outcomes");
         await Until(() => Directory.Exists(owed) && Directory.EnumerateFiles(owed, "*.json").Any());
         Assert.Equal(0, await composed.ReportOutcomesAsync(CancellationToken.None));
@@ -354,6 +355,43 @@ public sealed class RelayMessageCompositionTests : IDisposable
         Assert.Equal((request, Self, TargetSession, "delivered"), (report.GetProperty("request").GetGuid(), report.GetProperty("host").GetString(),
             report.GetProperty("session").GetString(), report.GetProperty("outcome").GetString()));
         Assert.Equal(0, await composed.ReportOutcomesAsync(CancellationToken.None));
+    }
+
+    // S9b: the outcome is tracked before the ack is sent, so the relay never holds an ack this host does not owe a report for.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task The_outcome_is_tracked_before_the_ack_is_sent()
+    {
+        Directory.CreateDirectory(folder);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true },
+            Parts() with { Status = (_, _, _) => null, Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow) })!;
+        var socket = new Socket(Self);
+        var owed = Path.Combine(folder, "relay-message-outcomes");
+        int? trackedAtAck = null;
+        socket.Sending = type => { if (type == "message-ack") { trackedAtAck = Directory.Exists(owed) ? Directory.EnumerateFiles(owed, "*.json").Count() : 0; } };
+        await composed.AttachAsync(socket, CancellationToken.None);
+        socket.Raise(Frame(Guid.NewGuid()));
+        await Until(() => socket.Types().Contains("message-ack"));
+        Assert.Equal(1, trackedAtAck);
+    }
+
+    // S9b: a pass that fails on the filesystem is logged and the next tick runs another; it never ends the reporting loop.
+    [WindowsFact("The relay sender outbox requires Windows DPAPI.")]
+    public async Task A_failed_reporting_pass_does_not_stop_the_next()
+    {
+        Directory.CreateDirectory(folder);
+        var calls = 0;
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        await using var composed = RelayMessageComposition.Create(HostSettings.Default with { RelayMessages = true },
+            Parts() with { Status = (_, _, _) => Interlocked.Increment(ref calls) == 1 ? throw new IOException("journal busy") : new(DeliveryOfferState.Delivered), Time = clock })!;
+        var socket = new Socket(Self);
+        await composed.AttachAsync(socket, CancellationToken.None);
+        socket.Raise(Frame(Guid.NewGuid()));
+        var owed = Path.Combine(folder, "relay-message-outcomes");
+        await Until(() => Directory.Exists(owed) && Directory.EnumerateFiles(owed, "*.json").Any());
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await Until(() => Volatile.Read(ref calls) >= 1);
+        for (var i = 0; i < 200 && !socket.Types().Contains("message-outcome"); i++) { clock.Advance(TimeSpan.FromSeconds(5)); await Task.Delay(25); }
+        Assert.Contains("message-outcome", socket.Types());
     }
 
     // One host's signed-in relay socket joined in process to the relay's real message handlers: what the host's connection sends goes to

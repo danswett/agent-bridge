@@ -11,16 +11,17 @@ namespace AgentBridge.Host;
 internal sealed class RelayMessageOutcomeOutbox(string folder, Action<string> log)
 {
     internal delegate Task<(string? State, string? Error)> Report(Guid request, string session, string outcome, string? reason, CancellationToken ct);
-    sealed record Tracked(Guid Request, string Session, string Principal, string? Committed);
+    // Account is the relay account whose connection acknowledged the request; only that account's connection reports it.
+    sealed record Tracked(Guid Request, string Session, string Principal, string Account, string? Committed);
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     readonly string root = PrivateFolder.Ensure(Path.Combine(folder, "relay-message-outcomes"),
         "the relay outcome outbox", "no relay message session outcome is reported");
     readonly SemaphoreSlim pass = new(1, 1);
 
-    // Called once the relay has committed the host's acknowledgement; an existing record (a reoffer's) is kept as it is.
-    internal void Track(Guid request, string session, string principal)
+    // Called before the host acknowledges, so no acknowledged request is ever untracked; an existing record (a reoffer's) is kept.
+    internal void Track(Guid request, string session, string principal, string account)
     {
-        if (!File.Exists(FileOf(request))) { Save(new(request, session, principal, null)); }
+        if (!File.Exists(FileOf(request))) { Save(new(request, session, principal, account, null)); }
     }
 
     // The journal refuses a drop or refusal after any handoff, so only those prove that nothing could have been sent. Typing it
@@ -37,8 +38,9 @@ internal sealed class RelayMessageOutcomeOutbox(string folder, Action<string> lo
         _ => null,
     };
 
-    // One pass over every owed report; returns how many were sent. Errors leave the record for the next pass.
-    internal async Task<int> TickAsync(Func<Guid, string, DeliverySender, DeliveryOfferStatus?> status, Report report, CancellationToken ct)
+    // One pass over every owed report the bound account owes; returns how many were sent. Errors leave the record for the next
+    // pass, and another account's records wait for that account, so no other account's connection can report or forget them.
+    internal async Task<int> TickAsync(string account, Func<Guid, string, DeliverySender, DeliveryOfferStatus?> status, Report report, CancellationToken ct)
     {
         await pass.WaitAsync(ct);
         try
@@ -46,7 +48,7 @@ internal sealed class RelayMessageOutcomeOutbox(string folder, Action<string> lo
             var sent = 0;
             foreach (var path in Directory.EnumerateFiles(root, "*.json"))
             {
-                if (Read(path) is not { } owed || Map(status(owed.Request, owed.Session, new DeliverySender(owed.Principal))) is not { } next) { continue; }
+                if (Read(path) is not { } owed || owed.Account != account || Map(status(owed.Request, owed.Session, new DeliverySender(owed.Principal))) is not { } next) { continue; }
                 if (next.Outcome == "uncertain" && owed.Committed == "uncertain") { continue; }
                 // The relay refuses a failure after uncertainty, and nothing later can be learned: stop.
                 if (next.Outcome == "failed" && owed.Committed == "uncertain") { Forget(owed, "a failure after uncertainty"); continue; }
@@ -72,7 +74,7 @@ internal sealed class RelayMessageOutcomeOutbox(string folder, Action<string> lo
         try
         {
             var owed = JsonSerializer.Deserialize<Tracked>(File.ReadAllBytes(path), Json);
-            if (owed is { Session.Length: > 0, Principal.Length: > 0 } && owed.Request != Guid.Empty && path == FileOf(owed.Request)) { return owed; }
+            if (owed is { Session.Length: > 0, Principal.Length: > 0, Account.Length: > 0 } && owed.Request != Guid.Empty && path == FileOf(owed.Request)) { return owed; }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
         log($"relay message outcome record {Path.GetFileName(path)} is unreadable; skipped");

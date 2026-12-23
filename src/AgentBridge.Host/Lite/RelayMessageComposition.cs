@@ -41,7 +41,7 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
     readonly string self;
     readonly RelayMessageOutbox outbox;
     readonly ConcurrentDictionary<Guid, RelayMessageDelivery> pending = new();
-    readonly ConcurrentDictionary<Guid, (string Session, string Principal)> sessions = new();
+    readonly ConcurrentDictionary<Guid, (string Session, string Principal, string Account)> sessions = new();
     readonly RelayMessageOutcomeOutbox? outcomes;
     readonly CancellationTokenSource stopping;
     readonly Task reporting = Task.CompletedTask;
@@ -72,10 +72,12 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
     }
 
     // S9b: a pass reports what the lane has settled for each acknowledged request; it only reads the journal, never re-types.
-    internal Task<int> ReportOutcomesAsync(CancellationToken ct) => outcomes is null ? Task.FromResult(0) : outcomes.TickAsync(parts.Status!,
-        async (request, session, outcome, reason, token) =>
+    // A pass uses one bound connection throughout and reports only the records of that connection's account.
+    internal Task<int> ReportOutcomesAsync(CancellationToken ct) => outcomes is null || Volatile.Read(ref connection) is not { } bound
+        ? Task.FromResult(0)
+        : outcomes.TickAsync(bound.Account, parts.Status!, async (request, session, outcome, reason, token) =>
         {
-            var result = await Bound().OutcomeAsync(request, session, outcome, reason, token);
+            var result = await bound.OutcomeAsync(request, session, outcome, reason, token);
             return (result.State, result.Error);
         }, ct);
 
@@ -84,10 +86,14 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         try
         {
             using var timer = new PeriodicTimer(every, parts.Time);
-            while (await timer.WaitForNextTickAsync(stopping.Token)) { await ReportOutcomesAsync(stopping.Token); }
+            while (await timer.WaitForNextTickAsync(stopping.Token))
+            {
+                // A filesystem error fails only this pass; the next tick tries again.
+                try { await ReportOutcomesAsync(stopping.Token); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { parts.Log($"relay messages: outcome pass failed ({e.GetType().Name})"); }
+            }
         }
         catch (OperationCanceledException) { }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { parts.Log($"relay messages: outcome reporting stopped ({e.GetType().Name})"); }
     }
 
     // Read once at start, like the other start-time settings: off composes nothing.
@@ -161,7 +167,7 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         var sender = new DeliverySender(d.Principal);
         var durable = parts.ProcessOf(d.Session) is { } process
             ? new DeliveryQueueItem(d.Request, d.Session, d.Session, sender, body, account, process, parts.Time.GetUtcNow()) : null;
-        sessions[d.Request] = (d.Session, d.Principal);
+        sessions[d.Request] = (d.Session, d.Principal, account);
         // Drain re-checks that the sender host is still pinned with the key this envelope verified against (revocation fails closed).
         return new(d.Request, d.Session, sender, body, () => parts.Mode.On && parts.Account() == account
             && RelayMessageEvidence.SenderPinned(parts.Peers, d.Principal, signer), Durable: durable);
@@ -211,12 +217,11 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         public async Task AckAsync(Guid request, CancellationToken cancellation)
         {
             if (!owner.sessions.TryRemove(request, out var route)) { throw new InvalidOperationException("no session for that request"); }
+            // S9b: the session outcome is owed from the moment the relay may hold the ack, so it is tracked first. A failure to
+            // track throws before any ack is sent (the relay offers the request again); a refused ack's record ends on not-found.
+            owner.outcomes?.Track(request, route.Session, route.Principal, route.Account);
             var result = await owner.Bound().AckAsync(request, route.Session, cancellation);
             if (result.Error is { } error) { throw new InvalidOperationException($"ack refused: {error}"); }
-            // The relay holds the ack: this host now owes it the session outcome (S9b). A failure to note that loses only the report.
-            try { owner.outcomes?.Track(request, route.Session, route.Principal); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            { owner.parts.Log($"relay message {request:D}: outcome not tracked ({e.GetType().Name})"); }
         }
     }
 

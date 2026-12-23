@@ -14,7 +14,7 @@ public sealed class RelayMessageOutcomeOutboxTests : IDisposable
 
     RelayMessageOutcomeOutbox Outbox() { Directory.CreateDirectory(folder); return new(folder, _ => { }); }
 
-    Task<int> Tick(RelayMessageOutcomeOutbox outbox) => outbox.TickAsync((_, _, _) => status, (request, session, outcome, reason, _) =>
+    Task<int> Tick(RelayMessageOutcomeOutbox outbox, string account = "acct") => outbox.TickAsync(account, (_, _, _) => status, (request, session, outcome, reason, _) =>
     {
         reports.Add((request, session, outcome, reason));
         return Task.FromResult(answer(outcome));
@@ -46,7 +46,7 @@ public sealed class RelayMessageOutcomeOutboxTests : IDisposable
     public async Task Queued_reports_nothing_uncertain_is_kept_and_delivered_is_reported_once()
     {
         var outbox = Outbox(); var request = Guid.NewGuid();
-        outbox.Track(request, "s", "agent:h/s");
+        outbox.Track(request, "s", "agent:h/s", "acct");
         Assert.Equal(0, await Tick(outbox));
         status = new(DeliveryOfferState.Unconfirmed);
         Assert.Equal(1, await Tick(outbox));
@@ -63,7 +63,7 @@ public sealed class RelayMessageOutcomeOutboxTests : IDisposable
     public async Task A_lost_report_is_sent_again_after_a_restart()
     {
         var request = Guid.NewGuid();
-        Outbox().Track(request, "s", "agent:h/s");
+        Outbox().Track(request, "s", "agent:h/s", "acct");
         status = new(DeliveryOfferState.Dropped, Code: "targetEnded");
         answer = _ => throw new IOException("socket lost");
         Assert.Equal(0, await Tick(Outbox()));
@@ -84,7 +84,7 @@ public sealed class RelayMessageOutcomeOutboxTests : IDisposable
     public async Task A_final_refusal_stops_reporting(string error)
     {
         var outbox = Outbox();
-        outbox.Track(Guid.NewGuid(), "s", "agent:h/s");
+        outbox.Track(Guid.NewGuid(), "s", "agent:h/s", "acct");
         status = new(DeliveryOfferState.Delivered);
         answer = _ => (null, error);
         await Tick(outbox);
@@ -96,13 +96,28 @@ public sealed class RelayMessageOutcomeOutboxTests : IDisposable
     public async Task No_failure_follows_a_reported_uncertainty()
     {
         var outbox = Outbox();
-        outbox.Track(Guid.NewGuid(), "s", "agent:h/s");
+        outbox.Track(Guid.NewGuid(), "s", "agent:h/s", "acct");
         status = new(DeliveryOfferState.Unconfirmed);
         await Tick(outbox);
         status = new(DeliveryOfferState.Dropped, Code: "targetEnded");
         await Tick(outbox);
         await Tick(outbox);
         Assert.Equal(["uncertain"], reports.Select(r => r.Outcome));
+    }
+
+    // A record is reported only on its own account's connection; another account's pass leaves it for that account.
+    [WindowsFact("The outcome outbox folder is private on Windows.")]
+    public async Task Another_accounts_pass_neither_reports_nor_forgets_a_record()
+    {
+        var outbox = Outbox(); var request = Guid.NewGuid();
+        outbox.Track(request, "s", "agent:h/s", "acct");
+        status = new(DeliveryOfferState.Delivered);
+        answer = _ => (null, "not-found");
+        Assert.Equal(0, await Tick(outbox, "other"));
+        Assert.Single(Directory.GetFiles(Path.Combine(folder, "relay-message-outcomes"), "*.json"));
+        answer = _ => ("delivered-to-session", null);
+        Assert.Equal(1, await Tick(outbox));
+        Assert.Equal([(request, "s", "delivered", (string?)null)], reports);
     }
 
     sealed class WindowsTheoryAttribute : TheoryAttribute
