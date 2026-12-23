@@ -28,6 +28,10 @@ namespace AgentBridge.Inbox.Adapters.Claude;
 public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionId, int capacity = ClaudeStreamJsonAdapter.Capacity) : IInboxAdapter, IQuestionSource
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
+    // What a request may hold and still be shown whole (C6). Past any of these it is not opened and not cut down: request-unopened.
+    public const int MaxQuestions = 16, MaxOptions = 32, MaxTextChars = 4096, MaxRequestInputChars = MaxInputBytes;
+    // Why a can_use_tool request was not opened as a question: the closed list a request-unopened event's kind ends with.
+    public const string NotShownWhole = "not-shown-whole", NoTurn = "no-turn", AtCapacity = "at-capacity", NoToolUseId = "no-tool-use-id", Repeat = "repeat";
     static readonly Capability ByResponse = new(Support.Qualified, "claude:can-use-tool-response");
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
     {
