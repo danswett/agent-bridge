@@ -68,6 +68,11 @@ public sealed class RelayOptions
     public Dictionary<string, ApnsTarget> ApnsTargets { get; set; } = new(StringComparer.Ordinal);
     public int MaxApnsPerMinute { get; set; } = 30;
     public int MaxApnsPerHostPerMinute { get; set; } = 10;
+    // The APNs provider token key (#2442 A5a): team and key ids, and the .p8 key as base64 PKCS#8. A deployment
+    // secret, never kept in the repo. Unset: native pushes answer configuration and nothing is sent.
+    public string? ApnsTeamId { get; set; }
+    public string? ApnsKeyId { get; set; }
+    public string? ApnsSigningKey { get; set; }
 
     // The blob store for files over 256 KiB (design §4.6; Blobs.cs). Off unless configured.
     public BlobOptions Blobs { get; set; } = new();

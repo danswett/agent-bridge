@@ -40,6 +40,7 @@ public static class RelayApp
             return theHub = hub;
         });
         builder.Services.AddSingleton<PushGateway>();
+        builder.Services.AddSingleton<ApnsRelay>();
         // The backend is made once, here, so a misconfigured store fails at start, not at the
         // first upload.
         var blobBackend = BlobService.CreateBackend(options.Blobs);
@@ -101,6 +102,11 @@ public static class RelayApp
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })
             // HttpClientFactory logs every request URL at Information, and a push endpoint is a
             // bearer capability: anyone holding it can send that phone notifications.
+            .RemoveAllLoggers();
+        // APNs (#2442 A5a): HTTP/2, no redirects, no request logging (the device token is in the path). The transport
+        // keeps this one client for its cached provider token, so connections are recycled for DNS changes.
+        builder.Services.AddHttpClient("apns", c => c.Timeout = TimeSpan.FromSeconds(15))
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(10) })
             .RemoveAllLoggers();
         builder.Services.AddHttpClient("release-hints", c =>
         {
