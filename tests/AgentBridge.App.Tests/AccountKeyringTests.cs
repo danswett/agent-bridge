@@ -435,4 +435,22 @@ public sealed class AccountKeyringTests
         Assert.Equal(ManifestOf(records).Commitment, Codec.Base64Url(AccountKey.KeyCommitment(after.Key!.EpochKey,
             new(Account, AccountKeyring.Generation, after.Key.Epoch))));
     }
+
+    // A listed device whose wrap the relay refused to read reports why, not that it is waiting.
+    [Fact]
+    public async Task A_refused_keywrap_read_is_unavailable_with_its_reason()
+    {
+        var records = new Records();
+        var a = Make(records); var b = Make(records);
+        await a.Ring.PullAsync();
+        await b.Ring.PullAsync();
+        await a.Ring.PullAsync();
+        Assert.Contains(b.Id, ManifestOf(records).Holders);
+        records.Intercept = (kind, id) => kind == AccountKeyring.KeywrapKind && id == b.Id ? new("transport", 0, null) : null;
+
+        var pull = await b.Ring.PullAsync();
+        Assert.Equal((AccountKeyringState.Unavailable, "transport"), (pull.State, pull.Reason));
+        records.Intercept = null;
+        Assert.Equal(AccountKeyringState.Ready, (await b.Ring.PullAsync()).State);
+    }
 }
