@@ -460,6 +460,18 @@ public sealed class HostSettingsTests : IDisposable
     }
 
     [Fact]
+    public void An_invalid_retention_value_is_refused_without_changing_the_file()
+    {
+        With("""{"push":{"enabled":false},"launch":{"resumableKeep":200}}""");
+        var path = Path.Combine(folder, HostSettings.FileName);
+        var before = File.ReadAllBytes(path);
+
+        Assert.Equal(1, Run("config", "set", "launch.resumableKeep", "49"));
+        Assert.Contains("Not written", Said);
+        Assert.Equal(before, File.ReadAllBytes(path));
+    }
+
+    [Fact]
     public void The_home_assistant_connector_is_off_by_default_and_a_wrong_section_turns_off_only_it()
     {
         var off = With(null).Settings;
