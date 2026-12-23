@@ -78,6 +78,8 @@ public sealed class MachineUpdateTests : IAsyncLifetime
         var row = await ListedAsync();
         Assert.Equal("0.5.0 is available (running 0.4.0).", TestUi.Read(() => row.StatusText));
         Assert.True(TestUi.Read(() => row.CanInstall));
+        // The accessible name starts with the visible label and names no release (#9480).
+        Assert.Equal($"Update now on {TestUi.Read(() => row.Name)}", TestUi.Read(() => row.UpdateNowName));
         // This machine's own updates are in Settings, not listed here.
         Assert.DoesNotContain(TestUi.Read(() => main.MachineUpdates.ToList()), u => u.Key == Machine.LocalKey);
 
