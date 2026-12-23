@@ -367,9 +367,9 @@ public sealed class MergeRuleSweepTests
         Assert.Equal((5, 0), (Calls(@"/runs\?status="), Calls("POST")));
         listFails = true;
         Assert.Contains("could not list", Assert.Throws<InvalidOperationException>(() => Sweep()).Message);
-        listFails = false; Set("queued", [.. Enumerable.Range(1, 101).Select(i => Run(2000 + i, 2))]);
-        Assert.Contains("truncated", Assert.Throws<InvalidOperationException>(() => Plan(dryRun: false, maxPages: 1)).Message);
-        Assert.Equal(0, Calls("POST"));
+        listFails = false; Set("queued", [.. Enumerable.Range(1, 101).Select(i => Run(2000 + i, 2)), Run(2200, 200, pr: 3)]);
+        var capped = Plan(dryRun: false, maxPages: 1);
+        Assert.Equal((1, 0), (Lines(capped, @"^warning: more than 100 queued Merge rule runs \(102\); swept the first 100$"), Calls("POST")));
         calls.Clear(); Set("queued", [.. Enumerable.Range(1, 150).Select(i => Run(1000 + i, 2)), Run(999, 200, pr: 2), Run(71, 8 * 1440)]);
         var r = Sweep();
         Assert.Equal(("f:999", 2, 0), (Writes(), Calls("status=queued&per_page=100&page="), Calls("/runs/71")));
@@ -377,12 +377,30 @@ public sealed class MergeRuleSweepTests
     }
 
     [Theory]
-    [InlineData("""{"workflow_runs":[]}""")] [InlineData("""{"total_count":0}""")] [InlineData("""{"total_count":5,"workflow_runs":[]}""")]
-    public void An_incomplete_listing_refuses_before_any_post(string body)
+    [InlineData("""{"workflow_runs":[]}""")] [InlineData("""{"total_count":0}""")]
+    public void A_listing_without_its_fields_refuses_before_any_post(string body)
     {
         Set("queued", Run(930, 45), Keeper()); listBody["pending"] = body;
-        Assert.Matches("no workflow_runs or total_count|stopped short", Assert.Throws<InvalidOperationException>(() => Sweep()).Message);
+        Assert.Contains("no workflow_runs or total_count", Assert.Throws<InvalidOperationException>(() => Sweep()).Message);
         Assert.Equal("", Writes());
+    }
+
+    // Run 51066043747: GitHub counted pending runs it never listed. The sweep warns, sweeps what it listed, and keeps the
+    // ghosts it did not see; a partial listing can only make a run look newest, so nothing newer is cancelled for it.
+    [Fact]
+    public void A_listing_short_of_its_total_count_warns_and_sweeps_the_listed_runs()
+    {
+        var ghostFile = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllLines(ghostFile, ["12345"]);
+            Set("queued", Run(930, 45), Keeper()); listBody["pending"] = """{"total_count":5,"workflow_runs":[]}""";
+            var r = Sweep(ghostFile);
+            Assert.Equal("c:930", Writes());
+            Assert.Equal(1, Lines(r, @"^warning: the pending Merge rule listing stopped short of its total_count \(0 of 5\); swept the runs it listed$"));
+            Assert.Equal(["12345"], File.ReadAllLines(ghostFile));
+        }
+        finally { File.Delete(ghostFile); listBody.Remove("pending"); }
     }
 
     [Fact]

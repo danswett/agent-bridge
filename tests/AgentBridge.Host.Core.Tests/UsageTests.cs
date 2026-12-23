@@ -182,6 +182,17 @@ public sealed class UsageTests : IDisposable
         Assert.Equal(UsageSource.None, usage!.Source);
     }
 
+    // #6893: a launch on the CLI's own sign-in is pinned by config.json's lastLoggedInUser, its login and host.
+    [Fact]
+    public void The_CLI_sign_in_is_the_last_login_config_json_names()
+    {
+        Assert.Null(CopilotUsageCollector.LastLoggedIn(f.CopilotHome));
+        CopilotConfig("first", Login);
+        Assert.Equal((Login, "https://github.com"), CopilotUsageCollector.LastLoggedIn(f.CopilotHome));
+        File.WriteAllText(Path.Combine(f.CopilotHome, "config.json"), "{\"loggedInUsers\":[{\"login\":\"first\"}]}");
+        Assert.Null(CopilotUsageCollector.LastLoggedIn(f.CopilotHome));
+    }
+
     [Fact]
     public async Task Gh_printing_more_than_one_line_is_not_taken_as_a_token()
     {

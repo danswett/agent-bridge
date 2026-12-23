@@ -77,20 +77,20 @@ public class ResolveBotThreadsTests
         }
     }
 
-    static object Status(string context, string state, string description, string login = "danswett") =>
-        new { context, state, description, creator = new { login } };
+    static object Status(string context, string state, string description, string login = "danswett", string? type = null) =>
+        new { context, state, description, creator = new { login, type = type ?? (login.EndsWith("[bot]", StringComparison.Ordinal) ? "Bot" : "User") } };
     static object Comment(string? login, string kind = "Bot") =>
         new { author = login is null ? null : new { login, __typename = kind } };
     static object Thread(string id, object[] comments, bool resolved = false, bool more = false) =>
         new { id, path = "file.cs", isResolved = resolved, comments = new { nodes = comments, pageInfo = new { hasNextPage = more } } };
 
     static (int Code, string Text, List<string[]> Calls) Execute(object[] threads, object[]? statuses = null, bool apply = false, bool paginate = false,
-        Func<string[], string?>? answer = null, List<string[]>? requests = null)
+        Func<string[], string?>? answer = null, List<string[]>? requests = null, string rule = Good)
     {
         var folder = Directory.CreateTempSubdirectory().FullName;
         try
         {
-            var rule = Path.Combine(folder, "rule.yml"); File.WriteAllText(rule, Good);
+            var ruleFile = Path.Combine(folder, "rule.yml"); File.WriteAllText(ruleFile, rule);
             using var output = new StringWriter { NewLine = "\n" }; var calls = requests ?? [];
             string Gh(string[] args)
             {
@@ -123,7 +123,7 @@ public class ResolveBotThreadsTests
                     }
                 });
             }
-            var code = ResolveBotThreadsCommand.Run(["--pr", "1", "--rule-file", rule, .. apply ? new[] { "--apply" } : []], output, Gh);
+            var code = ResolveBotThreadsCommand.Run(["--pr", "1", "--rule-file", ruleFile, .. apply ? new[] { "--apply" } : []], output, Gh);
             return (code, output.ToString(), calls);
         }
         finally { Directory.Delete(folder, true); }
@@ -179,6 +179,18 @@ public class ResolveBotThreadsTests
             Status("independent-review-2", "success", "CLAUDE-sonnet")]).Code);
     }
 
+    [Theory]
+    [InlineData("slipgates-reviewers[bot]", "Bot", 0)]
+    [InlineData("slipgates-reviewers[bot]", "User", 1)]
+    [InlineData("slipgates-reviewers", "User", 0)]
+    [InlineData("other[bot]", "Bot", 1)]
+    public void A_reviewer_App_receipt_counts_under_its_listed_poster_name(string app, string type, int code)
+    {
+        var rule = Good.Replace("[danswett]", "[danswett, slipgates-reviewers]", StringComparison.Ordinal);
+        var result = Execute([], [Status("independent-review", "success", "gpt-6.1-sol", app, type),
+            Status("independent-review-2", "success", "claude-sonnet-5.5", app, type)], rule: rule);
+        Assert.Equal(code, result.Code);
+    }
     [Fact]
     public void Apply_paginates_threads_and_never_retries_a_failed_mutation()
     {

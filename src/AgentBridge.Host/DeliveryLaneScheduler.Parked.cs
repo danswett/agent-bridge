@@ -18,6 +18,15 @@ internal sealed partial class DeliveryLaneScheduler
     // #6858: a lingering watch is not pending work; the pump looks for it, keyless and with no console refresh, when its session changes.
     internal bool Lingering(string session) { lock (sync) { return watched.Exists(w => w.Session == session); } }
     internal Task ObserveLingeringAsync(string session) => ObserveAsync(session);
+    // Chief S54: a Submitted ring inside its proof window is not pending work either, but a session change looks for its sighting the
+    // same way (its transcript only, no key and no console refresh), so a prompt the agent took at once does not park the lane.
+    internal bool Sighting(string session) => Mailbox?.AwaitingSighting(session) == true;
+    internal void ObserveSighting(string session)
+    {
+        if (Mailbox is not { } mail) { return; }
+        try { mail.Sight(session); }
+        finally { lock (sync) { LatchJournalUncertainty(); } }
+    }
     internal bool CanResume(string session) { lock (sync) { return parked.ContainsKey(session); } }
     const string TypedUnconfirmed = "typed-unconfirmed";
     // #7798: the journal reason of a reserved send whose handoff typed nothing and that the lane offered again under a fresh id.
@@ -103,15 +112,20 @@ internal sealed partial class DeliveryLaneScheduler
             var offered = Reoffer(session, redeliver);
             // #8504: the original's journal reason and notice still said "not retried"; each now names the fresh id it went out
             // under, so its sender neither resends it nor reads it as lost.
+            // #8899 review: a fresh id that was offered is durable, so its sender hears it even when the annotation cannot be
+            // journaled; the journal's uncertainty still latches the lane below.
             List<LaneNotice> told = [];
             lock (sync)
             {
                 foreach (var (_, header, body, _) in redeliver)
                 {
-                    if (!offered.TryGetValue(header.Id, out var fresh) || journal.Uncertain) { continue; }
+                    if (!offered.TryGetValue(header.Id, out var fresh)) { continue; }
                     var why = entry.Why is { Length: > 0 } w ? $"{TakenBackAgain} as {fresh:D}; {w}" : $"{TakenBackAgain} as {fresh:D}";
-                    try { journal.Write(session, header, body, DeliveryState.Unconfirmed, reason: why); }
-                    catch (InvalidOperationException) { continue; }
+                    if (!journal.Uncertain)
+                    {
+                        try { journal.Write(session, header, body, DeliveryState.Unconfirmed, reason: why); }
+                        catch (InvalidOperationException) { }
+                    }
                     told.Add(new(session, header, $"Target {session}: never submitted; taken back out of the box; offered again as {fresh:D}.",
                         DeliveryNoticeCause.Reoffered) { Again = fresh });
                 }
