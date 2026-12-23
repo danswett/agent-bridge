@@ -2351,12 +2351,15 @@ An unreadable answer, a full page of runs or more jobs than it pages through inc
 reads, and no workflow runs it yet (`LandingVerdictTests`).
 `agent-bridge-quality landing-land` (slice T5b) lands a candidate: it squash-merges the members in order, each with
 `expectedHeadOid`. Before the first merge it reads the candidate's commits from the tip back to main (one single-parent
-commit a member, so it knows the tree main must have after each merge), requires `landing-verdict`'s green, judges every
+commit a member, each naming that member at that head as `landing-candidate` wrote it, so the list is the order the ring
+tested and it knows the tree main must have after each merge), requires `landing-verdict`'s green, judges every
 member as the merge step judges its one merge (arm-check's yes at that head, not armed, `CLEAN` or `UNSTABLE`, all on the
 candidate's main and one generation), and runs the merge step's own last check of main (`MergeStepCommand.MainStill`: the
 commit, the checkpoint and its poster, the recomputed generation). So a batch lands only where the merge step would have
 merged its first member. After each merge main must be exactly the commit that merge made, with the candidate's tree at
-that step; at the first miss, or a refused merge, it stops and merges nothing more, and says how many landed. That check
+that step; at the first miss, or a refused merge, it stops and merges nothing more, and says how many landed. The merge
+commit's own tree is judged first, so a squash with another tree is said as that even when main has moved on since, and a
+main something else wrote after a right squash is said apart. That check
 is a read after a write: it finds a main something else wrote, it does not prevent one, and what then is on main is an
 ordinary untested merge that main's own run tests (docs/design/landing-train.md, section 4). After the last member the
 same check is the after-check: main's tree is the tree the ring tested. No workflow runs it yet (`LandingLandTests`).

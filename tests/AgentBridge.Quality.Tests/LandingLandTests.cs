@@ -2,7 +2,7 @@ using System.Text.Json.Nodes;
 
 namespace AgentBridge.Quality.Tests;
 
-// landing-land (docs/design/landing-train.md, slice T5) against an offline GitHub with a main ref that merges move. The
+// landing-land (docs/design/landing-train.md, slice T5b) against an offline GitHub with a main ref that merges move. The
 // candidate is main -> C1 (tree T1, #7) -> Tip (tree T2, #8), tested as pull request #9. Members are judged by the real
 // arm-check on its clear fixture, so both have the fixture's head.
 public sealed class LandingLandTests : IDisposable
@@ -18,13 +18,15 @@ public sealed class LandingLandTests : IDisposable
     public void Dispose() { File.Delete(summary); File.Delete(outputs); }
 
     // change edits member N's snapshot. squash: the tree GitHub's squash of #7 and #8 gets. racedAfter: the member after
-    // whose merge something else writes main. failing: a call kind, or "merge8", that GitHub refuses.
+    // whose merge something else writes main. failing: a call kind, or "merge8", that GitHub refuses. built: the members
+    // the candidate's commits name, where they are not the ones asked for.
     (int Exit, string Log, string Calls) Run(Action<int, JsonNode, JsonNode>? change = null, string gates = "3 quality-gate=completed=success app-gate=completed=success", string? squash = null, int racedAfter = 0,
-        string failing = "", string? tipParents = null, string mainNow = Main + " SUCCESS " + Generation, string members = "7@" + Head + ",8@" + Head)
+        string failing = "", string? tipParents = null, string mainNow = Main + " SUCCESS " + Generation, string members = "7@" + Head + ",8@" + Head, string? built = null)
     {
         var main = Main;
         var trees = (squash ?? $"{T1} {T2}").Split(' ');
-        var commits = new Dictionary<string, string> { [C1] = $"{T1} {Main}", [Tip] = $"{T2} {tipParents ?? C1}", [Tested] = $"{T2} {Main},{Tip}", [M7] = trees[0] + " " + Main, [M8] = trees[1] + " " + M7 };
+        var wrote = (built ?? members).Split(',').Select(m => $"landing: #{m.Split('@')[0]} at {m.Split('@')[1]}").ToArray();
+        var commits = new Dictionary<string, string> { [C1] = $"{T1} {Main} {wrote[0]}", [Tip] = $"{T2} {tipParents ?? C1} {wrote[^1]}", [Tested] = $"{T2} {Main},{Tip}", [M7] = trees[0] + " " + Main, [M8] = trees[1] + " " + M7 };
         (int, string, string) Gh(IReadOnlyList<string> a)
         {
             var all = string.Join(' ', a);
@@ -93,7 +95,7 @@ public sealed class LandingLandTests : IDisposable
         var run = Run(racedAfter: 7);
 
         Assert.Equal((0, Facts(false, "7=" + M7) + Generation + "\n"), (run.Exit, File.ReadAllText(outputs)));
-        Assert.EndsWith($"landing: stopped after 1 of 2: main is {Else}, not #7's merge commit {M7}: something else wrote main\n", run.Log, StringComparison.Ordinal);
+        Assert.EndsWith($"landing: stopped after 1 of 2: main is {Else}, not #7's merge commit {M7}: something else wrote main after it\n", run.Log, StringComparison.Ordinal);
         Assert.DoesNotContain("merge8", run.Calls, StringComparison.Ordinal);
     }
 
@@ -105,7 +107,7 @@ public sealed class LandingLandTests : IDisposable
         var run = Run(racedAfter: 8);
 
         Assert.Equal((0, Facts(false, "7=" + M7, "8=" + M8) + Generation + "\n"), (run.Exit, File.ReadAllText(outputs)));
-        Assert.EndsWith($"landing: stopped after 2 of 2: main is {Else}, not #8's merge commit {M8}: something else wrote main\n", run.Log, StringComparison.Ordinal);
+        Assert.EndsWith($"landing: stopped after 2 of 2: main is {Else}, not #8's merge commit {M8}: something else wrote main after it\n", run.Log, StringComparison.Ordinal);
         Assert.DoesNotContain("landing: complete", run.Log, StringComparison.Ordinal);
     }
 
@@ -121,6 +123,32 @@ public sealed class LandingLandTests : IDisposable
         Assert.Equal((0, !first), (run.Exit, run.Calls.Contains("merge8", StringComparison.Ordinal)));
         Assert.EndsWith($"landing: {line}\n", run.Log, StringComparison.Ordinal);
         Assert.Contains("complete=false\n", File.ReadAllText(outputs), StringComparison.Ordinal);
+    }
+
+    // O6's race is judged on the squash commit itself: a wrong tree is said as that even when main has moved on since,
+    // so it is never counted as the later write a right squash can be followed by.
+    [Fact]
+    public void A_squash_with_another_tree_is_said_as_that_even_when_main_moved_on_after_it()
+    {
+        var run = Run(squash: $"{Else} {T2}", racedAfter: 7);
+
+        Assert.Equal(0, run.Exit);
+        Assert.EndsWith($"landing: stopped after 1 of 2: #7's merge commit has tree {Else}, not the candidate's {T1} at that step; main is now {Else}\n", run.Log, StringComparison.Ordinal);
+        Assert.DoesNotContain("merge8", run.Calls, StringComparison.Ordinal);
+    }
+
+    // The candidate's commits name the member and head each was built from. A list in another order, or with a head
+    // that moved since, is not what the ring tested: nothing is merged, and nothing but the candidate is read.
+    [Theory]
+    [InlineData("8@1111111111111111111111111111111111111111,7@1111111111111111111111111111111111111111", "7@1111111111111111111111111111111111111111,8@1111111111111111111111111111111111111111", "is not #7 at 1111111111111111111111111111111111111111")]
+    [InlineData("7@1111111111111111111111111111111111111111,8@1111111111111111111111111111111111111111", "7@1111111111111111111111111111111111111111,8@9999999999999999999999999999999999999999", "is not #8 at 1111111111111111111111111111111111111111")]
+    public void Members_the_candidate_was_not_built_from_in_its_order_land_nothing(string members, string built, string reason)
+    {
+        var run = Run(members: members, built: built);
+
+        Assert.Equal((0, "commit"), (run.Exit, run.Calls));
+        Assert.Contains($"landing: stopped after 0 of 2: the candidate's commit {Tip} {reason}: the members are not the ones the candidate was built from, in its order\n", run.Log, StringComparison.Ordinal);
+        Assert.StartsWith("landed=[]\ncomplete=false\n", File.ReadAllText(outputs), StringComparison.Ordinal);
     }
 
     public static TheoryData<string, Action<int, JsonNode, JsonNode>?, string, string?, string> Refusals => new()

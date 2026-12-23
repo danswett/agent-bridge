@@ -15,10 +15,10 @@ static class LandingLandCommand
                        --members N@HEAD[,N@HEAD...] [--summary FILE] [--output FILE]
               Lands a landing train's candidate: squash-merges its members in order (expectedHeadOid HEAD).
               Nothing is merged unless the candidate's commits lead from the tip to main at COMMIT through one
-              single-parent commit a member, landing-verdict says green for pull request N at that tip and
-              tree, every member has arm-check's yes at HEAD on that main and generation, is not armed and is
-              CLEAN or UNSTABLE, and main is still what merge-step requires just before a merge. After each
-              merge main must be the commit that merge made, with the candidate's tree at that step; at the
+              single-parent commit a member that names it at HEAD, landing-verdict says green for pull request N
+              at that tip and tree, every member has arm-check's yes at HEAD on that main and generation, is not
+              armed and is CLEAN or UNSTABLE, and main is still what merge-step requires just before a merge. After
+              each merge main must be the commit that merge made, with the candidate's tree at that step; at the
               first miss, or a refused merge, it stops and merges nothing more. Prints "landing: landed #N at
               <head> as <commit>" for each merge, then "landing: complete main=<commit> tree=<tree>" or
               "landing: stopped after K of M: <reason>". --output gets landed=<JSON list of pr, head, commit>,
@@ -63,13 +63,16 @@ static class LandingLandCommand
         }
         int Stop(string reason, int exit = 0) => Done(exit, $"{(exit == 0 ? "" : "::error::")}landing: stopped after {landed.Count} of {members.Length}: {reason}");
 
-        // The candidate's tree after each member, read before anything is merged: tip back to main, one parent each.
+        // The candidate's tree after each member, read before anything is merged: tip back to main, one parent each, and
+        // each commit is the one landing-candidate wrote for that member at that head, so the list is the order tested.
         var trees = new string[members.Length];
         var at = tip;
         for (var i = members.Length - 1; i >= 0; i--)
         {
-            if (Read("git/commits/" + at, ".tree.sha + \" \" + ([.parents[].sha] | join(\",\"))") is not { } commit) return Stop($"the candidate's commit {at} could not be read", 1);
-            if (Regex.Match(commit, $@"\A({Sha}) ({Sha})\z") is not { Success: true } one) return Stop($"the candidate's commit {at} is not a single-parent commit");
+            if (Read("git/commits/" + at, ".tree.sha + \" \" + ([.parents[].sha] | join(\",\")) + \" \" + (.message | split(\"\\n\")[0])") is not { } commit) return Stop($"the candidate's commit {at} could not be read", 1);
+            if (Regex.Match(commit, $@"\A({Sha}) ({Sha}) (.*)\z") is not { Success: true } one) return Stop($"the candidate's commit {at} is not a single-parent commit");
+            var (pr, head) = (members[i].Split('@')[0], members[i].Split('@')[1]);
+            if (one.Groups[3].Value != $"landing: #{pr} at {head}") return Stop($"the candidate's commit {at} is not #{pr} at {head}: the members are not the ones the candidate was built from, in its order");
             (trees[i], at) = (one.Groups[1].Value, one.Groups[2].Value);
         }
         if (at != main) return Stop($"the candidate's commits lead to {at}, not to main at {main}, in {members.Length} steps");
@@ -109,10 +112,12 @@ static class LandingLandCommand
             output.WriteLine($"landing: landed #{pr} at {head} as {made}");
             // The fence for the next merge, and after the last one the after-check: main is that commit, with the step's tree.
             if (!Regex.IsMatch(made, $@"\A{Sha}\z")) return Stop($"GitHub named no merge commit for #{pr}", 1);
+            // The merge commit's own tree is judged first, whatever main is now: a wrong tree is the race (an untested tree
+            // reached main); a main that moved on after a right one is a later write, and is said apart.
             if (Read("git/ref/heads/main", ".object.sha") is not { } now) return Stop("main could not be read", 1);
-            if (now != made) return Stop($"main is {now}, not #{pr}'s merge commit {made}: something else wrote main");
             if (Read("git/commits/" + made, ".tree.sha") is not { } tree) return Stop($"#{pr}'s merge commit could not be read", 1);
-            if (tree != trees[i]) return Stop($"#{pr}'s merge commit has tree {tree}, not the candidate's {trees[i]} at that step");
+            if (tree != trees[i]) return Stop($"#{pr}'s merge commit has tree {tree}, not the candidate's {trees[i]} at that step{(now == made ? "" : $"; main is now {now}")}");
+            if (now != made) return Stop($"main is {now}, not #{pr}'s merge commit {made}: something else wrote main after it");
         }
         return Done(0, $"landing: complete main={landed[^1]!["commit"]} tree={trees[^1]}", complete: true);
     }
