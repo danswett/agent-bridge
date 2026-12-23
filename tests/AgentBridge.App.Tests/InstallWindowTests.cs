@@ -305,6 +305,27 @@ public sealed class InstallWindowTests
         finally { File.Delete(file); }
     }
 
+    // #8782 review: a save that finishes a migration the load could not save writes into the file as it is, so a value this
+    // version does not know (a later whenUpdateReady, a field it has no property for) is kept, as the load's own write keeps it.
+    [WindowsFact("File.Replace sharing semantics are Windows-only")]
+    public void A_save_that_finishes_a_migration_keeps_what_this_version_does_not_know()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(file, """{"whenUpdateReady":"someLaterMode","installHold":true,"laterField":7}""");
+            AppPreferences held;
+            using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read)) { held = AppPreferences.Load(file); }
+            Assert.False(held.UpdateWhenMigrated);
+
+            (held with { Toasts = false }).Save(file);
+            var raw = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsObject();
+            Assert.Equal(("someLaterMode", 7, true, false), ((string?)raw["whenUpdateReady"], (int)raw["laterField"]!, (bool)raw["updateWhenMigrated"]!, (bool)raw["toasts"]!));
+            Assert.False(raw["installHold"] is { } h && (bool)h);
+        }
+        finally { File.Delete(file); }
+    }
+
     // #8782 review: a first start, with no file yet, saves the marker alone, so a hold set before the next start is kept.
     [Fact]
     public void A_start_with_no_preferences_file_saves_the_marker_alone()

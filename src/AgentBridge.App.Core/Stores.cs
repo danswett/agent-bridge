@@ -333,9 +333,9 @@ public sealed record AppPreferences
         }
     }
 
-    // Only what the migration changed is written into the file as read, so a value this version does not know (a later
-    // whenUpdateReady, which reads as RestartToUpdate, or a field it has no property for) is kept for a version that does
-    // (#8782 review). A file that is not one JSON object with distinct names is written as read by this version.
+    // Only what changed from what was read to what is written goes into the file as read, so a value this version does not
+    // know (a later whenUpdateReady, which reads as RestartToUpdate, or a field it has no property for) is kept for a version
+    // that does (#8782 review). A file that is not one JSON object with distinct names is written as read by this version.
     static byte[] Patched(string text, AppPreferences read, AppPreferences migrated)
     {
         try
@@ -373,12 +373,21 @@ public sealed record AppPreferences
         return saved == JsonNamingPolicy.CamelCase.ConvertName(nameof(UpdateWhenReady.RestartToUpdate));
     }
 
-    // Whole, as settled, and one at a time with every other app session's save and migration (#8782 review).
+    // Whole, as settled, and one at a time with every other app session's save and migration (#8782 review). Only what this
+    // save changes is written into the file as it is under that lock, so a value this version does not know is kept (a later
+    // whenUpdateReady, which reads as RestartToUpdate, or a field it has no property for), as the migration's write keeps it.
     public void Save(string path)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(Settled(), Json);
+        var settled = Settled();
         using var exclusive = Exclusive(path);
-        Write(path, bytes);
+        var text = File.Exists(path) ? File.ReadAllText(path) : null;
+        Write(path, text is not null && Read(text) is { } onDisk ? Patched(text, onDisk, settled) : JsonSerializer.SerializeToUtf8Bytes(settled, Json));
+    }
+
+    static AppPreferences? Read(string text)
+    {
+        try { return JsonSerializer.Deserialize<AppPreferences>(text, Json); }
+        catch (JsonException) { return null; }
     }
 
     // One writer of a preferences file at a time, across this person's app sessions (one per Windows session), by a name
