@@ -68,6 +68,18 @@ public sealed class UpdateLabProbeTests : IDisposable
         Assert.Equal(written, UpdateLabProbe.ReadSamples(lines));
     }
 
+    // A keeper, a session's console and a CLI client run the same image from the installation; only the process
+    // that answers the profile's pipe is its serving host, so it alone names HostImage.
+    [Fact]
+    public void The_host_is_the_process_serving_the_pipe_never_a_keeper_or_client_of_the_same_image()
+    {
+        var root = Path.Combine(scratch, "AgentBridgeApp") + Path.DirectorySeparatorChar;
+        (int, string)[] running = [(10, Path.Combine(root, "app-0.1.1", "agent-bridge-host.exe")), (20, Path.Combine(root, "current", "agent-bridge-host.exe"))];
+        Assert.Equal(Path.Combine(root, "current", "agent-bridge-host.exe"), UpdateLabProbe.ServingHost(20, running));
+        Assert.Null(UpdateLabProbe.ServingHost(null, running));
+        Assert.Null(UpdateLabProbe.ServingHost(30, running));
+    }
+
     [Fact]
     public void A_torn_last_line_is_dropped_and_any_other_line_that_is_not_a_reading_is_refused()
     {
