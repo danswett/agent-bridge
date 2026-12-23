@@ -62,7 +62,7 @@ internal interface ILiteAttention { string? Attention { get; } }
 // The doorbell-off codes a receipt may carry; a sender passes on only these, never free text from a peer.
 public static class LiteDoorbell
 {
-    public const string Unproven = "doorbellOff:readerUnproven";
+    public const string Unproven = AgentBridge.Protocol.RosterDoorbell.ReaderUnproven;
     public static bool IsCode(string? code) => code == Unproven;
 }
 public interface ILiteDeliver // L5 implements; L4 default stub returns (false, "notReplyTarget")
