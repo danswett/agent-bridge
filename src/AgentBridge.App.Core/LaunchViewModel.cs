@@ -713,9 +713,10 @@ public sealed partial class LaunchViewModel : Observable
                 // from what was remembered for it on this machine, else its own defaults.
                 var same = scope == (a?.Id ?? "");
                 scope = a?.Id ?? "";
-                var (m0, e0, c0) = same ? (model, effort, context) : SeedAgent(a?.Id);
+                var (m0, e0, c0, p0) = same ? (model, effort, context, profile) : SeedAgent(a?.Id);
                 Profiles = a?.Profiles is { } ps ? [new Choice(AgentDefault, "Default profile"), .. ps.Select(p => new Choice(p, p))] : [];
-                profile = Keep(Profiles, same ? profile : null, a?.Defaults?.Profile ?? AgentDefault);
+                profile = Keep(Profiles, p0, a?.Defaults?.Profile ?? AgentDefault);
+                Checked(nameof(Profile), profile, a?.Profiles is not null);
                 (Models, model, ShowModel) = Axis(a?.Models, a?.Defaults?.Model, m0);
                 (Efforts, effort, effortOffered) = Axis(a?.Efforts, a?.Defaults?.Effort, e0);
                 (Contexts, context, contextOffered) = Axis(a?.Contexts, a?.Defaults?.Context, c0);
@@ -747,7 +748,7 @@ public sealed partial class LaunchViewModel : Observable
         finally { filling = false; }
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
-            nameof(AgentNote), nameof(WorkspaceNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote), nameof(PermissionsNote),
+            nameof(AgentNote), nameof(WorkspaceNote), nameof(ProfileNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote), nameof(PermissionsNote),
             nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ResumeIncompleteText), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {

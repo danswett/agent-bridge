@@ -309,7 +309,7 @@ export class LaunchPanel {
       resume: field('Resume', e.resume),
       agent: field('Agent', e.agent, e.gone.agent),
       workspace: field('Workspace', e.workspace, e.gone.workspace),
-      profile: field('Profile', e.profile),
+      profile: field('Profile', e.profile, e.gone.profile),
       model: field('Model', e.model, e.gone.model),
       effort: field('Effort', e.effort, e.gone.effort),
       context: field('Context', e.context, e.gone.context),
@@ -855,7 +855,15 @@ export class LaunchPanel {
     const agent = this.#agent(e.agent.value);
     LaunchPanel.#fill(e.workspace, o.workspaces.map((w) => [w.label, w.isolate ? `${w.label} (new worktree)` : w.label]), [fresh ? mem.workspace : null, o.defaults.workspace]);
     if (lost('workspace', (!resume || resume.remote) && o.workspaces.length > 0)) { LaunchPanel.#gone(e.gone.workspace, goneNote(mem.workspace, name)); } else if (fresh) { LaunchPanel.#gone(e.gone.workspace, ''); }
-    if (agent?.profiles) { LaunchPanel.#fill(e.profile, [[AGENT_DEFAULT, 'Default profile'], ...agent.profiles.map((p) => [p, p])], agent.defaults.profile ?? AGENT_DEFAULT, agent.id); }
+    if (agent?.profiles) {
+      // As the tuning below (#7711 L7e): another agent (or machine) starts from that agent's remembered profile here, else its default.
+      const was = e.profile.dataset.scope !== agent.id ? mem.agents[agent.id]?.profile ?? null : undefined;
+      const rem = mem.agents[agent.id]?.profile;
+      const held = was === undefined && rem != null && e.profile.value === rem;
+      LaunchPanel.#fill(e.profile, [[AGENT_DEFAULT, 'Default profile'], ...agent.profiles.map((p) => [p, p])], [was, agent.defaults.profile ?? AGENT_DEFAULT], agent.id);
+      if (was !== undefined) { LaunchPanel.#gone(e.gone.profile, was !== null && e.profile.value !== was ? goneNote(was, name) : ''); }
+      else if (held && e.profile.value !== rem) { LaunchPanel.#gone(e.gone.profile, goneNote(rem, name)); }
+    }
     for (const axis of ['model', 'effort', 'context']) {
       const values = tuning(agent?.[`${axis}s`] ?? [], agent?.defaults[axis]);
       // Another agent (or machine): that agent's remembered value here, else its default.

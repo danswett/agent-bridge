@@ -17,7 +17,7 @@ test('choices are kept by machine, tuning by machine and agent, and never shared
   remember(s, 'h2', 'workspace', 'docs');
   assert.deepEqual(recall(s, 'h1'), {
     workspace: undefined, agent: 'claude', agentLabel: 'Claude', permissions: 'ask',
-    agents: { claude: { model: 'sonnet', effort: undefined, context: undefined }, copilot: { model: 'gpt', effort: undefined, context: undefined } },
+    agents: { claude: { profile: undefined, model: 'sonnet', effort: undefined, context: undefined }, copilot: { profile: undefined, model: 'gpt', effort: undefined, context: undefined } },
   });
   assert.equal(recall(s, 'h2').agent, undefined);
   assert.equal(recall(s, 'h2').workspace, 'docs');

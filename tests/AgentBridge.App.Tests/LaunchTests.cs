@@ -426,6 +426,7 @@ public sealed class LaunchTests : IAsyncLifetime
                 new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude, Profiles = ["home"] },
             ],
         };
+        await launch.RefreshAsync();
         var prefs = new AppPreferences
         {
             LaunchChoices = new Dictionary<string, LaunchMemory> { ["elsewhere"] = new() { Agents = new Dictionary<string, LaunchAgentMemory> { ["copilot"] = new(Profile: "work") } } },
@@ -447,6 +448,7 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal(("work", ""), (again.Profile!.Value, again.ProfileNote));
 
         options = options with { Agents = [options.Agents[0] with { Profiles = ["home"] }, options.Agents[1]] };
+        await launch.RefreshAsync();
         var gone = Page();
         await Wait.UntilAsync(() => gone.ShowForm, "the choices without it");
         Assert.Equal("home", gone.Profile!.Value);
