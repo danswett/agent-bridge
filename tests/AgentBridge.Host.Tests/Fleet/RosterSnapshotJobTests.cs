@@ -163,7 +163,8 @@ public sealed class RosterSnapshotJobTests : IDisposable
         Assert.Equal(2, log.Count(s => s == "roster snapshot: published"));
     }
 
-    // #6407 R-F09: a healthy live machine with no sessions is in the same export as the rows, so a reader never loses it.
+    // #6407 R-F09: a healthy live machine with no sessions is in the same export as the rows, so a reader never loses it. A live machine
+    // with no registry record (presence only) is left out: its session count is unknown, not 0.
     [Fact]
     public async Task Machines_with_no_sessions_are_exported_from_the_same_read_as_the_rows()
     {
@@ -173,6 +174,7 @@ public sealed class RosterSnapshotJobTests : IDisposable
             Roster.Machine with { Id = "empty-host", Name = "empty", Sessions = [], HasRegistryRecord = true },
             Roster.Machine with { Id = "gone-host", Name = "gone", Sessions = [], Online = false },
             Roster.Machine with { Id = "bad-label", Name = "bad label!", Sessions = [], HasRegistryRecord = true },
+            Roster.Machine with { Id = "presence-host", Name = "presence", Sessions = [] },
         ];
         await using var job = Job();
         await job.CycleAsync();
