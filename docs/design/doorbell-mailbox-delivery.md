@@ -12,7 +12,7 @@ activating slice updates it in the same PR.
 ## Why
 
 Today the host types every queued message into the session's input box, one batch per safe
-point. On Dec 5 the Chief session on VM4 held about 305 queued messages and was still receiving
+point. On Dec 5 the Chief session held about 305 queued messages and was still receiving
 01:19 PT messages one at a time at 16:40 PT, each costing a model turn and each obsolete on arrival
 ([evidence](https://github.com/danswett/agent-bridge/issues/3574#issuecomment-7448545362)).
 Long typed text is also what gets interrupted and left half-typed, parking the lane (#4791).
