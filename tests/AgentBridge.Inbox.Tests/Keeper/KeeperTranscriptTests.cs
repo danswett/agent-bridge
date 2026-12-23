@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Inbox.Keeper;
@@ -454,4 +454,27 @@ public sealed class KeeperTranscriptTests
         }
         finally { Directory.Delete(folder, true); }
     }
-}
+
+    // #9600 review: a running turn already saved (a usage update served it) and then abandoned with no steering leaves nothing on disk.
+    [Fact]
+    public void An_abandoned_turn_already_served_as_running_is_dropped_from_disk()
+    {
+        var folder = Folder();
+        try
+        {
+            var now = DateTimeOffset.UnixEpoch;
+            var kept = new KeeperTranscript(folder, () => now);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            kept.End("sess_1");
+            kept.Flush();
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "retried");
+            now = now.AddSeconds(5);
+            kept.Apply(JsonSerializer.SerializeToElement(new { sessionUpdate = "usage_update", used = 1, size = 2 }), "sess_1");
+            kept.Flush();
+            Assert.Equal<string>(["p", "retried"], KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Prompt!.Text));
+            kept.Abandon("sess_1");
+            kept.Flush();
+            Assert.Equal<string>(["p"], KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Prompt!.Text));
+        }
+        finally { Directory.Delete(folder, true); }
+    }}

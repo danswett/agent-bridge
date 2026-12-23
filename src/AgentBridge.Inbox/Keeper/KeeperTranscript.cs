@@ -88,13 +88,13 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         pending = new(session, [.. kept], limited, first);
     }
     // Drops the running turn without keeping it: a prompt that errored before any content goes again, and its retry begins it anew (#9600
-    // review). Steering admitted into it is still kept.
+    // review). Steering admitted into it is still kept. Once Apply has served it as running, the saved file is rewritten without it.
     public void Abandon(string session)
     {
         if (running is null) { return; }
         var steers = running.Steers;
         running = null;
-        if (steers.Count == 0) { return; }
+        if (steers.Count == 0 && shown == DateTimeOffset.MinValue) { return; }
         Own(session);
         foreach (var steer in steers) { Keep(kept, Finish(steer, first + kept.Count)); }
         pending = new(session, [.. kept], limited, first);
