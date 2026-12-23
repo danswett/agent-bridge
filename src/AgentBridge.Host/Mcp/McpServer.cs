@@ -50,7 +50,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
         ("read_send_receipt", null, false, "What your own earlier send_to_agent_session or CLI send became, by its request UUID, as CLI send status: outcome delivered, queued, refused (only a recorded refusal code), unknown, or error (the lookup itself could not be asked), with code and exit_code (0, 6, 1, 2, 3). Only this session's still-retained sends (about 120 s, host memory only). Read-only; sends no text, and no answer, including unknown, permits a resend.",
             """{"type":"object","required":["request"],"properties":{"request":{"type":"string","description":"The send's request UUID, canonical lowercase."}},"additionalProperties":false}"""),
         ("launch_agent_session", LaunchProtocol.Launch, false, "Start a new session on this machine, or on another of your machines named by machine, through the grantless native Phase 1 launch path (as fleet launch --target). Choose agent/workspace from get_launch_options. Host identity, account, trust and kill-switch checks remain. No HA fallback or retries. It waits for the host's answer, then follows an unconfirmed one for up to 90 s and reports started once the session registers; unconfirmed after that may still have started: never retry with a new request. launch_request is the native UUID for wait_for_launch. resume (a stored session id, with no workspace) reopens that session in its own folder, refused only while it is live. role is a role-catalog class, not a worker role.",
-            """{"type":"object","required":["agent"],"properties":{"machine":{"type":"string","description":"Optional exact device id (32 lowercase hex digits) of another of your machines; never a name. Omitted: this machine."},"resume":{"type":"string","description":"A stored session id to reopen in its own folder, instead of a workspace (owner, Dec 15). Refused only while that session is live."},"replaces":{"type":"string","description":"Exact full session id this launch replaces; recorded on the roster. Never a name."},"name":{"type":"string","description":"Fleet display name; omitted: MCP plus the native request UUID."},"prompt":{"type":"string","description":"The opening prompt, whole, up to 16 KiB."},"request":{"type":"string","description":"Your own key for this launch (letters, digits, - _ . :), to read its result later."},"agent":{"type":"string","description":"Launcher id from get_launch_options."},"workspace":{"type":"string","description":"Workspace label from get_launch_options."},"profile":{"type":"string","description":"Agency profile."},"model":{"type":"string","description":"Model."},"effort":{"type":"string","description":"Effort."},"context":{"type":"string","description":"Context."},"role":{"type":"string","description":"Role class from this host's role catalog (fleet.roles): fills model, effort, context and display role; a given value that differs, an unknown class or an unreadable catalog is refused. Records no role and grants nothing."},"headless":{"type":"boolean","description":"Omitted: the host starts a headless Copilot session (no console: its messages go to its inbox) whenever it can, and a typed one otherwise (a resume stays typed). true asks for headless, as fleet launch --headless: only agent copilot in a workspace that is not a new worktree, with no effort or context, and refused unless the host's person-set agents.headless.copilot is on. false starts a typed session, as fleet launch --typed."},"permissions":{"type":"string","enum":["Ask permission","Allow all"],"default":"Ask permission"}},"additionalProperties":false}"""),
+            """{"type":"object","required":["agent"],"properties":{"machine":{"type":"string","description":"Optional exact device id (32 lowercase hex digits) of another of your machines; never a name. Omitted: this machine."},"resume":{"type":"string","description":"A stored session id to reopen in its own folder, instead of a workspace (owner, Dec 15). Refused only while that session is live."},"replaces":{"type":"string","description":"Exact full session id this launch replaces; recorded on the roster. Never a name."},"name":{"type":"string","description":"Fleet display name; omitted: MCP plus the native request UUID."},"prompt":{"type":"string","description":"The opening prompt, whole, up to 16 KiB."},"request":{"type":"string","description":"Your own key for this launch (letters, digits, - _ . :), to read its result later."},"agent":{"type":"string","description":"Launcher id from get_launch_options."},"workspace":{"type":"string","description":"Workspace label from get_launch_options."},"profile":{"type":"string","description":"Agency profile."},"model":{"type":"string","description":"Model."},"effort":{"type":"string","description":"Effort."},"context":{"type":"string","description":"Context."},"role":{"type":"string","description":"Role class from this host's role catalog (fleet.roles): fills model, effort, context and display role; a given value that differs, an unknown class or an unreadable catalog is refused. Records no role and grants nothing."},"headless":{"type":"boolean","description":"Omitted: the host starts a headless Copilot session (no console: its messages go to its inbox) whenever it can, and a typed one otherwise (a resume stays typed). true asks for headless, as fleet launch --headless: only agent copilot in a workspace that is not a new worktree, (its effort and context apply), and refused unless the host's person-set agents.headless.copilot is on. false starts a typed session, as fleet launch --typed."},"end_when_idle":{"type":"boolean","default":false,"description":"true ends the session once it is idle, as fleet launch --end-when-idle (the host acts on it unless agents.endWhenIdle.enabled is false). Refused for a lead and a resume."},"display_role":{"type":"string","enum":["lead","builder","reviewer","helper"],"description":"Display-only roster role, as fleet launch --display-role; grants nothing. A role class sets it from its kind (a different one is refused). Refused with resume."},"permissions":{"type":"string","enum":["Ask permission","Allow all"],"default":"Ask permission"}},"additionalProperties":false}"""),
         ("read_launch_result", LaunchProtocol.Launch, false, "What a launch made through this server came to. With machine, only a launch made to that machine.",
             """{"type":"object","required":["request"],"properties":{"machine":{"type":"string","description":"Optional exact device id the launch was pinned to."},"request":{"type":"string","description":"The \"request\" launch_agent_session returned."}}}"""),
         ("get_launch_options", LaunchProtocol.Options, false, "What launch_agent_session can name on this machine.",
@@ -73,6 +73,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             """{"type":"object","required":["version","request","session"],"properties":{"version":{"type":"integer","const":1},"request":{"type":"string"},"session":{"type":"string"}},"additionalProperties":false}"""),
         ("wait_for_launch", "sessions.launch", false, "Wait over launch.watch for your own request until terminal or the absolute deadline (timestamp with offset). Returns the host's state/code unchanged, possibly pending. Does not launch, cancel or repeat anything; no polling or local launch ledger. Blocks this stdio connection, including inbox reads: choose a short deadline.",
             """{"type":"object","required":["request","deadline"],"properties":{"request":{"type":"string"},"deadline":{"type":"string","format":"date-time"}},"additionalProperties":false}"""),
+        ("cancel_turn", null, false, "Cancel the open turn of another session on this machine, as turn.cancel: for a lead session only (the host refuses anyone else, and your own turn). outcome stale \"no-open-turn\" means there was no fresh open turn to cancel. Local only. Resend the same request_id after a lost answer.",
+            """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Full session UUID from list_agent_sessions."},"request_id":{"type":"string","description":"Optional UUID of your own; resend the same one after a lost answer. Omitted: the tool makes one."}},"additionalProperties":false}"""),
     ];
 
     readonly McpTools.LaunchLedger ledger = new();
@@ -100,7 +102,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
     static bool Allowed(IMcpConnection conn, (string Name, string? Needs, bool Unattributed, string Description, string Schema) tool) =>
         (tool.Needs is null || conn.Has(tool.Needs) || tool.Needs == LaunchProtocol.Launch && conn.Has("sessions.launch"))
         && (conn.Principal is not null || tool.Unattributed)
-        && (tool.Name is not ("read_inbox" or "list_fleet_roles" or "list_fleet_sessions" or "find_fleet_session" or "resume_agent_session" or "wait_for_launch") || McpInbox.SessionOf(conn.Principal) is not null);
+        && (tool.Name is not ("read_inbox" or "list_fleet_roles" or "list_fleet_sessions" or "find_fleet_session" or "resume_agent_session" or "wait_for_launch" or "cancel_turn") || McpInbox.SessionOf(conn.Principal) is not null);
 
     public async Task RunAsync(Stream input, Stream output, CancellationToken ct = default)
     {
@@ -233,7 +235,13 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             var a = Validate(name, args);
             // Resolved before connecting: opening the connection already sends hello and registers the inbox reader (#6862 N8c).
             var role = name == "launch_agent_session" ? Role(a) : null;
-            if (await Connect() is not { } conn) { throw new McpToolException($"{Product.Name} is not running on this machine.", McpFailure.Unavailable); }
+            if (await Connect() is not { } conn)
+            {
+                // CLI send status answers a host it cannot reach this way; so does its MCP door.
+                if (name == "read_send_receipt") { return Shown(Receipted((new("error", "hostUnavailable", (string)a["request"]!), 3))); }
+                if (name == "cancel_turn") { return Shown(McpTools.CancelTurnUnreached((string?)a["request_id"])); }
+                throw new McpToolException($"{Product.Name} is not running on this machine.", McpFailure.Unavailable);
+            }
             if (!Allowed(conn, tool)) { throw new McpToolException($"{name} is not available on this connection.", McpFailure.Refused); }
             if (name == "read_inbox")
             {
@@ -274,18 +282,24 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                     : await McpTools.PipeAsync(conn, "fleet.find", a, ct),
                 "resume_agent_session" => await McpTools.ResumeAsync(conn, a, ct),
                 "wait_for_launch" => await McpTools.PipeAsync(conn, LaunchWatch.Op, a, ct),
+                "cancel_turn" => await McpTools.CancelTurnAsync(conn, (string)a["session_id"]!, (string?)a["request_id"], ct),
                 _ => await McpTools.LaunchOptionsAsync(conn, ct),
             };
-            return new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = value.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) }), ["structuredContent"] = value };
+            return Shown(value);
         }
         catch (Exception e) when (e is not OperationCanceledException) { return Failure(e.Message); }
 
+        static JsonObject Shown(JsonObject value) =>
+            new() { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = value.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) }), ["structuredContent"] = value };
+
         // #6861 S2: the connection already said hello, so the CLI's own lookup runs with no token and answers the same.
-        async Task<JsonObject> Receipt(IMcpConnection conn, string request)
+        async Task<JsonObject> Receipt(IMcpConnection conn, string request) =>
+            Receipted(await SendStatusCommands.ExecuteAsync(request, null, (op, data) => conn.CallAsync(op, data, ct: ct), TextWriter.Null));
+
+        static JsonObject Receipted((SendStatusCommands.Status Status, int Exit) result)
         {
-            var (status, exit) = await SendStatusCommands.ExecuteAsync(request, null, (op, data) => conn.CallAsync(op, data, ct: ct), TextWriter.Null);
-            var value = JsonSerializer.SerializeToNode(status, ProtocolJson.Options)!.AsObject();
-            value["exit_code"] = exit;
+            var value = JsonSerializer.SerializeToNode(result.Status, ProtocolJson.Options)!.AsObject();
+            value["exit_code"] = result.Exit;
             return value;
         }
     }
@@ -305,8 +319,10 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
     {
         if ((string?)a["role"] is not { } role) { return null; }
         var (launch, problem) = FleetRoleCatalog.ForLaunch(ingest ?? "", role, (string?)a["agent"], (string?)a["model"],
-            (string?)a["effort"], (string?)a["context"], null);
+            (string?)a["effort"], (string?)a["context"], (string?)a["display_role"]);
         if (launch is not null && FleetRoleCatalog.WithBrief(launch, (string?)a["prompt"]).Problem is { } tooLong) { problem = tooLong; launch = null; }
+        // #8971: a lead class's kind is the display role, so end_when_idle is refused for it as for display_role lead.
+        if (launch?.Kind == "lead" && (bool?)a["end_when_idle"] == true) { problem = "end_when_idle is refused for a lead."; launch = null; }
         return launch ?? throw new McpToolException(problem!, McpFailure.Refused);
     }
 
@@ -378,7 +394,15 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 foreach (var key in new[] { "name", "profile", "model", "effort", "context", "permissions", "role", "replaces" }) { Str(key, optional: true); }
                 if (a.ContainsKey("headless") && !(a["headless"] is JsonValue hv && hv.TryGetValue<bool>(out _)))
                 { throw new McpToolException("headless must be a boolean."); }
-                if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("machine" or "name" or "prompt" or "request" or "agent" or "workspace" or "resume" or "profile" or "model" or "effort" or "context" or "permissions" or "role" or "headless" or "replaces")) is { } unsupported)
+                // #8971: as fleet launch --end-when-idle and --display-role, with the rules the native launch applies (LaunchProtocol).
+                if (a.ContainsKey("end_when_idle") && !(a["end_when_idle"] is JsonValue ev && ev.TryGetValue<bool>(out _)))
+                { throw new McpToolException("end_when_idle must be a boolean."); }
+                if (a.ContainsKey("display_role") && DisplayRoles.Known(a["display_role"] is JsonValue dv && dv.TryGetValue<string>(out var shown) ? shown : null) is null)
+                { throw new McpToolException("display_role must be lead, builder, reviewer or helper."); }
+                if (a.ContainsKey("resume") && a.ContainsKey("display_role")) { throw new McpToolException("display_role is only for a new session."); }
+                if ((bool?)a["end_when_idle"] == true && (a.ContainsKey("resume") || (string?)a["display_role"] == "lead"))
+                { throw new McpToolException(a.ContainsKey("resume") ? "end_when_idle is only for a new session." : "end_when_idle is refused for a lead."); }
+                if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("machine" or "name" or "prompt" or "request" or "agent" or "workspace" or "resume" or "profile" or "model" or "effort" or "context" or "permissions" or "role" or "headless" or "replaces" or "end_when_idle" or "display_role")) is { } unsupported)
                 { throw new McpToolException($"Native launch does not support argument {unsupported}."); }
                 break;
             case "read_launch_result": RequestKey(); Machine(); break;
@@ -410,6 +434,10 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 { throw new McpToolException($"Unknown argument {unknown}."); }
                 Uuid("session_id", false); Uuid("request", true); Machine();
                 if (a.ContainsKey("force") && !(a["force"] is JsonValue fv && fv.TryGetValue<bool>(out _))) { throw new McpToolException("force must be a boolean."); }
+                break;
+            case "cancel_turn":
+                if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("session_id" or "request_id")) is { } stray) { throw new McpToolException($"Unknown argument {stray}."); }
+                Uuid("session_id", false); Uuid("request_id", true);
                 break;
             case "read_agent_usage" when a.Count > 0: throw new McpToolException("read_agent_usage takes no arguments.");
             case "list_fleet_roles" when a.Count > 0: throw new McpToolException("list_fleet_roles takes no arguments.");

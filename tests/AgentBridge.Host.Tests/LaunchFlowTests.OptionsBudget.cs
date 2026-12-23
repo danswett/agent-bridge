@@ -196,6 +196,39 @@ public sealed partial class LaunchFlowTests
         Assert.Empty(starter.Specs);
     }
 
+    // #9537: a resume by id looks up only the session it names, so another session's stuck folder check does not hold it.
+    [Fact]
+    public async Task A_resume_by_id_is_not_held_by_another_sessions_stuck_folder_check()
+    {
+        var (service, _, held) = await BudgetedAsync(hold: true);
+        try
+        {
+            var refused = await service.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "codex", Resume = Oldest, Prompt = "carry on", Permissions = "ask" }, "test").WaitAsync(Patience);
+
+            // Refused at Settle, after the lookup: codex is not installed here.
+            Assert.Equal(LaunchOutcome.Refused, refused.Outcome);
+            Assert.Contains("not installed", refused.Reason);
+            Assert.Empty(held.Checked);
+        }
+        finally { held.Release.Set(); }
+    }
+
+    // #9584 review: a resume by id lists only its own session, so its title is the bounded label the list gives, not the raw summary.
+    [Fact]
+    public async Task A_resume_by_ids_refusal_names_the_session_by_its_bounded_title()
+    {
+        const string Long = "44444444-4444-4444-8444-444444444444";
+        Resumable(Long, app, new string('x', 2000), DateTimeOffset.UtcNow.AddHours(-4));
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        var (service, _, _) = await BudgetedAsync(hold: false);
+        var refused = await service.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "claude", Resume = Long, Prompt = "carry on", Permissions = "ask" }, "test").WaitAsync(Patience);
+
+        Assert.Equal(LaunchOutcome.Refused, refused.Outcome);
+        var title = refused.Reason!.Split('\'')[1];
+        Assert.Equal(LaunchProtocol.MaxLabel, title.Length);
+        Assert.EndsWith("...", title);
+    }
+
     sealed class OwnsOnceTaken(string id, Func<bool> taken) : IInputOwnership
     {
         public bool InboxOwns(string sessionId) => sessionId == id && taken();
@@ -207,19 +240,15 @@ public sealed partial class LaunchFlowTests
     public async Task A_resume_whose_session_its_keeper_takes_during_the_resume_list_read_is_refused_as_still_headless()
     {
         var taken = false;
-        var (service, _, held) = await BudgetedAsync(hold: true, onHeld: () => { Volatile.Write(ref taken, true); Live(Stuck, 902); },
-            ownership: _ => new OwnsOnceTaken(Stuck, () => Volatile.Read(ref taken)));
-        try
-        {
-            var call = service.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Stuck, Prompt = "carry on", Permissions = "ask" }, "test");
-            await held.Reached.Task.WaitAsync(Patience);
-            held.Release.Set();
-            var refused = await call.WaitAsync(Patience);
+        // #9584: a resume by id reads no resume list, so the keeper takes the session during the resolve's agent lookup instead.
+        var (service, _, _) = await BudgetedAsync(hold: false, ownership: _ => new OwnsOnceTaken(Stuck, () => Volatile.Read(ref taken)));
+        locator.Finding = () => { if (!Volatile.Read(ref taken)) { Volatile.Write(ref taken, true); Live(Stuck, 902); } };
 
-            Assert.Equal((LaunchOutcome.Refused, IInputOwnership.ConsoleRetired, Stuck), (refused.Outcome, refused.Code, refused.Session));
-            Assert.Empty(starter.Specs);
-        }
-        finally { held.Release.Set(); }
+        var refused = await service.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Stuck, Prompt = "carry on", Permissions = "ask" }, "test").WaitAsync(Patience);
+
+        Assert.True(Volatile.Read(ref taken));
+        Assert.Equal((LaunchOutcome.Refused, IInputOwnership.ConsoleRetired, Stuck), (refused.Outcome, refused.Code, refused.Session));
+        Assert.Empty(starter.Specs);
     }
 
     // #8484 review: sessions left out at the budget and ones whose ownership could not be read are counted apart, and the log names both.
