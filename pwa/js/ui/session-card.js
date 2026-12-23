@@ -417,6 +417,15 @@ export function watchMoves({ holder, controls, also = [], skip = () => false, mo
     },
     // Where they are now, as the place to measure moves from (a new set of answers drawn).
     settle() { was = null; read(false); },
+    // The app scrolled el by `by` where the browser doesn't anchor (WebKit), to keep what a reader
+    // sees in place or to pin the latest: not a scroll to take off, as anchoring isn't. Whatever moved anyway (something
+    // that changed between the top of the view and the answers) is read now. Says whether it moved.
+    kept(el, by) {
+      let i = 0;
+      for (let below = holder; below.parentElement && below.parentElement !== el; below = below.parentElement) { i += 1; }
+      if (was && wasBy[i]) { wasBy[i][0] += by; }
+      return read(true) === true;
+    },
     // Read now, as a click comes (#491): something laid out since the last frame's read (an update
     // in the task just before the click) is found before the click is let through, not a frame
     // later. Nothing the person did is exempt here. Says whether it found a move.
@@ -1714,6 +1723,25 @@ export class SessionCard {
     return shown;
   }
 
+  // Without scroll anchoring (WebKit), what is at the top of a reader's view is kept there across
+  // change(), wherever the change was; a follower, or a browser that anchors, is left alone.
+  #pinRead(change) {
+    const sc = this.els.scroll;
+    const doc = sc.ownerDocument;
+    if (this.#sticking() || browserAnchors(doc) || !sc.getClientRects().length) { change(); return; }
+    const box = sc.getBoundingClientRect();
+    const probe = (doc.elementsFromPoint?.(box.left + box.width / 2, box.top + 1) ?? []).find((el) => el !== sc && sc.contains(el));
+    const at = probe?.getBoundingClientRect().top;
+    change();
+    if (!probe?.isConnected || !sc.contains(probe)) { return; }
+    const moved = probe.getBoundingClientRect().top - at;
+    if (Math.abs(moved) < 1) { return; }
+    const was = sc.scrollTop;
+    const keep = () => { sc.scrollTop = was + moved; };
+    if (this.collapse) { this.collapse.appScroll(keep); } else { keep(); }
+    this.#follow.remember();
+    this.#moves?.kept(sc, sc.scrollTop - was);
+  }
   #drawTurns() {
     const full = this.historyStore.get(this.hostId, this.#s.id);
     const kept = this.#trimClosed(full.turns);
@@ -1729,24 +1757,31 @@ export class SessionCard {
     });
     this.#renderMessageTimes(full);
     const slot = this.els.question;
+    const asked = this.#s.question && this.#s.question.id !== this.#slotQuestion;
     if (this.#s.question) { this.#slotQuestion = this.#s.question.id; } else if (!slot.hasChildNodes()) { this.#slotQuestion = null; }
     const sc = this.els.scroll;
     const readAt = !this.turns.latest && !this.#sticking() ? sc.scrollTop : null;
+    // Only a view already at the bottom is re-pinned there; a reader at the top stays put, and a question just asked is brought into sight instead (#9652).
+    const pinned = this.#sticking() && this.#follow.following && sc.scrollTop > 0 && !asked;
     const records = new Map(this.#closed.map((r) => [r.questionId, r.element]));
     if (this.#receipt && this.#s.question && this.#receipt.questionId !== this.#s.question.id) { records.set(this.#receipt.questionId, this.#receipt.element); }
     const inline = { slot, questionId: this.#slotQuestion, activeId: this.#s.question?.id, records, kept };
-    const current = this.#follow.snapshot({ ...full, turns }, inline);
-    const snapshot = current.more && this.#atCap(full) ? { ...current, more: false, start: { limited: true } } : current;
-    // A scrolled reader keeps frozen message content, but not a stale question placement.
-    const shown = snapshot.turns.map((t) => {
-      const source = turns.find((x) => x.id === t.id);
-      const wanted = source?.parts.filter((p) => p.kind === 'question' && local.some((r) => r.questionId === p.question?.id)) ?? [];
-      const parts = t.parts.filter((p) => p.kind !== 'question' || !local.some((r) => r.questionId === p.question?.id)
-        || wanted.some((q) => q.question.id === p.question.id));
-      parts.push(...wanted.filter((p) => !parts.some((q) => q.kind === 'question' && q.question?.id === p.question.id)));
-      return this.#withQuestionParts(t, parts);
+    // WebKit doesn't anchor: what a reader has at the top stays there while the live exchange and history redraw.
+    let drawn = false;
+    this.#pinRead(() => {
+      const current = this.#follow.snapshot({ ...full, turns }, inline);
+      const snapshot = current.more && this.#atCap(full) ? { ...current, more: false, start: { limited: true } } : current;
+      // A scrolled reader keeps frozen message content, but not a stale question placement.
+      const shown = snapshot.turns.map((t) => {
+        const source = turns.find((x) => x.id === t.id);
+        const wanted = source?.parts.filter((p) => p.kind === 'question' && local.some((r) => r.questionId === p.question?.id)) ?? [];
+        const parts = t.parts.filter((p) => p.kind !== 'question' || !local.some((r) => r.questionId === p.question?.id)
+          || wanted.some((q) => q.question.id === p.question.id));
+        parts.push(...wanted.filter((p) => !parts.some((q) => q.kind === 'question' && q.question?.id === p.question.id)));
+        return this.#withQuestionParts(t, parts);
+      });
+      drawn = this.turns.render({ ...snapshot, turns: shown }, this.#follow.shown?.activity.turn ?? null, inline);
     });
-    const drawn = this.turns.render({ ...snapshot, turns: shown }, this.#follow.shown?.activity.turn ?? null, inline);
     this.#syncStoredLatest();
     // Not in a turn (none holds it, or the history is not drawn): back where the live exchange ends.
     const questionHost = this.#follow.questionHost ?? this.els.stream;
@@ -1779,7 +1814,14 @@ export class SessionCard {
     // a pressed mouse or one resting on the view (ui.md §5.3): the view stays put.
     const held = this.#placed && (this.#touches || this.#pressing || this.#hovering);
     if (this.#sticking() && drawn && sc.getClientRects().length && !held) {
-      this.#follow.after(!this.#placed);
+      // WebKit re-pins a placed view to the bottom; answers that slide with it are the app's move,
+      // not the reader's scroll, so they take no click for a moment (#9554).
+      const repin = this.#placed && pinned && !(this.#s.question && this.collapse?.covered() > 0) && !browserAnchors(sc.ownerDocument);
+      const before = sc.scrollTop;
+      // A scroll the app makes leaves the header as it was.
+      const follow = () => this.#follow.after(!this.#placed || repin);
+      if (repin && this.collapse) { this.collapse.appScroll(follow); } else { follow(); }
+      if (repin && sc.scrollTop !== before) { this.#moves?.kept(sc, sc.scrollTop - before); }
       if (full.phase !== 'loading' || full.turns.length) { this.#placed = true; }
     }
     // Replacement can move the question after the history anchor aimed its smooth scroll.

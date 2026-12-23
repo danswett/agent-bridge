@@ -26,6 +26,7 @@ public sealed partial class DoorParityTests
             ["reason"] = "--reason", ["expects_reply"] = "--expects-reply", ["attachments"] = "--attach", ["request_id"] = "--request-id",
             ["reply_to"] = "--reply-to",
         }),
+        ["read_send_receipt"] = new("send status", "SendStatusCommands.cs", new() { ["request"] = "--request" }),
         ["launch_agent_session"] = new("fleet", "FleetLaunchCommands.cs", new()
         {
             ["machine"] = "--target", ["resume"] = "--resume", ["replaces"] = "--replaces", ["name"] = "--name", ["prompt"] = "--prompt",
