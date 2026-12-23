@@ -95,6 +95,7 @@ export class SessionOrder {
   // each role held by a session shown. A held role's row is the role's, so its successor inherits
   // its place, pin and group. Every method here takes a row's own key (host, line feed, session).
   #holders = new Map();
+  #staged = null;
   #holding = new Map();
   // Session ids the last arrange() showed on two or more machines: two sessions (host-session.js),
   // and a seat names a session, not its machine, so neither row is the role's.
@@ -134,9 +135,10 @@ export class SessionOrder {
   #keyOf(e) { return this.#k(keyOf(e)); }
 
   // holders: Map(sessionId -> roleId), from holdersFrom(seat-read).
+  // Copilot review (#9544): a read can land while a grab holds off arrange(), and rows on screen must keep resolving as
+  // they were arranged, so the holders wait for the next arrange() to take them with adoption.
   setHolders(holders) {
-    this.#holders = holders instanceof Map ? new Map(holders) : new Map();
-    this.#tellPins();
+    this.#staged = holders instanceof Map ? new Map(holders) : new Map();
   }
 
   isPinned(key) { return this.#state.pinned.includes(this.#k(key)); }
@@ -272,6 +274,7 @@ export class SessionOrder {
   // Returns { pinned, sessions, ended }: the first two are entries, in order; ended is
   // [{ hostId, session, endedAt }], the most recently ended first.
   arrange(entries, { nameOf = () => '', shows = () => true, settled = () => true } = {}) {
+    if (this.#staged) { this.#holders = this.#staged; this.#staged = null; this.#tellPins(); }
     const hostOf = new Map();
     this.#twice = new Set();
     for (const e of entries) {
