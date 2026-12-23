@@ -745,6 +745,21 @@ public sealed class McpServerTests
         Assert.Equal((cli, (string?)printed["outcome"], (string?)printed["code"]), ((int?)answer["exit_code"], (string?)answer["outcome"], (string?)answer["code"]));
     }
 
+    // The host stopping after tool discovery leaves no connection to ask: the same hostUnavailable, not an isError text.
+    [Fact]
+    public async Task Read_send_receipt_reports_a_stopped_host_as_cli_send_status_does()
+    {
+        var conn = new Conn("agent:m/s", "sessions.read");
+        var calls = 0;
+        var replies = await RunAsync(() => Task.FromResult<IMcpConnection?>(calls++ == 0 ? conn : null),
+            """{"jsonrpc":"2.0","id":1,"method":"tools/list"}""", Call(2, "read_send_receipt", $$"""{"request":"{{Sent}}"}"""));
+        var result = replies[1]["result"]!;
+        Assert.NotEqual(true, (bool?)result["isError"]);
+        var answer = result["structuredContent"]!;
+        Assert.Equal(("error", "hostUnavailable", Sent, 3), ((string?)answer["outcome"], (string?)answer["code"], (string?)answer["request"], (int?)answer["exit_code"]));
+        Assert.Empty(conn.Ops);
+    }
+
     [Theory]
     [InlineData("{}")]
     [InlineData("""{"request":"0F8FAD5B-D9CB-469F-A165-70867728950E"}""")]

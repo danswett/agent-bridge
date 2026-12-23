@@ -233,7 +233,12 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             var a = Validate(name, args);
             // Resolved before connecting: opening the connection already sends hello and registers the inbox reader (#6862 N8c).
             var role = name == "launch_agent_session" ? Role(a) : null;
-            if (await Connect() is not { } conn) { throw new McpToolException($"{Product.Name} is not running on this machine.", McpFailure.Unavailable); }
+            if (await Connect() is not { } conn)
+            {
+                // CLI send status answers a host it cannot reach this way; so does its MCP door.
+                if (name == "read_send_receipt") { return Shown(Receipted((new("error", "hostUnavailable", (string)a["request"]!), 3))); }
+                throw new McpToolException($"{Product.Name} is not running on this machine.", McpFailure.Unavailable);
+            }
             if (!Allowed(conn, tool)) { throw new McpToolException($"{name} is not available on this connection.", McpFailure.Refused); }
             if (name == "read_inbox")
             {
@@ -276,16 +281,21 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 "wait_for_launch" => await McpTools.PipeAsync(conn, LaunchWatch.Op, a, ct),
                 _ => await McpTools.LaunchOptionsAsync(conn, ct),
             };
-            return new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = value.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) }), ["structuredContent"] = value };
+            return Shown(value);
         }
         catch (Exception e) when (e is not OperationCanceledException) { return Failure(e.Message); }
 
+        static JsonObject Shown(JsonObject value) =>
+            new() { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = value.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) }), ["structuredContent"] = value };
+
         // #6861 S2: the connection already said hello, so the CLI's own lookup runs with no token and answers the same.
-        async Task<JsonObject> Receipt(IMcpConnection conn, string request)
+        async Task<JsonObject> Receipt(IMcpConnection conn, string request) =>
+            Receipted(await SendStatusCommands.ExecuteAsync(request, null, (op, data) => conn.CallAsync(op, data, ct: ct), TextWriter.Null));
+
+        static JsonObject Receipted((SendStatusCommands.Status Status, int Exit) result)
         {
-            var (status, exit) = await SendStatusCommands.ExecuteAsync(request, null, (op, data) => conn.CallAsync(op, data, ct: ct), TextWriter.Null);
-            var value = JsonSerializer.SerializeToNode(status, ProtocolJson.Options)!.AsObject();
-            value["exit_code"] = exit;
+            var value = JsonSerializer.SerializeToNode(result.Status, ProtocolJson.Options)!.AsObject();
+            value["exit_code"] = result.Exit;
             return value;
         }
     }
