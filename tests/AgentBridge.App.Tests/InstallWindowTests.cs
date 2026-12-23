@@ -326,6 +326,24 @@ public sealed class InstallWindowTests
         finally { File.Delete(file); }
     }
 
+    // #8782 review: a save writes what changed since the preferences it started from, so a setting another app session saved
+    // meanwhile, which this one did not change, is kept rather than written over with what this one read before.
+    [Fact]
+    public void A_save_keeps_a_setting_another_session_saved_since_this_one_read()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            var mine = AppPreferences.Load(file);
+            (AppPreferences.Load(file) with { AutoUpdate = false }).Save(file, AppPreferences.Load(file));
+
+            (mine with { Toasts = false }).Save(file, mine);
+            var after = AppPreferences.Load(file);
+            Assert.Equal((false, false, true), (after.AutoUpdate, after.Toasts, after.UpdateWhenMigrated));
+        }
+        finally { File.Delete(file); }
+    }
+
     // #8782 review: a first start, with no file yet, saves the marker alone, so a hold set before the next start is kept.
     [Fact]
     public void A_start_with_no_preferences_file_saves_the_marker_alone()

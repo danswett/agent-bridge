@@ -373,15 +373,17 @@ public sealed record AppPreferences
         return saved == JsonNamingPolicy.CamelCase.ConvertName(nameof(UpdateWhenReady.RestartToUpdate));
     }
 
-    // Whole, as settled, and one at a time with every other app session's save and migration (#8782 review). Only what this
-    // save changes is written into the file as it is under that lock, so a value this version does not know is kept (a later
-    // whenUpdateReady, which reads as RestartToUpdate, or a field it has no property for), as the migration's write keeps it.
-    public void Save(string path)
+    // As settled, and one at a time with every other app session's save and migration (#8782 review). Only what this save
+    // changes is written into the file as it is under that lock: what changed since `from`, the preferences as this session
+    // last loaded or saved them, so a setting another session saved meanwhile is kept; without it, what differs from the file.
+    // Either way a value this version does not know is kept (a later whenUpdateReady, which reads as RestartToUpdate, or a
+    // field it has no property for), as the migration's write keeps it.
+    public void Save(string path, AppPreferences? from = null)
     {
         var settled = Settled();
         using var exclusive = Exclusive(path);
         var text = File.Exists(path) ? File.ReadAllText(path) : null;
-        Write(path, text is not null && Read(text) is { } onDisk ? Patched(text, onDisk, settled) : JsonSerializer.SerializeToUtf8Bytes(settled, Json));
+        Write(path, text is not null && (from ?? Read(text)) is { } before ? Patched(text, before, settled) : JsonSerializer.SerializeToUtf8Bytes(settled, Json));
     }
 
     static AppPreferences? Read(string text)
