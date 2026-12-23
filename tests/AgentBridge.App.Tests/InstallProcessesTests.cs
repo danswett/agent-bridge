@@ -113,6 +113,22 @@ public sealed class InstallProcessesTests
 
         Assert.Equal(passes, Install.LauncherPassesSwitch(pair));
     }
+
+    // #9650 IFRH6: a walk stopped at a parent it could not read (Linux hidepid) leaves only the launcher, read in part: who
+    // started it is unknown, never a known absence of the root alias; nor is a host read so a helper.
+    [Fact]
+    public void A_chain_read_in_part_tells_no_root_alias_and_no_helper()
+    {
+        var launcher = P(301, In(Slot, "agent-bridge-hostw"), 1);
+        var host = P(400, In(Slot, "agent-bridge-host"), 3);
+        var read = new Dictionary<int, ProcessAncestry> { [301] = new([launcher], false), [400] = new([host], false) };
+        var install = new InstallProcesses(Root, () => [400], pid => InstallProcesses.Chain(read[pid]), () => [301]);
+
+        Assert.Equal((false, (PeerProcess?)null), install.RootAliasAbove(launcher));
+        Assert.Null(install.In(Slot));
+        Assert.Null(install.PairIn(Slot));
+        Assert.Equal((true, (PeerProcess?)null), new InstallProcesses(Root, () => [], pid => InstallProcesses.Chain(new([launcher], true))).RootAliasAbove(launcher));
+    }
 }
 
 [CollectionDefinition("working-folder", DisableParallelization = true)]

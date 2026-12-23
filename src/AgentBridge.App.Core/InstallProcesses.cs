@@ -21,7 +21,13 @@ public sealed class InstallProcesses(string root, Func<IReadOnlyList<int>> hosts
 
     // This session's processes: every agent-bridge-host in it, every agent-bridge-hostw apart, and each one's ancestry
     // (itself first) as the OS reports it.
-    public static InstallProcesses ForThisMachine(string root) => new(root, () => Running(Host), ProcessChain.Of, () => Running(Launcher));
+    public static InstallProcesses ForThisMachine(string root) => new(root, () => Running(Host), pid => Chain(ProcessChain.Read(pid)), () => Running(Launcher));
+
+    // An ancestry read in part (the walk stopped at a process it could not read: Linux hidepid, say) ends in an unreadable
+    // entry, so what sits above what was read is unknown, never absent: no root alias known missing, no host taken for a
+    // helper (#9650 IFRH6).
+    internal static IReadOnlyList<PeerProcess> Chain(ProcessAncestry ancestry) =>
+        ancestry is { Complete: false, Processes: [_, ..] read } ? [.. read, new PeerProcess(0, null, null)] : ancestry.Processes;
 
     static IReadOnlyList<int> Running(string image)
     {
