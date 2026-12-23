@@ -739,6 +739,11 @@ public sealed class DelegatesTests : IAsyncLifetime
 
         ui.Post(() => d.Place([new("t2", Now.AddMinutes(-10))], liveTurn: "t2", start: false, retained: ["t2"]));
         Assert.NotSame(t1, TestUi.Read(() => d.GapAfter("t1")));
+
+        // The live gap's turn leaving in the same pass that moves the live exchange on: the gap it was handed back as goes too.
+        var t2 = TestUi.Read(() => d.GapAfter("t2"));
+        ui.Post(() => d.Place([new("t3", Now.AddMinutes(-5))], liveTurn: "t3", start: false, retained: ["t3"]));
+        Assert.NotSame(t2, TestUi.Read(() => d.GapAfter("t2")));
     }
 
     // A new message moves the live exchange's lines into the gap after the message before it: they

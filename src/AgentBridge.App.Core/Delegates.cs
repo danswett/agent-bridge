@@ -617,12 +617,13 @@ public sealed class DelegatesViewModel : Observable
         marks = [.. shown];
         this.liveTurn = liveTurn;
         this.start = start;
+        SyncEvents(session.Subagents ?? [], ctx.Time.GetUtcNow());
+        // After the sync, so a live gap it just handed back as history goes too if its turn has left.
         if (retained is not null)
         {
             var kept = retained as ISet<string> ?? retained.ToHashSet(StringComparer.Ordinal);
             foreach (var id in gaps.Keys.Where(id => id != liveGap && !kept.Contains(id)).ToArray()) { gaps.Remove(id); }
         }
-        SyncEvents(session.Subagents ?? [], ctx.Time.GetUtcNow());
     }
 
     // The lines in the gap after a message: the same object for as long as the card lives, so the
