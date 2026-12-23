@@ -91,9 +91,15 @@ One train runs at a time, in the merge step (`merge-step-v1`, environment `merge
    secrets, not the merge token. The verdict is read and acted on by main's code in the merge step, never by the
    candidate's. Main's own push run still follows each batch (below); T8, which would drop it, must not apply to
    a batch that changes a workflow, an action or the Quality tool.
-4. **Land.** When the candidate's pull request is green (`quality-gate` on the candidate's tip, read from the API as
-   GitHub Actions' check runs at their latest attempt; `landing-verdict`), the job squash-merges each member in order
-   with `expectedHeadOid`. Before each
+4. **Land.** When the candidate's pull request is green (`landing-verdict`), the job squash-merges each member in
+   order with `expectedHeadOid`. Green is the result the merge rule requires of any pull request, read for the
+   candidate: every `ci.yml` pull request run of the candidate's tip is finished, and both of that workflow's summing
+   checks, `quality-gate` and `app-gate`, succeeded in those runs. `quality-gate` does not cover the app's packaging
+   and tests (the `app-pack` and `app` jobs of the `main_green` list); `app-gate` does, with the plan's selection and
+   the Arm64 waiver, so neither alone is green. The result is bound to the run, not to "the latest check": a re-run
+   keeps the earlier attempt's gates in view until the new attempt makes its own, so while any run of the tip is
+   unfinished the verdict is pending, a gate counts only when it belongs to one of those runs, and the runs are read
+   again after the gates (a run or attempt that changed in between is pending). Before each
    merge it reads main's head and requires its tree to equal the candidate's tree at the step before. That is the
    base fence auto-arm lacks today ("no base-sha fence exists", auto-arm.yml). A member whose head moved, or a main
    that moved, stops the landing there. Before the first merge it also requires the tree the ring tested (the
@@ -209,7 +215,7 @@ What stops when it is on:
 - O2: a ruleset for `landing/**`: only the automation App may create, update or delete these branches. Without it the
   train stays in `shadow` at most.
 - O3: `MERGE_STEP=on`. Its open preconditions are unchanged by this design: the `merge-step` environment holds no
-  secret yet and the repository-level copy of the App key remains (#9097), and #8560 is unmerged.
+  secret yet and the repository-level copy of the App key remains (#9097). #8560 has merged (Dec 22).
 - O4: required checks on main do not change in any phase.
 - O5: #8759: hold it unmerged unless Route A is chosen.
 - O6: how much `on` must guarantee. DECIDED, owner, Dec 22 08:38 PT, relayed by the Chief: squash landing is
@@ -218,7 +224,9 @@ What stops when it is on:
   run, as every merge is today (section 4, step 4). To rule that out, land a batch by fast-forwarding main to the
   tested candidate: the only atomic form. It needs the automation App allowed to update main without a pull request,
   and members would show as closed with a comment naming their commit, not as merged. The fast-forward stays an
-  option, to be decided from how often a landing stops on the fence under `on`.
+  option, to be decided from two counts under `on`, kept apart: landings that stopped before a merge because main had
+  moved (nothing untested reached main), and misses found only after a merge, by the tree check that follows each
+  squash and the last one (an untested tree did reach main). The second is the race this decision is about.
 - For the Chief, not the owner: the variable `AB_LANDING_TRAIN_LOGIN` (#9377) names the train's bot login. It must be
   the automation App's bot, never a person's login.
 
@@ -228,14 +236,14 @@ What stops when it is on:
 | --- | --- | --- |
 | T1 | this document, and the status updates in stacked-layer-ci.md | |
 | T2 | `landing-plan`: picks members and order from a snapshot, pure, with the member checks from #8759; prints in `shadow` | T1 |
-| T3 | the candidate builder (API only), conflict ejection, branch clean-up; `shadow` only | T2 |
+| T3 | the candidate builder (API only), conflict ejection, branch clean-up. It writes a scratch branch even without publishing, so `shadow` never runs it: that mode stops at `landing-plan` | T2 |
 | T4 | `ci.yml`: the candidate's pull request (branch `landing/**` and the train's bot author) skips the receipt wait and the merge rule's static rules (#9377) | T3 |
 | T5a | `landing-verdict`: the ring's answer for a candidate (#9493) | T4 |
 | T5b | `landing-land`: both tree checks, landing, the after-check; in two pull requests, the first a no-change extraction from the merge step | T5a |
-| T5c | `landing-train`: the candidate's pull request opened and closed, halving after a red batch; then the merge job's step for it and candidates left out of the merge step's list | T5b; `on` needs O2, O3 |
-| T5d | the deadline, comments on members, candidates left out of sweeps and counts | T5c |
+| T5c | `landing-train`: the candidate's pull request opened and closed, halving after a red batch; then the merge job's step for it and candidates left out of the merge step's list. The step can run in `shadow` from here | T5b |
+| T5d | the deadline, comments on members, candidates left out of sweeps and counts. `on` waits for this slice as well as O2 and O3: without the deadline a candidate with no verdict holds the only train (section 6), and live candidates would be in the ordinary sweeps and counts | T5c |
 | T6 | the batch checkpoint in `carry`; one train a run in place of one pull request a run | T5 |
-| T7 | refresh of heads whose run failed on a red main (extends #8560); the merge step on main now refreshes stale heads itself (`FRESHNESS_REFRESH`), so this is only what that leaves | #8560 |
+| T7 | refresh of heads whose run failed on a red main. #8560 (merged) refreshes only heads refused for staleness alone, and only when `FRESHNESS_RULE` and `FRESHNESS_REFRESH` are both `on`; section 8 leaves `FRESHNESS_RULE` unset. T7 can reuse its mechanism but needs its own trigger: a run that failed because main was red | #8560 |
 | T8 | main accepts the candidate's run for an identical tree | Quality's written agreement (`quality/pr-result-reuse.md`) |
 | T9 | runbooks and rules: waves, push-pause and the lanes retire; `quality/README.md` and AGENTS.md record the train | T5 |
 
