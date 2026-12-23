@@ -538,7 +538,8 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     sealed class NoSessions(SessionProcess? process = null) : AgentBridge.Host.Core.ISessionSource
     {
         public long Revision => 0;
-        public event EventHandler<AgentBridge.Host.Core.SessionChange>? Changed { add { } remove { } }
+        public event EventHandler<AgentBridge.Host.Core.SessionChange>? Changed;
+        public void Raise() => Changed?.Invoke(this, new(AgentBridge.Host.Core.SessionChangeKind.Upserted, S, null, 1));
         public IReadOnlyList<Session> Snapshot() => [];
         public Session? Get(string id) => id == S && process is not null ? new() { Id = S, Agent = AgentKind.Copilot,
             ProcessId = process.Id, Status = SessionStatus.Idle, Activity = new(),
