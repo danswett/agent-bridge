@@ -1431,23 +1431,11 @@ function announceHealth(list, machines, healths) {
   region.textContent = said.join('. ');
 }
 
-// A machine's health band: its word, each with a shape-distinct icon, and how old it is.
+// The roster's band (fleet-card.js): its word, each with a shape-distinct icon, and how old it is.
 const HEALTH_WORDS = {
   healthy: ['\u25cf', 'Healthy'], tight: ['\u25d0', 'Tight'], full: ['\u25a0', 'Full'],
   'not-measured': ['\u25cb', 'Not measured yet'], offline: ['\u2298', 'Offline'],
 };
-
-// A live roster record's health band (roster.md `health.load`), or null: never a figure.
-export function rosterHealth(record) {
-  const load = record?.health?.load;
-  if (load == null || typeof load !== 'object') { return null; }
-  const measuredAt = typeof load.measuredAt === 'string' ? Date.parse(load.measuredAt) : NaN;
-  return {
-    word: ['healthy', 'tight', 'full'].includes(load.value) ? load.value : 'not-measured',
-    state: ['fresh', 'partial', 'stale', 'unavailable'].includes(load.state) ? load.state : null,
-    measuredAt: Number.isFinite(measuredAt) ? measuredAt : null,
-  };
-}
 
 // "Updated 12 s ago" or "Last measured 4 min ago", from the record's time (ui.md §6.6.1 rule 3).
 function measurementAge(health, now) {
@@ -1484,12 +1472,10 @@ function machineHealth(health) {
     h('span', { class: 'tile-health-word' }, word));
 }
 
-// A held session's place in the Running counts (ui.md §6.6.1 rule 5): one that waits on a person
-// first, as its row says, then what the host says it is doing.
+// A session's place in the Running counts (ui.md §6.6.1 rule 5), as fleet-card.js read its roster state.
 const RUNNING_WORDS = [['working', 'working', 'Working'], ['idle', 'idle', 'Idle'], ['needs', 'needs you', 'Needs you'], ['ending', 'ending', 'Ending']];
 function runningState(session) {
-  if (sessionStatus(session).tone === 'needs') { return 'needs'; }
-  return ['working', 'ending'].includes(session.status) ? session.status : 'idle';
+  return RUNNING_WORDS.some(([s]) => s === session.running) ? session.running : 'idle';
 }
 
 // "3 working · 5 idle · 1 needs you", zero counts left out; null with nothing held.
@@ -1514,21 +1500,35 @@ function runningRow(session, hidden) {
     detail ? h('span', { class: 'tile-running-detail' }, detail) : null);
 }
 
+// The Running line. A live roster is the truth: complete and empty is "No sessions running", and a
+// partial one (roster.md, Dual view) says so with its total. Without one, the host's line 2 count.
+function runningLine(sessions, raw, roster) {
+  const counts = runningCounts(sessions);
+  if (roster && !roster.complete) {
+    if (counts) { return `${counts} \u00b7 partial${roster.total != null ? `, ${sessions.length} of ${roster.total}` : ''}`; }
+    return roster.total != null ? `${roster.total} sessions \u00b7 none listed` : 'Partial \u00b7 none listed';
+  }
+  if (counts) { return counts; }
+  if (roster) { return 'No sessions running'; }
+  return !raw?.sessions ? 'Not reported yet' : raw.sessions.startsWith('0 ') ? 'No sessions running' : raw.sessions;
+}
+
 // A machine's tile (#1147 S1), its sections in one order: Header, Health, Can run, Running, Actions.
 // Only what a host reports is shown; freshness is not a health diagnosis. Can run is not reported to
 // this page yet, so it is hidden (rule 4).
-function machineTile({ name, header = null, raw, health, now, bars = null, sessions = [], onSelect, onLaunch, more, expanded = false, showAll = false }) {
+function machineTile({ name, header = null, raw, health, now, bars = null, sessions = [], roster = null, onSelect, onLaunch, more, expanded = false, showAll = false }) {
   const why = raw?.held ? `Discovery is held: ${raw.held}` : raw?.readOnly ? `This machine is view only: ${raw.readOnly}` : null;
-  const running = runningCounts(sessions) ?? (!raw?.sessions ? 'Not reported yet' : raw.sessions.startsWith('0 ') ? 'No sessions running' : raw.sessions);
+  const running = runningLine(sessions, raw, roster);
   const folded = showAll ? 0 : Math.max(0, sessions.length - RUNNING_SHOWN);
-  const more5 = folded ? h('button', { type: 'button', class: 'button secondary small tile-running-all', 'aria-label': `Show all ${sessions.length} running sessions on ${name}`, onclick: (e) => {
+  const showWord = !roster || roster.complete ? `Show all ${sessions.length}` : roster.total != null ? `Show ${sessions.length} of ${roster.total}` : `Show ${sessions.length} listed`;
+  const more5 = folded ? h('button', { type: 'button', class: 'button secondary small tile-running-all', 'aria-label': `${showWord} running sessions on ${name}`, onclick: (e) => {
     const list = e.currentTarget.previousElementSibling;
     list.dataset.all = 'true';
     const rest = [...list.children].filter((li) => li.hidden);
     rest.forEach((li) => { li.hidden = false; });
     e.currentTarget.remove();
     rest[0]?.focus();
-  } }, `Show all ${sessions.length}`) : null;
+  } }, showWord) : null;
   const contents = h('div', { hidden: !expanded },
     sessions.length ? h('ul', { class: 'tile-running-list', role: 'list', 'aria-label': `Running sessions on ${name}`, dataset: showAll ? { all: 'true' } : {} },
       sessions.map((session, i) => runningRow(session, i >= sessions.length - folded))) : null,
@@ -1581,12 +1581,14 @@ function machineRow({ id, name, select = null, selected = false, facts, state, o
   return h('li', { class: `machine${offline ? ' offline' : ''}${selected ? ' selected' : ''}`, dataset: { deviceId: id, deviceName: name } }, drawn ?? block, drawn ? null : errors);
 }
 
-export function renderMachines(list, { presence, me, current, onSelect, onLaunch = () => {}, status = () => '', facts = null, sessions = () => [], health = () => null, load = () => null, known = null, forget = null, updates = null, signInDevices = null, diagnose = null, now = Date.now() }) {
+export function renderMachines(list, { presence, me, current, onSelect, onLaunch = () => {}, status = () => '', facts = null, sessions = () => [], health = () => null, roster = () => null, load = () => null, known = null, forget = null, updates = null, signInDevices = null, diagnose = null, now = Date.now() }) {
   const hosts = presence.filter((d) => d.id !== me && d.kind === 'host');
-  // Activity reorders the store, but must not replace a tile's controls mid-press.
+  // Activity reorders the roster's list, but must not replace a tile's controls mid-press.
   const runningSessions = new Map(hosts.map((d) => [
     d.id, [...sessions(d.id)].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
   ]));
+  // Whether each list is all of it (fleet-card.js): a known-empty roster is not missing data.
+  const rosters = new Map(hosts.map((d) => [d.id, roster(d.id) ?? null]));
   const all = current === ALL;
   const offline = offlineMachines({ presence, known, me });
   // Presence, not the record, is online truth: an offline machine reads Offline whatever it last sent.
@@ -1632,7 +1634,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   // update of every machine shown, and a button replaced between a tap's touch and its release
   // takes no click: a tap at startup, with every machine sending its sessions, was lost.
   const key = JSON.stringify([current, together, allSaid, updates?.updatingAll === true, hosts.map((d) => [d.id, d.name, lines.get(d.id).key, rows.get(d.id).key, signInRows.get(d.id).key, diagnoses.get(d.id).key,
-    runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context])]),
+    runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context]), rosters.get(d.id)]),
     // lastSeen itself, not only how it reads: Forget sends it, to tell a machine that came back.
     offline.map((k) => [k.id, k.name, k.lastSeen, k.start ?? null, ago(k.lastSeen, now), forget?.stateOf(k.id) ?? null, rows.get(k.id).key]), !!forget, [...restarting], leftNow.map((id) => [id, rows.get(id).key])]);
   const ageKey = JSON.stringify(hosts.map((d) => { const b = loads.get(d.id); return [d.id, healths.get(d.id)?.word ?? null, measurementAge(healths.get(d.id), now), b?.state, b?.cpu, b?.memory]; }));
@@ -1666,7 +1668,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
       id: d.id, name: d.name, select: () => onSelect(d.id), selected,
       facts: lines.get(d.id).el, state: selected ? 'Viewing' : 'Online',
       tile: (header) => machineTile({
-        name: d.name, header, raw: facts?.(d.id) ?? null, health: healths.get(d.id), now, bars: loads.get(d.id), sessions: runningSessions.get(d.id), onSelect: () => onSelect(d.id), onLaunch: () => onLaunch(d.id),
+        name: d.name, header, raw: facts?.(d.id) ?? null, health: healths.get(d.id), now, bars: loads.get(d.id), sessions: runningSessions.get(d.id), roster: rosters.get(d.id), onSelect: () => onSelect(d.id), onLaunch: () => onLaunch(d.id),
         more: [rows.get(d.id).el, signInRows.get(d.id).el, diagnoses.get(d.id).el], expanded: expanded.has(d.id), showAll: showingAll.has(d.id),
       }),
     });

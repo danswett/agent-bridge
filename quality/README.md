@@ -838,7 +838,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    an owner or Chief call, may dispatch `critical-release` with a reason. A `release=dev` or `release=train` dispatch
    of `ci.yml` on main is the release dispatch (validation-rings design §3.10): before any build, the plan job's
    guard refuses it unless that commit's `ci.yml` push run and its `Full <sha>` run (not skipped or cancelled) are
-   green, the latest finished daily `schedule` run isn't red (one red only on the waived win-arm64 legs, #2454, isn't), and the commit isn't already the latest release; `dev`
+   green, the newest finished daily ring isn't red (one red only on the waived win-arm64 legs, #2454, isn't; the daily ring is the newest completed `schedule` run or `Ring <sha>` dispatch on main, red or green, and one over 36 hours old means wait), and the commit isn't already the latest release; `dev`
    is also refused once 4 `dev` or `critical` releases are running, succeeded or published (a red run whose `publish`
    job succeeded) in the last 24 hours (`critical` counts but is never refused; `train` doesn't count). Under the
    publish lock, `publish` checks again: main's head must be the commit or one whose R0 and R1 passed, and the commit
@@ -854,6 +854,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    `queue` yet: workflow-lint.yml allows only its exact publish/evaluate locations (#951, #1922). CodeQL,
    perf and the relay
    workflow run apart and don't hold a release.
+   A **Ring** is a dispatch of main with `release=none` (titled `Ring <sha>`): the whole ring, which never publishes
+   and stands in for the daily `schedule` run. The CI lane dispatches one when the 04:17 PT cron is late or the newest
+   daily ring is over 36 hours old (owner P0, Dec 22).
 8. **Keeping the selector honest:** a whole-ring run (ring 2, every gated job) also says in its
    summary which jobs ring 1 chose for the same change. For every ring-2
    failure, a nightly job asks whether ring 1's selection for that PR would have included
@@ -1461,6 +1464,14 @@ a next-free-worker queue (four hosted processes, the existing share cap self-hos
 must leave complete, correctly attributed TRX and coverage; project coverage merges into the shard's report. Explicit empty shards record no work.
 An empty ring/shard intersection is accepted only with complete zero-result TRX; missing or malformed evidence fails. Exception cleanup kills an owned worker's
 whole process tree; a forced termination of the parent cannot run that cleanup. Each child publishes its summary on completion with synchronized appends, preserving completed retry ledgers if another worker times out. Worker output reaches the job log as it is written, so a job timeout cannot hide a failure line from main's rerun. Native `ProductTestShardsTests` cover execution and refusal parity; the legacy source/offline checks remain for a separate deletion cut. `ProductShardGateCommandTests` cover the unchanged completeness gate and exact Arm64 waiver.
+**Guard classes first.** The reflection guards `QuarantineTests` (App.Tests) and `InjectorArchitectureTests` (Host.Tests) used to fail 15 to 25 minutes into a
+long shard. `product`'s step "Guard classes first, where this shard runs them" calls `product-test-shards` with the main step's plan and filter plus
+`--first-classes QuarantineTests,InjectorArchitectureTests`, right after the build. Membership is the plan's: for each selected project the plan runs in this shard,
+it reads the built assembly's test names from metadata (as `shard-verify` does) and keeps the tests the plan routes here (`RunningShards`) whose class has one of
+those simple names; no shard number is written down, and a shard holding neither is a no-op. Each holding project runs `(filter)&(plan's filter)&(FullyQualifiedName~Class.)`
+once, never retried (they are guards), with TRX and coverage in `TestResults/first-classes`, its own directory (each project's TRX must be its assembly's), which the main
+run merges into the shard's coverage and stage-ci-diagnostics publishes with the rest, so `shard-plan` still sees those classes. Its `test-filter` output, TEST_FILTER
+`&FullyQualifiedName!~Class.` for each class found (at most 2,000 characters), is the main step's TEST_FILTER, so they don't run twice.
 **The typed-delivery contract is required and never retried (#4791).** A failed `TypedDeliveryContractTests` or
 `TypedDeliveryContractGuardTests` case keeps the job red with no retry, and main's known-flake rerun leaves it red
 even when a flake issue names it. A failed or timed-out job whose log is unreadable, or holds a contract failure line
@@ -1593,6 +1604,7 @@ every pull request (same-repository, not `fixes-main`: listed Windows shards to 
 a main push that finds that many earlier main-push runs unfinished runs those shards and `product-complete` hosted instead. With `AB_CI_MAIN_LANES` set to `2` or `3`, first-attempt main pushes share that many concurrency groups by the last digit of the run number, so GitHub keeps one run going and the newest waiting in each and drops superseded waiting runs without any runner; `main-spill` is off while it is set ([ci-runners.md](../docs/design/ci-runners.md), "Main's lanes"). Fork PRs use hosted runners for all shards.
 With `AB_CI_MAIN_LINUX=true`, a push to main (and nothing else) runs its light jobs and its listed Ubuntu shards (never `coalesce`, whose token can write) on
 `ab-ci-linux` whatever `AB_CI_LINUX_PRODUCT` says ([ci-runners.md](../docs/design/ci-runners.md#mains-linux-jobs-on-ab-ci-linux-ab_ci_main_linux)).
+With `AB_CI_LINUX_LIGHT_LABEL=true` those light jobs (not the shards) ask for `ab-ci-linux-light` instead, a label SRE also gives Linux runners that take no product shard.
 Only with `AB_CI_LINUX_PRODUCT=true` do Ubuntu product shards use idle `[self-hosted, linux, x64, ab-ci-linux]` capacity from that
 same isolated inventory, up to three shards (2-4), independently of the Windows pool switches.
 Shard 1 stays hosted so its named relay Docker container and port binding cannot leak across jobs.
@@ -2054,9 +2066,24 @@ A green run says nothing about a main it never saw.
   `arm: no reason=stale head=<40 hex> base=<40 hex|unknown> age-hours=<n.n> run=<id>`. `base` is the newest commit of main at or
   before the run's creation, when it is among main's last 100. Beside any other refusal, and when the age is unreadable, the
   ordinary `arm: no reason=...` lines are printed, with `freshness stale: ...` among them.
-- **Refreshing a stale pull request by hand**, until the automatic refresh lands: close and reopen it (one at a time, at most two
-  in flight) so CI runs on a new merge with current main, then re-arm with `gh pr merge --auto --squash --match-head-commit <head>`.
-  A re-run does not help: it tests the old merge commit again. Never close and reopen a pull request another open one is based on.
+- **The refresh** (merge-step, so only with `MERGE_STEP` on). A ready pull request into main that arm-check refuses only as stale
+  (its stale line, above) is closed and reopened so CI runs on a new merge with current main, with one comment saying why, when
+  `FRESHNESS_REFRESH` is `on`; otherwise merge-step logs `#<n> would refresh at <head>: ...`. It never refreshes a draft, one from
+  another repository, one another open pull request is based on, one that conflicts with main (`DIRTY`: GitHub runs no CI on it, so
+  a refresh would only repeat), one whose CI is queued or running, one it refreshed at the same head less than
+  `FRESHNESS_MAX_AGE_HOURS` ago (its comment's head marker: a reopen that starts no CI run is not closed again each run), or one
+  whose suites it can't all read; anything it can't read is no refresh, logged `#<n> not refreshed at <head>: <why>`. At most `FRESHNESS_REFRESH_MAX`
+  (default 2; a value that isn't a count refreshes none) a run, oldest first. Just before the close it reads the pull request again and
+  judges it again: arm-check must still refuse it only as stale at the same head, and the guards and the stack-base read must
+  still pass, so a push, CI run, hold or failed receipt since the snapshot is not closed; GitHub's close takes no expected head, so a push
+  in the moment between that read and the close is the residual. It reopens it at once and then posts its comment; a run whose
+  reopen fails (an `::error::` and a summary line) closes nothing more. A close that reports failure may still have been applied,
+  so the reopen is sent then too and the run fails. The step execs merge-step, so a cancelled run's signal
+  reaches it: it then judges no further pull request and starts no close, and reopens one it has closed. A runner lost between
+  the close and the reopen is the residual.
+  Turn it on after `FRESHNESS_RULE=on` and `MERGE_STEP=on`; to stop, set it to `off`.
+  By hand, as before: close and reopen it (never one another open pull request is based on), then re-arm with
+  `gh pr merge --auto --squash --match-head-commit <head>`. A re-run does not help: it tests the old merge commit again.
 Neither freshness nor CI/review carry-over releases a held phase or admits a PR.
 Changes to `merge-rule.yml` are themselves ENTIRE-review changes. The existing
 merge rule and its other gates remain in force; this table does not change the
@@ -2257,6 +2284,16 @@ head and its `merge-rule-generation` checkpoint, read again in one query just be
 generation the snapshot judged (`repository.main`) and still posted by the `status_poster` (another writer's
 checkpoint under that name merges nothing and is named in the summary). Its runs share one group (`merge-step`), so
 its merges never race each other. Anything else merges nothing until the next Merge rule run or sweep; an unreadable main fails the step.
+`agent-bridge-quality landing-plan` (docs/design/landing-train.md, slice T2) prints the batch a landing train would take:
+the merge step's candidates, judged through the merge step's own snapshot and `arm-check`, oldest first, up to `--max`
+(8), all read on one main commit and generation. It only reads: it never disarms, merges, comments or writes a ref, and no
+workflow runs it yet (`LandingPlanTests`).
+`agent-bridge-quality landing-candidate` (slice T3) builds that batch's candidate through GitHub's API only: for each member
+it has GitHub merge the exact head into a scratch branch (`landing-scratch/NAME`), then writes one single-parent commit with
+the merge's tree on the candidate's tip, which is the parent and tree GitHub's squash of that member onto main will have. A
+member that conflicts or adds nothing is left out; any other failure stops the build with nothing published. The scratch
+branch is deleted at the end, and only `--publish on` with main unmoved creates `landing/NAME`. It never merges a pull
+request or touches main, it needs a token that may write contents, and no workflow runs it yet (`LandingCandidateTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
@@ -2511,7 +2548,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   waiting or pending, means waiting; that judge in progress with a start means running (the `backstop` job never
   counts). A re-read costs 2 of 20 reads a sweep, so at most 10 runs are checked (the script acts on 15); the rest
   wait for the next sweep. A run with neither a pull request nor a head_sha is skipped; a listing missing workflow_runs
-  or total_count, or short of its total_count, refuses before any write; an unwritable ghost file refuses before any
+  or total_count refuses before any write. One short of its total_count (run 51066043747: GitHub counted pending runs
+  it never listed) or past the page cap warns and sweeps what it listed, keeping the ghost and holder files whole: a run
+  is not newest only beside a newer listed run, so a missing one can only keep a run. An unwritable ghost file refuses before any
   read, and a failed ghost save still prints every action and exits 1. Pull-request state comes from the sweep's single
   GraphQL snapshot, so a pull request that changes after it is a bounded race: the only write it can lead to is a plain
   cancel of a run the fresh re-read confirms still queued, waiting or pending (2 reads, as above), with that run's

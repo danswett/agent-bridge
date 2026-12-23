@@ -2022,9 +2022,9 @@ test('a question that arrives while another page is shown takes no click when Se
   const v = await open(page, CODEX);
   // Tools picked as a tab, then the inspector shown: Tools moves into it, and the conversation
   // is on screen again though Tools is still the tab picked.
-  await v.getByRole('button', { name: 'Hide inspector' }).click();
+  await v.getByRole('button', { name: 'Hide the inspector' }).click();
   await v.getByRole('tab', { name: 'Tools' }).click();
-  await v.getByRole('button', { name: 'Show inspector' }).click();
+  await v.getByRole('button', { name: 'Show the inspector' }).click();
   await expect(v.locator('.stream-scroll')).toBeVisible();
   await go(page, 'settings');
   await page.evaluate(() => {
@@ -2051,10 +2051,10 @@ test('a question that arrives while another page is shown takes no click when Se
   await page.waitForTimeout(100);
   expect(await answers()).toBe(before);
 });
-test('a question that came while Tools was shown takes no click for a moment when Show inspector brings the conversation back', async ({ page }) => {
+test('a question that came while Tools was shown takes no click for a moment when Show the inspector brings the conversation back', async ({ page }) => {
   await openDemo(page);
   const v = await open(page, CODEX);
-  await v.getByRole('button', { name: 'Hide inspector' }).click();
+  await v.getByRole('button', { name: 'Hide the inspector' }).click();
   await v.getByRole('tab', { name: 'Tools' }).click();
   await expect(v.locator('.stream-scroll')).toBeHidden();
   await page.evaluate(() => {
@@ -2070,11 +2070,11 @@ test('a question that came while Tools was shown takes no click for a moment whe
   await page.waitForTimeout(600);
   const answers = () => page.evaluate(() => window.agentBridgeDemo.host.answerLog.length);
   const before = await answers();
-  // Show inspector, and a click where the question's first choice now is, in one go.
+  // Show the inspector, and a click where the question's first choice now is, in one go.
   const tapped = await page.evaluate(() => {
     const tap = (el) => el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
     const view = document.querySelector('.session-view[data-id="019a1b2c-codex-example"]');
-    tap([...view.querySelectorAll('button')].find((b) => b.getAttribute('aria-label') === 'Show inspector'));
+    tap([...view.querySelectorAll('button')].find((b) => b.getAttribute('aria-label') === 'Show the inspector'));
     const choice = view.querySelector('.question-slot .choice');
     if (!choice || !choice.getClientRects().length) { return false; }
     tap(choice);

@@ -602,7 +602,7 @@ test('bootstrap overflow releases pending changes, cancels retries on disconnect
 
 test('a relay-forced sign-out does not redraw the cleared page from the registry event stop() sends (#8913)', () => {
   const source = readFileSync(new URL('../../js/main.js', import.meta.url), 'utf8');
-  const registry = source.match(/^ {2}[^\n]*connection\.on\('registry'[^\n]*$/m)[0];
+  const registry = source.match(/^ {2}const undrawRoster = connection\.on\('registry'[^\n]*$/m)[0];
   const signedOut = source.match(/connection\.on\('signed-out', \(\) => \{[\s\S]*?\n {2}\}\);/)[0];
   const listeners = new Map(), events = [];
   const emit = (type) => { for (const fn of [...(listeners.get(type) ?? [])]) { fn(); } };
