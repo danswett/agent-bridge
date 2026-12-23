@@ -47,7 +47,7 @@ import { INBOX } from '../inbox.js';
 import { lastSegment, pathView, setFacts } from './meta.js';
 import { RowMenu } from './row-menu.js';
 import { DelegateDetail, DelegatesBlock, DelegateStrip } from './delegates-view.js';
-import { aloud, backgroundCounts, delegateEvents, delegateFold, delegateList, eventParts, liveVoice } from '../attribution.js';
+import { aloud, backgroundCounts, delegateFold, delegateGaps, delegateList, earlierLabel, eventParts, liveVoice } from '../attribution.js';
 import { delegateOf } from '../needs-you.js';
 import { enter, leave, scrollBehavior, slide, stopTravel } from './motion.js';
 import { CollapsingHeader, PHONE } from './collapse-header.js';
@@ -550,9 +550,19 @@ export class SessionCard {
   // A prompt the person didn't type (#489): remember a schedule's repeats and the disclosure state.
   #prompts = new PromptMemory();
   #promptOpen = false;
-  // The keys of the delegate event lines drawn, or null before the first: only a line arriving
-  // after that fades in.
-  #eventKeys = null;
+  // Each gap's group keeps the keys of the lines it drew, or null before the first: only a line
+  // arriving after that fades in.
+  #live = null;
+  #earlier = null;
+  // A focused control whose line went to a gap not yet drawn, and where; given it once it is.
+  #lostFocus = null;
+  // Gaps after an earlier message's turn, by that turn's id; the marks (turn ids and sent times)
+  // they are placed by, and whether the session's start is shown (§6.4, D1/D4).
+  #gapGroups = new Map();
+  #gapCount = 0;
+  #gapShape = '';
+  #marks = [];
+  #marksStart = false;
   #messageTimes;
   // The Delegates tab's count on a phone (#629): what the last update counted, and the width that shows it.
   #tabCounts = { running: 0, asking: 0 };
@@ -709,18 +719,11 @@ export class SessionCard {
     // name opening it; after its words and before what it is running now. Two or more lines
     // fold into one (D3): its button, the chevron ending it, then a link of its own to the
     // earliest delegate still working.
-    e.events = h('ol', { class: 'delegate-events', 'aria-label': 'Delegates started and finished', hidden: true });
-    e.foldText = h('span', { class: 'delegate-fold-label' });
-    // The button's name is the whole summary (aria-label); the chevron only shows which way it is.
-    e.foldToggle = h('button', { type: 'button', class: 'delegate-fold-toggle', 'aria-expanded': 'false', 'aria-controls': this.ids.events, onclick: () => this.#toggleEventFold() },
-      e.foldText, h('span', { class: 'delegate-fold-chevron', 'aria-hidden': 'true' }, designIcon('chevron', { size: 16 })));
-    e.foldWorking = h('button', { type: 'button', class: 'delegate-link delegate-fold-working', hidden: true, onclick: () => this.openDelegate(e.foldWorking.dataset.id) });
-    e.foldLines = h('ol', { class: 'delegate-fold-lines', id: this.ids.events, hidden: true });
-    e.fold = h('li', { class: 'delegate-fold' },
-      h('div', { class: 'delegate-fold-line' },
-        h('span', { class: 'delegate-event-mark' }, designIcon('delegate', { size: 16 })),
-        h('span', { class: 'delegate-fold-text' }, e.foldToggle, e.foldWorking)),
-      e.foldLines);
+    // Lines in the gap before an earlier message go after that message's turn (D1), each gap with
+    // its own list and fold; those older than the oldest message shown, in the Earlier line (D4).
+    this.#live = this.#eventGroup(this.ids.events);
+    ({ events: e.events, fold: e.fold, foldText: e.foldText, foldToggle: e.foldToggle, foldWorking: e.foldWorking, foldLines: e.foldLines } = this.#live);
+    this.#earlier = this.#eventGroup(`${this.ids.events}-earlier`, 'earlier');
     e.agentBlock = h('div', { class: 'agent-block' }, e.speaker, e.reasoning, e.truncated, e.dropped, e.response, e.events, e.tool);
     e.question = h('div', { class: 'question-slot' });
     this.#guardQuestion(e.question);
@@ -738,25 +741,50 @@ export class SessionCard {
       const before = sc.scrollHeight;
       const was = sc.scrollTop;
       const follow = this.#sticking() && this.#follow.canPin;
+      // What moved the answers before this change (an open fold drawn again in the same update) is
+      // found now, before the settle below takes where they are as the place to measure from.
+      this.#moves?.check();
+      // What is read is the first history node not wholly above the view: it is kept where it is, so
+      // what changes below it (a gap drawn or taken away) moves nothing. None: all of it is above.
+      const view = sc.getBoundingClientRect().top;
+      const at = (n) => n.getBoundingClientRect().top - view + sc.scrollTop;
+      const read = follow ? null : [...this.turns.element.children].find((n) => n.getClientRects().length && n.getBoundingClientRect().bottom > view);
+      const from = read ? at(read) : 0;
+      // An open question below what is read moves when what changes is between them (#8904).
+      const asked = () => {
+        const q = this.#guarded?.isConnected ? this.#guarded.getBoundingClientRect() : null;
+        return q && (q.top || q.bottom) ? q : null;
+      };
+      const asking = asked();
       change();
       const grew = sc.scrollHeight - before;
+      const above = read?.isConnected && read.getClientRects().length ? at(read) - from : grew;
       if (grew !== 0) {
-        // Following the end, to the end (whatever has grown below it too); reading, by what grew (or shrank) above.
+        // Following the end, to the end (whatever has grown below it too); reading, by what grew (or shrank) above what is read.
         // A smooth scroll to a question is cut short by setting scrollTop, so it is started again.
         const keep = () => {
           // Set from where it was, not added to where it is: the browser may have kept the place already.
-          if (follow) { sc.scrollTop = sc.scrollHeight; } else { sc.scrollTop = Math.max(was + grew, 0); }
+          if (follow) { sc.scrollTop = sc.scrollHeight; } else { sc.scrollTop = Math.max(was + above, 0); }
           const r = this.#revealing;
           if (r?.view.isConnected) { r.view.scrollIntoView({ block: 'nearest', behavior: r.behavior }); }
         };
         if (this.collapse) { this.collapse.appScroll(keep); } else { keep(); }
         this.#follow.remember();
-        // Our own scroll, keeping what is read where it was: not a move under a pointer.
+        // Our own scroll, keeping what is read where it was: not a move under a pointer. The answers
+        // still moved on screen if what changed is below what is read: that is one.
         this.#moves?.settle();
+        const asks = asking && asked();
+        if (asks && Math.abs(asks.top - asking.top) > 1) {
+          const v = sc.getBoundingClientRect();
+          if (Math.max(asking.bottom, asks.bottom) > v.top && Math.min(asking.top, asks.top) < v.bottom) { this.#movedUnder(); }
+        }
       }
     };
     this.turns.onSettled = () => this.#wantEarlier();
+    this.turns.onSliced = () => this.#retryLostFocus();
     this.turns.onLoadEarlier = () => this.#loadEarlier();
+    this.turns.gapNode = (id) => { const g = this.#gapGroups.get(id); return g && !g.events.hidden ? g.events : null; };
+    this.turns.leadNode = () => (this.#earlier.events.hidden ? null : this.#earlier.events);
     e.scroll = h('div', { class: 'stream-scroll' }, this.turns.element, e.stream);
     this.#watchHold(e.scroll);
     // An open question out of sight (#1657): one tap brings its card into view.
@@ -1120,70 +1148,152 @@ export class SessionCard {
 
   #eventState() {
     const key = `${this.hostId ?? ''}|${this.#s?.id ?? ''}`;
-    if (!EVENT_STATE.has(key)) { EVENT_STATE.set(key, { open: false, more: new Set() }); }
+    if (!EVENT_STATE.has(key)) { EVENT_STATE.set(key, { open: new Set(), more: new Set() }); }
     return EVENT_STATE.get(key);
   }
 
-  // The fold opened or closed (Disclosure, ui.md §5.3): its space opens at once and app.css
-  // settles its lines in; focus stays on its button.
-  #toggleEventFold() {
-    const st = this.#eventState();
-    st.open = !st.open;
+  // One gap's lines (D1): its list, and the fold a run of them folds into (D3); or the Earlier
+  // line (D4), the same fold with its own words. The button's name is the whole summary
+  // (aria-label); the chevron only shows which way it is.
+  #eventGroup(id, gap = null) {
+    const g = { gap, keys: null };
+    g.events = h('ol', { class: 'delegate-events', 'aria-label': gap === 'earlier' ? 'Delegates started and finished earlier' : 'Delegates started and finished', hidden: true });
+    g.foldText = h('span', { class: 'delegate-fold-label' });
+    g.foldToggle = h('button', { type: 'button', class: 'delegate-fold-toggle', 'aria-expanded': 'false', 'aria-controls': id, onclick: () => this.#toggleEventFold(g) },
+      g.foldText, h('span', { class: 'delegate-fold-chevron', 'aria-hidden': 'true' }, designIcon('chevron', { size: 16 })));
+    g.foldWorking = h('button', { type: 'button', class: 'delegate-link delegate-fold-working', hidden: true, onclick: () => this.openDelegate(g.foldWorking.dataset.id) });
+    g.foldLines = h('ol', { class: 'delegate-fold-lines', id, hidden: true });
+    g.fold = h('li', { class: 'delegate-fold' },
+      h('div', { class: 'delegate-fold-line' },
+        h('span', { class: 'delegate-event-mark' }, designIcon('delegate', { size: 16 })),
+        h('span', { class: 'delegate-fold-text' }, g.foldToggle, g.foldWorking)),
+      g.foldLines);
+    return g;
+  }
+
+  // A fold opened or closed (Disclosure, ui.md §5.3): its space opens at once and app.css
+  // settles its lines in; focus stays on its button. Each gap's fold is remembered apart.
+  #toggleEventFold(g) {
+    const open = this.#eventState().open;
+    const key = g.gap ?? '';
+    if (open.has(key)) { open.delete(key); } else { open.add(key); }
     this.#renderEvents(this.#s);
+  }
+
+  // Each line in the gap its time puts it in (D1): the latest message's under the live exchange,
+  // an earlier message's after that message's turn, and those older than the oldest message
+  // shown in the Earlier line at the top (D4).
+  #renderEvents(s, now = Date.now()) {
+    s = this.#follow.shown ?? s;
+    const liveId = this.#follow.shown?.activity.turn ?? null;
+    const { earlier, gaps } = delegateGaps(s, this.#marks, now, { start: this.#marksStart });
+    const st = this.#eventState();
+    const folds = [...gaps].map(([id, lines]) => [id, lines, delegateFold(lines)]);
+    if (!this.#changed('events', [liveId, this.#marks, this.#marksStart, earlier, folds, [...st.open], [...st.more]])) { return; }
+    // The control with keyboard focus, in whichever gap it is; its line may move to another. One
+    // that lost it because its line's gap wasn't drawn yet (its turn still coming) gets it there.
+    let from = [this.#live, this.#earlier, ...this.#gapGroups.values()].find((g) => g.events.contains(document.activeElement));
+    let had = from ? document.activeElement : null;
+    // A fold's control is its gap's, held by the gap it was drawn for before #live.gap moves on.
+    const foldOf = (g, el) => (el === g.foldToggle ? 'toggle' : el === g.foldWorking ? 'working' : null);
+    let where = had && { from, gap: from.gap, fold: foldOf(from, had), key: had.closest('.delegate-event')?.dataset.key ?? null, id: had.dataset.id ?? null, more: had.classList.contains('delegate-more') };
+    const lost = this.#lostFocus;
+    this.#lostFocus = null;
+    if (!had && lost && (!document.activeElement || document.activeElement === document.body)) { ({ had, from } = lost); where = lost; }
+    this.#live.gap = liveId;
+    const draws = [[this.#live, gaps.get(liveId) ?? gaps.get(null) ?? []]];
+    for (const [id, lines] of gaps) {
+      if (id === null || id === liveId) { continue; }
+      if (!this.#gapGroups.has(id)) { this.#gapGroups.set(id, this.#eventGroup(`${this.ids.events}-${++this.#gapCount}`, id)); }
+      draws.push([this.#gapGroups.get(id), lines]);
+    }
+    for (const id of [...this.#gapGroups.keys()]) { if (id === liveId || !gaps.has(id)) { this.#gapGroups.delete(id); } }
+    draws.push([this.#earlier, earlier]);
+    // Focus goes with its line to the gap it is now in; a fold's own control goes with its gap, to the group now drawing it.
+    const holds = (lines) => where.key && lines.some((l) => l.key === where.key || l.was === where.key);
+    // Its line split (a shared line's delegates now in different gaps): to its delegate's own line, its own group's first.
+    const names = (lines) => where.id && lines.some((l) => l.names?.some((n) => n.id === where.id));
+    const to = !where ? null
+      : (where.fold ? draws.find(([g]) => g.gap === where.gap)?.[0]
+        : draws.find(([, lines]) => holds(lines))?.[0] ?? draws.find(([g, lines]) => g === from && names(lines))?.[0] ?? draws.find(([, lines]) => names(lines))?.[0])
+        ?? (draws.some(([g]) => g === from) ? from : this.#live);
+    const refocus = draws.map(([g, lines]) => this.#drawEvents(g, lines, st, g === to ? { had, ...where } : null));
+    const shape = JSON.stringify([[...this.#gapGroups.keys()], earlier.length > 0]);
+    if (shape !== this.#gapShape) {
+      this.#gapShape = shape;
+      this.turns.arrange();
+    }
+    // Only once every gap is in its place, so a gap just made can take it.
+    const retry = refocus.find((f) => f && !f());
+    if (retry) { this.#lostFocus = { had, ...where, retry }; }
   }
 
   // Drawn again as they change and as their ages move on, line by line by key (D2): a line that
   // changes is the same line, its words changed at once and its glyph cross-faded (setGlyph), and
   // only a line arriving fades in, so nothing beside it slides. A control with keyboard focus
-  // keeps it, or gives it to where its line went.
-  #renderEvents(s, now = Date.now()) {
-    s = this.#follow.shown ?? s;
-    const e = this.els;
-    const lines = delegateEvents(s, now);
-    const fold = delegateFold(lines);
-    const st = this.#eventState();
-    if (!this.#changed('events', [lines, fold, st.open, [...st.more]])) { return; }
-    const had = e.events.contains(document.activeElement) ? document.activeElement : null;
-    const where = had && { key: had.closest('.delegate-event')?.dataset.key ?? null, id: had.dataset.id ?? null, more: had.classList.contains('delegate-more') };
-    const old = new Map([...e.events.querySelectorAll('li.delegate-event')].map((li) => [li.dataset.key, li]));
-    const drawn = this.#eventKeys;
+  // keeps it, or gives it to where its line went: focus is the control that had it, and where,
+  // when this gap is where its line now is; what it returns does that once every gap is placed.
+  #drawEvents(g, lines, st, focus = null) {
+    const label = g === this.#earlier ? earlierLabel(lines) : null;
+    // The Earlier line expands to its lines, which don't fold again.
+    const fold = g === this.#earlier ? (label && { button: label, label }) : delegateFold(lines);
+    const open = st.open.has(g.gap ?? '');
+    const had = focus?.had ?? null;
+    const where = focus;
+    const old = new Map([...g.events.querySelectorAll('li.delegate-event')].map((li) => [li.dataset.key, li]));
+    const drawn = g.keys;
     const keys = new Set(lines.map((l) => l.key));
     // A line keyed anew (a start another joined) is the same line, its old key no longer drawn.
     const was = (line) => (line.was && !keys.has(line.was) ? line.was : null);
     const items = lines.map((line) => this.#eventLine(old.get(line.key) ?? old.get(was(line)), line, st));
-    this.#eventKeys = keys;
+    g.keys = keys;
     if (fold) {
-      e.foldText.textContent = fold.button;
-      e.foldToggle.setAttribute('aria-label', fold.label);
-      e.foldToggle.setAttribute('aria-expanded', String(st.open));
-      e.foldWorking.hidden = !fold.link;
-      e.foldWorking.textContent = fold.link ?? '';
-      e.foldWorking.setAttribute('aria-label', fold.linkName ?? '');
-      e.foldWorking.dataset.id = fold.workingId ?? '';
-      e.fold.toggleAttribute('data-open', st.open);
-      e.foldLines.hidden = !st.open;
-      place(e.foldLines, items);
-      place(e.events, [e.fold]);
+      g.foldText.textContent = fold.button;
+      g.foldToggle.setAttribute('aria-label', fold.label);
+      g.foldToggle.setAttribute('aria-expanded', String(open));
+      g.foldWorking.hidden = !fold.link;
+      g.foldWorking.textContent = fold.link ?? '';
+      g.foldWorking.setAttribute('aria-label', fold.linkName ?? '');
+      g.foldWorking.dataset.id = fold.workingId ?? '';
+      g.fold.toggleAttribute('data-open', open);
+      g.foldLines.hidden = !open;
+      place(g.foldLines, items);
+      place(g.events, [g.fold]);
     } else {
-      place(e.events, items);
-      e.foldLines.replaceChildren();
+      place(g.events, items);
+      g.foldLines.replaceChildren();
     }
-    e.events.hidden = lines.length === 0;
+    g.events.hidden = lines.length === 0;
     if (drawn) { items.forEach((li, i) => { if (!drawn.has(lines[i].key) && !drawn.has(was(lines[i]))) { enter(li, 'listItem'); } }); }
+    if (!had) { return null; }
+    return () => this.#refocusEvents(g, lines, fold, open, had, where, was);
+  }
+
+  // Once the turns are drawn, the gap focus was waiting for takes it, unless focus went elsewhere.
+  #retryLostFocus() {
+    const lost = this.#lostFocus;
+    if (!lost) { return; }
+    if ((document.activeElement && document.activeElement !== document.body) || lost.retry()) { this.#lostFocus = null; }
+  }
+
+  #refocusEvents(g, lines, fold, open, had, where, was) {
     // A control no longer drawn has lost focus, whatever activeElement says (WebKit keeps a
-    // hidden one there).
-    if (!had || (document.activeElement === had && had.isConnected && !had.hidden && had.getClientRects().length)) { return; }
+    // hidden one there). A fold control kept by a group that now draws another gap has too.
+    const moved = where.fold && g !== where.from;
+    if (!moved && document.activeElement === had && had.isConnected && !had.hidden && had.getClientRects().length) { return true; }
     // Its line went into a closed fold: to the fold's button. Its name still drawn, in its line or
     // one of its own it moved to: to its name there. Else to what its line has left. The fold
     // gone from under its button or link: to the working delegate's name the link named, else
     // to the first line's.
     const key = (where.key && lines.find((l) => was(l) === where.key)?.key) ?? where.key;
-    const li = key ? [...e.events.querySelectorAll('li.delegate-event')].find((x) => x.dataset.key === key) : null;
+    const li = key ? [...g.events.querySelectorAll('li.delegate-event')].find((x) => x.dataset.key === key) : null;
     const byId = (root) => (where.id ? [...root.querySelectorAll('li.delegate-event .delegate-link')].find((b) => b.dataset.id === where.id) : null);
-    const target = had === e.foldToggle || had === e.foldWorking ? (fold ? e.foldToggle : byId(e.events) ?? e.events.querySelector('li.delegate-event .delegate-link'))
-      : (fold && !st.open) ? e.foldToggle
-        : (li && byId(li)) ?? byId(e.events) ?? (li && ((where.more ? li.querySelector('.delegate-more') : null) ?? li.querySelector('.delegate-link')));
+    const target = where.fold ? (fold ? (where.fold === 'working' && fold.link ? g.foldWorking : g.foldToggle) : byId(g.events) ?? g.events.querySelector('li.delegate-event .delegate-link'))
+      : (fold && !open) ? g.foldToggle
+        : (li && byId(li)) ?? byId(g.events) ?? (li && ((where.more ? li.querySelector('.delegate-more') : null) ?? li.querySelector('.delegate-link')));
     target?.focus({ preventScroll: true });
+    // A gap not drawn yet can't take it: false, to try again once it is.
+    return !target || target.isConnected;
   }
 
   // One line: the delegate icon for a start, the outcome's glyph once it reported back; its words
@@ -1777,8 +1887,13 @@ export class SessionCard {
         parts.push(...wanted.filter((p) => !parts.some((q) => q.kind === 'question' && q.question?.id === p.question.id)));
         return this.#withQuestionParts(t, parts);
       });
+      // The messages' sent times place each delegate line between them (§6.4, D1/D4).
+      this.#marks = shown.map((t) => ({ id: t.id, at: t.at ?? null }));
+      this.#marksStart = snapshot.phase === 'ready' && !snapshot.more && !!snapshot.start && !snapshot.start.limited;
+      this.#renderEvents(this.#s);
       drawn = this.turns.render({ ...snapshot, turns: shown }, this.#follow.shown?.activity.turn ?? null, inline);
     });
+    this.#retryLostFocus();
     this.#syncStoredLatest();
     // Not in a turn (none holds it, or the history is not drawn): back where the live exchange ends.
     const questionHost = this.#follow.questionHost ?? this.els.stream;
