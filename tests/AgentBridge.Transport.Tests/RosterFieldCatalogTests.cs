@@ -35,6 +35,8 @@ public sealed class RosterFieldCatalogTests
             "replaces",
             // Slice D: the replaced session's own lineage, behind rosterReplacesChainV1.
             "replacesChain",
+            // Roster cut 16a (#5743), behind rosterStopIntentV1.
+            "stopIntent",
 
             // Roster cut 14 (#5728), behind rosterActivityTimesV1.
             "lastActivityAt", "lastProgressAt"]));
@@ -52,7 +54,7 @@ public sealed class RosterFieldCatalogTests
             ["modelContext"] = "rosterModelContextV1", ["evidence"] = "rosterEvidence", ["laneErrors"] = "registryLaneErrors",
             ["screenProof"] = "rosterScreenProofV1", ["sessionHealth"] = "rosterSessionHealthV1", ["durableError"] = "rosterDurableErrorV1",
             ["wait"] = "rosterWaitV1", ["executionIdentity"] = "rosterExecutionIdentityV1", ["laneHold"] = "rosterLaneHoldV1", ["lastTool"] = "rosterLastToolV1", ["turn"] = "rosterTurnV1", ["turnHold"] = "rosterTurnHoldV1",
-            ["replaces"] = "rosterReplacesV1", ["replacesChain"] = "rosterReplacesChainV1", ["activityTimes"] = "rosterActivityTimesV1",
+            ["replaces"] = "rosterReplacesV1", ["replacesChain"] = "rosterReplacesChainV1", ["stopIntent"] = "rosterStopIntentV1", ["activityTimes"] = "rosterActivityTimesV1",
         };
         var groups = RosterFieldCatalog.Fields.Select(f => f.Group).Distinct().ToDictionary(g => g.Name, g => g.Capability);
         Assert.Equal(expected.OrderBy(p => p.Key), groups.OrderBy(p => p.Key));
