@@ -333,6 +333,7 @@ public actor RelayBridge {
 
     /// relay.js recordResult: a non-base64 body is `bad-response` (RelayClient.cs: no body); a wrong type or request is ignored.
     /// A body that decodes past maximumRecordBody is `bad-response` too: the frame bound allows JSON escapes, not more bytes (#8259).
+    /// A result with no error must carry a positive version, and a get its body, or it is `bad-response` too (#8260).
     private func receiveRecord(_ text: String) throws {
         var reader = JSONReader(units: Array(text.utf16))
         guard let json = try? reader.document(), let pairs = json.pairs, pairs.filter({ $0.0 == "t" }).count == 1,
@@ -340,8 +341,10 @@ public actor RelayBridge {
               let request = json["request"]?.whole else { throw RelayError.invalidMessage }
         guard recordRequests[request]?.type == type else { return }
         let body = json["body"]?.text, data = body.flatMap { Data(base64Encoded: $0) }.flatMap { $0.count <= Self.maximumRecordBody ? $0 : nil }
-        endRecord(request, .success(body != nil && data == nil ? AccountRecordResult(error: "bad-response", version: 0, body: nil)
-                : AccountRecordResult(error: json["error"]?.text, version: json["version"]?.whole ?? 0, body: data)))
+        let error = json["error"]?.text, version = json["version"]?.whole ?? 0
+        let bare = error == nil && (version <= 0 || (type == "records.get-result" && data == nil))
+        endRecord(request, .success((body != nil && data == nil) || bare ? AccountRecordResult(error: "bad-response", version: 0, body: nil)
+                : AccountRecordResult(error: error, version: version, body: data)))
     }
 
     private func failControl(_ id: Int, error: any Error) {

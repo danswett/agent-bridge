@@ -122,14 +122,17 @@ public sealed class FleetHealthTests
             return DemoHost.DemoLoad() with { Cpu = new(70, 16) };
         });
         other.Start();
+        // The capability refresh posts on its own every 10 s: past that, one held among the answer and the update took the count past 1 (#7731).
         var ui = new HoldingDispatcher();
-        await using var host = other.Connect(ui);
+        await using var host = other.Connect(ui, refresh: TimeSpan.FromHours(1));
         await Wait.UntilAsync(() => host.Sessions.Complete, "the snapshot");
         var watch = new FleetLoadWatch(host);
         await Wait.UntilAsync(() => watch.Load?.Cpu?.Percent == 38, "the subscribe's record");
 
         await other.SendAsync(Events.SessionPatch, new SessionPatch { Id = "a", Base = 9999, Set = JsonSerializer.SerializeToElement(new { status = "working" }) });
-        await Wait.UntilAsync(() => Volatile.Read(ref asked) == 2 && host.Sessions.Complete, "the record asked for again");
+        // The gap's own snapshot whole too (a gap leaves Complete as it was): its posts held with the answer threw the counts off (#9213).
+        await Wait.UntilAsync(() => Volatile.Read(ref asked) == 2 && host.Sessions.Snapshots == 2 && host.Sessions.Complete, "the record asked for again",
+            why: () => $"asked {Volatile.Read(ref asked)}, snapshots {host.Sessions.Snapshots}, complete {host.Sessions.Complete}");
         ui.Hold();
         var update = DemoHost.DemoLoad() with { Cpu = new(50, 16) };
         if (!updateAfter)
@@ -138,7 +141,7 @@ public sealed class FleetHealthTests
             await Wait.UntilAsync(() => ui.QueuedCount == 1, "the update, held");
         }
         answer.SetResult();
-        await Wait.UntilAsync(() => ui.QueuedCount == (updateAfter ? 1 : 2), "the answer, held");
+        await Wait.UntilAsync(() => ui.QueuedCount == (updateAfter ? 1 : 2), "the answer, held", why: () => $"{ui.QueuedCount} held");
         if (updateAfter) { await other.SendAsync(FleetLoadWatch.UpdateEvent, update); }
         await Wait.UntilAsync(() => ui.QueuedCount == 2, "the answer and the update, held");
 
