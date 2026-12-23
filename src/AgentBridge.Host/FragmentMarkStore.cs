@@ -34,6 +34,8 @@ internal sealed class FragmentMarkStore : IFragmentMarks
     // Copilot review (#9132): by session and process, so another process's mark for the same session is never overwritten or removed.
     static string NameOf(string session, int processId) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{session}\n{processId}")))[..32];
     string FileOf(string session, int processId) => Path.Combine(folder, NameOf(session, processId) + ".json");
+    // Copilot review (#9536): the session-only name #9132 saved marks under, recognised so an upgrade keeps them.
+    static string LegacyNameOf(string session) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(session)))[..32];
 
     public void Save(FragmentMark mark)
     {
@@ -57,22 +59,45 @@ internal sealed class FragmentMarkStore : IFragmentMarks
     public IReadOnlyList<FragmentMark> All()
     {
         var kept = new List<FragmentMark>();
-        foreach (var file in Directory.EnumerateFiles(folder, "*.json"))
+        foreach (var file in Directory.GetFiles(folder, "*.json"))
         {
             // #9132 review: one file that cannot be opened or removed costs only itself, never the other marks.
             Saved? saved;
             try { saved = Read(file); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"stopped-handoff marks: skipped a mark that could not be opened: {e.GetType().Name}"); continue; }
-            if (saved is null || Path.GetFileNameWithoutExtension(file) != NameOf(saved.Session, saved.ProcessId))
+            var name = Path.GetFileNameWithoutExtension(file);
+            if (saved is not null && name == LegacyNameOf(saved.Session) && name != NameOf(saved.Session, saved.ProcessId))
+            {
+                var mark = new FragmentMark(saved.Session, saved.ProcessId, new DateTimeOffset(saved.ProcessStarted, TimeSpan.Zero));
+                Migrate(file, mark);
+                if (!kept.Exists(k => k.Session == mark.Session && k.ProcessId == mark.ProcessId)) { kept.Add(mark); }
+                continue;
+            }
+            if (saved is null || name != NameOf(saved.Session, saved.ProcessId))
             {
                 var why = saved is null ? "could not be read" : "did not match its file";
                 try { File.Delete(file); log($"stopped-handoff marks: removed a mark that {why}"); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"stopped-handoff marks: could not remove a mark that {why}: {e.GetType().Name}"); }
                 continue;
             }
-            kept.Add(new(saved.Session, saved.ProcessId, new DateTimeOffset(saved.ProcessStarted, TimeSpan.Zero)));
+            var current = new FragmentMark(saved.Session, saved.ProcessId, new DateTimeOffset(saved.ProcessStarted, TimeSpan.Zero));
+            kept.RemoveAll(k => k.Session == current.Session && k.ProcessId == current.ProcessId);
+            kept.Add(current);
         }
         return kept;
+    }
+
+    // Copilot review (#9536): a legacy mark is rewritten under its process name, unless one is already there, then its old file goes.
+    // If either step fails the mark is still kept for this read and the legacy file stays for the next.
+    void Migrate(string legacy, FragmentMark mark)
+    {
+        try
+        {
+            if (!File.Exists(FileOf(mark.Session, mark.ProcessId))) { Save(mark); }
+            File.Delete(legacy);
+            log("stopped-handoff marks: moved a mark saved under its session name to its process name");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"stopped-handoff marks: could not move a mark saved under its session name: {e.GetType().Name}"); }
     }
 
     static Saved? Read(string file)

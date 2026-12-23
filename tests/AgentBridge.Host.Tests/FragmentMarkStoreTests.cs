@@ -36,6 +36,22 @@ public sealed class FragmentMarkStoreTests : IDisposable
         Assert.Equal(mark, Assert.Single(Open().All()));
     }
 
+    // Copilot review (#9536): a mark #9132 saved under its session's name alone survives the upgrade, moved to its session-and-process name.
+    [Fact]
+    public void A_mark_saved_under_the_session_only_name_is_kept_and_moved_to_its_process_name()
+    {
+        var mark = Mark();
+        Open().Save(mark);
+        var folder = Path.Combine(root, "handoff-marks");
+        var file = Assert.Single(Directory.GetFiles(folder, "*.json"));
+        var legacy = Path.Combine(folder, Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(mark.Session)))[..32] + ".json");
+        File.Move(file, legacy);
+
+        Assert.Equal(mark, Assert.Single(Open().All()));
+        Assert.Equal([file], Directory.GetFiles(folder, "*.json"));
+        Assert.Equal(mark, Assert.Single(Open().All()));
+    }
+
     // Copilot review (#9132): age alone never removes a mark (only its process going does, judged by the reply service); one that
     // cannot be read is removed and never restored.
     [Fact]
