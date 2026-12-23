@@ -170,6 +170,23 @@ public sealed partial class LaunchFlowTests
         Assert.Empty(starter.Specs);
     }
 
+    // #9537: a resume by id looks up only the session it names, so another session's stuck folder check does not hold it.
+    [Fact]
+    public async Task A_resume_by_id_is_not_held_by_another_sessions_stuck_folder_check()
+    {
+        var (service, _, held) = await BudgetedAsync(hold: true);
+        try
+        {
+            var refused = await service.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "codex", Resume = Oldest, Prompt = "carry on", Permissions = "ask" }, "test").WaitAsync(Patience);
+
+            // Refused at Settle, after the lookup: codex is not installed here.
+            Assert.Equal(LaunchOutcome.Refused, refused.Outcome);
+            Assert.Contains("not installed", refused.Reason);
+            Assert.Empty(held.Checked);
+        }
+        finally { held.Release.Set(); }
+    }
+
     // #8484 review: sessions left out at the budget and ones whose ownership could not be read are counted apart, and the log names both.
     [Fact]
     public async Task A_budget_omission_and_an_unreadable_ownership_store_are_both_reported()

@@ -1218,32 +1218,22 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // A session its keeper still holds is said so first, held discovery or not: it is running, only headless.
             // #8484 review: before the resume list, so a slow folder check elsewhere does not hold the refusal.
             if (request.Resume is { } ownedId && Owned(ownedId) is { } heldRefusal) { return heldRefusal; }
-            var resolved = await ResolveAsync(ct, listResumable: request.Resume is not null, ownership: false);
-            // An archived session is moved back before either lookup is trusted. A restore forgets the list, so it is read again.
+            // #9537: a resume resolves only the session it names, not the whole resume list, whose folder checks (git, per worktree)
+            // could hold it; Settle and StartAsync still check that session's folder and that it is not running.
+            var resolved = await ResolveAsync(ct, listResumable: false, ownership: false);
+            // An archived session is moved back before it is looked up.
             if (request.Resume is { } archivedId && CopilotLauncher(resolved.Executables) is not null
-                && await Task.Run(() => RestoreArchived(archivedId), ct) is { } restored)
+                && await Task.Run(() => RestoreArchived(archivedId), ct) is { } restored && !restored)
             {
-                if (!restored) { return Refused($"session {archivedId} is archived and could not be moved back to session-state; see the log"); }
-                resolved = await ResolveAsync(ct, listResumable: true, ownership: false);
-            }
-            // A resume not on the list while discovery is held may be of a session that is
-            // running unseen; that cannot be told until a complete pass, so it waits.
-            if (request.Resume is { } resumeId && source.Held is { } held
-                && !resolved.Resumable.Any(e => string.Equals(e.Id, resumeId, StringComparison.OrdinalIgnoreCase)))
-            {
-                return new LaunchResult(LaunchOutcome.Busy, HeldReason(held));
+                return Refused($"session {archivedId} is archived and could not be moved back to session-state; see the log");
             }
             // Any resume is looked up among every stored session (owner, Dec 15: an agent's fleet resume as a person's).
             if (request.Resume is { } restoreId)
             {
-                // Found among every stored session, not only the newest resumeCount; Settle and
-                // StartAsync still check its folder and that it is not running.
-                if (!resolved.Resumable.Any(e => string.Equals(e.Id, restoreId, StringComparison.OrdinalIgnoreCase))
-                    && source.Get(restoreId) is null && !Starting(restoreId)
-                    && await FindAsync(resolved.Executables, restoreId, ct) is { } found)
-                {
-                    resolved = resolved with { Resumable = [.. resolved.Resumable, found] };
-                }
+                var found = source.Get(restoreId) is null && !Starting(restoreId) ? await FindAsync(resolved.Executables, restoreId, ct) : null;
+                // Not found while discovery is held, it may be running unseen; that cannot be told until a complete pass, so it waits.
+                if (found is null && source.Held is { } held) { return new LaunchResult(LaunchOutcome.Busy, HeldReason(held)); }
+                if (found is not null) { resolved = resolved with { Resumable = [found] }; }
                 if (restoring) { request = StillOffered(request, resolved); }
             }
             var (plan, problem) = Settle(request, resolved, worker, out var problemCode);
