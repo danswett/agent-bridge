@@ -177,4 +177,25 @@ public sealed class HeavyDemoTests
         Assert.DoesNotContain(text.Skip(breaks[0] + 1).Take(breaks[^1] - breaks[0]), i => i is MdLink);
         Assert.True(ConversationKeyboard.Focusable(quote));
     }
+
+    // #6850: the demo is a host that queues, so it says which mode it used, its own reply and a
+    // scripted one alike; else the app reads the absent mode as an older host's steer and shows
+    // "can't queue a reply" under every normal reply in the self-test.
+    [Fact]
+    public async Task The_demo_says_the_mode_it_used_for_its_own_reply_and_a_scripted_one()
+    {
+        await using var demo = DemoHost.Start();
+        await using var connection = new HostConnection(ct => LocalClient.ConnectAsync(demo.Endpoint, TimeSpan.FromSeconds(1), ct), new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) };
+        connection.Start();
+        await Wait.UntilAsync(() => connection.Status is not null, "the demo's status");
+        var id = DemoHost.Examples()[0].Id;
+        Task<ReplyResult> Reply(ReplyMode mode) => connection.CallAsync<ReplyResult>(Ops.SessionReply,
+            new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString("N"), Text = "Carry on", Mode = mode });
+
+        Assert.Equal(ReplyMode.Queue, (await Reply(ReplyMode.Queue)).Mode);
+        Assert.Equal(ReplyMode.Steer, (await Reply(ReplyMode.Steer)).Mode);
+        demo.Script(id, () => Task.FromResult<object?>(new ReplyResult(AnswerOutcome.Delivered)));
+        var scripted = await Reply(ReplyMode.Queue);
+        Assert.Equal((AnswerOutcome.Delivered, ReplyMode.Queue), (scripted.Outcome, scripted.Mode));
+    }
 }

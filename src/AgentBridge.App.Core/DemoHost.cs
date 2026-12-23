@@ -81,6 +81,10 @@ public sealed partial class DemoHost : IAsyncDisposable
 
     Func<Task<object?>>? ScriptFor(string sessionId) { lock (gate) { return scripted.GetValueOrDefault(sessionId); } }
 
+    // A scripted delivered or queued reply that names no mode used the one asked for, as the demo's own does.
+    static async Task<object?> Moded(Task<object?> outcome, ReplyMode mode) =>
+        await outcome is var o && o is ReplyResult { Mode: null, Outcome: AnswerOutcome.Delivered or AnswerOutcome.Queued } r ? r with { Mode = mode } : o;
+
     // A session added or changed, and one removed, as the host would send them (the gallery's).
     public Task PutAsync(Session s) => Change(s);
     public Task RemoveSessionAsync(string id) => RemoveAsync(id);
@@ -344,7 +348,9 @@ public sealed partial class DemoHost : IAsyncDisposable
             case Ops.SessionReply:
                 {
                     var r = data.Deserialize<ReplyRequest>(ProtocolJson.Options)!;
-                    if (ScriptFor(r.Id) is { } script) { return script(); }
+                    // #6850: the demo queues as a current host does, so every reply it settles says the mode it used.
+                    var mode = r.Mode ?? ReplyMode.Steer;
+                    if (ScriptFor(r.Id) is { } script) { return Moded(script(), mode); }
                     var progress = r.Progress == true ? ServedRequest.Current : null;
                     progress?.Progress(new DeliveryProgress(DeliveryProgress.Received));
                     if (Replies.Check(r) is { } problem) { return Done(new ReplyResult(AnswerOutcome.Refused, problem)); }
@@ -353,7 +359,7 @@ public sealed partial class DemoHost : IAsyncDisposable
                     if (s is null) { return Done(new ReplyResult(AnswerOutcome.Stale, "the session has ended")); }
                     progress?.Progress(new DeliveryProgress(DeliveryProgress.Typed, s.Status == SessionStatus.Working));
                     _ = Change(s with { Status = SessionStatus.Working, StatusSince = now, UpdatedAt = now, Activity = s.Activity with { UserMessage = r.Text } });
-                    return Done(new ReplyResult(AnswerOutcome.Delivered));
+                    return Done(new ReplyResult(AnswerOutcome.Delivered) { Mode = mode });
                 }
             case HostOps.AgentsRefresh when !remote:
                 return Done(Agents());
