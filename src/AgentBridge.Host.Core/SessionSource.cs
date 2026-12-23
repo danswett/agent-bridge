@@ -126,6 +126,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public Session Full = null!;
         public bool TranscriptRead;
         public bool TranscriptComplete;
+        public DateTimeOffset? LastEventAt;
         // When the ending override last changed, which a client sees, so UpdatedAt never
         // goes back behind it.
         public DateTimeOffset? Touched;
@@ -252,7 +253,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             if (!_stopSafetyReady || _stopSafetyGeneration % 2 != 0) { return null; }
             return new(_stopSafetyGeneration, _held, [.. Sorted().Select(e =>
                 new SessionStopSafety(e.Full, e.Tracker.Discovered is { ProcessId: { } pid } d
-                    ? new SessionProcess(pid, d.ProcessStartedAt) : null, e.TranscriptRead, e.TranscriptComplete))]);
+                    ? new SessionProcess(pid, d.ProcessStartedAt) : null, e.TranscriptRead, e.TranscriptComplete, e.LastEventAt))]);
         }
     }
 
@@ -662,6 +663,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             entry ??= new Entry(tracker);
             entry.TranscriptRead = tracker.TranscriptRead;
             entry.TranscriptComplete = tracker.TranscriptComplete;
+            entry.LastEventAt = tracker.LastEventAt;
             Commit(entry, full);
         }
         if (unread.Count > 0) { (held, release) = (WithUnread(held, unread), true); }

@@ -399,10 +399,61 @@ public sealed class SessionReaperNativeEvidenceTests
         Assert.True(Assert.Single(result.Health!).Observation!.BoundedProbeExhausted);
     }
 
+    static (SessionHealthNativeEvidence Health, Source Source, FakeTimeProvider Clock) Stalled(Fixture fixture)
+    {
+        var clock = new FakeTimeProvider(Now);
+        var stalled = Now.AddMinutes(-11);
+        var source = new Source { Current = Idle with
+        {
+            Status = SessionStatus.Working, StatusSince = stalled, AnsweredAt = stalled, LastActivityAt = stalled,
+        } };
+        var credentials = new AgentCredentials(fixture.Root, "fixture", clock, rootAlive: (_, _) => true);
+        _ = credentials.Mint(Idle.Id, Guid.NewGuid().ToString(), Process.Id, Process.StartedAt!.Value, AgentProtocol.ScopeRead);
+        return (new SessionHealthNativeEvidence("fixture", credentials), source, clock);
+    }
+
+    static readonly SessionReaperSettings Watching = new() { StalePolicy = true, UnresponsiveEvidence = true };
+
+    [Fact]
+    public async Task A_rejected_acquisition_is_not_the_first_observation_of_a_stall()
+    {
+        using var fixture = new Fixture();
+        var (health, source, clock) = Stalled(fixture);
+        await using var _ = source;
+        var reads = 0;
+        // The final discovery check sees a new revision, after every row was read.
+        source.OnRevision = r => ++reads >= 3 ? r + 1 : r;
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            SessionReaperNativeEvidence.ReadAsync("fixture", source, clock, CancellationToken.None, health, Watching));
+        source.OnRevision = null;
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var first = await SessionReaperNativeEvidence.ReadAsync("fixture", source, clock, CancellationToken.None, health, Watching);
+        Assert.False(Assert.Single(first.Health!).Observation!.BoundedProbeExhausted);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var second = await SessionReaperNativeEvidence.ReadAsync("fixture", source, clock, CancellationToken.None, health, Watching);
+        Assert.True(Assert.Single(second.Health!).Observation!.BoundedProbeExhausted);
+    }
+
+    [Fact]
+    public async Task Unresponsive_is_accepted_on_the_reconfirming_pass_when_the_source_revision_is_unchanged()
+    {
+        using var fixture = new Fixture();
+        var (health, source, clock) = Stalled(fixture);
+        await using var _ = source;
+        var fact = Assert.Single((await SessionReaperNativeEvidence.ReadAsync("fixture", source, clock, CancellationToken.None, health, Watching)).Health!);
+        var state = SessionHealthState.Reduce(fact.Identity, null, fact.Observation, clock);
+        Assert.Equal(SessionHealthKind.Working, state.Kind);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        fact = Assert.Single((await SessionReaperNativeEvidence.ReadAsync("fixture", source, clock, CancellationToken.None, health, Watching)).Health!);
+        Assert.Equal(SessionHealthKind.Unresponsive, SessionHealthState.Reduce(fact.Identity, state, fact.Observation, clock).Kind);
+    }
+
     sealed class Source : ISessionSource
     {
         public SessionSource? Native { get; init; }
-        public long Revision { get; set; }
+        long revision;
+        public Func<long, long>? OnRevision { get; set; }
+        public long Revision { get => OnRevision?.Invoke(revision) ?? revision; set => revision = value; }
         long generation;
         Session? current = Idle;
         SessionProcess? bound = Process;
