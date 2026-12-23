@@ -814,6 +814,32 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Assert.All(notices.Values, count => Assert.Equal(1, count));
     }
 
+    // #9773: a native session with no launch (or any row the policy rejects) is skipped; it neither aborts the scan nor fails the cycle.
+    [Theory]
+    [InlineData("unbound")]
+    [InlineData("no-host-run")]
+    public async Task A_row_the_backlog_policy_rejects_is_skipped_and_the_rest_are_still_noticed(string bad)
+    {
+        var other = Target with { Session = Guid.NewGuid().ToString("D") };
+        other = bad == "unbound" ? other with { Launch = Guid.Empty } : other with { HostRun = Guid.Empty };
+        var service = Supervised(() =>
+        {
+            var working = Working(Target);
+            var fact = Assert.Single(working.Health!);
+            return working with { Health = [fact with { Identity = other, Observation = fact.Observation! with { Identity = other } }, fact] };
+        }, () => Acting);
+        await using var _ = service;
+        var reads = new List<string>();
+        service.ReadBacklog = session => { reads.Add(session); return Queue(16); };
+        var result = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Null(result.Problem);
+        Assert.Equal(1, Assert.Single(notices).Value);
+        Assert.Contains(log, line => line == "session reaper backlog: notices filed=1");
+        // An unbound session cannot be named by the notice, so its backlog is not even read.
+        string[] expected = bad == "unbound" ? [Target.Session] : [other.Session, Target.Session];
+        Assert.Equal(expected, reads);
+    }
+
     [Theory]
     [InlineData("stale-off")]
     [InlineData("actions-off")]

@@ -153,6 +153,36 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             priority: priority is null ? null : new(priority));
     }
 
+    // #9773: the backlog notice is mail, so its measure counts unread mail (never the host's own notices), and a session the mailbox
+    // cannot carry it to is skipped rather than refused.
+    [Fact]
+    public void The_notice_backlog_counts_unread_mail_and_skips_a_session_the_mailbox_cannot_reach()
+    {
+        bound = s => s == S ? target : null;
+        var rig = Open();
+        var first = Guid.NewGuid();
+        Offer(rig, id: first);
+        time.Advance(TimeSpan.FromMinutes(1));
+        Offer(rig, priority: "fyi");
+        var notice = new DeliveryQueueItem(Guid.Empty, S, S, SystemNotices.Host, "Supervisor notice", "account",
+            new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(SystemNoticeOutcome.Filed, rig.Lane.FileNotice(notice, "backlog", () => true, () => false).Outcome);
+        Assert.Equal(3, rig.Journal.Mailbox(S).Length);
+        time.Advance(TimeSpan.FromMinutes(1));
+
+        var backlog = rig.Lane.ReadNoticeBacklog(S);
+
+        Assert.NotNull(backlog);
+        Assert.Equal((true, 2, 0, 1, 1), (backlog.Available, backlog.Depth, backlog.Urgent, backlog.Normal, backlog.Fyi));
+        Assert.Equal((first.ToString("D"), TimeSpan.FromMinutes(2)), (backlog.OldestId, backlog.OldestAge));
+        rig.Journal.CommitMailbox(S, [new(first, "read")]);
+        Assert.Equal((1, TimeSpan.FromMinutes(1)), (rig.Lane.ReadNoticeBacklog(S)!.Depth, rig.Lane.ReadNoticeBacklog(S)!.OldestAge));
+        Assert.Null(rig.Lane.ReadNoticeBacklog("1d2e3f4a-5b6c-4d7e-8f9a-0b1c2d3e4f5a"));
+        mode = MessageDeliverySettings.Off;
+        Assert.Null(rig.Lane.ReadNoticeBacklog(S));
+        Assert.Null(Open(withMailbox: false, sub: "typed").Lane.ReadNoticeBacklog(S));
+    }
+
     [Fact]
     public async Task With_the_setting_off_the_lane_journals_and_types_byte_for_byte_what_it_does_without_a_mailbox()
     {
