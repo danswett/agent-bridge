@@ -21,6 +21,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         // What the headless side would refuse a new launch for (its account, its launch store's room).
         public string? Refuses { get; init; }
         public string? Admits() => Refuses;
+        public bool AnswersPermissions { get; init; }
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
         {
             Seen.Add(start);
@@ -64,6 +65,9 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Null((await Launcher(Config(), headlessOn: () => true).OptionsAsync()).Headless);
         Assert.Null((await Launcher(Config(), headless: new Taken { Composed = false }, headlessOn: () => true).OptionsAsync()).Headless);
         Assert.Null((await Launcher(Config(), headless: new Taken { Refuses = "the headless launch store has no room (backpressure: launches)" }, headlessOn: () => true).OptionsAsync()).Headless);
+        // N7c2: a path whose keepers answer permission prompts offers the tick with either permission.
+        var capable = await Launcher(Config(), headless: new Taken { AnswersPermissions = true }, headlessOn: () => true).OptionsAsync();
+        Assert.Equal((true, null), (capable.Headless, capable.HeadlessPermissions));
     }
 
     [Fact]
@@ -177,16 +181,19 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
-    // #8539: a headless session cannot answer permission prompts yet, so Ask runs typed by default and an asked-for headless Ask launch is
-    // refused before anything starts; allowAll stays headless.
+    // #8539: on a headless path whose keepers cannot answer permission prompts, Ask runs typed by default and an asked-for headless Ask
+    // launch is refused before anything starts; allowAll stays headless. N7c2: where they can (AnswersPermissions), Ask runs headless, asking.
     [Theory]
-    [InlineData("asked", LaunchProtocol.Ask)]
-    [InlineData("default", LaunchProtocol.Ask)]
-    [InlineData("default config", null)]
-    [InlineData("asked", LaunchProtocol.AllowAll)]
-    public async Task A_headless_launch_that_would_ask_for_permissions_is_refused_or_typed(string which, string? permissions)
+    [InlineData("asked", LaunchProtocol.Ask, false)]
+    [InlineData("default", LaunchProtocol.Ask, false)]
+    [InlineData("default config", null, false)]
+    [InlineData("asked", LaunchProtocol.AllowAll, false)]
+    [InlineData("asked", LaunchProtocol.Ask, true)]
+    [InlineData("default", LaunchProtocol.Ask, true)]
+    [InlineData("default config", null, true)]
+    public async Task A_headless_launch_that_would_ask_for_permissions_is_refused_or_typed(string which, string? permissions, bool answers)
     {
-        var taken = new Taken();
+        var taken = new Taken { AnswersPermissions = answers };
         var config = which == "default config" ? Config(c => c with { Permissions = LaunchProtocol.Ask }) : Config();
         var request = Request() with { Headless = which == "asked" ? true : null, Permissions = permissions };
         var launcher = Launcher(config, headless: taken, headlessOn: () => true, wait: TimeSpan.FromMilliseconds(200));
@@ -194,7 +201,13 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var result = which == "asked" ? await launcher.LaunchAsync(request, "phone")
             : await launcher.LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
 
-        if (which == "asked" && permissions == LaunchProtocol.Ask)
+        if (answers)
+        {
+            Assert.True(result.Outcome != LaunchOutcome.Refused, result.Reason);
+            Assert.Equal((1, 0), (taken.Seen.Count, starter.Specs.Count));
+            Assert.False(Assert.Single(taken.Seen).AllowAll);
+        }
+        else if (which == "asked" && permissions == LaunchProtocol.Ask)
         {
             Assert.Equal(LaunchOutcome.Refused, result.Outcome);
             Assert.Contains("cannot answer permission prompts", result.Reason);
@@ -228,6 +241,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     sealed class Converting : IHeadlessLauncher
     {
         public bool Composed => true;
+        public bool AnswersPermissions { get; init; }
         public readonly List<HeadlessSuspended> Adopted = [];
         public readonly List<(HeadlessStart Start, string Session)> Resumed = [];
         public string? AdoptAnswer, ResumeAnswer;
@@ -238,9 +252,11 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
 
     // Convert to headless: a typed session is resumed by a keeper in its own folder, with its model, Allow all only as asked, at the depth
     // it keeps (unknown, so 1). Nothing reaches its console unless headless and launching are on the account passes and no mail waits for it; the exit adopts it; a console that stays is not resumed.
-    // A session that asks for permissions is refused before /exit (#8539): a headless session cannot answer its permission prompts yet.
+    // A session that asks for permissions is refused before /exit where the headless path cannot answer its permission prompts (#8539),
+    // and converts, still asking, where it can (N7c2).
     [Theory]
     [InlineData("resumed", null)]
+    [InlineData("ask-answered", null)]
     [InlineData("ask", "a headless session cannot answer permission prompts yet; this session asks for permissions, so it was left as it is")]
     [InlineData("account", "no premium interactions left")]
     [InlineData("off", "headless-unavailable")]
@@ -260,13 +276,13 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         f.Processes.Run(AgentKind.Copilot, 7200, "copilot", started);
         await source.RefreshAsync();
         Assert.Equal(app, source.Get(Typed)?.Cwd);
-        var converting = new Converting { AdoptAnswer = how == "not-adopted" ? "backpressure: launches" : null, ResumeAnswer = how == "resume-fails" ? expected : null };
+        var converting = new Converting { AnswersPermissions = how == "ask-answered", AdoptAnswer = how == "not-adopted" ? "backpressure: launches" : null, ResumeAnswer = how == "resume-fails" ? expected : null };
         var launcher = Launcher(how == "disabled" ? Config(c => c with { Enabled = false }) : Config(), headless: converting, headlessOn: () => how != "off",
             account: new Account(how == "account" ? LaunchAccount.Refuse("no premium interactions left") : LaunchAccount.Allowed("fake-pat-headless")));
         var exits = new List<Guid>();
         var hold = new Hold();
 
-        var result = await launcher.ToHeadlessAsync(Typed, allowAll: how != "ask", (key, adopt) =>
+        var result = await launcher.ToHeadlessAsync(Typed, allowAll: how is not ("ask" or "ask-answered"), (key, adopt) =>
         {
             exits.Add(key);
             Assert.False(hold.Disposed); // new console mail is held off across the exit and the adopt
@@ -281,12 +297,12 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal(how is "account" or "off" or "disabled" or "ask" or "mail-waits" ? 0 : 1, exits.Count);
         Assert.Equal(how is "account" or "off" or "disabled" or "stays" or "ask" or "mail-waits" ? 0 : 1, converting.Adopted.Count);
         Assert.Equal(exits.Count == 1, hold.Disposed);
-        if (converting.Adopted is [var adopted]) { Assert.Equal(new HeadlessSuspended(exits[0], Typed, app, "gpt-6.1-sol", true, 1), adopted); }
-        var resumes = how is "resumed" or "resume-fails" ? 1 : 0;
+        if (converting.Adopted is [var adopted]) { Assert.Equal(new HeadlessSuspended(exits[0], Typed, app, "gpt-6.1-sol", how != "ask-answered", 1), adopted); }
+        var resumes = how is "resumed" or "resume-fails" or "ask-answered" ? 1 : 0;
         Assert.Equal(resumes, converting.Resumed.Count);
         if (converting.Resumed is [var (start, session)])
         {
-            Assert.Equal((exits[0], Typed, app, "gpt-6.1-sol", true, 1), (start.Key, session, start.Directory, start.Model, start.AllowAll, start.Depth));
+            Assert.Equal((exits[0], Typed, app, "gpt-6.1-sol", how != "ask-answered", 1), (start.Key, session, start.Directory, start.Model, start.AllowAll, start.Depth));
             Assert.Equal("fake-pat-headless", start.Environment["COPILOT_GITHUB_TOKEN"]);
         }
         Assert.Empty(starter.Specs);
