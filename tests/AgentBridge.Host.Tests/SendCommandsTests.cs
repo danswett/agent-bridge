@@ -492,6 +492,7 @@ public sealed class SendCommandsTests
     [InlineData("offline")]
     [InlineData("incomplete")]
     [InlineData("unverified")]
+    [InlineData("stale")]
     public async Task A_fresh_recheck_that_cannot_check_the_row_refuses_with_its_own_reason_not_as_a_change(string result)
     {
         using var output = new StringWriter();
@@ -530,6 +531,7 @@ public sealed class SendCommandsTests
     [InlineData("notFound")]
     [InlineData("incomplete")]
     [InlineData("unverified")]
+    [InlineData("stale")]
     public async Task Nonunique_or_unknown_ids_refuse_without_sending(string result)
     {
         using var output = new StringWriter();
