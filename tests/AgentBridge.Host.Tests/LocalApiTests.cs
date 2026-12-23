@@ -255,6 +255,37 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Equal(!accepted, flags.MessagingOn);
     }
 
+    // #9062 B2d: only the app, or a host CLI that passes PersonInvocation, writes another session's assignment. An agent's CLI,
+    // a host CLI with no person proof, or a session credential naming another session is refused; nothing is written.
+    [Theory]
+    [InlineData("app", true)]
+    [InlineData("hostCliNoProof", false)]
+    [InlineData("agent", false)]
+    [InlineData("otherSession", false)]
+    [InlineData("remote", false)]
+    public async Task Fleet_assign_for_another_session_needs_the_person_proof(string reason, bool accepted)
+    {
+        var shell = CallerGuard.DesktopShell() ?? new PeerProcess(7, Fixture.T0, @"C:\Windows\explorer.exe");
+        var ancestry = new ProcessAncestry([new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!), shell with { Id = -1 }], true);
+        var credentials = new AgentCredentials(profile, "machine");
+        var activations = new AgentBridge.Host.Fleet.FleetActivations(profile, TimeProvider.System);
+        var assignments = new AgentBridge.Host.Fleet.FleetAssignments(profile, TimeProvider.System);
+        var target = activations.Get("sess-2", new SessionProcess(200, Fixture.T0));
+        var fleet = new AgentBridge.Host.Fleet.FleetList(credentials, null)
+        { Assign = new AgentBridge.Host.Fleet.FleetAssign(credentials, activations, assignments) };
+        var kind = reason == "agent" ? CallerKind.Agent : reason == "app" ? CallerKind.App : CallerKind.HostCli;
+        var handler = LocalApi.Handler(service, control, new FixedCallerGuard(new Caller(kind, "fixture")), credentials: credentials, fleet: fleet);
+        await using var local = PriorityChannel(ancestry);
+        if (reason == "otherSession")
+        { credentials.Accept(local, credentials.Check(credentials.Mint("sess-1", "launch", int.MaxValue, Fixture.T0, AgentProtocol.ScopeReadReply), ancestry).Accepted!); }
+        IProtocolChannel channel = reason == "remote" ? new OtherPriorityChannel() : local;
+        var body = JsonSerializer.SerializeToElement(new { action = "claim", session = "sess-2",
+            assignment = new { project = "agent-bridge", repository = "danswett/agent-bridge", workItems = new[] { 9062 } } });
+        if (!accepted) { Assert.StartsWith("refused:", (await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, AgentBridge.Host.Fleet.FleetAssign.Op, body))).Message); }
+        else { await handler(channel, AgentBridge.Host.Fleet.FleetAssign.Op, body); }
+        Assert.Equal(accepted ? AgentBridge.Host.Fleet.FleetAssignments.Person : null, assignments.Read(target)?.By);
+    }
+
     // #8568 item 4: the person's own terminal (no desktop-shell parent, which PersonInvocation would need) may clear; nothing else may.
     [Theory]
     [InlineData("hostCli", true)]
