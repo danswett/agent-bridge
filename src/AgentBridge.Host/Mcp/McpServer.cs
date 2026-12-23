@@ -273,7 +273,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                     : await McpTools.PipeAsync(conn, "fleet.find", a, ct),
                 "resume_agent_session" => await McpTools.ResumeAsync(conn, a, ct),
                 "wait_for_launch" => await McpTools.PipeAsync(conn, LaunchWatch.Op, a, ct),
-                "cancel_turn" => await McpTools.PipeAsync(conn, TurnCancelOp.Op, new JsonObject { ["request"] = (string?)a["request_id"] ?? Guid.NewGuid().ToString("D"), ["session"] = (string)a["session_id"]! }, ct),
+                "cancel_turn" => await McpTools.CancelTurnAsync(conn, (string)a["session_id"]!, (string?)a["request_id"], ct),
                 _ => await McpTools.LaunchOptionsAsync(conn, ct),
             };
             return new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = value.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) }), ["structuredContent"] = value };

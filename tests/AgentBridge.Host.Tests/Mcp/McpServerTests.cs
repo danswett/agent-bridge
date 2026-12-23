@@ -612,7 +612,16 @@ public sealed class McpServerTests
         Assert.Equal(Key, (string?)lead.Data[0]!["request"]);
         Assert.Equal([Target, Target], lead.Data.Select(d => (string?)d!["session"]));
         Assert.True(Guid.TryParseExact((string?)lead.Data[1]!["request"], "D", out var made) && made != Guid.Empty);
+        Assert.Equal(Key, (string?)replies[0]["result"]!["structuredContent"]!["request"]);
+        Assert.Equal((string?)lead.Data[1]!["request"], (string?)replies[1]["result"]!["structuredContent"]!["request"]);
         Assert.All(replies.Skip(2), r => Assert.True((bool?)r["result"]!["isError"]));
+
+        // A lost answer with no request_id: unconfirmed, and it names the key the tool made, which a retry resends.
+        var lost = new Conn("agent:m/s", "sessions.read") { Answer = _ => throw new McpToolException("pipe gone", McpFailure.Unavailable) };
+        var unconfirmed = (await RunAsync(With(lost), Call(1, "cancel_turn", "{\"session_id\":\"" + Target + "\"}")))[0]["result"]!;
+        Assert.NotEqual(true, (bool?)unconfirmed["isError"]);
+        Assert.Equal("unconfirmed", (string?)unconfirmed["structuredContent"]!["outcome"]);
+        Assert.Equal((string?)lost.Data[0]!["request"], (string?)unconfirmed["structuredContent"]!["request"]);
 
         var worker = new Conn("agent:m/w", "sessions.read") { Answer = _ => throw new McpToolException("refused: cancelling another session's turn is for the person or a lead", McpFailure.Refused) };
         var refused = await RunAsync(With(worker), Call(1, "cancel_turn", "{\"session_id\":\"" + Target + "\"}"));
