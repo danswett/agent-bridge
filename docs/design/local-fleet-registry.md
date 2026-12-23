@@ -47,7 +47,7 @@ The host's own `sessions find` and `send`'s first look (not its fresh re-check) 
 reply wait, so a send waits up to 30 s for a target whose host is restarting (for an update, say) instead of refusing
 `targetUnreachable` after the 7-second backoff. The MCP door and `fleet end`'s target read (which runs inside `fleet.end`'s own reply wait) do not yet.
 Each ID query writes one text/token-free `host.log` line,
-`fleet.find outcome=<found|notFound|coverageUnknown|targetUnreachable|unavailable|registryIncomplete|ambiguous>`,
+`fleet.find outcome=<found|stale|notFound|coverageUnknown|targetUnreachable|unavailable|registryIncomplete|ambiguous>`,
 after completion or final failure; unverified matches and read failures log `unavailable`.
 
 **Deployment order:** deploy the [PR #4814 relay](https://github.com/danswett/agent-bridge/pull/4814) advertising `registryStreamV1` before activating this host path. Without it, fleet list/find, Lite roster reads and registry-dependent named sends refuse with `unsupported`, naming the missing capability and directing deployment of a compatible relay before host fleet-read activation, without a per-query fetch fallback. This note is a prerequisite, not deployment evidence.
