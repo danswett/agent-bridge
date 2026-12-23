@@ -1,7 +1,7 @@
 using AgentBridge.Inbox.Keeper;
 using Xunit;
 
-// FABLE-TURNS-REVIEW step 1: the keeper reports its turn to its host on each change, over each new connection, and every Refresh while a turn
+// FABLE-TURNS-REVIEW step 1: the keeper reports its turn to its host on each change, over each new connection, and every Refresh, in a turn or between turns (#9046),
 // stays open; a failed report is tried again, logged once per run of failures.
 public sealed class KeeperTurnReportTests
 {
@@ -13,7 +13,9 @@ public sealed class KeeperTurnReportTests
     {
         object a = new(), b = new();
         Assert.True(KeeperTurnReport.Due(null, a, null, T0));
-        Assert.False(KeeperTurnReport.Due(null, a, (null, a, T0), T0 + TimeSpan.FromHours(1)));
+        // #9046 review: a report that the session is between turns is refreshed too, so the host can tell it from a keeper gone silent.
+        Assert.False(KeeperTurnReport.Due(null, a, (null, a, T0), T0 + KeeperTurnReport.Refresh - TimeSpan.FromSeconds(1)));
+        Assert.True(KeeperTurnReport.Due(null, a, (null, a, T0), T0 + KeeperTurnReport.Refresh));
         Assert.True(KeeperTurnReport.Due(Open, a, (null, a, T0), T0));
         Assert.False(KeeperTurnReport.Due(Open with { }, a, (Open, a, T0), T0 + KeeperTurnReport.Refresh - TimeSpan.FromSeconds(1)));
         Assert.True(KeeperTurnReport.Due(Open, a, (Open, a, T0), T0 + KeeperTurnReport.Refresh));

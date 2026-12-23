@@ -74,6 +74,21 @@ exit codes. It reads files only; the scheduled workflow still owns both read-onl
 The `stale-pwa` catalog suite runs `StalePwaCommandTests` and `StalePwaWorkflowTests`
 in CI's existing product job; no separate PowerShell script or light-job test remains.
 
+### Merge-rule freeze alarm
+
+`agent-bridge-quality merge-rule-freeze --repository OWNER/REPO [--success-minutes 90] [--queued-minutes 30]`
+reads merge-rule's runs with `gh api` (read-only) and exits 1, with `::error` lines and step-summary
+lines, when no merge-rule judge job (`merge-rule-sweep-v1` or `merge-rule-scoped-v1`) succeeded in the window
+(a green run whose backstop skipped the judge does not count), a run failed to start (`startup_failure`) in it,
+a run has had zero jobs past the queued limit (admission held, as on Dec 17), or a run's queued, pending
+or waiting job is past that limit (no runner, or held by a lock). Downstream merge-step and carry jobs are
+not judged. Runs older than 6 hours are skipped as ghosts (Dec 7's zero-job runs GitHub will not cancel, Dec 17's
+holder); a freeze that outlives that is still caught by the judge window. A read is retried once; a lasting failure fails closed (UNKNOWN).
+`merge-rule-freeze.yml` runs it every 15 minutes on a hosted runner;
+it never cancels, judges or posts. A full hosted queue delays that run too, so a fleet tick with `gh`
+signed in runs the same command locally:
+`dotnet run --project tools/AgentBridge.Quality -c Release -- merge-rule-freeze --repository danswett/agent-bridge`.
+
 ### Offline package release notes
 
 `agent-bridge-quality release-notes render --snapshot input.json --commit COMMIT --out notes.md [--most N]`
@@ -904,6 +919,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Lite lanes, replies, submit guard) unless it also changes a test under
      `tests/AgentBridge.Host.Tests/TypedDelivery/` or its description says `no outcome change`.
      An incomplete file list fails closed. Those files are also in `sensitive_paths` and CODEOWNERS.
+   - **Design line (owner order, Dec 17):** `design_line` in [`merge-rule.yml`](merge-rule.yml)
+     fails a fully read pull request created at or after `enforced_from` (Dec 18, 2026, 00:00 PT)
+     unless its description has a `Design:` line naming the governing doc (a `docs/design/` or
+     `docs/protocol/` path or blob URL), an issue (`#123` or its URL), or `no change, <reason>`.
+     A named doc must be at the head (a typo fails) and changed in the diff, unless the line also says
+     `no change, <reason>`, as in `Design: docs/design/x.md - no change, <reason>`. Older pull
+     requests aren't judged, so the open backlog isn't blocked; editing the description re-judges.
    - `merge-rule` is a commit status that main's copy of `.github/workflows/merge-rule.yml` posts
      on each open pull request's head, from `agent-bridge-quality merge-rule` (`MergeRule.cs`) and
      the rules in [`merge-rule.yml`](merge-rule.yml): main green, that is its newest completed
@@ -1464,6 +1486,14 @@ a next-free-worker queue (four hosted processes, the existing share cap self-hos
 must leave complete, correctly attributed TRX and coverage; project coverage merges into the shard's report. Explicit empty shards record no work.
 An empty ring/shard intersection is accepted only with complete zero-result TRX; missing or malformed evidence fails. Exception cleanup kills an owned worker's
 whole process tree; a forced termination of the parent cannot run that cleanup. Each child publishes its summary on completion with synchronized appends, preserving completed retry ledgers if another worker times out. Worker output reaches the job log as it is written, so a job timeout cannot hide a failure line from main's rerun. Native `ProductTestShardsTests` cover execution and refusal parity; the legacy source/offline checks remain for a separate deletion cut. `ProductShardGateCommandTests` cover the unchanged completeness gate and exact Arm64 waiver.
+**Guard classes first.** The reflection guards `QuarantineTests` (App.Tests) and `InjectorArchitectureTests` (Host.Tests) used to fail 15 to 25 minutes into a
+long shard. `product`'s step "Guard classes first, where this shard runs them" calls `product-test-shards` with the main step's plan and filter plus
+`--first-classes QuarantineTests,InjectorArchitectureTests`, right after the build. Membership is the plan's: for each selected project the plan runs in this shard,
+it reads the built assembly's test names from metadata (as `shard-verify` does) and keeps the tests the plan routes here (`RunningShards`) whose class has one of
+those simple names; no shard number is written down, and a shard holding neither is a no-op. Each holding project runs `(filter)&(plan's filter)&(FullyQualifiedName~Class.)`
+once, never retried (they are guards), with TRX and coverage in `TestResults/first-classes`, its own directory (each project's TRX must be its assembly's), which the main
+run merges into the shard's coverage and stage-ci-diagnostics publishes with the rest, so `shard-plan` still sees those classes. Its `test-filter` output, TEST_FILTER
+`&FullyQualifiedName!~Class.` for each class found (at most 2,000 characters), is the main step's TEST_FILTER, so they don't run twice.
 **The typed-delivery contract is required and never retried (#4791).** A failed `TypedDeliveryContractTests` or
 `TypedDeliveryContractGuardTests` case keeps the job red with no retry, and main's known-flake rerun leaves it red
 even when a flake issue names it. A failed or timed-out job whose log is unreadable, or holds a contract failure line
@@ -1596,6 +1626,7 @@ every pull request (same-repository, not `fixes-main`: listed Windows shards to 
 a main push that finds that many earlier main-push runs unfinished runs those shards and `product-complete` hosted instead. With `AB_CI_MAIN_LANES` set to `2` or `3`, first-attempt main pushes share that many concurrency groups by the last digit of the run number, so GitHub keeps one run going and the newest waiting in each and drops superseded waiting runs without any runner; `main-spill` is off while it is set ([ci-runners.md](../docs/design/ci-runners.md), "Main's lanes"). Fork PRs use hosted runners for all shards.
 With `AB_CI_MAIN_LINUX=true`, a push to main (and nothing else) runs its light jobs and its listed Ubuntu shards (never `coalesce`, whose token can write) on
 `ab-ci-linux` whatever `AB_CI_LINUX_PRODUCT` says ([ci-runners.md](../docs/design/ci-runners.md#mains-linux-jobs-on-ab-ci-linux-ab_ci_main_linux)).
+With `AB_CI_LINUX_LIGHT_LABEL=true` those light jobs (not the shards) ask for `ab-ci-linux-light` instead, a label SRE also gives Linux runners that take no product shard.
 Only with `AB_CI_LINUX_PRODUCT=true` do Ubuntu product shards use idle `[self-hosted, linux, x64, ab-ci-linux]` capacity from that
 same isolated inventory, up to three shards (2-4), independently of the Windows pool switches.
 Shard 1 stays hosted so its named relay Docker container and port binding cannot leak across jobs.
@@ -2057,9 +2088,24 @@ A green run says nothing about a main it never saw.
   `arm: no reason=stale head=<40 hex> base=<40 hex|unknown> age-hours=<n.n> run=<id>`. `base` is the newest commit of main at or
   before the run's creation, when it is among main's last 100. Beside any other refusal, and when the age is unreadable, the
   ordinary `arm: no reason=...` lines are printed, with `freshness stale: ...` among them.
-- **Refreshing a stale pull request by hand**, until the automatic refresh lands: close and reopen it (one at a time, at most two
-  in flight) so CI runs on a new merge with current main, then re-arm with `gh pr merge --auto --squash --match-head-commit <head>`.
-  A re-run does not help: it tests the old merge commit again. Never close and reopen a pull request another open one is based on.
+- **The refresh** (merge-step, so only with `MERGE_STEP` on). A ready pull request into main that arm-check refuses only as stale
+  (its stale line, above) is closed and reopened so CI runs on a new merge with current main, with one comment saying why, when
+  `FRESHNESS_REFRESH` is `on`; otherwise merge-step logs `#<n> would refresh at <head>: ...`. It never refreshes a draft, one from
+  another repository, one another open pull request is based on, one that conflicts with main (`DIRTY`: GitHub runs no CI on it, so
+  a refresh would only repeat), one whose CI is queued or running, one it refreshed at the same head less than
+  `FRESHNESS_MAX_AGE_HOURS` ago (its comment's head marker: a reopen that starts no CI run is not closed again each run), or one
+  whose suites it can't all read; anything it can't read is no refresh, logged `#<n> not refreshed at <head>: <why>`. At most `FRESHNESS_REFRESH_MAX`
+  (default 2; a value that isn't a count refreshes none) a run, oldest first. Just before the close it reads the pull request again and
+  judges it again: arm-check must still refuse it only as stale at the same head, and the guards and the stack-base read must
+  still pass, so a push, CI run, hold or failed receipt since the snapshot is not closed; GitHub's close takes no expected head, so a push
+  in the moment between that read and the close is the residual. It reopens it at once and then posts its comment; a run whose
+  reopen fails (an `::error::` and a summary line) closes nothing more. A close that reports failure may still have been applied,
+  so the reopen is sent then too and the run fails. The step execs merge-step, so a cancelled run's signal
+  reaches it: it then judges no further pull request and starts no close, and reopens one it has closed. A runner lost between
+  the close and the reopen is the residual.
+  Turn it on after `FRESHNESS_RULE=on` and `MERGE_STEP=on`; to stop, set it to `off`.
+  By hand, as before: close and reopen it (never one another open pull request is based on), then re-arm with
+  `gh pr merge --auto --squash --match-head-commit <head>`. A re-run does not help: it tests the old merge commit again.
 Neither freshness nor CI/review carry-over releases a held phase or admits a PR.
 Changes to `merge-rule.yml` are themselves ENTIRE-review changes. The existing
 merge rule and its other gates remain in force; this table does not change the
@@ -2077,8 +2123,8 @@ request is otherwise reviewed.
 
 - **What fails over is the reviewer's model quota.** Review sessions run under the
   `dswett_microsoft` (EMU) Copilot entitlement. GitHub refuses that account any write on this
-  repository, so receipts post only through `independent_review.posters` (`danswett`, and the
-  receipts App below), and the EMU account is not on that list.
+  repository, so receipts post only through `independent_review.posters` (`danswett`, the
+  receipts App and the reviewer App below), and the EMU account is not on that list.
 - **A quota stall** is any of: a reviewer session returning a quota, rate-limit, billing, 429 or
   401 error; no receipt on a ready head 20 minutes after it was asked for. An optional Copilot
   review that hasn't completed within 20 minutes is dropped from the wait, never waited for.
@@ -2115,6 +2161,9 @@ and since 2026-11-21 (owner decision, option A) it is also the identity reviewer
 each reader posts its own receipt comment (naming its model family) and sets its own
 `independent-review` or `independent-review-2` status on the exact head, through the approved
 per-command route. Quality spot-checks them and alone gates, arms and merges.
+Since 2026-12-19 (pipeline update, owner option B) the reviewer GitHub App `slipgates-reviewers`
+is a poster too: reviewer readers post their receipt comments and statuses through it once it holds
+Commit statuses (write), and danswett stays the fallback.
 To roll back, revoke the App's key or suspend it in GitHub settings; nothing else depends on it.
 
 The native publisher is `dotnet run --project tools/AgentBridge.Quality --
@@ -2190,6 +2239,13 @@ A native GitHub stack lands by its top only (owner, Dec 17, 2026: "by top only, 
 - **Cost.** One stacks read before and one after, and for each layer one light and one full read plus a compare, per
   judgement of a top; a layer read at a head is not read again in the same run. A scoped run about a pull request into `main`
   makes one stacks read, to learn whether it is a stack's lowest layer.
+- **A sweep that never drains.** While stack tops are judged a sweep makes at most 3 passes. One still not drained then (a
+  re-read that keeps failing, with no problem to stop on) ends incomplete: a warning in the log and the summary, no
+  checkpoint, a non-zero exit, as a sweep with a problem ends; the next event or the cron sweeps again. With the rule off a
+  sweep repeats while main keeps changing under it, as before. With the rule on, heavy traffic on main can therefore end a
+  sweep (`--all`; a scoped run keeps its own bound) after three passes with exit 1 and no checkpoint, where it used to keep
+  going until main was quiet: a delay until the next sweep, not a freeze. The re-read before a post reads only that head's
+  pull requests.
 - **One head's lock.** A run started with `--head-lock` (`MERGE_RULE_HEAD_LOCK`) posts only on the head it locked: an event
   about a layer then leaves the top to the sweep.
 - **Not yet.** `pull_request_target` still starts runs only for pull requests into `main` (it runs the base branch's copy of
@@ -2264,6 +2320,24 @@ its merges never race each other. Anything else merges nothing until the next Me
 the merge step's candidates, judged through the merge step's own snapshot and `arm-check`, oldest first, up to `--max`
 (8), all read on one main commit and generation. It only reads: it never disarms, merges, comments or writes a ref, and no
 workflow runs it yet (`LandingPlanTests`).
+`agent-bridge-quality landing-candidate` (slice T3) builds that batch's candidate through GitHub's API only: for each member
+it has GitHub merge the exact head into a scratch branch (`landing-scratch/NAME`), then writes one single-parent commit with
+the merge's tree on the candidate's tip, which is the parent and tree GitHub's squash of that member onto main will have. A
+member that conflicts or adds nothing is left out; any other failure stops the build with nothing published. The scratch
+branch is deleted at the end, and only `--publish on` with main unmoved creates `landing/NAME`. It never merges a pull
+request or touches main, it needs a token that may write contents, and no workflow runs it yet (`LandingCandidateTests`).
+`agent-bridge-quality landing-verdict` (slice T5) reads what the pull request ring said about a candidate, which is tested
+as a pull request from `landing/NAME` into main. It is `green` only when that pull request is open at the candidate's tip,
+main has not moved, GitHub's test merge of it has main and the tip as parents and the candidate's own tree (so the tree the
+ring tested is the tree landing will put on main), every CI pull request run of the tip is finished, and each of
+those runs made a `quality-gate` and an `app-gate` check run that succeeded: `quality-gate` leaves the app's packaging and
+tests to `app-gate`, so neither alone is the ring's answer, and a run answers only for itself (one that finished with no jobs
+is `red` whatever an older run's gates say). While a run of the tip is unfinished the verdict is `pending` and the gates are
+not read, since a re-run keeps the earlier attempt's gates in view until the new attempt makes its own; the runs are read
+again after the gates, and a run that changed in between is `pending` too. A test merge GitHub has not rebuilt yet is
+`pending`; a gate that finished otherwise, or a finished run with no such gate, is `red`; anything that is not this candidate
+on this main is `void`. An unreadable answer, a full page of runs or gates included (one page is read), is exit 1 and no
+verdict. It only reads, and no workflow runs it yet (`LandingVerdictTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
@@ -2518,7 +2592,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   waiting or pending, means waiting; that judge in progress with a start means running (the `backstop` job never
   counts). A re-read costs 2 of 20 reads a sweep, so at most 10 runs are checked (the script acts on 15); the rest
   wait for the next sweep. A run with neither a pull request nor a head_sha is skipped; a listing missing workflow_runs
-  or total_count, or short of its total_count, refuses before any write; an unwritable ghost file refuses before any
+  or total_count refuses before any write. One short of its total_count (run 51066043747: GitHub counted pending runs
+  it never listed) or past the page cap warns and sweeps what it listed, keeping the ghost and holder files whole: a run
+  is not newest only beside a newer listed run, so a missing one can only keep a run. An unwritable ghost file refuses before any
   read, and a failed ghost save still prints every action and exits 1. Pull-request state comes from the sweep's single
   GraphQL snapshot, so a pull request that changes after it is a bounded race: the only write it can lead to is a plain
   cancel of a run the fresh re-read confirms still queued, waiting or pending (2 reads, as above), with that run's
