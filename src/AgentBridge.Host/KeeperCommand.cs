@@ -1,7 +1,9 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Threading.Channels;
+using AgentBridge.Inbox.Adapters.Codex;
 using AgentBridge.Inbox.Adapters.Copilot;
+using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Keeper;
 using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
@@ -69,7 +71,7 @@ public static class KeeperCommand
         try
         {
             return await KeeperMain.RunAsync(launch, Environment.ProcessId.ToString(CultureInfo.InvariantCulture), Job.EnterSelf,
-                a => AcpRuntime.Copilot(host!.Copilot, a.WorkingDirectory, a.Model),
+                a => Runtime(a, host!),
                 async (request, nonce, _, ct) =>
                 {
                     (host, var refused) = ReadAck(await link.Current.CallAsync(KeeperRegisterOp.Op, Registration(), ct: ct));
@@ -79,48 +81,68 @@ public static class KeeperCommand
                 {
                     runtime = AcpRuntime.Start(info);
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
-                    var acp = new AcpClient(runtime) { Trace = runtime.Trace }; // one trace: frames and stderr in the order they came
-                    // Headless ask_user Q3: forms are offered, and each one opened is reported to the host (keeper.question) to be answered through the inbox.
-                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
-                    var forms = new KeeperQuestionReports(launch.RequestId, () => adapter.SessionId, adapter.RuntimeEpoch, () => link.Current, error.WriteLine, adapter: adapter);
-                    // #8288 row 1 (N1b): the runtime's schedules go to the keeper's ledger, which outlives the runtime's memory.
-                    schedules = new KeeperSchedules();
-                    adapter.Scheduled += schedules.Post;
-                    // Kept to the end: the finally below writes every notice already raised before the keeper exits (#8303 GUsFm/HH_9i).
-                    _ = schedules.RunAsync(() => InboxStore.Open(host!.Store, host.Account, () => DateTimeOffset.UtcNow), error.WriteLine, linked.Token);
+                    IInboxAdapter adapter;
+                    Func<string?> sessionId, resumeFailure = () => null;
+                    KeeperQuestionReports? forms = null;
+                    CopilotAcpAdapter? copilot = null;
+                    if (launch.Agent == KeeperArguments.Codex)
+                    {
+                        // X4 (K2): the Codex runtime. Its model, mode and permissions are the thread's. Its open questions are not
+                        // reported to the host yet: keeper.question and the host's answer route know Copilot's forms only, and
+                        // Codex is wired into them once they have landed (Chief's ruling, Dec 16).
+                        var codex = CodexAdapter(launch, runtime);
+                        (adapter, sessionId) = (codex, () => codex.SessionId);
+                    }
+                    else
+                    {
+                        var acp = new AcpClient(runtime) { Trace = runtime.Trace }; // one trace: frames and stderr in the order they came
+                        // Headless ask_user Q3: forms are offered, and each one opened is reported to the host (keeper.question) to be answered through the inbox.
+                        var c = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
+                        (copilot, adapter, sessionId, resumeFailure) = (c, c, () => c.SessionId, () => c.ResumeFailure);
+                        forms = new KeeperQuestionReports(launch.RequestId, sessionId, c.RuntimeEpoch, () => link.Current, error.WriteLine, adapter: c);
+                        // #8288 row 1 (N1b): the runtime's schedules go to the keeper's ledger, which outlives the runtime's memory.
+                        schedules = new KeeperSchedules();
+                        c.Scheduled += schedules.Post;
+                        // Kept to the end: the finally below writes every notice already raised before the keeper exits (#8303 GUsFm/HH_9i).
+                        _ = schedules.RunAsync(() => InboxStore.Open(host!.Store, host.Account, () => DateTimeOffset.UtcNow), error.WriteLine, linked.Token);
+                    }
                     linking = link.RunAsync(linked.Token);
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
                     _ = KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, linked.Token), error.WriteLine, linked.Token, runtime.Trace.Since);
                     _ = KeeperServe.RaiseFaultsAsync(adapter.SubscribeAsync(0, linked.Token), link.RaiseAsync, linked.Token);
-                    _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token);
-                    // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent. #8600:
-                    // the count is the session's whole backlog, not only the one prompt ACP holds while the drain's pass waits on it.
+                    if (forms is not null) { _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token); }
                     KeeperDrain? opened = null;
                     Backlog? Backlog() => Read(() => Volatile.Read(ref opened));
-                    _ = KeeperWatch.RunAsync(() => Behind(adapter.Running, Backlog), () => DateTimeOffset.UtcNow, error.WriteLine,
-                        KeeperWatch.Every, KeeperWatch.After, linked.Token, () => Backlog() is { Oldest: { } o, Since: { } s } ? (o, s) : null);
-                    // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1).
-                    _ = KeeperTurnReport.RunAsync(() => Behind(adapter.TurnReport, Backlog),
-                        () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
-                        async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, Turn(t), ct: c), "reported"),
-                        () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
-                    var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
+                    // Copilot's adapter reports its running turn; the Codex adapter does not yet, so a Codex keeper has no such watch or report.
+                    if (copilot is { } watched)
+                    {
+                        // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent. #8600:
+                        // the count is the session's whole backlog, not only the one prompt ACP holds while the drain's pass waits on it.
+                        _ = KeeperWatch.RunAsync(() => Behind(watched.Running, Backlog), () => DateTimeOffset.UtcNow, error.WriteLine,
+                            KeeperWatch.Every, KeeperWatch.After, linked.Token, () => Backlog() is { Oldest: { } o, Since: { } s } ? (o, s) : null);
+                        // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1).
+                        _ = KeeperTurnReport.RunAsync(() => Behind(watched.TurnReport, Backlog),
+                            () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
+                            async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, Turn(t), ct: c), "reported"),
+                            () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
+                    }
+                    var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, sessionId, runtime.Exited,
                         // Each connection the session is named on (reconnects too) is told the forms still open.
                         (session, c) => link.NameAsync(async (over, c2) =>
                         {
                             var ack = await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2);
                             if (Refusal(ack, "committed") is { } refused) { return refused; }
                             // This connection's host says in its ack whether it takes what a form asks, and closes (KeeperQuestionReports).
-                            await forms.ReportAllAsync(over, c2, KeeperQuestionReports.TakesContent(ack));
+                            if (forms is not null) { await forms.ReportAllAsync(over, c2, KeeperQuestionReports.TakesContent(ack)); }
                             return null;
                         }, c),
                         session => Drain(host!, session, adapter, error, d => Volatile.Write(ref opened, d)), link.Events, async () => await runtime.DisposeAsync(), ct,
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"),
                         // The runtime exiting before the session to resume was loaded is a failed resume too (§7.6: exit 9 and its line).
-                        exit => launch.Resume is null || adapter.SessionId is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"));
-                    if (code != KeeperServe.NoSession || adapter.ResumeFailure is not { } why) { return code; }
+                        exit => launch.Resume is null || sessionId() is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"));
+                    if (code != KeeperServe.NoSession || resumeFailure() is not { } why) { return code; }
                     return NotLoaded(why);
                     int NotLoaded(string reason)
                     {
@@ -150,6 +172,19 @@ public static class KeeperCommand
         }
     }
 
+    // The Codex adapter for a launch: everything the launch chose reaches Codex here and nowhere else (its command line carries
+    // nothing): the model, Plan mode, and the permissions as the thread's approval policy.
+    internal static CodexAppServerAdapter CodexAdapter(KeeperArguments launch, AgentBridge.Inbox.Adapters.Copilot.IAcpLines lines) =>
+        new(new CodexClient(lines), launch.WorkingDirectory, model: launch.Model, plan: launch.Plan, approvalPolicy: CodexPermissions.Policy(launch.Permissions))
+        { NegotiateWithin = NegotiateWithin };
+
+    // The runtime this launch runs, from what the host's ack named. A Codex launch on a host that named no codex starts nothing.
+    internal const string NoCodex = "keeper:host-named-no-codex";
+    internal static System.Diagnostics.ProcessStartInfo Runtime(KeeperArguments launch, KeeperHostDetails host) =>
+        launch.Agent != KeeperArguments.Codex ? AcpRuntime.Copilot(host.Copilot, launch.WorkingDirectory, launch.Model)
+        : host.Codex is { } codex ? AcpRuntime.Codex(codex, launch.WorkingDirectory)
+        : throw new InvalidOperationException(NoCodex);
+
     // The agent's words on the one line the host keys on: no line breaks or control characters, at most 200 characters.
     internal static string Plain(string reason)
     {
@@ -157,14 +192,16 @@ public static class KeeperCommand
         return plain.Length <= 200 ? plain : plain[..200];
     }
 
-    // The registration's answer: the host's details on registered, otherwise the refusal reason (null details).
+    // The registration's answer: the host's details on registered, otherwise the refusal reason (null details). The codex path is
+    // there only on a host that serves Codex keepers; one that is there and is not a full path is a bad ack, never ignored.
     internal static (KeeperHostDetails? Host, string? Refused) ReadAck(JsonElement reply)
     {
         if (Refusal(reply, "registered") is { } refused) { return (null, refused); }
-        return Text(reply, "account") is { Length: > 0 } account
+        var codex = reply.TryGetProperty("codex", out var named) ? named.ValueKind == JsonValueKind.String && named.GetString() is { Length: > 0 } path && Path.IsPathFullyQualified(path) ? path : "" : null;
+        return codex != "" && Text(reply, "account") is { Length: > 0 } account
             && Text(reply, "store") is { Length: > 0 } store && Path.IsPathFullyQualified(store)
             && Text(reply, "copilot") is { Length: > 0 } copilot && Path.IsPathFullyQualified(copilot)
-            ? (new KeeperHostDetails(account, store, copilot), null) : (null, "bad-ack");
+            ? (new KeeperHostDetails(account, store, copilot, codex), null) : (null, "bad-ack");
     }
 
     // Null only when the host answered the op's own success; a refusal's reason; "bad-ack" for anything else, never read as success.
@@ -194,7 +231,7 @@ public static class KeeperCommand
     internal static (string Turn, DateTimeOffset Since, int Held)? Behind((string Turn, DateTimeOffset Since, int Held)? running, Func<Backlog?> backlog) =>
         running is { Held: > 0 } r && backlog() is { } b ? r with { Held = Math.Max(r.Held, b.Count) } : running;
 
-    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, CopilotAcpAdapter adapter, TextWriter error, Action<KeeperDrain> opened)
+    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, IInboxAdapter adapter, TextWriter error, Action<KeeperDrain> opened)
     {
         var store = InboxStore.Open(host.Store, host.Account, () => DateTimeOffset.UtcNow);
         var drain = KeeperDrain.TryOpen(Path.Combine(host.Store, "drain-locks"), store, host.Account, session, adapter, () => DateTimeOffset.UtcNow);
