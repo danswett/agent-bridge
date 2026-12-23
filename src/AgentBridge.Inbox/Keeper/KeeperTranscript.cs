@@ -146,14 +146,21 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         string[] savedTools = Tools(saved), replayTools = Tools(replay);
         string said = Said(saved), heard = Said(replay);
         if (saved.Running == true) { return replayTools.Take(savedTools.Length).SequenceEqual(savedTools) && heard.StartsWith(said, StringComparison.Ordinal); }
-        var dropped = saved.Truncated == true || saved.PartsMore > 0;
-        var cutSaid = saved.Parts.Any(p => p.Kind == HistoryPartKind.Response && p.Truncated == true);
-        if (dropped || cutSaid)
+        // Lost parts relax only what may be among them: tools or responses at their cap, or anything in a turn big enough that the byte
+        // budget may have fitted it. Lost reasoning alone relaxes nothing, so "NOT OK" still never replaces "OK" (#9599 review).
+        var lost = saved.Truncated == true || saved.PartsMore > 0;
+        var fitted = lost && ProtocolJson.ByteCount(saved) * 2 >= HistoryLimits.MaxTurnBytes;
+        var lostTools = fitted || lost && savedTools.Length >= HistoryLimits.ToolsPerTurn;
+        var lostSaid = fitted || lost && Count(saved, HistoryPartKind.Response) >= HistoryLimits.TextsPerTurn
+            || saved.Parts.Any(p => p.Kind == HistoryPartKind.Response && p.Truncated == true);
+        var toolsMatch = lostTools ? Within(savedTools, replayTools) : savedTools.SequenceEqual(replayTools);
+        if (lostSaid)
         {
-            return Within(savedTools, replayTools) && (said.Length > 0 ? heard.Contains(said, StringComparison.Ordinal) : savedTools.Length > 0 || heard.Length == 0);
+            return toolsMatch && (said.Length > 0 ? heard.Contains(said, StringComparison.Ordinal) : savedTools.Length > 0 || heard.Length == 0);
         }
-        return savedTools.SequenceEqual(replayTools) && said == heard;
+        return toolsMatch && said == heard;
     }
+    static int Count(HistoryTurn turn, HistoryPartKind kind) => turn.Parts.Count(p => p.Kind == kind);
     static string Said(HistoryTurn turn) => string.Concat(turn.Parts.Where(p => p.Kind == HistoryPartKind.Response).Select(p => p.Text));
     static string[] Tools(HistoryTurn turn) => [.. turn.Parts.Where(p => p.Tool is not null).Select(p => p.Tool!.Id)];
     // Every saved tool call, in order, among the replayed ones.

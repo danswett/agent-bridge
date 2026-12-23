@@ -293,30 +293,41 @@ public sealed class KeeperTranscriptTests
     }
 
     // #8316 review: a cut reasoning part leaves the response whole, so the saved answer must equal the replayed one ("NOT OK" holding "OK" is
-    // still a different turn).
-    [Fact]
-    public void A_cut_reasoning_part_still_needs_the_same_answer()
+    // still a different turn). Reasoning parts dropped past their cap leave it whole too, though the turn reads as truncated (#9599 review).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_cut_reasoning_part_still_needs_the_same_answer(bool dropped)
     {
         var folder = Folder();
         try
         {
             JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
             var thought = new string('t', AgentBridge.Protocol.HistoryLimits.Reasoning + 1);
+            void Think(Action<JsonElement> apply)
+            {
+                if (!dropped) { apply(Update("agent_thought_chunk", thought)); return; }
+                for (var i = 0; i <= AgentBridge.Protocol.HistoryLimits.TextsPerTurn; i++)
+                {
+                    apply(Update("agent_thought_chunk", "r"));
+                    if (i < 50) { apply(JsonSerializer.SerializeToElement(new { sessionUpdate = "tool_call", toolCallId = $"t{i}", title = "t", status = "completed" })); }
+                }
+            }
             var kept = new KeeperTranscript(folder);
             foreach (var (prompt, answer) in new[] { ("p0", "a"), ("p1", "b"), ("x", "OK") })
             {
                 kept.Begin(AgentBridge.Protocol.TurnKind.User, prompt);
-                if (prompt == "x") { kept.Apply(Update("agent_thought_chunk", thought)); }
+                if (prompt == "x") { Think(u => kept.Apply(u)); }
                 kept.Apply(Update("agent_message_chunk", answer));
                 kept.End("sess_1");
             }
             kept.Flush();
             var before = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
-            Assert.True(before[^1].Parts[0].Truncated);
+            Assert.True(dropped ? before[^1].PartsMore > 0 : before[^1].Parts[0].Truncated);
             var resumed = new KeeperTranscript(folder);
             resumed.BeginReplay();
             resumed.ApplyReplay(Update("user_message_chunk", "x"));
-            resumed.ApplyReplay(Update("agent_thought_chunk", thought));
+            Think(resumed.ApplyReplay);
             resumed.ApplyReplay(Update("agent_message_chunk", "NOT OK"));
             resumed.CommitReplay("sess_1");
             resumed.Flush();
