@@ -5,6 +5,8 @@ using System.Text;
 using System.Text.Json;
 using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Keeper;
+using TurnKind = AgentBridge.Protocol.TurnKind;
+using UserMessageFrom = AgentBridge.Protocol.UserMessageFrom;
 using static AgentBridge.Inbox.Contract.ReceiptState;
 
 namespace AgentBridge.Inbox.Adapters.Copilot;
@@ -69,6 +71,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
         // For steering held mail: its class and sender, when it was held, and whether a steer was already tried (never twice).
         public bool Urgent, Person, Tried;
+        // The prompt's sender for the transcript: absent for the person, else the agent or another, never shown as the owner's words.
+        public UserMessageFrom? From;
         public long HeldAt;
         // The caller's token: a steer not taken goes back to the FIFO only if it was not cancelled meanwhile, and its withdrawal is re-armed.
         public CancellationToken Cancel;
@@ -171,6 +175,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // F25 #7807: initialize and session/new (or session/load) must be answered within this, or negotiation fails with a TimeoutException
     // (its owner then ends the runtime, which fails the requests still waiting). Null: no bound, as long as the runtime runs.
     public TimeSpan? NegotiateWithin { get; init; }
+    // #8288 row 16: the session's turns kept for session.history (written per completed turn; a load's replay replaces them).
+    public KeeperTranscript? Transcript { get; init; }
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
     {
         lock (gate) { negotiation ??= Bounded(NegotiateOnceAsync()); }
@@ -209,11 +215,17 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             string? failure = !CanLoadSession ? "acp:load-unsupported" : null;
             if (failure is null)
             {
+                lock (gate) { Transcript?.BeginReplay(); }
                 try { await acp.RequestAsync("session/load", new(resume, cwd, []), AcpJson.Default.AcpLoadSession, default); }
                 catch (Exception e) when (e is not OutOfMemoryException) { failure = $"acp:load-failed: {e.GetType().Name}: {e.Message}"; }
             }
             // A failed load leaves no session, so the runtime is never reported up, and no commands the replay listed are kept.
-            lock (gate) { if (failure is null) { sessionId = resume; Emit("negotiated", null, null); } else { resumeFailure = failure; commands = []; } }
+            lock (gate)
+            {
+                if (failure is null) { sessionId = resume; Transcript?.CommitReplay(resume); Emit("negotiated", null, null); }
+                else { resumeFailure = failure; commands = []; Transcript?.AbortReplay(); }
+            }
+            Transcript?.Flush();
             return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
         }
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
@@ -240,7 +252,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
             // A person's (the owner's) mail is never limited (steering contract V2-5) and does not use up an agent's minute.
             ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, body)
-            { Urgent = f.Class == MessageClass.Urgent, Person = envelope.Origin.Kind == OriginKind.Person, HeldAt = clock.GetTimestamp(), Cancel = ct, Command = command };
+            { Urgent = f.Class == MessageClass.Urgent, Person = envelope.Origin.Kind == OriginKind.Person,
+              From = envelope.Origin.Kind switch { OriginKind.Person => null, OriginKind.Agent => UserMessageFrom.Agent, _ => UserMessageFrom.Other }, HeldAt = clock.GetTimestamp(), Cancel = ct, Command = command };
             if (op.Urgent && Steerable(op) && CanSteer(out var running) && Due(op) <= TimeSpan.Zero)
             {
                 Steer(op, running);
@@ -419,10 +432,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 var over = (current?.Id ?? runtime?.Id) != turn.Id;
                 (op.Prompt, op.Now, op.Cancel, op.Steered) = (null, (ProviderAdmitted, false, over, turn.Id), default, true);
                 if (!over) { turn.Steered.Add(op); }
+                Transcript?.Steered(session, body.Text, op.From);
                 Emit("steered", null, ProviderAdmitted, op: op.Key.Id, turnId: turn.Id);
             }
         }
         if (closed) { Unknown("transport-closed"); return; }
+        Transcript?.Flush();
         if (outcome != "injected")
         {
             if (refused is not null) { op.Admission.TrySetResult(new(Outcome.Refused, Reason: refused, ProvenNoEffect: true)); }
@@ -524,6 +539,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             held[0].Withdrawal.Unregister(); held[0].Cancel = default;
             held.RemoveAt(0);
             (turn.Op.Now.Turn, body, session, turn.Op.Prompt) = (turn.Id, turn.Op.Prompt!, sessionId!, null);
+            Transcript?.Begin(TurnKind.User, body.Text, turn.Op.From);
             var old = $"acp-turn-{turns - capacity}"; // bounded per-turn history
             ended.Remove(old); cancels.Remove(old);
         }
@@ -619,9 +635,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             current = null;
             turn.Stall.Cancel();
             orphaned = EndUnderGate(turn.Id);
+            // A prompt that goes again is begun anew in the transcript when it does; one that ended (even in an error) is kept.
+            if (stop is not null && sessionId is { } session) { Transcript?.End(session); }
             Emit(stop is null ? "prompt-error" : "turn-end:" + stop, turn, stop is null or "cancelled" or "error" ? null : Processed);
             if (stop is not (null or "error")) { Recovered(); }
         }
+        Transcript?.Flush();
         await CloseOrphansAsync(orphaned);
         turn.End.TrySetResult(stop);
     }
@@ -739,11 +758,21 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     void OnNotified(string method, JsonElement p)
     {
         if (method == "github.com/copilot/sessionEvent") { OnSessionEvent(p); return; }
+        Notified(method, p);
+        Transcript?.Flush(); // the running turn, as it goes
+    }
+    void Notified(string method, JsonElement p)
+    {
         lock (gate)
         {
             var update = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("update", out var up) ? up : default;
+            // Kept for session.history; a load's replay (before sessionId is set) only rebuilds the transcript, never turn evidence.
+            if (method == "session/update" && Transcript is { } kept && Text(p, "sessionId") is { } of)
+            {
+                if (sessionId is null && of == resume) { kept.ApplyReplay(update); } else if (of == sessionId) { kept.Apply(update, of); }
+            }
             // A load replays the session's commands before sessionId is set, so the session being loaded counts too.
-            if (method == "session/update" && Text(p, "sessionId") is { } of && of == (sessionId ?? (resumeFailure is null ? resume : null))
+            if (method == "session/update" && Text(p, "sessionId") is { } listedOf && listedOf == (sessionId ?? (resumeFailure is null ? resume : null))
                 && Text(update, "sessionUpdate") == "available_commands_update")
             {
                 IReadOnlyList<string> now = update.TryGetProperty("availableCommands", out var listed) && listed.ValueKind == JsonValueKind.Array
@@ -823,12 +852,14 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             {
                 case "assistant.turn_start" when runtime is null:
                     runtime = new($"acp-run-{++runs}", Clock());
+                    Transcript?.Begin(TurnKind.Scheduled);
                     Emit("turn-start", null, null, turnId: runtime.Id);
                     ArmSteer();
                     return;
                 case "assistant.idle" when runtime is { } r:
                     foreach (var steered in r.Steered) { steered.Now.Settled = true; }
                     orphaned = EndUnderGate(r.Id);
+                    Transcript?.End(sessionId);
                     var aborted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("aborted", out var a) && a.ValueKind == JsonValueKind.True;
                     Emit("turn-end:" + (aborted ? "aborted" : "idle"), null, null, turnId: r.Id);
                     runtime = null;
@@ -836,6 +867,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 default: return;
             }
         }
+        Transcript?.Flush();
         _ = Task.Run(async () => { await CloseOrphansAsync(orphaned); await PumpAsync(); });
     }
     // session/request_permission for our session becomes one open question, bound to the turn it was asked in. Its id is derived from this
