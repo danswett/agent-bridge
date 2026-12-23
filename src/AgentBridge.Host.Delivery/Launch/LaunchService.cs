@@ -712,7 +712,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // Live or launching when the pass starts: never offered, so not counted towards an early stop (#8484 review).
         var busy = new HashSet<string>(live.Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
         lock (pendingGate) { busy.UnionWith(launchedOn.Where(x => starter.Running(x.Value)).Select(x => x.Key)); }
-        var (eligible, omitted) = await ApprovedWithinBudgetAsync(ordered, busy, ct, budget);
+        var (eligible, omitted) = await ApprovedWithinBudgetAsync(ordered, busy, ct, budget, ownership);
         // The live list read after the hold, not the one taken before the awaits above: a session
         // that discovery found meanwhile is listed before its hold is said to clear, so a clear
         // hold here means it is in this snapshot.
@@ -743,8 +743,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (!labels.Add(title)) { continue; }
             }
             if (excluded.Contains(e.Id)) { continue; }
-            // Unbudgeted (a transfer, a resume), ownership is read only for a session that would be offered (#8584 review).
-            var owned = budget.CanBeCanceled ? read : ownership ? options.InputOwnership?.Read(e.Id, ct) ?? default : default;
+            // Unbudgeted (a transfer, a resume), ownership not read in the pass is read only for a session that would be offered (#8584 review).
+            var owned = read ?? (ownership ? options.InputOwnership?.Read(e.Id, ct) ?? default : default);
             if (owned.Unreadable is { } why) { unchecked_++; cause ??= why; }
             else if (!owned.Owned) { offered.Add(new Offered(e, title, workspace!.Label)); }
         }
@@ -761,9 +761,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // on a worker: at the budget the caller stops waiting and takes what was checked, and the
     // worker, which checks its token before each folder and each step, starts nothing more.
     // A session not checked (approved and its ownership read) is never offered. The caller's own cancellation still throws.
-    async Task<(List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead Read)> Eligible, Omission? Omitted)> ApprovedWithinBudgetAsync(List<ResumeEntry> ordered, IReadOnlySet<string> busy, CancellationToken ct, CancellationToken budget)
+    async Task<(List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead? Read)> Eligible, Omission? Omitted)> ApprovedWithinBudgetAsync(List<ResumeEntry> ordered, IReadOnlySet<string> busy, CancellationToken ct, CancellationToken budget, bool ownership)
     {
-        var checkedSoFar = new List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead Read)>();
+        var checkedSoFar = new List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead? Read)>();
         var gate = new object();
         var closed = false;
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, budget);
@@ -786,7 +786,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (e.Folder is { Length: > 0 } folder && !approvals.TryGetValue(folder, out w)) { approvals[folder] = w = Approved(folder, token); }
                 // #8564 (Eng R7b, option c): an approved session's input ownership is read here, under the same token, so a stuck
                 // read is held to the budget too; a session whose read has not finished at the budget is left out as not checked.
-                var read = w is null || !budget.CanBeCanceled ? default : options.InputOwnership?.Read(e.Id, token) ?? default;
+                // #9595 review: unbudgeted, it is read here only until enough could be offered, so the pass can still end early
+                // without reading past the sessions it offers; a resume (ownership: false) reads none.
+                OwnershipRead? read = w is null ? null
+                    : budget.CanBeCanceled ? options.InputOwnership?.Read(e.Id, token) ?? default
+                    : !ownership ? default(OwnershipRead)
+                    : offerable < Config.ResumeCount && !busy.Contains(e.Id) ? options.InputOwnership?.Read(e.Id, token) ?? default : null;
                 lock (gate)
                 {
                     if (closed) { return; }
@@ -794,9 +799,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 }
                 if (w is null) { continue; }
                 // The newest KindsAmong approved decide the labels; past them the walk goes on only until enough could be offered (#8484 review).
-                // Unbudgeted, ownership is read later, so nothing here says what could be offered and the walk goes on.
                 if (read is { Owned: false, Unreadable: null } && !busy.Contains(e.Id)) { offerable++; }
-                if (++approved >= KindsAmong && budget.CanBeCanceled && offerable >= Config.ResumeCount) { return; }
+                if (++approved >= KindsAmong && offerable >= Config.ResumeCount) { return; }
             }
         }
         var pass = Task.Run(Pass, CancellationToken.None);
@@ -805,7 +809,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var expired = false;
         try { await pass.WaitAsync(token); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested) { expired = true; }
-        List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead Read)> done;
+        List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead? Read)> done;
         lock (gate)
         {
             closed = true;
