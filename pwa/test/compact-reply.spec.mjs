@@ -90,19 +90,22 @@ async function session(page, { long = true, query = '' } = {}) {
 test.describe('on a phone', () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
 
-  test('the box is three lines at rest, 100 tall, Attach before the text and Send after it, in one row', async ({ page }) => {
+  test('the box is three lines at rest, 100 tall, Attach and Urgent before the text and Send after it, in one row', async ({ page }) => {
     const v = await session(page, { long: false });
     const b = box(v);
     expect(await height(b.locator('.reply-box'))).toBe(100);
     // The reply area at rest: the box, and the slot's padding and edge.
     expect(await height(v.locator('.reply-slot'))).toBe(121);
     const at = (name) => b.getByRole(name === 'text' ? 'textbox' : 'button', { name: name === 'text' ? 'Reply' : name }).boundingBox();
-    const [attach, text, send] = [await at('Attach a file or image'), await at('text'), await at('Send')];
-    expect(attach.x + attach.width).toBeLessThanOrEqual(text.x);
+    const [attach, urgent, text, send] = [await at('Attach a file or image'), await at('Urgent'), await at('text'), await at('Send')];
+    expect(attach.x + attach.width).toBeLessThanOrEqual(urgent.x);
+    expect(urgent.x + urgent.width).toBeLessThanOrEqual(text.x);
     expect(text.x + text.width).toBeLessThanOrEqual(send.x);
     for (const r of [attach, send]) { expect(r.y + r.height).toBeCloseTo(text.y + text.height, 0); }
-    // Tab meets them in the order they are drawn: Attach, the text, then Send (ui.md §9).
+    // Tab meets them in the order they are drawn: Attach, Urgent, the text, then Send (ui.md §9).
     await b.getByRole('button', { name: 'Attach a file or image' }).focus();
+    await page.keyboard.press('Tab');
+    await expect(b.getByRole('button', { name: 'Urgent' })).toBeFocused();
     await page.keyboard.press('Tab');
     await expect(input(v)).toBeFocused();
     await page.keyboard.type('Hi');

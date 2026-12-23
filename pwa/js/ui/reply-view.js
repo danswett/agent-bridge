@@ -79,6 +79,8 @@ const OUTCOME_TEXT = {
 // outcome are a line, in today's words. stalled: whether the state it is in has stalled
 // (ReceiptClock). Returns { key, text, more, tone, line, speech }; tone: progress | warn | bad,
 // or room for nothing to show.
+const NOT_QUEUED = "Sent as urgent: this machine can't queue a reply.";
+
 export function describeReply(entry, { machineName, stalled = false } = {}) {
   const said = (key, text, tone) => ({ key, text, more: null, tone, line: true, speech: `Reply: ${text}` });
   switch (entry.state) {
@@ -101,6 +103,9 @@ export function describeReply(entry, { machineName, stalled = false } = {}) {
       return said('failed', `Couldn't send it: ${entry.reason ?? 'the machine said no'}.`, 'bad');
     default: {
       const outcome = OUTCOME_TEXT[entry.outcome] ? entry.outcome : 'unconfirmed';
+      // #6850: a normal reply the host did not say it queued went as urgent (an older host steers every reply).
+      const steered = !!entry.detail && !entry.answer?.urgent && entry.detail.mode !== 'queue';
+      if (outcome === 'delivered' && steered) { return said('delivered', NOT_QUEUED, 'warn'); }
       // Send's check says it (holdCheck), and the line keeps its room, empty.
       if (outcome === 'delivered') { return { key: 'delivered', text: '', more: null, tone: 'room', line: false, speech: 'Reply delivered' }; }
       let text = OUTCOME_TEXT[outcome]();
@@ -108,7 +113,9 @@ export function describeReply(entry, { machineName, stalled = false } = {}) {
       if (outcome === 'unconfirmed' && entry.reason) { text += ` (${entry.reason})`; }
       // A headless session's reply is never typed: it waits in its inbox (reason "inbox:…", ReplyResult.InboxQueued).
       if (outcome === 'queued' && entry.reason?.startsWith('inbox:')) { text = 'queued, delivered to its inbox'; }
-      return said(outcome, text, outcome === 'queued' ? 'progress' : outcome === 'refused' ? 'bad' : 'warn');
+      const line = said(outcome, text, outcome === 'queued' ? 'progress' : outcome === 'refused' ? 'bad' : 'warn');
+      if (outcome === 'queued' && steered && !entry.reason?.startsWith('inbox:')) { line.more = "as urgent: this machine can't queue a reply"; }
+      return line;
     }
   }
 }
@@ -139,6 +146,8 @@ export class ReplyBox {
   #files = [];
   #preparing = 0;
   #attach = false;
+  // #6850: whether the next reply goes now (steer) rather than at the session's turn (queue).
+  #urgent = false;
   // The largest file the machine takes through the blob store now; 0 for none.
   #largeMax = 0;
   // A failed reply whose files have changed since: Try again would send the old set, so it
@@ -233,15 +242,15 @@ export class ReplyBox {
 
   #onPhone = () => { this.#place(); this.#sync(); };
 
-  // A phone draws Attach before the text, so it comes before it in Tab and reading order too
-  // (ui.md §9); from 760 it is with Send again, after the text.
+  // A phone draws Attach and Urgent before the text, so they come before it in Tab and reading
+  // order too (ui.md §9); from 760 they are with Send again, after the text.
   #place() {
     const e = this.els;
     const phone = !!this.#phone?.matches || installedPhone(e.form.ownerDocument.documentElement);
     if ((e.attach.parentElement === e.box) === phone) { return; }
-    const had = e.attach.ownerDocument?.activeElement === e.attach;
-    if (phone) { e.box.insertBefore(e.attach, e.box.firstElementChild); } else { e.tools.prepend(e.attach); }
-    if (had) { e.attach.focus({ preventScroll: true }); }
+    const had = [e.urgent, e.attach].find((b) => b.ownerDocument?.activeElement === b);
+    if (phone) { e.box.prepend(e.attach, e.urgent); } else { e.tools.prepend(e.urgent, e.attach); }
+    had?.focus({ preventScroll: true });
   }
 
   // A phone's box as tall as its words, from one line to six, then it scrolls inside. From 760 the
@@ -349,8 +358,13 @@ export class ReplyBox {
       e.picker.value = '';
       this.#add(files);
     });
-    // Attach, then Send (ui.md §6.5), with the active shortcut separate from Send's name.
+    // Urgent, Attach, then Send (ui.md §6.5), with the active shortcut separate from Send's name.
     e.attach = h('button', { type: 'button', class: 'icon-button attach', 'aria-label': 'Attach a file or image', title: 'Attach a file or image', hidden: !this.#attach, onclick: () => e.picker.click() }, icon('paperclip'), h('span', { class: 'attach-label' }, 'Attach'));
+    e.urgent = h('button', {
+      type: 'button', class: 'button secondary urgent', 'aria-pressed': 'false',
+      title: 'Urgent replies interrupt the session now; others wait for its turn',
+      onclick: () => { this.#urgent = !this.#urgent; e.urgent.setAttribute('aria-pressed', String(this.#urgent)); },
+    }, 'Urgent');
     e.send = h('button', { type: 'submit', class: 'button send', 'aria-label': 'Send', title: replyReturnHint() }, designIcon('send', { cls: 'ab-icon-20' }));
     e.resend = h('button', { type: 'button', class: 'button secondary resend', hidden: true, onclick: () => this.#resend() }, 'Try again');
     e.cancel = h('button', { type: 'button', class: 'button secondary cancel', hidden: true, onclick: () => this.#cancel() }, 'Cancel');
@@ -363,7 +377,7 @@ export class ReplyBox {
       e.box = h('div', { class: 'reply-box' },
         h('div', { class: 'text-wrap' }, e.input, e.bytes),
         e.files,
-        e.tools = h('div', { class: 'reply-tools' }, e.attach, e.send)),
+        e.tools = h('div', { class: 'reply-tools' }, e.urgent, e.attach, e.send)),
       e.hint, e.updating = h('p', { class: 'note reply-updating', hidden: true }), e.error,
       h('div', { class: 'answer-actions' }, e.resend, e.cancel),
       e.picker,
@@ -466,6 +480,7 @@ export class ReplyBox {
     // The link gone with the question it led to: focus goes to the words, not the top of the page.
     if (linked && (e.held.hidden || !e.held.contains(e.toQuestion)) && !e.input.disabled) { e.input.focus(); }
     e.attach.hidden = !this.#attach;
+    e.urgent.disabled = held || pending;
     e.attach.disabled = held || pending || this.#files.length + this.#preparing >= AttachmentLimits.perReply;
     for (const b of e.files.querySelectorAll('button.remove')) { b.disabled = pending; }
     // Nothing to send, or held: disable Send and return its focus to the words; #show then
@@ -600,7 +615,7 @@ export class ReplyBox {
     const sentText = replyRequest({ sessionId, request: '', text: body }).text;
     this.#claiming = true;
     this.#sync();
-    try { entry = await service.submit({ hostId, sessionId, text: sentText, attachments: files }); }
+    try { entry = await service.submit({ hostId, sessionId, text: sentText, attachments: files, urgent: this.#urgent }); }
     catch (error) { this.#error(error.message); return; }
     finally { this.#claiming = false; this.#sync(); }
     // Refused unsent: its machine takes nothing now.

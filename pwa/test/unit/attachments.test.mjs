@@ -177,7 +177,7 @@ test('a reply sends its files first, reporting how much has gone, then names the
   service.submit({ hostId: 'h1', sessionId: 's1', text: 'look', attachments: [a, b] });
   for (let i = 0; i < 10 && !client.replies.length; i++) { await flush(); }
 
-  assert.deepEqual(client.replies[0].data, { id: 's1', request: 'r1', text: 'look', attachments: [{ id: a.id }, { id: b.id }] });
+  assert.deepEqual(client.replies[0].data, { id: 's1', request: 'r1', text: 'look', mode: 'queue', attachments: [{ id: a.id }, { id: b.id }] });
   assert.deepEqual(log.filter((l) => l[0] === 'start').map((l) => l[1]), [a.id, b.id]);
   const progress = seen.map((e) => e.progress).filter(Boolean);
   assert.deepEqual(progress.at(-1), { sent: 20100, total: 20100, phase: 'reply' });

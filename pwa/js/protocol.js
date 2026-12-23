@@ -432,7 +432,9 @@ export function readReplyResult(raw) {
   const result = readAnswerResult(raw);
   if (raw?.outcome === 'queued') { result.outcome = 'queued'; result.stage = null; }
   const bindings = Array.isArray(raw?.attachments) ? raw.attachments.map(readReplyAttachmentBinding) : null;
-  return { ...result, ...(bindings && bindings.every(Boolean) ? { attachments: bindings } : {}) };
+  // #6850: the lane the host put it in; none from a host older than mode, which steers.
+  const mode = raw?.mode === 'queue' || raw?.mode === 'steer' ? raw.mode : null;
+  return { ...result, ...(bindings && bindings.every(Boolean) ? { attachments: bindings } : {}), ...(mode ? { mode } : {}) };
 }
 
 // An interim frame's progress for a session.reply or session.answer that asked for it

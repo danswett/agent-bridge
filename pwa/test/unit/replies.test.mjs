@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { LongReply, ReplyLimits, checkReply, longReply, longReplyNote, replyRequest, typedForm } from '../../js/replies.js';
 import { ReplyService } from '../../js/reply-service.js';
 import { HostClient, HostError } from '../../js/host-client.js';
+import { describeReply } from '../../js/ui/reply-view.js';
 
 const REQUEST = '6f1c2a9e-4b7d-4f0a-9b8e-2d1c3e4f5a6b';
 const reply = (text, extra = {}) => ({ id: 's1', request: REQUEST, text, ...extra });
@@ -99,7 +100,7 @@ test('a reply goes as session.reply with a fresh request, one at a time per sess
   submit();
   submit('a second tap while the first is on its way');
   assert.equal(conn.client.calls.length, 1);
-  assert.deepEqual(conn.client.last().data, { id: 's1', request: 'r1', text: 'carry on' });
+  assert.deepEqual(conn.client.last().data, { id: 's1', request: 'r1', text: 'carry on', mode: 'queue' });
   conn.client.last().resolve({ outcome: 'delivered', reason: null });
   await flush();
   assert.deepEqual(seen, ['sending', 'done:delivered']);
@@ -111,7 +112,7 @@ test('unlike an answer, any outcome leaves the session open to the next reply, a
   for (const [k, outcome] of ['delivered', 'queued', 'unconfirmed', 'stale', 'busy', 'refused'].entries()) {
     submit(`reply ${k}`);
     assert.equal(conn.client.calls.length, k + 1);
-    assert.deepEqual(conn.client.last().data, { id: 's1', request: `r${k + 1}`, text: `reply ${k}` });
+    assert.deepEqual(conn.client.last().data, { id: 's1', request: `r${k + 1}`, text: `reply ${k}`, mode: 'queue' });
     conn.client.last().resolve({ outcome, reason: outcome === 'delivered' ? null : 'why' });
     await flush();
     assert.equal(service.get('h1', 's1').outcome, outcome);
@@ -161,7 +162,7 @@ test('a queued reply is asked about again with the same request and words, one a
   const asked = service.recheck('h1', 's1');
   service.recheck('h1', 's1');
   assert.equal(conn.client.calls.length, 2);
-  assert.deepEqual(conn.client.last().data, { id: 's1', request: 'r1', text: 'carry on' });
+  assert.deepEqual(conn.client.last().data, { id: 's1', request: 'r1', text: 'carry on', mode: 'queue' });
   conn.client.last().resolve({ outcome: 'queued', reason: null });
   assert.equal(await asked, false);
   for (const settle of [(c) => c.resolve({ outcome: 'busy' }), (c) => c.reject(new HostError('session.reply', 'timed out'))]) {
@@ -269,4 +270,54 @@ test('a long reply is refused where it cannot go as a file', async () => {
   const over = 'x'.repeat(ReplyLimits.text + 1);
   await assert.rejects(longReply(over, { files: 10 }), { message: 'This reply is over 16 KiB, so it goes as a file, and a reply carries at most 10 attachments. Remove one first.' });
   await assert.rejects(longReply('x'.repeat(300_000)), { message: 'This reply is 293 KiB, over the 256 KiB limit for an attachment.' });
+});
+
+// ---- #6850: normal (queue) by default, urgent (steer) when the owner picks it ----
+
+test('a reply goes normal unless urgent, and a resend or a recheck keeps its mode', async () => {
+  const { conn, service, submit } = setup();
+  submit();
+  assert.equal(conn.client.last().data.mode, 'queue');
+  conn.client.last().resolve({ outcome: 'queued', reason: null, mode: 'queue' });
+  await flush();
+  service.recheck('h1', 's1');
+  assert.equal(conn.client.last().data.mode, 'queue');
+  conn.client.last().resolve({ outcome: 'delivered', reason: null, mode: 'queue' });
+  await flush();
+  service.submit({ hostId: 'h1', sessionId: 's1', text: 'now', urgent: true });
+  assert.equal(conn.client.last().data.mode, 'steer');
+  conn.client.last().reject(new HostError('session.reply', 'the host failed', { fromHost: true }));
+  await flush();
+  service.resend('h1', 's1');
+  assert.equal(conn.client.last().data.mode, 'steer');
+});
+
+test('the client keeps the mode the host reports, and none from an older host', async () => {
+  const sent = [];
+  const t = { send(m) { sent.push(m); return Promise.resolve(); }, close() {}, onmessage: null, onclose: null };
+  const client = new HostClient(t);
+  const first = client.reply({ id: 's1', request: 'r1', text: 'go', mode: 'queue' });
+  await flush();
+  assert.equal(sent[0].data.mode, 'queue');
+  t.onmessage({ re: sent[0].id, ok: true, result: { outcome: 'delivered', mode: 'steer' } });
+  assert.equal((await first).mode, 'steer');
+  const second = client.reply({ id: 's1', request: 'r2', text: 'go', mode: 'queue' });
+  await flush();
+  t.onmessage({ re: sent[1].id, ok: true, result: { outcome: 'delivered' } });
+  assert.equal((await second).mode, undefined);
+});
+
+test('a normal reply a machine sent as urgent says so; an urgent one, or one it queued, does not', () => {
+  const NOT_QUEUED = "Sent as urgent: this machine can't queue a reply.";
+  const done = (outcome, urgent, mode, reason = null) => describeReply({ state: 'done', outcome, reason, answer: { text: 'go', attachments: [], urgent }, detail: { outcome, reason, mode } });
+  const steered = done('delivered', false, null);
+  assert.deepEqual([steered.text, steered.tone, steered.line], [NOT_QUEUED, 'warn', true]);
+  assert.equal(done('delivered', false, 'steer').text, NOT_QUEUED);
+  for (const [urgent, mode] of [[false, 'queue'], [true, 'steer'], [true, null]]) {
+    assert.deepEqual([done('delivered', urgent, mode).text, done('delivered', urgent, mode).line], ['', false], `${urgent} ${mode}`);
+  }
+  const queued = done('queued', false, null);
+  assert.deepEqual([queued.text, queued.more], ['queued, will type when the session is ready', "as urgent: this machine can't queue a reply"]);
+  assert.equal(done('queued', false, 'queue').more, null);
+  assert.equal(done('queued', false, null, 'inbox:queued').more, null);
 });

@@ -355,7 +355,14 @@ const BUILDS = {
     },
   },
   AnswerRequest: { build: (j) => sentBy(AnswerService, 'answer', j.request, (s) => s.submit({ hostId: 'h', sessionId: j.id, questionId: j.question, answer: j.text !== undefined ? { text: j.text } : { fields: j.fields } })) },
-  ReplyRequest: { build: (j) => sentBy(ReplyService, 'reply', j.request, (s) => s.submit({ hostId: 'h', sessionId: j.id, text: j.text, attachments: (j.attachments ?? []).map((a) => UUID_FILE(a.id)) })) },
+  // mode is the PWA's own addition (#6850): a normal reply always says queue, which the vectors do not carry yet.
+  ReplyRequest: {
+    build: async (j) => {
+      const { mode, ...sent } = await sentBy(ReplyService, 'reply', j.request, (s) => s.submit({ hostId: 'h', sessionId: j.id, text: j.text, attachments: (j.attachments ?? []).map((a) => UUID_FILE(a.id)) }));
+      assert.equal(mode, 'queue');
+      return sent;
+    },
+  },
   StopRequest: { build: (j) => sentBy(StopService, 'stop', j.request, (s) => s.submit({ hostId: 'h', sessionId: j.id, confirm: j.confirm ?? null })) },
   LaunchRequest: {
     // From the names LaunchView.settings() (ui/launch-view.js) and its signing give the fields,
