@@ -45,13 +45,13 @@ public sealed class McpShimStageTests : IDisposable
     }
 
     [WindowsFact("the MCP shim is staged only on Windows")]
-    public void An_installed_host_registers_a_private_hash_named_copy_of_the_shim_pointed_at_itself()
+    public void An_installed_host_registers_a_private_copy_of_the_shim_at_its_stable_path_pointed_at_itself()
     {
         var command = Prepare();
 
         var folder = Path.Combine(Profile, "runtime", "mcp");
         var pointer = Path.Combine(folder, McpShimStage.PointerFile);
-        Assert.Equal(Path.Combine(folder, Hex("shim one"), "agent-bridge-mcp.exe"), command.Command);
+        Assert.Equal(Path.Combine(folder, "current", "agent-bridge-mcp.exe"), command.Command);
         Assert.Equal(["--pointer", pointer, "--install", Install], command.Args);
         Assert.Equal("shim one", File.ReadAllText(command.Command));
         Assert.True(PrivateFolder.IsPrivate(folder));
@@ -80,8 +80,37 @@ public sealed class McpShimStageTests : IDisposable
         Assert.Equal(["mcp"], Prepare().Args);
     }
 
+    // #8935: every registration names one path, so an update that changes the shim can never leave one naming a copy that is gone.
     [WindowsFact("the MCP shim is staged only on Windows")]
-    public void A_copy_that_does_not_match_its_name_or_that_others_may_write_is_replaced_and_one_that_cannot_be_is_never_used()
+    public void A_new_shim_replaces_the_copy_at_the_same_path()
+    {
+        var copy = Prepare().Command;
+        File.WriteAllText(Path.Combine(Current, "agent-bridge-mcp.exe"), "shim two");
+
+        Assert.Equal(copy, Prepare().Command);
+        Assert.Equal("shim two", File.ReadAllText(copy));
+        Assert.Empty(Directory.GetFiles(Path.GetDirectoryName(copy)!, "*.tmp"));
+        Assert.Empty(problems);
+    }
+
+    [WindowsFact("the MCP shim is staged only on Windows")]
+    public void A_copy_a_CLI_still_runs_stays_registered_until_it_can_be_replaced()
+    {
+        var copy = Prepare().Command;
+        File.WriteAllText(Path.Combine(Current, "agent-bridge-mcp.exe"), "shim two");
+        using (new FileStream(copy, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Assert.Equal(copy, Prepare().Command);
+            Assert.Equal("shim one", File.ReadAllText(copy));
+        }
+        Assert.Empty(problems);
+
+        Assert.Equal(copy, Prepare().Command);
+        Assert.Equal("shim two", File.ReadAllText(copy));
+    }
+
+    [WindowsFact("the MCP shim is staged only on Windows")]
+    public void A_copy_that_does_not_match_or_that_others_may_write_is_replaced_and_one_others_may_write_that_cannot_be_is_never_used()
     {
         var copy = Prepare().Command;
         File.WriteAllText(copy, "tampered");
@@ -96,34 +125,41 @@ public sealed class McpShimStageTests : IDisposable
             r => !r.IdentityReference.Equals(WindowsIdentity.GetCurrent().User));
         Assert.Empty(problems);
 
-        File.WriteAllText(copy, "tampered");
+        security = new FileInfo(copy).GetAccessControl();
+        security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null), FileSystemRights.Write, AccessControlType.Allow));
+        new FileInfo(copy).SetAccessControl(security);
         using (new FileStream(copy, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
             var command = Prepare();
             Assert.Equal(Path.Combine(Current, "agent-bridge-host.exe"), command.Command);
             Assert.Equal(["mcp"], command.Args);
         }
-        Assert.Equal("tampered", File.ReadAllText(copy));
         Assert.Contains(problems, p => p.StartsWith("[mcp-shim-direct] ") && p.Contains("cannot be replaced"));
     }
 
+    // The hash-named copies hosts before #8935 registered.
     [WindowsFact("the MCP shim is staged only on Windows")]
-    public void An_older_copy_goes_unless_a_registration_still_names_it_or_one_cannot_be_read()
+    public void An_older_hash_named_copy_goes_unless_a_registration_still_names_it_or_one_cannot_be_read()
     {
-        var first = Prepare().Command;
-        File.WriteAllText(Path.Combine(Current, "agent-bridge-mcp.exe"), "shim two");
-        var second = Prepare(null, $$$"""{"entry":{"command":{{{JsonSerializer.Serialize(first)}}}}}""").Command;
+        var folder = Path.Combine(Profile, "runtime", "mcp");
+        string Old(string text)
+        {
+            var path = Path.Combine(folder, Hex(text), "agent-bridge-mcp.exe");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, text);
+            return path;
+        }
+        var first = Old("old one");
+        var second = Old("old two");
+        var current = Prepare(null, $$$"""{"entry":{"command":{{{JsonSerializer.Serialize(first)}}}}}""").Command;
         Assert.True(File.Exists(first));
-        Assert.True(File.Exists(second));
+        Assert.False(File.Exists(second));
 
-        File.WriteAllText(Path.Combine(Current, "agent-bridge-mcp.exe"), "shim three");
-        var third = McpShimStage.Prepare(Profile, Current, ["", null], problems.Add).Command;
+        McpShimStage.Prepare(Profile, Current, ["", null], problems.Add);
         Assert.True(File.Exists(first));
-        Assert.True(File.Exists(second));
 
-        Assert.Equal(third, Prepare().Command);
+        Assert.Equal(current, Prepare().Command);
         Assert.False(Directory.Exists(Path.GetDirectoryName(first)));
-        Assert.False(Directory.Exists(Path.GetDirectoryName(second)));
-        Assert.True(File.Exists(third));
+        Assert.True(File.Exists(current));
     }
 }

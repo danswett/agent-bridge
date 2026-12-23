@@ -13,6 +13,8 @@ public sealed partial class ReplyService
     // How many stopped handoffs in a row may each be offered again per session before the send stays unconfirmed.
     internal const int MaxWithdrawals = 2;
     const int WithdrawRounds = 16;
+    // Past Codex's paste buffering, two to four seconds (docs/host-replies.md).
+    static readonly TimeSpan CodexPasteSettle = TimeSpan.FromSeconds(5);
     // P1: the box read empty before the host pressed anything, so its words may have been sent (a person's Enter, or the
     // agent taking the prompt): nothing was taken out, so the send is never offered again.
     internal const string EmptiedUnpressed = "emptied-unpressed";
@@ -58,6 +60,7 @@ public sealed partial class ReplyService
     // events edit its box), so its words are left marked instead.
     async Task<string?> WithdrawAsync(Taking t)
     {
+        long? emptySince = null;
         for (var round = 0; round <= WithdrawRounds; round++)
         {
             ConsoleScreen screen;
@@ -75,6 +78,14 @@ public sealed partial class ReplyService
                     && !seen.BeginsExactly(t.Agent, t.Owned, t.Typed)) { t.Lost = true; return ForeignDraft; }
                 return "composer-unverified";
             }
+            // CCR r4987534367: Codex shows a pasted burst only after buffering it (two to four seconds, docs/host-replies.md), so
+            // an empty box it was never pressed on is believed only once it has stayed empty past that.
+            if (box.Empty && t.Agent == AgentKind.Codex && !t.Pressed)
+            {
+                emptySince ??= options.Time.GetTimestamp();
+                if (options.Time.GetElapsedTime(emptySince.Value) < CodexPasteSettle) { round--; await Task.Delay(options.PollInterval, options.Time); continue; }
+            }
+            else { emptySince = null; }
             if (box.Empty) { return !t.Pressed || t.Lost ? EmptiedUnpressed : t.Unchanged() ? null : TranscriptAdvanced; }
             // #8527: once the box held someone else's words it is never pressed on again, whatever it shows later.
             if (t.Lost) { return ForeignDraft; }
