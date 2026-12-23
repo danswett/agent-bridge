@@ -88,10 +88,10 @@ test('the Fleet tile holds its Header first, inside the region named by the mach
 });
 
 test('the Fleet Running line counts held sessions by state, leaving zero counts out', () => {
-  const drawn = runningTile([held('working'), held('idle'), held('idle'), held('waiting'), held('working')]);
+  const drawn = runningTile([held('working'), held('idle'), held('idle'), held('waiting'), held('working'), held('errored')]);
   const [toggle] = byClass(drawn, 'tile-running-toggle');
-  assert.equal(text(toggle), 'Running, 2 working \u00b7 2 idle \u00b7 1 needs you');
-  assert.equal(toggle.props['aria-label'], 'Running, 2 working \u00b7 2 idle \u00b7 1 needs you on Test machine');
+  assert.equal(text(toggle), 'Running, 2 working \u00b7 2 idle \u00b7 1 needs you \u00b7 1 error');
+  assert.equal(toggle.props['aria-label'], 'Running, 2 working \u00b7 2 idle \u00b7 1 needs you \u00b7 1 error on Test machine');
   assert.equal(text(byClass(runningTile([held('idle')]), 'tile-running-toggle')[0]), 'Running, 1 idle');
 });
 

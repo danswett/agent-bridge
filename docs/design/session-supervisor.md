@@ -163,7 +163,7 @@ Probes precede discovery outside credential locks; snapshots revalidate metadata
 With stalePolicy off, no health acquisition, probes or health fields.
 Retention caps are 256 files/16 MiB/seven days (about 4.3 hours at one/minute).
 
-**Runtime effects remain outside this slice:** no probe/notice executor, wire or
+**Runtime effects remain outside this slice:** no probe executor, wire or
 `fleet.list` `since`/`secondsInState` changes, second timer, borrowed credential or HA fallback.
 Roster/app visibility, role policies, recovery, backlog supervision and atomic caps remain open.
 
@@ -203,9 +203,15 @@ exceptions/cancellation remain visible and are audited as unknown, never retried
 Throwing audit callbacks follow the same failed-write contract; diagnostic log
 failures cannot change an action result or replace the original exception.
 These diagnostic rows are not lifecycle gate receipts or proof of process exit.
-No native boundary implementation or runtime caller ships in this cut. Current
-planners remain dry-run; wiring, durable episode deduplication/reconciliation,
-authority checks and immediate-completion migration remain separately reviewed work.
+**Stale notice (G2):** the only boundary is SupervisorNoticeBoundary, which files
+a host system notice to the stalled session and refuses End, Recover and Probe.
+With stalePolicy and supervisorActions both on, a lead-notice plan's
+notify-session intent files one notice per stale episode; nothing is marked or ended.
+The episode id hashes the session's native state start, kind, launch and exact
+process, never the host run or host entry time, so after a restart the lane journal's
+keyed notice id answers Known instead of sending again. Without a native start no
+notice is sent. Other planners remain dry-run; authority checks and
+immediate-completion migration remain separately reviewed work.
 
 Recovery/probing has bounded attempts, concurrency and backoff per episode.
 The initial proposal is one probe, at most ten seconds, after 60 seconds of
@@ -268,17 +274,22 @@ arming and merges. A docs merge or green dry-run CI is not live activation.
    turn/verdict, custody, git/PR state, launch ownership and durable stop intents.
    Move the prototype policy under one supervisor scheduler; do not retain two
    independent timers or executors. Test unknown evidence as KEEP before effects.
-   The first cut, `SessionEvidenceGatherer`, is evidence only and not wired or
-   activated: one shared interval and one shared per-tick deadline read every
-   listed session, publish an immutable snapshot through `SessionHealthState`, and
-   leave failed, empty or overrunning reads Unknown. A read still running from an
+   `SessionEvidenceGatherer` is evidence only. The reaper's dry-run cycle is the
+   one supervisor scheduler: with `reaper.stalePolicy` on, each cycle drives one
+   gatherer tick over the native health facts it captured, and the stale planner
+   plans from the published snapshot; the gatherer runs no timer of its own. Each
+   tick reads every listed session within one shared deadline, publishes an
+   immutable snapshot through `SessionHealthState`, and leaves failed, empty or
+   overrunning reads Unknown. A read still running from an
    earlier tick is counted as pending, never stacked; it takes no action. Each read
    has its own cancellation source, and an overrun or caller cancellation reaches
    each through an independent `CancelAsync`, so a blocking callback cannot hold
    another read, the tick or the caller.
-   An interrupted tick or stopped loop invalidates the published snapshot's
-   currentness, preserving last-known kinds and verification times rather than
-   reporting sessions ended. No age is available while evidence is Unknown.
+   An interrupted tick, a failed or unreceipted cycle, or a cycle with the policy
+   off invalidates the published snapshot's currentness, preserving last-known
+   kinds and verification times rather than reporting sessions ended. No age is
+   available while evidence is Unknown, and only a Current state carries into the
+   next tick, so no state age crosses a gap.
    Failed discovery and cancellation still propagate to the caller; invalidation
    does not advance the last successful tick or its timestamp. A later successful
    tick can establish Current evidence again.
