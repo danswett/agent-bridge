@@ -1117,7 +1117,11 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             var snapshot = await scoped.ReadForIdAsync(id, null, ct);
             return (IReadOnlyList<string>)snapshot.CompleteRead(() => LineageOf(snapshot, id));
         }
-        catch (Exception e) when (e is not OutOfMemoryException) { return []; }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            LogLookup("fleet.lineage outcome=failed:" + e.GetType().Name);
+            return [];
+        }
     }
 
     static FindSession Candidate(FleetMachine m, FleetSession s) => new(s.Id ?? s.Node, s.Node, m.Id, s.State, s.Since, m.Online, m.Name, s.Model,

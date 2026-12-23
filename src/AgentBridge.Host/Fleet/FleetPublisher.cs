@@ -95,6 +95,10 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var proofs = ordered.ToDictionary(e => e.Session.Id, e => relaySupportsScreenProof ? screen?.Invoke(e.Session.Id, captured[e.Session.Id].Process) : null, StringComparer.Ordinal);
             // One read per row, so the compared and sent records, and replaces and the chain that must start with it, share one answer.
             var replaced = ordered.ToDictionary(e => e.Session.Id, e => relaySupportsReplaces ? replaces?.Invoke(e.Session.Id, captured[e.Session.Id].Process) : null, StringComparer.Ordinal);
+            // Only beside the replaces it starts with, and never one the relay would refuse the whole row for.
+            var chains = ordered.ToDictionary(e => e.Session.Id, e => relaySupportsReplacesChain && replaced[e.Session.Id] is { } first
+                && replacesChain?.Invoke(e.Session.Id, captured[e.Session.Id].Process) is { } chain && RosterReplaces.ValidChain(first, chain, e.Session.Id) ? chain : null,
+                StringComparer.Ordinal);
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
             JsonElement Project((Session Session, string Node, Question? Form, string State, DateTimeOffset Since) entry, string? observedAt, ISet<string> omitted, string? stamp = null)
                 {
@@ -125,9 +129,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         turn = relaySupportsTurn ? RosterTurn.From(s) : null,
                         turnHold = relaySupportsTurnHold && turnHold?.Invoke(s.Id) is { } hold ? RosterTurnHold.From(hold.Since, hold.Held, hold.Urgent) : null,
                         replaces = replaced[s.Id],
-                        // Only beside the replaces it starts with, and never one the relay would refuse the whole row for.
-                        replacesChain = relaySupportsReplacesChain && replaced[s.Id] is { } first
-                            && replacesChain?.Invoke(s.Id, fields.Process) is { } chain && RosterReplaces.ValidChain(first, chain, s.Id) ? chain : null,
+                        replacesChain = chains[s.Id],
                         lastActivityAt = relaySupportsActivityTimes ? s.LastActivityAt : null,
                         lastProgressAt = relaySupportsActivityTimes ? s.AnsweredAt : null,
                         activationId = durableRow?.Activation,

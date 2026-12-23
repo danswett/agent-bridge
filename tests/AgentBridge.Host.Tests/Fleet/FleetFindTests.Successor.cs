@@ -146,12 +146,16 @@ public sealed partial class FleetFindTests
     public async Task A_launch_reads_the_lineage_fresh_and_through_the_completion_fence()
     {
         var roster = new FencedRoster(On(Row(Y, "idle", X)));
-        var op = new FleetList(store, roster, audit: new AgentAuditLog(root));
+        var lines = new List<string>();
+        var op = new FleetList(store, roster, audit: new AgentAuditLog(root)) { LogLookup = lines.Add };
         Assert.Equal([X], await op.LineageAsync(Y, CancellationToken.None));
         Assert.Equal([true], roster.Fresh);
+        Assert.Empty(lines);
         roster.Completion = _ => throw new InvalidOperationException("refused: notSameAccount: changed");
         Assert.Empty(await op.LineageAsync(Y, CancellationToken.None));
         Assert.False(RegistryReads.FreshRequested);
+        // #8610 review: a failed read is still no lineage, but says so by type, never by its message.
+        Assert.Equal(["fleet.lineage outcome=failed:InvalidOperationException"], lines);
     }
 
     [Fact]

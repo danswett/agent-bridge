@@ -47,10 +47,12 @@ public sealed class FleetReplacesTests
     {
         source.Sessions = [FleetPublisherTests.NewSession(1)];
         var calls = 0;
+        var chainCalls = 0;
         var publisher = new FleetPublisher(source, "machine", time: time, replaces: (_, _) => { calls++; return Old; },
-            replacesChain: (_, _) => [Old, "1b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0"]);
+            replacesChain: (_, _) => { chainCalls++; return [Old, "1b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0"]; });
         Assert.True(await publisher.PublishAsync(Put, force: true, relaySupportsReplaces: true, relaySupportsReplacesChain: true));
         Assert.Equal(1, calls);
+        Assert.Equal(1, chainCalls);
         Assert.Equal([Old, "1b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0"], RosterReplaces.ReadChain(sent[^1].GetProperty("sessions")[0]));
     }
 
