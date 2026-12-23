@@ -16,7 +16,9 @@ public abstract partial class AnswerFlowTests
         {
             var approvals = new ClaudeApprovalQuestions(new ClaudeApprovalBroker());
             var service = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), answers: Answerer()) { ReadOnly = () => probe.Reason, ClaudeApprovals = approvals };
-            host.Hub.Handler = service.HandleAsync;
+            // Through RemoteAuthorization (pins off) as on a host, so the phone is a person by the relay's listing of its kind.
+            using var authorization = new RemoteAuthorization(false, new TrustedPeerStore(Path.Combine(f.Root, "trust"), host.Key.Public, () => host.Relay.AccountId));
+            host.Hub.Handler = authorization.Handler(service);
             var wait = approvals.Register(Id, "r-1", "Bash: git push", [])!;
             var question = approvals.For(Id)!.Id;
 

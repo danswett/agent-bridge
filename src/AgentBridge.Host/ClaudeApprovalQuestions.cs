@@ -9,7 +9,7 @@ namespace AgentBridge.Host;
 
 // #1003 C1 (docs/design/claude-approval-channel.md): the Claude permission prompts the broker holds, listed as approval questions. Each registration gets
 // a new id that maps, in memory, to the session, the request and the digest of the exact text listed (the message is that text), so an answer to an
-// older text is Unknown. sessions.answer for such an id resolves the broker as "person:" + the relay channel's device id; any other channel's answer is
+// older text, or to a registration since replaced, is Unknown. sessions.answer for such an id resolves the broker as "person:" + the device id of a relay channel RemoteAuthorization calls a person; any other channel's answer is
 // the broker's Principal refusal. Nothing types a key. Built only through ForHost, when permissions.claudeApproval is on (Windows).
 public sealed class ClaudeApprovalQuestions
 {
@@ -81,7 +81,7 @@ public sealed class ClaudeApprovalQuestions
         if (Answers.Check(prompt.Question, request) is { } invalid) { return new(AnswerOutcome.Refused, invalid); }
         if (Decision(request) is not { } approve) { return new(AnswerOutcome.Refused, "an approval is answered with decision approve or deny"); }
         if (approve && AnswerService.EscapedRefusal(prompt.Question, request, confirmed) is { } unconfirmed) { return new(AnswerOutcome.Refused, unconfirmed); }
-        return broker.Resolve(principal, prompt.Session, prompt.Request, prompt.Digest, approve ? "allow" : "deny") switch
+        return broker.Resolve(principal, prompt.Session, prompt.Request, prompt.Digest, approve ? "allow" : "deny", prompt.Verdict) switch
         {
             ClaudeApprovalBroker.Result.Accepted => new(AnswerOutcome.Delivered),
             ClaudeApprovalBroker.Result.Principal => new(AnswerOutcome.Refused, AnswerService.AnswerRequiresPerson),
@@ -91,8 +91,9 @@ public sealed class ClaudeApprovalQuestions
         };
     }
 
-    // The principal of an answer on this channel: a person's device only through the relay.
-    internal static string PrincipalOf(IProtocolChannel channel) => channel is SecureChannel relay ? $"person:{relay.PeerId}" : "person:local";
+    // The principal of an answer on this channel: a person's device only through the relay, and only when RemoteAuthorization classed it a person
+    // (a person pin, or with pins off a device the relay lists under a person kind). Any other relay peer, such as a host, is no person (Q12).
+    internal static string PrincipalOf(IProtocolChannel channel, bool person) => channel is SecureChannel relay ? person ? $"person:{relay.PeerId}" : "peer:not-person" : "person:local";
 
     static bool? Decision(AnswerRequest request) =>
         request.Fields is { } fields && fields.TryGetValue("decision", out var value) && value.ValueKind == JsonValueKind.String
