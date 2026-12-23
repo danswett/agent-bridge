@@ -257,7 +257,7 @@ test.describe('on a phone', () => {
     await expect(panel(page).locator('.launch-more-summary')).toHaveText(`Resume: ${title}`);
   });
 
-  // The fleet name box (#7614, #7713 ui.md 6.15 rule 5): a new session's name, suggested from its agent and workspace, trimmed; one the host
+  // The fleet name box (#7614, #7713 ui.md 6.15 rule 5): a new session's name, suggested from its agent and workspace; one the host
   // would refuse, or one a session holds, is said under the box and not sent; once its session started the box suggests past it; an edit,
   // even to blank, outlasts a redraw; resuming has none.
   test('a fleet name goes with a new session, and a name the host would refuse or a resume sends none', async ({ page }) => {
@@ -274,6 +274,11 @@ test.describe('on a phone', () => {
     expect(await log(page)).toEqual([]);
 
     await field(page, 'fleetName').fill(' SG Headless 1 ');
+    await expect(error).toHaveText('A fleet name has no space at either end.');
+    await launchButton(page).tap();
+    await expect(status(page)).toContainText('no space at either end');
+    expect(await log(page)).toEqual([]);
+    await field(page, 'fleetName').fill('SG Headless 1');
     await expect(error).toBeHidden();
     await launchButton(page).tap();
     await expect(status(page)).toHaveText('Session started in a new worktree.');
@@ -318,7 +323,8 @@ test.describe('on a phone', () => {
     await field(page, 'fleetName').fill('SG Ended');
     await expect(error).toContainText('already named SG Ended');
     await registry('SG Ended');
-    await field(page, 'fleetName').fill('SG Ended ');
+    await field(page, 'fleetName').fill('SG Ende');
+    await field(page, 'fleetName').fill('SG Ended');
     await expect(error).toContainText('already named SG Ended');
     await registry();
     await field(page, 'fleetName').fill('SG Ended');

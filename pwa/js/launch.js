@@ -72,8 +72,9 @@ export function suggestFleetName(agentLabel, workspace, taken) {
   return null;
 }
 
-// Null when the box's (trimmed) name can be launched; otherwise why not. The host checks both again.
+// Null when the box's name, as typed, can be launched; otherwise why not. A space at either end is refused, not trimmed. The host checks both again.
 export function fleetNameProblem(name, taken) {
+  if (name.startsWith(' ') || name.endsWith(' ')) { return 'a fleet name has no space at either end'; }
   if (!FLEET_NAME.test(name)) { return 'a fleet name is 1 to 64 letters, digits, spaces or _.+()- characters'; }
   return taken.has(name) ? `a live session is already named ${name}; pick another fleet name` : null;
 }

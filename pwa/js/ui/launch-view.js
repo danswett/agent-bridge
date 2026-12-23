@@ -923,7 +923,7 @@ export class LaunchPanel {
       if (!e.fields[axis].hidden) { launch[axis] = e[axis].value; }
     }
     if (e.prompt.value.trim()) { launch.prompt = e.prompt.value; }
-    if (!e.fields.fleetName.hidden && e.fleetName.value.trim()) { launch.fleetName = e.fleetName.value.trim(); }
+    if (!e.fields.fleetName.hidden && e.fleetName.value.trim()) { launch.fleetName = e.fleetName.value; }
     if (!e.fields.headless.hidden && e.headless.checked) { launch.headless = true; }
     // Omitted unless ticked, never false: a host from before the field sees the request it always saw.
     if (!e.fields.plan.hidden && e.plan.checked) { launch.plan = true; }
@@ -1231,7 +1231,7 @@ export class LaunchPanel {
   #clearName(sent) {
     if (sent == null) { return; }
     this.#sentNames.add(sent);
-    if (this.els.fleetName.value.trim() === sent) {
+    if (this.els.fleetName.value === sent) {
       this.els.fleetName.value = '';
       this.#nameEdited = false;
       this.#nameFor = null;
@@ -1267,8 +1267,8 @@ export class LaunchPanel {
   // Said under the box while its name can't be launched; written only when it changes.
   #drawNameError() {
     const e = this.els;
-    const name = e.fleetName.value.trim();
-    const problem = !e.fields.fleetName.hidden && name ? fleetNameProblem(name, this.#takenNames()) : null;
+    const name = e.fleetName.value;
+    const problem = !e.fields.fleetName.hidden && name.trim() ? fleetNameProblem(name, this.#takenNames()) : null;
     const text = problem ? sentence(problem.replace(/^./, (c) => c.toUpperCase())) : '';
     if (e.fleetNameError.textContent !== text) { e.fleetNameError.textContent = text; }
     e.fleetNameError.hidden = !text;

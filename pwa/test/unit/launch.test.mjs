@@ -205,6 +205,8 @@ test('a fleet name is suggested from the agent and workspace past the names live
   assert.equal(launch.fleetNameProblem('SG (bad) name!', taken), 'a fleet name is 1 to 64 letters, digits, spaces or _.+()- characters');
   assert.equal(launch.fleetNameProblem('Copilot bridge', taken), 'a live session is already named Copilot bridge; pick another fleet name');
   assert.equal(launch.fleetNameProblem('Copilot bridge 2', taken), null);
+  assert.equal(launch.fleetNameProblem(' SG Name ', taken), 'a fleet name has no space at either end');
+  assert.equal(launch.fleetNameProblem('SG Name ', taken), 'a fleet name has no space at either end');
 });
 
 test('a transfer is refused in the host\'s words for its source, session or missing command', () => {
