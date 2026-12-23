@@ -413,6 +413,49 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal("", again.ModelNote);
     }
 
+    // #7711 L7e (Q6): the Profile picked is remembered on the machine for that agent, the offered id only; another machine's and
+    // another agent's are never used, and one no longer offered falls back with its note and is never sent.
+    [Fact]
+    public async Task Launch_remembers_the_profile_picked_for_each_agent_on_a_machine_and_nothing_else_about_it()
+    {
+        options = options with
+        {
+            Agents =
+            [
+                new LaunchAgent { Id = "copilot", Label = "Copilot", Kind = AgentKind.Copilot, Profiles = ["work", "home"], Defaults = new LaunchTuning { Profile = "home" } },
+                new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude, Profiles = ["home"] },
+            ],
+        };
+        var prefs = new AppPreferences
+        {
+            LaunchChoices = new Dictionary<string, LaunchMemory> { ["elsewhere"] = new() { Agents = new Dictionary<string, LaunchAgentMemory> { ["copilot"] = new(Profile: "work") } } },
+        };
+        LaunchViewModel Page() => TestUi.Read(() => { var l = new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }; l.Opened(); return l; });
+        var first = Page();
+        await Wait.UntilAsync(() => first.ShowForm, "the choices");
+        Assert.Equal("home", first.Profile!.Value);
+        ui.Post(() => { first.Profile = Pick(first.Profiles, "work"); first.Agent = Pick(first.Agents, "claude"); });
+        Assert.Equal("", first.Profile!.Value); // Claude starts from its own default, not Copilot's pick
+        Assert.Equal(new LaunchAgentMemory(Profile: "work"), prefs.LaunchChoices![Machine.LocalKey].Agents!["copilot"]);
+        var stored = JsonSerializer.Serialize(prefs.LaunchChoices[Machine.LocalKey]);
+        Assert.DoesNotContain("credit", stored, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("token", stored, StringComparison.OrdinalIgnoreCase);
+
+        var again = Page();
+        await Wait.UntilAsync(() => again.ShowForm, "the choices again");
+        ui.Post(() => again.Agent = Pick(again.Agents, "copilot"));
+        Assert.Equal(("work", ""), (again.Profile!.Value, again.ProfileNote));
+
+        options = options with { Agents = [options.Agents[0] with { Profiles = ["home"] }, options.Agents[1]] };
+        var gone = Page();
+        await Wait.UntilAsync(() => gone.ShowForm, "the choices without it");
+        Assert.Equal("home", gone.Profile!.Value);
+        Assert.Equal("work is no longer offered on Test PC. Using the default.", gone.ProfileNote);
+        Assert.Equal("home", gone.Settings().Profile);
+        ui.Post(() => gone.Profile = Pick(gone.Profiles, ""));
+        Assert.Equal("", gone.ProfileNote);
+    }
+
     // A remembered value no longer offered falls back to the default, says so once at its control, and is never sent.
     [Fact]
     public async Task A_remembered_choice_no_longer_offered_falls_back_with_a_note_and_is_never_sent()

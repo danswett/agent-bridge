@@ -38,3 +38,16 @@ test('stored data that is not what was written reads as nothing remembered', () 
     assert.equal(r.agents.a?.model, undefined);
   }
 });
+
+test('the profile picked is kept by machine and agent, as the offered id only (#7711 L7e)', () => {
+  const s = store();
+  remember(s, 'h1', 'profile', 'work', { agentId: 'copilot', label: 'work' });
+  remember(s, 'h1', 'profile', 'home', { agentId: 'claude' });
+  remember(s, 'h2', 'profile', 'home');
+  assert.equal(recall(s, 'h1').agents.copilot.profile, 'work');
+  assert.equal(recall(s, 'h1').agents.claude.profile, 'home');
+  assert.deepEqual(recall(s, 'h2').agents, {});
+  assert.deepEqual(JSON.parse(s.getItem(MEMORY_KEY)).h1.agents.copilot, { profile: 'work' });
+  assert.doesNotMatch(s.getItem(MEMORY_KEY), /credit|token/i);
+  assert.equal(recall(store({ [MEMORY_KEY]: '{"h1":{"agents":{"a":{"profile":{"token":"x"}}}}}' }), 'h1').agents.a.profile, undefined);
+});
