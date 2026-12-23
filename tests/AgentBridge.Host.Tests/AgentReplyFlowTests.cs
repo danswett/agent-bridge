@@ -1346,6 +1346,32 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(unread ? "composer-unverified" : ReplyResult.ResumeCleared, await result.ResumeHandoff!());
     }
 
+    // Copilot review (#8962): after the end-of-line look the host's words are out, so anything the box shows then was typed
+    // by someone else, even words that match the handoff's start: they are never pressed on.
+    [Fact]
+    public async Task A_draft_matching_the_handoff_typed_during_the_end_of_line_look_is_left_alone()
+    {
+        await IdleClaudeLaneAsync();
+        var frame = "journal envelope q1 " + new string('x', 84) + " " + new string('x', 30);
+        var injects = 0;
+        console.OnInject = plan =>
+        {
+            switch (Typed(plan))
+            {
+                case "\u0015": (console.Rows, console.Cursor) = (ClaudeCleared(), null); return;
+                case "\u0005": (console.Rows, console.Cursor) = (ClaudeIdle("journal"), new ScreenCell(9, 5)); return;
+            }
+            console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : 105)]);
+        };
+        console.Result = plan => injects < 2 || Withdrawing(plan) ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var result = await HandOffAsync(Replier(), ClaudeId, frame);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Equal(["\u0015", "\u0005"], console.Plans.Where(p => Withdrawing(p.Plan)).Select(p => Typed(p.Plan)));
+        Assert.Equal("foreign-draft", await result.ResumeHandoff!());
+        Assert.Equal("journal", console.Rows[5][2..].TrimEnd());
+    }
+
     // #8527 review: an empty box after the host's press does not prove its press emptied it (a queued Enter, say, may have
     // sent the words): once the transcript has moved past the handoff's boundary nothing is pressed or offered again.
     [Theory]

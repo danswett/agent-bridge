@@ -88,6 +88,9 @@ public sealed partial class ReplyService
             if (box.Empty && (round > WithdrawRounds || screen.Cursor != new ScreenCell(2, box.Rows[1].Row) || t.Fence() is not null)) { return "composer-unverified"; }
             // #8527: once the box held someone else's words it is never pressed on again, whatever it shows later.
             if (!box.Empty && t.Lost) { return ForeignDraft; }
+            // Copilot review (#8962): the end-of-line look follows a box already read empty, so words shown after it were typed by
+            // someone else, even ones that match the handoff's start.
+            if (!box.Empty && probed) { t.Lost = true; return ForeignDraft; }
             // #8527 review (r4987542642): a box showing every planned word still claims only what was provably written.
             if (!box.Empty && (t.Agent == AgentKind.Claude ? !box.BeginsExactly(t.Agent, t.Owned, t.Typed, screen.Cursor) : !box.Holds(t.Owned) && !box.Begins(t.Owned))) { t.Lost = true; return ForeignDraft; }
             // #8527 review (GsvUR): read before any reason not to press (Codex, a moved fence, the last round), so words
