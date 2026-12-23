@@ -221,6 +221,8 @@ public sealed class AnswerService : ISessionAnswerer
 
     public bool ApprovesPermissions => Available && options.CopilotRemoteApproval;
 
+    internal const string InboxApprovalOff = "inbox:approval-off: remote approval is off (permissions.remoteApproval); answer at the machine";
+
     // Test-only: run once a call has registered as its prompt's first answer, and before it is
     // admitted to the request cache, to hold it there while another identical call arrives (#1100).
     internal Action? AfterRegistered { get; set; }
@@ -286,9 +288,9 @@ public sealed class AnswerService : ISessionAnswerer
         }
     }
 
-    // The question it answers is checked as a typed answer's is (the session's own, the fields its form has); a Copilot form only, since a
-    // headless session's permission requests are not routed yet, though an approval meets InboxApprovalRefusal first, so the route that opens
-    // them inherits it. Queued and unconfirmed leave an audit prepared for them open, as typing does.
+    // The question it answers is checked as a typed answer's is (the session's own, the fields its form has): a Copilot form, or a Copilot
+    // approval, which meets InboxApprovalRefusal first, then the gate a typed one meets (Blocked) and permissions.remoteApproval (N7c1, #9730).
+    // Queued and unconfirmed leave an audit prepared for them open, as typing does.
     async Task<AnswerResult> InboxAsync(AnswerRequest request, Guid key, string? sender, IEscapedConfirmation? confirmed, Func<Guid, Session, Question, Action<AnswerOutcome>?>? prepare,
         Func<AnswerRequest, string?, CancellationToken, Task<AnswerResult>> inbox, CancellationToken cancellationToken)
     {
@@ -302,7 +304,10 @@ public sealed class AnswerService : ISessionAnswerer
             if (source.GetForDelivery(request.Id) is not { } session) { return Stale("the session has ended"); }
             if (session.Question is not { } question || question.Id != request.Question) { return Stale("the session is no longer asking that question"); }
             if (question.Kind == QuestionKind.Approval && InboxApprovalRefusal(question, request, sender, confirmed) is { } unapproved) { return Refused(unapproved); }
-            if (session.Agent != AgentKind.Copilot || question.Kind != QuestionKind.Form) { return Refused("inbox:answer-unsupported: only a form is answered for a headless session"); }
+            if (session.Agent != AgentKind.Copilot || question.Kind is not (QuestionKind.Form or QuestionKind.Approval)) { return Refused("inbox:answer-unsupported: only a form or a Copilot approval is answered for a headless session"); }
+            // N7c1 (#9730): an approval sent to a keeper is held to the gate a typed one is, and only while permissions.remoteApproval is on.
+            if (question.Kind == QuestionKind.Approval && Blocked() is { } blocked) { return Refused(blocked); }
+            if (question.Kind == QuestionKind.Approval && !options.CopilotRemoteApproval) { return Refused(InboxApprovalOff); }
             if (Answers.Check(question, request) is { } invalid) { return Refused(invalid); }
             Action<AnswerOutcome>? terminal = null;
             if (prepare is not null && (terminal = prepare(key, session, question)) is null) { return Refused("auditUnwritable: the approval audit could not be written; nothing was sent"); }
