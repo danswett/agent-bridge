@@ -287,6 +287,8 @@ export class SessionOrder {
       this.#writeGroup('membership', k, null);
       delete s.groupListed[k];
     }
+    // The lift is a placement too, so a later batch draws it rather than undoing it.
+    for (const k of moved) { this.#project(k); }
     this.#writeGroup('groups', id, null, true);
     s.collapsedGroups = s.collapsedGroups.filter((key) => key !== id);
     this.#save();
@@ -297,10 +299,14 @@ export class SessionOrder {
     const live = new Set(entries.map((e) => this.#keyOf(e)));
     const now = this.now();
     let changed = false;
+    const all = this.#all().membership;
     for (const k of Object.keys(s.groupRecords.membership)) {
       if (groupOf(s.groupRecords, k) === null) { continue; }
+      // A staged membership newer than the drawn one is not this listing's to expire: the batch draws it.
+      const drawn = s.groupRecords.membership[k];
+      const newer = all[k] && (all[k].counter !== drawn.counter || all[k].deviceTag !== drawn.deviceTag);
       // A role's group is a stable preference: it outlasts a vacancy (session-order-roaming.md §13).
-      if (!k.startsWith(`${ROLE_HOST}\n`) && Number.isFinite(s.groupListed[k]) && now - s.groupListed[k] > GROUP_RETENTION) {
+      if (!newer && !k.startsWith(`${ROLE_HOST}\n`) && Number.isFinite(s.groupListed[k]) && now - s.groupListed[k] > GROUP_RETENTION) {
         this.#writeGroup('membership', k, null);
         delete s.groupListed[k];
         changed = true;
@@ -404,6 +410,12 @@ export class SessionOrder {
     }
     if (i >= 0 || j >= 0) {
       if (had) { this.#drop(own); } else if (i >= 0) { s.pinned[i] = role; } else { s.order[j] = role; }
+      // The row register moves with the row: the role's, if it has none, and the session's own ends.
+      const rows = this.#all().rows;
+      if (rows[own] && !rows[own].tombstone) {
+        if (!had && !(rows[role] && !rows[role].tombstone)) { this.#writeGroup('rows', role, rows[own].value); }
+        this.#writeGroup('rows', own, null, true);
+      }
       changed = true;
     }
     if (group !== null) {
@@ -428,6 +440,8 @@ export class SessionOrder {
       const list = r.pinned ? s.pinned : s.order;
       const at = list.indexOf(r.role);
       if (at >= 0) { list.splice(at, 0, own); } else { list.unshift(own); }
+      // Adoption ended its register; the place it has back roams again.
+      if (this.#all().rows[own]?.tombstone) { this.#project(own); }
     }
     const g = r.group !== null ? s.groupRecords.groups[r.group] : null;
     if (g && !g.tombstone && groupOf(s.groupRecords, own) === null) {
@@ -593,13 +607,15 @@ export class SessionOrder {
     const prefix = orderKey(hostId, '');
     const gone = (k) => k.startsWith(prefix) && !liveIds.has(k.slice(prefix.length));
     const before = s.order.length + s.pinned.length;
+    // A row with no register yet ended too: another device's register for it must not draw it back.
+    const removed = [...s.order, ...s.pinned].filter(gone);
     s.order = s.order.filter((k) => !gone(k));
     s.pinned = s.pinned.filter((k) => !gone(k));
     let changed = s.order.length + s.pinned.length !== before;
     for (const k of Object.keys(s.seenTurns)) { if (gone(k)) { delete s.seenTurns[k]; changed = true; } }
     // An ended session's row is never its own again: what adoption took from it goes too.
     for (const k of Object.keys(s.adopted)) { if (gone(k)) { delete s.adopted[k]; changed = true; } }
-    for (const k of Object.keys(this.#all().rows)) { if (gone(k) && !s.endedRows.includes(k)) { this.#endRow(k); changed = true; } }
+    for (const k of new Set([...removed, ...Object.keys(this.#all().rows)])) { if (gone(k) && !s.endedRows.includes(k)) { this.#endRow(k); changed = true; } }
     if (changed) { this.#save(); }
   }
 
@@ -641,6 +657,8 @@ export class SessionOrder {
         if (!fit.fullySynced) { throw new OrderRecordError('limit'); }
         return fit.text;
       },
+      // A staged record a reload kept: its batch is still owed.
+      pending: () => { kept(); return s.staged != null; },
       write: (text) => {
         kept();
         s.staged = mergeOrder(s.staged, toMergeForm(parseOrder(text)));

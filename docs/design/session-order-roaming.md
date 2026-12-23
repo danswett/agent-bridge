@@ -178,6 +178,10 @@ keying unkeyed rows of that list in drawn order (or re-keying it when keys disag
 and ended-session drops stay local. `write` only stages the merged record, and `applyBatch` folds
 it in and redraws: registered rows take their register's order in the slots they hold, and
 unregistered rows stay put. A move made while a record is staged wins the list it moves in.
+A group delete's lift is a move too. A role adopting a row takes its register (a role row's own
+register keeps precedence) and ends the session's; unadoption keys it again. A full machine list
+ends every row it drops, registered or not; a reload keeps a staged batch owed; and a newer
+staged membership is never expired before its batch draws it.
 
 A remote change never moves a row under the pointer, during a drag, or with a row menu open, and
 never while a row is grabbed (#1209). It applies as one batch when the pointer leaves the list or on
