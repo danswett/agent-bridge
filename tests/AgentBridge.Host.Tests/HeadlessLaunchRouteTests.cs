@@ -144,6 +144,39 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal(asked, logged.Any(l => l.Contains("typed, not headless by default: an effort or context was asked for", StringComparison.Ordinal)));
     }
 
+    sealed class Excluding(HashSet<string> excluded) : ILaunchAccount
+    {
+        public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken)
+        { excluded.Add("App"); return Task.FromResult(LaunchAccount.Allowed("fake-pat-headless")); }
+    }
+
+    sealed class Spawning(HashSet<string> excluded) : IHeadlessLauncher
+    {
+        public bool Composed => true;
+        public string? Admits() => null;
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
+        {
+            excluded.Add("App");
+            return Task.FromResult(start.StillFresh?.Invoke() is { } stale ? new LaunchResult(LaunchOutcome.Refused, stale) : new(LaunchOutcome.Unconfirmed, "keeper starting"));
+        }
+    }
+
+    // #9075 review: an agent's headless launch by path is held to the person's agent exclusions after its awaited checks and at the keeper's spawn.
+    [Theory]
+    [InlineData("account")]
+    [InlineData("spawn")]
+    public async Task An_agents_headless_launch_by_path_is_refused_scope_for_an_exclusion_made_while_it_waited(string when)
+    {
+        var excluded = new HashSet<string>();
+        var inside = Directory.CreateDirectory(Path.Combine(app, "sub")).FullName;
+        var launcher = when == "account"
+            ? Launcher(Config(), headless: new Taken(), account: new Excluding(excluded), agentExcludedWorkspace: excluded.Contains)
+            : Launcher(Config(), headless: new Spawning(excluded), agentExcludedWorkspace: excluded.Contains);
+        var result = await launcher.LaunchWorkerAuditedAsync(Request() with { Workspace = inside }, "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Refused, "scope"), (result.Outcome, result.Reason));
+        Assert.Empty(starter.Specs);
+    }
+
     // #8539: a headless session cannot answer permission prompts yet, so Ask runs typed by default and an asked-for headless Ask launch is
     // refused before anything starts; allowAll stays headless.
     [Theory]
@@ -586,8 +619,9 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             case "none" or "proved":
                 Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
                 var start = Assert.Single(playing.Seen);
-                Assert.Equal(proof == "proved", start.StillFresh is not null);
-                if (proof == "proved") { Assert.Null(start.StillFresh!()); }
+                // #9075: the spawn re-runs the dispatch check too, so StillFresh is set even with no proof; it reports fresh.
+                Assert.NotNull(start.StillFresh);
+                Assert.Null(start.StillFresh!());
                 break;
             case "refused" or "throws":
                 Assert.Equal(LaunchOutcome.Refused, result.Outcome);
@@ -670,5 +704,53 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(playing.Seen);
         Assert.Equal(unfinished ? [Session] : [], registered);
         if (unfinished) { Assert.True(launcher.LaunchedSession(Session, source.ProcessOf(Session))); }
+    }
+
+    // #9135: a session an app update's resume loads into a new keeper is a launch of this host again once that keeper's runtime
+    // registers (SessionResumed, with the permissions it was launched with), so deliveries to it are not refused for want of a launch record.
+    // A runtime the keeper does not run is never taken for it.
+    sealed class Resuming(Fixture f, Guid key, bool allowAll) : IHeadlessLauncher
+    {
+        public bool Composed => true;
+        public bool OwnsIt = true;
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
+        public IReadOnlyList<HeadlessSuspended> Suspended() => [new(key, Session, @"C:\work", "gpt-6.1-sol", allowAll, 1)];
+        public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
+        {
+            var started = DateTimeOffset.UtcNow;
+            f.CopilotSession(Session, 7100, lockWrite: started.AddSeconds(1));
+            f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", started);
+            start.Committed?.Invoke(session);
+            return Task.FromResult<string?>(null);
+        }
+        public bool Owns(Guid k, SessionProcess process) => OwnsIt && k == key && process.Id == 7100;
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task A_session_resumed_after_an_update_is_a_launch_of_this_host_once_its_keeper_registers(bool allowAll, bool owned)
+    {
+        var resuming = new Resuming(f, Guid.NewGuid(), allowAll) { OwnsIt = owned };
+        var launcher = Launcher(Config(), headless: resuming, follow: TimeSpan.FromMilliseconds(300));
+        var resumed = new List<(string Session, LaunchedWith With)>();
+        var started = 0;
+        launcher.SessionResumed += (s, w) => { lock (resumed) { resumed.Add((s, w)); } };
+        launcher.SessionStarted += (_, _) => Interlocked.Increment(ref started);
+
+        launcher.ResumeSuspended(CancellationToken.None);
+
+        var settled = owned ? "resumed session" : "was not seen registering";
+        Assert.True(SpinWait.SpinUntil(() => logged.Any(l => l.Contains(settled) && (owned ? l.Contains("registered (pid 7100)") : true)), TimeSpan.FromSeconds(10)), string.Join(" | ", logged));
+        await Task.Delay(50);
+        lock (resumed)
+        {
+            if (!owned) { Assert.Empty(resumed); return; }
+            var (session, with) = Assert.Single(resumed);
+            Assert.Equal((Session, "copilot", Session, allowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask), (session, with.Agent, with.Resume, with.Permissions));
+        }
+        // The restore record keeps its first launch's settings: a resume is not told to it as a start.
+        Assert.Equal(0, started);
     }
 }

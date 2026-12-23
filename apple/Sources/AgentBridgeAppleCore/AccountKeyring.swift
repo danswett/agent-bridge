@@ -10,6 +10,10 @@ public struct AccountKeyWrapContext: Sendable, Equatable {
     public var recipient: String
     public var add: String
     public var manifestHash: String
+
+    public init(key: AccountKeyContext, recipient: String, add: String, manifestHash: String) {
+        (self.key, self.recipient, self.add, self.manifestHash) = (key, recipient, add, manifestHash)
+    }
 }
 
 /// The epoch key's commitment and wraps (account-key.md §3-4), as pwa/js/account-key.js.
@@ -67,6 +71,11 @@ public enum AccountKey {
         return header + box.ciphertext + box.tag
     }
 
+    /// Two key commitments match only as exactly 32 bytes each, compared in fixed time.
+    static func sameCommitment(_ a: Data, _ b: Data) -> Bool {
+        a.count == 32 && b.count == 32 && zip(a, b).reduce(UInt8(0)) { (sum: UInt8, pair: (UInt8, UInt8)) in sum | (pair.0 ^ pair.1) } == 0
+    }
+
     /// `expectedCommitment` must come from the current manifest, never the wrap.
     public static func unwrap(device: NoiseKeyPair, context: AccountKeyWrapContext, sealed: Data, expectedCommitment: Data) throws -> Data {
         let (recipient, add) = try wrapParts(context)
@@ -79,7 +88,7 @@ public enum AccountKey {
         let box = try AES.GCM.SealedBox(nonce: AES.GCM.Nonce(data: object[103 ..< 115]), ciphertext: object[115 ..< 147], tag: object[147...])
         guard let epochKey = try? AES.GCM.open(box, using: key, authenticating: aad(context, object)) else { throw AccountKeyFailure(code: "tag") }
         let commitment = try keyCommitment(epochKey: epochKey, context: context.key)
-        guard zip(commitment, expectedCommitment).reduce(UInt8(0), { (sum: UInt8, pair: (UInt8, UInt8)) in sum | (pair.0 ^ pair.1) }) == 0 else { throw AccountKeyFailure(code: "commitment") }
+        guard sameCommitment(commitment, expectedCommitment) else { throw AccountKeyFailure(code: "commitment") }
         return epochKey
     }
 }
@@ -205,6 +214,8 @@ public actor AccountKeyring {
     private let device: NoiseKeyPair
     private let account: String
     private let store: any AccountKeyStore
+    /// This device's own keywrap is known to be on the relay (§4 recovery); checked once per keyring.
+    private var selfWrapped = false
 
     public init(records: any AccountRecords, device: NoiseKeyPair, account: String, store: any AccountKeyStore) {
         (self.records, self.device, self.account, self.store) = (records, device, account, store)
@@ -247,8 +258,18 @@ public actor AccountKeyring {
         let hash = try AccountKeyP1.manifestHash(manifest), me = device.deviceID
         let known = manifest.holders.contains(me) || manifest.pending.contains { $0.id == me }
         var key = try await kept(manifest)
-        if key == nil, known { key = try await unwrap(manifest, hash: hash) }
-        guard let key else { if !known { try await ask(manifest, version: got.version) }; return .waiting }
+        if key == nil, known {
+            switch try await unwrap(manifest, hash: hash) {
+            case let .key(unwrapped): key = unwrapped; selfWrapped = true
+            case let .refused(error): return .unavailable(error)
+            case .missing: break
+            }
+        }
+        guard let key else {
+            if !known, let refused = try await ask(manifest, version: got.version) { return .unavailable(refused) }
+            return .waiting
+        }
+        if manifest.holders.contains(me), !selfWrapped { try await repairSelfWrap(manifest, hash: hash, key: key) }
         if manifest.holders.contains(me), !manifest.pending.isEmpty || manifest.dropped > 0 { try await serve(manifest, version: got.version, hash: hash, key: key) }
         return .ready(epochKey: key, epoch: manifest.epoch)
     }
@@ -260,7 +281,7 @@ public actor AccountKeyring {
         let key = Data(value.suffix(32))
         if value.count == 48, RelayWire.hex(Data(value.prefix(16))) == manifest.epoch,
            let commitment = try? AccountKey.keyCommitment(epochKey: key, context: keyContext(manifest.epoch)),
-           BridgeBase64URL.encode(commitment) == manifest.commitment { return key }
+           let expected = BridgeBase64URL.decode(manifest.commitment), AccountKey.sameCommitment(commitment, expected) { return key }
         try await store.delete(name); return nil
     }
 
@@ -268,13 +289,26 @@ public actor AccountKeyring {
         AccountKeyWrapContext(key: keyContext(manifest.epoch), recipient: id, add: AccountKeyP1.addHash(point), manifestHash: hash)
     }
 
-    private func unwrap(_ manifest: AccountKeyManifest, hash: String) async throws -> Data? {
-        let wrap = try await get("keywrap", device.deviceID)
+    private enum Unwrapped { case key(Data), refused(String), missing }
+
+    /// A relay refusal is the caller's to report; a missing or unusable wrap only means none yet.
+    private func unwrap(_ manifest: AccountKeyManifest, hash: String) async throws -> Unwrapped {
+        let wrap = try await records.recordGet(kind: "keywrap", id: device.deviceID)
+        if let error = wrap.error, error != "not-found" { return .refused(error) }
         guard wrap.error == nil, let body = wrap.body, body.count == AccountKey.wrapSize,
-              let commitment = BridgeBase64URL.decode(manifest.commitment) else { return nil }
+              let commitment = BridgeBase64URL.decode(manifest.commitment) else { return .missing }
         let context = wrapContext(manifest, id: device.deviceID, point: device.publicKey, hash: hash)
-        guard let key = try? AccountKey.unwrap(device: device, context: context, sealed: body, expectedCommitment: commitment) else { return nil }
-        try await store.put(AccountKey.raw(manifest.epoch, 16) + key, name: AccountKeyP1.storeName(account)); return key
+        guard let key = try? AccountKey.unwrap(device: device, context: context, sealed: body, expectedCommitment: commitment) else { return .missing }
+        try await store.put(AccountKey.raw(manifest.epoch, 16) + key, name: AccountKeyP1.storeName(account)); return .key(key)
+    }
+
+    /// A holder whose own wrap is missing or not this key's (stale, malformed, replaced) rewrites it; a refused read retries next pass.
+    private func repairSelfWrap(_ manifest: AccountKeyManifest, hash: String, key: Data) async throws {
+        let current = try await records.recordGet(kind: "keywrap", id: device.deviceID)
+        if let error = current.error, error != "not-found" { return }
+        if current.error == nil, let body = current.body, let commitment = BridgeBase64URL.decode(manifest.commitment),
+           (try? AccountKey.unwrap(device: device, context: wrapContext(manifest, id: device.deviceID, point: device.publicKey, hash: hash), sealed: body, expectedCommitment: commitment)) != nil { selfWrapped = true; return }
+        selfWrapped = try await wrapTo(manifest, hash: hash, key: key, id: device.deviceID, point: device.publicKey)
     }
 
     private func create() async throws -> AccountKeyringPull {
@@ -284,19 +318,21 @@ public actor AccountKeyring {
         let manifest = AccountKeyManifest(account: account, epoch: epoch, commitment: commitment, holders: [device.deviceID], pending: [])
         let made = try await put("manifest", AccountKeyP1.id, version: 0, body: AccountKeyP1.encode(manifest))
         // Another device created it first: its key is the account's, so this candidate goes unused.
-        if made.error == "conflict" { return try await pass() }
+        if made.error == "conflict" { return try await pull() }
         if let error = made.error { return .unavailable(error) }
+        // Its own wrap (§4) before the store write, so the key is recoverable if that write fails or storage is cleared; a failed wrap is repaired on a later pull.
+        let wrapped = try? await wrapTo(manifest, hash: AccountKeyP1.manifestHash(manifest), key: key, id: device.deviceID, point: device.publicKey)
+        selfWrapped = wrapped == true
         try await store.put(rawEpoch + key, name: AccountKeyP1.storeName(account))
-        // Its own wrap (§4), so it can recover the key if this device's storage is cleared.
-        _ = try? await wrapTo(manifest, hash: AccountKeyP1.manifestHash(manifest), key: key, id: device.deviceID, point: device.publicKey)
         return .ready(epochKey: key, epoch: epoch)
     }
 
-    /// A conflict means another device changed it; the next pass reads it again.
-    private func ask(_ manifest: AccountKeyManifest, version: Int64) async throws {
-        guard manifest.pending.count < AccountKeyP1.maximumPending, manifest.holders.count < AccountKeyP1.maximumHolders else { return }
+    /// The relay's refusal, or nil. A conflict means another device changed it; the next pass reads it again.
+    private func ask(_ manifest: AccountKeyManifest, version: Int64) async throws -> String? {
+        guard manifest.pending.count < AccountKeyP1.maximumPending, manifest.holders.count < AccountKeyP1.maximumHolders else { return nil }
         var next = manifest; next.pending.append(AccountKeyPending(id: device.deviceID, dh: BridgeBase64URL.encode(device.publicKey)))
-        _ = try await put("manifest", AccountKeyP1.id, version: version, body: AccountKeyP1.encode(next))
+        let put = try await records.recordPut(kind: "manifest", id: AccountKeyP1.id, expectedVersion: version, body: AccountKeyP1.encode(next))
+        return put.error == "conflict" ? nil : put.error
     }
 
     private func wrapTo(_ manifest: AccountKeyManifest, hash: String, key: Data, id: String, point: Data) async throws -> Bool {

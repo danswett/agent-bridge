@@ -147,4 +147,67 @@ public sealed class KeeperChannelsTests
         Assert.False(await channels.EndAsync(Session, default));
         Assert.False(await channels.WakeAsync(Session, default));
     }
+
+    // #8439: each connected keeper's release, read by the host at registration. Keepers on an older release than this host's are named, one
+    // whose release could not be read is counted as unknown (never as current), and a keeper is forgotten with its connection.
+    [Fact]
+    public void Keepers_on_an_older_release_are_named_and_an_unread_release_is_never_current()
+    {
+        var log = new List<string>();
+        var channels = new KeeperChannels(_ => null) { Log = log.Add };
+        var (old, same, unread, newer) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var oldChan = new Chan();
+        channels.Registered(old, oldChan, "1.4.9");
+        channels.Registered(same, new Chan(), "1.5.0");
+        channels.Registered(unread, new Chan(), null);
+        channels.Registered(newer, new Chan(), "1.6.0-beta.2");
+
+        var (older, unknown) = channels.Releases("1.5.0");
+        Assert.Equal([old], older);
+        Assert.Equal(1, unknown);
+        Assert.Equal("1.4.9", channels.ReleaseOf(old));
+        Assert.Contains($"[keeper-release] launch {old:D} registered on release 1.4.9", log);
+        Assert.Contains($"[keeper-release] launch {unread:D} registered on release unknown", log);
+
+        oldChan.Closing.SetResult();
+        (older, unknown) = channels.Releases("1.5.0");
+        Assert.Empty(older);
+        Assert.Equal(1, unknown);
+        Assert.Null(channels.ReleaseOf(old));
+    }
+
+    // #8649 (Q17 on #8618): build metadata is not a prerelease. A host built as 1.5.0+git-hash is the stable 1.5.0, so a keeper on 1.5.0-beta.2
+    // is older; a keeper's own metadata, hyphen or not, leaves it the same release as the host.
+    [Fact]
+    public void Build_metadata_with_a_hyphen_is_not_read_as_a_prerelease()
+    {
+        var channels = new KeeperChannels(_ => null);
+        var (beta, built) = (Guid.NewGuid(), Guid.NewGuid());
+        channels.Registered(beta, new Chan(), "1.5.0-beta.2");
+        channels.Registered(built, new Chan(), "1.5.0+ci-7");
+
+        Assert.Equal([beta], channels.Releases("1.5.0+git-hash").Older);
+        Assert.Equal([beta], channels.Releases("1.5.0").Older);
+    }
+
+    // #8649 (Q17 on #8618): an old connection closing while its keeper reconnects never takes the new connection's release with it.
+    [Fact]
+    public void A_close_racing_a_reconnect_never_erases_the_new_connections_release()
+    {
+        for (var i = 0; i < 2000; i++)
+        {
+            var channels = new KeeperChannels(_ => null);
+            var key = Guid.NewGuid();
+            var old = new Chan();
+            channels.Registered(key, old, "1.0.0");
+            using var go = new Barrier(2);
+            var closing = new Thread(() => { go.SignalAndWait(); old.Closing.SetResult(); });
+            closing.Start();
+            go.SignalAndWait();
+            var fresh = new Chan();
+            channels.Registered(key, fresh, "1.0.1");
+            closing.Join();
+            Assert.Equal("1.0.1", channels.ReleaseOf(key));
+        }
+    }
 }
