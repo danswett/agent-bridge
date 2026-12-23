@@ -402,9 +402,15 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
 
     // #8996: with the host's key, metadata stands only when `sig` holds over the base and `msig` over the whole; otherwise, or for
     // an assembled page set (whose msig is page 0's alone), the record reads as its base. Without a key nothing is verified and the record reads as it always has.
-    internal static JsonElement? TrustMetadata(JsonElement? rec, byte[]? key) =>
-        rec is { ValueKind: JsonValueKind.Object } r && key is not null && RosterMetadataSignature.Carries(r)
-        && (r.TryGetProperty("head", out _) || !FleetRecordSigning.Verify(r, key) || !FleetRecordSigning.VerifyMetadata(r, key)) ? RosterMetadataSignature.Base(r) : rec;
+    internal static JsonElement? TrustMetadata(JsonElement? rec, byte[]? key)
+    {
+        if (rec is not { ValueKind: JsonValueKind.Object } r || key is null || !RosterMetadataSignature.Carries(r)) { return rec; }
+        MetadataChecks++;
+        return r.TryGetProperty("head", out _) || !FleetRecordSigning.Verify(r, key) || !FleetRecordSigning.VerifyMetadata(r, key) ? RosterMetadataSignature.Base(r) : rec;
+    }
+
+    // Signature checks TrustMetadata ran on this thread; a test reads it to hold the reducer to one check per changed row (#9768).
+    [ThreadStatic] internal static int MetadataChecks;
 
     static DateTimeOffset? LastSeen(JsonElement frame) =>
         frame.TryGetProperty("lastSeen", out var value) && value.ValueKind != JsonValueKind.Null ? value.GetDateTimeOffset() : null;

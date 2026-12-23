@@ -16,6 +16,8 @@ public sealed class FleetMetadataTrustTests
     readonly FakeTimeProvider time = new(Start);
     readonly World world = new();
     readonly RosterVerifier keyed;
+    // The same host, serving a different signing key.
+    readonly RosterVerifier rotated;
     // Never fed: a reader without a pinned roster holds no key for any host.
     readonly RosterVerifier? unkeyed = null;
 
@@ -25,6 +27,11 @@ public sealed class FleetMetadataTrustTests
         world.AddHostV2("H", "P", "H", "G");
         keyed = new(world.AccountId, world.GenerationId, () => world.Now) { AcceptHostSign = true };
         Assert.All(world.Feed(keyed, "G", "H"), r => Assert.Equal(Verdict.Accepted, r.Verdict));
+        var other = new World();
+        other.Genesis("P");
+        other.AddHostV2("H", "P", "H", "G", hostSignOf: "K");
+        rotated = new(other.AccountId, other.GenerationId, () => other.Now) { AcceptHostSign = true };
+        Assert.All(other.Feed(rotated, "G", "H"), r => Assert.Equal(Verdict.Accepted, r.Verdict));
     }
 
     JsonObject Signed(JsonObject? head = null)
@@ -104,6 +111,37 @@ public sealed class FleetMetadataTrustTests
         roster = unkeyed;
         registry.Touch();
         Whole(Assert.Single((await reader.ReadScopedAsync(default)).Machines), metadata: true);
+    }
+
+    // #9768: held stale history was settled under the key it was first read with; a later key must not restore what it rejects.
+    [Theory]
+    [InlineData("none", "keyed", true, false)]
+    [InlineData("keyed", "rotated", false, false)]
+    [InlineData("none", "keyed", false, true)]
+    public async Task Held_stale_history_follows_the_key_that_reads_it(string from, string to, bool tamper, bool metadata)
+    {
+        var record = Signed();
+        if (tamper) { record[RosterMetadataSignature.Member] = record["sig"]!.DeepClone(); }
+        RosterVerifier? Pick(string name) => name == "keyed" ? keyed : name == "rotated" ? rotated : unkeyed;
+        var roster = Pick(from);
+        var registry = new Registry(world.Id("H"), JsonSerializer.SerializeToElement(new { machine = world.Id("H"), online = true, stale = true, record }));
+        var reader = new RelayFleetRoster(() => roster, time);
+        reader.AttachRegistry(registry);
+        Whole(Assert.Single((await reader.ReadScopedAsync(default)).Machines), metadata: true);
+        roster = Pick(to);
+        registry.Touch();
+        Whole(Assert.Single((await reader.ReadScopedAsync(default)).Machines), metadata);
+    }
+
+    // #9768: a changed keyed row is vetted once, not again when its machine is read.
+    [Fact]
+    public void The_reducer_verifies_a_changed_keyed_row_once()
+    {
+        var registry = new Registry(world.Id("H"), Frame(Signed()));
+        var reader = new RelayFleetRoster(() => keyed, time);
+        RelayFleetRoster.MetadataChecks = 0;
+        reader.AttachRegistry(registry);
+        Assert.Equal(1, RelayFleetRoster.MetadataChecks);
     }
 
     sealed class Registry(string id, JsonElement frame) : ILocalFleetRegistry
