@@ -367,6 +367,23 @@ test.describe('live load wiring', () => {
     expect((await ops(page)).filter((op) => op === 'load.subscribe')).toHaveLength(3);
   });
 
+  // Q12 P2: Fleet's look reads machines not shown; a shown machine's own channel is the truth, so
+  // when it stops offering load, an older reading from a look must not stand in for it.
+  test('a shown machine that stops offering load draws no bars, even with an older reading from a look', async ({ page }) => {
+    await openDemo(page);
+    await go(page, 'machines');
+    await attach(page);
+    await expect(tile(page).getByRole('meter')).toHaveCount(2);
+    await page.evaluate(async ({ sample, id }) => {
+      const { hosts, machines, page: sessions } = window.agentBridgeDemo;
+      sessions.probedLoad = (m) => (m === id ? { ...sample, readAt: Date.now() - 60000 } : null);
+      machines[id].capabilities = machines[id].capabilities.filter((c) => c !== 'load');
+      await hosts.refresh(id);
+    }, { sample, id: LAPTOP });
+    await expect.poll(() => ops(page)).toEqual(['load.get', 'load.subscribe', 'load.unsubscribe']);
+    await expect(tile(page).locator('.machine-load')).toHaveCount(0);
+  });
+
   test('a channel event gap recovers load figures with the confirmed session snapshot', async ({ page }) => {
     await openDemo(page);
     await go(page, 'machines');
@@ -428,6 +445,56 @@ test.describe('live load wiring', () => {
     await page.mouse.up();
     await expect(page).toHaveURL(/#\/sessions$/);
   });
+
+  // Q13 P3: on a phone the note sits in a narrow column; however long it is, the slot keeps its
+  // height so a record arriving mid-press still leaves the button where the press began. The
+  // measured note comes only from Fleet's look at a machine whose own link is not open (#8940).
+  for (const [width, scale] of [[320, 100], [360, 100], [320, 200]]) {
+    for (const [name, record] of [['fresh', {}], ['stale', { ageMs: 15001 }], ['measured', null]]) {
+      test(`at ${width}px and ${scale}% text a ${name} load record drawn mid-press leaves the button where it was`, async ({ page }) => {
+        await page.setViewportSize({ width, height: 800 });
+        await openDemo(page);
+        await page.evaluate((scale) => document.documentElement.style.setProperty('--text-scale', scale / 100), scale);
+        await go(page, 'machines');
+        if (record) {
+          await attach(page, 'load.subscribe', 'load.get');
+          await page.evaluate((r) => { window.loadRecord = { ...window.loadRecord, ...r }; }, record);
+          await expect.poll(() => ops(page)).toEqual(['load.get']);
+        } else {
+          await page.evaluate((id) => {
+            const { hosts, machines } = window.agentBridgeDemo;
+            hosts.reopenMs = 600000;
+            hosts.retryMs = 600000;
+            machines[id].failOpen = true;
+            machines[id].disconnect();
+          }, LAPTOP);
+          await expect.poll(() => page.evaluate((id) => window.agentBridgeDemo.hosts.link(id)?.phase ?? null, LAPTOP)).not.toBe('open');
+          await expect(tile(page).locator('.machine-view')).toBeVisible();
+        }
+        const action = tile(page).locator('.machine-view');
+        await action.scrollIntoViewIfNeeded();
+        const box = await action.boundingBox();
+        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+        await page.mouse.down();
+        if (record) { await page.evaluate(() => window.heldLoad()); } else {
+          await page.evaluate(({ sample, id }) => {
+            const { page: sessions } = window.agentBridgeDemo;
+            sessions.probedLoad = (m) => (m === id ? { ...sample, readAt: Date.now() - 59 * 60000 } : null);
+            sessions.refresh();
+          }, { sample, id: LAPTOP });
+        }
+        await expect(tile(page).locator('.machine-load')).toHaveCount(2);
+        if (!record) { await expect(tile(page).locator('.machine-load-state').first()).toHaveText(/Last measured 59 min ago$/); }
+        expect(await action.boundingBox()).toEqual(box);
+        for (const track of await tile(page).locator('.machine-load-track').all()) { expect((await track.boundingBox()).width).toBeGreaterThan(8); }
+        for (const note of await tile(page).locator('.machine-load-note').all()) {
+          expect((await note.boundingBox()).height).toBeLessThanOrEqual(await note.evaluate((el) => parseFloat(getComputedStyle(el).lineHeight)) + 1);
+        }
+        await page.mouse.up();
+        await expect(page).toHaveURL(/#\/sessions$/);
+      });
+    }
+  }
 
   test('a press survives the load record going on a refused subscription, its button not moved', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 1000 });

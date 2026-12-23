@@ -1256,9 +1256,12 @@ export class SessionsPage {
       sessions: (id) => cards.get(id)?.sessions ?? [],
       health: (id) => cards.get(id)?.health ?? null,
       roster: (id) => { const c = cards.get(id); return c ? { complete: c.complete, total: c.total } : null; },
-      // The live feed first; a machine not shown has only Fleet's last look (#8940). One whose live
-      // feed was tried and refused draws no bars, not that look's.
-      load: (id) => this.#loads?.load(id) ?? (this.#loadClients.has(id) ? null : this.probedLoad(id)) ?? null,
+      // A machine shown has its own channel, whose feed alone says its load; only one not shown has
+      // Fleet's last look (#8940). One whose live feed was tried and refused draws no bars, not that look's.
+      load: (id) => {
+        if (hosts.link(id)?.phase === 'open') return this.#loads?.load(id) ?? null;
+        return this.#loads?.load(id) ?? (this.#loadClients.has(id) ? null : this.probedLoad(id)) ?? null;
+      },
       known: connection.known ?? null,
       forget: this.forget,
       updates: this.updates,
