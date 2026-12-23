@@ -86,6 +86,12 @@ public static class SendStatusCommands
                 _ => (new("unknown", reply.Code, request), 2),
             };
         }
+        catch (McpToolException e) when (e.Kind == McpFailure.Unavailable)
+        {
+            // MCP's Guard turns a timeout or closed pipe into this; the CLI sees the raw transport failure. Both doors answer the same.
+            error.WriteLine("send status: not asked; " + McpHost.Scrub(e.Message, token));
+            return (new("error", "hostUnavailable", request), 3);
+        }
         catch (Exception e) when (e is HostErrorException or McpToolException)
         {
             var detail = McpHost.Scrub(e.Message, token);

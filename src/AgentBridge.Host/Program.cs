@@ -744,7 +744,7 @@ async Task<int> ServeAsync(HostHandover handover)
             : $"{count} Copilot sessions could not be resumed after the app update.", silent: false);
     };
     _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
-        () => source.Held is not null, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
+        () => source.Held is not null, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished } },
         (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token);
     // FABLE-TURNS-REVIEW step 2: the phone hears once when urgent mail is held behind a headless turn past ten minutes.
     if (push is not null)
@@ -781,6 +781,9 @@ async Task<int> ServeAsync(HostHandover handover)
     using var usageHttp = new UsageHttp(TimeSpan.FromSeconds(15));
     foreach (var problem in settings.UsageProblems) { Log($"config.json: {problem}"); }
     foreach (var problem in settings.SecurityProblems) { Log($"config.json: {problem}"); }
+    // #6840: an agents problem is said; only "on" turns the Phase-2 gates on, and an unreadable or fatal section keeps the last valid setting.
+    foreach (var problem in settings.AgentsProblems) { Log($"config.json: {problem}"); }
+    Log(HostSettings.RestrictionsOff(identity.Folder) ? "agents restrictions are off (Phase 1)" : "agents restrictions are on: Phase-2 gates apply");
     await using var usageMonitor = settings.Usage.Publish
         ? NewUsageMonitor(source, usageHttp, Log, () => OperatingSystem.IsWindows() ? haProbe!.Active() : null, NewUsageProbes(identity.Folder))
         : null;
@@ -1489,7 +1492,7 @@ async Task<int> ServeAsync(HostHandover handover)
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
                 committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))),
             keeperAttention: new KeeperAttentionOp(headless.Launch, keeperAttentions),
-            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel),
+            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel, inboxDelivery.CancelRetry),
             clearEnded: d => source.Held is not null ? throw new InvalidOperationException("refused: discovery is held, so which sessions ended is unknown; try again shortly")
                 : hostInbox.ClearEnded(d, s => source.Get(s) is not null, headless.Channels.Connected))), Log); }
     catch (EndpointInUseException e)

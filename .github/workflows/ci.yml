@@ -157,6 +157,14 @@ jobs:
       # 'true' on a pull request, or a main push with AB_CI_COMPLETE_ON_RELEASE true, while a release of main is in flight, 'false'
       # while none is (release-in-flight step); empty elsewhere or when the read failed.
       release: ${{ steps.release-in-flight.outputs.release }}
+    env:
+      # A landing train's candidate (docs/design/landing-train.md, slice T4): the pull request the train opens from landing/NAME so
+      # that this ring tests a batch's tree. It is known by its author and its head branch together, both from the event: the train's
+      # login (repository variable AB_LANDING_TRAIN_LOGIN; unset, none is a candidate), which must be a bot's, this repository, a landing/ head.
+      # No label and nothing in its tree can claim it. A candidate skips two steps below, the wait for review receipts and the size
+      # cap, because it is several reviewed pull requests at once. It is never merged: the merge rule still wants receipts on its
+      # head and still sizes it. An expression, not a step: the value is 'true' or 'false' and no script reads the event.
+      LANDING_CANDIDATE: ${{ github.event_name == 'pull_request' && vars.AB_LANDING_TRAIN_LOGIN != '' && github.event.pull_request.user.login == vars.AB_LANDING_TRAIN_LOGIN && github.event.pull_request.user.type == 'Bot' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'landing/') }}
     steps:
       # On the release pool's and the pull-request light lane's Windows runners, bash must be Git's, not WSL's launcher in System32
       # (as in product-complete): the release check, reuse-head and the silent-revert guard run bash.
@@ -359,7 +367,7 @@ jobs:
       # fails open: the full ring runs, never a silent fast ring.
       - name: Review receipts on the head
         id: receipts
-        if: vars.AB_CI_TEST_AFTER_REVIEW == 'true' && github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+        if: vars.AB_CI_TEST_AFTER_REVIEW == 'true' && github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && env.LANDING_CANDIDATE != 'true'
         shell: bash
         timeout-minutes: 1
         continue-on-error: true
@@ -563,7 +571,7 @@ jobs:
       # main...head. A size_cap failure fails here in a minute, not only in merge-rule's status; outcome_guard only warns, as the description
       # can satisfy it; a failed read only warns, as merge-rule stays the gate. Both reads need only contents: read.
       - name: Merge rule's static rules (size cap, paired test)
-        if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+        if: github.event_name == 'pull_request' && !github.event.pull_request.draft && env.LANDING_CANDIDATE != 'true'
         timeout-minutes: 2
         shell: pwsh
         env:
@@ -1044,7 +1052,7 @@ jobs:
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     # Keep Windows shard 9's (the remainder's) job cap from cancelling its longer test step.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || 30 }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && matrix.shard == 9 && 35 || matrix.os == 'ubuntu-latest' && 40 || 30 }}
     # A release dispatch's windows-11-arm leg may fail without failing the run: both gates already waive that failure (#2454),
     # so it never stopped a release, yet it painted one that shipped red (Dec 16: the train's run 49833308434 published
     # v0.1.14443 and is red on this leg alone), and a red run that shipped teaches everyone to ignore red. The job itself stays
@@ -1319,7 +1327,8 @@ jobs:
         run: |
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll product-test-shards --target "$env:DOTNET_TARGET" --shard "$env:PRODUCT_SHARD" --of 4 --filter "$env:TEST_FILTER"
           exit $LASTEXITCODE
-        timeout-minutes: 20
+        # Run 51291552944: ubuntu 3/4 and 4/4 hit 20m on ab-ci-linux (attempt 2's 4/4 step ran 20m13s); slow self-hosted Linux needs room.
+        timeout-minutes: 30
         env:
           DOTNET_COVERAGE_TELEMETRY_OPTOUT: '1'
           TEST_FILTER: ${{ steps.first-classes.outputs.test-filter || env.TEST_FILTER }}

@@ -272,6 +272,15 @@ the same head, and so does every later push while it stays ready. A draft's gate
 ring 1's on the same head: nothing merges on the fast ring alone.
 A docs-only draft runs just `plan` and the gate.
 
+**A landing train's candidate** (docs/design/landing-train.md, slice T4; nothing opens one yet). The train will test a
+batch as a pull request from `landing/NAME` into main, so the ring every pull request gets tests the batch's tree. The
+plan job's `LANDING_CANDIDATE` value (an expression, no script) knows that pull request by its author and its head branch together, both from
+the event: the login in the repository variable `AB_LANDING_TRAIN_LOGIN` (unset, none is a candidate; the author must be a bot, so a person's login set there matches nothing), this
+repository, and a `landing/` head. No label and nothing in the tree can claim it. A candidate skips two plan steps only:
+the wait for review receipts below, and the size cap above (it is several reviewed pull requests at once). Every job, gate
+and runner choice is the same as for any ready pull request. A candidate is never merged: the merge rule is unchanged, so
+it still requires receipts on the head and still applies the size cap (`CiMainPathTests`).
+
 **Test after review** (owner order; off unless the repository variable `AB_CI_TEST_AFTER_REVIEW` is `true`, so it is
 switched without a PR). A ready same-repo PR also runs only the fast ring until both review receipts, the
 `independent-review` and `independent-review-2` statuses at `success`, are on its head. The plan's
@@ -2340,6 +2349,7 @@ read; the runs are read again after the jobs, and a run that changed in between 
 rebuilt yet is `pending`; a gate that finished otherwise is `red`; anything that is not this candidate on this main is `void`.
 An unreadable answer, a full page of runs or more jobs than it pages through included, is exit 1 and no verdict. It only
 reads, and no workflow runs it yet (`LandingVerdictTests`).
+<<<<<<< HEAD
 `agent-bridge-quality landing-land` (slice T5) lands a candidate: it squash-merges the members in order, each with
 `expectedHeadOid`. Before the first merge it reads the candidate's commits from the tip back to main (one single-parent
 commit a member, so it knows the tree main must have after each merge), requires `landing-verdict`'s green, judges every
@@ -2351,6 +2361,8 @@ that step; at the first miss, or a refused merge, it stops and merges nothing mo
 is a read after a write: it finds a main something else wrote, it does not prevent one, and what then is on main is an
 ordinary untested merge that main's own run tests (docs/design/landing-train.md, section 4). After the last member the
 same check is the after-check: main's tree is the tree the ring tested. No workflow runs it yet (`LandingLandTests`).
+=======
+>>>>>>> fable-main-tip
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is

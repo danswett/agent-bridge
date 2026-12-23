@@ -95,6 +95,7 @@ public sealed class ReleaseNotesWorkflowTests
         Assert.Equal("Attest train ${{ inputs.commit }} for run ${{ inputs.run-id }}", Field((YamlMappingNode)attestTrain.Documents[0].RootNode, "run-name"));
         Assert.Contains("gh run watch \"$run\" -R \"$REPO\" --exit-status", Field(dispatch, "run"));
         Assert.NotNull(Field(dispatch, "timeout-minutes"));
+        // Arm64's also skips when it was left out (#8412; Arm64PublishWorkflowTests), never when a step before failed.
         foreach (var sbom in steps.Where(s => Field(s, "name")?.Contains("SBOM", StringComparison.Ordinal) == true))
             Assert.StartsWith("${{ !cancelled()", Field(sbom, "if"));
         Assert.Equal(2, steps.Count(s => Field(s, "name")?.Contains("SBOM", StringComparison.Ordinal) == true));
