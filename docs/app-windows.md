@@ -396,10 +396,9 @@ This is not yet a complete first-run wizard or a clean-machine qualification.
 * **Who may connect:** the pipe's DACL grants the current user only and denies `NETWORK`;
   the first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a pipe someone
   else created first under the name makes the host fail loudly rather than share it; the
-  client opens with `CurrentUserOnly`, which checks the pipe's owner; the host refuses a
-  client process of another user, or of a different elevation (a medium-integrity app
-  must not drive an elevated host, and an elevated app talking to an unelevated host is
-  a sign something is wrong). macOS and Linux use a Unix socket in the profile folder,
+  client talks only to a pipe served by its own user; the host refuses a client process of
+  another user, or an unelevated one when the host is elevated (a medium-integrity app
+  must not drive an elevated host). The same user elevated is served (#9085). macOS and Linux use a Unix socket in the profile folder,
   which is `0700`.
 * **Host management ops are local-only** (`host.status`, `host.subscribe`, `host.signIn`,
   `host.settings`, `host.restart`, `host.stop`): the relay path never dispatches them.
@@ -1801,6 +1800,8 @@ so a green run publishes its own commit without waiting for the train.
   a no-op.
 
   **Policy (owner decision relayed by Chief, recorded at [#2454](https://github.com/danswett/agent-bridge/issues/2454#issuecomment-7092103546); it replaces Chief's strict-selector ruling of the same evening):** Arm64 jobs no longer gate merge-rule, quality-gate, publish-gate or the train. A train release still needs both architectures' package artifacts, so an Arm64 job that produced no package is skipped for the next newest commit, not published without Arm64.
+
+  **Publishing never ships a failed Arm64 package ([#8412](https://github.com/danswett/agent-bridge/issues/8412)):** the waiver above is for merging and for releasing x64. When the run's `app-installer (win-arm64)` (Arm64's own installed self-test, retried once) did not pass, `publish-gate` says so in its summary and the release goes out x64-only (`publish-prerelease.ps1 -Omit win-arm64`): its notes say why, the Beta download manifest stays on the last release that has both installers, and Arm64 copies stay on the last release that carries Arm64, which pruning keeps and Arm64's next delta is built from. x64 is never left out.
 * **How (design).** The train is to download that commit's FULL run's packages (the bytes CI built and checked, never a
   rebuild) and runs `build/publish-prerelease.ps1` for them with `-MainHead` set to the chosen
   commit. It is to share `ci.yml`'s `publish-prerelease` concurrency group, and the script still
@@ -2252,6 +2253,7 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   status and equal count-column widths for 1 and 8, and reuses a counted row for sign-in. Other
   metadata and the changing age remain tabular; the bundled font and shared type ramp are unchanged.
   Its progress gallery (#600, ui.md §6.5) puts a reply and an answer through each receipt state against the demo host, which holds a request or picks its outcome for the gallery's sessions (`DemoHost.Script`): Send's ring in the quiet window, Still sending…, Send's check, a failed reply with Send again, a tapped option's ring, unconfirmed and stale (the tapped option pressed, and heard as pressed through its Toggle pattern, the rest disabled), busy and refused (every option again), and You answered for a tap, free text and a form. It checks each and saves `result.progress.<state>.<pass>.png` in light, dark, at the narrowest window and in high contrast. A reply's receipt line on screen as high contrast turns on must turn to the window's text without being bound again: receipt lines and Send's held ring repaint on a theme or system colour change.
+  Its Launch gallery (#7717, ui.md §6.15) draws the Launch page's approved states on the second demo machine in Light and Dark: More options closed with a choice that differs from the default named beside it (`.launch-more-closed`), open at Resume with that line gone (`.launch-more-open`), and a launch refused, busy and unconfirmed (`.launch-refused`, `.launch-busy`, `.launch-unconfirmed`), each from a real request whose outcome the demo host scripts (`DemoHost.NextLaunch`, used once). It checks each line is drawn before it saves `result.launch-<state>.<theme>.png`. Started is `.launched.png`. An offline machine's disabled entry is checked in the list but not drawn: it is in the machine list's popup, which the window's capture leaves out.
   Last, it measures a live resize (#765): it resizes the window a step a frame, 8 px at a time, from 1560 px to
   400 and back, and keeps every interval between the UI thread's frames (`CompositionTarget.Rendering`) by the window's width
   class, once with the demo's own sessions and once with a window as heavy as a real one (16 more sessions, a conversation of

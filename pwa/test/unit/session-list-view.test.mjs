@@ -88,10 +88,10 @@ test('the Fleet tile holds its Header first, inside the region named by the mach
 });
 
 test('the Fleet Running line counts held sessions by state, leaving zero counts out', () => {
-  const drawn = runningTile([held('working'), held('idle'), held('idle'), held('waiting'), held('working')]);
+  const drawn = runningTile([held('working'), held('idle'), held('idle'), held('waiting'), held('working'), held('errored')]);
   const [toggle] = byClass(drawn, 'tile-running-toggle');
-  assert.equal(text(toggle), 'Running, 2 working \u00b7 2 idle \u00b7 1 needs you');
-  assert.equal(toggle.props['aria-label'], 'Running, 2 working \u00b7 2 idle \u00b7 1 needs you on Test machine');
+  assert.equal(text(toggle), 'Running, 2 working \u00b7 2 idle \u00b7 1 needs you \u00b7 1 error');
+  assert.equal(toggle.props['aria-label'], 'Running, 2 working \u00b7 2 idle \u00b7 1 needs you \u00b7 1 error on Test machine');
   assert.equal(text(byClass(runningTile([held('idle')]), 'tile-running-toggle')[0]), 'Running, 1 idle');
 });
 
@@ -155,7 +155,47 @@ test('the Fleet Health line reads the roster band and how old it is, from the re
   assert.deepEqual(said({ word: 'healthy', state: 'stale', measuredAt: now - 240000 }), ['Healthy', 'Last measured 4 min ago']);
   assert.deepEqual(said({ word: 'not-measured', state: null, measuredAt: null }), ['Not measured yet', '']);
   assert.deepEqual(said(null), ['Not measured yet', '']);
-  assert.equal(byClass(runningTile([], { health: { word: 'full' }, now }), 'machine-load').length, 0, 'no CPU or Memory figures');
+});
+
+test('the Fleet card draws CPU and Memory from the bridge load record, and none without one', () => {
+  const bars = { state: 'fresh', word: 'Fresh', icon: '\u25cf', ageMs: 2000,
+    cpu: { label: 'CPU (whole machine)', percent: 37.5, text: '37.5%' }, memory: { label: 'Memory used', percent: 62.5, text: '62.5%', free: '6 GB free' } };
+  const drawn = runningTile([], { bars });
+  const meters = byClass(drawn, 'machine-load-track');
+  assert.deepEqual(meters.map((m) => [m.props.role, m.props['aria-label'], m.props['aria-valuenow']]), [['meter', 'CPU', 37.5], ['meter', 'Memory', 62.5]]);
+  assert.deepEqual(byClass(drawn, 'machine-load-value').map(text), ['38%', '63%']);
+  assert.match(text(byClass(drawn, 'machine-load-note')[1]), /Fresh.*6 GB free/);
+  const none = { ...bars, state: 'stale', word: 'Stale', cpu: { ...bars.cpu, percent: null }, memory: { ...bars.memory, percent: null, free: null } };
+  assert.deepEqual(byClass(runningTile([], { bars: none }), 'machine-load-value').map(text), ['No figure', 'No figure']);
+  assert.equal(byClass(runningTile([], { bars: none }), 'machine-load-track').filter((m) => m.props.role === 'meter').length, 0);
+  assert.equal(byClass(runningTile([]), 'machine-load').length, 0, 'no load record, no bars');
+});
+
+test('Fleet draws again when a live roster band goes stale with no frame to say so (#8913)', () => {
+  const pageSource = readFileSync(new URL('../../js/ui/sessions-page.js', import.meta.url), 'utf8')
+    .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
+  const timers = [];
+  const draw = vm.runInNewContext(`${pageSource}\nSessionsPage.prototype.drawMachines`, {
+    renderMachines: () => 1, renderMachineTabs() {}, rosterCard: () => null,
+    setTimeout: (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
+    clearTimeout: (t) => { if (t) { t.cleared = true; } },
+  }, { filename: 'sessions-page.js' });
+  let expiry = 30_000, draws = 0;
+  const page = {
+    hosts: { staleOf: () => null, link: () => null, away: () => [] }, $: () => ({}),
+    connection: { presence: [], registry: { snapshot: () => [], nextExpiry: () => expiry } },
+  };
+  page.drawMachines = () => { draws++; draw.call(page); };
+  draw.call(page);
+  assert.deepEqual(timers.map((t) => [t.ms, t.cleared]), [[30_000, false]]);
+  expiry = 12_000;
+  timers[0].fn();
+  assert.equal(draws, 1, 'the band is read again when it would read differently');
+  assert.deepEqual(timers.map((t) => [t.ms, t.cleared]), [[30_000, true], [12_000, false]]);
+  expiry = Infinity;
+  draw.call(page);
+  assert.deepEqual(timers.map((t) => t.cleared), [true, true], 'nothing to expire, no timer');
+  assert.equal(timers.length, 2);
 });
 
 test('Fleet cards take Running rows and Health only from a live roster record, never a host list', () => {

@@ -136,7 +136,7 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
         if (McpInbox.SessionOf(Principal) is { } session && Has(McpInbox.Capability))
         {
             var registered = await McpInbox.RegisterAsync(this, session, ct);
-            registration = new(this, session, channel.Closed, registered, time);
+            registration = new(this, session, channel.Closed, registered, time, Has(InboxReadOps.SignalCapability) ? channel.Events : null);
         }
     }
 
@@ -179,7 +179,8 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
         var reply = await Guard(op, timeout ?? this.timeout, () => channel.CallAsync(op, data ?? new { },
             op == LaunchWatch.Op && timeout is null ? null : timeout ?? this.timeout, ct), sentToken);
         // A successful same-pipe read is a readiness signal, never CLI proof. Registration still checks live authority and ancestry.
-        if (op == InboxReadOps.Read && registration is { } reader && reply.ValueKind == JsonValueKind.Object
+        // A host that signals asks for the registration it wants, so a read retries only one it has not yet acknowledged.
+        if (op == InboxReadOps.Read && registration is { } reader && (!reader.Signalled || !reader.Registered) && reply.ValueKind == JsonValueKind.Object
             && reply.TryGetProperty("page", out var page) && page.ValueKind == JsonValueKind.String
             && (!reply.TryGetProperty("refused", out var refused) || refused.ValueKind == JsonValueKind.Null))
         { await reader.RefreshAsync(ct); }
