@@ -73,6 +73,7 @@ internal sealed partial class ReviewClaimSweeper(Func<IReadOnlyList<LaunchReques
     public async Task FollowAsync(Claim claim, CancellationToken ct)
     {
         if (ledger is null || actions is null) { return; }
+        if (actions.RelaunchOff) { log($"review-claim not relaunched claim={claim.Key} reason=off"); return; }
         var (read, entry) = ledger.Get(claim.Key);
         if (!read) { log($"review-claim not relaunched claim={claim.Key} reason=ledger-unreadable"); return; }
         if (entry is { EscalatedAt: not null }) { return; }
