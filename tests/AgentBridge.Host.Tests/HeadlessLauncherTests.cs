@@ -788,6 +788,52 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.True(Store()!.Launch(busy.Key)!.Suspended);
     }
 
+    // #9796 review: only an answered turn-open gives a session back. A keeper that never answers may be ending, so it stays suspended and
+    // the stop is incomplete (resumed once it exits). The keepers left suspended, ending or with their link lost, are resumed in one recovery.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task An_update_keeps_an_unanswered_keeper_suspended_and_resumes_the_rest_in_one_recovery()
+    {
+        var headless = Open();
+        var (ending, open, silent) = (await Named(headless), await Named(headless), await Named(headless));
+        foreach (var k in new[] { ending, open, silent })
+        {
+            Assert.NotNull(headless.Channels.Report(k.Channel, System.Text.Json.JsonSerializer.SerializeToElement(
+                AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
+        }
+        void Answer((Guid Key, string Session, KeeperChannelsTests.Chan Channel) k, bool yes, string? turn = null) => Assert.NotNull(headless.Channels.EndResult(k.Channel,
+            System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(k.Key, yes, turn))));
+        List<IReadOnlyList<KeeperProcess>> recoveries = [];
+        headless.LinkLost = recoveries.Add;
+
+        using var cancel = new CancellationTokenSource();
+        var stop = headless.SuspendForUpdateAsync(ct: cancel.Token);
+        await Until(() => ending.Channel.Sent.Count == 1 && open.Channel.Sent.Count == 1 && silent.Channel.Sent.Count == 1);
+        Answer(ending, true);
+        open.Channel.Closing.SetResult(); // closed while asked: unanswered
+        cancel.Cancel(); // silent: the wait cancelled
+        var suspension = (await stop)!;
+        Assert.False(suspension.Complete);
+        Assert.Equal((true, true, true), (Store()!.Launch(ending.Key)!.Suspended, Store()!.Launch(open.Key)!.Suspended, Store()!.Launch(silent.Key)!.Suspended));
+        Assert.Empty(recoveries);
+        ending.Channel.Closing.SetResult(); // as their keepers exit
+        silent.Channel.Closing.SetResult();
+
+        var (later, gone) = (await Named(headless), await Named(headless));
+        foreach (var k in new[] { later, gone })
+        {
+            Assert.NotNull(headless.Channels.Report(k.Channel, System.Text.Json.JsonSerializer.SerializeToElement(
+                AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
+        }
+        stop = headless.SuspendForUpdateAsync();
+        await Until(() => later.Channel.Sent.Count == 1 && gone.Channel.Sent.Count == 1);
+        Answer(gone, false, "t3");
+        gone.Channel.Closing.SetResult();
+        Answer(later, true);
+        await Assert.ThrowsAsync<TurnsBusyException>(() => stop);
+        Assert.Equal(2, Assert.Single(recoveries).Count);
+        Assert.True(Store()!.Launch(gone.Key)!.Suspended);
+    }
+
     // #8864 with the real fence (Q6): a turn still running at a person's press gets the reply it needs delivered while turns are waited for,
     // commits, and the update then fences and suspends every session.
     [Fact]

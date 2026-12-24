@@ -605,10 +605,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             var sent = await Task.WhenAll(suspended.Select(h => EndForUpdateAsync(h.Request, bound.Token, ct)));
             if (suspended.Zip(sent).Where(s => s.Second.Open).ToList() is { Count: > 0 } open)
             {
-                // #9148: a turn began after the rows were read. Its session is given back as it was; the rest, ending or unreached, stay
-                // suspended and are resumed once their keepers exit, as after an abandoned stop. The update waits and tries again.
-                GiveBack(current, [.. open.Select(o => o.First)]);
-                LinkLost?.Invoke([.. suspended.Except(open.Select(o => o.First)).Select(h => Process(h.Keeper)).OfType<KeeperProcess>()]);
+                // #9148: a keeper answered that a turn began after the rows were read. Its session is given back as it was; the rest (ending,
+                // unanswered or unreached), and any given back whose link was lost, stay suspended and are resumed together, in one recovery,
+                // once their keepers exit, as after an abandoned stop. The update waits and tries again.
+                var lost = Release(current, [.. open.Select(o => o.First)]) ?? [];
+                LinkLost?.Invoke([.. lost, .. suspended.Except(open.Select(o => o.First)).Select(h => Process(h.Keeper)).OfType<KeeperProcess>()]);
                 var (first, answer) = open[0];
                 var why = $"headless session {first.Session[..Math.Min(8, first.Session.Length)]} found turn {answer.Turn ?? "?"} open"
                     + (open.Count > 1 ? $" (and {open.Count - 1} more)" : "");
@@ -631,16 +632,21 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     }
 
     // #9148: a keeper that said it can be asked is asked to end only between turns (KeeperChannels.EndIfBetweenAsync); any other is sent
-    // keeper.end. Sent: it is ending. Open: it found a turn open, did not answer in time, or the wait was cancelled; it is not ending.
+    // keeper.end, both within EndSend. Sent: it is ending. Open: it answered that a turn is open; it is not ending. Neither (unreached, no
+    // answer in time, or cancelled): it may be ending, so it stays suspended and is resumed once it exits.
     async Task<(bool Sent, bool Open, string? Turn)> EndForUpdateAsync(Guid request, CancellationToken bound, CancellationToken ct)
     {
-        var asks = Channels.EndsBetween(request);
         try
         {
-            if (!asks) { return (await Channels.EndAsync(request, bound), false, null); }
-            return await Channels.EndIfBetweenAsync(request, ct) switch { null => (false, false, null), { Ending: true } => (true, false, null), var a => (false, true, a.Turn) };
+            if (!Channels.EndsBetween(request)) { return (await Channels.EndAsync(request, bound), false, null); }
+            using var within = CancellationTokenSource.CreateLinkedTokenSource(bound, ct);
+            return await Channels.EndIfBetweenAsync(request, within.Token) switch
+            {
+                { Ending: true } => (true, false, null),
+                { Answered: true } a => (false, true, a.Turn),
+                _ => (false, false, null),
+            };
         }
-        catch (OperationCanceledException) when (asks) { return (false, true, null); }
         catch (Exception e) when (e is not OutOfMemoryException) { return (false, false, null); }
     }
 
@@ -825,6 +831,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // One whose link ended meanwhile (its keeper refused at the old nonce, and exiting) stays suspended and is resumed once it has exited.
     void GiveBack(InboxStore current, IReadOnlyCollection<KeeperHold> holds)
     {
+        if (Release(current, holds) is { } lost) { LinkLost?.Invoke(lost); }
+    }
+    // GiveBack without the notice: the keepers of the sessions left suspended, null if none, for the caller to resume in its own one.
+    List<KeeperProcess>? Release(InboxStore current, IReadOnlyCollection<KeeperHold> holds)
+    {
         var open = Channels.Connected();
         var lost = holds.Where(h => !open.Contains(h.Request) || (alive is { } a && Process(h.Keeper) is { } p && !a(p))).ToList();
         foreach (var h in holds.Except(lost))
@@ -833,9 +844,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             catch (Exception e) when (e is not OutOfMemoryException) { log($"a headless keeper held for the update could not be given back ({e.GetType().Name})"); }
         }
         foreach (var h in holds) { holding.TryRemove(h.Request, out _); }
-        if (lost.Count == 0) { return; }
+        if (lost.Count == 0) { return null; }
         log($"{lost.Count} headless session(s) lost their link while held for the update; they are resumed once their keepers exit");
-        LinkLost?.Invoke([.. lost.Select(h => Process(h.Keeper)).OfType<KeeperProcess>()]);
+        return [.. lost.Select(h => Process(h.Keeper)).OfType<KeeperProcess>()];
     }
     void Holding(IEnumerable<KeeperHold> held) { foreach (var h in held) { holding[h.Request] = 0; } }
 
