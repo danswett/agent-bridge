@@ -645,8 +645,8 @@ async Task<int> ServeAsync(HostHandover handover)
     bool Owned(string id) { try { return hostInbox.Owns(id); } catch (Exception) { return false; } }
     // Before the source starts, so a headless session listed at start already reads as its fleet name. Only a title: a store that
     // can't be read leaves it the agent's own, where typing fails closed (InboxInputOwnership).
-    source.FleetTitle = fleetNames.HeadlessTitle(id => { try { return hostInbox.Owns(id); } catch (Exception) { return false; } });
-    source.Headless = id => { try { return hostInbox.Owns(id); } catch (Exception) { return false; } };
+    source.FleetTitle = fleetNames.HeadlessTitle(Owned);
+    source.Headless = Owned;
     // A process is held by every session discovery binds to it, by recorded pid or tracked process, so either binding refuses.
     IEnumerable<string> InboxHolders(int pid) => source.Snapshot().Where(s => s.ProcessId == pid || source.ProcessOf(s.Id)?.Id == pid).Select(s => s.Id);
     IConsoleInjector Fenced(IConsoleInjector inner) => new InboxOwnedConsoleFence(inner, InboxHolders, inputOwnership, Log);
@@ -749,6 +749,8 @@ async Task<int> ServeAsync(HostHandover handover)
     ownerRecords?.Prune(DateTimeOffset.UtcNow);
     var watchOwners = ownerRecords is null ? null : new WatchOwners(source.ProcessOf, ownerRecords.OwnerOf,
         SessionEnds.For(options), ownerRecords.Ended, () => DateTimeOffset.UtcNow);
+    // A queued R3 is withdrawn once a delayed stop or clean exit explains the vanish.
+    if (push is not null && watchOwners is not null) { push.MissingExplained = watchOwners.Ended; }
     // R5 (#6579): host CPU, an update left pending and unconfirmed replies, in the same pass and the same digest. The update comes from the
     // watch's own checks of the updater (set below, no Home Assistant); the replies are counted from ReplyService.Measured.
     AgentBridge.Host.Core.Updates.UpdateChecks? updateChecks = null;
@@ -793,6 +795,9 @@ async Task<int> ServeAsync(HostHandover handover)
     using var usageHttp = new UsageHttp(TimeSpan.FromSeconds(15));
     foreach (var problem in settings.UsageProblems) { Log($"config.json: {problem}"); }
     foreach (var problem in settings.SecurityProblems) { Log($"config.json: {problem}"); }
+    // #6840: an agents problem is said; only "on" turns the Phase-2 gates on, and an unreadable or fatal section keeps the last valid setting.
+    foreach (var problem in settings.AgentsProblems) { Log($"config.json: {problem}"); }
+    Log(HostSettings.RestrictionsOff(identity.Folder) ? "agents restrictions are off (Phase 1)" : "agents restrictions are on: Phase-2 gates apply");
     await using var usageMonitor = settings.Usage.Publish
         ? NewUsageMonitor(source, usageHttp, Log, () => OperatingSystem.IsWindows() ? haProbe!.Active() : null, NewUsageProbes(identity.Folder))
         : null;
@@ -1117,6 +1122,9 @@ async Task<int> ServeAsync(HostHandover handover)
                 laneComposition is null ? null : laneComposition.HoldForHeadless)
             : null,
         PendingQueue = laneComposition is null ? null : laneComposition.ReadQueue,
+        // A session not yet kept (its keeper predates its transcript) falls back to the session's own history.
+        HeadlessHistory = (id, before, limit) => Owned(id)
+            && AgentBridge.Inbox.Keeper.KeeperTranscript.Read(Path.Combine(identity.Folder, "inbox", AgentBridge.Inbox.Keeper.KeeperTranscript.Folder), id, before, limit) is { Missing: not true } kept ? kept : null,
         OwnerReplies = ownerReplies,
         OwnerAuthority = (channel, intent) => OwnerReplyAuthority.Capture(channel, intent, trustedPeers),
         Drivers = drivers,
@@ -1167,7 +1175,7 @@ async Task<int> ServeAsync(HostHandover handover)
     {
         Log(refreshed);
     }
-    await using var intake = StartIntake(haProbe, () => restore.JudgingEndings, diagnosticsJournal, stop.Token);
+    await using var intake = StartIntake(haProbe, () => restore.JudgingEndings, diagnosticsJournal, stop.Token, watchOwners is null ? null : watchOwners.EndedPruned);
     runningIntake = intake;
 
     // The desktop app's way in (docs/protocol/local-pipe.md): the same sessions ops, and the
@@ -1312,7 +1320,7 @@ async Task<int> ServeAsync(HostHandover handover)
         ApplyDevBoxKeepAwake = keepAwake is null ? null : on => keepAwake.Enabled = on,
         DevBox = () => DevBoxCommands.Status(keepAwake?.State),
         Updates = updates,
-        Account = () => identity.Account is { } a ? new HostAccount(a.Login, a.AccountId) : null,
+        Account = () => identity.Account is { } a ? new HostAccount(a.Login, a.AccountId, RelayToken.ExpiresAt(a.Token)) : null,
         Credential = () => Volatile.Read(ref credential),
         Relay = ServeRelay,
         RelayFor = named => HostRelayChoice.ForBuild(named, !IsDevBuild())!,
@@ -1433,6 +1441,14 @@ async Task<int> ServeAsync(HostHandover handover)
         try { FleetAutoLaunch.Restore(placementRequests); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { placementRequests = null; }
         if (placementProblem is not null || placementRequests is null) { Log("fleet placement ledger could not be opened; auto placement is refused"); }
+        if (grantPipe.Requests is { } reviewLaunches)
+        {
+            // #6894: a dead reader's review claim is released; a claim this host placed on another host is never judged here.
+            _ = new ReviewClaimSweeper(reviewLaunches.All, key => placementRequests?.All().Any(r => r.Claim == key) != false,
+                () => source.Snapshot().Select(s => s.Id).ToList(), () => HostSettings.Load(identity.Folder) is ({ } current, null)
+                    ? (TimeSpan.FromMinutes(current.Agents.ReviewClaimMinutes), current.Agents.ReviewVerdictFolder) : (TimeSpan.MaxValue, null),
+                hostMeter.Time.For("ReviewClaimSweeper"), Log).RunAsync(stop.Token);
+        }
         service.FleetAutoLaunch = new FleetAutoLaunch(liteLink, grantCredentials, liteMode, agentAudit, placementRequests, async (query, ct) =>
         {
             var (current, problem) = HostSettings.Load(identity.Folder);
@@ -1544,6 +1560,7 @@ async Task<int> ServeAsync(HostHandover handover)
     if (reaper is not null)
     {
         reaper.ReadStopIntents = () => AgentBridge.Host.Reaping.SessionReaperStopIntents.Read(agentAudit, Log);
+        reaper.Actions = AgentBridge.Host.Reaping.SessionReaperHost.Actions(identity.Folder, agentAudit, Log, liteDeliver.SystemNotices);
         tail.Run("reaper start", reaper.Start);
     }
     await using var rosterSnapshotJob = tail.Make("roster job", () => new AgentBridge.Host.Fleet.RosterSnapshotJob(identity.Folder, fleetRoster, () =>
@@ -1745,9 +1762,15 @@ async Task<int> ServeAsync(HostHandover handover)
         catch (RelayRefusedException e) when (e.Code is CloseCodes.AuthFailed or CloseCodes.ProofFailed)
         {
             diagnosticsJournal.Record(JournalEvents.RelayConnectFailed(e, e.Code, attempt.Elapsed, HostVersion()));
+            // A sign-in lasts 30 days and is checked only as a connection opens, so a host connected past its end learns it at the
+            // next reconnect (an update's, one VM at 14021): said so. Still tried again slowly: this machine's clock may be wrong, and
+            // the relay, not this reading, decides.
             var retry = HostRelayChoice.RefusedRetry(refusals++);
-            Log($"refused: {e.Message}; sign in again (the relay is tried again in {retry.TotalMinutes:0} min)");
-            control.SetRelay(RelayState.Refused, $"the relay refused this device's sign-in ({e.Message}); sign in again");
+            var ended = e.Code == CloseCodes.AuthFailed && RelayToken.ExpiresAt(account.Token) is { } end && end <= DateTimeOffset.UtcNow ? end : (DateTimeOffset?)null;
+            Log(ended is { } at ? $"refused: this machine's sign-in ended {at:yyyy-MM-dd HH:mm} UTC (they last 30 days); sign in again (the relay is tried again in {retry.TotalMinutes:0} min)"
+                : $"refused: {e.Message}; sign in again (the relay is tried again in {retry.TotalMinutes:0} min)");
+            control.SetRelay(RelayState.Refused, ended is { } on ? $"this machine's sign-in ended on {on.ToLocalTime():d}; sign in again"
+                : $"the relay refused this device's sign-in ({e.Message}); sign in again");
             if (!await WaitForSignInAsync(retry)) { break; }
             continue;
         }
@@ -1966,7 +1989,7 @@ void RestartSelf(bool checkStop)
 // Hook intake (docs/host-hooks.md): only for a profile that has migrated from agent-ha-bridge,
 // and only where agent-ha-bridge's daemon can be seen, since the intake must stand back
 // whenever it runs (G5). Null when off.
-HookIntake? StartIntake(AgentHaBridgeProbe? probe, Func<bool> keepEndings, IDiagnosticsJournal journal, CancellationToken cancellationToken)
+HookIntake? StartIntake(AgentHaBridgeProbe? probe, Func<bool> keepEndings, IDiagnosticsJournal journal, CancellationToken cancellationToken, Action<AgentKind, string, int>? endedPruned)
 {
     if (intakeProblem is not null) { Log(intakeProblem); }
     if (intakeState is null) { return null; }
@@ -1982,6 +2005,7 @@ HookIntake? StartIntake(AgentHaBridgeProbe? probe, Func<bool> keepEndings, IDiag
         ClaudeHome = options.ClaudeHome,
         AgentHaBridgeActive = active,
         KeepEndings = keepEndings,
+        EndedPruned = endedPruned,
         // The one journal diagnostics.get reads (#737, #802).
         Journal = journal,
     }, new SystemProcessInspector(), log: Log);

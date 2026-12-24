@@ -364,6 +364,9 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
 
     public void NotifyWatch(string title, string body, IReadOnlyList<WatchNotice>? notices = null) => NotifyNeedsYou(WatchKey, title, body, notices);
 
+    // Whether the watch now explains a vanish (WatchOwners.Ended): a queued R3 it explains is never sent (#6584).
+    public Func<string, bool>? MissingExplained { get; set; }
+
     // FABLE-TURNS-REVIEW step 2 (HeldMailNotice): urgent mail held behind a headless turn past ten minutes, in the watch digest's class and
     // kind but its own slot, so neither replaces the other.
     public const string HeldKey = "~held";
@@ -404,8 +407,9 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         {
             Title = title,
             Body = body,
-            Navigate = notices?.FirstOrDefault(n => n.Rule == WatchRule.Finished) is { } finished
-                ? PushNotice.NavigateMachine(sub.App, machine.Id, clearViewRouting: true) + $"&session={Uri.EscapeDataString(finished.Session)}"
+            // A finished session first, else an idle one (R2): neither is in Needs you, so each opens its session.
+            Navigate = (notices?.FirstOrDefault(n => n.Rule == WatchRule.Finished) ?? notices?.FirstOrDefault(n => n.Rule == WatchRule.Idle)) is { } open
+                ? PushNotice.NavigateMachine(sub.App, machine.Id, clearViewRouting: true) + $"&session={Uri.EscapeDataString(open.Session)}"
                 : PushNotice.NavigateNeedsYou(sub.App, machine.Id),
             Tag = PushNotice.Tag(machine.Id, key),
             Data = new PushNoticeData { Kind = NoticeKind.Question, Machine = machine.Id, Session = "", Class = NotificationClass.NeedsYou, At = at },
@@ -419,7 +423,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         // R5 host notices (#6579) are about the machine, not discovery, so they are kept as they are; the next pass's digest replaces them.
         var current = notices.Where(n => n.Rule == WatchRule.Host || source.Held is null && (n.Rule, source.Get(n.Session)) switch
         {
-            (WatchRule.Missing, var s) => s is null,
+            (WatchRule.Missing, var s) => s is null && MissingExplained?.Invoke(n.Session) != true,
             (WatchRule.Idle, var s) => s is { Status: SessionStatus.Idle } && s.StatusSince == n.Since,
             (WatchRule.Prompt, var s) => s is { Status: SessionStatus.Waiting } && s.StatusSince == n.Since && s.Question?.Id == n.Question,
             (WatchRule.Finished, { } s) => s.Status == SessionStatus.Idle && s.StatusSince == n.Since && s.Question is null && !Failed(s)

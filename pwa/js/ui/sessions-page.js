@@ -10,7 +10,7 @@
 //   * a machine that can't be reached says so in a line of its own, and the others go on;
 //   * the launch panel asks which machine to launch on, starting from the one last used.
 import { h } from './dom.js';
-import { SessionListView, renderMachines, renderMachineTabs } from './views.js';
+import { SessionListView, forgetMachineHealth, renderMachines, renderMachineTabs } from './views.js';
 import { LaunchPanel } from './launch-view.js';
 import { AnswerService } from '../answer-service.js';
 import { keepAnswers } from '../answer-state.js';
@@ -884,6 +884,7 @@ export class SessionsPage {
       for (const id of this.#loadClients.keys()) { void loads.detach(id).catch((e) => console.error(e)); }
       this.#loadClients.clear();
     }
+    forgetMachineHealth(this.$('machine-list'));
     this.#sortPopup.close(false);
     this.#sortEvents?.abort();
     this.view.stopRecent();
@@ -1258,7 +1259,7 @@ export class SessionsPage {
       facts: this.facts,
       sessions: (id) => cards.get(id)?.sessions ?? [],
       health: (id) => cards.get(id)?.health ?? null,
-      roster: (id) => { const c = cards.get(id); return c ? { complete: c.complete, total: c.total } : null; },
+      roster: (id) => { const c = cards.get(id); return c ? { complete: c.complete, total: c.total, verified: c.verified } : null; },
       load: (id) => this.#loads?.load(id) ?? null,
       known: connection.known ?? null,
       forget: this.forget,
