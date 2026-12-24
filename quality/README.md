@@ -2413,7 +2413,12 @@ to `landing-plan` (`--except N@HEAD,...`), so they take no place in the batch it
 `landing/MAIN8-1`, `-2`, and so on, and each earlier one is asked for by that branch name until one has no pull request, so
 none is forgotten however many pull requests the repository closes; a main gets at most 100 and then waits to move. Before
 it builds, the train deletes a `landing/` or `landing-scratch/` branch of the next name: with no candidate open it can only
-be what a run that died before opening its pull request left. A landing that stops part way
+be what a run that died before opening its pull request left. A candidate still pending 90 minutes after it was opened
+(`--deadline`, 10 to 1440) is closed, so one with no verdict cannot hold the only train; its CI run is not cancelled, and
+its title is marked `(no verdict)`. The mark, not what CI says of that tip later, is what counts: the same members are built
+once more, and members closed that way twice on one main count as red there (a batch is halved, one member is left out
+until main moves or its head changes), so the train goes on to others.
+A landing that stops part way
 leaves the rest to the merge step's one merge a run (`LandingTrainTests`). merge-rule.yml's merge job runs it as its step
 before the merge step, in that job's group (so one run acts at a time) and with that job's token, only while the repository
 variable `LANDING_TRAIN` is `shadow` or `on` and `AB_LANDING_TRAIN_LOGIN` names the train's bot. Its failure is an error on the
