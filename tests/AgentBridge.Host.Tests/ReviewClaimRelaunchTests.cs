@@ -30,7 +30,8 @@ public sealed class ReviewClaimRelaunchTests : IDisposable
         public Task<string?> HeadAsync(ReviewClaimSweeper.Claim claim, CancellationToken ct) { HeadReads++; return Task.FromResult(Head); }
         public Task<string?> RelaunchAsync(ReviewClaimSweeper.Claim claim, string prompt, CancellationToken ct)
         { Relaunches.Add((claim.Key, prompt)); return Task.FromResult<string?>("req-" + Relaunches.Count); }
-        public Task<bool> EscalateAsync(ReviewClaimSweeper.Claim claim, string text, CancellationToken ct) { Sends.Add(text); return Task.FromResult(true); }
+        public bool Sent = true;
+        public Task<bool> EscalateAsync(ReviewClaimSweeper.Claim claim, string text, CancellationToken ct) { Sends.Add(text); return Task.FromResult(Sent); }
     }
 
     public void Dispose() => Directory.Delete(folder, true);
@@ -63,6 +64,52 @@ public sealed class ReviewClaimRelaunchTests : IDisposable
         Assert.Single(actions.Relaunches);
         Assert.Contains(Key, Assert.Single(actions.Sends));
         Assert.Contains(lines, l => l == $"review-claim escalated claim={Key} sent=True new=-");
+
+        await Pass(Sweeper());
+        Assert.Single(actions.Relaunches);
+        Assert.Single(actions.Sends);
+    }
+
+    [Fact]
+    public async Task An_escalation_that_is_not_sent_stays_pending_and_a_later_pass_sends_it()
+    {
+        Launch("r1");
+        time.Advance(TimeSpan.FromMinutes(46));
+        await Pass(Sweeper());
+        actions.Sent = false;
+        Launch("r2");
+        time.Advance(TimeSpan.FromMinutes(46));
+        await Pass(Sweeper());
+        Assert.Single(actions.Sends);
+        Assert.Null(new ReviewRelaunchLedger(LedgerPath, time).Get(Key).Entry!.EscalatedAt);
+        Assert.Contains(lines, l => l == $"review-claim escalation pending claim={Key}");
+
+        actions.Sent = true;
+        await Pass(Sweeper());
+        Assert.Equal(2, actions.Sends.Count);
+        Assert.NotNull(new ReviewRelaunchLedger(LedgerPath, time).Get(Key).Entry!.EscalatedAt);
+        Assert.Contains(lines, l => l == $"review-claim escalated claim={Key} sent=True new=-");
+        Assert.Single(actions.Relaunches);
+
+        await Pass(Sweeper());
+        Assert.Equal(2, actions.Sends.Count);
+    }
+
+    // The in-memory released set starts empty after a restart, so the same dead launch is released again; the durable ledger alone
+    // must then escalate it rather than relaunch it a second time.
+    [Fact]
+    public async Task After_a_restart_the_same_dead_claim_is_escalated_by_the_ledger_and_never_relaunched_again()
+    {
+        Launch("r1");
+        time.Advance(TimeSpan.FromMinutes(46));
+        await Pass(Sweeper());
+        Assert.Single(actions.Relaunches);
+
+        time.Advance(TimeSpan.FromMinutes(5));
+        await Pass(Sweeper());
+        Assert.Single(actions.Relaunches);
+        Assert.Contains(Key, Assert.Single(actions.Sends));
+        Assert.Equal(2, lines.Count(l => l.StartsWith($"review-claim released claim={Key} ", StringComparison.Ordinal)));
 
         await Pass(Sweeper());
         Assert.Single(actions.Relaunches);
