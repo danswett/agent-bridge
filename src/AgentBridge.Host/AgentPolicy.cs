@@ -47,6 +47,10 @@ public sealed record AgentPolicy
     // turn left open with mail held behind it and nothing running (StuckTurnCancelService). Unstated is on; stated false or null is off.
     public bool? CancelStuckTurns { get; init; }
     public bool StuckTurnCancelOn => CancelStuckTurns != false;
+    // agents.reviewClaims (#6894): how old a dead reader's review claim is before it is released (ReviewClaimSweeper), and the
+    // verdict folder it reads, never writes, to prove no verdict was posted; unset, nothing is released.
+    public int ReviewClaimMinutes { get; init; } = ReviewClaimSweeper.DefaultMinutes;
+    public string? ReviewVerdictFolder { get; init; }
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -67,7 +71,7 @@ public sealed record AgentPolicy
     public string? ChiefRole { get; init; }
     public AgentPolicyLimits Limits { get; init; } = AgentPolicyLimits.Default;
     // agents.restrictions (#6382): Phase 1 defaults the policy gates (grants, allow-lists, pins, caller checks) off; "on" restores them.
-    // The own-account boundary and the kill switches never depend on it. A bad value is "on".
+    // The own-account boundary and the kill switches never depend on it. A bad value is the Phase-1 default "off", and is said (#6840).
     public bool Restrictions { get; init; }
 
     // "prefix" or "none"; the design forces the prefix for cross-account, so prefix is the default.
@@ -90,7 +94,7 @@ public sealed record AgentPolicy
             switch (p.Name)
             {
                 case "enabled": policy = policy with { Enabled = Switch(p.Value, "agents.enabled", problems) }; break;
-                case "restrictions": policy = policy with { Restrictions = Choice(p.Value, "agents.restrictions", ["off", "on"], "on", problems) == "on" }; break;
+                case "restrictions": policy = policy with { Restrictions = Choice(p.Value, "agents.restrictions", ["off", "on"], "off", problems) == "on" }; break;
                 case "fleetRoleLaunch":
                     policy = policy with { FleetRoleLaunch = FleetRoleLaunchPolicy.Read(p.Value, problems) };
                     break;
@@ -218,6 +222,17 @@ public sealed record AgentPolicy
                         var roles = Strings(r.Value, "agents.resume.roles", problems);
                         if (roles is not null && roles.All(role => System.Text.RegularExpressions.Regex.IsMatch(role, "^[A-Za-z0-9-]{1,64}$"))) { policy = policy with { ResumeRoles = roles }; }
                         else if (roles is not null) { problems.Add("agents.resume.roles: a role is letters, digits and hyphens, up to 64"); }
+                    }
+                    break;
+                case "reviewClaims":
+                    if (!Object(p.Value, "agents.reviewClaims", problems, out var reviewClaims)) { return Denied(problems); }
+                    foreach (var r in reviewClaims.EnumerateObject())
+                    {
+                        if (r.Name == "timeoutMinutes") { policy = policy with { ReviewClaimMinutes = Int(r.Value, "agents.reviewClaims.timeoutMinutes", 5, 1440, ReviewClaimSweeper.DefaultMinutes, problems) }; }
+                        else if (r.Name == "verdictFolder" && r.Value.ValueKind == JsonValueKind.String && Path.IsPathFullyQualified(r.Value.GetString()!))
+                        { policy = policy with { ReviewVerdictFolder = r.Value.GetString() }; }
+                        else if (r.Name == "verdictFolder") { problems.Add("agents.reviewClaims.verdictFolder is not a full folder path; no review claim is released"); }
+                        else { Unknown($"agents.reviewClaims.{r.Name}", problems); }
                     }
                     break;
                 case "chiefRole":
