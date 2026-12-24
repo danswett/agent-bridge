@@ -12,23 +12,23 @@ public struct KeychainPushKeyStore: PushKeyStore {
     public init(accessGroup: String? = nil) { self.accessGroup = accessGroup }
 
     public func load(_ name: String) throws -> Data? {
-        var query = self.query(account: name)
-        query[kSecReturnData] = true
-        query[kSecMatchLimit] = kSecMatchLimitOne
+        var item = query(account: name)
+        item[kSecReturnData] = true
+        item[kSecMatchLimit] = kSecMatchLimitOne
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = SecItemCopyMatching(item as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = result as? Data else { throw PushKeyCustodyError.store }
         return data
     }
 
     public func save(_ data: Data, name: String) throws {
-        var query = self.query(account: name)
+        var item = query(account: name)
         let changes = Self.saveAttributes(data)
-        var status = SecItemUpdate(query as CFDictionary, changes as CFDictionary)
+        var status = SecItemUpdate(item as CFDictionary, changes as CFDictionary)
         if status == errSecItemNotFound {
-            changes.forEach { query[$0.key] = $0.value }
-            status = SecItemAdd(query as CFDictionary, nil)
+            changes.forEach { item[$0.key] = $0.value }
+            status = SecItemAdd(item as CFDictionary, nil)
         }
         guard status == errSecSuccess else { throw PushKeyCustodyError.store }
     }
@@ -39,11 +39,11 @@ public struct KeychainPushKeyStore: PushKeyStore {
     }
 
     public func names(prefix: String) throws -> [String] {
-        var query = self.query(account: nil)
-        query[kSecReturnAttributes] = true
-        query[kSecMatchLimit] = kSecMatchLimitAll
+        var item = query(account: nil)
+        item[kSecReturnAttributes] = true
+        item[kSecMatchLimit] = kSecMatchLimitAll
         var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = SecItemCopyMatching(item as CFDictionary, &result)
         if status == errSecItemNotFound { return [] }
         guard status == errSecSuccess, let items = result as? [[String: Any]] else { throw PushKeyCustodyError.store }
         return items.compactMap { $0[kSecAttrAccount as String] as? String }.filter { $0.hasPrefix(prefix) }.sorted()
