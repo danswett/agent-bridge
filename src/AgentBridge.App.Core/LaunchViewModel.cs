@@ -106,6 +106,7 @@ public sealed partial class LaunchViewModel : Observable
         this.main = main;
         this.ui = ui;
         main.MachinesUpdated += MachinesUpdated;
+        main.RosterRead += () => ui.Post(() => Raise(nameof(FleetNameError)));
         main.OfflineMachines.CollectionChanged += (_, _) => MachinesUpdated();
         MachinesUpdated();
         WatchSummary();
@@ -229,8 +230,9 @@ public sealed partial class LaunchViewModel : Observable
     public IReadOnlyList<Choice> PermissionChoices { get; } = [new(LaunchProtocol.Ask, "Ask permission"), new(LaunchProtocol.AllowAll, "Allow all")];
 
     Choice? resume, agent, workspace, profile, model, effort, context, permissions;
-    // Copilot review (#8484): the session a refused resume named, and whether the list reloaded after it has lost it. Resume is then
-    // left unpicked, not quietly New session with the first message still there, until the person picks again.
+    // Copilot review (#8484): the session a resume asked for, from the press (Reload choices may drop it before the refusal comes) or
+    // as a refusal named it, and whether a list has lost it since. Resume is then left unpicked, not quietly New session with the
+    // first message still there, until the person picks again. A resume that started has left the list for that reason, so it ends there.
     string? refusedResume;
     bool resumeGone;
     public Choice? Resume
@@ -247,7 +249,7 @@ public sealed partial class LaunchViewModel : Observable
     {
         get => workspace;
         // The Headless tick hides for a new worktree, and May start agents follows it.
-        set { Pick(ref workspace, value); RaiseShowHeadless(); }
+        set { Pick(ref workspace, value); RaiseShowHeadless(); if (!filling) { SuggestFleetName(); } }
     }
     public Choice? Profile { get => profile; set => Pick(ref profile, value); }
     public Choice? Model { get => model; set => Pick(ref model, value); }
@@ -256,7 +258,7 @@ public sealed partial class LaunchViewModel : Observable
     public Choice? Permissions { get => permissions; set { Pick(ref permissions, value); RaiseShowHeadless(); } }
 
     // Whether a quit would lose a launch being written (#7004), on this page or left for another.
-    public bool HasDraft => prompt.Length > 0 || coordinatorRole.Length > 0 || fleetName.Length > 0;
+    public bool HasDraft => prompt.Length > 0 || coordinatorRole.Length > 0 || fleetNameEdited && fleetName.Length > 0;
 
     public string Prompt
     {
@@ -273,8 +275,13 @@ public sealed partial class LaunchViewModel : Observable
     public string CoordinatorRole { get => coordinatorRole; set => Set(ref coordinatorRole, value ?? ""); }
     public bool ShowCoordinatorRole => Resumed is null && Brought is null;
     // The Fleet name box: the name agents find the new session by (fleet tools, messaging). A headless session gets no other: its title is
-    // its first prompt until it has one. A new session only; blank sends nothing. The host checks the rule and duplicates again.
-    public string FleetName { get => fleetName; set => Set(ref fleetName, value ?? ""); }
+    // its first prompt until it has one. A new session only; blank sends nothing. The host checks the rule and duplicates again. It starts with a
+    // suggestion (LaunchViewModel.FleetName); what the person types stays.
+    public string FleetName
+    {
+        get => fleetName;
+        set { if (Set(ref fleetName, value ?? "")) { fleetNameEdited |= !suggesting; Raise(nameof(FleetNameError)); } }
+    }
     public bool ShowFleetName => Resumed is null && Brought is null;
     // The "May start agents" tick (#2777): the launched session gets the agent launch scope. Shown only while the host says its agent launch switch is
     // on, for a new session. Ticked by default on every new launch (owner ruling, Dec 14: a coordinator launched without it had only read tools); the
@@ -290,7 +297,7 @@ public sealed partial class LaunchViewModel : Observable
     // sends nothing). Ticked by default (owner decision, Dec 15) and ticked again after a launch starts; a failed send leaves it unticked, so
     // the next launch goes as a console session unless the person ticks it again.
     public bool Headless { get => headless; set { if (Set(ref headless, value)) { RaiseHeadless(); } } }
-    void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); Raise(nameof(ShowEffort)); Raise(nameof(ShowContext)); }
+    void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); }
     void RaiseShowHeadless() { Raise(nameof(ShowHeadless)); Raise(nameof(ShowHeadlessNeedsAllowAll)); RaiseHeadless(); }
     // #8558: a headless session cannot answer permission prompts, so the host refuses a headless Ask launch; the tick shows only with the
     // permissions the machine names (launch.options headlessPermissions), as the PWA reads them. A host that names none holds it to nothing.
@@ -325,12 +332,10 @@ public sealed partial class LaunchViewModel : Observable
     public bool ShowWorkspace { get; private set; }
     public bool ShowProfile { get; private set; }
     public bool ShowModel { get; private set; }
-    // Hidden, and not sent, while Headless is ticked: its runtime applies only the model (as fleet launch --headless refuses them), so the
-    // form shows what the session gets; unticking Headless shows them again with what was picked.
-    public bool ShowEffort => effortOffered && !HeadlessTicked;
-    public bool ShowContext => contextOffered && !HeadlessTicked;
+    // Shown, and sent, whether or not Headless is ticked: a headless start applies its effort and context as a console one does (#8288, #8424).
+    public bool ShowEffort => effortOffered;
+    public bool ShowContext => contextOffered;
     bool effortOffered, contextOffered;
-    bool HeadlessTicked => ShowHeadless && headless;
     // Kept for a machine shown only for its questions too: nothing else lists them again there, so
     // one answered at the machine, or a listing that failed, would stay until the page was left.
     public bool ShowReload => options is not null || error is not null;
@@ -745,10 +750,11 @@ public sealed partial class LaunchViewModel : Observable
             }
         }
         finally { filling = false; }
+        SuggestFleetName();
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
             nameof(AgentNote), nameof(WorkspaceNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote), nameof(PermissionsNote),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ResumeIncompleteText), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ResumeIncompleteText), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(FleetNameError), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);
@@ -785,7 +791,7 @@ public sealed partial class LaunchViewModel : Observable
             Context = ShowContext ? context?.Value : null,
             Prompt = string.IsNullOrWhiteSpace(prompt) ? null : prompt,
             CoordinatorRole = ShowCoordinatorRole && !string.IsNullOrWhiteSpace(coordinatorRole) ? coordinatorRole.Trim() : null,
-            FleetName = ShowFleetName && !string.IsNullOrWhiteSpace(fleetName) ? fleetName.Trim() : null,
+            FleetName = ShowFleetName && !string.IsNullOrWhiteSpace(fleetName) ? fleetName : null,
             AgentScope = ShowMayStartAgents && mayStartAgents ? AgentProtocol.ScopeReadReplyLaunch : null,
             Headless = ShowHeadless && headless ? true : null,
         };
@@ -807,8 +813,7 @@ public sealed partial class LaunchViewModel : Observable
             ?? (launch.Transfer is not null && !TakesTransfers(m) ? "this machine does not take sessions from other machines now" : null)
             ?? (launch.Headless == true && o.Workspaces.FirstOrDefault(w => w.Label == launch.Workspace)?.Isolate == true
                 ? "a headless session runs in an approved folder itself, not a new worktree; pick another workspace or untick Headless" : null)
-            ?? (launch.FleetName is { } named && !ValidFleetName(named)
-                ? "a fleet name is 1 to 64 letters, digits, spaces or _.+()- characters" : null);
+            ?? (launch.FleetName is { } named ? FleetNameProblem(named) : null);
         if (problem is not null)
         {
             SetProblem($"Not launched: {Sentence(problem)}");
@@ -839,6 +844,7 @@ public sealed partial class LaunchViewModel : Observable
         }
         SetProblem("");
         lost = null;
+        refusedResume = launch.Resume;
         lastMachine = m;
         lastVia = via;
         lastSource = from;
@@ -855,7 +861,7 @@ public sealed partial class LaunchViewModel : Observable
     void WentWith(string? sentPrompt, string? sentFleetName)
     {
         if ((string.IsNullOrWhiteSpace(prompt) ? null : prompt) == sentPrompt) { Prompt = ""; CoordinatorRole = ""; }
-        if (sentFleetName is { } held && fleetName.Trim() == held) { FleetName = ""; }
+        FleetNameWent(sentFleetName);
     }
 
     // The host's rule (FleetNames.IsValidName).
@@ -907,7 +913,7 @@ public sealed partial class LaunchViewModel : Observable
 
     void Open(Machine m, Delivery e)
     {
-        if (Result(e)?.Session is { } id) { main.Open(m.Key, id, untilItArrives: true); }
+        if (Result(e)?.Session is { } id) { main.Open(m.Key, id, untilItArrives: true, focus: true); }
     }
 
     // via: the Deliveries it came from, when not m's own (this machine's loopback).
@@ -930,6 +936,7 @@ public sealed partial class LaunchViewModel : Observable
         // A refusal unticks it as a failed send does (a full headless store refuses until the host's options say so): the next press is typed.
         if (outcome == "refused") { Headless = false; }
         if (outcome == "refused" && m == machine && d.Payload is LaunchRequest { Resume: { } refused }) { refusedResume = refused; }
+        if (outcome is "started" or "unconfirmed" && m == machine && d.Payload is LaunchRequest { Resume: { } resumed } && resumed == refusedResume) { refusedResume = null; resumeGone = false; }
         if (outcome == "started")
         {
             // Only the prompt that went: one typed since for the next launch stays.

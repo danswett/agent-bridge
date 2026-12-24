@@ -913,6 +913,9 @@ Check "Only a run that uploads the release tells CI's attest job so, never a re-
     Assert (($said -replace "`r", '') -ceq "published=true`nmanifest-tag=v0.1.600") "a run that published said: '$said'"
     $said = Get-Said { New-PpRelease 'v0.1.600'; Invoke-Publish '0.1.600' }
     Assert ($said -eq 'manifest-tag=v0.1.600') "a re-run must repair the manifest without attesting rebuilt packages: '$said'"
+    # #8797: published without Arm64 (-Omit), a re-run that has Arm64 must not point the manifest at a release without its installer.
+    $said = Get-Said { New-PpRelease 'v0.1.600' -feeds @('releases.win.json'); Invoke-Publish '0.1.600' }
+    Assert ($said -eq '') "a re-run of a version published without Arm64 must not request a manifest: '$said'"
     $said = Get-Said { New-PpRelease 'v0.1.600'; Invoke-Publish '0.1.600' -DryRun }
     Assert ($said -eq '') "a dry run of a published version must not request a manifest upload: '$said'"
     $said = Get-Said { New-PpRelease 'v0.1.601'; Invoke-Publish '0.1.600' }

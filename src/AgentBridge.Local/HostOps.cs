@@ -178,7 +178,9 @@ public enum RelayState { Off, SignedOut, Connecting, Connected, Refused }
 [UnknownAs(Idle)]
 public enum SignInState { Idle, Pending, Failed }
 
-public sealed record HostAccount(string Login, string AccountId);
+// ExpiresAt: when the relay's sign-in ends (its token's own expiry, RelayToken), so the app can say to sign in again before a
+// reconnect is refused; null when the token does not say.
+public sealed record HostAccount(string Login, string AccountId, DateTimeOffset? ExpiresAt = null);
 
 // Off: this host never goes to the relay (--local-only). SignedOut: nobody has signed in on
 // this profile. Refused: the relay turned the account down; sign in again.
@@ -283,6 +285,8 @@ public sealed record HostStatus
     public string? SenderCustody { get; init; }
     // An inbox store the host cannot open or read for input ownership (#7788); absent when every store reads, and on older hosts.
     public string? InboxStore { get; init; }
+    // What is wrong with config.json's agents section, naming each key (#6840); absent when it reads clean, and on older hosts.
+    public string? AgentsConfig { get; init; }
     // The Dev Box keep-awake, absent when this machine is not a Dev Box.
     public DevBoxStatus? DevBox { get; init; }
     // Read-only setup evidence; absent on older hosts and until the first scan completes.

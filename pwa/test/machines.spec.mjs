@@ -256,6 +256,12 @@ test.describe('Fleet running sessions', () => {
     }, LAPTOP);
     await expect(rows.locator('.tile-running-title').filter({ hasText: 'Renamed' })).toBeVisible();
     await expect(laptop.locator('.tile-running-list > li:visible')).toHaveCount(7);
+    await expect(rows.nth(5)).toBeFocused();
+    await page.evaluate((id) => {
+      window.agentBridgeDemo.machines[id].remove(document.activeElement.dataset.sessionId);
+    }, LAPTOP);
+    await expect(laptop.locator('.tile-running-list > li:visible')).toHaveCount(6);
+    await expect(laptop).toBeFocused();
   });
 
   test('a Fleet card with no sessions renders no invented running list', async ({ page }) => {
@@ -513,6 +519,26 @@ test.describe('roster health band', () => {
     await expect(region).toHaveText(/^.+: Health Full$/);
     await region.evaluate((el) => { el.textContent = ''; });
     await band('full');
+    await expect(region).toHaveText('');
+  });
+
+  test('a sign-out clears the Health said and remembered for the account (#9823)', async ({ page }) => {
+    await openDemo(page);
+    await go(page, 'machines');
+    const band = (value) => page.evaluate(({ value, id }) => {
+      const { connection, page: p } = window.agentBridgeDemo;
+      const at = new Date().toISOString();
+      connection.registry = { snapshot: () => [{ id, live: true, record: { machine: id, health: { load: { value, state: 'fresh', measuredAt: at } } } }], nextExpiry: () => Infinity };
+      p.drawMachines();
+    }, { value, id: LAPTOP });
+    const region = page.locator('#machine-list ~ .machine-health-announce');
+    await band('healthy');
+    await band('full');
+    await expect(region).toHaveText(/: Health Full$/);
+    await page.evaluate(() => window.agentBridgeDemo.page.clear());
+    await expect(region).toHaveText('');
+    // The next account's first draw is a first draw: nothing is said against the last account's words.
+    await band('tight');
     await expect(region).toHaveText('');
   });
 });
