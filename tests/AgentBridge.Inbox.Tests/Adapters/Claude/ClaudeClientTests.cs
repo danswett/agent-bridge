@@ -9,7 +9,8 @@ using Xunit;
 // initialize answer and system/init: those members are as the capture's findings give them from the raw lines.
 public sealed class ClaudeClientTests
 {
-    internal static readonly TimeSpan Within = TimeSpan.FromSeconds(5);
+    // A bound for what must happen, never one a test waits out: generous enough for a loaded CI runner (#9655).
+    internal static readonly TimeSpan Within = TimeSpan.FromSeconds(30);
     internal const string Session = "00000000-0000-4000-8000-000000000001", A = "11111111-1111-4111-8111-111111111111", B = "22222222-2222-4222-8222-222222222222";
     internal sealed class FakeClaude : IAcpLines
     {
@@ -159,6 +160,25 @@ public sealed class ClaudeClientTests
         Assert.Equal<string>([$"init {Session} [interrupt_receipt_v1,msg_lifecycle_v1,lifecycle_idle_v1]", $"init {Session} []", $"lifecycle {A} queued {Session}", $"lifecycle {A} started {Session}", $"lifecycle {A} completed {Session}", $"lifecycle {A} cancelled {Session}",
             "request 33333333-3333-4333-8333-333333333333 can_use_tool Which colour?", $"result success False completed [{A},{B}] {Session}",
             $"result error_during_execution True aborted_tools [{B}] {Session}", $"result  False  [{B}] "], all);
+    }
+    // #8493: an assistant line's tool call, as the runtime writes it before running the tool (a long Bash then streams nothing until its result).
+    internal static string ToolUse(string tool, string session = Session) =>
+        """{"type":"assistant","message":{"model":"claude-haiku-5-5","id":"msg_02","type":"message","role":"assistant","content":[{"type":"text","text":"Running it."},{"type":"tool_use","id":"TOOL","name":"Bash","input":{"command":"sleep 3600"}}]},"parent_tool_use_id":null,"session_id":"SESSION"}"""
+            .Replace("TOOL", tool).Replace("SESSION", session);
+    // #8493: every JSON line is activity, with the session it names and the tool calls it starts and finishes; a line that is not JSON is not.
+    [Fact]
+    public async Task Every_json_line_is_activity_naming_its_session_and_the_tool_calls_it_starts_and_finishes()
+    {
+        var heard = Channel.CreateUnbounded<string>();
+        client.Activity += a => heard.Writer.TryWrite($"{a.SessionId}|{string.Join(",", a.Started)}|{string.Join(",", a.Finished)}");
+        fake.Say("not json");
+        fake.Say(ToolUse("toolu_03"));
+        fake.Say(ToolResult("toolu_03", "accept", "config", session: "other"));
+        fake.Say("""{"type":"control_cancel_request","request_id":"r1"}""");
+        fake.Say(PassedOver[3]);
+        var all = new List<string>();
+        while (all.Count < 4) { all.Add(await heard.Reader.ReadAsync().AsTask().WaitAsync(Within)); }
+        Assert.Equal<string>([$"{Session}|toolu_03|", "other||toolu_03", "||", $"{Session}||"], all);
     }
     // #7800: one stray line must not end a session. The lines after it are still read, and a pending request is still answered.
     [Theory]

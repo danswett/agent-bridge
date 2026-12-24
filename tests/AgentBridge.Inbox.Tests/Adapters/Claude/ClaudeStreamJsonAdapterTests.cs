@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using AgentBridge.Inbox.Adapters;
 using AgentBridge.Inbox.Adapters.Claude;
 using AgentBridge.Inbox.Contract;
 using Xunit;
@@ -260,5 +261,97 @@ public sealed class ClaudeStreamJsonAdapterTests
         claude.Result("success", [a.Uuid]);
         Assert.Equal<string>(["negotiated", "turn-start", "ingested", "question", "turn-end:success", "question-closed"], await Events(6));
         Assert.Equal((Outcome.Evidence, S.Processed, a.Uuid), await Query(a.Env));
+    }
+
+    // #8493: a turn whose result is lost would stay open for ever. One the runtime writes nothing for, past TurnSettle's bound, faults turn-silent;
+    // report-only. The checks run on a stepped clock, never wall time.
+    sealed class Clock
+    {
+        readonly List<(TimeSpan Delay, TaskCompletionSource Done)> waits = [];
+        public Task Wait(TimeSpan delay, CancellationToken ct)
+        {
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            ct.Register(() => done.TrySetCanceled(ct));
+            lock (waits) { waits.Add((delay, done)); }
+            return done.Task;
+        }
+        public int Open { get { lock (waits) { return waits.Count(w => !w.Done.Task.IsCompleted); } } }
+        public async Task<TaskCompletionSource> Pending(TimeSpan delay)
+        {
+            for (var until = DateTime.UtcNow + Within; DateTime.UtcNow < until; await Task.Delay(5))
+            {
+                lock (waits) { if (waits.FirstOrDefault(w => w.Delay == delay && !w.Done.Task.IsCompleted) is { Done: { } done }) { return done; } }
+            }
+            throw new TimeoutException($"no {delay} wait");
+        }
+    }
+    readonly Clock clock = new();
+    DateTimeOffset now = DateTimeOffset.UnixEpoch;
+    async Task<string> Silenced()
+    {
+        adapter = new(new ClaudeClient(claude), Session, wait: clock.Wait) { Clock = () => now };
+        await Ready();
+        var a = await Admitted("long");
+        claude.Lifecycle(a.Uuid, "started");
+        await clock.Pending(TurnSettle.SilentCheck);
+        return a.Uuid;
+    }
+    async Task Check(TimeSpan by) { now += by; (await clock.Pending(TurnSettle.SilentCheck)).SetResult(); await clock.Pending(TurnSettle.SilentCheck); }
+    async Task Quiet(TimeSpan span) { for (var left = span; left > TimeSpan.Zero; left -= TurnSettle.SilentCheck) { await Check(left < TurnSettle.SilentCheck ? left : TurnSettle.SilentCheck); } }
+    async Task<List<string>> Logged()
+    {
+        await claude.Handled();
+        var kinds = new List<string>();
+        using var stop = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        try { await foreach (var e in adapter.SubscribeAsync(0, stop.Token)) { kinds.Add(e.Kind); } } catch (OperationCanceledException) { }
+        return kinds;
+    }
+
+    [Fact]
+    public async Task A_turn_whose_result_is_lost_faults_turn_silent_once_stays_open_and_its_next_line_clears_it()
+    {
+        var a = await Silenced();
+        await Quiet(TurnSettle.SilentAfter - TimeSpan.FromSeconds(1));
+        Assert.DoesNotContain("fault:turn-silent", await Logged()); // nothing waits behind the turn: SilentAfter applies
+        await Check(TimeSpan.FromSeconds(1));
+        await Quiet(TurnSettle.SilentAfter); // said once, not at every check
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "fault:turn-silent"], await Logged());
+        Assert.Equal(a, await Turn()); // nothing ended
+        // A message sent meanwhile is written (the runtime queues it), and the runtime's line naming it queued is activity.
+        await Admitted("later");
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "fault:turn-silent", "turn-heard"], await Logged());
+        await Quiet(TurnSettle.SilentHeld - TimeSpan.FromSeconds(1));
+        Assert.Equal("turn-heard", (await Logged())[^1]);
+        await Check(TimeSpan.FromSeconds(1)); // a message waits behind the turn: SilentHeld applies
+        Assert.Equal("fault:turn-silent", (await Logged())[^1]);
+        claude.Result("success", [a]);
+        Assert.Equal(("turn-end:success", 0), ((await Logged())[^1], clock.Open)); // the turn's end stops its checks
+        Assert.True(await claude.Silent()); // the bound wrote nothing: no interrupt, no answer, no message
+    }
+
+    // A long tool streams nothing while it runs, and a turn waiting on a person is not silent; a clock jump adds at most SilentGap.
+    [Fact]
+    public async Task A_running_tool_or_an_open_question_is_not_silence_and_a_clock_jump_counts_at_most_one_gap()
+    {
+        await Silenced();
+        claude.Say(ToolUse("toolu_03"));
+        await claude.Handled();
+        await Quiet(TurnSettle.SilentAfter * 2);
+        claude.Say(CanUseWrite); // a permission for another call: its question waits on a person
+        claude.Say(ToolResult("toolu_03", "accept", "config"));
+        await claude.Handled();
+        await Quiet(TurnSettle.SilentAfter * 2);
+        Assert.DoesNotContain("fault:turn-silent", await Logged());
+        claude.Say("""{"type":"control_cancel_request","request_id":"66666666-6666-4666-8666-666666666666"}"""); // withdrawn: nothing waits now
+        await claude.Handled();
+        await Check(TimeSpan.FromHours(8));
+        await Check(-TimeSpan.FromHours(1));
+        await Quiet(TurnSettle.SilentAfter - TurnSettle.SilentGap - TimeSpan.FromSeconds(1));
+        Assert.DoesNotContain("fault:turn-silent", await Logged());
+        await Check(TimeSpan.FromSeconds(1));
+        Assert.Equal("fault:turn-silent", (await Logged())[^1]);
+        claude.Close(); // the runtime is lost: the checks stop with it
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "unknown").AsTask().WaitAsync(Within);
+        Assert.Equal(0, clock.Open);
     }
 }
