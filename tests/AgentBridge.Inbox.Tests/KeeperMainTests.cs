@@ -69,24 +69,36 @@ public sealed class KeeperMainTests
         Assert.Equal(noModel, KeeperArguments.Parse(noModel.ToArguments()));
         var resume = launch with { Resume = Guid.NewGuid().ToString("D") };
         Assert.Equal(resume, KeeperArguments.Parse(resume.ToArguments()));
+        var options = launch with { Effort = "high", Mode = "plan", Context = "long_context" };
+        Assert.Equal(options, KeeperArguments.Parse(options.ToArguments()));
+        // On a Copilot keeper --mode is its ACP mode, never Codex's Plan.
+        Assert.False(options.Plan);
+        Assert.Equal(options, KeeperArguments.Parse([.. options.ToArguments(), "--agent", "copilot"]));
     }
 
-    public static TheoryData<string[]> NotALaunch => new()
+    // Each row leads with its own short name: xunit cuts an array after 5 items, and rows sharing a display name can't be retried (#9820).
+    public static TheoryData<string, string[]> NotALaunch => new()
     {
-        new[] { "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask" },                                       // no request
-        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd },                               // no permissions
-        new[] { "--request", "not-a-guid", "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask" },
-        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", "relative", "--permissions", "ask" },
-        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "yolo" },
-        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--permissions", "allowAll" },
-        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--allow-all" },
-        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--model" },
-        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--resume", "sess_1" },
+        { "no-request", new[] { "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask" } },
+        { "no-permissions", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd } },
+        { "request-not-a-guid", new[] { "--request", "not-a-guid", "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask" } },
+        { "relative-cwd", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", "relative", "--permissions", "ask" } },
+        { "unknown-permissions", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "yolo" } },
+        { "permissions-twice", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--permissions", "allowAll" } },
+        { "allow-all-flag", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--allow-all" } },
+        { "model-without-value", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--model" } },
+        { "blank-effort", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--effort", " " } },
+        { "empty-mode", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--mode", "" } },
+        { "context-twice", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--context", "default", "--context", "default" } },
+        { "resume-not-a-guid", new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--resume", "sess_1" } },
     };
 
     [Theory, MemberData(nameof(NotALaunch))]
-    public void Anything_else_on_the_command_line_is_refused(string[] args) =>
+    public void Anything_else_on_the_command_line_is_refused(string why, string[] args)
+    {
+        _ = why;
         Assert.Equal("keeper:bad-arguments", Assert.Throws<ArgumentException>(() => KeeperArguments.Parse(args)).Message.Split(' ')[0]);
+    }
 
     // X4: a keeper for Codex. A Copilot keeper's command line is exactly what it was before there was a choice.
     [Fact]
@@ -103,46 +115,51 @@ public sealed class KeeperMainTests
         Assert.Equal(planning, KeeperArguments.Parse(planning.ToArguments()));
         Assert.Equal(["--mode", "plan"], planning.ToArguments().TakeLast(2));
         var effort = planning with { Effort = "xhigh" };
-        Assert.Equal(["--effort", "xhigh"], effort.ToArguments().TakeLast(2));
+        Assert.Equal(["--effort", "xhigh", "--agent", "codex", "--mode", "plan"], effort.ToArguments().TakeLast(6));
         Assert.Equal(effort, KeeperArguments.Parse(effort.ToArguments()));
         // Named, it is still Copilot: the host may write it either way.
         Assert.Equal(copilot, KeeperArguments.Parse([.. copilot.ToArguments(), "--agent", "copilot"]));
     }
 
+    [Fact] // #8308 review: Effort, Mode and Context come after Agent and Plan, so a positional caller still picks the same agent
+    public void A_positional_agent_and_plan_keep_their_meaning()
+    {
+        var codex = new KeeperArguments(Request, Nonce, Cwd, AcpPermissions.AllowAll, null, null, KeeperArguments.Codex);
+        Assert.Equal((KeeperArguments.Codex, (string?)null), (codex.Agent, codex.Effort));
+    }
+
     static string[] Codex(string permissions, params string[] more) =>
         ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", permissions, "--agent", "codex", .. more];
 
-    public static TheoryData<string, string[]> NotACodexLaunch => new()
+    public static TheoryData<string, string, string[]> NotACodexLaunch => new()
     {
         // Nothing answers Codex's approval requests yet, so a Codex keeper that would ask is refused by name, not left to hang.
-        { KeeperArguments.CodexNeedsAllowAll, Codex("ask") },
-        { KeeperArguments.CodexNeedsAllowAll, Codex("ask", "--mode", "plan") },
-        { KeeperArguments.CodexResumeUnsupported, Codex("allowAll", "--resume", "6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e12") },
-        { "keeper:bad-arguments", Codex("allowAll", "--mode", "default") },
-        { "keeper:bad-arguments", Codex("allowAll", "--mode", "plan", "--mode", "plan") },
-        { "keeper:bad-arguments", Codex("allowAll", "--agent", "codex") },
-        { "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--agent", "claude"] },
-        // #8457: an effort is only a name the launch tuning offers (LaunchProtocol.IsEffort), so nothing else ever reaches Codex.
-        { "keeper:bad-arguments", Codex("allowAll", "--effort", "") },
-        { "keeper:bad-arguments", Codex("allowAll", "--effort", "HIGH") },
-        { "keeper:bad-arguments", Codex("allowAll", "--effort", "high\nmodel=x") },
-        { "keeper:bad-arguments", Codex("allowAll", "--effort", "high\",\"model\":\"x") },
-        { "keeper:bad-arguments", Codex("allowAll", "--effort", "high model_reasoning_summary=none") },
-        { "keeper:bad-arguments", Codex("allowAll", "--effort", "x=y") },
-        { "keeper:bad-arguments", Codex("allowAll", "--effort", "-c") },
-        { "keeper:bad-arguments", Codex("allowAll", "--effort", "true") },
-        { "keeper:bad-arguments", Codex("allowAll", "--effort", new string('h', 33)) },
-        { "keeper:bad-arguments", Codex("allowAll", "--effort", "high", "--effort", "high") },
-        // Copilot's ACP runtime applies no effort, so a Copilot keeper is never given one.
-        { "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--effort", "high"] },
-        // Plan mode is Codex's alone.
-        { "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--mode", "plan"] },
-        { "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--agent", "copilot", "--mode", "plan"] },
+        { "ask", KeeperArguments.CodexNeedsAllowAll, Codex("ask") },
+        { "ask-in-plan-mode", KeeperArguments.CodexNeedsAllowAll, Codex("ask", "--mode", "plan") },
+        { "resume", KeeperArguments.CodexResumeUnsupported, Codex("allowAll", "--resume", "6d1f1a2e-0b55-4c55-9f0e-7d0c7a9b4e12") },
+        { "default-mode", "keeper:bad-arguments", Codex("allowAll", "--mode", "default") },
+        { "mode-twice", "keeper:bad-arguments", Codex("allowAll", "--mode", "plan", "--mode", "plan") },
+        { "agent-twice", "keeper:bad-arguments", Codex("allowAll", "--agent", "codex") },
+        { "unknown-agent", "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--agent", "claude"] },
+        // #8457: a Codex effort is only a name the launch tuning offers (LaunchProtocol.IsEffort), so nothing else ever reaches Codex.
+        { "effort-empty", "keeper:bad-arguments", Codex("allowAll", "--effort", "") },
+        { "effort-upper", "keeper:bad-arguments", Codex("allowAll", "--effort", "HIGH") },
+        { "effort-newline", "keeper:bad-arguments", Codex("allowAll", "--effort", "high\nmodel=x") },
+        { "effort-json", "keeper:bad-arguments", Codex("allowAll", "--effort", "high\",\"model\":\"x") },
+        { "effort-space", "keeper:bad-arguments", Codex("allowAll", "--effort", "high model_reasoning_summary=none") },
+        { "effort-assign", "keeper:bad-arguments", Codex("allowAll", "--effort", "x=y") },
+        { "effort-flag", "keeper:bad-arguments", Codex("allowAll", "--effort", "-c") },
+        { "effort-bool", "keeper:bad-arguments", Codex("allowAll", "--effort", "true") },
+        { "effort-long", "keeper:bad-arguments", Codex("allowAll", "--effort", new string('h', 33)) },
+        { "effort-twice", "keeper:bad-arguments", Codex("allowAll", "--effort", "high", "--effort", "high") },
     };
 
     [Theory, MemberData(nameof(NotACodexLaunch))]
-    public void A_Codex_launch_that_cannot_be_served_is_refused_by_name(string why, string[] args) =>
-        Assert.Equal(why, Assert.Throws<ArgumentException>(() => KeeperArguments.Parse(args)).Message.Split(' ')[0]);
+    public void A_Codex_launch_that_cannot_be_served_is_refused_by_name(string why, string refusal, string[] args)
+    {
+        _ = why;
+        Assert.Equal(refusal, Assert.Throws<ArgumentException>(() => KeeperArguments.Parse(args)).Message.Split(' ')[0]);
+    }
 
     [Fact]
     public async Task A_Codex_keeper_starts_codex_app_server_with_nothing_of_Copilots_on_it()
