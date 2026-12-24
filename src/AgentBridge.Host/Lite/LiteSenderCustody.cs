@@ -25,6 +25,9 @@ public sealed class LiteCustodyException(string code) : Exception("refused: " + 
 public sealed record LiteCustodyItem(Guid Request, string Peer, string Account, string Session, string Sender, string Text,
     string Priority, string? Reason, string? Topic, DateTimeOffset At, string? Credential = null, string? Kind = null, Guid? ReplyTo = null);
 
+// #9847 `outbox status`: the on-disk outbox and archive, as another process sees them.
+public sealed record LiteOutboxSurvey(int Held, long Bytes, int Unreadable, int Archived, int Abandoned, TimeSpan? Oldest, int MaxItems, long MaxBytes);
+
 public interface ILiteSenderCustody
 {
     // Throws LiteCustodyException when the item cannot be held; holding the same operation again is a no-op that returns false.
@@ -242,9 +245,11 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
             try
             {
                 archive ??= PrivateFolder.Ensure(Path.GetFullPath(Path.Combine(profileFolder, "lite-outbox-archive")), "the sender custody archive", "aged items stay held");
-                if (idle) { File.Delete(IdleOf(id)); }
                 var to = Path.Combine(archive, Path.GetFileName(path));
-                File.Move(path, File.Exists(to) ? Path.ChangeExtension(to, now.Ticks + ".bin") : to); // a reused id archived again
+                if (File.Exists(to)) { to = Path.ChangeExtension(to, now.Ticks + ".bin"); } // a reused id archived again
+                // The idle marker moves first (a crash between leaves an item held, never resent) and stays beside it: abandoned on disk.
+                if (idle) { File.Move(IdleOf(id), Path.ChangeExtension(to, ".idle")); }
+                File.Move(path, to);
             }
             catch (Exception e) when (Unavailable(e)) { Log?.Invoke($"Sender outbox: cannot archive {id:D}: {e.Message}"); return moved; }
             moved++; archived++;
@@ -279,12 +284,26 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
         lock (gate) { counted = (key, bad); }
         return Line(key, bad);
 
-        static bool Readable(string path) { try { Read(path); return true; } catch (Exception e) when (Unavailable(e)) { return false; } }
         string? Line((int Count, long Bytes, int) k, int bad) => k.Count == 0 ? null
             : $"Sender outbox: {k.Count} held ({(k.Bytes / 1048576.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} MB), {bad} unreadable"
                 + (k.Count >= maxItems || k.Bytes >= maxBytes ? "; full, cross-machine sends are refused" : High((k.Count, k.Bytes)) ? $"; nearly full ({k.Count}/{maxItems})" : "")
                 + (archived > 0 ? $"; {archived} archived ({abandoned} abandoned)" : "");
     }
+
+    // #9847 `outbox status`: read-only, from another process. Never creates a folder or touches a file; missing folders read as empty.
+    public static LiteOutboxSurvey Survey(string profileFolder, DateTimeOffset now)
+    {
+        var held = Files(Path.Combine(profileFolder, "lite-outbox"), "*.bin");
+        var archive = Path.Combine(profileFolder, "lite-outbox-archive");
+        var oldest = held.Length == 0 ? (TimeSpan?)null : now.UtcDateTime - held.Min(f => f.LastWriteTimeUtc);
+        return new(held.Length, held.Sum(f => f.Length), held.Count(f => !Readable(f.FullName)), Files(archive, "*.bin").Length,
+            Files(archive, "*.idle").Length, oldest, MaxItems, MaxBytes);
+
+        static FileInfo[] Files(string dir, string pattern)
+        { try { return Directory.Exists(dir) ? new DirectoryInfo(dir).GetFiles(pattern) : []; } catch (Exception e) when (Unavailable(e)) { return []; } }
+    }
+
+    static bool Readable(string path) { try { Read(path); return true; } catch (Exception e) when (Unavailable(e)) { return false; } }
 
     // Every retained file counts, including unreadable or oversized debt. Recheck disk rather than caching readable items.
     public (int Count, long Bytes) ReadUsage()

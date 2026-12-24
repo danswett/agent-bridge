@@ -126,7 +126,7 @@ public static class SendCommands
             // #8536: the receiver typed or held it because the target has no proven inbox reader; the exit code is unchanged.
             if (reply.Doorbell == LiteDoorbell.Unproven) { error.WriteLine("send: doorbell off: the target session has no proven inbox reader (it never read its inbox, or its reader disconnected), so this went typed (or is held for a probe)"); }
             // #9847: a full sender outbox refuses cross-machine sends; say what clears it. The exit code is unchanged.
-            if (reply.Code == LiteSenderOutbox.Full) { error.WriteLine("send: this host's sender outbox is full (see 'agent-bridge-host status'); kept items are archived after a day and idle ones after a week, then sends go again"); }
+            if (reply.Code == LiteSenderOutbox.Full) { error.WriteLine("send: this host's sender outbox is full (see 'agent-bridge-host outbox status'); kept items are archived after a day and idle ones after a week, then sends go again"); }
             return exit;
         }
     }

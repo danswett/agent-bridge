@@ -120,6 +120,7 @@ if (command == "stop")
 }
 if (command == "send" && arguments.ElementAtOrDefault(1) == "status") { return await SendStatusCommands.RunAsync(arguments, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "send") { return await SendCommands.RunAsync(arguments, Identity.DefaultRoot, Console.Out, Console.Error); }
+if (command == "outbox") { return OutboxCommands.Run(arguments, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "bundles")
 {
     if (arguments.ElementAtOrDefault(1) == "pin" && Refused("pin a managed bundle", stateOnly: true)) { return 4; }
@@ -490,6 +491,7 @@ switch (command)
         Console.Error.WriteLine("usage: agent-bridge-host sessions [--compact] | get <id> | watch [--json] | usage | history <id> [--before <cursor>] [--limit <n>] | reply <id> <request-uuid> \"<text>\" | sign-in --relay <url> | serve [--relay <url>] [--name <name>] [--local-only] | whoami");
         Console.Error.WriteLine(SendCommands.Usage);
         Console.Error.WriteLine("       " + SendStatusCommands.Usage);
+        Console.Error.WriteLine("       " + OutboxCommands.Usage);
         Console.Error.WriteLine("       agent-bridge-host approve <session> <question> <request-uuid> <approve|deny> [--profile <name>]");
         Console.Error.WriteLine("       agent-bridge-host rename <session-id> \"<fleet name>\" [--profile <name>] (empty name clears)");
         Console.Error.WriteLine("       agent-bridge-host host-sign init [--profile <name>]");

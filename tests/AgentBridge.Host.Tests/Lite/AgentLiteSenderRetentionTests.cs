@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Lite;
 using AgentBridge.Transport.Tests;
@@ -192,8 +193,31 @@ public partial class AgentLiteSenderTests
             Assert.Equal(2, log.Count(l => l.Contains("archived")));
             Assert.Contains(log, l => l.Contains(idle.Request.ToString("D")) && l.Contains("unsettled"));
             Assert.Contains("2 archived (1 abandoned)", outbox.StatusLine());
+
+            var (output, error) = (new StringWriter(), new StringWriter());
+            Assert.Equal(0, OutboxCommands.Run(["outbox", "status", "--json", "--profile", Path.GetFileName(profile)], Path.GetTempPath(), output, error));
+            using var status = JsonDocument.Parse(output.ToString());
+            Assert.Equal(2, status.RootElement.GetProperty("held").GetInt32());
+            Assert.Equal(2, status.RootElement.GetProperty("archived").GetInt32());
+            Assert.Equal(1, status.RootElement.GetProperty("abandoned").GetInt32());
+            Assert.False(status.RootElement.GetProperty("full").GetBoolean());
         }
         finally { if (Directory.Exists(profile)) { Directory.Delete(profile, true); } }
+    }
+
+    [Fact]
+    public void Outbox_status_reads_without_creating_a_folder_and_refuses_bad_arguments()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "ab-outbox-" + Guid.NewGuid().ToString("N"));
+        var (output, error) = (new StringWriter(), new StringWriter());
+
+        Assert.Equal(0, OutboxCommands.Run(["outbox", "status", "--profile", "absent"], root, output, error));
+        Assert.Contains("Held: 0/", output.ToString());
+        Assert.Contains("Oldest held: none", output.ToString());
+        Assert.False(Directory.Exists(root));
+        Assert.Equal(2, OutboxCommands.Run(["outbox", "status", "--bogus"], root, output, error));
+        Assert.Equal(2, OutboxCommands.Run(["outbox", "status", "--profile", "../x"], root, output, error));
+        Assert.Contains("usage: " + OutboxCommands.Usage, error.ToString());
     }
 
     [WindowsFact("sender custody uses DPAPI")]
