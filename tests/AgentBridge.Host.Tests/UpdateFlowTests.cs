@@ -135,7 +135,54 @@ public sealed class UpdateFlowTests : IAsyncLifetime
 
         await ReportAsync(Reported);
         var now = Read<UpdateState>(Result(await ch.RequestAsync(UpdateProtocol.Get, new { })));
-        Assert.Equal(Reported, now);
+        Assert.Equal(Reported, now with { Status = null });
+    }
+
+    // #8408: the host words the status once, so every device shows the same line, and logs it on change.
+    [Fact]
+    public async Task Every_state_carries_the_hosts_status_line_and_each_change_is_logged_once()
+    {
+        var ch = await OpenAsync();
+        var before = Read<UpdateState>(Result(await ch.RequestAsync(UpdateProtocol.Get, new { })));
+        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.Current, "Up to date (0.4.0)."), before.Status);
+
+        await ReportAsync(Reported);
+        await ReportAsync(Reported);
+        var now = Read<UpdateState>(Result(await ch.RequestAsync(UpdateProtocol.Get, new { })));
+        Assert.Equal("Running 0.4.0; 0.5.0 is available.", now.Status!.Text);
+
+        lock (log)
+        {
+            Assert.Equal(
+                ["[update-status] Up to date (0.4.0).", "[update-status] Running 0.4.0; 0.5.0 is available."],
+                log.Where(l => l.StartsWith("[update-status]", StringComparison.Ordinal)));
+        }
+    }
+
+    // The same line coming back after a gap with no line is a change and is logged again (Copilot on #8730).
+    [Fact]
+    public void A_status_line_that_comes_back_after_none_is_logged_again()
+    {
+        var said = new UpdateService.StatusSaid();
+        var logged = new List<string>();
+        said.Say(1, "a", logged.Add);
+        said.Say(2, "a", logged.Add);
+        said.Say(3, null, logged.Add);
+        said.Say(4, "a", logged.Add);
+        Assert.Equal(["[update-status] a", "[update-status] a"], logged);
+    }
+
+    // A read worded from an older state than one already logged is not logged (Copilot on #8730): no A → B → A for one change.
+    [Fact]
+    public void A_stale_read_never_steps_the_status_log_back()
+    {
+        var said = new UpdateService.StatusSaid();
+        var logged = new List<string>();
+        said.Say(1, "A", logged.Add);
+        said.Say(2, "B", logged.Add);
+        said.Say(1, "A", logged.Add);
+        said.Say(2, "B", logged.Add);
+        Assert.Equal(["[update-status] A", "[update-status] B"], logged);
     }
 
     [Fact]
@@ -279,7 +326,7 @@ public sealed class UpdateFlowTests : IAsyncLifetime
         Assert.Equal(accepted, control.Status().UpdateAsks!.Select(a => a.Request));
         var cached = Read<UpdateCommandResult>(Result(await AskAsync(phone, UpdateProtocol.Check)));
         Assert.Equal(UpdateAck.Accepted, cached.Outcome);
-        Assert.Equal(Reported, cached.State);
+        Assert.Equal(Reported, cached.State! with { Status = null });
         Assert.Equal(accepted, control.Status().UpdateAsks!.Select(a => a.Request));
     }
 
@@ -307,7 +354,7 @@ public sealed class UpdateFlowTests : IAsyncLifetime
         {
             var cached = Read<UpdateCommandResult>(Result(await AskAsync(ch, UpdateProtocol.Check)));
             Assert.Equal(UpdateAck.Accepted, cached.Outcome);
-            Assert.Equal(lastCheck, cached.State);
+            Assert.Equal(lastCheck, cached.State! with { Status = null });
             Assert.Null(cached.Reason);
             Assert.Empty(updates.Asks);
         }
@@ -405,7 +452,7 @@ public sealed class UpdateFlowTests : IAsyncLifetime
 
         // Another machine is where agents act: its host may read, never press.
         var fromMachine = await OpenAsync("Other host", "host");
-        Assert.Equal(Reported, Read<UpdateState>(Result(await fromMachine.RequestAsync(UpdateProtocol.Get, new { }))));
+        Assert.Equal(Reported, Read<UpdateState>(Result(await fromMachine.RequestAsync(UpdateProtocol.Get, new { }))) with { Status = null });
         var refused = Read<UpdateCommandResult>(Result(await AskAsync(fromMachine, UpdateProtocol.Install)));
 
         Assert.Equal(UpdateAck.Refused, refused.Outcome);

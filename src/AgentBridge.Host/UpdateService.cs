@@ -77,6 +77,8 @@ public sealed class UpdateService
     UpdateNowRecord? record;
     int departing;
     string? busySent;
+    // The status line last logged (#8408), so the log has one line per change.
+    readonly StatusSaid statusSaid = new();
     bool busyPushPending;
     DateTimeOffset busyPushedAt;
 
@@ -199,8 +201,9 @@ public sealed class UpdateService
     public UpdateState State()
     {
         UpdateState state;
-        lock (gate) { state = StateLocked(); }
-        return Decorate(state);
+        long at;
+        lock (gate) { (state, at) = (StateLocked(), version); }
+        return Decorate(state, at);
     }
 
     UpdateState StateLocked()
@@ -213,12 +216,53 @@ public sealed class UpdateService
     // Outside the gate: what this host adds to the app's state for Update now, from its own view.
     // canUpdateNow with busy, or, with an update ready, why not. Read-only here is the answer hello
     // offers from (perhaps a moment old); a press reads it afresh.
-    UpdateState Decorate(UpdateState s)
+    // at is the version the state was read at, so a stale read never logs over a newer one.
+    UpdateState Decorate(UpdateState s, long at) => Stamp(DecorateNow(s), at);
+
+    UpdateState DecorateNow(UpdateState s)
     {
         if (now is not { } parts) { return s; }
         var (why, at) = WhyNot(s, parts, OfferedReadOnly ?? ReadOnly);
         if (why is null) { return s with { CanUpdateNow = true, Busy = Busy(parts).Shown() }; }
         return s.Available is null ? s : s with { UpdateNowWhy = why, UpdateNowAt = at };
+    }
+
+    // #8408: the one status line every device shows, worded here; logged whenever its text changes.
+    UpdateState Stamp(UpdateState s, long at)
+    {
+        // The wording is optional: a failure to word it is logged and never fails a read, push or report.
+        UpdateStatusLine? status;
+        try { status = UpdateStatus.From(s with { Status = null }, time.GetUtcNow(), TimeZoneInfo.Local); }
+        catch (Exception e)
+        {
+            log($"[update-status] could not be worded ({e.GetType().Name})");
+            return s with { Status = null };
+        }
+        var text = status?.Text;
+        statusSaid.Say(at, text, log);
+        return s with { Status = status };
+    }
+
+    // The status line last logged and the state version it was worded from. Compare and log are one step, and a line
+    // worded from an older version than the last is dropped, so racing reads never log A, B, A for one change. The last
+    // line is forgotten while there is none, so the same text coming back after a gap is logged again: a real change.
+    internal sealed class StatusSaid
+    {
+        readonly Lock turn = new();
+        long at = long.MinValue;
+        string? text;
+
+        public void Say(long at, string? text, Action<string> log)
+        {
+            lock (turn)
+            {
+                if (at < this.at) { return; }
+                this.at = at;
+                if (text == this.text) { return; }
+                this.text = text;
+                if (text is not null) { log($"[update-status] {text}"); }
+            }
+        }
     }
 
     // Why Update now can't be pressed now, as UpdateNowWhy's code (each the same word as the press's
@@ -342,6 +386,7 @@ public sealed class UpdateService
             version++;
         }
         if (took) { AsksChanged?.Invoke(); }
+        SayStatus();
         Push();
         return new { ok = true };
     }
@@ -355,7 +400,15 @@ public sealed class UpdateService
             Volatile.Write(ref carries, false);
             version++;
         }
+        SayStatus();
         Push();
+    }
+
+    // Logs the status line on change even with no device listening; never fails what changed it.
+    void SayStatus()
+    {
+        try { _ = State(); }
+        catch (Exception e) { log($"[update-status] could not be worded ({e.GetType().Name})"); }
     }
 
     public Task<object?> HandleAsync(IProtocolChannel channel, string op, JsonElement data)
@@ -389,6 +442,7 @@ public sealed class UpdateService
         var by = $"{who.Kind} {peer[..8]}";
         bool added;
         UpdateState state;
+        long at = 0;
         string? tooMany = null;
         DateTimeOffset? retryAt = null;
         lock (gate)
@@ -422,6 +476,7 @@ public sealed class UpdateService
                 pressed[(peer, kind.ToString())].Enqueue(now);
             }
             state = StateLocked();
+            at = version;
         }
         if (tooMany is not null)
         {
@@ -432,7 +487,7 @@ public sealed class UpdateService
             log($"update {(kind == UpdateAskKind.Install ? "install" : "check")} asked for by {by}");
             AsksChanged?.Invoke();
         }
-        return new UpdateCommandResult(UpdateAck.Accepted) { State = Decorate(state) };
+        return new UpdateCommandResult(UpdateAck.Accepted) { State = Decorate(state, at) };
     }
 
     UpdateCommandResult Refused(string peer, string op, string why)
@@ -896,6 +951,7 @@ public sealed class UpdateService
     object Subscribe(IProtocolChannel channel)
     {
         Subscriber s;
+        long at;
         UpdateState state;
         lock (gate)
         {
@@ -905,10 +961,11 @@ public sealed class UpdateService
                 _ = channel.Closed.ContinueWith(_ => { lock (gate) { subscribers.Remove(channel); } }, TaskScheduler.Default);
             }
             state = StateLocked();
+            at = version;
             s.Sent = version;
             s.Open = false;
         }
-        return new ChannelReply(Decorate(state), ch =>
+        return new ChannelReply(Decorate(state, at), ch =>
         {
             lock (gate) { s.Open = true; }
             return PushAsync(ch, s);
@@ -938,7 +995,7 @@ public sealed class UpdateService
             // A machine that became read-only since the device subscribed serves it nothing more,
             // as it answers no update.get; what changed meanwhile is sent if it stops being.
             if (!channel.IsOpen || ReadOnly() is not null) { return; }
-            await channel.SendEventAsync(UpdateProtocol.Event, Decorate(state));
+            await channel.SendEventAsync(UpdateProtocol.Event, Decorate(state, at));
             lock (gate) { s.Sent = at; }
         }
         catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException) { }

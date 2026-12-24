@@ -491,6 +491,7 @@ public sealed class AutoUpdater
                 requestNow = installRequest is not null && installNow is not null;
                 nowCode = requestNow ? nowWaiting : null;
             }
+            request ??= localAttempt;
             var now = fileWait is not null ? UpdatePhase.Waiting : installing ? UpdatePhase.Installing : updater.Phase;
             // A release downloaded that will install because a device asked, at once,
             // or because this machine installs between turns. One downloaded and waiting for
@@ -2038,6 +2039,7 @@ public sealed class AutoUpdater
     {
         log("auto-update: manual Restart to update requested");
         if (Interlocked.Exchange(ref localRestart, 1) == 1) { return "an update is already being installed"; }
+        localAttempt = Guid.NewGuid().ToString();
         try
         {
             // Only the person's own decline here is the owner's cancellation (reason=cancelled).
@@ -2074,7 +2076,12 @@ public sealed class AutoUpdater
                 Finish(ref installRequest, consent.Request, UpdateOutcome.Refused, NotNow, code: ManageReason.Cancelled);
                 log($"auto-update: manual Restart to update refused reason={ManageReason.Cancelled}: {NotNow}");
             }
-            else if (why is not null) { LogManualRefusal(why); }
+            else if (why is not null)
+            {
+                LogManualRefusal(why);
+                // Nothing else records this one: the shared status names the profile, not "ready".
+                if (consent.OtherProfile) { Remember(UpdateOutcome.Refused, why, Pending, localAttempt, UpdateCode.OtherProfile); }
+            }
             return why;
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
@@ -2082,7 +2089,7 @@ public sealed class AutoUpdater
             log($"auto-update: manual Restart to update failed reason=exception: {e.Message}");
             throw;
         }
-        finally { Volatile.Write(ref localRestart, 0); }
+        finally { localAttempt = null; Volatile.Write(ref localRestart, 0); Changed(); }
     }
 
     internal void LogManualRefusal(string why) =>
@@ -2129,7 +2136,7 @@ public sealed class AutoUpdater
             }
             if (Pending is not { } to) { return "no update has been downloaded yet"; }
             if (Stale()) { return Again(to); }
-            if (await OthersAsync() is { } others) { return others; }
+            if (await OthersAsync() is { } others) { consent.OtherProfile = true; return others; }
             // Settings may have checked, or changed the feed, meanwhile: still the very release
             // read above, or nothing is stopped.
             if (Stale() || Pending != to) { return Again(to); }
@@ -2288,6 +2295,9 @@ public sealed class AutoUpdater
     public const string DeliveryHold = "a delivery or typing is still in progress on this machine";
     int claimed;
     int localRestart;
+    // Copilot on #8730: a Restart to update's own identity, published as State.Request until it has a result, so a
+    // press after a failure is newer than it, even while a failed check is remembered behind it; an automatic retry has none.
+    volatile string? localAttempt;
     CancellationTokenSource? deliveryWait;
     public bool WaitingForDelivery => deliveryWait is not null;
     public void CancelDeliveryWait() => deliveryWait?.Cancel();
@@ -2299,6 +2309,8 @@ public sealed class AutoUpdater
         public bool Accepted { get; set; }
         public bool Retrying { get; set; }
         public string? Request { get; set; }
+        // Refused before anything stopped because another profile runs from this installation.
+        public bool OtherProfile { get; set; }
     }
 
     // Cancelled from within (ObservedUpdater.InternalCancellation): no failure counted, the press

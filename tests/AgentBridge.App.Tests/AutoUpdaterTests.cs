@@ -3293,6 +3293,10 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Empty(host.Sent(HostOps.Stop));
         Assert.Equal("The update didn't install because bridge profile 'work' host (pid 4242) runs from this installation. " + AppUpdateViewModel.SlotInstallsHint, banner.Message);
         Assert.Equal("Try again", banner.ActionLabel);
+        // Copilot on #8730: the shared status no longer shows it ready; it names the blocking profile and the release.
+        var last = prefs.LastUpdate!;
+        Assert.Equal((UpdateOutcome.Refused, UpdateCode.OtherProfile, "0.2.0"), (last.Outcome, last.Code, last.To));
+        Assert.Contains("bridge profile 'work'", last.Reason, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -3303,7 +3307,6 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     [InlineData(@"installing 0.2.0 failed: C:\Users\dana\AppData\Local\AgentBridge\Update.exe is missing", "the installer reported an error")]
     [InlineData("the host's status could not be read: pipe agent-bridge-7 broken", "the host didn't answer")]
     [InlineData("the update downloaded changed while the host stopped (0.2.0 is no longer the one ready): 0.3.0 is ready now, so choose Restart to update again", "a newer update was downloaded meanwhile")]
-    [InlineData(@"Access to the path 'C:\x\y' is denied (0x80070005)", "of an unexpected error")]
     [InlineData("0.2.0 is no longer the update downloaded (0.3.0 is); nothing was installed", "a newer update was downloaded meanwhile")]
     public void A_failed_install_keeps_its_summary_and_shows_the_exact_refusal(string why, string kind)
     {
@@ -3312,6 +3315,25 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         var hint = why.Contains("runs from this installation", StringComparison.Ordinal) ? $". {AppUpdateViewModel.SlotInstallsHint}" : "";
         Assert.Equal($"The update didn't install because {kind}. Details: {why}{hint}", said);
     }
+
+    // #8408: a reason no rule knows is quoted once, never called "an unexpected error".
+    [Fact]
+    public void An_unknown_refusal_is_quoted_as_the_updaters_words()
+    {
+        const string Why = @"Access to the path 'C:\x\y' is denied (0x80070005)";
+        Assert.Equal($"The update didn't install because the updater said: {Why}.", AppUpdateViewModel.DidNotInstall(Why, again: true));
+    }
+
+    // Copilot on #8767: a multi-line unknown refusal quotes its first line once; Details adds only the rest.
+    [Fact]
+    public void A_multi_line_unknown_refusal_does_not_repeat_its_first_line()
+    {
+        Assert.Equal("The update didn't install because the updater said: Access denied. Details: at Foo()",
+            AppUpdateViewModel.DidNotInstall("Access denied.\nat Foo()", again: true));
+        Assert.Equal("The update didn't install because the updater said: Access denied.",
+            AppUpdateViewModel.DidNotInstall("Access denied.", again: true));
+    }
+
     // Copilot on #709 (r4487867309), folded into #719: a check answered from the machine's shared
     // copy of GitHub's list, overlapping one that fetched it afresh, was given the fresh fetch's
     // time, so the devices were told an old answer was new. Checks through the shared updater now
@@ -5319,10 +5341,40 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await auto.TickAsync();
         Assert.Equal(checks, updater.Checks);
         Assert.Single(host.Sent(HostOps.Stop));
+        // Copilot on #8730: the failure stays shown between presses; a new press is newer than it.
+        var zone = TimeZoneInfo.Utc;
+        Assert.Equal(UpdateStatusKind.CouldNotSwitch, UpdateStatus.From(auto.State, time.GetUtcNow(), zone)!.Kind);
 
         updater.ApplyFails = null;
+        UpdateStatusLine? during = null;
+        updater.OnApply = () => during = UpdateStatus.From(auto.State, time.GetUtcNow(), zone);
         Assert.Null(await auto.RestartToUpdateAsync());
         Assert.True(updater.Applied);
+        Assert.NotEqual(UpdateStatusKind.CouldNotSwitch, during!.Kind);
+    }
+
+    // Copilot on #8730: a tick's failed check, remembered while a press waits behind it, is newer
+    // than the press but not its result; the press still shows as under way.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_press_waiting_behind_a_failing_check_still_shows_as_under_way()
+    {
+        await StartAsync();
+        await auto.TickAsync();
+        updater.CheckFails = new HttpRequestException("rate limited", null, System.Net.HttpStatusCode.TooManyRequests);
+        updater.CheckGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        time.Advance(AutoUpdater.CheckEvery);
+        var tick = auto.TickAsync();
+        await Wait.UntilAsync(() => updater.Checks == 2, "the check under way");
+        UpdateStatusLine? during = null;
+        updater.OnApply = () => during = UpdateStatus.From(auto.State, time.GetUtcNow(), TimeZoneInfo.Utc);
+        var restart = auto.RestartToUpdateAsync();
+        updater.CheckGate.TrySetResult();
+        await tick;
+        Assert.Equal(UpdateOutcome.Failed, prefs.LastUpdate?.Outcome);
+        Assert.Null(await restart.WaitAsync(FakeHost.Patience));
+        Assert.True(updater.Applied);
+        Assert.NotEqual(UpdateStatusKind.CouldNotSwitch, during!.Kind);
     }
 
     // A host slow to go: its pipe still answers after it was asked to stop, until the test lets it
@@ -6100,10 +6152,17 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         updater.Ready = null;
         Assert.True(banner.CanRestart);
         Assert.Equal("Cancel restart", banner.ActionLabel);
+        string? told = "";
+        void Told() => told = auto.State.Request;
+        auto.StateChanged += Told;
         Assert.Equal(AutoUpdater.NotNow, await banner.RestartAsync(null));
         Assert.Equal(AutoUpdater.NotNow, await installing.WaitAsync(FakeHost.Patience));
+        auto.StateChanged -= Told;
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.False(updater.Applied);
+        // Copilot on #8730: devices are told the ended press is gone, not left showing it.
+        Assert.Null(auto.State.Request);
+        Assert.Null(told);
         updater.Ready = "0.2.0";
         await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the fake host");
         installing = auto.RestartToUpdateAsync(_ => Task.FromResult(true));

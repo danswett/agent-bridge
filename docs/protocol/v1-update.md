@@ -165,7 +165,7 @@ review, Low). A client sends it only to a machine whose state says `canUpdateNow
 | `phase` | `idle` `checking` `downloading` `waiting` `installing` | `waiting`: a release is downloaded and will install, because a device asked, at once (#6496); an accepted Update now (`requestNow`) does not wait for session activity within its consent window (#6513), though older hosts can return that hold. Any usage-check hold (`waitingCode` `usage-check`) ends `refused` with code `usage-check` after 11 minutes; past its 15 minutes the press is kept but no longer covers what was confirmed (#6507, [The confirmation](#the-confirmation)). One downloaded and waiting for the person at the machine is `idle`, with `available` set |
 | `progress` | int? | 0–100 while downloading |
 | `waiting` | string? | While waiting: for what (a session busy, another profile running). Also, in any phase, once a release has waited more than six hours (held by the machine, or downloaded and not restarted into): "Needs you: the update to X has waited since T because Y" (#800, a reminder; nothing installs because of it) |
-| `request` | string? | The press being carried out now, if one is |
+| `request` | string? | The press being carried out now, if one is; a Restart to update has its own until its result, never in `last` |
 | `automatic` | bool | Whether the app installs updates without being asked. From #516 on, `true` only on a machine set to "Install between turns" (#689), whose phase is then `waiting` while a release waits for idle-snapshot settling, a readable snapshot or the update window (#4468). Running turns and pending questions never hold it (#6500, #6530) |
 | `last` | `UpdateResult`? | How the last update asked for, or installed by itself, ended |
 | `canUpdateNow` | bool | **#1159, the host's.** Whether Update now can be pressed here: the app running, installed and new enough to carry it out (it says so in `host.update.report`'s `carriesUpdateNow`), `permissions.remoteManage` on, the machine not read-only, no agent sign-in under way, no other Update now downloading or leaving (no restart slot is needed since Dec 14: updates are taken as often as they are offered). Absent reads as false. Whatever the app puts here is dropped |
@@ -182,6 +182,7 @@ review, Low). A client sends it only to a machine whose state says `canUpdateNow
 | `mode` | `restartToUpdate` `installBetweenTurns` `asSoonAsReady`? | Read-only configured mode; unknown values read as `restartToUpdate`. Defining a value does not enable its installation behavior |
 | `checksHeldUntil` | time? | End of the updater's background-check hold, a UTC instant, never a local time-of-day string |
 | `policy` | `UpdatePolicy`? | `{state: ok \| stale \| unreadable, at?}`: availability of authoritative bad-release protection. `at` is the last authoritative check, not a relay hint. Unknown state reads as `unreadable`; absence never means `ok` |
+| `status` | `UpdateStatusLine`? | The host's: the one line every device shows for this state ([below](#updatestatusline-8408)). Absent from older hosts |
 
 An unknown `phase` reads as `idle`. Text fields are cut to 64 bytes (versions), 512 (reasons)
 and 4 KiB (notes).
@@ -237,6 +238,34 @@ does not establish skew. Release identity ignores surrounding whitespace, an opt
 `v` prefix and build metadata; identities are compared case-insensitively.
 This detects false success; it does not itself restart either process, apply a package
 or prove self-repair.
+
+### `UpdateStatusLine` (#8408)
+
+One sentence for an `UpdateState`, the same in the app, on the phone, in the fleet list and in the log:
+`{ "kind": "current" | "downloading" | "preparing" | "ready" | "updated" | "couldNotSwitch", "text": "…" }`.
+`UpdateStatus.From(state, now, zone)` in AgentBridge.Protocol is the only place it is worded. It is null for a
+copy no updater can update, and otherwise always names the release running:
+
+- `Up to date (0.1.5).` · `Running 0.1.5; 0.1.6 is available.`
+- `Downloading 0.1.6 (40%). Still on 0.1.5.` · `Preparing 0.1.6. Still on 0.1.5.`
+- `Ready: switching to 0.1.6 now. Still on 0.1.5.` (leaving, until its `backBy` passes or a later `last` answers it) ·
+  `… at 18:30.` (`updateNowAt`) · `… once <waiting>.`
+- `Updated to 0.1.6, host was away 2.1 s.` (`back.at − leaving.at`, when both are known)
+- `Could not switch to 0.1.6: <reason>. Still on 0.1.5, which works. <next>`. Next is "Try again after HH:MM"
+  (`updateNowAt`), "It tries again at the next update check" (automatic), or "Update again to retry". A newer release found since does not hide it,
+  and neither does a downloading, installing or waiting `phase`. Only a later press hides it: a `request` other than the
+  failed `last.request` (a Restart to update at the machine shows its own until it ends).
+- `The update could not switch: <reason>. Still on 0.1.5, which works. <next>` when a failed `last` names no
+  target or names the release still running (an install that did not take); it is never "Up to date".
+- `The update has not finished: the app is on 0.1.6 but the host is on 0.1.5. <next>` for `code: version-skew`.
+
+The reason names the thing that stopped the switch: the process holding a file, the bridge profile and pid, the
+installer's error, the host that didn't answer. A reason no rule knows is quoted as "the updater said: <its first
+line>". "Unexpected error" is never a reason. An unknown `kind` reads as `current`, and its text is shown as is.
+The host words it in `UpdateState.status` on every `update.get`, `update.subscribe` and `update.state`, in its
+own time zone, and logs `[update-status] <text>` once each time the text changes. An app's report never sets it.
+The Windows app's bar quotes an unknown reason the same way. The PWA, the fleet list and Home Assistant show it in
+slice 3 of #8408; a client facing an older host, which sends no `status`, keeps its own words.
 
 ### `UpdateCommandResult`
 
