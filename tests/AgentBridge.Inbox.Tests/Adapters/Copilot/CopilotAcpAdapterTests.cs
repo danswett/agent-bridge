@@ -1,4 +1,4 @@
-﻿using System.Runtime.CompilerServices;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -287,6 +287,36 @@ public sealed class CopilotAcpAdapterTests
         await Ready();
         Assert.Equal("sess_1", adapter.SessionId);
         Assert.Equal([$"allow_all={(allowAll ? "on" : "off")}: acp:config-not-offered"], logged);
+    }
+
+    // #9322: a mode the runtime does not offer is not run in another: the session is never named and the options after it are not sent.
+    [Fact]
+    public async Task A_new_session_whose_mode_is_not_offered_is_never_named()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work") { Options = new(Mode: "plan", Context: "long_context") };
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1",""" + Configs(Option("mode", Agent, Agent), Option("contextTier", "default", "default", "long_context"))[1..]);
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Null(adapter.SessionId);
+        Assert.Equal("mode=plan: acp:config-not-offered", adapter.ModeRefusal);
+        Assert.True(await agent.Silent());
+    }
+
+    // #9322: a mode the runtime refuses fails a loaded session the same way.
+    [Fact]
+    public async Task A_loaded_session_whose_mode_is_refused_is_never_named()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", resume: "sess_1") { Options = new(Mode: "plan") };
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+        agent.Reply(await agent.Next(), Configs(Option("mode", Agent, Agent, Plan)));
+        var id = (await Set("mode", Plan)).GetProperty("id").GetInt64();
+        agent.Say($$"""{"jsonrpc":"2.0","id":{{id}},"error":{"code":-32603,"message":"no"}""" + "}");
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Null(adapter.SessionId);
+        Assert.Equal("mode=plan: acp:config-refused: code -32603", adapter.ModeRefusal);
+        Assert.Null(adapter.ResumeFailure);
     }
 
     // #8308 review: a runtime turn and its permission request read while a set is in flight are neither dropped nor answered early: they are
@@ -1406,7 +1436,7 @@ public sealed class CopilotAcpAdapterTests
         var init = await agent.Next();
         var meta = init.GetProperty("params").GetProperty("clientCapabilities").GetProperty("_meta").GetProperty("github.com/copilot");
         Assert.Equal<string>(["assistant.turn_start", "assistant.idle", "session.idle", "subagent.started", "subagent.completed", "subagent.failed",
-            "session.schedule_created", "user.message"], meta.GetProperty("events").EnumerateArray().Select(e => e.GetString()!));
+            "session.schedule_created", "user.message", "assistant.usage"], meta.GetProperty("events").EnumerateArray().Select(e => e.GetString()!));
         Assert.Equal(JsonValueKind.False, meta.GetProperty("interactive").ValueKind);
         agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}""");
         agent.Reply(await agent.Next(), """{"sessionId":"sess_1"}""");
@@ -1947,6 +1977,75 @@ public sealed class CopilotAcpAdapterTests
         agent.Reply(prompt, """{"stopReason":"end_turn"}""");
         await Prompted("/compact");
         Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+    }
+
+    // #8288 row 10 (N10a, #9758): the session's usage{used,size,lastCall}. used and size come from ACP usage_update (the context window),
+    // lastCall from the latest assistant.usage. Notifications are read in order, so a commands update after them says they were read.
+    void UsageUpdate(string fields, string session = "sess_1") => agent.Say(
+        $$$$"""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"{{{{session}}}}","update":{"sessionUpdate":"usage_update",{{{{fields}}}}}}}""");
+    int synced;
+    async Task Synced() { Commands($$"""{"name":"s{{++synced}}"}"""); await Published(synced); }
+
+    [Fact]
+    public async Task Usage_is_unknown_until_the_runtime_reports_it_and_each_update_replaces_the_last()
+    {
+        await Ready();
+        await Synced();
+        Assert.Null(adapter.Usage); // never reported: unknown, not 0
+        UsageUpdate("\"used\":1200,\"size\":200000");
+        await Synced();
+        Assert.Equal(new AcpUsage(1200, 200000, null), adapter.Usage);
+        UsageUpdate("\"used\":0,\"size\":128000,\"cost\":{\"amount\":0.5,\"currency\":\"USD\"}");
+        UsageUpdate("\"used\":5,\"size\":9", session: "sess_2"); // another session's usage is not this one's
+        await Synced();
+        Assert.Equal(new AcpUsage(0, 128000, null), adapter.Usage);
+        Assert.Null(adapter.Running); // a usage update is not turn content
+    }
+
+    [Fact]
+    public async Task Usage_during_a_turn_is_kept_and_is_not_turn_content()
+    {
+        var prompt = await Working("first");
+        UsageUpdate("\"used\":4000,\"size\":200000");
+        await Synced();
+        Assert.Equal(new AcpUsage(4000, 200000, null), adapter.Usage);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "commands", "turn-end:end_turn"], await Events(4)); // never "ingested"
+    }
+
+    [Fact]
+    public async Task The_last_call_is_the_latest_assistant_usage_a_subagents_too()
+    {
+        await Ready();
+        Runtime("assistant.usage", """{"model":"claude-opus-5.5","inputTokens":900,"outputTokens":40,"cacheReadTokens":800,"cost":1}""");
+        await Synced();
+        Assert.Equal(new AcpUsage(null, null, new AcpCall("claude-opus-5.5", 900, 40, 800, null)), adapter.Usage);
+        UsageUpdate("\"used\":1200,\"size\":200000");
+        Runtime("assistant.usage", """{"model":"gpt-6-sol","inputTokens":10,"outputTokens":2}""", agentId: "agent-1");
+        Runtime("assistant.usage", """{"model":"other","inputTokens":1,"outputTokens":1}""", session: "sess_2");
+        await Synced();
+        Assert.Equal(new AcpUsage(1200, 200000, new AcpCall("gpt-6-sol", 10, 2, null, null)), adapter.Usage);
+    }
+
+    [Theory]
+    [InlineData("\"used\":\"1200\",\"size\":200000")]
+    [InlineData("\"used\":-1,\"size\":200000")]
+    [InlineData("\"used\":300000,\"size\":200000")]
+    [InlineData("\"used\":10,\"size\":0")]
+    [InlineData("\"size\":200000")]
+    [InlineData("\"used\":1.5,\"size\":200000")]
+    public async Task A_malformed_usage_update_is_dropped_and_logged_once(string fields)
+    {
+        var logged = new List<string>();
+        adapter = new(new AcpClient(agent), @"C:\work") { Log = logged.Add };
+        await Ready();
+        UsageUpdate("\"used\":1200,\"size\":200000");
+        UsageUpdate(fields);
+        UsageUpdate(fields);
+        Runtime("assistant.usage", """{"model":"m","inputTokens":-3}""");
+        await Synced();
+        Assert.Equal(new AcpUsage(1200, 200000, null), adapter.Usage);
+        Assert.Equal(["acp:usage-malformed"], logged);
     }
 
     // A caller's long-lived token (a host-lifetime one, say) must not keep an adapter alive: its withdrawal is released once the send leaves the FIFO.

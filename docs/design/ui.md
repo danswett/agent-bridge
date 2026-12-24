@@ -2440,7 +2440,8 @@ machine, online ones first, then the account's offline machines (#213):
     4. **Can run.** Collapsed line "2 agents · 6 models". Open: each agent with its models, efforts and
        contexts exactly as the host lists them. Not reported: the section is hidden.
     5. **Running.** Collapsed line with counts by state, "3 working · 5 idle · 1 needs you", zero
-       counts left out. Open: one session row per session (the §5.1 row: title, state; line 2 "model ·
+       counts left out. Needs you counts only a wait on a person, as the list's Needs you does; an
+       errored session counts as "error" in Danger text. Open: one session row per session (the §5.1 row: title, state; line 2 "model ·
        effort · context"), the first five, then "Show all N" in place. Not reported: the count from
        line 2 only. "Needs you" rows open the session as in the lane (§6.1).
        The PWA (#7658) draws these rows and counts from each machine's live roster record
@@ -3979,7 +3980,7 @@ only, the same fields and rules; the native form is that track's decision.
 
    | Outcome | Line | Next |
    |---|---|---|
-   | `started` | none: the new session opens | The session's page, focus on its reply box (A4). Not listed yet: "Session started." with **Open session**, which opens it once it is listed (§7, late registration). **Today** both clients open the new session; the app does not yet focus its reply box (its launch path calls `MainViewModel.Open` without `focus`) |
+   | `started` | none: the new session opens | The session's page, focus on its reply box (A4). Not listed yet: "Session started." with **Open session**, which opens it once it is listed (§7, late registration). Both clients do this today. |
    | `unconfirmed`, or an outcome the client doesn't know | "Started, but not confirmed: *reason*. Check *machine* before launching again." | None. Never retried, and Launch never offers to send it again; a session that registers later reads "Session started." (§7) |
    | `busy` | The host's words, then "Try again in a moment" | Launch comes back after 2 s (§7) |
    | `refused`, no approved folder | "Not launched: no approved folder on *machine*." | **Approve a folder** (rule 7) |

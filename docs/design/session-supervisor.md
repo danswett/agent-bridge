@@ -163,7 +163,7 @@ Probes precede discovery outside credential locks; snapshots revalidate metadata
 With stalePolicy off, no health acquisition, probes or health fields.
 Retention caps are 256 files/16 MiB/seven days (about 4.3 hours at one/minute).
 
-**Runtime effects remain outside this slice:** no probe/notice executor, wire or
+**Runtime effects remain outside this slice:** no probe executor, wire or
 `fleet.list` `since`/`secondsInState` changes, second timer, borrowed credential or HA fallback.
 Roster/app visibility, role policies, recovery, backlog supervision and atomic caps remain open.
 
@@ -203,9 +203,24 @@ exceptions/cancellation remain visible and are audited as unknown, never retried
 Throwing audit callbacks follow the same failed-write contract; diagnostic log
 failures cannot change an action result or replace the original exception.
 These diagnostic rows are not lifecycle gate receipts or proof of process exit.
-No native boundary implementation or runtime caller ships in this cut. Current
-planners remain dry-run; wiring, durable episode deduplication/reconciliation,
-authority checks and immediate-completion migration remain separately reviewed work.
+**Stale notice (G2):** the only boundary is SupervisorNoticeBoundary, which files
+a host system notice to the stalled session and refuses End, Recover and Probe.
+With stalePolicy and supervisorActions both on, a lead-notice plan's
+notify-session intent files one notice per stale episode; nothing is marked or ended.
+The episode id hashes the session's native state start, kind, launch and exact
+process, never the host run or host entry time, so after a restart the lane journal's
+keyed notice id answers Known instead of sending again. Without a native start no
+notice is sent. Other planners remain dry-run; authority checks and
+immediate-completion migration remain separately reviewed work.
+**Unresponsive evidence (G4a):** with stalePolicy and `reaper.unresponsiveEvidence`
+(default off) both on, the native producer marks a Working turn Unresponsive when
+neither its last progress nor its newest transcript record has moved for
+`reaper.unresponsiveQuietMinutes` (whole minutes 1-1440, default 10), it has no running
+tool, background work, question or error, and the next reaper pass, within 20 minutes,
+finds the same PID, process start and transcript times. That unchanged reconfirmation is
+the bounded probe: nothing is typed or sent. The state starts at the stalled transcript
+time, so a host restart reconfirms once and names the same episode. The mark only feeds
+the G2 notice; it never ends or kills a session.
 
 Recovery/probing has bounded attempts, concurrency and backoff per episode.
 The initial proposal is one probe, at most ten seconds, after 60 seconds of

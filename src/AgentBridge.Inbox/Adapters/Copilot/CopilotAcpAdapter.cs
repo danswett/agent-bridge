@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -50,9 +50,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     static readonly HashSet<string> TurnContent = ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"];
     // The session events a runtime turn is read from: assistant.turn_start opens one (a run has several model turns) and assistant.idle settles it.
     // session.idle and the subagent events are its background work (#8288 row 9); session.schedule_created and a scheduled prompt's
-    // user.message feed the schedule ledger (Scheduled).
+    // user.message feed the schedule ledger (Scheduled); assistant.usage is each model call's usage (Usage).
     static readonly AcpClientMeta Subscribed = new(new(["assistant.turn_start", "assistant.idle", "session.idle", "subagent.started", "subagent.completed",
-        "subagent.failed", "session.schedule_created", "user.message"], Interactive: false));
+        "subagent.failed", "session.schedule_created", "user.message", "assistant.usage"], Interactive: false));
     // Only identity, progress and result outlive submission: the payload is dropped once its prompt write was attempted or it was withdrawn.
     sealed class Op(Guid id, string fingerprint, InboxPromptBody prompt)
     {
@@ -143,6 +143,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // update replacing the last ("commands" event when it changes). Empty until the agent lists any.
     IReadOnlyList<string> commands = [];
     public IReadOnlyList<string> Commands { get { lock (gate) { return commands; } } }
+    // #8288 row 10 (N10a): the session's usage (AcpUsage), null until the runtime reports any. No event says a change: updates come with every
+    // model call and would crowd the turn events out of the log, so the keeper reads it when it reports. A malformed report is dropped, and
+    // the first one logged ("acp:usage-malformed").
+    AcpUsage? usage;
+    bool usageLogged;
+    public AcpUsage? Usage { get { lock (gate) { return usage; } } }
+    const string UsageMalformed = "acp:usage-malformed";
     // Whether text's first token is a listed slash command ("/compact now"): such a message is never steered (SteerAsync, Op.Command).
     public bool IsCommand(string text)
     {
@@ -275,7 +282,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 JsonElement loaded = default;
                 try { loaded = await acp.RequestAsync("session/load", new(resume, cwd, []), AcpJson.Default.AcpLoadSession, default); }
                 catch (Exception e) when (e is not OutOfMemoryException) { failure = $"acp:load-failed: {e.GetType().Name}: {e.Message}"; }
-                if (failure is null) { await ConfigureAsync(resume, loaded); }
+                if (failure is null && await ConfigureAsync(resume, loaded) is { } refused) { lock (gate) { modeRefusal = refused; } return Unnamed(); }
             }
             // A failed load leaves no session, so the runtime is never reported up, and no commands the replay listed are kept.
             lock (gate) { if (failure is null) { sessionId = resume; Emit("negotiated", null, null); Replay(); } else { resumeFailure = failure; commands = []; abandoned = true; Replay(keep: false); } }
@@ -283,11 +290,22 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
         var id = session.GetProperty("sessionId").GetString()!;
-        await ConfigureAsync(id, session);
+        if (await ConfigureAsync(id, session) is { } modeRefused) { lock (gate) { modeRefusal = modeRefused; } return Unnamed(); }
         lock (gate) { sessionId = id; Emit("negotiated", null, null); Replay(); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
     }
-    async Task ConfigureAsync(string id, JsonElement result)
+    // #9322: the session is never named, as for a failed load, so the keeper sends nothing and ends.
+    Negotiation Unnamed()
+    {
+        lock (gate) { commands = []; abandoned = true; Replay(keep: false); }
+        return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
+    }
+    // #9322: the mode the launch asked for, refused or not offered. A launch never runs on in another mode (plan refused could edit files):
+    // negotiation completes with no session, and the keeper ends before the first prompt.
+    public string? ModeRefusal { get { lock (gate) { return modeRefusal; } } }
+    string? modeRefusal;
+    // Returns the mode's refusal, if the mode asked for was not applied; the options after it are then not sent.
+    async Task<string?> ConfigureAsync(string id, JsonElement result)
     {
         lock (gate)
         {
@@ -297,25 +315,33 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             pendingConfig = null;
         }
         await PermitAsync(id);
-        if (Options is not { } o) { return; }
+        if (Options is not { } o) { return null; }
         // The model first: what a model offers (its efforts, its context tiers) is read again after it changes.
         foreach (var (configId, wanted) in new[] { ("model", o.Model), ("reasoning_effort", o.Effort), ("mode", o.Mode), ("contextTier", o.Context) })
         {
             if (wanted is null) { continue; }
             var (value, current) = Offered(configId, wanted);
             if (current) { continue; }
-            if (value is null) { Refused(configId, wanted, "acp:config-not-offered"); continue; }
-            using var bound = new CancellationTokenSource(ConfigureWithin, clock);
-            try
+            string? reason = null;
+            if (value is null) { reason = "acp:config-not-offered"; }
+            else
             {
-                var answer = await acp.RequestAsync("session/set_config_option", new(id, configId, value), AcpJson.Default.AcpSetConfigOption, bound.Token);
-                lock (gate) { if (updates == updatesAtAnswer) { Advertised(answer); } }
+                using var bound = new CancellationTokenSource(ConfigureWithin, clock);
+                try
+                {
+                    var answer = await acp.RequestAsync("session/set_config_option", new(id, configId, value), AcpJson.Default.AcpSetConfigOption, bound.Token);
+                    lock (gate) { if (updates == updatesAtAnswer) { Advertised(answer); } }
+                }
+                // The runtime's error text may echo anything, and this goes to host.log: a fixed label and its code only, as AcpTrace logs shapes.
+                catch (AcpException e) { reason = $"acp:config-refused: code {e.Code}"; }
+                catch (OperationCanceledException) when (bound.IsCancellationRequested)
+                { reason = $"acp:config-timeout: no answer within {ConfigureWithin.TotalSeconds:0.###} s"; }
             }
-            // The runtime's error text may echo anything, and this goes to host.log: a fixed label and its code only, as AcpTrace logs shapes.
-            catch (AcpException e) { Refused(configId, wanted, $"acp:config-refused: code {e.Code}"); }
-            catch (OperationCanceledException) when (bound.IsCancellationRequested)
-            { Refused(configId, wanted, $"acp:config-timeout: no answer within {ConfigureWithin.TotalSeconds:0.###} s"); }
+            if (reason is null) { continue; }
+            var refusal = Refused(configId, wanted, reason);
+            if (configId == "mode") { return refusal; }
         }
+        return null;
     }
     void Advertised(JsonElement result)
     {
@@ -388,11 +414,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     static bool? Reads(string? value) => value is null ? null
         : AllowAllOn.Contains(value, StringComparer.OrdinalIgnoreCase) ? true : AllowAllOff.Contains(value, StringComparer.OrdinalIgnoreCase) ? false : null;
-    void Refused(string configId, string wanted, string reason)
+    string Refused(string configId, string wanted, string reason)
     {
         var refusal = $"{configId}={wanted}: {reason}";
         lock (gate) { refusals.Add(refusal); }
         Log?.Invoke(refusal);
+        return refusal;
     }
     // The advertised value for what the launch asked (a mode also by its name, the URL's fragment), and whether it is already current.
     (string? Value, bool Current) Offered(string configId, string wanted)
@@ -942,6 +969,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     void OnNotified(string method, JsonElement p)
     {
         if (method == "github.com/copilot/sessionEvent") { OnSessionEvent(p); return; }
+        if (method == "session/update" && UsageUpdated(p) is var (taken, bad) && taken) { if (bad) { Log?.Invoke(UsageMalformed); } return; }
         lock (gate)
         {
             var update = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("update", out var up) ? up : default;
@@ -979,6 +1007,40 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
     }
     static string? Text(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+    // A usage_update for our session (taken), and whether it was the first malformed one (bad: log it). One read while configuring is held
+    // and replayed; another session's is taken and ignored. used and size are token counts: whole, nonnegative, used within size.
+    (bool Taken, bool Bad) UsageUpdated(JsonElement p)
+    {
+        var update = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("update", out var up) ? up : default;
+        if (Text(update, "sessionUpdate") != "usage_update" || Text(p, "sessionId") is not { } of) { return (false, false); }
+        lock (gate)
+        {
+            if (Held(of, Replayed("session/update", p)) || of != sessionId) { return (true, false); }
+            if (Tokens(update, "used", out var used) && Tokens(update, "size", out var size) && used is { } u && size is { } s && s > 0 && u <= s)
+            {
+                usage = (usage ?? new(null, null, null)) with { Used = u, Size = s };
+                return (true, false);
+            }
+            return (true, FirstMalformed());
+        }
+    }
+    // Under gate: an assistant.usage (a model call, a subagent's included) is the last call. Its token counts are each optional.
+    bool Called(JsonElement data)
+    {
+        if (data.ValueKind != JsonValueKind.Object || !Tokens(data, "inputTokens", out var input) || !Tokens(data, "outputTokens", out var output)
+            || !Tokens(data, "cacheReadTokens", out var read) || !Tokens(data, "cacheWriteTokens", out var write)) { return FirstMalformed(); }
+        usage = (usage ?? new(null, null, null)) with { LastCall = new(Text(data, "model"), input, output, read, write) };
+        return false;
+    }
+    bool FirstMalformed() => !usageLogged && (usageLogged = true);
+    // A token count: absent (or null) is n = null and fine; present, it must be a whole nonnegative number.
+    static bool Tokens(JsonElement e, string name, out long? n)
+    {
+        n = null;
+        if (!e.TryGetProperty(name, out var v) || v.ValueKind == JsonValueKind.Null) { return true; }
+        if (v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var x) && x >= 0) { n = x; return true; }
+        return false;
+    }
     Action Replayed(string method, JsonElement p) { var kept = p.Clone(); return () => OnNotified(method, kept); }
     static long? Long(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number
         && v.TryGetInt64(out var n) && n > 0 ? n : null;
@@ -1003,6 +1065,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         if (p.ValueKind != JsonValueKind.Object) { return; }
         var data = p.TryGetProperty("data", out var d) ? d : default;
         var sub = p.TryGetProperty("agentId", out _);
+        var malformed = false;
         lock (gate)
         {
             // #8308: held before anything reads sessionId, so an event read while configuring is replayed whole once it is set.
@@ -1011,6 +1074,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             var before = Background;
             switch (Text(p, "type"))
             {
+                case "assistant.usage": malformed = Called(data); break;
                 case "subagent.started" when Text(data, "toolCallId") is { } call && agents.Count < capacity: agents.Add(call); break;
                 case "subagent.completed" or "subagent.failed" when Text(data, "toolCallId") is { } call: agents.Remove(call); break;
                 case "assistant.idle" when !sub: settling = true; break;
@@ -1018,6 +1082,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             }
             if (Background != before) { Emit("background", null, null); }
         }
+        if (malformed) { Log?.Invoke(UsageMalformed); }
         if (sub) { return; }
         Asked[] orphaned;
         ScheduleNotice? notice;
@@ -1199,6 +1264,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     void Resolved(string call, Resolving r) { resolving.Remove(call); if (answers.ContainsKey(r.Op)) { answerResolved.Add(r.Op); } Emit("question-resolved", null, AnswerResolved, r.Question, r.Op); }
     static Task<AdapterResult> Done(Outcome outcome, string reason, ReceiptState? state = null) => Task.FromResult(new AdapterResult(outcome, Reason: reason, ProvenNoEffect: true, State: state));
 }
+
+// #8288 row 10 (N10a): the session's usage as the runtime last reported it. Used and Size (tokens in the context window, and its size) come
+// from usage_update; LastCall from the latest assistant.usage, a subagent's included. A part never reported is null: unknown, never 0.
+public sealed record AcpUsage(long? Used, long? Size, AcpCall? LastCall);
+public sealed record AcpCall(string? Model, long? InputTokens, long? OutputTokens, long? CacheReadTokens, long? CacheWriteTokens);
 
 // An open permission question as a person sees it: what the tool call would do, and the options the agent offered (allow once, always
 // allow, deny, ...). Answering means choosing one optionId.
