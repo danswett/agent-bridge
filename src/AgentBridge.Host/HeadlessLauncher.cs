@@ -715,7 +715,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                                 // bulk resume never starts the session beside it; that one resumes at the next host start.
                                 catch when (Process(keeper) is { } up && alive is not null && alive(up)) { held = true; throw; }
                                 if (resumed is { } done) { held = !done; return done ? request : null; }
+                                // Held before the refresh lets go of it, so no bulk resume starts the session beside its open turn meanwhile.
                                 open = suspended[0];
+                                Holding([open]);
                             }
                         }
                         finally { if (!held) { refreshing.TryRemove(request, out _); } }
@@ -734,22 +736,27 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             return null;
 
             // True once resumed; false when its keeper had not exited in RefreshExit (the launch then stays the refresh's). Null when a keeper
-            // that can be asked to end only between turns (#9148) found a turn open or did not answer: it is not ending.
+            // that can be asked to end only between turns (#9148) answered that a turn is open: it is not ending. Asked or sent, the end is
+            // bounded by EndSend; unanswered or unreached, the keeper may be ending, so its exit is waited for as after keeper.end.
             async Task<bool?> EndRefreshedAsync(Guid request, string keeper, CancellationToken ct)
             {
-                var release = Channels.ReleaseOf(request) ?? "unknown";
-                if (Channels.EndsBetween(request))
+                async Task<KeeperEndAnswer?> AskAsync()
                 {
-                    if (await Channels.EndIfBetweenAsync(request, ct) is { Ending: false } answer)
-                    {
-                        log($"[keeper-release] launch {request:D}: its keeper found turn {answer.Turn ?? "?"} open; it is not refreshed now");
-                        return null;
-                    }
+                    using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    bound.CancelAfter(EndSend);
+                    try { return await Channels.EndIfBetweenAsync(request, bound.Token); }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return KeeperEndAnswer.Unanswered; }
                 }
-                else
+                var release = Channels.ReleaseOf(request) ?? "unknown";
+                if (!Channels.EndsBetween(request))
                 {
                     using var bound = new CancellationTokenSource(EndSend);
                     await Channels.EndAsync(request, bound.Token);
+                }
+                else if (await AskAsync() is { Answered: true, Ending: false } answer)
+                {
+                    log($"[keeper-release] launch {request:D}: its keeper found turn {answer.Turn ?? "?"} open; it is not refreshed now");
+                    return null;
                 }
                 if (Process(keeper) is { } process && alive is not null)
                 {
