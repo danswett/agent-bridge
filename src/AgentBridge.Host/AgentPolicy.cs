@@ -48,6 +48,8 @@ public sealed record AgentPolicy
     // verdict folder it reads, never writes, to prove no verdict was posted; unset, nothing is released.
     public int ReviewClaimMinutes { get; init; } = ReviewClaimSweeper.DefaultMinutes;
     public string? ReviewVerdictFolder { get; init; }
+    // agents.reviewClaims.relaunchWorkspace (#6894 P2b): the workspace a released claim's reader is relaunched in; unset, none is.
+    public string? ReviewRelaunchWorkspace { get; init; }
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -228,6 +230,9 @@ public sealed record AgentPolicy
                         else if (r.Name == "verdictFolder" && r.Value.ValueKind == JsonValueKind.String && Path.IsPathFullyQualified(r.Value.GetString()!))
                         { policy = policy with { ReviewVerdictFolder = r.Value.GetString() }; }
                         else if (r.Name == "verdictFolder") { problems.Add("agents.reviewClaims.verdictFolder is not a full folder path; no review claim is released"); }
+                        else if (r.Name == "relaunchWorkspace" && r.Value.ValueKind == JsonValueKind.String && r.Value.GetString() is { Length: > 0 } relaunchIn)
+                        { policy = policy with { ReviewRelaunchWorkspace = relaunchIn }; }
+                        else if (r.Name == "relaunchWorkspace") { problems.Add("agents.reviewClaims.relaunchWorkspace is not a workspace name; no reader is relaunched"); }
                         else { Unknown($"agents.reviewClaims.{r.Name}", problems); }
                     }
                     break;

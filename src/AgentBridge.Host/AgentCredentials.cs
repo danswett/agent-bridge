@@ -738,7 +738,12 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
     public bool IsLive(AgentCredential credential)
     {
         var now = time.GetUtcNow();
-        lock (gate) { if (problem is not null || !records.Any(r => r.Credential.Id == credential.Id && r.Credential.ExpiresAt > now)) { return false; } }
+        lock (gate)
+        {
+            // P2b: the host caller is live as this very instance only; an equal copy (what a pipe or relay caller could present) is not.
+            if (host is not null && ReferenceEquals(credential, host)) { return problem is null; }
+            if (problem is not null || !records.Any(r => r.Credential.Id == credential.Id && r.Credential.ExpiresAt > now)) { return false; }
+        }
         return credential.Kind == "script" || rootAlive(credential.RootPid, credential.RootStartUtc);
     }
 

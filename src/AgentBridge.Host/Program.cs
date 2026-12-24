@@ -1415,11 +1415,16 @@ async Task<int> ServeAsync(HostHandover handover)
         if (placementProblem is not null || placementRequests is null) { Log("fleet placement ledger could not be opened; auto placement is refused"); }
         if (grantPipe.Requests is { } reviewLaunches)
         {
-            // #6894: a dead reader's review claim is released; a claim this host placed on another host is never judged here.
+            // #6894: a dead reader's review claim is released; a claim this host placed on another host is never judged here. P2b: one
+            // released claim is relaunched once as the reader-<family> class, as this host's review-sweeper caller; the ledger is the fence.
+            var reviewHttp = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
             _ = new ReviewClaimSweeper(reviewLaunches.All, key => placementRequests?.All().Any(r => r.Claim == key) != false,
                 () => source.Snapshot().Select(s => s.Id).ToList(), () => HostSettings.Load(identity.Folder) is ({ } current, null)
                     ? (TimeSpan.FromMinutes(current.Agents.ReviewClaimMinutes), current.Agents.ReviewVerdictFolder) : (TimeSpan.MaxValue, null),
-                hostMeter.Time.For("ReviewClaimSweeper"), Log).RunAsync(stop.Token);
+                hostMeter.Time.For("ReviewClaimSweeper"), Log,
+                new ReviewRelaunchLedger(Path.Combine(identity.Folder, ReviewRelaunchLedger.FileName), hostMeter.Time.For("ReviewRelaunchLedger")),
+                new ReviewClaimHostActions(reviewHttp, () => grantCredentials.HostCaller(ReviewClaimHostActions.Principal), grantPipe.LaunchAsync,
+                    identity.Folder)).RunAsync(stop.Token);
         }
         service.FleetAutoLaunch = new FleetAutoLaunch(liteLink, grantCredentials, liteMode, agentAudit, placementRequests, async (query, ct) =>
         {
