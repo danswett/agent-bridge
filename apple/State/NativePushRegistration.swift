@@ -23,6 +23,13 @@ public enum NativePushRegistrationState: CaseIterable, Sendable {
     }
 }
 
+/// The notification permission as the push model sees it.
+public enum NativePushPermission: Sendable {
+    case allowed
+    case denied
+    case notDetermined
+}
+
 /// Platform-neutral push registration model (#2443 A6a). The app layer owns the
 /// system calls; this owns the state and keeps the token in memory only.
 @MainActor @Observable
@@ -50,6 +57,9 @@ public final class NativePushRegistration {
         state = .registering
         register()
     }
+
+    /// Red-first stub (#2443 A6b).
+    public func sync(enabled _: Bool, permission _: NativePushPermission) {}
 
     public func stop() {
         end(as: .off)
