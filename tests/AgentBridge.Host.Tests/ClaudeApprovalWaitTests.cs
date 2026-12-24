@@ -25,13 +25,18 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
     readonly Fixture fixture = new();
     readonly Callers callers = new() { Kind = CallerKind.Agent };
     readonly ClaudeApprovalBroker broker;
+    readonly ClaudeApprovalQuestions questions;
     readonly List<LocalServer> servers = [];
     AgentCredentials store = null!;
     SessionSource source = null!;
     SessionService sessions = null!;
     static DateTimeOffset Started { get { using var p = Process.GetCurrentProcess(); return p.StartTime.ToUniversalTime(); } }
 
-    public ClaudeApprovalWaitTests() => broker = new ClaudeApprovalBroker(clock, TimeSpan.FromSeconds(100));
+    public ClaudeApprovalWaitTests()
+    {
+        broker = new ClaudeApprovalBroker(clock, TimeSpan.FromSeconds(100));
+        questions = new ClaudeApprovalQuestions(broker, clock);
+    }
 
     public async Task InitializeAsync()
     {
@@ -58,7 +63,7 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
         var folder = Path.Combine(root, on ? "on" : "off");
         Directory.CreateDirectory(folder);
         servers.Add(LocalServer.Start(LocalEndpoint.For(folder), LocalApi.Handler(sessions, null!, callers, logs.Add, credentials: store,
-            approvalWait: on ? new ClaudeApprovalWait(broker) : null)));
+            approvalWait: on ? new ClaudeApprovalWait(questions) : null)));
         return folder;
     }
 
@@ -83,8 +88,18 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
     static string Id(string command, string tool = "Bash", string session = Session, string? input = null) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{session}\n{tool}\n{input ?? Input(command)}")))[..16].ToLowerInvariant();
 
-    // The digest of the text the host shows: the tool, then the command after escaping.
-    static string Shown(string command, string tool = "Bash") => ClaudeApprovalBroker.Digest(ShownText.Reveal($"{tool}: {command}".Replace("\r\n", "\n"), rightToLeft: true));
+    // The text the host lists (#9707), written out again here: the host's header with the tool named (its punctuation escaped), then the command or the
+    // whole input in a block whose fence is longer than any run of backticks in it, the shape every card draws as written.
+    static string Listed(string command, string tool = "Bash")
+    {
+        command = command.Replace("\r\n", "\n");
+        var fence = new string('`', Math.Max(3, System.Text.RegularExpressions.Regex.Matches(command, "`+").Select(m => m.Length + 1).DefaultIfEmpty(0).Max()));
+        var name = string.Concat(tool.Select(c => char.IsAsciiLetterOrDigit(c) || c > '~' || c < '!' ? c.ToString() : "\\" + c));
+        return $"Allow **{name}**?\n\n{fence}\n{command}\n{fence}";
+    }
+
+    // The digest of the text the host shows: the listed text after escaping.
+    static string Shown(string command, string tool = "Bash") => ClaudeApprovalBroker.Digest(ShownText.Reveal(Listed(command, tool), rightToLeft: true));
 
     static string? Verdict(JsonElement reply) => reply.GetProperty("verdict").GetString();
     static string? Reason(JsonElement reply) => reply.TryGetProperty("reason", out var r) ? r.GetString() : null;
@@ -98,6 +113,13 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
             await Task.Delay(25);
         }
         Assert.Fail("the prompt was never registered");
+    }
+
+    // The broker registers a prompt before ClaudeApprovalQuestions lists it (#9716 CCR): wait for the listing, not the registration.
+    async Task<AgentBridge.Protocol.Question> Published()
+    {
+        for (var i = 0; i < 400; i++) { if (questions.For(Session) is { } q) { return q; } await Task.Delay(25); }
+        throw new TimeoutException("the prompt was never listed");
     }
 
     [Fact]
@@ -280,6 +302,58 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
 
         Assert.Equal(("none", "bad-event"), (Verdict(reply), Reason(reply)));
         Assert.Equal(ClaudeApprovalBroker.Result.Unknown, broker.Resolve(Person, Session, Id("x"), Shown("x"), "allow"));
+    }
+
+    // #9707: an ordinary command (a pipe, a star, a backslash, an ampersand, backticks) is listed in a block, so a card's shape check draws it as written and offers
+    // Approve and Deny; as bare "Bash: ls | sort" the no-block rule (a table pipe) left it to the machine.
+    [Theory]
+    [InlineData("Bash", "ls | sort", null)]
+    [InlineData("Bash", "rm -rf *tmp* && echo a\\b", null)]
+    [InlineData("Bash", "echo `date` ```not a fence```", null)]
+    [InlineData("PowerShell", "Get-Item x |\r\n  Select-Object Name", null)]
+    [InlineData("mcp__x__run", "", """{"q":"a|b","r":"[ok](x)"}""")]
+    public async Task An_ordinary_prompt_is_listed_in_a_block_that_a_card_draws_as_written(string tool, string command, string? input)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await using var ch = await ConnectAsync(Serve(on: true));
+        var asking = ch.CallAsync(Op, new { @event = Event(command, tool: tool, input: input) });
+        await Waiting(Id(command, tool, input: input));
+
+        var listed = await Published();
+        Assert.Equal(ShownText.Reveal(Listed(input ?? command, tool), rightToLeft: true), listed.Message);
+        Assert.False(ShownText.HasMisleadingReference(listed.Message));
+        Assert.True(ApprovalShape.DrawsAsWritten(ShownText.Reveal(listed.Message, rightToLeft: true)));
+        Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, Id(command, tool, input: input), Shown(input ?? command, tool), "deny"));
+        Assert.Equal("deny", Verdict(await asking));
+    }
+
+    // Still answered at the machine, by the cards' own check: a line of the command shaped as a fence, on which renderers disagree where the block ends.
+    [Theory]
+    [InlineData("echo hi\n```\nrm -rf /")]
+    [InlineData("cat <<EOF\n~~~\nEOF")]
+    public async Task A_command_with_a_line_shaped_as_a_fence_is_still_left_to_the_machine(string command)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await using var ch = await ConnectAsync(Serve(on: true));
+        var asking = ch.CallAsync(Op, new { @event = Event(command) });
+        await Waiting(Id(command));
+
+        Assert.False(ApprovalShape.DrawsAsWritten(ShownText.Reveal((await Published()).Message, rightToLeft: true)));
+        Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, Id(command), Shown(command), "deny"));
+        Assert.Equal("deny", Verdict(await asking));
+    }
+
+    // The bound is on the text listed, header and fences included.
+    [Fact]
+    public async Task A_command_whose_listed_text_is_just_past_the_bound_is_none_truncated()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await using var ch = await ConnectAsync(Serve(on: true));
+        var command = new string('x', ClaudeApprovalBroker.PreviewMax - Listed("").Length + 1);
+
+        var reply = await ch.CallAsync(Op, new { @event = Event(command) }).WaitAsync(Bound);
+
+        Assert.Equal(("none", "truncated"), (Verdict(reply), Reason(reply)));
     }
 
     [Fact]
