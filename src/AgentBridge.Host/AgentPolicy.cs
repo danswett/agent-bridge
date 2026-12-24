@@ -44,6 +44,10 @@ public sealed record AgentPolicy
     // turn left open with mail held behind it and nothing running (StuckTurnCancelService). Unstated is on; stated false or null is off.
     public bool? CancelStuckTurns { get; init; }
     public bool StuckTurnCancelOn => CancelStuckTurns != false;
+    // agents.reviewClaims (#6894): how old a dead reader's review claim is before it is released (ReviewClaimSweeper), and the
+    // verdict folder it reads, never writes, to prove no verdict was posted; unset, nothing is released.
+    public int ReviewClaimMinutes { get; init; } = ReviewClaimSweeper.DefaultMinutes;
+    public string? ReviewVerdictFolder { get; init; }
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -214,6 +218,17 @@ public sealed record AgentPolicy
                         var roles = Strings(r.Value, "agents.resume.roles", problems);
                         if (roles is not null && roles.All(role => System.Text.RegularExpressions.Regex.IsMatch(role, "^[A-Za-z0-9-]{1,64}$"))) { policy = policy with { ResumeRoles = roles }; }
                         else if (roles is not null) { problems.Add("agents.resume.roles: a role is letters, digits and hyphens, up to 64"); }
+                    }
+                    break;
+                case "reviewClaims":
+                    if (!Object(p.Value, "agents.reviewClaims", problems, out var reviewClaims)) { return Denied(problems); }
+                    foreach (var r in reviewClaims.EnumerateObject())
+                    {
+                        if (r.Name == "timeoutMinutes") { policy = policy with { ReviewClaimMinutes = Int(r.Value, "agents.reviewClaims.timeoutMinutes", 5, 1440, ReviewClaimSweeper.DefaultMinutes, problems) }; }
+                        else if (r.Name == "verdictFolder" && r.Value.ValueKind == JsonValueKind.String && Path.IsPathFullyQualified(r.Value.GetString()!))
+                        { policy = policy with { ReviewVerdictFolder = r.Value.GetString() }; }
+                        else if (r.Name == "verdictFolder") { problems.Add("agents.reviewClaims.verdictFolder is not a full folder path; no review claim is released"); }
+                        else { Unknown($"agents.reviewClaims.{r.Name}", problems); }
                     }
                     break;
                 case "chiefRole":

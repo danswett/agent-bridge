@@ -1,8 +1,12 @@
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 using Xunit;
 
 // L3 of headless launch (inbox-contract §6): a headless request never reaches the console launcher. It is settled as a console launch is
@@ -738,7 +742,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     // #9135: a session an app update's resume loads into a new keeper is a launch of this host again once that keeper's runtime
     // registers (SessionResumed, with the permissions it was launched with), so deliveries to it are not refused for want of a launch record.
     // A runtime the keeper does not run is never taken for it.
-    sealed class Resuming(Fixture f, Guid key, bool allowAll) : IHeadlessLauncher
+    sealed class Resuming(Fixture f, Guid key, bool allowAll, int pid = 7100, DateTimeOffset? at = null) : IHeadlessLauncher
     {
         public bool Composed => true;
         public bool OwnsIt = true;
@@ -746,13 +750,13 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public IReadOnlyList<HeadlessSuspended> Suspended() => [new(key, Session, @"C:\work", "gpt-6.1-sol", allowAll, 1)];
         public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
         {
-            var started = DateTimeOffset.UtcNow;
-            f.CopilotSession(Session, 7100, lockWrite: started.AddSeconds(1));
-            f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", started);
+            var started = at ?? DateTimeOffset.UtcNow;
+            f.CopilotSession(Session, pid, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+            f.Processes.Run(AgentKind.Copilot, pid, "copilot --acp", started);
             start.Committed?.Invoke(session);
             return Task.FromResult<string?>(null);
         }
-        public bool Owns(Guid k, SessionProcess process) => OwnsIt && k == key && process.Id == 7100;
+        public bool Owns(Guid k, SessionProcess process) => OwnsIt && k == key && process.Id == pid;
     }
 
     [Theory]
@@ -781,5 +785,63 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         }
         // The restore record keeps its first launch's settings: a resume is not told to it as a start.
         Assert.Equal(0, started);
+    }
+
+    // #9502: the same resume through the host's own composition (LiteComposition.Create's SessionResumed subscription), not a test
+    // handler. The old process ends with the update and the keeper's runtime takes its place: delivery to it is allowed by the
+    // launch grant itself, with restrictions on and off, and the signed launch record keeps the suspended record's permission mode.
+    sealed class Typist : ISessionReplier, IConsoleInjector
+    {
+        public readonly List<ReplyRequest> Typed = [];
+        public bool Available => true;
+        public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer = null, CancellationToken ct = default, DeliveryWatch? watch = null)
+        { lock (Typed) { Typed.Add(request); } return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered, "typed")); }
+        public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken ct = default) => throw new InvalidOperationException("keys");
+        // An idle Copilot with an empty composer.
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken ct = default) => Task.FromResult(new ConsoleScreen(["\u25CF Done.", "",
+            "\u257B" + new string('\u2584', 199), "\u2503", "\u2579" + new string('\u2580', 199), " \u2190 open sidebar \u00B7 Interactive \u00B7 / commands \u00B7 ? help"], null));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task A_resumed_session_receives_through_the_composed_launch_grant_in_its_kept_mode(bool allowAll, bool restrictionsOff)
+    {
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        var live = new DateTimeOffset(self.StartTime.ToUniversalTime());
+        f.CopilotSession(Session, 7099, lockWrite: DateTimeOffset.UtcNow.AddMinutes(-5));
+        f.Processes.Run(AgentKind.Copilot, 7099, "copilot --acp", DateTimeOffset.UtcNow.AddMinutes(-10));
+        await source.RefreshAsync();
+        var launcher = Launcher(Config(), headless: new Resuming(f, Guid.NewGuid(), allowAll, self.Id, live), follow: TimeSpan.FromMilliseconds(300));
+        var folder = Directory.CreateDirectory(Path.Combine(f.Root, "lite")).FullName;
+        using var key = P256KeyPair.Generate();
+        var typist = new Typist();
+        var settings = new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, AllowAllLaunchedTargets = true, RestrictionsOff = restrictionsOff };
+        var lite = LiteComposition.Create(source, typist, typist, () => settings, () => true, () => "acct", launcher, folder, key, logged.Enqueue);
+        Task<LiteDelivery> Send(string text) => lite.DeliverAsync(new VerifiedEnvelope(new EnvelopeBody(Guid.NewGuid().ToString("D"), "acct", "g", [],
+            new AgentPrincipal("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher"), new AgentChain("root", 0, null, 0, 1, []),
+            new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", Session, null),
+            EnvelopeBody.HashOf(System.Text.Encoding.UTF8.GetBytes(text)), 0, 0), []), text, default);
+        const string grant = "gate AllowlistedAllTargetsGate: ";
+
+        await Send("before");
+        Assert.Contains(logged, l => l.Contains(grant + "refused"));
+        Assert.DoesNotContain(logged, l => l.Contains(grant + "allowed"));
+
+        f.Processes.Exit(AgentKind.Copilot, 7099);
+        launcher.ResumeSuspended(CancellationToken.None);
+        await WaitForLogAsync($" registered (pid {self.Id})");
+        Assert.Contains(logged, l => l.Contains("resumed session") && l.Contains($" registered (pid {self.Id})"));
+        await source.RefreshAsync();
+        lock (typist.Typed) { typist.Typed.Clear(); }
+
+        var result = await Send("after");
+        Assert.True(result.Typed, $"{result}: {string.Join(" | ", logged)}");
+        Assert.Contains(logged, l => l.Contains(grant + "allowed"));
+        Assert.Equal(self.Id, source.ProcessOf(Session)!.Id);
+        Assert.Contains(typist.Typed, r => r.Id == Session);
+        Assert.Equal(allowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask, new LiteLaunchLog(source.ProcessOf, folder, key).PermissionsOf(Session));
     }
 }
