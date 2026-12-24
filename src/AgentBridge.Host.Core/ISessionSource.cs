@@ -68,6 +68,12 @@ public interface ISessionSource : IAsyncDisposable
     Task<HistoryResult> HistoryAsync(string id, string? before, int limit, CancellationToken cancellationToken = default) =>
         Task.FromResult(HistoryResult.NotAvailable("this machine keeps no history"));
 
+    // A page a headless session's keeper kept (#8316), read as HistoryAsync reads: HistoryResult.Gone
+    // once the session is not listed, and off the caller's thread, which may be the relay's dispatcher.
+    // Null when the keeper kept nothing, for HistoryAsync to read the session's own transcript.
+    Task<HistoryResult?> KeptHistoryAsync(string id, Func<HistoryResult?> kept, CancellationToken cancellationToken = default) =>
+        Task.Run(kept, cancellationToken);
+
     // Whether WithReplies says anything: the sessions.history.replies capability (#9100).
     bool ServesReplies => false;
 

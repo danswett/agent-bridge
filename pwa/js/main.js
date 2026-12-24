@@ -1068,7 +1068,7 @@ function begin(account) {
     forgets.reconcile(now ?? []);
   });
   connection.on('presence', () => page.drawMachines());
-  connection.on('registry', () => page.drawMachines());
+  const undrawRoster = connection.on('registry', () => page.drawMachines());
   connection.on('log', (line) => {
     const code = line.startsWith('relay message: ') ? 'relay-message-error' : line.startsWith('undeliverable to ') ? 'relay-undeliverable' : 'transport-error';
     feedbackDiagnostics.recordLog(code);
@@ -1094,6 +1094,8 @@ function begin(account) {
     }
   });
   connection.on('signed-out', (closed) => {
+    // stop() below sends a last registry event: it must not redraw, and rearm, the cleared page.
+    undrawRoster();
     void sentImages.clear();
     // The account's sessions and remembered machine go with it; a reconnect within the
     // same sign-in keeps them, but a new sign-in may be a different account.

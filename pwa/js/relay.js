@@ -10,7 +10,8 @@ import { concat, utf8 } from './bytes.js';
 export const DATA = 1;
 export const ID_BYTES = 16;
 // removed: the account's roster (enforce mode) holds a removal of this device's key (#55 D2). tooManyDevices: the account is at its device limit, pending ones included.
-export const CLOSE_CODES = Object.freeze({ authFailed: 4001, proofFailed: 4003, replaced: 4009, tooManyDevices: 4029, removed: 4030 });
+// slowSubscriber: the relay closed a registry subscriber that fell behind (RelayHub.cs).
+export const CLOSE_CODES = Object.freeze({ authFailed: 4001, proofFailed: 4003, replaced: 4009, tooManyDevices: 4029, removed: 4030, slowSubscriber: 1013 });
 
 const OPEN = 1;
 // A probe's payload: no channel kind (channels.js KIND starts at 1).
