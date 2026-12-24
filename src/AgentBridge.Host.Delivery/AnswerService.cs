@@ -1843,8 +1843,9 @@ public sealed class AnswerService : ISessionAnswerer
             (choice, problem) = CopilotPermissionScreen.Locate(rows, approve, pending.Probes, Crowd(pending, after));
             if (choice is null) { return Refused($"{problem}; answer at the machine"); }
             // The Input too, as it stands once the screen was read: the same question can carry a different one by now.
-            if (source.Get(session.Id)?.Question is not { } relisted || relisted.Id != question.Id) { return Stale("the session is no longer asking for that permission"); }
-            if (InputRefusal(relisted, request) is { } changed) { return Refused(changed); }
+            if (source.Get(session.Id) is not { Question: { } relisted } again || relisted.Id != question.Id) { return Stale("the session is no longer asking for that permission"); }
+            if (Whole(again, relisted, request) is not { } reasked) { return Refused(WholeChanged); }
+            if (InputRefusal(reasked, request) is { } changed) { return Refused(changed); }
             // The screen showing this request is what lets a key go; the order asked is only
             // how the card chose it. One asked after another still waiting is never typed into,
             // whatever the screen shows, since nothing says how Copilot orders them.
