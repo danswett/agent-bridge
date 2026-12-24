@@ -147,7 +147,7 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         }
         if (response.Status == 404 && uri == Quota)
         {
-            return (null, "the account behind this token has no Copilot subscription (404); no Copilot session was started");
+            return (null, $"the account behind {label} has no Copilot subscription (404); no Copilot session was started");
         }
         if (response.Status is < 200 or >= 300)
         {
