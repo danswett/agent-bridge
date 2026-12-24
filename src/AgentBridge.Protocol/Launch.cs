@@ -167,7 +167,7 @@ public static partial class LaunchProtocol
     // Never a TOML or JSON literal, so as a Codex value it is only ever read as the name.
     public static bool IsEffort(string? value) => value is not null && EffortName().IsMatch(value) && value is not ("true" or "false" or "inf" or "nan");
 
-    [GeneratedRegex(@"^[a-z][a-z0-9_-]{0,31}$")]
+    [GeneratedRegex(@"\A[a-z][a-z0-9_-]{0,31}\z")]
     private static partial Regex EffortName();
 
     public const int MaxRole = 64;
