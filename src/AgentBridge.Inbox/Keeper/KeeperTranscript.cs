@@ -88,6 +88,18 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         running = null;
         pending = new(session, [.. kept], limited, first);
     }
+    // Drops the running turn without keeping it: a prompt that errored before any content goes again, and its retry begins it anew (#9600
+    // review). Steering admitted into it is still kept. Once Apply has served it as running, the saved file is rewritten without it.
+    public void Abandon(string session)
+    {
+        if (running is null) { return; }
+        var steers = running.Steers;
+        running = null;
+        if (steers.Count == 0 && shown == DateTimeOffset.MinValue) { return; }
+        Own(session);
+        foreach (var steer in steers) { Keep(kept, Finish(steer, first + kept.Count)); }
+        pending = new(session, [.. kept], limited, first);
+    }
     // A turn's id (its cursor) is its position in the session and its prompt, so the same turn has the same id when a load rebuilds it.
     static string IdOf(int ordinal, string? prompt) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{ordinal}\n{prompt}")))[..32];
     // What was written for the session, loaded once (a keeper restart starts empty), so a new turn or a shorter replay never drops it.
@@ -104,6 +116,8 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
     {
         if (replayed is null) { return; }
         var kind = Text(update, "sessionUpdate");
+        // Only history content makes a turn: a load's commands or usage update never saves an empty one (#9600 review).
+        if (kind is not ("user_message_chunk" or "agent_message_chunk" or "agent_thought_chunk" or "tool_call" or "tool_call_update")) { return; }
         if (replaying is null || kind == "user_message_chunk" && replaying.Parts.Count > 0)
         {
             if (replaying is not null) { Keep(replayed, Finish(replaying, replayed.Count)); }
