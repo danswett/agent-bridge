@@ -21,12 +21,12 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
     public FleetPublicationCadenceTests() => publication = new(source, "machine", share: true, time: clock, launchOffers: () => new(1, true, [], []));
     public Task InitializeAsync() => Task.CompletedTask;
     void Start(Func<JsonElement, CancellationToken, Task>? put = null, bool roles = false, bool observations = false, bool screenProof = false, bool modelContext = false,
-        bool health = false, bool devBoxKeepAwake = false, bool hostBuild = false, bool hostState = false, bool loadBand = false, bool rosterStats = false)
+        bool health = false, bool devBoxKeepAwake = false, bool hostBuild = false, bool hostState = false, bool loadBand = false, bool turnHold = false, bool rosterStats = false)
     {
         disconnected = new(TaskCreationOptions.RunContinuationsAsynchronously);
         running = publication.RunAsync(put ?? Put, disconnected.Task, stop.Token, relaySupportsSessionRole: roles, relaySupportsLaunchOffers: true,
             relaySupportsFieldObservedAt: observations, relaySupportsModelContext: modelContext, relaySupportsScreenProof: screenProof,
-            relaySupportsHealth: health, relaySupportsDevBoxKeepAwake: devBoxKeepAwake, relaySupportsHostBuild: hostBuild, relaySupportsHostState: hostState, relaySupportsLoadBand: loadBand,
+            relaySupportsHealth: health, relaySupportsDevBoxKeepAwake: devBoxKeepAwake, relaySupportsHostBuild: hostBuild, relaySupportsHostState: hostState, relaySupportsLoadBand: loadBand, relaySupportsTurnHold: turnHold,
             relaySupportsRosterStats: rosterStats);
     }
     Task Put(JsonElement record, CancellationToken token)
@@ -35,7 +35,9 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         sent.Writer.TryWrite(record.Clone());
         return Task.CompletedTask;
     }
-    Task<JsonElement> Read() => sent.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    // A hang bound only, never a cadence: the clock is fake, so a loaded runner's thread pool sets the real wait (#8325).
+    static readonly TimeSpan Hang = TimeSpan.FromSeconds(30);
+    Task<JsonElement> Read() => sent.Reader.ReadAsync().AsTask().WaitAsync(Hang);
 
     [Fact]
     public async Task A_state_change_has_its_own_observation_at_the_fixed_publication_deadline()
@@ -191,6 +193,21 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         Assert.Equal(loadBand ? (HealthBand.Tight, "fresh", measured) : null, health.Load is { } b ? (b.Value, b.State, b.MeasuredAt!.Value) : ((string, string, DateTimeOffset)?)null);
     }
 
+    // RunAsync hands each relay flag to its own parameter: a relay offering only turnHold gets turnHold, and the dark load band (an older
+    // reader drops the whole health block on it) stays out.
+    [Fact]
+    public async Task A_turn_hold_relay_gets_turn_hold_and_never_the_load_band()
+    {
+        source.Sessions = [FleetPublisherTests.NewSession(1)];
+        var since = clock.GetUtcNow().AddMinutes(-3);
+        publication = new(source, "machine", share: true, time: clock, turnHold: _ => (since, 2, 1),
+            health: now => new(new("0.1.123", now), null, Load: new(HealthBand.Tight, "fresh", now, now)));
+        Start(health: true, turnHold: true);
+        var record = await Read();
+        Assert.Null(MachineHealth.Read(record.GetProperty("health"))!.Load);
+        Assert.Equal((since, 2, 1), RosterTurnHold.Read(Assert.Single(record.GetProperty("sessions").EnumerateArray())));
+    }
+
     // An older relay refuses unknown health members: channel and architecture go only to one offering rosterHostBuildV1.
     [Theory]
     [InlineData(false)]
@@ -238,8 +255,9 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
     [Fact]
     public async Task A_changes_publication_delay_runs_from_the_change_to_its_put()
     {
-        var delays = new List<TimeSpan>();
-        publication.Published = delays.Add;
+        // Published fires after the put returns, on the publisher's loop, so the test waits for it rather than racing Read().
+        var delays = Channel.CreateUnbounded<TimeSpan>();
+        publication.Published = d => delays.Writer.TryWrite(d);
         var heartbeat = clock.Expect(20000);
         Start();
         await Read();
@@ -250,7 +268,8 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         await coalescing;
         clock.Time.Advance(TimeSpan.FromMilliseconds(75));
         await Read();
-        Assert.Equal(TimeSpan.FromMilliseconds(75), Assert.Single(delays));
+        Assert.Equal(TimeSpan.FromMilliseconds(75), await delays.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(delays.Reader.TryRead(out _));
     }
 
     [Fact]
@@ -510,7 +529,7 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         {
             var next = new Expectation(TimeSpan.FromMilliseconds(milliseconds), new(TaskCreationOptions.RunContinuationsAsynchronously));
             Volatile.Write(ref expected, next);
-            return next.Ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            return next.Ready.Task.WaitAsync(Hang);
         }
         public override DateTimeOffset GetUtcNow() => Time.GetUtcNow();
         public override long GetTimestamp() => Time.GetTimestamp();

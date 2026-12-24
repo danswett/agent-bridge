@@ -19,13 +19,21 @@ public sealed class MergeRuleStaticCommandTests : GitRepoTestBase
     {
         public string MainConfig { get; set; } = RealConfig;
         public string Compare { get; set; } = Files();
+        /// <summary>The compare of a layer's base branch...head; null fails that read.</summary>
+        public string? Layer { get; set; }
+        public List<string> Reads { get; } = [];
         public bool Fail { get; init; }
         public JsonDocument GraphQL(string query, IReadOnlyDictionary<string, object> variables) => throw new InvalidOperationException("no GraphQL read");
-        public JsonDocument Rest(string path) => Fail ? throw new InvalidOperationException($"gh api {path} failed (1): HTTP 502")
-            : path == $"repos/{Slug}/contents/quality/merge-rule.yml?ref=main"
-                ? JsonDocument.Parse(JsonSerializer.Serialize(new { content = Convert.ToBase64String(Encoding.UTF8.GetBytes(MainConfig)) }))
-            : path.StartsWith($"repos/{Slug}/compare/main...", StringComparison.Ordinal) ? JsonDocument.Parse(Compare)
-            : throw new InvalidOperationException($"unexpected read {path}");
+        public JsonDocument Rest(string path)
+        {
+            Reads.Add(path);
+            return Fail ? throw new InvalidOperationException($"gh api {path} failed (1): HTTP 502")
+                : path == $"repos/{Slug}/contents/quality/merge-rule.yml?ref=main"
+                    ? JsonDocument.Parse(JsonSerializer.Serialize(new { content = Convert.ToBase64String(Encoding.UTF8.GetBytes(MainConfig)) }))
+                : path.StartsWith($"repos/{Slug}/compare/main...", StringComparison.Ordinal) ? JsonDocument.Parse(Compare)
+                : path == $"repos/{Slug}/compare/{Uri.EscapeDataString(LayerBase)}...{Head}" && Layer is { } layer ? JsonDocument.Parse(layer)
+                : throw new InvalidOperationException($"unexpected read {path}");
+        }
         public void PostStatus(string slug, string sha, string state, string context, string description, string? targetUrl) => throw new InvalidOperationException("never posts");
     }
 
@@ -35,11 +43,79 @@ public sealed class MergeRuleStaticCommandTests : GitRepoTestBase
             : new { filename = f.Name, additions = f.Added, deletions = 0, previous_filename = f.Previous }),
     });
 
-    static (int Code, string Text) Run(FakeGitHub github, int pr = 42, string head = Head)
+    const string LayerBase = "inbox/lower-layer";
+
+    static (int Code, string Text) Run(FakeGitHub github, int pr = 42, string head = Head, string? baseRef = null)
     {
         using var output = new StringWriter { NewLine = "\n" };
-        var code = MergeRuleStaticCommand.Run(["--repository", Slug, "--pr", pr.ToString(), "--head-sha", head], output, github);
+        string[] into = baseRef is null ? [] : ["--base-ref", baseRef];
+        var code = MergeRuleStaticCommand.Run(["--repository", Slug, "--pr", pr.ToString(), "--head-sha", head, .. into], output, github);
         return (code, output.ToString());
+    }
+
+    // Dec 18: the plan job sized a stack layer on main...head, the whole stack under it (#8204: 294 lines read as WHOLE=714), failed,
+    // and no shard of any layer ran. A layer is sized on its base branch...head; a pull request into main exactly as before.
+    [Fact]
+    public void A_stack_layer_is_sized_on_its_base_branch_and_a_pull_request_into_main_as_before()
+    {
+        var github = new FakeGitHub { Compare = Files(("AGENTS.md", 714, null)), Layer = Files(("AGENTS.md", 294, null)) };
+        var (code, text) = Run(github, baseRef: LayerBase);
+        Assert.Equal(0, code);
+        Assert.Contains($"size WHOLE=294, 1 paths, measured as a stack layer on {LayerBase}...head", text, StringComparison.Ordinal);
+        Assert.Contains($"::notice title=merge rule (static)::This pull request is into {LayerBase}, not main", text, StringComparison.Ordinal);
+        Assert.DoesNotContain(github.Reads, r => r.Contains("compare/main...", StringComparison.Ordinal));
+
+        // Each layer still obeys the caps, on its own change.
+        github.Layer = Files(("AGENTS.md", 700, null));
+        var over = Run(github, baseRef: LayerBase);
+        Assert.Equal(1, over.Code);
+        Assert.Contains("::error title=merge rule (static)::Size WHOLE=700 class=sensitive soft=400 hard=520", over.Text, StringComparison.Ordinal);
+
+        // Into main: the same reads and the same words with the base named, empty, or left out.
+        var plain = Run(new FakeGitHub { Compare = Files(("AGENTS.md", 714, null)) });
+        foreach (var named in new[] { "main", "" })
+            Assert.Equal(plain, Run(new FakeGitHub { Compare = Files(("AGENTS.md", 714, null)) }, baseRef: named));
+        Assert.Equal(1, plain.Code);
+        Assert.DoesNotContain("stack layer", plain.Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_layer_whose_base_cannot_be_read_fails_where_a_pull_request_into_main_only_warns()
+    {
+        // Nothing judges a layer's size after the plan job (merge-rule posts on no layer), so an unreadable compare can't pass it.
+        var layer = Run(new FakeGitHub { Layer = null }, baseRef: LayerBase);
+        Assert.Equal(1, layer.Code);
+        Assert.Contains($"::error title=merge rule (static)::Couldn't read main's merge rule or the compare of {LayerBase}...head", layer.Text, StringComparison.Ordinal);
+        Assert.Equal(1, Run(new FakeGitHub { Fail = true }, baseRef: LayerBase).Code);
+        var main = Run(new FakeGitHub { Fail = true }, baseRef: "main");
+        Assert.Equal(0, main.Code);
+        Assert.Contains("::warning title=merge rule (static)::Couldn't read", main.Text, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("a..b")]
+    [InlineData("-x")]
+    [InlineData("a b")]
+    [InlineData("a?per_page=1")]
+    [InlineData("a%2F..")]
+    [InlineData("a...b")]
+    public void A_base_that_is_not_a_plain_branch_name_is_refused_before_any_read(string baseRef)
+    {
+        var github = new FakeGitHub();
+        Assert.Throws<ArgumentException>(() => Run(github, baseRef: baseRef));
+        Assert.Empty(github.Reads);
+    }
+
+    [Fact]
+    public void The_plan_job_hands_the_pull_requests_base_branch_to_the_size_check()
+    {
+        var workflow = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml")).ReplaceLineEndings("\n");
+        var step = workflow[workflow.IndexOf("- name: Merge rule's static rules (size cap, paired test)", StringComparison.Ordinal)..];
+        step = step[..step.IndexOf("\n      - name:", StringComparison.Ordinal)];
+        // Through the environment, never written into the script; and from the event, which the pull request's own tree can't set.
+        Assert.Contains("          BASE_REF: ${{ github.event.pull_request.base.ref }}\n", step, StringComparison.Ordinal);
+        Assert.Contains(" --head-sha \"$env:HEAD_SHA\" --base-ref \"$env:BASE_REF\"\n", step, StringComparison.Ordinal);
+        Assert.DoesNotContain("${{", step[step.IndexOf("        run:", StringComparison.Ordinal)..], StringComparison.Ordinal);
     }
 
     [Theory]

@@ -46,13 +46,13 @@ public sealed partial class UpdateHostRecoveryTests : IAsyncLifetime
         p => saves.Add(prefs = saveFails && p.UpdateTaken?.Contains(Other) == true ? throw new IOException("fake preferences write failure") : p),
         log.Add, _ => null, clock, new LockedDispatcher());
     Task Press() => auto.Ask(UpdateAskKind.Install, Request, Make.T0, new UpdateNowAsk("0.2.0", null, Make.T0 + UpdateProtocol.NowLife), "test device");
-    void Retained()
+    void Retained(int starts = 0)
     {
         Assert.Equal(Request, auto.State.Request);
         Assert.Equal(Request, prefs.UpdateInstallAsked);
         Assert.Null(prefs.LastUpdate);
         Assert.False(package.Applied);
-        Assert.Empty(processes.Started);
+        Assert.Equal(starts, processes.Started.Count);
         Assert.Empty(tasks.Ran);
     }
     void Restart()
@@ -288,8 +288,9 @@ public sealed partial class UpdateHostRecoveryTests : IAsyncLifetime
         await channel.DisposeAsync();
         await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the fake channel to close");
         await auto.TickAsync();
-        Retained();
-        Assert.Contains(log, line => line.Contains("not starting it, as only the person"));
+        // Started by the app (#7795), that start failing: a press still waits for the host it came through.
+        Retained(starts: 1);
+        Assert.Contains(log, line => line.Contains("starting it (1 of 3 in a day)"));
         channel = new();
         connection.Reconnect();
         // The loop arms its retry delay on the fake clock only after the link has left Connected, so a
@@ -304,7 +305,73 @@ public sealed partial class UpdateHostRecoveryTests : IAsyncLifetime
         await reconnected;
         await auto.TickAsync();
         Assert.True(package.Applied, string.Join("\n", log));
+        Assert.Single(processes.Started);
+    }
+
+    // A host that does not answer, with no stop marker, is started by the app, at most three times
+    // in a day (#7795); one someone stopped (its marker) is not.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_down_host_is_started_at_most_three_times_a_day_unless_it_was_stopped(bool stopped)
+    {
+        if (stopped)
+        {
+            Directory.CreateDirectory(manager.Layout.ProfileFolder);
+            File.WriteAllText(Path.Combine(manager.Layout.ProfileFolder, HostLauncherContract.StopMarker), "");
+        }
+        await channel.DisposeAsync();
+        await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the fake channel to close");
+        for (var i = 0; i < 20; i++) { await auto.TickAsync(); clock.Advance(AutoUpdater.ReattachAtMost); }
+        if (stopped)
+        {
+            Assert.Empty(processes.Started);
+            Assert.Contains(log, line => line.Contains("not starting it, as it was stopped"));
+            return;
+        }
+        Assert.Equal(AutoUpdater.HostStartsAtMost, processes.Started.Count);
+        Assert.Contains(log, line => line.Contains("after the app started it 3 times in a day"));
+        clock.Advance(AutoUpdater.HostStartsWindow);
+        for (var i = 0; i < 5 && processes.Started.Count == AutoUpdater.HostStartsAtMost; i++)
+        {
+            await auto.TickAsync();
+            clock.Advance(AutoUpdater.ReattachAtMost);
+            await Task.Delay(20);
+        }
+        Assert.Equal(AutoUpdater.HostStartsAtMost + 1, processes.Started.Count);
+        Assert.False(package.Applied);
+    }
+
+    // The app's own start keeps a Stop it finds in its turn (one queued ahead of it), never clearing it.
+    [Fact]
+    public async Task The_apps_own_start_refuses_a_stopped_host_and_keeps_its_marker()
+    {
+        Directory.CreateDirectory(manager.Layout.ProfileFolder);
+        var marker = Path.Combine(manager.Layout.ProfileFolder, HostLauncherContract.StopMarker);
+        File.WriteAllText(marker, "");
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => manager.StartUnlessStoppedAsync());
+        Assert.True(File.Exists(marker));
         Assert.Empty(processes.Started);
+    }
+
+    // The app could not start its host: an automatic install between turns goes ahead without it,
+    // as no host is there to run a turn or hold a question, and the release may be its fix (#7795).
+    [Fact]
+    public async Task An_automatic_install_goes_ahead_when_the_app_could_not_start_its_host()
+    {
+        prefs = prefs with { WhenUpdateReady = UpdateWhenReady.InstallBetweenTurns };
+        await channel.DisposeAsync();
+        await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the fake channel to close");
+        // The settle timer runs a tick of its own when the clock moves, so the install may be that one's.
+        for (var i = 0; i < 24 && !package.Applied; i++)
+        {
+            await auto.TickAsync();
+            clock.Advance(TimeSpan.FromMinutes(5));
+            await Task.Delay(20);
+        }
+        await Wait.UntilAsync(() => package.Applied, "the update installed without the host", why: () => string.Join("\n", log));
+        Assert.InRange(processes.Started.Count, 1, AutoUpdater.HostStartsAtMost);
+        Assert.Contains(log, line => line.Contains("the update installs without it"));
     }
 
     // A press sent back to waiting, or one whose app ended while it was asked to depart (its

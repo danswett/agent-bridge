@@ -81,6 +81,26 @@ public sealed partial class InboxStoreTests
     }
 
     [Fact]
+    // #9483: the host WAL counts every store, but a writer truncates only its own; another store's WAL over the cap must end the wait in
+    // bounded time even though this store's own checkpoint keeps succeeding.
+    public async Task Progress_gives_up_in_bounded_time_when_another_stores_wal_holds_the_host_cap()
+    {
+        var limits = StoreLimits.Default with { Wal = 1L << 20 };
+        using var s = Open(limits: limits);
+        var e = E(1);
+        Assert.Equal("ok", R(s, e));
+        var mine = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
+        using var other = Open("other", StoreLimits.Default with { CheckpointAbove = 64L << 20 });
+        long OtherWal() => Directory.GetFiles(root, "inbox.db-wal", SearchOption.AllDirectories).Where(f => f != mine + "-wal").Sum(f => new FileInfo(f).Length);
+        for (var seq = 1L; OtherWal() <= limits.Wal; seq++) { Assert.Equal("ok", R(other, E(seq, Big(96), session: $"s{seq}", account: "other"))); }
+        s.ProgressWaitMs = 500;
+        var wait = Task.Run(() => s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+        var refused = await Assert.ThrowsAsync<StoreBackpressureException>(() => wait.WaitAsync(TimeSpan.FromSeconds(15)));
+        Assert.Equal("backpressure: wal-wait", refused.Message);
+        Assert.True(s.WalWaits > 0 && s.CheckpointBusy == 0);
+    }
+
+    [Fact]
     public void Protected_answer_bytes_are_reserved_against_the_host_caps_before_ordinary_work()
     {
         using var s = Open(limits: StoreLimits.Default with { Payload = 1L << 20 });
@@ -89,23 +109,35 @@ public sealed partial class InboxStoreTests
     }
 
     [Fact]
-    public void The_session_ceiling_counts_progress_and_retained_progress_evidence_and_cancels_carry_no_body()
+    // §4: the session's 2 MiB holds live work only. Acknowledged answers leave it without using up its protected reserve: after many
+    // sequential questions, ordinary work still cannot take the two maximum answers' room, and questions keep cycling on a full session.
+    public void The_session_ceiling_counts_live_work_and_protects_answers_after_acked_ones_and_cancels_carry_no_body()
     {
         using var s = Open();
         var seq = 1L;
         Assert.Equal(["cancel-body", "ok"], new[] { R(s, E(seq, "x", Verb.CancelTurn)), R(s, E(seq++, "", Verb.CancelTurn)) });
-        while (R(s, E(seq, Big(256))) == "ok") { seq++; }
-        var (cycles, refused) = (0, "ok");
-        for (; cycles < 100; cycles++, seq++)
+        for (var i = 0; i < 12; i++, seq++)
         {
-            var answer = E(seq, Big(200), Verb.Answer);
-            if ((refused = R(s, answer)) != "ok") { break; }
+            var answer = E(seq, Big(256), Verb.Answer);
+            Assert.Equal("ok", R(s, answer));
             Settle(s, answer);
         }
-        Assert.Equal("backpressure: session", refused);
-        Assert.InRange(cycles, 2, 99);
+        while (R(s, E(seq, Big(256))) == "ok") { seq++; }
+        while (R(s, E(seq, "x")) == "ok") { seq++; }
+        Assert.Equal("backpressure: session", R(s, E(seq, "x")));
+        var (first, second) = (E(seq, Big(256), Verb.Answer), E(seq + 1, Big(256), Verb.Answer));
+        Assert.Equal(["ok", "ok", "backpressure: protected"], new[] { R(s, first), R(s, second), R(s, E(seq + 2, Big(256), Verb.Answer)) });
+        Settle(s, first);
+        Settle(s, second);
+        seq += 2;
+        for (var i = 0; i < 12; i++, seq++)
+        {
+            var answer = E(seq, Big(256), Verb.Answer);
+            Assert.Equal("ok", R(s, answer));
+            Settle(s, answer);
+        }
+        Assert.Equal("backpressure: session", R(s, E(seq, "x")));
     }
-
     [Fact]
     public void Settled_ordinary_mail_no_one_acks_never_wedges_its_session_but_live_mail_still_backpressures()
     {
@@ -122,6 +154,28 @@ public sealed partial class InboxStoreTests
         for (; (refused = R(s, E(seq))) == "ok"; seq++) { live++; }
         Assert.Equal("backpressure: session", refused);
         Assert.InRange(live, 2, 99);
+    }
+
+    [Fact]
+    // A steer settled at its turn's end stays provider-admitted (never claimed ingested) but is final: its body goes, it leaves the session's
+    // quota, it can be acknowledged and collected, so a session steered many times never refuses ordinary mail.
+    public void Settled_steers_release_their_body_and_quota_and_can_be_acknowledged_and_collected()
+    {
+        using var s = Open();
+        var steered = new List<Envelope>();
+        for (var seq = 1L; seq <= 100; seq++)
+        {
+            var e = E(seq);
+            steered.Add(e);
+            Assert.Equal("ok", R(s, e));
+            Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+            Assert.Null(s.Transition(e.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted, false, AgentBridge.Inbox.Host.InboxHost.SteerSettled)));
+            Assert.Null(s.Load(e.Fields.OperationId));
+        }
+        Assert.Equal("illegal-transition", s.Transition(steered[0].Fields.OperationId, 3, new Receipt(S.ProviderAdmitted).Move(S.Processed)));
+        Assert.Equal(100, s.AckSettled("ls", Verb.Append));
+        now += InboxStore.Retention;
+        Assert.Equal(100, s.Collect());
     }
 
     [Fact]
@@ -149,6 +203,7 @@ public sealed partial class InboxStoreTests
         using (var s = Open()) { s.Admit(E(1, origin: agent)); }
         var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
         var before = new FileInfo(file).Length;
+        long charged;
         using (var s = Open())
         {
             for (var i = 0; i < n; i++)
@@ -161,8 +216,32 @@ public sealed partial class InboxStoreTests
                 Assert.Null(s.Transition(id, InboxStore.MaxRevisions - 1, new Receipt(S.Processed, false, reason)));
                 Assert.Equal("illegal-transition", s.Transition(id, InboxStore.MaxRevisions, new Receipt(S.Processed, false, reason)));
             }
+            charged = s.Usage().Metadata - InboxStore.MetaPerOp; // #8568: the settled rows' real-size charge still covers their pages
         }
-        Assert.InRange(new FileInfo(file).Length - before, 1, n * InboxStore.MetaPerOp);
+        Assert.InRange(new FileInfo(file).Length - before, 1, charged);
+    }
+
+    // #8568: the real-size charge covers the pages of short settled mail too, the common case it reprices.
+    [Fact]
+    public void The_real_size_charge_covers_the_pages_short_settled_mail_writes()
+    {
+        using (var s = Open()) { s.Admit(E(1)); }
+        var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
+        var before = new FileInfo(file).Length;
+        long charged;
+        using (var s = Open(limits: StoreLimits.Default with { Wal = 1L << 30, WalBackpressure = 1L << 30, CheckpointAbove = 1L << 30, SessionBytes = 64L << 20 }))
+        {
+            for (var i = 0; i < 600; i++)
+            {
+                var e = E(i + 2, session: $"s{i % 7}");
+                Assert.Equal("ok", R(s, e));
+                Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+                Assert.Null(s.Transition(e.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted).Move(S.Processed)));
+            }
+            charged = s.Usage().Metadata - InboxStore.MetaPerOp;
+            s.Pragma("wal_checkpoint(TRUNCATE)");
+        }
+        Assert.InRange(new FileInfo(file).Length - before, 1, charged);
     }
 
     [Fact]

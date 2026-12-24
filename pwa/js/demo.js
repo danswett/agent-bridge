@@ -53,6 +53,7 @@ import { blobIdOf, fromBase64url, openBlob, storedSize, toBase64url } from './bl
 import { SIGN_IN } from './auth-state.js';
 import { HISTORY, checkHistoryRequest } from './history.js';
 import { INBOX } from './inbox.js';
+import { sessionStatus } from './status.js';
 
 const BLOB_FILE_MAX = 100 * 1024 * 1024;
 
@@ -84,6 +85,7 @@ export class DemoConnection {
 
   constructor(hosts, { known = null } = {}) {
     this.hosts = new Map(hosts.map((h) => [h.machine.id, h]));
+    for (const h of hosts) { h.changed = () => this.emit('registry'); }
     this.presence = hosts.map((h) => ({ id: h.machine.id, name: h.machine.name, kind: 'host' }));
     this.known = known;
   }
@@ -109,6 +111,22 @@ export class DemoConnection {
     t.peerName = host.machine.name;
     return t;
   }
+
+  // The relay's registry as the Fleet page reads it (#7658): each online machine's roster record,
+  // made from its DemoHost when asked. A test sets host.load to a band ({ value, state, measuredAt }).
+  registry = {
+    snapshot: () => this.presence.map(({ id, name }) => {
+      const host = this.hosts.get(id);
+      const at = new Date().toISOString();
+      const sessions = [...host.sessions.values()].map((s) => ({
+        id: s.id, node: id, name: s.displayTitle || s.title, since: s.statusSince ?? at,
+        state: s.status === 'errored' ? 'errored' : sessionStatus(s).tone === 'needs' ? 'awaitingAnswer' : ['working', 'ending'].includes(s.status) ? s.status : 'idle',
+        ...(s.model ? { model: s.model } : {}), ...(s.effort ? { effort: s.effort } : {}), ...(s.context ? { contextTier: s.context } : {}),
+      }));
+      const health = host.load ? { load: { ...host.load, observedAt: at } } : {};
+      return { id, name, online: true, live: true, lastSeen: at, verified: false, record: { sessions, health } };
+    }),
+  };
 
   // A machine leaves presence (its channels end with it) or comes back.
   setOnline(id, online) {
@@ -174,10 +192,14 @@ export class DemoHost {
   launchLog = [];
   #launchScript = [];
   launchOptions = demoLaunchOptions();
+  // What launch.options answers is at this version, from a host that announces changes (noticing).
+  launchOptionsVersion = 1;
   // The other machine's sessions, as it offers them for a transfer.
   remote = { hostId: '3f9a2c71b0de4a5f8c6d7e8f9a0b1c2d', machineName: 'Studio PC', resumable: demoRemoteResumable() };
   // How long Studio PC takes to say what it offers, for a test of a slow machine.
   remoteDelayMs = 0;
+  // How long the machines in remoteSilent take to be given up on, after Studio PC has answered.
+  remoteSilentDelayMs = 0;
   // launch.trust.answer: outcomes by request, every request as received, and the next outcomes.
   trustAnswers = new Map();
   trustLog = [];
@@ -241,12 +263,13 @@ export class DemoHost {
   // diagnosticsReason: why this channel does not offer it, absent when it does (#1947).
   // history: false plays a host from before session.history (#292), which does not offer it.
   // inbox: true, one that offers #5868's person inbox verbs to this device (#5891).
-  constructor(fixture, { readOnly = null, machineId = 'demo', machineName = 'Demo machine', answerDelayMs = 700, answering = true, replying = answering, attaching = replying, large = attaching, stopping = answering, approving = answering, confirming = approving, stopWindowMs = 10000, usage = true, launching = answering, transferring = launching, trusting = launching, updating = false, updatingNow = false, signingIn = false, progress = true, diagnosing = false, diagnosticsReason = null, history = true, inbox = false } = {}) {
+  // noticing: true, one that announces each change to what launch.options answers (#7698).
+  constructor(fixture, { readOnly = null, machineId = 'demo', machineName = 'Demo machine', answerDelayMs = 700, answering = true, replying = answering, attaching = replying, large = attaching, stopping = answering, approving = answering, confirming = approving, stopWindowMs = 10000, usage = true, launching = answering, transferring = launching, trusting = launching, updating = false, updatingNow = false, signingIn = false, progress = true, diagnosing = false, diagnosticsReason = null, history = true, inbox = false, noticing = false } = {}) {
     this.machine = { id: machineId, name: machineName, os: 'windows', hostVersion: '0.1.0', dev: true, ...(readOnly ? { readOnly } : {}), ...(!diagnosing && diagnosticsReason ? { diagnosticsReason } : {}) };
     this.usage = demoUsage();
     this.answerDelayMs = answerDelayMs;
     this.stopWindowMs = stopWindowMs;
-    this.capabilities = ['sessions.read', ...(answering ? ['sessions.answer'] : []), ...(answering && approving ? ['sessions.approve'] : []), ...(answering && confirming ? [ESCAPED_CAPABILITY] : []), ...(replying ? ['sessions.reply'] : []), ...(replying && attaching ? ['sessions.attach'] : []), ...(replying && attaching && large ? ['sessions.attach.blob'] : []), ...(stopping ? ['sessions.stop'] : []), ...((answering || replying) && progress ? ['sessions.progress'] : []), ...(usage ? [USAGE.capability] : []), ...(launching ? [LAUNCH.capability] : []), ...(launching && transferring ? [TRANSFER.capability] : []), ...(launching && trusting ? [TRUST.capability] : []), ...(updating ? [UPDATE.capability] : []), ...(signingIn && answering ? [SIGN_IN.capability] : []), ...(diagnosing ? [DIAGNOSTICS.capability] : []), ...(history ? [HISTORY.capability] : []), ...(inbox ? [INBOX.capability] : [])];
+    this.capabilities = ['sessions.read', ...(answering ? ['sessions.answer'] : []), ...(answering && approving ? ['sessions.approve'] : []), ...(answering && confirming ? [ESCAPED_CAPABILITY] : []), ...(replying ? ['sessions.reply'] : []), ...(replying && attaching ? ['sessions.attach'] : []), ...(replying && attaching && large ? ['sessions.attach.blob'] : []), ...(stopping ? ['sessions.stop'] : []), ...((answering || replying) && progress ? ['sessions.progress'] : []), ...(usage ? [USAGE.capability] : []), ...(launching ? [LAUNCH.capability] : []), ...(launching && noticing ? [LAUNCH.notice] : []), ...(launching && transferring ? [TRANSFER.capability] : []), ...(launching && trusting ? [TRUST.capability] : []), ...(updating ? [UPDATE.capability] : []), ...(signingIn && answering ? [SIGN_IN.capability] : []), ...(diagnosing ? [DIAGNOSTICS.capability] : []), ...(history ? [HISTORY.capability] : []), ...(inbox ? [INBOX.capability] : [])];
     if (diagnosing) { this.diagnostics = demoDiagnostics(); }
     if (updating) {
       this.update = { current: '0.1.0', installer: true, available: '0.2.0', notes: 'Updates from your phone', checkedAt: now(), phase: 'idle', automatic: false };
@@ -348,7 +371,7 @@ export class DemoHost {
       case LAUNCH.options:
         // A read-only host still says what waits on it (a folder-trust question), as a real one does.
         if (!this.capabilities.includes(LAUNCH.capability) && !this.machine.readOnly) { break; }
-        return reply(clone(this.launchOptions));
+        return reply({ ...clone(this.launchOptions), ...(this.capabilities.includes(LAUNCH.notice) ? { version: this.launchOptionsVersion } : {}) });
       case LAUNCH.launch:
         if (!this.capabilities.includes(LAUNCH.capability)) { break; }
         return this.#launch(data, reply);
@@ -485,6 +508,9 @@ export class DemoHost {
   scriptAnswers(outcomes) { this.#script.push(...outcomes); }
 
   scriptReplies(outcomes) { this.#replyScript.push(...outcomes); }
+
+  // What became of the replies it queued, as its journal then answers a repeat of one.
+  settleQueued(result) { for (const d of this.replies.values()) { const was = d.result; d.result = was.then((r) => r.outcome === 'queued' ? result : r); } }
 
   scriptStops(outcomes) { this.#stopScript.push(...outcomes); }
 
@@ -982,6 +1008,12 @@ export class DemoHost {
     for (const t of this.transports) { if (t.usageSubscribed) { this.#event(t, USAGE.update, report); } }
   }
 
+  // What launch.options answers changes, announced as a noticing host does (launch.options.changed).
+  changeLaunchOptions(patch) {
+    this.launchOptions = { ...this.launchOptions, ...patch };
+    if (this.capabilities.includes(LAUNCH.notice)) { this.#broadcast(LAUNCH.changed, { version: ++this.launchOptionsVersion }); }
+  }
+
   #broadcast(ev, data) {
     for (const t of this.transports) { if (t.subscribed) { this.#event(t, ev, data); } }
   }
@@ -991,12 +1023,14 @@ export class DemoHost {
     this.sessions.set(s.id, s);
     this.revision++;
     this.#broadcast('session.upsert', withoutHistory(s));
+    this.changed?.();
   }
 
   remove(id) {
     this.sessions.delete(id);
     this.revision++;
     this.#broadcast('session.remove', { id });
+    this.changed?.();
   }
 
   // What holds discovery ({ reason, agents }), or null once nothing does, as discovery.changed.
@@ -1365,9 +1399,24 @@ export async function demoTransfers(host, targetId) {
   const studio = await P256KeyPair.generate();
   const deviceId = await deviceIdOf(me.public);
   return {
-    remotes: async () => {
-      await new Promise((r) => { setTimeout(r, host.remoteDelayMs); });
-      return [{ hostId: host.remote.hostId, machineName: host.remote.machineName, key: studio.public, resumable: host.remote.resumable.map(({ bytes, ...r }) => r) }];
+    // As main.js: only, one machine's again; onUpdate, each answer as it comes (collectRemote).
+    remotes: async ({ only = null, onUpdate } = {}) => {
+      const wait = (ms) => new Promise((r) => { setTimeout(r, ms); });
+      const mine = (list) => list.filter((m) => !only || m.hostId === only);
+      await wait(host.remoteDelayMs);
+      // Tests name machines in host.remoteSilent that did not answer, as collectRemote reports them: Studio PC among them too.
+      const silent = host.remoteSilent ?? [];
+      const { hostId, machineName } = host.remote;
+      const answered = mine([silent.includes(machineName) ? { hostId, machineName, failed: true }
+        : { hostId, machineName, key: studio.public, resumable: host.remote.resumable.map(({ bytes, ...r }) => r) }]);
+      const quiet = mine(silent.map((name, i) => ({ hostId: `silent-${i}`, machineName: name, failed: true })).filter((m) => m.machineName !== machineName));
+      if (host.remoteSilentDelayMs && quiet.length) {
+        onUpdate?.(answered, quiet.map((m) => m.hostId));
+        await wait(host.remoteSilentDelayMs);
+      }
+      const all = [...answered, ...quiet];
+      onUpdate?.(all, []);
+      return all;
     },
     sign: (remote, session) => signTransfer({ key: me, deviceId, machinePublic: remote.key, session, to: targetId }),
   };

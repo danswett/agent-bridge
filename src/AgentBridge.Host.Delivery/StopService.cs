@@ -79,6 +79,10 @@ public sealed class StopOptions
 
     // Asks the session's keeper to end its runtime gracefully; true when asked. Null (until r-t wires it) skips straight to termination.
     public Func<string, CancellationToken, Task<bool>>? InboxEnd { get; init; }
+
+    // Chief (Dec 15): where an end that leaves text in a session's input box untyped keeps that text (EndedDrafts), for the person to
+    // recover; it is never submitted. Null keeps nothing.
+    public string? DraftsFolder { get; init; }
 }
 
 // Ends a session the way agent-ha-bridge's End session does (hooks/daemon-launch.ps1,
@@ -103,6 +107,8 @@ public sealed class StopOptions
 public sealed partial class StopService : ISessionStopper
 {
     static readonly KeyPlan ExitKeys = new([new KeySend("/exit", true, CopilotPlanner.ReplyEnterDelayMs, 0)]);
+    // The longest an end waits on its one extra screen read to keep a draft.
+    static readonly TimeSpan DraftReadBudget = TimeSpan.FromSeconds(2);
     public const string ComposerRefusal = "the input box is occupied or could not be verified; clear it at the machine; the session was not ended";
 
     readonly ISessionSource source;
@@ -158,7 +164,7 @@ public sealed partial class StopService : ISessionStopper
     public Task<StopResult> StopAuditedAsync(StopRequest request, Func<int, DateTimeOffset, bool>? beforeDispatch,
         CancellationToken cancellationToken = default, string? principal = null, Action? onConflict = null,
         Action? onReplay = null, bool personConfirmation = true, bool fleetRecovery = false,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch = null, Action? voidDispatch = null, bool force = false, bool agentEnd = false)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch = null, Action? voidDispatch = null, bool force = false, bool agentEnd = false, bool byRecord = false)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Task.FromResult(Refused("request must be a UUID")); }
         if (!personConfirmation && request.Confirm is not null) { return Task.FromResult(Refused("person-required")); }
@@ -166,7 +172,7 @@ public sealed partial class StopService : ISessionStopper
         // force (an agent's fleet end that its rule allowed, owner Dec 15): a session that is not idle is ended without confirmation and
         // without typing into it, as one asking is. Never with a person's confirmation or a recovery.
         if (force && (personConfirmation || fleetRecovery)) { return Task.FromResult(Refused("person-required")); }
-        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch, force, agentEnd), result =>
+        return requests.Once(key, () => EndAsync(request, key, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch, force, agentEnd, byRecord), result =>
             log($"end {key.ToString()[..8]} for {Short(request.Id)}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Forced == true ? " (terminated)" : "")}{(result.Reason is null ? "" : $" ({result.Reason})")}"),
             owner: (principal, request.Id), foreign: () =>
             {
@@ -176,7 +182,7 @@ public sealed partial class StopService : ISessionStopper
     }
 
     async Task<StopResult> EndAsync(StopRequest request, Guid key, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch, bool force = false, bool agentEnd = false)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch, bool force = false, bool agentEnd = false, bool byRecord = false)
     {
         Session session;
         int processId;
@@ -240,7 +246,7 @@ public sealed partial class StopService : ISessionStopper
         StopResult result;
         try
         {
-            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch, force, agentEnd); }
+            try { result = await EndProcessAsync(session, processId, startedAt, confirmed, beforeDispatch, personConfirmation, fleetRecovery, beforeTreeDispatch, voidDispatch, force, agentEnd, byRecord); }
             catch (Exception e)
             {
                 log($"end of {Short(session.Id)} (pid {processId}) failed part way: {e.Message}");
@@ -278,7 +284,7 @@ public sealed partial class StopService : ISessionStopper
     // be a while if another session is being typed into: a session that has started working
     // or asking meanwhile needs a second press like any other.
     async Task<StopResult> EndProcessAsync(Session session, int pid, DateTimeOffset startedAt, bool confirmed, Func<int, DateTimeOffset, bool>? beforeDispatch, bool personConfirmation, bool fleetRecovery,
-        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch, bool force = false, bool agentEnd = false)
+        Func<int, DateTimeOffset, bool>? beforeTreeDispatch, Action? voidDispatch, bool force = false, bool agentEnd = false, bool byRecord = false)
     {
         StopResult? CheckAgent(bool rootExited = false, bool authorizeDispatch = true)
         {
@@ -287,9 +293,12 @@ public sealed partial class StopService : ISessionStopper
             if (probe.Active() is { } changed) { return Refused(changed); }
             var row = source.GetForStop(session.Id);
             var current = row ?? (rootExited ? session : null);
+            // An end by the record (#9129), a recovery of a hung or errored session included, is not held back by a discovery hold:
+            // its process is checked below, and a recovery still has to be Recoverable. Only byRecord (the provenance) exempts it;
+            // agentEnd alone, a direct end not by the record, stays held (#9141 review).
             // A saved session's lane error is a cached copy: once the row has left discovery,
             // only Error or NotResponding attention can still back recovery of its tree.
-            if (source.Held is not null || current is null
+            if (source.Held is not null && !byRecord || current is null
                 || !force && !agentEnd && (fleetRecovery ? !Recoverable(current, lane: row is not null) : current.Status != SessionStatus.Idle || current.QueueDeferral?.LaneError is not null))
             { return new(StopOutcome.Confirm, "person-required"); }
             if (Hold(current, force, agentEnd, () => ConfirmationHint(current, unaged: true, recovery: fleetRecovery)) is not null) { return new(StopOutcome.Confirm, "person-required"); }
@@ -351,6 +360,34 @@ public sealed partial class StopService : ISessionStopper
                 { log($"end of {Short(session.Id)} could not bind its tree: {capture.Diagnostic}"); return Failed("still-running"); }
                 if (!personConfirmation && CheckAgent() is { } agentRefusal) { return agentRefusal; }
                 var parked = fleetRecovery && now.QueueDeferral?.LaneError is not null;
+                // An end that types nothing keeps what the box holds (Chief, Dec 15): read from the screen already read, or read once now
+                // (never again after a read that failed), bounded so it cannot eat the grace. Never for an inbox-owned session, whose console is not read.
+                async Task KeepDraftAsync(IReadOnlyList<string>? rows, bool reread = true)
+                {
+                    if (options.DraftsFolder is not { } folder) { return; }
+                    if (rows is null)
+                    {
+                        var budget = options.Grace - options.Time.GetElapsedTime(began);
+                        if (!reread || budget <= TimeSpan.Zero) { return; }
+                        var reading = injector.ReadScreenAsync(pid, deadline.Token);
+                        try { rows = (await reading.WaitAsync(budget < DraftReadBudget ? budget : DraftReadBudget, options.Time, deadline.Token))?.Rows; }
+                        catch (Exception e) when (e is not OutOfMemoryException)
+                        {
+                            _ = reading.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+                            log($"end of {Short(session.Id)} could not read its input box to keep a draft: {e.GetType().Name}");
+                        }
+                    }
+                    if (rows is null) { return; }
+                    // Keeping a draft never stops the end: whatever reading or writing it throws is logged by type, and the end goes on.
+                    try
+                    {
+                        if (SubmitGuard.Draft(now.Agent, rows) is not { } draft) { return; }
+                        var kept = EndedDrafts.Save(folder, session.Id, draft.Text, draft.Partial, options.Time.GetUtcNow());
+                        log($"kept the unsubmitted draft of {Short(session.Id)} ({draft.Text.Length} characters{(draft.Partial ? ", its top cut off" : "")}) in {kept}");
+                    }
+                    catch (Exception e) when (e is not OutOfMemoryException)
+                    { log($"end of {Short(session.Id)} could not keep its draft: {e.GetType().Name}"); }
+                }
                 if (options.InputOwnership?.InboxOwns(session.Id) == true)
                 {
                     // r-s: no key and no screen read for an inbox-owned session. Its keeper ends the runtime; the held process is then
@@ -381,6 +418,7 @@ public sealed partial class StopService : ISessionStopper
                     if (screen?.Rows is not { } rows || SubmitGuard.ForStop(now.Agent, rows) is not { } box)
                     {
                         if (Occupied() is { } occupied) { return occupied; }
+                        await KeepDraftAsync(screen?.Rows, reread: false);
                     }
                     else
                     {
@@ -409,10 +447,14 @@ public sealed partial class StopService : ISessionStopper
                         }
                         if (typing.Status == InjectionStatus.NothingTyped && fenceRefusal is not null) { return fenceRefusal; }
                         if (untyped && typing.Status == InjectionStatus.NothingTyped)
-                        { log($"{Short(session.Id)} (pid {pid}) stopped being idle before /exit, so it is not typed"); }
+                        {
+                            log($"{Short(session.Id)} (pid {pid}) stopped being idle before /exit, so it is not typed");
+                            await KeepDraftAsync(null);
+                        }
                         else if (typing is { Status: InjectionStatus.NothingTyped, Detail: Windows.WorkerInjector.ScreenChanged } && pendingWorker is null)
                         {
                             if (Occupied() is { } occupied) { return occupied; }
+                            await KeepDraftAsync(null);
                         }
                         else
                         {
@@ -430,6 +472,7 @@ public sealed partial class StopService : ISessionStopper
                         : notReady is not null
                         ? $"{Short(session.Id)} (pid {pid}) has not been seen ready since it was started here, so /exit is not typed"
                         : $"{Short(session.Id)} (pid {pid}) is asking a question, so /exit is not typed");
+                    await KeepDraftAsync(null);
                 }
             }
             finally { if (ownsTyping && pendingWorker is null) { gate.DoneTyping(); } }

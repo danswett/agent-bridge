@@ -68,12 +68,13 @@ public partial class AgentLiteSenderTests
         Assert.Equal(["notes.txt", "shot.png"], deliver.Files!.Select(f => f.Name));
         Assert.Equal([bytes.Length, 3L], deliver.Files!.Select(f => f.Size));
         Assert.Equal(Attachments.Base64Url(System.Security.Cryptography.SHA256.HashData(bytes)), deliver.Files![0].Sha256);
+        Assert.Equal(deliver.Files, result.Files);
         Assert.True(Held(files, deliver.Files!, LiteAttachments.Peer(Self, Caller.Session)));
         Assert.False(Held(files, deliver.Files!, LiteAttachments.Peer(Self, "another-session")));
     }
 
     [Fact]
-    public async Task Files_to_another_machine_or_from_a_script_are_refused_before_anything_is_read_or_sent()
+    public async Task Files_to_another_machine_without_a_blob_store_or_from_a_script_are_refused_before_anything_is_read_or_sent()
     {
         using var r = new Rig();
         using var files = new Files();
@@ -177,6 +178,30 @@ public partial class AgentLiteSenderTests
     [InlineData("""{"id":"0b8e5b52-4f1e-4c0e-9d0a-111111111111"}""")]
     public void A_malformed_file_list_is_unreadable(string list) =>
         Assert.Null(LiteAttachments.Read(JsonDocument.Parse($$"""{"attachments":{{list}}}""").RootElement));
+
+    // A share or a device is never opened for a file an agent names: the host would reach out as the person, or read a device.
+    [Theory]
+    [InlineData(@"\\server\share\a.txt")]
+    [InlineData(@"\\?\C:\a.txt")]
+    [InlineData(@"\\.\PhysicalDrive0")]
+    [InlineData("//server/share/a.txt")]
+    [InlineData(@"\/server\share\a.txt")]
+    public async Task A_share_or_device_path_is_refused_before_anything_is_opened_or_sent(string path)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var r = new Rig();
+        using var files = new Files();
+        var deliver = new FileDeliver(new LiteDelivery(true, null));
+        ReceivingSelf(r, deliver);
+
+        var result = await WithFiles(r, files).SendAsync(Caller, new LiteSendInput(Self, "agent-b2", "hi") { Files = [path] }, default);
+
+        Assert.Equal(LiteKind.Refused, result.Kind);
+        Assert.Contains("this machine's own disks", result.Code);
+        Assert.Equal(0, r.Link.Opened);
+        Assert.Equal(0, files.Store.Count);
+        Assert.True(LiteAttachments.LocalPath(@"C:\a.txt"));
+    }
 
     [Fact]
     public void Files_bind_unambiguously_and_none_bind_the_text_alone()

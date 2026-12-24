@@ -6,9 +6,13 @@ using Xunit;
 
 [Trait("Category", "Network")]
 [Trait("Category", "Process")]
+[Collection(WallClockTimingCollection.Name)]
 public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
 {
     const string Principal = "agent:test/parent";
+    // Every launch here creates a real git worktree, which a loaded release runner can take past the fixture's 10 s (#9040;
+    // trains 50723290100 and 50751316476). Each use is an upper bound, so a longer one only slows a failure.
+    static new readonly TimeSpan Patience = TimeSpan.FromSeconds(90);
 
     LaunchService Service(bool isolated = true, int limit = 10, Func<WorkspaceConfig, WorktreeResult, string, string?>? check = null, string? workspaceDirectory = null,
         int queueMax = 32, TimeSpan? queueWait = null, TimeProvider? time = null)
@@ -266,8 +270,11 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
         await WaitForLogAsync($"launch {next.Request![..8]}: queued at position 1");
 
         AnswerTrust();
-        Assert.Equal(LaunchOutcome.Started, (await waiting.WaitAsync(Patience)).Outcome);
-        Assert.Equal(LaunchOutcome.Started, (await after.WaitAsync(Patience)).Outcome);
+        // Both start through real git worktree work that a loaded runner can take well past Patience over
+        // (https://github.com/danswett/agent-bridge/issues/8032); the wait only bounds a failure.
+        var gitPatience = TimeSpan.FromSeconds(90);
+        Assert.Equal(LaunchOutcome.Started, (await waiting.WaitAsync(gitPatience)).Outcome);
+        Assert.Equal(LaunchOutcome.Started, (await after.WaitAsync(gitPatience)).Outcome);
         Assert.Equal(3, starter.Specs.Count);
         foreach (var spec in starter.Specs) { await Unlocked(spec.WorkingDirectory); }
     }

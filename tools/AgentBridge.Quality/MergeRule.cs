@@ -28,6 +28,7 @@ sealed class MergeRuleConfig
     public List<string> SensitivePaths { get; set; } = [];
     public SizeCapConfig? SizeCap { get; set; }
     public OutcomeGuardConfig? OutcomeGuard { get; set; }
+    public DesignLineConfig? DesignLine { get; set; }
     public AutoArmConfig AutoArm { get; set; } = new();
 
     public static MergeRuleConfig Parse(string yaml)
@@ -94,6 +95,7 @@ sealed class MergeRuleConfig
             throw new FormatException("codex_waiver needs CODEX_WAIVER and a description with no surrounding spaces.");
         config.SizeCap?.Validate();
         config.OutcomeGuard?.Validate();
+        config.DesignLine?.Validate();
         (config.AutoArm ??= new()).Validate(config);
         return config;
     }
@@ -226,6 +228,10 @@ sealed record PullRequestFacts(
     public string Title { get; init; } = "";
     /// <summary>The description, read only with the head's checks (outcome_guard's statement).</summary>
     public string Body { get; init; } = "";
+    /// <summary>When it was opened (design_line's cutover); null when not read, which design_line judges.</summary>
+    public DateTimeOffset? CreatedAt { get; init; }
+    /// <summary>Docs its Design: line names that the diff doesn't change and that aren't at the head (MergeRuleCommand.MissingDocs).</summary>
+    public IReadOnlyList<string> MissingDocs { get; init; } = [];
     public long? Whole { get; init; }
 
     /// <summary>Every other check run and status on the head (MergeRuleCommand.ReadChecks says which count).</summary>
@@ -240,8 +246,24 @@ sealed record PullRequestFacts(
     /// <summary>False when the pull request has more labels than were read: a hold could be among the rest.</summary>
     public bool LabelsComplete { get; init; } = true;
 
+    /// <summary>The CI pull_request run the verdict counts, and its creation time: freshness (#8304 D3), logged in shadow and judged when enforced.</summary>
+    public long? TestedRunId { get; init; }
+    public DateTimeOffset? TestedAt { get; init; }
+
+    /// <summary>Enforced freshness (FRESHNESS_RULE=on): why the tested base is refused (too old, or its age unreadable); null when it isn't or the rule is off.</summary>
+    public string? Stale { get; init; }
+
     /// <summary>Whether the CODEX_WAIVER variable is "on" (codex_waiver): off unless set.</summary>
     public bool CodexWaiverOn { get; init; }
+
+    /// <summary>The top of a native stack on the base (MergeRuleCommand.StackOf): judged though it isn't into the base, with every layer under it.</summary>
+    public bool StackTop { get; init; }
+
+    /// <summary>A layer under a native stack's top: never judged by itself; its verdict is part of the top's, its size measured on its own base.</summary>
+    public bool StackLayer { get; init; }
+
+    /// <summary>Why a stack's top can't be judged (its stack unreadable, broken or too deep, or it is no longer the top): it fails closed with this.</summary>
+    public string? StackProblem { get; init; }
 }
 
 /// <summary>The `merge-rule` status to post: success, pending, failure or error, and why.</summary>
@@ -286,7 +308,7 @@ static class MergeRule
     /// </summary>
     public static MergeVerdict? Evaluate(MergeRuleConfig config, MainFact main, PullRequestFacts pr)
     {
-        if (pr.State != "OPEN" || pr.BaseRef != config.Base)
+        if (pr.State != "OPEN" || pr.BaseRef != config.Base && !pr.StackTop && !pr.StackLayer)
             return null;
         var sha = Short(pr.HeadSha);
         var failures = new List<string>();
@@ -306,6 +328,9 @@ static class MergeRule
             failures.Add($"held by the label '{label}'");
         if (!pr.LabelsComplete)
             failures.Add("it has more labels than the rule reads, so a hold label could be hidden");
+        // Freshness (owner, Dec 17): a time bound on the tested base, fail closed, and no label exempts it, fixes-main included.
+        if (pr.Stale is not null)
+            failures.Add(pr.Stale);
 
         // Copilot's review of the exact head, by the bot itself, that actually completed. Copilot
         // posts an error, a billing failure, a refusal or a review that didn't run in full as a
@@ -326,6 +351,8 @@ static class MergeRule
             failures.Add(size.Failure);
         if (outcome is not null)
             failures.Add(outcome);
+        if (pr.FullyRead && config.DesignLine?.Evaluate(pr) is { } design)
+            failures.Add(design);
         var marked = MarkedSecurity(config, pr);
         var needsReceipt = marked || (pr.FullyRead && (sensitive.Count > 0 || !pr.FilesComplete));
         // A file list GitHub cut short could hide a sensitive file, so it counts as one.
@@ -529,7 +556,7 @@ static class MergeRule
 
     internal static string Capitalize(string s) => s.Length == 0 ? s : char.ToUpperInvariant(s[0]) + s[1..];
 
-    static string Truncate(string s) => s.Length <= MaxDescription ? s : s[..(MaxDescription - 1)] + "…";
+    internal static string Truncate(string s) => s.Length <= MaxDescription ? s : s[..(MaxDescription - 1)] + "…";
 
     /// <summary>Control characters shown as \uXXXX, so a path with a line break can't break a status or a log line.</summary>
     public static string Printable(string s)

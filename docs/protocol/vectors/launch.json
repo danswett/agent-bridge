@@ -1438,6 +1438,53 @@
           }
         },
         {
+          "name": "versioned",
+          "json": {
+            "agents": [
+              {
+                "id": "copilot",
+                "label": "Copilot CLI",
+                "kind": "copilot",
+                "models": [
+                  "claude-opus-5.5",
+                  "gpt-5.6-sol"
+                ],
+                "efforts": [
+                  "low",
+                  "high"
+                ],
+                "contexts": [
+                  "1m"
+                ],
+                "profiles": [
+                  "work"
+                ],
+                "defaults": {
+                  "model": "claude-opus-5.5",
+                  "effort": "high",
+                  "context": "1m",
+                  "profile": "work"
+                },
+                "attachments": true
+              }
+            ],
+            "workspaces": [
+              {
+                "label": "agent-bridge",
+                "path": "C:\\src\\agent-bridge",
+                "isolate": true
+              }
+            ],
+            "resumable": [],
+            "defaults": {
+              "agent": "copilot",
+              "workspace": "agent-bridge",
+              "permissions": "ask"
+            },
+            "version": 7
+          }
+        },
+        {
           "name": "a-count-left-out-of-zero-reads-as-absent",
           "json": {
             "defaults": {
@@ -1695,6 +1742,34 @@
           "refusedBy": "parse"
         }
       ]
+    },
+    "LaunchOptionsChanged": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "changed",
+          "json": {
+            "version": 7
+          }
+        },
+        {
+          "name": "missing-version",
+          "json": {},
+          "reads": {
+            "version": 0
+          }
+        },
+        {
+          "name": "wrong-type-version",
+          "json": {
+            "version": "many"
+          },
+          "reads": {
+            "version": 0
+          }
+        }
+      ],
+      "refused": []
     },
     "ResumableIncomplete": {
       "direction": "host",

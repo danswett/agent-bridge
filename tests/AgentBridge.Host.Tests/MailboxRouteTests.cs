@@ -81,12 +81,13 @@ public sealed class MailboxRouteTests
     }
 
     [Fact]
-    public void Default_on_still_types_to_a_Copilot_session_without_a_proven_reader_and_to_Claude_or_Codex()
+    public void Default_on_still_types_to_a_session_without_a_proven_reader_and_to_Codex()
     {
         var mode = Mode("{}");
         Assert.Equal(new RouteDecision(MessageRoute.Typed), Route(mode: mode, fleet: false));
-        doors.Advertise(target);
         Assert.Equal(MessageRoute.Typed, Route(mode: mode, agent: AgentKind.Claude).Route);
+        doors.Advertise(target);
+        Assert.Equal(MessageRoute.Mailbox, Route(mode: mode, agent: AgentKind.Claude, fleet: false).Route);
         Assert.Equal(MessageRoute.Typed, Route(mode: mode, agent: AgentKind.Codex).Route);
         Assert.Equal(MessageRoute.Mailbox, Route(mode: mode, fleet: false).Route);
         Assert.Equal(MessageRoute.Typed, Route(mode: mode, incarnation: target with { Pid = 43 }).Route);
@@ -156,11 +157,14 @@ public sealed class MailboxRouteTests
         Assert.Equal(MessageRoute.Typed, Route().Route);
     }
 
+    // Chief S54: a Claude Code session with a proven reader gets the doorbell and mailbox as Copilot does; Codex and the rest stay typed.
     [Fact]
-    public void Claude_and_other_agents_keep_the_typed_route()
+    public void Claude_with_a_proven_reader_gets_the_mailbox_and_other_agents_keep_the_typed_route()
     {
-        doors.Advertise(target);
         Assert.Equal(MessageRoute.Typed, Route(agent: AgentKind.Claude).Route);
+        doors.Advertise(target);
+        Assert.Equal(MessageRoute.Mailbox, Route(agent: AgentKind.Claude).Route);
+        Assert.Equal(MessageRoute.Typed, Route(mode: MessageDeliverySettings.Fleet, agent: AgentKind.Claude, fleet: false).Route);
         Assert.Equal(MessageRoute.Typed, Route(agent: AgentKind.Codex).Route);
         Assert.Equal(MessageRoute.Typed, Route(agent: AgentKind.Unknown).Route);
     }
@@ -182,7 +186,7 @@ public sealed class MailboxRouteTests
         doors.Advertise(target);
         Assert.False(MailboxRouting.MayMigrate(MessageDeliverySettings.Off, AgentKind.Copilot, true, MailboxHealth.Healthy, readers, target));
         Assert.False(MailboxRouting.MayMigrate(MessageDeliverySettings.Fleet, AgentKind.Copilot, false, MailboxHealth.Healthy, readers, target));
-        Assert.False(MailboxRouting.MayMigrate(MessageDeliverySettings.All, AgentKind.Claude, true, MailboxHealth.Healthy, readers, target));
+        Assert.False(MailboxRouting.MayMigrate(MessageDeliverySettings.All, AgentKind.Codex, true, MailboxHealth.Healthy, readers, target));
         Assert.False(MailboxRouting.MayMigrate(MessageDeliverySettings.All, AgentKind.Copilot, true, MailboxHealth.MailboxUnavailable, readers, target));
         Assert.False(MailboxRouting.MayMigrate(MessageDeliverySettings.All, AgentKind.Copilot, true, MailboxHealth.Healthy, readers, target with { Pid = 43 }));
         Assert.True(MailboxRouting.MayMigrate(MessageDeliverySettings.All, AgentKind.Copilot, true, MailboxHealth.Healthy, readers, target));
