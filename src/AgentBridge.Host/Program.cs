@@ -606,15 +606,13 @@ async Task<int> ServeAsync(HostHandover handover)
     Func<IDisposable?, CancellationToken, Task<IDisposable?>>? suspendKeepers = null;
     Task<IDisposable?> PrepareUpdateStop(TimeSpan? turnWait, CancellationToken cancellation) => plannedStops.PrepareUpdateStopAsync(
         turnWait is { } wait && holdTurns is { } hold ? ct => hold(wait, ct) : null, suspendKeepers, cancellation);
-    async Task StopOnCancelAsync()
-    {
-        try { if (await PrepareStop() is not null) { stop.Cancel(); } }
-        catch (Exception ex) { Log($"the host could not prepare to stop: {ex}"); }
-    }
+    // Composed later (the relay's lifecycle); a Ctrl+C before then stops without an announce, as there is no socket to announce on.
+    LifecycleCoordinator? consoleLifecycle = null;
     Console.CancelKeyPress += (_, e) =>
     {
         e.Cancel = true;
-        _ = StopOnCancelAsync();
+        var signal = e.SpecialKey == ConsoleSpecialKey.ControlBreak ? ConsoleSignal.ControlBreak : ConsoleSignal.ControlC;
+        _ = ConsoleStop.StopAsync(signal, Volatile.Read(ref consoleLifecycle), PrepareStop, stop.Cancel, Log);
     };
     // Who drives each session (the purple edge): one record for the host's own clients and the
     // Home Assistant cards, so both show the same.
@@ -645,8 +643,8 @@ async Task<int> ServeAsync(HostHandover handover)
     bool Owned(string id) { try { return hostInbox.Owns(id); } catch (Exception) { return false; } }
     // Before the source starts, so a headless session listed at start already reads as its fleet name. Only a title: a store that
     // can't be read leaves it the agent's own, where typing fails closed (InboxInputOwnership).
-    source.FleetTitle = fleetNames.HeadlessTitle(id => { try { return hostInbox.Owns(id); } catch (Exception) { return false; } });
-    source.Headless = id => { try { return hostInbox.Owns(id); } catch (Exception) { return false; } };
+    source.FleetTitle = fleetNames.HeadlessTitle(Owned);
+    source.Headless = Owned;
     // A process is held by every session discovery binds to it, by recorded pid or tracked process, so either binding refuses.
     IEnumerable<string> InboxHolders(int pid) => source.Snapshot().Where(s => s.ProcessId == pid || source.ProcessOf(s.Id)?.Id == pid).Select(s => s.Id);
     IConsoleInjector Fenced(IConsoleInjector inner) => new InboxOwnedConsoleFence(inner, InboxHolders, inputOwnership, Log);
@@ -981,6 +979,7 @@ async Task<int> ServeAsync(HostHandover handover)
         },
         push, name, Log, watchdog: departureWatchdog, otherHosts: OperatingSystem.IsWindows() ? HostUpdateGate.OtherHosts : null);
     var (manage, lifecycle) = (composed.Manage, composed.Lifecycle);
+    Volatile.Write(ref consoleLifecycle, lifecycle);
     handingOver = manage.HandingOver;
     manage.Start();
     // Updates asked for from the account's other devices, which the app beside this host installs
@@ -1097,6 +1096,9 @@ async Task<int> ServeAsync(HostHandover handover)
                 laneComposition is null ? null : laneComposition.HoldForHeadless)
             : null,
         PendingQueue = laneComposition is null ? null : laneComposition.ReadQueue,
+        // A session not yet kept (its keeper predates its transcript) falls back to the session's own history.
+        HeadlessHistory = (id, before, limit) => Owned(id)
+            && AgentBridge.Inbox.Keeper.KeeperTranscript.Read(Path.Combine(identity.Folder, "inbox", AgentBridge.Inbox.Keeper.KeeperTranscript.Folder), id, before, limit) is { Missing: not true } kept ? kept : null,
         OwnerReplies = ownerReplies,
         OwnerAuthority = (channel, intent) => OwnerReplyAuthority.Capture(channel, intent, trustedPeers),
         Drivers = drivers,
@@ -1292,7 +1294,7 @@ async Task<int> ServeAsync(HostHandover handover)
         ApplyDevBoxKeepAwake = keepAwake is null ? null : on => keepAwake.Enabled = on,
         DevBox = () => DevBoxCommands.Status(keepAwake?.State),
         Updates = updates,
-        Account = () => identity.Account is { } a ? new HostAccount(a.Login, a.AccountId) : null,
+        Account = () => identity.Account is { } a ? new HostAccount(a.Login, a.AccountId, RelayToken.ExpiresAt(a.Token)) : null,
         Credential = () => Volatile.Read(ref credential),
         Relay = ServeRelay,
         RelayFor = named => HostRelayChoice.ForBuild(named, !IsDevBuild())!,
@@ -1413,6 +1415,14 @@ async Task<int> ServeAsync(HostHandover handover)
         try { FleetAutoLaunch.Restore(placementRequests); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { placementRequests = null; }
         if (placementProblem is not null || placementRequests is null) { Log("fleet placement ledger could not be opened; auto placement is refused"); }
+        if (grantPipe.Requests is { } reviewLaunches)
+        {
+            // #6894: a dead reader's review claim is released; a claim this host placed on another host is never judged here.
+            _ = new ReviewClaimSweeper(reviewLaunches.All, key => placementRequests?.All().Any(r => r.Claim == key) != false,
+                () => source.Snapshot().Select(s => s.Id).ToList(), () => HostSettings.Load(identity.Folder) is ({ } current, null)
+                    ? (TimeSpan.FromMinutes(current.Agents.ReviewClaimMinutes), current.Agents.ReviewVerdictFolder) : (TimeSpan.MaxValue, null),
+                hostMeter.Time.For("ReviewClaimSweeper"), Log).RunAsync(stop.Token);
+        }
         service.FleetAutoLaunch = new FleetAutoLaunch(liteLink, grantCredentials, liteMode, agentAudit, placementRequests, async (query, ct) =>
         {
             var (current, problem) = HostSettings.Load(identity.Folder);
@@ -1611,7 +1621,8 @@ async Task<int> ServeAsync(HostHandover handover)
             control.SetRelay(RelayState.Connecting, reconnects > 0 ? $"reconnecting (attempt {reconnects})" : null);
             attempt.Restart();
             // Roster cut 6 (#6121): this host assembles shard pages (RelayFleetRoster.Shards), so it says so; publishing stays a separate flag.
-            await using var relay = await RelayClient.ConnectAsync(relayUri, account.Token, identity.Key, name, "host", current.Token, streamRegistry: true, registryShards: true);
+            // #9133: this connection's LiteReceiver answers a receipt probe (refused while the mode is off), so it advertises receipt.
+            await using var relay = await RelayClient.ConnectAsync(relayUri, account.Token, identity.Key, name, "host", current.Token, streamRegistry: true, registryShards: true, caps: PeerCaps.Host);
             diagnosticsJournal.Record(JournalEvents.RelayConnected(attempt.Elapsed, HostVersion()));
             var remote = hostMeter.Counted(trustedPeers.Handler(service, agentAudit));
             var hub = new ChannelHub(relay, identity.Key, name, "host", trustedPeers.Allows)
@@ -1726,9 +1737,15 @@ async Task<int> ServeAsync(HostHandover handover)
         catch (RelayRefusedException e) when (e.Code is CloseCodes.AuthFailed or CloseCodes.ProofFailed)
         {
             diagnosticsJournal.Record(JournalEvents.RelayConnectFailed(e, e.Code, attempt.Elapsed, HostVersion()));
+            // A sign-in lasts 30 days and is checked only as a connection opens, so a host connected past its end learns it at the
+            // next reconnect (an update's, one VM at 14021): said so. Still tried again slowly: this machine's clock may be wrong, and
+            // the relay, not this reading, decides.
             var retry = HostRelayChoice.RefusedRetry(refusals++);
-            Log($"refused: {e.Message}; sign in again (the relay is tried again in {retry.TotalMinutes:0} min)");
-            control.SetRelay(RelayState.Refused, $"the relay refused this device's sign-in ({e.Message}); sign in again");
+            var ended = e.Code == CloseCodes.AuthFailed && RelayToken.ExpiresAt(account.Token) is { } end && end <= DateTimeOffset.UtcNow ? end : (DateTimeOffset?)null;
+            Log(ended is { } at ? $"refused: this machine's sign-in ended {at:yyyy-MM-dd HH:mm} UTC (they last 30 days); sign in again (the relay is tried again in {retry.TotalMinutes:0} min)"
+                : $"refused: {e.Message}; sign in again (the relay is tried again in {retry.TotalMinutes:0} min)");
+            control.SetRelay(RelayState.Refused, ended is { } on ? $"this machine's sign-in ended on {on.ToLocalTime():d}; sign in again"
+                : $"the relay refused this device's sign-in ({e.Message}); sign in again");
             if (!await WaitForSignInAsync(retry)) { break; }
             continue;
         }

@@ -83,6 +83,8 @@ public static class KeeperCommand
                     {
                         NegotiateWithin = NegotiateWithin, Options = new(launch.Model, launch.Effort, launch.Mode, launch.Context),
                         Log = refusal => error.WriteLine($"keeper: launch option not applied: {refusal}"),
+                        // #8288 row 16: the session's turns, kept beside its store for the host's session.history.
+                        Transcript = new KeeperTranscript(Path.Combine(host!.Store, KeeperTranscript.Folder)),
                     };
                     var forms = new KeeperQuestionReports(launch.RequestId, () => adapter.SessionId, adapter.RuntimeEpoch, () => link.Current, error.WriteLine, adapter: adapter);
                     // #8288 row 1 (N1b): the runtime's schedules go to the keeper's ledger, which outlives the runtime's memory.
@@ -109,6 +111,12 @@ public static class KeeperCommand
                         () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
                         async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t, KeeperEndIfBetween.Ends), ct: c), "reported"),
                         () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
+                    // N1c (§11.3): a loaded session's schedules are made again in this runtime before any held mail is released. #9337: only once
+                    // the session is named and its drain owned (the drain's start), since a rearm may send a prompt at once.
+                    async Task Rearm(string loaded, CancellationToken c)
+                    {
+                        if (launch.Resume is not null) { await schedules.RearmAsync(loaded, adapter.RuntimeEpoch, DateTimeOffset.UtcNow, adapter.Arm).WaitAsync(c); }
+                    }
                     var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
                         // Each connection the session is named on (reconnects too) is told the forms still open.
                         (session, c) => link.NameAsync(async (over, c2) =>
@@ -119,7 +127,8 @@ public static class KeeperCommand
                             await forms.ReportAllAsync(over, c2, KeeperQuestionReports.TakesContent(ack));
                             return null;
                         }, c),
-                        session => Drain(host!, session, adapter, error, d => Volatile.Write(ref opened, d)), link.Events, async () => await runtime.DisposeAsync(), ct,
+                        session => Drain(host!, session, adapter, error, d => Volatile.Write(ref opened, d))?.Before(c => Rearm(session, c)),
+                        link.Events, async () => await runtime.DisposeAsync(), ct,
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"),
                         // The runtime exiting before the session to resume was loaded is a failed resume too (§7.6: exit 9 and its line).
                         exit => launch.Resume is null || adapter.SessionId is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"),

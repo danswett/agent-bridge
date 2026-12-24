@@ -8,6 +8,13 @@ public sealed record KeeperDrainHandle(Func<CancellationToken, Task> Start, Func
 {
     public static KeeperDrainHandle Of(KeeperDrain drain, TimeSpan interval, Action<Exception>? failed = null) =>
         new(drain.OpenAsync, drain.DrainAsync, ct => drain.RunAsync(interval, ct, failed), drain);
+
+    // Work that may send (a loaded session's rearm, #9337) runs first in the start: after the name is committed and the drain is owned.
+    public KeeperDrainHandle Before(Func<CancellationToken, Task> first)
+    {
+        var start = Start;
+        return this with { Start = async ct => { await first(ct); await start(ct); } };
+    }
 }
 
 // L3c of headless launch (inbox-contract §6; Eng's L5 ruling, Dec 13: InboxHost runs in the keeper). What the keeper does once its runtime has

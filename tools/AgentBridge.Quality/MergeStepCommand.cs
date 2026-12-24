@@ -33,10 +33,10 @@ static class MergeStepCommand
     internal const string Open = """
         query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) {
           pullRequests(states: OPEN, baseRefName: "main", first: 50, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) { pageInfo { hasNextPage endCursor } nodes {
-            number isDraft isCrossRepository autoMergeRequest { enabledAt }
+            number isDraft isCrossRepository headRefName autoMergeRequest { enabledAt }
             commits(last: 1) { nodes { commit { status { context(name: "merge-rule") { state description } } } } } } } } }
         """;
-    internal const string OpenJq = """.data.repository.pullRequests.nodes[] | select(.isCrossRepository | not) | select(.autoMergeRequest != null or ((.isDraft | not) and ((.commits.nodes[0].commit.status.context // {}) as $v | $v.state == "SUCCESS" or ($v.state == "FAILURE" and ($v.description // "" | test("^Stale: tested base [0-9]+\\.[0-9] h old \\(max [0-9]+(\\.[0-9]+)? h\\)$")))))) | .number""";
+    internal const string OpenJq = """.data.repository.pullRequests.nodes[] | select(.isCrossRepository | not) | select(.headRefName | startswith("landing/") | not) | select(.autoMergeRequest != null or ((.isDraft | not) and ((.commits.nodes[0].commit.status.context // {}) as $v | $v.state == "SUCCESS" or ($v.state == "FAILURE" and ($v.description // "" | test("^Stale: tested base [0-9]+\\.[0-9] h old \\(max [0-9]+(\\.[0-9]+)? h\\)$")))))) | .number""";
     // A run reads about 1 GraphQL point a page of 50 open pull requests and about 2 a candidate (its snapshot). Below this
     // many points left this hour it reads nothing, as merge-rule-sweep's floor does, so a busy hour can't spend the budget.
     internal const int MinRate = 500;
@@ -183,6 +183,8 @@ static class MergeStepCommand
         var limitText = variable("FRESHNESS_REFRESH_MAX");
         var limit = string.IsNullOrWhiteSpace(limitText) ? 2 : int.TryParse(limitText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var k) ? k : 0;
         var refreshed = 0;
+        // Why this run merges nothing (merge-rule.yml sets it while the landing train is on), or empty; it still disarms and refreshes.
+        var hold = variable("MERGE_STEP_HOLD")?.Trim() ?? "";
         var stuck = false;
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i + 1 < args.Count && args[i] is "--repository" or "--repo" or "--summary" or "--output"; i += 2)
@@ -371,6 +373,11 @@ static class MergeStepCommand
             {
                 output.WriteLine($"::warning::#{pr} not merged at {head}: the snapshot names no main commit or generation");
                 return false;
+            }
+            if (hold.Length > 0)
+            {
+                output.WriteLine($"#{pr} not merged at {head}: {hold}");
+                return true;
             }
             // One merge a run: after it, main is a commit no checkpoint names yet, so nothing more is merged here, whatever is
             // read; the candidates after it are still read, disarmed and named as before.

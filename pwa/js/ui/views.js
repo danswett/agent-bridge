@@ -1433,6 +1433,15 @@ function announceHealth(list, machines, healths) {
   region.textContent = said.join('. ');
 }
 
+// The account goes (SessionsPage.clear): its machines' Health words, said and remembered, go with it.
+export function forgetMachineHealth(list) {
+  if (!list) { return; }
+  saidMachineHealth.delete(list);
+  drawnMachineHealth.delete(list);
+  const region = list.parentElement?.querySelector(':scope > .machine-health-announce');
+  if (region) { region.textContent = ''; }
+}
+
 // The roster's band (fleet-card.js): its word, each with a shape-distinct icon, and how old it is.
 const HEALTH_WORDS = {
   healthy: ['\u25cf', 'Healthy'], tight: ['\u25d0', 'Tight'], full: ['\u25a0', 'Full'],
@@ -1544,6 +1553,7 @@ function machineTile({ name, header = null, raw, health, now, bars = null, sessi
   return h('section', { class: 'machine-tile', 'aria-label': name }, header, h('div', { class: 'tile-body' },
     machineHealth(health),
     h('p', { class: 'tile-measured' }, measurementAge(health, now)),
+    roster && !roster.verified ? h('p', { class: 'tile-unverified', title: 'Sessions and health from an unsigned roster record' }, 'Unverified') : null,
     // The bars' place is kept with or without them: one arriving or going never moves the buttons.
     h('div', { class: 'tile-load' }, bars ? [machineLoadBar(bars.cpu, 'CPU', bars), machineLoadBar(bars.memory, 'Memory', bars)] : null),
     h('div', { class: 'tile-running' }, toggle, contents),
