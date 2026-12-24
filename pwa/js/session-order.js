@@ -334,6 +334,7 @@ export class SessionOrder {
       // Its group goes with it, as an aged-out session's does, so group records stay bounded too.
       if (groupOf(s.groupRecords, s.order[i]) !== null) { this.#writeGroup('membership', s.order[i], null); }
       delete s.groupListed[s.order[i]];
+      delete s.seenTurns[s.order[i]];
       s.order.splice(i, 1); roles--; changed = true;
     }
     // The oldest backups go past the cap, never one of a session shown: its row may yet be its own.

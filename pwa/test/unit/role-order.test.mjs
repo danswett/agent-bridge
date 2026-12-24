@@ -345,6 +345,21 @@ test('a grouped vacant role that goes past the bound leaves its group too, so gr
   assert.equal(o.groupFor(roleKey(role(149))), g, 'a kept role stays in it');
 });
 
+test('a vacant role that goes past the bound forgets what was seen on its row, so seen turns stay bounded too', () => {
+  const storage = new MemoryStorage();
+  const o = new SessionOrder({ storage });
+  const role = (i) => `${ACCT}/00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+  for (let i = 0; i < 150; i++) {
+    o.setHolders(new Map([[`x${i}`, role(i)]]));
+    o.arrange([entry(`x${i}`, 1)]);
+    o.markSeen(roleKey(role(i)), `t${i}`);
+  }
+  o.arrange([]);
+  const seen = JSON.parse(storage.getItem('agent-bridge.app.order')).seenTurns;
+  assert.equal(seen[roleKey(role(0))], undefined, 'an evicted role\'s seen turn goes');
+  assert.equal(seen[roleKey(role(149))], 't149', 'a kept role\'s stays');
+});
+
 test('seats read while a grab holds off arranging change nothing until the list is arranged, so a pinned row moved meanwhile keeps its pin', () => {
   const other = '33333333-3333-4333-8333-333333333333';
   const o = new SessionOrder({ storage: new MemoryStorage() });
