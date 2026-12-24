@@ -192,17 +192,34 @@ internal static class CopilotDiscovery
             .GroupBy(r => r.Value).ToDictionary(g => g.Key, g => g.First().Key);
         var wrappers = childOf.Keys.ToHashSet();
         var wrapperChild = new Dictionary<int, string?>();
+        string? NamedOf(AgentProcess p) => CommandLine.CopilotSessionId(p.CommandLine)
+            ?? (keeperNamed?.GetValueOrDefault(p.Id) is { } kept && Guid.TryParseExact(kept, "D", out var g) ? g.ToString("D") : null);
+        // #919: the one rule for where a named process lives: its lock in the named folder (a synthetic candidate when it holds none
+        // there and the folder is present), then ResolveResume. Both the loop and EffectiveId use it, so they cannot disagree.
+        Candidate? Resolve(AgentProcess p, string named, out Folder folder)
+        {
+            folder = Folder.Present;
+            var own = candidates.FirstOrDefault(c => c.Pid == p.Id && string.Equals(c.Id, named, StringComparison.OrdinalIgnoreCase));
+            if (own is null)
+            {
+                var dir = Path.Combine(root, named);
+                folder = ProbeFolder(dir);
+                if (folder != Folder.Present) { return null; }
+                own = Candidate.Of(dir, p.Id, DateTime.MinValue);
+            }
+            return ResolveResume(own, candidates, p.StartedAt?.UtcDateTime);
+        }
+        // The session discovery shows for a relaunch child.
         string? EffectiveId(int pid)
         {
-            var named = CommandLine.CopilotSessionId(byPid[pid].CommandLine);
+            var p = byPid[pid];
+            var named = NamedOf(p);
             if (named is null) { return candidates.Where(c => c.Pid == pid).OrderByDescending(c => c.TranscriptWrite).FirstOrDefault()?.Id; }
-            var own = candidates.FirstOrDefault(c => c.Pid == pid && string.Equals(c.Id, named, StringComparison.OrdinalIgnoreCase));
-            return own is null ? named : ResolveResume(own, candidates, byPid[pid].StartedAt?.UtcDateTime).Id;
+            return Resolve(p, named, out _)?.Id ?? named;
         }
         foreach (var process in processes)
         {
-            var named = CommandLine.CopilotSessionId(process.CommandLine)
-                ?? (keeperNamed?.GetValueOrDefault(process.Id) is { } kept && Guid.TryParseExact(kept, "D", out var g) ? g.ToString("D") : null);
+            var named = NamedOf(process);
             // #919: a /restart wrapper started without --session-id names none. It is passed over like a named one, unless it holds a
             // lock in a folder its child neither holds nor names.
             if (named is null && wrappers.Contains(process.Id))
@@ -225,19 +242,10 @@ internal static class CopilotDiscovery
                 partOf?.Add(process.Id);
                 continue;
             }
-            var dir = Path.Combine(root, named);
-            var winner = candidates.FirstOrDefault(c => c.Pid == process.Id && string.Equals(c.Id, named, StringComparison.OrdinalIgnoreCase));
-            if (winner is null)
-            {
-                switch (ProbeFolder(dir))
-                {
-                    case Folder.Present: winner = Candidate.Of(dir, process.Id, DateTime.MinValue); break;
-                    case Folder.Link: holds?.Add("a copilot session folder is a link"); break;
-                    case Folder.Unreadable: holds?.Add("a copilot session folder could not be read"); break;
-                }
-            }
+            var winner = Resolve(process, named, out var folder);
+            if (folder == Folder.Link) { holds?.Add("a copilot session folder is a link"); }
+            if (folder == Folder.Unreadable) { holds?.Add("a copilot session folder could not be read"); }
             if (winner is null) { continue; }
-            winner = ResolveResume(winner, candidates, process.StartedAt?.UtcDateTime);
             live[winner.Id] = winner.ToSession(process.StartedAt);
             settled.Add(process.Id);
         }

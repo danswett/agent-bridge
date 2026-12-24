@@ -159,6 +159,72 @@ public class DiscoveryTests
         Assert.True(source.ProcessOf(A)?.Id == 7100 || source.Held is not null, "A is absent and unheld");
     }
 
+    // #919: the same, but the child names the wrapper's session and holds no lock there: discovery puts it in the newer session it resumed,
+    // so the wrapper's session is still the wrapper's.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_restart_child_named_without_a_lock_that_moved_on_never_hides_the_wrappers(bool wrapperFirst)
+    {
+        using var f = new Fixture();
+        var born = Fixture.T0.AddHours(-2);
+        f.CopilotSession(A, lockPid: 7100, lockWrite: born.AddMinutes(1));
+        var b = f.CopilotSession(B, lockPid: 42120, lockWrite: born.AddMinutes(40));
+        Fixture.Append(b, Copilot.User("moved", 1));
+        File.SetLastWriteTimeUtc(b, Fixture.T0.UtcDateTime);
+        void Wrapper() => f.Processes.Run(AgentKind.Copilot, 7100, "copilot --log-dir D", born);
+        void Child() => f.Processes.Run(AgentKind.Copilot, 42120, $"copilot --log-dir D --yolo --session-id {A}", born.AddMinutes(30));
+        if (wrapperFirst) { Wrapper(); Child(); } else { Child(); Wrapper(); }
+        f.Processes.Restarts[42120] = 7100;
+        await using var source = f.Source();
+
+        await source.RefreshAsync();
+
+        Assert.Equal(42120, source.ProcessOf(B)?.Id);
+        Assert.True(source.ProcessOf(A)?.Id == 7100 || source.Held is not null, "A is absent and unheld");
+    }
+
+    public static IEnumerable<object[]> RelaunchShapes() =>
+        from wrapperFirst in new[] { true, false }
+        from childLockInA in new[] { true, false }
+        from bNewer in new[] { true, false }
+        from childNamed in new[] { true, false }
+        select new object[] { wrapperFirst, childLockInA, bNewer, childNamed };
+
+    // #919: one rule. Whatever session discovery shows the /restart child in, the wrapper is settled against that same session, so the
+    // wrapper's live session A is hidden only when the child is shown in A; otherwise A stays the wrapper's or the source holds.
+    [Theory]
+    [MemberData(nameof(RelaunchShapes))]
+    public async Task A_restart_wrapper_is_settled_against_the_session_the_child_is_shown_in(bool wrapperFirst, bool childLockInA, bool bNewer, bool childNamed)
+    {
+        using var f = new Fixture();
+        var born = Fixture.T0.AddHours(-2);
+        var a = f.CopilotSession(A, lockPid: 7100, lockWrite: born.AddMinutes(1));
+        if (childLockInA)
+        {
+            var old = Path.Combine(f.CopilotHome, "session-state", A, "inuse.42120.lock");
+            File.WriteAllText(old, "42120");
+            File.SetLastWriteTimeUtc(old, born.AddMinutes(31).UtcDateTime);
+        }
+        var b = f.CopilotSession(B, lockPid: 42120, lockWrite: born.AddMinutes(40));
+        Fixture.Append(a, Copilot.User("wrapper", 1));
+        Fixture.Append(b, Copilot.User("child", 1));
+        File.SetLastWriteTimeUtc(a, (bNewer ? born.AddMinutes(35) : Fixture.T0).UtcDateTime);
+        File.SetLastWriteTimeUtc(b, (bNewer ? Fixture.T0 : born.AddMinutes(45)).UtcDateTime);
+        var child = childNamed ? $"copilot --log-dir D --yolo --session-id {A}" : "copilot --log-dir D --yolo";
+        void Wrapper() => f.Processes.Run(AgentKind.Copilot, 7100, "copilot --log-dir D", born);
+        void Child() => f.Processes.Run(AgentKind.Copilot, 42120, child, born.AddMinutes(30));
+        if (wrapperFirst) { Wrapper(); Child(); } else { Child(); Wrapper(); }
+        f.Processes.Restarts[42120] = 7100;
+        await using var source = f.Source();
+
+        await source.RefreshAsync();
+
+        var held = source.Held is not null;
+        Assert.True(held || source.ProcessOf(A)?.Id is 7100 or 42120, "A is absent and unheld");
+        Assert.True(held || source.ProcessOf(A)?.Id == 42120 || source.ProcessOf(B)?.Id == 42120, "the child is shown nowhere");
+    }
+
     [Fact]
     public async Task A_Copilot_named_on_a_command_line_has_no_claimable_startedAt()
     {
