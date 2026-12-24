@@ -40,6 +40,39 @@ public static class SlotLayout
     // then what runs, after slots were turned off or a first attempt that failed past the ledger.
     public static bool RefusesNativeApply(string root) => ActivationOn(root) || File.Exists(Path.Combine(root, "active-slot.json"));
 
+    // The entry point (AgentBridge.exe, say) of the slot that active-slot.json names as current, for a payload folder
+    // (root\current or root\slots\<name>) of an installation; null when there is no pointer, the folder is not a
+    // payload of one, or anything is unreadable, damaged or a reparse point. A host keeps running from the payload it
+    // started in after a slot switch, while the app beside it starts from the new slot (#8338).
+    public static string? ActiveEntry(string payload, string entry)
+    {
+        try
+        {
+            payload = Path.TrimEndingDirectorySeparator(Path.GetFullPath(payload));
+            var parent = Path.GetDirectoryName(payload);
+            var root = string.Equals(Path.GetFileName(payload), "current", StringComparison.OrdinalIgnoreCase) ? parent
+                : parent is not null && string.Equals(Path.GetFileName(parent), "slots", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(parent) : null;
+            if (root is null || !File.Exists(Path.Combine(root, "Update.exe"))) { return null; }
+            var pointer = Path.Combine(root, "active-slot.json");
+            NoLinks(pointer);
+            using var file = new FileStream(pointer, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (file.Length is <= 0 or > 16 * 1024) { return null; }
+            var bytes = new byte[file.Length];
+            file.ReadExactly(bytes);
+            using var document = JsonDocument.Parse(bytes, new() { AllowDuplicateProperties = false, MaxDepth = 8 });
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty("Current", out var current) || current.ValueKind != JsonValueKind.Object
+                || !current.TryGetProperty("Slot", out var slot) || slot.ValueKind != JsonValueKind.Object
+                || !slot.TryGetProperty("RelativePath", out var relative) || relative.GetString() is not { } path
+                || path.Replace('\\', '/').Split('/') is not ["slots", { Length: > 0 } name]
+                || name is "." or ".." || name.IndexOfAny([.. Path.GetInvalidFileNameChars(), ':']) >= 0) { return null; }
+            var executable = Path.Combine(root, "slots", name, entry);
+            NoLinks(executable);
+            return File.Exists(executable) ? executable : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or ArgumentException or InvalidOperationException) { return null; }
+    }
+
     static void NoLinks(string path)
     {
         for (string? current = path; current is not null; current = Path.GetDirectoryName(current))

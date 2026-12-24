@@ -168,9 +168,9 @@ review, Low). A client sends it only to a machine whose state says `canUpdateNow
 | `request` | string? | The press being carried out now, if one is |
 | `automatic` | bool | Whether the app installs updates without being asked. From #516 on, `true` only on a machine set to "Install between turns" (#689), whose phase is then `waiting` while a release waits for idle-snapshot settling, a readable snapshot or the update window (#4468). Running turns and pending questions never hold it (#6500, #6530) |
 | `last` | `UpdateResult`? | How the last update asked for, or installed by itself, ended |
-| `canUpdateNow` | bool | **#1159, the host's.** Whether Update now can be pressed here: the app running, installed and new enough to carry it out (it says so in `host.update.report`'s `carriesUpdateNow`), `permissions.remoteManage` on, the machine not read-only, no agent sign-in under way, no other Update now downloading or leaving, and a restart slot free (its own allowance or the shared cap, settled Q7). Absent reads as false. Whatever the app puts here is dropped |
-| `updateNowWhy` | string? | **#1159, the host's.** With `available` set and `canUpdateNow` false: why, as a code (`disabled`, `read-only`, `old-app`, `unavailable`, `sign-in`, `busy`, `restart-cap`), which a client words itself ([What the person sees](#what-the-person-sees)). A read-only machine serves no `update.*` at all; `read-only` is for a state a client already holds when the machine turns read-only, or one served in the moment before it notices |
-| `updateNowAt` | time? | **#1159, the host's.** With `updateNowWhy` `restart-cap`: when the first slot frees, of its own allowance or the shared cap |
+| `canUpdateNow` | bool | **#1159, the host's.** Whether Update now can be pressed here: the app running, installed and new enough to carry it out (it says so in `host.update.report`'s `carriesUpdateNow`), `permissions.remoteManage` on, the machine not read-only, no agent sign-in under way, no other Update now downloading or leaving (no restart slot is needed since Dec 14: updates are taken as often as they are offered). Absent reads as false. Whatever the app puts here is dropped |
+| `updateNowWhy` | string? | **#1159, the host's.** With `available` set and `canUpdateNow` false: why, as a code (`disabled`, `read-only`, `old-app`, `unavailable`, `sign-in`, `busy`; `restart-cap` from older hosts only), which a client words itself ([What the person sees](#what-the-person-sees)). A read-only machine serves no `update.*` at all; `read-only` is for a state a client already holds when the machine turns read-only, or one served in the moment before it notices |
+| `updateNowAt` | time? | **#1159, the host's.** With `updateNowWhy` `restart-cap` (older hosts only: Update now spends no restart slot since Dec 14): when the first slot frees |
 | `busy` | `UpdateBusy`? | **#1159, the host's.** Only with `canUpdateNow`: what Update now would go over, from the host's own session snapshot ([What the phone sees](#what-the-phone-sees-before-the-press)); sent again when a session changes, at most every 2 s |
 | `requestNow` | bool | **#1159, the app's.** The press in `request` is an Update now |
 | `waitingCode` | string? | **#1159, the app's.** With phase `waiting`: why, as a code a client words itself (`turn-running`, `question-waiting`, `unknown`, `usage-check`), never showing `waiting`'s text ([The confirmation](#the-confirmation)) |
@@ -387,9 +387,8 @@ dispatch without deleting it; a capable app reporting again wakes dispatch. Neit
 transport bound nor the fifteen-minute confirmation bound deletes accepted intent. Once the app
 acknowledges it, that acknowledgment is written through before the host removes the dispatch.
 A failed acknowledgment write leaves it queued and returns an explicit error. Becoming read-only
-cancels a pending dispatch durably. The restart-cap fallback remains an ordinary Install, without
-signed departure authority or durable signed dispatch; its existing ten-minute bound is unchanged.
-An accepted press keeps its signed command there, so its departure
+cancels a pending dispatch durably. (Superseded Dec 14: there is no restart-cap fallback, as no
+update spends a restart slot.) An accepted press keeps its signed command there, so its departure
 (step 3 of [Going](#going-the-lease-and-the-departure)) verifies the signature again, on this host
 or one that restarted meanwhile, and leaves only once. Each attempt to depart spends the press in
 the record first, written through and flushed before the lease is asked for; only a press sent
@@ -397,9 +396,7 @@ back to `waiting` is given back. So neither a write that fails after the departu
 that stops between spending it and committing (the update is then offered again, for a new press)
 lets the same press depart twice; a press whose spending can't be written departs with nothing,
 refused `unavailable`, and one whose giving back can't be written stays spent and ends `refused`.
-The restart slot is written the same way, before the commit: a departure whose slot can't be
-recorded is refused `unavailable` and commits nothing, and a slot taken for a departure refused
-at the commit is given back. A record that can't be read fails closed: presses signed before it was
+No restart slot is spent (superseded Dec 14: updates are taken as often as they are offered). A record that can't be read fails closed: presses signed before it was
 found unreadable are refused `changed`; one that can't be written, or that already holds 256
 presses inside their life, refuses the press. The app's own record of the last 32 presses stays as a second line,
 not the authority. Its `args`, signed with the rest:
@@ -436,7 +433,7 @@ Update now interrupts what Install would wait for.
 | An unverified installation owner's Codex usage check still running after 11 minutes (#238) | `usage-check` (the app's `last`) | #6482 skips this hold only for verified installation ownership. Unverified owners still require the live hold, including for manual Restart to update; older hosts' shutdown-drain limitation is documented in [app-windows.md](../app-windows.md) |
 | An agent sign-in (#800) running now, not merely the entrypoint switched on (#1454) | `sign-in` | A restart cancels a running sign-in, as for `manage.restart` (Connection, Q-C8) |
 | More than 3 presses of Update now from one device in 10 minutes; 8 presses waiting already; another Update now downloading or leaving on the machine | `rate-limited`, `busy` | As today. Update now is its own kind for the per-device limit, so Install stays usable. An Update now **waiting for a quiet moment**, or in its usage-check hold, is not "under way": a new press replaces it, keeping its download (decision 3) |
-| Update now's **own allowance** (1 committed restart per machine in 6 hours) **and** the **shared cap** (2 committed restarts in 6 hours, counted together with `manage.restart`; 6 an hour once #55's roster is enforced) both used | `restart-cap` at departure | At the press, an otherwise eligible signed Update becomes one ordinary Install, with `now` absent from the app's ask and no slot spent. The signed release, device, lifetime, busy/queue guards and replay checks still apply; a carried waiting press is replaced by the app's ordinary Install path, keeping its download. A slot lost later, at departure, still refuses `restart-cap`. The counters and settled Q7's own-first rule are unchanged |
+| (Removed, owner, Dec 14 15:09: updates are taken as often as they are offered.) Update now no longer has an allowance of its own (formerly 1 in 6 hours) and spends no slot of the shared `manage.restart` cap | `restart-cap` is no longer sent by this host | Older hosts may still send `restart-cap` and `updateNowAt`; clients keep their words for it |
 | The same press sent again | (none) | The same-press rule: one request is one press. The host's durable record of verified `request`s, kept 15 minutes from `issuedAt` plus `Skew` (an accepted press until it departs or is replaced) across its own restart ([The press](#the-press)), decides it; the app's record of its last 32 is a second line |
 | The release offered is no longer `args.release` | `release-changed` | The person confirmed one version |
 | Busy without a person's confirmation (`accept` absent) | (outcome `confirm`) | [The confirmation](#the-confirmation) |
@@ -514,7 +511,7 @@ waiting. A quiet machine updates on one press.
   or while departure conditions are read within that window, must not send it back to waiting for quiet.
   Sessions remain running through the existing host handover; neither their identity nor
   their current state is changed by departure. Signature, release, policy, lifetime,
-  delivery/typing, eligibility and restart-cap checks still apply. Older hosts may still
+  delivery/typing and eligibility checks still apply (no restart cap since Dec 14). Older hosts may still
   return the session-activity `waiting` outcome within that window; the app retains its compatibility handling.
 * **What the person confirmed covers the machine for 15 minutes from `issuedAt`** (security
   review, Medium 1). An accepted press is not dropped then (#6507: four presses had ended
@@ -522,8 +519,7 @@ waiting. A quiet machine updates on one press.
   nothing to confirm, so it leaves only at a quiet moment (no turn running, no question waiting,
   sessions known), never over work it was not shown. It is carried by the host's record across
   the host's restart and still ends on `permissions.remoteManage` off, read-only, the sign-in
-  entrypoint, a halted or unreadable release policy, a release change, the restart cap, a newer
-  press replacing it; an app restart carries it on (D2); nobody has to press again.
+  entrypoint, a halted or unreadable release policy, a release change, a newer press replacing it; an app restart carries it on (D2); nobody has to press again.
 
 `UpdateState` gains, for this, **`waitingCode`** (#1159, built in slice 2): with phase `waiting`, why,
 as a code a client words itself: `turn-running`, `question-waiting`, `unknown` or `usage-check`. The host's
@@ -542,7 +538,7 @@ host's own text (#826). "Bridge", never "host".
   `updateNowWhy`: `disabled` "Update now is off on this machine"; `read-only` "View only" (the
   row's own word); `old-app` "Update now needs a newer app there. Install still works.";
   `unavailable` "The app there can't install updates now"; `sign-in` "An agent sign-in is under
-  way there"; `busy` "Another update or restart is under way there". At `restart-cap` the
+  way there"; `busy` "Another update or restart is under way there". At `restart-cap` (older hosts only, since Dec 14) the
   button stays (owner, Dec 11: the cap is never a hidden button): the machine takes the press as
   an ordinary Install, at once and without a busy confirmation, and counts toward Update all
   machines. A read-only machine already says "View only", and offers neither. Install keeps
@@ -611,7 +607,7 @@ host's own text (#826). "Bridge", never "host".
   | `changed` | something changed on the machine; try again |
   | `release-changed` | a newer update arrived; try again |
   | `rate-limited` | too many presses just now; try again in a few minutes |
-  | `restart-cap` | Update now has used its restarts for the last 6 hours; try after *time* |
+  | `restart-cap` | (older hosts only) Update now has used its restarts for the last 6 hours; try after *time* |
   | `busy` | another update or restart is under way there |
   | `sign-in` | an agent sign-in is under way there |
   | `announce-failed` | the bridge couldn't tell your devices it was restarting |
@@ -647,8 +643,8 @@ app's wait; it adds no lease, fence, idle test, downloader or installer of its o
    (#238) unless installation ownership is verified (#6482), as for local Restart to update.
    An unverified-owner press is in phase `waiting` with `waitingCode` `usage-check`, a hold of
    its own before any quiet check, not "the next quiet moment". It waits up to 11 minutes for a
-   Codex usage check to end (settled Q5); waiting spends no restart slot (slots are spent only at
-   the commit, step 3) and touches no lease. When the check ends, departure continues without
+   Codex usage check to end (settled Q5); waiting touches no lease (and no update spends a restart
+   slot, since Dec 14). When the check ends, departure continues without
    rechecking session activity within the consent window. If the 11 minutes run out
    first, the press ends `refused` with code `usage-check`. A new
    press during the hold replaces this one like one waiting for a quiet moment (it keeps the
@@ -667,13 +663,10 @@ app's wait; it adds no lease, fence, idle test, downloader or installer of its o
    check, outside the lease's conditions: the lease still adds no idle test. It then announces the
    planned departure (`reason: update`, expected back in 90 s), reads the `Update` purpose's
    eligibility again (read-only, `permissions.remoteManage`, the sign-in entrypoint, another
-   profile's host), and commits. **The two counters are checked and spent with the commit**,
-   under the same lock `ManageService` keeps its committed restarts in: Update now's own
-   allowance if a slot is free, else a slot of the shared cap, else refused `restart-cap` there.
-   So a `manage.restart` committed while the update downloaded can't push the shared cap past
-   two. Any step failing ends it there, with `announce-failed`,
-   `changed` (a lease that ran out), `restart-cap` or the eligibility's reason, and the host
-   serves on.
+   profile's host), and commits, under the same lock `ManageService` keeps its committed restarts
+   in, spending none of them (superseded Dec 14: no update is capped). Any step failing ends it
+   there, with `announce-failed`, `changed` (a lease that ran out) or the eligibility's reason, and
+   the host serves on.
 
    **Bad-release protection at departure (#6516).** The host reads the halt policy again before
    the lease and before the commit; a known halt refuses `halted` at once, and nothing departs
@@ -747,9 +740,8 @@ person's `RemoteRestart` and `RemoteStop` leave on a `Legacy` receipt without it
 update never may. **Until it lands, a signed Update now leaves on a `Legacy` receipt too, as a
 remote restart does** (SRE, settled decision 2), and no automatic update ever does. That
 replaces only the announcement, never the delivery/typing lease: consent is checked before
-durable acceptance and quiet is required past its consent window; departure still counts against the
-shared cap of 2 restarts in 6 hours, checked when the update commits (Update now's own extra
-allowance of 1 in 6 hours, the owner's, is on top: settled Q7). The old way carries no reason a
+durable acceptance and quiet is required past its consent window; departure counts against no restart
+cap (superseded Dec 14: settled Q7's caps are gone for updates). The old way carries no reason a
 restart could be traced to an update by (`Legacy` sends no planned state), so the host writes
 one fixed line to its own log, "restart for update: *from* to *to*, asked from *device*", and the owner's other devices get the quiet notice above; relay and fleet monitoring
 already expect a drop from a remote restart, so no false offline alert. **Switch-over:** once
@@ -820,13 +812,12 @@ to the device that sent it, not to an approved person (as for `manage.*`).
 | Needs | The account's token, claiming `pwa` | The same, plus signing each press with a key it connected (it can make one); `permissions.remoteManage` on |
 | What it can make happen | The machine installs the newest release from **its own feed**, at once, over running turns and waiting questions (#6504): what the app offers anyway | The same release, **now**: the bridge restarts over running turns and waiting questions, for about a minute |
 | What it can't | Pick the release or the feed, downgrade, type anything, read anything new | The same; and it can't skip the lease, so it can't cut a delivery or have an answer typed twice; it can't approve a tool call (the hook never does); it can't replay a press, even across the host's restart (the host's durable record); and a press more than 15 minutes after it was signed goes over nothing busy |
-| How often | 3 presses a device in 10 minutes; no restart cap (it restarts only into a newer release) | 3 a device in 10 minutes; at most **1 committed restart a machine in 6 hours of its own**, then slots of the **2 in 6 hours** shared with `manage.restart`, all spent only at the commit |
+| How often | 3 presses a device in 10 minutes; no restart cap (it restarts only into a newer release) | 3 a device in 10 minutes; no restart cap since Dec 14 (owner: machines take updates as often as they are offered), and only into a newer release |
 | Who sees it | `last` on every device | `last`, the owner's other devices' quiet notice naming the device, and the app's log |
 
-So the new exposure is availability: at most three bridge restarts a machine every six hours
-from Update now (its own one and the two it shares with `manage.restart`), and never more than
-three from both together,
-each about a minute, during which replies and questions wait, and an approval the host carried
+So the new exposure is availability: a bridge restart for each newer release a person presses
+Update now for (owner, Dec 14: no cap), each bounded by the press rate and the release cadence;
+`manage.restart` keeps its own cap. Each is about a minute, during which replies and questions wait, and an approval the host carried
 may have to be answered at the machine (until #954). The agents' own work keeps running. The
 remedy is the one #801 has: `permissions.remoteManage` off, and #55's roster.
 
@@ -960,8 +951,7 @@ owns what the host keeps on disk; slice 0 lands only with all of Trust's conditi
 
 1. **Host and protocol.** `Update.cs`: `now` on the command, `canUpdateNow`, `busy`,
    `requestNow`, `waitingCode`, outcome `confirm`, `code`. `UpdateService` verifies `now` through the same
-   signed-command check as `ManageService` (one shared gate, not a copy), keeps Update now's own
-   allowance beside the shared cap it counts with `ManageService`, computes `busy`, and passes `now` asks to the app. The app-only departure op takes
+   signed-command check as `ManageService` (one shared gate, not a copy), computes `busy`, and passes `now` asks to the app. The app-only departure op takes
    the lease, announces and commits; the `Update` purpose's conditions are registered at
    composition (read-only and `remoteManage`, the sign-in entrypoint, another profile's host).
    The #870 lane owns the departure step's contract and Daily owns the Update now caller; a
@@ -984,11 +974,8 @@ owns what the host keeps on disk; slice 0 lands only with all of Trust's conditi
    `moreApprovals` beside a listed question or turn, is refused bad-args"; "Update
    now is refused on a read-only machine, reads included"; "Update now is refused with remote
    management off"; "Update now from this machine's own app is refused"; "an Update now signed
-   more than two minutes ago is refused"; "Update now spends its own slot before a shared one";
-   "an Update now is refused when its own slot is spent and a remote restart and an Update now took the shared ones";
-   "a remote restart never spends Update now's own slot"; "a remote restart committed while an
-   Update now downloads, taking the last shared slot with the own slot spent, leaves the Update now
-   refused restart-cap"; "busy names a waiting approval as an approval and never carries any text"; "the departure is refused
+   more than two minutes ago is refused"; "Update now spends no restart slot"; "past the old restart caps Update now is still offered";
+   "a remote restart taking the last shared slot never refuses an Update now"; "busy names a waiting approval as an approval and never carries any text"; "the departure is refused
    while an answer is being typed, and nothing is typed twice"; "an Update now press with no
    signed request is refused, never taken as an Install"; "a plain Install can't be replayed as an
    Update now"; "a turn started after durable acceptance without accept does not defer departure within the consent window";
@@ -1048,9 +1035,8 @@ Order: 0 (Update now ships only once it has landed), 1, then 2, then 3 and 4 tog
    #815's planned announcement exists, since they may never take `Legacy`.
 - **Q2. Announcing the old way until the planned announcement exists** (SRE, 2026-11-07, on #1161,
    comment 6711994130): "Update now may announce the old way (as a remote restart does) until
-   the planned-update announcement exists." Its conditions: the restart "still counts against
-   the shared cap of 2 in 6 hours, checked when the update commits" (Update now's own extra
-   allowance of 1 in 6 hours is on top, settled Q7); "It still waits for the #805 quiet lease or
+   the planned-update announcement exists." Its conditions (the cap superseded Dec 14: no update
+   counts against a restart cap); "It still waits for the #805 quiet lease or
    the person's confirmation. The old announcement replaces only the announcement, never the
    quiet check"; "Mark the announcement so it can be traced to an update, if the old way allows a
    reason. If it cannot, record a 'restart for update' line in the host's own log" (it cannot:
@@ -1084,7 +1070,9 @@ Order: 0 (Update now ships only once it has landed), 1, then 2, then 3 and 4 tog
    confirmation names it; if it cannot tell, treat the machine as busy and show the
    confirmation. Err toward warning." Specified in [What the person sees](#what-the-person-sees)
    and [Questions and answers across the restart](#questions-and-answers-across-the-restart).
-- **Q7. The cap** (owner, 2026-11-07, on #1161): "Update now gets its OWN extra allowance of 1
+- **Q7. The cap** (SUPERSEDED, owner, Dec 14 15:09: "machines should take updates as often as they
+   are offered"; Update now has no allowance and spends no slot; `manage.restart` keeps its cap. Kept
+   for the record.) (owner, 2026-11-07, on #1161): "Update now gets its OWN extra allowance of 1
    restart per 6 hours, on top of the shared cap of 2 per 6 hours (manage.restart and automatic
    restarts keep the shared 2)." Confirmed by the owner on #689 (comment 6712104700). The extra
    allowance is Update now's alone: `manage.restart` never spends it, and an automatic install,

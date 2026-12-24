@@ -182,7 +182,8 @@ offered first; the host's waits for a later start.
 and leaves the host a note in the runtime's `agent-bridge-hook-failures` folder ([host-hooks.md](../host-hooks.md)):
 the hook's release and the exception's type name, nothing else, in one of three fixed slots. The host's hook intake reads
 each note (strictly, at most 1 KiB, never through a link or a linked folder), removes it, fit or not, and journals it as `HookFailed`,
-whose release and type the journal keeps only from its closed sets. `host.crashes` carries it like a host crash, and
+whose release and type the journal keeps only from its closed sets. The same release and type is journaled once in ten minutes;
+repeats inside that window are removed unjournaled, so a hook failing on every event cannot fill the journal (#7449). `host.crashes` carries it like a host crash, and
 the app offers it the same way, as "The Slipgates agent hook failed" with `Component: "hook"`. No hook uploads.
 
 ## Opt-in and automatic send
@@ -246,7 +247,12 @@ title can be in one. Inner exceptions' frames follow the outer one's within the 
 Nothing is parsed out of the legacy crash string. Read back from the run marker on the next
 start, which may be another version whose own names differ, each entry is checked again by
 grammar and anything else becomes `[external]`; a stored or outgoing bundle whose `Frames`
-is not exactly that is refused. `Frames` is optional when read, so reports stored before it
+is not exactly that is refused. One more marker, `[app]`, stands for a method of the
+product's own whose name is withheld: the sender refuses a whole report, for good, when any
+string in it reads like the name of a secret, and a method may honestly be named so
+(`RefreshToken`). `CrashFrames` asks the sender's own question of each name first, at the
+crash and again when the marker is read, so a frame is never why a report is not sent, and
+the entry still says the code was ours. `Frames` is optional when read, so reports stored before it
 stay valid, and it is written only for a crash, never a hang or an unclean exit. The row a
 person reads under "What's included", and the Settings line, say that method names are sent.
 The [Observability](../design.md#510-observability-required-decided-2026-10-27) diagnostics
@@ -323,7 +329,7 @@ Compliance's lawful-basis and notice review under
 [the tester guide](https://github.com/danswett/agent-bridge/issues/744) must cover
 automatic crash reporting before enablement. The notice must say that the automatic
 payload names the product's own methods the error passed through (#7765), and nothing
-else of the error.
+else of the error, and the page the app was showing as a fixed navigation tag (#5847).
 Only fixed outcome codes, counts and durations enter logs or alerts. No report
 content enters agent context, shell output, CI artifacts or public issues.
 

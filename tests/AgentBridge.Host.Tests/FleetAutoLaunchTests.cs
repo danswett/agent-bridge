@@ -17,6 +17,30 @@ public sealed class FleetAutoLaunchTests
         new(1, "", DateTimeOffset.UtcNow, 20, null, 4, null, 1, null, queue, null),
         new(id, DateTimeOffset.UtcNow, true, true, false, true, true));
 
+    // Owner (Dec 14): an ungranted placement whose selected row cannot be written is still sent; a grant's still refuses.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_unwritable_selected_row_refuses_only_a_granted_placement(bool ungranted)
+    {
+        using var f = new Fixture();
+        var credentials = new AgentCredentials(f.Root, Self);
+        var now = DateTimeOffset.UtcNow;
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, ungranted ? AgentProtocol.ScopeReadReply : AgentProtocol.ScopeReadReplyLaunch, depth: ungranted ? 1 : 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var sends = 0;
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), ungranted ? Guid.Empty : Guid.NewGuid(), "worker", "repo", "claude", "auto",
+            LaunchProfile: "default", Permissions: "ask");
+        var adapter = new FleetAutoLaunch(new Link(), credentials, new Mode(), new(f.Root, maxBytes: 0), LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!,
+            (_, _) => Task.FromResult(Candidate(Self, 2)), (_, _) =>
+            {
+                sends++;
+                return Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1, new(LaunchOutcome.Unconfirmed), null, false, null, null, null));
+            });
+        var receipt = await adapter.RunAsync(caller, input);
+        Assert.Equal(ungranted ? (1, (string?)null) : (0, "audit-unavailable"), (sends, receipt.Reason));
+    }
+
     [Theory]
     [InlineData(null, false)]
     [InlineData(null, true)]
@@ -107,7 +131,8 @@ public sealed class FleetAutoLaunchTests
         var off = new AgentPolicy { ExcludedWorkspaces = ["secret"] };
         Assert.Equal((true, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, Ungranted: true), offered, true, off));
         Assert.Equal((true, false), FleetAutoLaunch.Admits(new("secret", "claude", null, null, null, Ungranted: true), offered, true, off));
-        Assert.Equal((false, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, null, "allowAll", Ungranted: true), offered, true, off));
+        // #9067 (owner u74): with restrictions off allowAll needs no opt-in.
+        Assert.Equal((true, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, null, "allowAll", Ungranted: true), offered, true, off));
         Assert.Equal((false, false), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null), offered, true, off with { Restrictions = true }));
         var listed = off with { Restrictions = true, InboundLocal = new() { Launch = new(["repo"], ["claude"], [], true) } };
         Assert.Equal((true, true), FleetAutoLaunch.Admits(new("repo", "claude", null, null, null, null, "allowAll"), offered, true, listed));
@@ -173,8 +198,10 @@ public sealed class FleetAutoLaunchTests
     [InlineData("offline", false, "target-offline")]
     [InlineData("untrusted", false, "peer-not-trusted")]
     [InlineData("binding", false, "unavailable")]
+    // #8650: a log sink that throws while the unobserved host is logged does not refuse a placement another host can take.
+    [InlineData("offline", true, null, true)]
     public async Task A_host_that_cannot_be_observed_is_passed_over_and_its_failure_answers_only_when_no_other_host_can_be_chosen(
-        string failure, bool anotherCanTakeIt, string? reason)
+        string failure, bool anotherCanTakeIt, string? reason, bool brokenLog = false)
     {
         using var f = new Fixture();
         var credentials = new AgentCredentials(f.Root, Self);
@@ -194,7 +221,7 @@ public sealed class FleetAutoLaunchTests
             {
                 sent.Add(launch.Target);
                 return Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1, new(LaunchOutcome.Unconfirmed), null, false, null, null, null));
-            }, log: log.Add);
+            }, log: line => { log.Add(line); if (brokenLog) { throw new IOException("log sink full"); } });
 
         var receipt = await adapter.RunAsync(caller, input);
 
@@ -454,6 +481,9 @@ public sealed class FleetAutoLaunchTests
         Assert.Equal("unavailable", receipt.Reason);
     }
 
+    // Bounds only a failure: fake time drives the deadline, while entry and completion need pool threads under CI load.
+    static readonly TimeSpan BlockedProbeBound = TimeSpan.FromSeconds(60);
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -486,9 +516,11 @@ public sealed class FleetAutoLaunchTests
             new(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto")));
         try
         {
-            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // #5393: the 30 s deadline is armed before the worker enters, so only real-time bounds remain. Under thread-pool
+            // starvation a 5 s entry bound failed before Advance; the finally then released the gate and its dispatch masked that.
+            await entered.Task.WaitAsync(BlockedProbeBound);
             time.Advance(TimeSpan.FromSeconds(31));
-            var receipt = await pending.WaitAsync(TimeSpan.FromSeconds(2));
+            var receipt = await pending.WaitAsync(BlockedProbeBound);
             Assert.Equal(LaunchOutcome.Refused, receipt.Result.Outcome);
             Assert.Equal("unavailable", receipt.Reason);
             Assert.Equal(recheck ? Self : null, receipt.Target);
@@ -523,9 +555,10 @@ public sealed class FleetAutoLaunchTests
         var pending = Task.Run(() => adapter.ProbeAsync(channel, query));
         try
         {
-            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // #7501: as in #5393, a starved pool missed the 5 s entry bound and the finally's clean completion masked it.
+            await entered.Task.WaitAsync(BlockedProbeBound);
             time.Advance(TimeSpan.FromSeconds(31));
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(2)));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(BlockedProbeBound));
         }
         finally
         {

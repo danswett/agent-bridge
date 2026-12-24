@@ -261,6 +261,29 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.Equal(ownerBefore, File.Exists(owner) ? File.ReadAllBytes(owner) : null);
     }
 
+    // Owner ruling Dec 12: the person's turn-on that clears a kill is logged as soon as remote own-account commits, even when the
+    // MCP setup after it fails (the scope stays saved; a retry takes the unchanged path and could not log it again).
+    [Fact]
+    public async Task Clearing_a_kill_is_logged_even_when_MCP_setup_after_it_fails()
+    {
+        PersonalConfig();
+        File.WriteAllText(Path.Combine(Profile, "config.json"), """{"agentMessaging":{"remote":"off","scope":"off"}}""");
+        File.WriteAllText(Path.Combine(Profile, "lite-kill-epoch.json"), """{"epoch":1700000000}""");
+        readOnly = "fixture read-only";
+        var logged = new List<string>();
+        var control = new HostControl(new HostControlOptions
+        {
+            Profile = "default", Folder = Profile, Version = "fixture", Running = new(false),
+            Machine = new("machine", "Fixture", "windows", "fixture"), AgentSetup = setup,
+            SignIn = (_, _, _) => throw new NotSupportedException(), SignedIn = (_, _) => { }, Stop = () => { }, Restart = () => { },
+        }, logged.Add);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Scope(control, "same-person", consent: true));
+
+        Assert.Equal("same-person", control.Status().Settings.AgentMessagingScope);
+        Assert.Contains("agent messaging remote set to own-account by the person in the app (was off); the recorded kill no longer holds messaging off", logged);
+    }
+
     [Fact]
     public void Update_refreshes_a_consented_registration_but_never_opts_an_unowned_profile_in()
     {
@@ -280,7 +303,7 @@ public sealed class CopilotMcpSetupTests : IDisposable
     }
 
     [Fact]
-    public async Task A_failed_MCP_change_applies_saved_trust_revocation_and_reports_the_partial_outcome()
+    public async Task A_scope_save_succeeds_and_says_why_when_the_MCP_entry_cannot_be_changed()
     {
         await Install();
         bool? trusted = null, keptAwake = null;
@@ -294,10 +317,13 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.True(keptAwake);
         var before = File.ReadAllBytes(Config);
         File.WriteAllText(Config, "{broken");
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => control.HandleAsync(null!, HostOps.Settings,
+        // #8397: the save is not an error because of the entry; the result says what is wrong and that the rest was saved.
+        var partial = Assert.IsType<SettingsResult>(await control.HandleAsync(null!, HostOps.Settings,
             JsonSerializer.SerializeToElement(new SettingsRequest(AgentMessagingScope: "off", RemoteFolderTrust: false,
                 RemoteFolderTrustDevices: [], DevBoxKeepAwake: false), ProtocolJson.Options)));
-        Assert.Contains("scope was saved", error.Message);
+        Assert.StartsWith("Messaging scope was saved. ", partial.McpProblem);
+        Assert.Contains("Malformed", partial.McpProblem);
+        Assert.Equal("off", partial.Settings.AgentMessagingScope);
         var savedSettings = control.Status().Settings;
         Assert.Equal("off", savedSettings.AgentMessagingScope);
         Assert.False(savedSettings.RemoteFolderTrust);
@@ -308,6 +334,13 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.False(keptAwake);
         Assert.Equal("{broken", File.ReadAllText(Config));
         Assert.Null(control.Status().McpRegistration);
+        // Off again with the entry still broken: the MCP cleanup does not stop the rest of that save either.
+        var again = Assert.IsType<SettingsResult>(await control.HandleAsync(null!, HostOps.Settings,
+            JsonSerializer.SerializeToElement(new SettingsRequest(AgentMessagingScope: "off", DevBoxKeepAwake: true), ProtocolJson.Options)));
+        Assert.StartsWith("Agent messaging is off. ", again.McpProblem);
+        Assert.True(keptAwake);
+        Assert.True(control.Status().Settings.DevBoxKeepAwake);
+        Assert.Equal("{broken", File.ReadAllText(Config));
         File.WriteAllBytes(Config, before);
         var saved = File.ReadAllBytes(Path.Combine(Profile, "config.json"));
         await Scope(control, "off");
@@ -315,15 +348,20 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.Equal(saved, File.ReadAllBytes(Path.Combine(Profile, "config.json")));
     }
 
+    // Owner ruling Dec 12: a kill or an explicit off still prevents registration on its own, but the person turning messaging back on
+    // in the app clears the kill (remote own-account), and the MCP they consented to is then registered.
     [Fact]
-    public async Task A_kill_or_explicit_off_prevents_registration_without_overriding_the_persons_setting()
+    public async Task A_kill_or_explicit_off_prevents_registration_until_the_person_turns_messaging_on_in_the_app()
     {
         var control = Control();
         await Scope(control, "off");
         Assert.False((await Install()).Completed);
         new AgentBridge.Host.Lite.LiteKill(Profile).Kill();
-        await Assert.ThrowsAsync<InvalidOperationException>(() => Scope(control, "same-person", consent: true));
         Assert.False(File.Exists(Config));
+        var on = Assert.IsType<SettingsResult>(await Scope(control, "same-person", consent: true));
+        Assert.Equal("same-person", on.Settings.AgentMessagingScope);
+        Assert.NotNull(on.McpRegistration);
+        Assert.True(File.Exists(Config));
     }
 
     string Ownership => Path.Combine(Path.GetDirectoryName(Config)!, "agent-bridge-mcp.json");

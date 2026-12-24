@@ -13,3 +13,4 @@ build/notices/sqlitepclraw.lib.e_sqlite3/2.1.14/LICENSE.TXT -text -whitespace
 build/notices/sqlitepclraw.lib.e_sqlite3/2.1.14/NOTICE.TXT -text -whitespace
 build/notices/sqlitepclraw.provider.e_sqlite3/2.1.14/LICENSE.TXT -text -whitespace
 build/notices/sqlitepclraw.provider.e_sqlite3/2.1.14/NOTICE.TXT -text -whitespace
+quality/control-runner/job-started.sh text eol=lf

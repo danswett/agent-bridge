@@ -1,5 +1,7 @@
 using System.Text;
+using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -45,6 +47,23 @@ public sealed class AttachmentThumbnailsTests : IDisposable
         Assert.Equal((4000, 3000, "image/png"), (result.Width, result.Height, result.Type));
         Assert.Equal(codec.Bytes, Convert.FromBase64String(result.Data!));
         Assert.Equal((ThumbnailProtocol.MaxSide, ThumbnailProtocol.MaxBytes), codec.Asked);
+    }
+
+    // A typed reply from a spaced folder stages under its short name (#1015), and a thumbnail of it
+    // still comes back; short names are Windows-only, and where the volume gives none there is nothing to ask for.
+    [WindowsFact("8.3 short names exist only on Windows volumes")]
+    public async Task An_image_staged_under_a_spaced_folders_short_name_comes_back()
+    {
+        var spaced = Path.Combine(root, "Dan Swett", "attachments");
+        Directory.CreateDirectory(spaced);
+        if (AttachmentStore.MentionableFolder(spaced) is not { } alias || alias == spaced) { return; }
+        var name = Path.GetFileName(Stage(folder: spaced)[1..]);
+        var reference = "@" + Path.Join(alias, name);
+
+        var result = await new AttachmentThumbnails(spaced, codec).GetAsync(new ThumbnailRequest { Session = "s", Ref = reference }, Prompts($"look at {reference} please"));
+
+        Assert.Null(result.Outcome);
+        Assert.Equal(codec.Bytes, Convert.FromBase64String(result.Data!));
     }
 
     [Fact]
@@ -109,17 +128,32 @@ public sealed class AttachmentThumbnailsTests : IDisposable
         foreach (var link in links)
         {
             Assert.Equal(ThumbnailProtocol.NotFound, (await Get("@" + link)).Outcome);
-            Assert.Null(AttachmentThumbnails.OpenStaged(link));
+            Assert.Null(AttachmentThumbnails.OpenStaged(link, root));
         }
+        // A junction needs no privilege, so on Windows it must be made: its coverage is never skipped.
         var junction = root + "-junction";
-        if (Linked(() => { if (OperatingSystem.IsWindows()) { MkLink("/J", junction, root + "-other"); } else { Directory.CreateSymbolicLink(junction, root + "-other"); } }))
+        var made = Linked(() => { if (OperatingSystem.IsWindows()) { MkLink("/J", junction, root + "-other"); } else { Directory.CreateSymbolicLink(junction, root + "-other"); } });
+        Assert.True(made || !OperatingSystem.IsWindows(), "mklink /J failed");
+        if (made)
         {
             var through = "@" + Path.Combine(junction, Path.GetFileName(outside));
             var result = await new AttachmentThumbnails(junction, codec).GetAsync(new ThumbnailRequest { Session = "s", Ref = through }, Prompts(through));
             Assert.Equal(ThumbnailProtocol.NotFound, result.Outcome);
         }
+        if (made && OperatingSystem.IsWindows())
+        {
+            // The handle checks alone, as if the staging folder were swapped after the path checks:
+            // a junction standing as the folder, and a file whose real folder is not the staging one
+            // (a fresh file: the one above has a hard link, which the link count refuses by itself).
+            var lone = Path.GetFileName(Stage(folder: root + "-other")[1..]);
+            Assert.Null(AttachmentThumbnails.OpenStaged(Path.Combine(junction, lone), junction));
+            Assert.Null(AttachmentThumbnails.OpenStaged(Path.Combine(junction, lone), root));
+            Assert.Null(AttachmentThumbnails.OpenStaged(Path.Combine(root + "-other", lone), root));
+            using var inOther = AttachmentThumbnails.OpenStaged(Path.Combine(root + "-other", lone), root + "-other");
+            Assert.NotNull(inOther);
+        }
         Assert.Equal(0, codec.Calls);
-        using var plain = AttachmentThumbnails.OpenStaged(Stage()[1..]);
+        using var plain = AttachmentThumbnails.OpenStaged(Stage()[1..], root);
         Assert.NotNull(plain);
     }
 
@@ -155,13 +189,54 @@ public sealed class AttachmentThumbnailsTests : IDisposable
     {
         using var release = new ManualResetEventSlim();
         var running = 0;
-        codec.Next = () => { Interlocked.Increment(ref running); release.Wait(TimeSpan.FromSeconds(10)); return null; };
+        // #8323: each held decode lasts until released, never a wall-clock wait: a starved pool once let one end and free its slot.
+        codec.Next = () => { Interlocked.Increment(ref running); release.Wait(TimeSpan.FromMinutes(2)); return null; };
         var held = Enumerable.Range(0, AttachmentThumbnails.Decodes).Select(_ => Get(Stage())).ToList();
-        var deadline = DateTime.UtcNow.AddSeconds(10);
-        while (Volatile.Read(ref running) < AttachmentThumbnails.Decodes && DateTime.UtcNow < deadline) { await Task.Delay(10); }
-        Assert.Equal(ThumbnailProtocol.Busy, (await Get(Stage())).Outcome);
-        release.Set();
+        var deadline = DateTime.UtcNow.AddMinutes(1);
+        try
+        {
+            while (Volatile.Read(ref running) < AttachmentThumbnails.Decodes && DateTime.UtcNow < deadline) { await Task.Delay(10); }
+            Assert.Equal(AttachmentThumbnails.Decodes, Volatile.Read(ref running));
+            Assert.Equal(ThumbnailProtocol.Busy, (await Get(Stage())).Outcome);
+        }
+        finally { release.Set(); }
         Assert.All(await Task.WhenAll(held), r => Assert.Equal(ThumbnailProtocol.TooLarge, r.Outcome));
+    }
+
+    [Fact]
+    public async Task A_decode_past_the_timeout_is_too_large_once_and_holds_its_slot_until_it_ends()
+    {
+        using var release = new ManualResetEventSlim();
+        var held = 0;
+        // Like #8323: a held decode lasts until released, with no wall-clock wait of its own (a starved runner once freed a slot before the busy ask); the deadlock bound is on the request awaits.
+        codec.Next = () => { Interlocked.Increment(ref held); release.Wait(); return null; };
+        var quick = new AttachmentThumbnails(root, codec, timeout: TimeSpan.FromMilliseconds(50));
+        Task<ThumbnailResult> Ask(string reference) => quick.GetAsync(new ThumbnailRequest { Session = "s", Ref = reference }, Prompts(reference)).WaitAsync(TimeSpan.FromMinutes(2));
+        try
+        {
+            var slow = Stage();
+            Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(slow)).Outcome);
+            var started = DateTime.UtcNow.AddSeconds(10);
+            while (codec.Calls == 0 && DateTime.UtcNow < started) { await Task.Delay(10); }
+            Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(slow)).Outcome);
+            Assert.Equal(1, codec.Calls);
+            for (var i = 1; i < AttachmentThumbnails.Decodes; i++) { Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(Stage())).Outcome); }
+            Assert.Equal(ThumbnailProtocol.Busy, (await Ask(Stage())).Outcome);
+            // Every held request has timed out, but its worker may not have reached the codec yet: wait until all are in the old callback, so the slow replay below can only land on a fresh decode.
+            var entered = DateTime.UtcNow.AddSeconds(10);
+            while (Volatile.Read(ref held) < AttachmentThumbnails.Decodes && DateTime.UtcNow < entered) { await Task.Delay(10); }
+            Assert.Equal(AttachmentThumbnails.Decodes, Volatile.Read(ref held));
+            // On a slow runner, the first decode after the release can itself run past the 50 ms (#8696): replay that.
+            var slowOnce = 1;
+            codec.Next = () => { if (Interlocked.Exchange(ref slowOnce, 0) == 1) { Thread.Sleep(200); } return new ThumbnailImage(4000, 3000, "image/png", codec.Bytes); };
+            release.Set();
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            var freed = await Ask(Stage());
+            // The freed slot must serve a fresh file; a slow decode on that file is too-large too, so ask again with another file.
+            while (freed.Outcome is ThumbnailProtocol.Busy or ThumbnailProtocol.TooLarge && DateTime.UtcNow < deadline) { await Task.Delay(10); freed = await Ask(Stage()); }
+            Assert.Null(freed.Outcome);
+        }
+        finally { release.Set(); }
     }
 
     [Fact]

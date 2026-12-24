@@ -250,8 +250,13 @@ public sealed partial class LaunchTests
     [Fact]
     public async Task A_launch_holder_completion_grace_is_bounded_when_control_refresh_keeps_failing()
     {
+        // Held until the press's pass is over: a launch that finished inside that pass was settled there,
+        // and the holder it released never reached its grace.
+        var result = HeldResult();
+        answer = _ => result.Task;
         await using var c = await Ready();
         await PressHolder(c, "req-holder-0045");
+        result.SetResult(HolderStarted);
         await c.DeliveredAsync();
         offered = offered with { Defaults = offered.Defaults with { Agent = "claude" } };
         ha.PublishFailsFor = (topic, _) => topic.EndsWith("/config", StringComparison.Ordinal);
