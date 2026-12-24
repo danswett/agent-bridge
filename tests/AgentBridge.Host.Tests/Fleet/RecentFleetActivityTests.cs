@@ -96,6 +96,9 @@ public sealed class RecentFleetActivityTests : IDisposable
         var snapshot = await own.ReadForIdAsync(Uuid, null, default);
         var found = JsonSerializer.SerializeToElement(snapshot.CompleteRead(() => FleetList.Find(snapshot, Uuid, null)));
         Assert.Equal("found", found.GetProperty("result").GetString());
+        // #7438 review (Hu2): a stuck flag's ownership check reads the registry only, so a session known only by activity is not owned.
+        Assert.Equal(Peer, await FleetList.HostOfAsync(own, Uuid, Peer, default));
+        await Assert.ThrowsAnyAsync<Exception>(() => FleetList.HostOfAsync(own.RegistryOnly(), Uuid, Peer, default));
     }
 
     [Fact]

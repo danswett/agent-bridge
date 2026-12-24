@@ -22,6 +22,9 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
     public bool HasRetainedDisplay => displayRoster?.HasRetainedDisplay == true;
     public IReadOnlyList<FleetMachine> Restored(string account) => displayRoster?.Restored(account) ?? [];
 
+    // #7438 review: the same reads with no recent-activity rows, for an ownership check that only a published session may pass.
+    internal LiteFleetRoster RegistryOnly() => new(connection, mode, identityAccount, accountGate, null, displayRoster);
+
     public async Task<FleetRosterSnapshot> ReadDisplayAsync(CancellationToken ct)
     {
         CheckOn();

@@ -5,11 +5,11 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host.Lite;
 
 // HOLD plan B1a (docs/design/doorbell-mailbox-delivery.md, "The stuck flag across hosts"; Chief S53, Dec 14): serves agent.mailbox.flag,
-// another host's word that one of its own sessions holds stuck mail, for the Chief this host runs. DARK: nothing constructs it yet; B1b adds
-// the sender and the composition. Checks run in a fixed order, each with its own code, and the caps come before any registry or seat read,
+// another host's word that one of its own sessions holds stuck mail, for the Chief this host runs. The host composes it beside the sender
+// (MailboxFlagSender, HOLD plan B1b). Checks run in a fixed order, each with its own code, and the caps come before any registry or seat read,
 // so a faulty sender floods neither. The text is written here from the checked fields and the channel's authenticated machine id (never a
 // roster name, which the sender chooses) and offered to the Chief as the local flag is. Nothing here changes delivery state.
-public sealed class MailboxFlagReceiver(Func<bool> on, Func<string?> chiefRole, IRoleSeatClient seats, Func<string, string, bool> listed,
+public sealed class MailboxFlagReceiver(Func<bool> on, Func<string?> chiefRole, IRoleSeatClient seats, Func<string, string, CancellationToken, Task<bool>> listed,
     Func<string, bool> live, Action<string, string> offer, TimeProvider? time = null, Action<string>? log = null)
 {
     public const string Op = "agent.mailbox.flag";
@@ -60,7 +60,7 @@ public sealed class MailboxFlagReceiver(Func<bool> on, Func<string?> chiefRole, 
         if (chiefRole() is not { } role || !LaunchProtocol.IsRole(role) || Guid.Parse(RoleSeatId.For(role)) != flag.RoleId) { return NotChief; }
         try
         {
-            if (!listed(machine, flag.Session)) { return NotYours; }
+            if (!await listed(machine, flag.Session, ct)) { return NotYours; }
             var seat = await seats.ReadAsync(role, ct);
             if (seat.Error is not null) { return Unavailable; }
             return seat.HolderSessionId == flag.Chief && seat.Epoch == flag.Epoch && live(flag.Chief) ? Applied : NotHolder;
