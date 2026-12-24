@@ -488,6 +488,24 @@ public sealed class ArmCheckTests : IDisposable
         No("families", result);
     }
 
+    // The two receipts on #9835 at 1cde19f0, verbatim (Fable on #9876): each counts when its chain holds, and neither without it.
+    [Theory]
+    [InlineData("independent-review", "gpt-6.1-sol DELTA CLEAN; nonblocking recovery P2; held dark", true)]
+    [InlineData("independent-review-2", "claude-sonnet-5.5 CLEAN DELTA d9b6f4f6..1cde19f0 exact head 1cde19f0fde1...", true)]
+    [InlineData("independent-review", "gpt-6.1-sol DELTA CLEAN; nonblocking recovery P2; held dark", false)]
+    [InlineData("independent-review-2", "claude-sonnet-5.5 CLEAN DELTA d9b6f4f6..1cde19f0 exact head 1cde19f0fde1...", false)]
+    public void Guard7_the_real_delta_receipts_on_9835_count_only_when_their_chain_holds(string context, string delta, bool chain)
+    {
+        const string Base = "d9b6f4f6aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const string At = "1cde19f0fde1bbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        StatusFact Receipt(string c, string d) => new(c, "success", d, "danswett", DateTimeOffset.UnixEpoch);
+        var other = context == "independent-review" ? "independent-review-2" : "independent-review";
+        StatusFact Full(string c) => Receipt(c, c == "independent-review" ? "gpt-6.1-sol CLEAN FULL @d9b6f4f6" : "claude-sonnet-5.5 CLEAN FULL exact head " + Base);
+        // The chain: a FULL read on the range's base in the DELTA's own context; broken, the base was read only in the other.
+        List<(string, StatusFact)> earlier = chain ? [(Base, Full(context)), (Base, Full(other))] : [(Base, Full(other))];
+        Assert.Equal(chain, new AutoArmConfig().Clean(Receipt(context, delta), At, earlier));
+    }
+
     // Hex case never matters: the head sha in any case arms, a different sha in any case doesn't.
     [Theory]
     [InlineData("gpt-6.1-sol CLEAN FULL @abcdef12", true)]
