@@ -103,9 +103,11 @@ internal sealed class MailboxReader
         // A changed binding's message no page holds, whose incarnation is known and not newer than the reader's, is dropped once
         // and never shown to the new one: account-changed, else target-ended. An unknown pid or start stays held; nothing to drop writes nothing.
         // #6760: the same account's reliable message is the newer incarnation's own (Inherits), so a resume never drops it.
+        // The same pid and account on a start mismatch alone (any size, #8927) is held, never dropped: held mail is durable, a drop is permanent.
         var flight = InFlight(bound.Id);
         var moved = entries.Where(e => e.State == "mailboxed" && !e.Parts && !Owns(bound, e.Accepted.Mailbox!) && !Inherits(bound, e) && !flight.Contains(e.Id) &&
-                !store.Held(bound.Id, e.Id) && e.Accepted.Mailbox!.Pid is not null && e.Accepted.Mailbox.StartedAt <= bound.Process.StartedAt?.UtcTicks)
+                !store.Held(bound.Id, e.Id) && e.Accepted.Mailbox!.Pid is not null && e.Accepted.Mailbox.StartedAt <= bound.Process.StartedAt?.UtcTicks &&
+                !(e.Accepted.Mailbox.Pid == bound.Process.Id && e.Accepted.Mailbox.Account == bound.Account))
             .Select(e => (Entry: e, Reason: e.Accepted.Mailbox!.Account != bound.Account ? "account-changed" : "target-ended")).ToArray();
         if (moved.Length > 0)
         {
@@ -339,11 +341,12 @@ internal sealed class MailboxReader
         return [.. ends];
     }
 
-    // The journal record's authenticated account, pid and exact start: a message or expiry is only its own binding's.
-    static bool Owns(InboxSession b, MailboxFields f) => f.Account == b.Account && f.Pid == b.Process.Id && f.StartedAt == b.Process.StartedAt?.UtcTicks;
-    // #6760: a reliable message bound to a known, not newer incarnation of the same session and account is also a newer
+    // The journal record's authenticated account, pid and start (within SessionProcess.StartSlack, #8927): a message or expiry is only its own
+    // binding's. A restart's re-estimated start is the same binding, so a start mismatch inside the slack never drops mail as target-ended.
+    static bool Owns(InboxSession b, MailboxFields f) => f.Account == b.Account && b.Process.Is(f.Pid, f.StartedAt);
+    // #6760: a reliable message bound to a known, not newer incarnation (another pid; the same pid outside the slack may be a reused one, #8927) of the same session and account is also a newer
     // incarnation's to read (the binding proved the session and account); a notice is not, and Durable rebuilds only Owns.
-    static bool Inherits(InboxSession b, MailboxEntry e) => e.Accepted.Mailbox is { } f && f.Account == b.Account && f.Pid is not null &&
+    static bool Inherits(InboxSession b, MailboxEntry e) => e.Accepted.Mailbox is { } f && f.Account == b.Account && f.Pid is not null && f.Pid != b.Process.Id &&
         f.StartedAt <= b.Process.StartedAt?.UtcTicks && MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is null;
     // Held by another binding's unacked page: it stays that binding's until its grace ends.
     bool Elsewhere(InboxSession b, Guid id) => pages.Any(p => p.Bound.Id == b.Id && p.Bound != b && !p.Committed && p.Ids.Contains(id)) ||

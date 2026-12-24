@@ -198,8 +198,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         var setting = mode(); var kind = agent(session);
         if (Current?.Invoke(session) is not { } target ||
             !MailboxRouting.MayMigrate(setting, kind, Fleet(session, setting, kind), Health, readers, target)) { return false; }
-        lane.MigrateToMailbox(session, store, id => load(id) is { } item && item.Process.Id == target.Pid &&
-            item.Process.StartedAt?.UtcTicks == target.StartedAt && Current(session) == target ? item : null, out var deferred);
+        lane.MigrateToMailbox(session, store, id => load(id) is { } item && item.Process.Is(target.Pid, target.StartedAt) && Current(session) == target ? item : null, out var deferred);
         return deferred;
     }
 
@@ -213,7 +212,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         var rung = new DoorbellTarget(session, ring.Pid, ring.StartedAt);
         var current = Current is null ? rung : Current(session);
         // A replacement incarnation is positive evidence the rung one ended: retire it without keys or its evidence.
-        if (current is not null && current != rung)
+        if (current is not null && !rung.Same(current))
         { clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _); return ringer.Check(rung, new(true, idle, empty, null, Time.GetUtcNow())); }
         // #6191: unknown breaks the window. Chief S54: but it holds the ring no longer than the park bound.
         if (current is null && !ended)
@@ -233,7 +232,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         var clear = !ended && idle == true && empty == true && unconsumed == true;
         var since = clear ? clearSince.AddOrUpdate(session, (ring.Id, now), (_, o) => o.Ring == ring.Id ? o : (ring.Id, now)).Since : now;
         if (!clear) { clearSince.TryRemove(session, out _); }
-        var result = ringer.Check(target, new(ended, idle, empty, unconsumed, since), () => (enter?.Invoke() ?? true) && (Current is null || Current(session) == target)
+        var result = ringer.Check(target, new(ended, idle, empty, unconsumed, since), () => (enter?.Invoke() ?? true) && (Current is null || target.Same(Current(session)))
             && (Seen is null || Seen(target) is { Text: { } fresh } again && fresh != rang && Owned(again))); // #6191: and its transcript, read again, shows it not taken
         if (result == "doorbell-parked")
         {
@@ -312,10 +311,10 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // a sharing lock), is held until it can be, never judged on the replaced incarnation's retained fence and dropped as revoked.
     bool Inheritable(MailboxEntry e) => Inherit is not null && MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is null && Successor(e) is not null;
     // The session's live incarnation when it is not the one that filed the message and did not start before it (Inherit's rule:
-    // a PID-only change is a resume too).
+    // a PID change is a resume; the same pid is the same process within StartSlack, else possibly a reused one, held, #8927).
     DoorbellTarget? Successor(MailboxEntry e) => Successor(e, Current?.Invoke(e.Accepted.Session));
     static DoorbellTarget? Successor(MailboxEntry e, DoorbellTarget? now) => e.Accepted.Mailbox is { Pid: { } pid, StartedAt: { } start } && now is not null
-        && now != new DoorbellTarget(e.Accepted.Session, pid, start) && now.StartedAt >= start ? now : null;
+        && now.Pid != pid && now.StartedAt >= start ? now : null;
     static readonly (Func<bool> Current, Func<bool> Revoked) Held = (() => false, () => false);
     // #6813: what the reader would show by this message's own authority (Readable's rule); the doorbell counts only these.
     bool Countable(MailboxEntry e) => Known(e) is { } a && !a.Revoked() && a.Current();
@@ -327,8 +326,11 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal DoorbellTarget? Owed(string session, bool rung = false) =>
         journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed") is { Accepted.Mailbox: { Pid: { } pid, StartedAt: { } start } } last
             // #8824 review: the successor and its authority from one sample of the live incarnation (Inherited re-verifies it).
-            && (Successor(last, Current?.Invoke(session)) is { } now ? Inherited(last, now) is null || Current!(session) != now ? (DoorbellTarget?)null : now : new DoorbellTarget(session, pid, start)) is { } target
+            && (Successor(last, Current?.Invoke(session)) is { } now ? Inherited(last, now) is null || Current!(session) != now ? (DoorbellTarget?)null : now : Bound(new DoorbellTarget(session, pid, start))) is { } target
             && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
+    // #8927 review: a record names the start its host estimated then; a restarted host's live bound incarnation within StartSlack is that
+    // same process, so the proof, the ring and its key fences are judged against the live one.
+    DoorbellTarget Bound(DoorbellTarget recorded) => Current?.Invoke(recorded.Session) is { } live && recorded.Same(live) ? live : recorded;
     internal IEnumerable<string> Owing() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Owed(s) is not null).ToArray();
     // #5984: sessions with a due look (a proof window or reminder), so a replaced pump re-arms it.
     internal IEnumerable<string> Waking() =>

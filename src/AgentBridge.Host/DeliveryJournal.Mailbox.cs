@@ -56,8 +56,10 @@ public sealed partial class DeliveryJournal
     }
 
     // Null for an unrouted UUID; true only when its mailbox record binds this target, incarnation, class, sender, account and body.
-    // `evenHeld` (a retry, #5979 F3) compares a held entry's authentic acceptance rather than refusing it.
-    internal bool? SameOffer(DeliveryQueueItem item, string senderClass, bool evenHeld = false)
+    // `evenHeld` (a retry, #5979 F3) compares a held entry's authentic acceptance rather than refusing it. The incarnation is exact: a stored
+    // blob binds its record's start as written (#8927 design). Only `live`, a retry carrying the sender's live process as a restarted host
+    // re-estimates it, matches within SessionProcess.StartSlack (#9648 review).
+    internal bool? SameOffer(DeliveryQueueItem item, string senderClass, bool evenHeld = false, bool live = false)
     {
         lock (gate)
         {
@@ -67,7 +69,7 @@ public sealed partial class DeliveryJournal
             { return senderClass != "owner" && Damaged(item.Target) || Find(item.Request) is not null ? false : null; }
             var f = e.Accepted.Mailbox!;
             return e.Accepted.Session == item.Target && e.Class == senderClass && f.SenderId == item.Sender.Id &&
-                f.Account == item.Account && f.Pid == item.Process.Id && f.StartedAt == item.Process.StartedAt?.UtcTicks &&
+                f.Account == item.Account && (live ? item.Process.Is(f.Pid, f.StartedAt) : f.Pid == item.Process.Id && f.StartedAt == item.Process.StartedAt?.UtcTicks) &&
                 Matches(e.Accepted, DeliveryEnvelope.Prepare(e.Accepted.Header, item.Body).Body);
         }
     }

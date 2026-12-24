@@ -54,5 +54,8 @@ public static class KnownDifferences
         .. Constraints.Select(v => new KnownDifference($"AnswerRequest/{v}", 766, "pwa", "check",
             "Answers.Check refuses it: outside the field's constraints",
             "checkAnswer takes it: it does not check constraints yet")),
+        new("LaunchRequest/a-claimed-assignment", 9062, "pwa", "build",
+            "a fleet launcher sends a claim, display role and assignment",
+            "the launch view sends none of them: a person's launch claims no work"),
     ];
 }
