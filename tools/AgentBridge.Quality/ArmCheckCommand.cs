@@ -97,6 +97,9 @@ sealed class AutoArmConfig
         var rest = Carried.Replace(match.Groups["rest"].Value, "");
         if (tier == "DELTA")
         {
+            // The model token takes dots, so the scan starts at the receipt's first character, not after the tier.
+            if (text[..match.Groups["rest"].Index].Contains("..", StringComparison.Ordinal))
+                return false;
             rest = CutShort.Replace(rest, "");
             if (Range.Matches(rest) is { Count: > 0 } ranges)
             {

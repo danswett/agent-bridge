@@ -2303,7 +2303,7 @@ A DELTA read of the head in that same form, `CLEAN DELTA` or `DELTA CLEAN` (#987
 re-push after a CLEAN review is a Delta", applied here), is clean too, but only when it is backed by the pull
 request's own complete commit list (the snapshot's `history`) in the same context, from an allowed poster, on a CLEAN
 FULL pair: one earlier commit where both contexts have a clean `CLEAN FULL` receipt, any sha each names a prefix of
-that commit. A DELTA that names its range (one `OLD..HEAD` standing alone: two 7-40 hex shas joined by exactly two dots, HEAD a prefix of the head; any other `..` in a DELTA receipt fails it, short of a sha cut short with a closing `...`) needs OLD to match exactly one
+that commit. A DELTA that names its range (one `OLD..HEAD` after the tier, standing alone: two 7-40 hex shas joined by exactly two dots, HEAD a prefix of the head; any other `..` anywhere in a DELTA receipt, the model token included, fails it, except one `...` directly after a sha at the receipt's end or just before its `(carried from ...)` note) needs OLD to match exactly one
 commit on that list, receipts or not, and that commit to be itself clean in that context: a `CLEAN FULL` read on a
 paired commit, or a DELTA read of it backed the same way, so the chain back to the pair is checked. A DELTA that
 names no range needs any earlier paired commit, and trusts the reader to have covered the commits since. A DELTA

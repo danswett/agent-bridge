@@ -553,9 +553,14 @@ public sealed class ArmCheckTests : IDisposable
     [InlineData("gpt-6.1-sol CLEAN DELTA exact head 11111111; see notes.. ok", false)]
     [InlineData("gpt-6.1-sol CLEAN DELTA 22222222..11111111 ..", false)]
     [InlineData("gpt-6.1-sol CLEAN DELTA 22222222..11111111..33333333", false)]
+    [InlineData("gpt-6.1-sol.. CLEAN DELTA 11111111", false)]
+    [InlineData("gpt-6.1-sol-333333..11111111 CLEAN DELTA 11111111", false)]
+    [InlineData("gpt-6.1-sol-22222222..11111111 DELTA CLEAN", false)]
+    [InlineData("gpt..6.1-sol CLEAN DELTA", false)]
     [InlineData("gpt-6.1-sol CLEAN DELTA 2222222..1111111", true)]
     [InlineData("gpt-6.1-sol CLEAN DELTA 2222222222222222222222222222222222222222..1111111111111111111111111111111111111111", true)]
     [InlineData("gpt-6.1-sol CLEAN DELTA 22222222..11111111 exact head 111111111111...", true)]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 22222222..11111111 exact head 111111111111... (carried from 44444444)", true)]
     public void Guard7_any_dots_in_a_delta_receipt_must_be_one_strict_range(string delta, bool clean)
     {
         var result = Run(pr =>
