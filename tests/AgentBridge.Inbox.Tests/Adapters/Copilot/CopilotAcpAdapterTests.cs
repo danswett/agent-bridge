@@ -1,4 +1,4 @@
-﻿using System.Runtime.CompilerServices;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -1527,6 +1527,54 @@ public sealed class CopilotAcpAdapterTests
         Assert.All(await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "background").Take(4).ToListAsync().AsTask().WaitAsync(HangGuard),
             e => Assert.True(e.TurnId is null && e.OperationId is null));
     }
+
+    // #9148: the keeper's end-if-between is decided under the gate that sends prompts. A turn that opened after the host last read the
+    // session idle (here a schedule firing) is never cut: the answer is turn-open and the turn runs to its end. Once the session is idle the
+    // gate closes, and no later prompt goes.
+    [Fact]
+    public async Task End_if_between_never_closes_on_an_open_or_starting_turn_and_once_closed_sends_no_prompt()
+    {
+        var fired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        adapter.Scheduled += n => { if (n.Fired) { fired.TrySetResult(); } };
+        var prompt = await Working("mine");
+        Assert.False(adapter.TryCloseBetweenTurns(out var open));
+        Assert.Equal("acp-turn-1", open);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn"], await Events(3));
+        Runtime("session.idle");
+        Runtime("user.message", """{"content":"report","source":"schedule-1"}""");
+        await fired.Task.WaitAsync(HangGuard);
+        Assert.False(adapter.TryCloseBetweenTurns(out open)); // the runtime said a turn is coming before it started it
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start" && e.TurnId == "acp-run-1").AsTask().WaitAsync(HangGuard);
+        Assert.False(adapter.TryCloseBetweenTurns(out open));
+        Assert.Equal("acp-run-1", open);
+        Runtime("assistant.idle");
+        Assert.Equal("turn-end:idle", (await adapter.SubscribeAsync(0, default).FirstAsync(e => e.TurnId == "acp-run-1" && e.Kind.StartsWith("turn-end:"))
+            .AsTask().WaitAsync(HangGuard)).Kind);
+        Assert.False(adapter.TryCloseBetweenTurns(out open)); // background work until the session is idle
+        Runtime("session.idle");
+        await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "background").Skip(1).FirstAsync().AsTask().WaitAsync(HangGuard);
+        Assert.True(adapter.TryCloseBetweenTurns(out open));
+        Assert.Null(open);
+        var after = adapter.SendAsync(Env("after"), default);
+        Assert.True(await agent.Silent() && !after.IsCompleted);
+        Assert.True(adapter.TryCloseBetweenTurns(out _));
+    }
+
+    // #9796 review: with no session yet, or after the transport is lost, whether a turn runs is unknown, so the keeper never closes.
+    [Fact]
+    public async Task End_if_between_refuses_before_the_session_is_known_and_after_the_transport_is_lost()
+    {
+        Assert.False(adapter.TryCloseBetweenTurns(out var open));
+        Assert.Null(open);
+        await Ready();
+        agent.Close();
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "unknown").AsTask().WaitAsync(HangGuard);
+        Assert.False(adapter.TryCloseBetweenTurns(out open));
+        Assert.Null(open);
+    }
+
     async Task RuntimeTurn(int nth)
     {
         Runtime("assistant.turn_start", """{"turnId":"0"}""");
