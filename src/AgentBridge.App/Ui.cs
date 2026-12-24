@@ -16,6 +16,7 @@ public static class Ui
     public static bool Not(bool on) => !on;
     // A status repeated on each machine card is keyed by its machine (ui.md §9.1 A2).
     public static string UpdatesId(string machine) => $"MachineUpdates:{machine}";
+    public static string LaunchWhyId(string machine) => $"LaunchWhy:{machine}";
     public static double Opaque(bool on) => on ? 1.0 : 0.55;
     // A glyph that cross-fades with another in the same place (Send's arrow, ring and check, ui.md §6.5).
     public static double Fade(bool on) => on ? 1.0 : 0.0;

@@ -236,10 +236,11 @@ namespace AgentBridge.App.Core
             Open(card.Id == LocalMachineId ? Machine.LocalKey : card.Id, row.SessionId, focus: true);
         }
 
-        // The cards in the page's order; a card keeps its disclosure state, and takes its machine's actions from its row.
+        // The cards in the page's order; a card keeps its disclosure state, and takes its machine's actions from its row. A roster asked
+        // for before an account switch shows no cards, as LiveFleetNames takes no names from it.
         void SyncFleetCards()
         {
-            var source = fleetRoster is null ? FleetRoster.Empty : rosterCurrent ? fleetRoster
+            var source = fleetRoster is null || rosterAccount != Fleet?.Account ? FleetRoster.Empty : rosterCurrent ? fleetRoster
                 : new FleetRoster([.. fleetRoster.Machines.Select(m => m.Online ? m with { Complete = false, HostVersion = null, SessionsByState = null, UpdateState = null } : m)], []);
             var page = FleetViewModel.Build(source, Time.GetUtcNow(), LocalMachineId, fleetCanRun);
             var want = page.Cards.Select(card =>

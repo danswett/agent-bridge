@@ -78,7 +78,8 @@ public sealed class FleetViewModelTests
         Assert.Null(FleetRoster.Read(Reply("\"machines\": {},")));
         Assert.Empty(FleetRoster.Read(Reply("\"machines\": [],"))!.Machines);
         Assert.Null(FleetRoster.Read(Reply("\"machines\": [],", 0), Reply("", 1)));
-        Assert.NotNull(FleetRoster.Read(Reply("", 0), Reply("\"machines\": [],", 1)));
+        Assert.Null(FleetRoster.Read(Reply("", 0), Reply("\"machines\": [],", 1)));                // every page has one
+        Assert.Null(FleetRoster.Read(Reply("\"machines\": {},", 0), Reply("\"machines\": [],", 1)));
     }
 
     [Fact]

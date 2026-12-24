@@ -462,7 +462,7 @@
                                                     <!-- One group named Actions (ui.md 6.6.1 rule 15): the buttons and, when they're hidden, why. -->
                                                     <local:MachineCardGroup AutomationProperties.AutomationId="MachineActionsGroup" AutomationProperties.Name="Actions">
                                                         <StackPanel>
-                                                            <local:WrapRow Spacing="8" Margin="0,8,0,0" AutomationProperties.AutomationId="MachineActions">
+                                                            <local:WrapRow Spacing="8" Margin="0,8,0,0" Tag="{x:Bind Actions, Mode=OneWay}" AutomationProperties.AutomationId="MachineActions" KeyDown="OnMachineDiagnosisKeyDown">
                                                                 <Button
                                                                     Content="Launch here"
                                                                     Tag="{x:Bind Actions, Mode=OneWay}"
@@ -482,7 +482,7 @@
                                                                 Style="{StaticResource AbTypeMeta}"
                                                                 Foreground="{ThemeResource AbText2}"
                                                                 TextWrapping="Wrap"
-                                                                AutomationProperties.AutomationId="LaunchWhy"
+                                                                AutomationProperties.AutomationId="{x:Bind local:Ui.LaunchWhyId(Id)}"
                                                                 Text="{x:Bind LaunchWhy, Mode=OneWay}"
                                                                 Visibility="{x:Bind local:Ui.Some(LaunchWhy), Mode=OneWay, FallbackValue=Collapsed}" />
                                                         </StackPanel>
