@@ -129,6 +129,9 @@ test('launch options leave out launchers this app does not know and anything unr
   assert.equal(readLaunchOptions({ version: '4' }).version, undefined);
   assert.equal(readLaunchOptions({ headless: false }).headless, false);
   assert.equal(readLaunchOptions({ headless: 'true' }).headless, null);
+  assert.equal(o.headlessForms, null);
+  assert.equal(readLaunchOptions({ headless: true, headlessForms: false }).headlessForms, false);
+  for (const raw of [true, 'false', 0]) { assert.equal(readLaunchOptions({ headless: true, headlessForms: raw }).headlessForms, null); }
   // #8558: the permissions a headless launch needs, as the machine says them.
   assert.equal(o.headlessPermissions, null);
   assert.equal(readLaunchOptions({ headless: true, headlessPermissions: 'allowAll' }).headlessPermissions, 'allowAll');
