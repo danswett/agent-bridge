@@ -438,12 +438,12 @@ public sealed class LifecycleCoordinator
     // delivery fence, so this takes no lease. One bounded try: unsent, refused or unacked, the host still stops.
     public async Task<bool> AnnounceStopAsync(CancellationToken cancel = default)
     {
-        if (!transport.Negotiated) { return false; }
-        PlannedStateMessage message;
-        var (reason, seconds) = Plan(DeparturePurpose.Stop);
-        lock (state) { message = new PlannedStateMessage(Guid.NewGuid(), ++sequence, "planned", reason, seconds); }
         try
         {
+            if (!transport.Negotiated) { return false; }
+            PlannedStateMessage message;
+            var (reason, seconds) = Plan(DeparturePurpose.Stop);
+            lock (state) { message = new PlannedStateMessage(Guid.NewGuid(), ++sequence, "planned", reason, seconds); }
             using var timeout = new CancellationTokenSource(AnnounceTimeout, time);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, cancel);
             var token = linked.Token;
