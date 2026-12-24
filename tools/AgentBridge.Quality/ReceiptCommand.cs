@@ -18,7 +18,8 @@ static class ReceiptCommand
                        [--key-path FILE] [--app-id ID] [--repo owner/name] [--dry-run]
               After a stack rebase: re-posts OLD-HEAD's clean receipts on SHA, marked carried, only
               when the layer's own diff has the same verbatim patch-id. DIR (default .) holds all four
-              commits and quality/merge-rule.yml; the new base must be the PR's base now.
+              commits and a fetched origin/main (posters come from its quality/merge-rule.yml); the new
+              base must be the PR's base now, and the old base a reviewed parent head or the fork point.
         """;
 
     [QualityCommand("post-receipt", Usage, 12)]
@@ -35,7 +36,7 @@ static class ReceiptCommand
         try
         {
             return Publish(args, output, http, environment ?? Environment.GetEnvironmentVariable, readKey ?? ReadKey,
-                git ?? ReceiptCarry.Runner, posters ?? (dir => MergeRuleConfig.Load(Path.Combine(dir, "quality", "merge-rule.yml")).IndependentReview.Posters));
+                git ?? ReceiptCarry.Runner, posters ?? (dir => ReceiptCarry.Posters((git ?? ReceiptCarry.Runner)(dir))));
         }
         catch (Refusal e) { output.WriteLine($"post-receipt: {e.Message}"); return 2; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException
@@ -146,6 +147,10 @@ static class ReceiptCommand
             {
                 if (pull.GetProperty("base").GetProperty("sha").GetString() != Need("new-base"))
                     throw new Refusal("The PR's base is not --new-base; nothing carried.");
+                if (ReceiptCarry.CheckOldBase(git(options.GetValueOrDefault("git-dir") ?? "."),
+                        Read(HttpMethod.Get, $"/repos/{repo}/commits/{Need("old-base")}/statuses?per_page=100", token, 200),
+                        posters, Need("old-base"), carry, Need("new-base")) is { } baseWhy)
+                    throw new Refusal($"nothing carried: {baseWhy}.");
                 var plan = ReceiptCarry.Plan(Read(HttpMethod.Get, $"/repos/{repo}/commits/{carry}/statuses?per_page=100", token, 200),
                     Read(HttpMethod.Get, $"/repos/{repo}/commits/{head}/statuses?per_page=100", token, 200), posters, repo, pr, carry);
                 posts = plan.Posts ?? throw new Refusal($"nothing carried: {plan.Refusal}.");

@@ -190,6 +190,10 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
             ?? throw new PackageMismatchException($"the release feed gives no checksum for {target.Version}, so its package cannot be verified");
         var file = PackageFile(target) ?? throw new PackageMismatchException("the folder Velopack keeps packages in can't be told, so the package can't be verified");
         DownloadMark.DropMismatch(file, expected);
+        // Velopack's download deletes every other *.nupkg in its folder, a slot's cached package among them (Dec 18,
+        // 2026): those the pointer and ledger name are moved to a name it leaves alone first, or nothing is downloaded.
+        if (VelopackLocator.IsCurrentSet && VelopackLocator.Current.RootAppDir is { Length: > 0 } root && await Task.Run(() => SlotMigration.Relocate(root, log)) is { } why)
+        { throw new IOException($"{target.Version} was not downloaded: {why}"); }
         downloader.Report = (count, total) => ui.Post(() => bytes(count, total));
         try { await from.DownloadUpdatesAsync(release, p => ui.Post(() => progress(p))); }
         finally { downloader.Report = null; }
@@ -275,13 +279,21 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
             request, Path.Combine(AppContext.BaseDirectory, "agent-bridge-hostw.exe"),
             (package, target, verified) => new SlotMigration(root, CoordinatorHandoff.RuntimeTarget).Prepare(package, target, verified));
         slotHandedOver = copy;
-        // The root aliases exist now (SlotMigration.Prepare): every enabled logon task and the Run entry, if on, start the
-        // stable entry from here, before the switch (D3c). Hosts are neither started nor stopped.
-        var routed = App.ManagerFor(profile).RouteSignInThroughStableEntry();
-        log?.Invoke($"update: {routed} logon task(s) routed through the stable entry");
-        var signIn = new RunKey(Path.Combine(root, "AgentBridge.exe"));
-        if (signIn.Enabled) { signIn.Set(true); }
-        using (System.Diagnostics.Process.Start(start) ?? throw new InvalidOperationException("the update coordinator did not start; nothing was installed")) { }
+        try
+        {
+            // The root aliases exist now (SlotMigration.Prepare): every enabled logon task and the Run entry, if on, start the
+            // stable entry from here, before the switch (D3c). Hosts are neither started nor stopped.
+            var routed = App.ManagerFor(profile).RouteSignInThroughStableEntry();
+            log?.Invoke($"update: {routed} logon task(s) routed through the stable entry");
+            var signIn = new RunKey(Path.Combine(root, "AgentBridge.exe"));
+            if (signIn.Enabled) { signIn.Set(true); }
+            // The user PATH entry follows the root aliases too (#6842); best effort, as at install.
+            try { InstalledHostPath.SetForUser(root, true, VelopackLocator.Current.IsPortable, log); }
+            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { log?.Invoke($"update: the PATH entry was not moved: {e.Message}"); }
+            using (System.Diagnostics.Process.Start(start) ?? throw new InvalidOperationException("the update coordinator did not start; nothing was installed")) { }
+        }
+        // No coordinator runs on the copy: it is deleted, never left for the next try to add another beside it.
+        catch { slotHandedOver = null; copy.Discard(); throw; }
         try { handedOverTo?.Invoke(); }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { log?.Invoke($"update: the hand-over could not be recorded: {e.Message}"); }
         Program.EndingForUpdate();

@@ -61,14 +61,16 @@ public sealed class FileFeedbackProcessedReceipts : IFeedbackProcessedReceipts, 
         {
             CreatePrivateFolder();
             CheckPrivate();
-            if (File.Exists(path)) { return Task.CompletedTask; }
+            // An empty receipt (cut short before its flush) does not count in ContainsAsync, so it is replaced here (#7449).
+            var existing = new FileInfo(path);
+            if (existing.Exists && existing.Length > 0) { return Task.CompletedTask; }
             using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 file.Write(Encoding.UTF8.GetBytes(Hash(bundleName)));
                 file.Flush(flushToDisk: true);
             }
-            try { File.Move(staging, path, overwrite: false); }
-            catch (IOException) when (File.Exists(path)) { }
+            try { File.Move(staging, path, overwrite: existing.Exists); }
+            catch (IOException) when (new FileInfo(path) is { Exists: true, Length: > 0 }) { }
             return Task.CompletedTask;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -102,13 +104,11 @@ public sealed class FileFeedbackProcessedReceipts : IFeedbackProcessedReceipts, 
         }
     }
 
-    bool verified;
-
     // Receipts others could read, or forge to hide a bundle, are never trusted: a folder that is not the worker's alone stops
-    // the sweep (transient, so the worker keeps polling and says why) until someone makes it private.
+    // the sweep (transient, so the worker keeps polling and says why) until someone makes it private. It is checked on every use,
+    // never cached, so a folder made open or replaced later is caught too (#7449).
     void CheckPrivate()
     {
-        if (verified) { return; }
         bool alone;
         if (OperatingSystem.IsWindows()) { alone = WindowsAlone(folder); }
         else
@@ -122,7 +122,6 @@ public sealed class FileFeedbackProcessedReceipts : IFeedbackProcessedReceipts, 
             throw new FeedbackInboxTransientException(
                 "The feedback receipt folder is open to others; nothing is processed until only the inbox worker can use it.");
         }
-        verified = true;
     }
 
     static bool Held(IOException e) => OperatingSystem.IsWindows()

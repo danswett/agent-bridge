@@ -1,11 +1,22 @@
 # Form-wait state and remote recovery
 
-**Status: proposed design; no runtime, permission or reaper activation.**
+**Status: F1 observer implemented; F2/F3 remain proposed. No new action authority.**
 Part of [the form-wait issue][issue] and [session launch reliability][epic].
 The incident reported a Copilot question form scrolling out of view, a refused
 phone answer, messages saying busy, and a Waiting session skipped by the reaper.
 This note distinguishes that report from source behavior at the inspected main
 commit; it is not a live reproduction or proof of the installed host's behavior.
+
+F1 implementation: `CopilotInputState.ProtectedInput` now distinguishes a single
+attributable form, permission, competing prompts, resumed leftovers, no protected
+input, and unknown evidence. `ReplyService` implements `IProtectedInputObserver`;
+callers supply the current source revision and full process incarnation on every
+read. Cold reads populate the existing incremental reply cache. File replacement,
+truncation, incomplete reads, changed source/process and undated or pre-process
+protected prompts invalidate the diagnostic. Call identity/owner/time stay internal; no form
+contents are retained in the summary. `None` is not proof of safe idle.
+F2/F3 below remain unimplemented: no sender/wire/client reason, person recovery
+hint, reaper annotation or new action is activated by F1.
 
 ## Current behavior
 
@@ -22,7 +33,7 @@ The source anchors below name immutable main commit
 | [Form answering][answer] | The person answer path checks exact call, main-agent ownership, schema, current prompt set, process and focused screen before and between writes. Unverified or ambiguous focus is a refusal, not permission to guess focus. |
 | [Stop][stop] and [stop prompt check][stop-check] | Current source already supports person-confirmed Stop of an asking session. It rechecks the held process/prompt and does not type `/exit` or Enter into the ask. The confirmation hint is generic; this is not evidence that remote Stop is wholly absent. |
 | [Reaper policy][reaper-policy] and [native evidence][reaper-evidence] | The native producer leaves proof-bearing stop intents and role/custody unproved. With readable preservation settings, native rows KEEP for `recorded stop intents unreadable`; complete stop-intent evidence instead exposes `protected or unknown role`, before the state test. With synthetic/proven role/host evidence, Waiting fails freshly-idle; question then precedes custody checks. Preservation/stop-intent overrides retain their existing precedence. |
-| [Reaper service][reaper-service] and [host wiring][reaper-host] | The present service emits dry-run receipts and keeps every session. Native wiring has no input-observer dependency. Its 15-minute loop and bounded evidence read are not an automatic form recovery service. |
+| [Reaper service][reaper-service] and [host wiring][reaper-host] | The present service emits dry-run receipts and keeps every session. Native wiring has no input-observer dependency. Its event-driven loop and bounded evidence read are not an automatic form recovery service. |
 | [Health reducer][health] and [stale policy][stale] | The existing supervisor reducer has `WaitingOnQuestion`; conflicting/incomplete facts are unknown. Stale planning proposes actions for AgentError/Unresponsive, not Waiting forms. Neither reducer nor policy authorizes effects. |
 
 The incident's inability to answer remotely is consistent with the same focus
@@ -186,7 +197,8 @@ and hard **460 WHOLE** lines. Estimates below include additions plus deletions,
 tests and documentation against each slice's actual merge base; they are
 planning budgets, not measured diffs. Each slice targets the soft cap, never the
 hard cap. Recalculate before publication, including carried work; split rather
-than exceed 400. No implementation, fixture or policy activation is in this PR.
+than exceed 400. F1 is implemented as described above; F2/F3 and policy
+activation remain proposed.
 
 ### F1: shared protected-input classification (estimate 270 WHOLE)
 
@@ -194,7 +206,7 @@ Files:
 [`CopilotPrompts.cs`](../../src/AgentBridge.Host.Delivery/Copilot/CopilotPrompts.cs),
 [`ReplyService.cs`](../../src/AgentBridge.Host.Delivery/ReplyService.cs)
 and
-[`CopilotReplyTests.cs`](../../tests/AgentBridge.Host.Delivery.Tests/CopilotReplyTests.cs).
+[`ProtectedInputObserverTests.cs`](../../tests/AgentBridge.Host.Delivery.Tests/ProtectedInputObserverTests.cs).
 
 Add the summary and read-only observer interface/accessor to the current
 incremental input cache, retaining ownership/kind/currentness without changing

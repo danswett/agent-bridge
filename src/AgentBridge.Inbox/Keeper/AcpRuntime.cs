@@ -17,6 +17,8 @@ public sealed class AcpRuntime : IAcpLines, IAsyncDisposable
     public int Id => process.Id;
     // Completes with the exit code once the child has exited.
     public Task<int> Exited => exited.Task;
+    // Its stderr lines and its exit, for the keeper's log when a turn goes wrong (AcpTrace); share it with the AcpClient over this runtime.
+    public AcpTrace Trace { get; } = new();
 
     // `copilot --acp`, optionally with the launch's model. The working directory is the session's.
     public static ProcessStartInfo Copilot(string executable, string workingDirectory, string? model = null)
@@ -24,6 +26,15 @@ public sealed class AcpRuntime : IAcpLines, IAsyncDisposable
         var info = new ProcessStartInfo(executable) { WorkingDirectory = workingDirectory, CreateNoWindow = true };
         info.ArgumentList.Add("--acp");
         if (model is not null) { info.ArgumentList.Add("--model"); info.ArgumentList.Add(model); }
+        return info;
+    }
+
+    // `codex app-server` (X4): JSON-RPC lines over the same stdio. The model and the permissions are the thread's, not the
+    // command line's (CodexAppServerAdapter, CodexPermissions), so there is nothing else on it.
+    public static ProcessStartInfo Codex(string executable, string workingDirectory)
+    {
+        var info = new ProcessStartInfo(executable) { WorkingDirectory = workingDirectory, CreateNoWindow = true };
+        info.ArgumentList.Add("app-server");
         return info;
     }
 
@@ -35,13 +46,40 @@ public sealed class AcpRuntime : IAcpLines, IAsyncDisposable
         (info.StandardInputEncoding, info.StandardOutputEncoding, info.StandardErrorEncoding) = (Utf8, Utf8, Utf8);
         var process = new Process { StartInfo = info, EnableRaisingEvents = true };
         var runtime = new AcpRuntime(process);
-        process.Exited += (_, _) => runtime.exited.TrySetResult(process.ExitCode);
-        // Diagnostics only; drained so a chatty child can never block on a full stderr pipe.
-        process.ErrorDataReceived += (_, _) => { };
+        process.Exited += (_, _) => runtime.Exit(process.ExitCode);
+        // Diagnostics only, kept in the bounded trace by shape alone (it can echo a prompt, a path or a secret); drained so a chatty child
+        // can never block on a full stderr pipe.
+        process.ErrorDataReceived += (_, e) =>
+        {
+            if (!string.IsNullOrWhiteSpace(e.Data)) { runtime.Trace.Add(StderrShape(Interlocked.Increment(ref runtime.stderrLines), e.Data)); }
+        };
         if (!process.Start()) { process.Dispose(); throw new InvalidOperationException("acp:runtime-not-started"); }
         process.BeginErrorReadLine();
-        if (process.HasExited) { runtime.exited.TrySetResult(process.ExitCode); }
+        if (process.HasExited) { runtime.Exit(process.ExitCode); }
         return runtime;
+    }
+
+    void Exit(int code) { if (exited.TrySetResult(code)) { Trace.Add($"runtime exited {code}"); } }
+
+    int stderrLines;
+
+    // Known error signatures a stderr line may carry. Only the fixed name on the right is ever logged, never the line's own text.
+    static readonly (string Token, string Name)[] Signatures =
+    [
+        ("ENOENT", "ENOENT"), ("EACCES", "EACCES"), ("EPERM", "EPERM"), ("ECONNREFUSED", "ECONNREFUSED"), ("ECONNRESET", "ECONNRESET"),
+        ("ETIMEDOUT", "ETIMEDOUT"), ("ENOTFOUND", "ENOTFOUND"), ("EADDRINUSE", "EADDRINUSE"), ("EPIPE", "EPIPE"),
+        ("unauthorized", "unauthorized"), ("forbidden", "forbidden"), ("not authenticated", "not-authenticated"),
+        ("not logged in", "not-authenticated"), ("expired", "expired"), ("rate limit", "rate-limit"), ("out of memory", "out-of-memory"),
+        ("timed out", "timed-out"), ("unhandled", "unhandled"), ("TypeError", "TypeError"), ("SyntaxError", "SyntaxError"),
+        ("panic", "panic"), ("fatal", "fatal"),
+    ];
+
+    // A stderr line's shape: its number, its UTF-8 byte length and any allow-listed signatures, so nothing the agent wrote is logged.
+    public static string StderrShape(int number, string line)
+    {
+        var names = Signatures.Where(s => line.Contains(s.Token, StringComparison.OrdinalIgnoreCase)).Select(s => s.Name).Distinct().ToList();
+        var shape = $"stderr: line {number}, {Utf8.GetByteCount(line)} bytes";
+        return names.Count == 0 ? shape : $"{shape}, signs {string.Join(' ', names)}";
     }
 
     public async ValueTask<string?> ReadLineAsync(CancellationToken ct) => await process.StandardOutput.ReadLineAsync(ct);

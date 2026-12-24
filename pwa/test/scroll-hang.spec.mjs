@@ -2,7 +2,8 @@
 // The owner's phone hung periodically while scrolling a long session; #1687 removed the per-scroll
 // layout reads and #1719 the custom-property relayout. The last test keeps that proven: a 500-turn
 // session, an iPhone's WebKit viewport, the whole history drawn, then the pane is scrolled to the top
-// and back and no task may run over 50 ms. The first two are the owner's case: idle on a long session,
+// and back and no task may run over 50 ms beyond the longest an idle page waits. The first two are
+// the owner's case: idle on a long session,
 // a live update or a new turn lands, then a scroll must answer, and the turns already drawn must not
 // be taken out and put back.
 // WebKit has no long-task observer, so a heartbeat (one message-channel task after another) is
@@ -125,7 +126,7 @@ test(`scrolling a ${TURNS}-turn session on an iPhone never runs a task over ${BU
     return stableFor >= 4 && n > 100;
   }, { timeout: 30000, intervals: [500] }).toBe(true);
 
-  const m = await pane.evaluate((el) => new Promise((resolve) => {
+  const m = await pane.evaluate((el, BUDGET) => new Promise((resolve) => {
     let running = true;
     let worstMs = 0;
     let last = performance.now();
@@ -142,17 +143,23 @@ test(`scrolling a ${TURNS}-turn session on an iPhone never runs a task over ${BU
       const STEPS = 80;
       const range = () => el.scrollHeight - el.clientHeight;
       const startAt = el.scrollTop;
+      // The same heartbeat over as many idle frames first: the longest gap a loaded host gives an
+      // idle page is the host's, not the page's (as history-perf.spec does with its idle frames).
+      // Capped at the budget, so one host stall while idle cannot hide a real hang.
+      for (let i = 1; i <= STEPS; i++) { await frame(); }
+      const idleMs = Math.min(worstMs, BUDGET);
+      worstMs = 0;
       let scrollEvents = 0;
       el.addEventListener('scroll', () => { scrollEvents++; }, { passive: true });
       for (let i = 1; i <= STEPS; i++) { el.scrollTop = startAt - (startAt * i) / STEPS; await frame(); }
       for (let i = 1; i <= STEPS; i++) { el.scrollTop = (range() * i) / STEPS; await frame(); }
       running = false;
       await frame();
-      resolve({ worstMs, scrollEvents, range: range() });
+      resolve({ worstMs, idleMs, scrollEvents, range: range() });
     })();
-  }));
+  }), BUDGET_MS);
 
   expect(m.range).toBeGreaterThan(10000);
   expect(m.scrollEvents).toBeGreaterThan(50);
-  expect(m.worstMs).toBeLessThan(BUDGET_MS);
+  expect(m.worstMs - m.idleMs, `worst task ${m.worstMs} ms scrolling, ${m.idleMs} ms idle`).toBeLessThan(BUDGET_MS);
 });

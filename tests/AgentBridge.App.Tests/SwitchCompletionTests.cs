@@ -274,6 +274,29 @@ public sealed class SwitchCompletionTests : IDisposable
         Assert.Equal(["stop", "start", "account"], recovered);
     }
 
+    // A helper that died holding the package lock leaves it abandoned; its registered writer has provably exited, so
+    // recovery's lock takes it.
+    [Fact]
+    public async Task A_lock_abandoned_by_an_exited_helper_is_taken()
+    {
+        var record = Published();
+        Healthy(restored: false);
+        // The lock object is kept, so its mutex handle stays open and the mutex is abandoned, not destroyed.
+        WriterIntent.PackageLock? abandoned = null;
+        var dying = new Thread(() => abandoned = new WriterIntent(root, time).Lock(TimeSpan.FromSeconds(5)));
+        dying.Start();
+        dying.Join();
+        Assert.NotNull(abandoned);
+        var probed = new System.Collections.Concurrent.ConcurrentBag<(int, long)>();
+        var plain = Hosts();
+        var hosts = plain with { Alive = (pid, started) => { probed.Add((pid, started)); return plain.Alive(pid, started); } };
+
+        Assert.Equal("recovered", await Drive(Run(record, hosts)));
+        Assert.Equal(["stop", "start", "account"], recovered);
+        // Taken by proving the registered helper (writer intent pid 10, start 20) exited.
+        Assert.Contains((10, 20L), probed);
+        GC.KeepAlive(abandoned);
+    }
 
     // Holds the package lock on its own thread until released (a named mutex belongs to the thread that took it).
     sealed class LockHolder : IDisposable
@@ -294,5 +317,171 @@ public sealed class SwitchCompletionTests : IDisposable
         public bool Released => release.IsSet;
         public void Release() { release.Set(); thread.Join(TimeSpan.FromSeconds(10)); }
         public void Dispose() { Release(); holding.Dispose(); release.Dispose(); }
+    }
+
+    // The pair that passed must still run, both of it, when its pass is committed under the lock.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_new_pair_that_ends_while_its_commit_waits_for_the_lock_recovers(bool hostEnds)
+    {
+        var record = Published();
+        Healthy();
+        LockHolder? holder = null;
+
+        // The pass is found at the first look, as the lock is taken elsewhere; the commit then waits for it, and
+        // meanwhile one of the pair ends.
+        try
+        {
+            var outcome = await Drive(Run(record, Hosts(() => holder ??= new LockHolder(root, time))), _ =>
+            {
+                if (holder is { Released: false })
+                {
+                    if (hostEnds) { newHostUp = false; } else { newLauncherUp = false; }
+                    holder.Release();
+                }
+            });
+
+            Assert.Equal("recovered", outcome);
+            Assert.Equal(["stop", "start", "account"], recovered);
+        }
+        finally { holder?.Dispose(); }
+    }
+
+    // Newer generation wins: a switch whose transaction was finished elsewhere and replaced by a newer one that is
+    // recovering neither commits, begins or continues recovery, nor clears anything.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_newer_transaction_is_never_recovered_or_cleared_by_an_older_switch(bool passes)
+    {
+        var a = Published();
+        Healthy(restored: passes);
+        const string TxnB = "fedcba9876543210fedcba9876543210";
+        UpdateTransaction.Record b;
+        using (var held = new WriterIntent(root, time).Lock(TimeSpan.FromSeconds(5)) ?? throw new TimeoutException())
+        {
+            Assert.Null(new UpdateTransaction(root, time).Clear(held, a));
+            var now = time.GetUtcNow();
+            var intent = new WriterIntent.Record(11, 21, TxnB, 5, now, now + WriterIntent.UpdateBudget, now + WriterIntent.WriterBudget);
+            File.WriteAllText(Path.Combine(root, "writer-intent.json"), JsonSerializer.Serialize(intent));
+            b = new UpdateTransaction.Record(TxnB, 5, UpdateTransaction.Phase.PendingHealth, "0.2.0", Next, null, OldPair, intent.UpdateDeadline);
+            new UpdateTransaction(root, time).Publish(held, intent, b);
+            File.WriteAllText(Path.Combine(root, "active-slot.json"),
+                $$"""{"Current":{{JsonSerializer.Serialize(Next)}},"Previous":null,"Generation":5}""");
+            Assert.Equal("recovering", new UpdateReconciler(root, time).BeginRecovery(held, Reserve, new(TxnB, 5)));
+        }
+        var bNow = TransactionNow;
+        var (asks, rootStarts) = (0, 0);
+        var hosts = Hosts() with { AskRestart = _ => { asks++; return Task.CompletedTask; }, StartRootAlias = () => rootStarts++ };
+
+        // Fenced before any effect: no ask, no stop marker, no root alias start for a switch that is no longer the one.
+        Assert.Equal("superseded", await Drive(Run(a, hosts)));
+        Assert.Equal((0, 0), (asks, rootStarts));
+        Assert.False(File.Exists(Path.Combine(profile, HostLauncherContract.StopMarker)));
+        Assert.Empty(recovered);
+        Assert.Equal(bNow, TransactionNow);
+    }
+
+    [Fact]
+    public async Task A_recovery_step_not_yet_proven_is_retried()
+    {
+        var record = Published();
+        Healthy(restored: false);
+        stops = attempt => attempt > 1;
+
+        Assert.Equal("recovered", await Drive(Run(record, Hosts())));
+        Assert.Equal(["stop", "stop", "start", "account"], recovered);
+        Assert.Null(TransactionNow);
+    }
+
+    [Fact]
+    public async Task A_recovery_never_proven_ends_in_failed_recovery_at_the_deadline()
+    {
+        var record = Published();
+        Healthy(restored: false);
+        stops = _ => false;
+
+        Assert.Equal("failed-recovery", await Drive(Run(record, Hosts())));
+        Assert.Equal(UpdateTransaction.Phase.FailedRecovery, TransactionNow!.Phase);
+        Assert.Contains("account", recovered);
+        Assert.InRange(time.GetUtcNow(), record.UpdateDeadline, record.UpdateDeadline + Poll);
+    }
+
+    // An abandoned lock whose registered helper may still run stays quarantined: nothing is done under it.
+    [Fact]
+    public async Task A_lock_abandoned_by_a_helper_that_may_still_run_is_not_taken()
+    {
+        var record = Published();
+        Healthy(restored: false);
+        WriterIntent.PackageLock? abandoned = null;
+        var dying = new Thread(() => abandoned = new WriterIntent(root, time).Lock(TimeSpan.FromSeconds(5)));
+        dying.Start();
+        dying.Join();
+        var plain = Hosts();
+        var hosts = plain with { Alive = (pid, started) => (pid, started) == (10, 20L) || plain.Alive(pid, started) };
+
+        Assert.Equal("lock-abandoned", await Drive(Run(record, hosts)));
+        Assert.Empty(recovered);
+        Assert.Equal(record, TransactionNow);
+        GC.KeepAlive(abandoned);
+    }
+
+    // A health file that cannot be opened just now is looked at again, not taken as a failure.
+    [Fact]
+    public async Task A_health_file_that_cannot_be_opened_yet_is_read_again()
+    {
+        var record = Published();
+        var unopenable = Directory.CreateDirectory(Path.Combine(root, SwitchHealthFiles.ResultFile)).FullName;
+        var looks = 0;
+
+        Assert.Equal("committed", await Drive(Run(record, Hosts(() =>
+        {
+            if (++looks == 3) { Directory.Delete(unopenable); Healthy(); }
+        }))));
+        Assert.Empty(recovered);
+    }
+
+    // The pair's final probes, under the commit lock, can run past the cutoff: then the clear is not made.
+    [Fact]
+    public async Task A_cutoff_crossed_by_the_final_probes_does_not_commit()
+    {
+        var record = Published();
+        Healthy();
+        var looks = 0;
+        var hosts = Hosts() with
+        {
+            NewPair = () =>
+            {
+                // The second look is the commit's own, under the lock: resolving the pair takes the clock to the deadline.
+                if (++looks == 2) { time.SetUtcNow(record.UpdateDeadline - Reserve); }
+                return newHostUp ? NewPair : null;
+            },
+        };
+
+        Assert.Equal("recovered", await Drive(Run(record, hosts)));
+        Assert.Equal(2, looks);
+        Assert.Equal(["stop", "start", "account"], recovered);
+    }
+
+    // A lock held from before the switch until past its cutoff: no exit any more, but recovery keeps its reserve.
+    [Fact]
+    public async Task A_lock_held_through_the_cutoff_still_recovers_inside_the_deadline()
+    {
+        var record = Published();
+        Healthy();
+        var (asks, rootStarts) = (0, 0);
+        var hosts = Hosts() with { AskRestart = _ => { asks++; return Task.CompletedTask; }, StartRootAlias = () => rootStarts++ };
+        using var holder = new LockHolder(root, time);
+
+        var outcome = await Drive(Run(record, hosts), next =>
+        {
+            if (next >= record.UpdateDeadline - Reserve + TimeSpan.FromSeconds(1) && !holder.Released) { holder.Release(); }
+        });
+
+        Assert.Equal("recovered", outcome);
+        Assert.Equal((0, 0), (asks, rootStarts));
+        Assert.Equal(["stop", "start", "account"], recovered);
+        Assert.True(time.GetUtcNow() < record.UpdateDeadline);
     }
 }

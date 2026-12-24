@@ -28,6 +28,8 @@ public sealed record GroupActions(MainViewModel Main, string Id)
     public void Rename(string name) { Main.RenameGroup(Id, name); Main.FocusHeader(Id, ""); }
     // Deletes the group and says what happened; focus goes where the view model says (DeleteGroupAndFocus).
     public string Delete() => Main.DeleteGroupAndFocus(Id);
+    // Asked before Delete when rows would move; null deletes at once (#6852).
+    public string? DeleteQuestion() => Main.DeleteGroupQuestion(Id);
     public string? TookFocus() => Main.HeaderTookFocus(Id);
     public void LostFocus() => Main.HeaderLostFocus(Id);
 }

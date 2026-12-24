@@ -85,6 +85,8 @@ public sealed class AppUpdateViewModel : Observable
     readonly Action<string>? refused;
     readonly Func<bool> waiting;
     readonly Action? cancel;
+    readonly Func<bool> older;
+    readonly Func<Task<string?>>? rebootstrap;
     string? problem;
     bool restarting;
 
@@ -95,10 +97,14 @@ public sealed class AppUpdateViewModel : Observable
     // when a session here is busy. updating: the release the Updating screen names (AutoUpdater
     // .Updating), while there is one.
     // versions: the app's release and its host's (AutoUpdater.Versions), for the skew note, which only
-    // shows while no release is ready.
+    // shows while no release is ready. older and rebootstrap (#7990): whether this installation's startup files predate the
+    // current updater (SlotMigration.Older), and the press that updates them (SlotMigration.Rebootstrap), null once done.
     public AppUpdateViewModel(Func<string?> ready, Func<Func<string, Task<bool>>?, Task<string?>> restart, Func<string?>? updating = null,
-        Func<(string? App, string? Host)>? versions = null, Action<string>? refused = null, Func<bool>? waiting = null, Action? cancel = null)
+        Func<(string? App, string? Host)>? versions = null, Action<string>? refused = null, Func<bool>? waiting = null, Action? cancel = null,
+        Func<bool>? older = null, Func<Task<string?>>? rebootstrap = null)
     {
+        this.older = older ?? (() => false);
+        this.rebootstrap = rebootstrap;
         this.ready = ready;
         this.restart = restart;
         this.updating = updating ?? (() => null);
@@ -108,7 +114,9 @@ public sealed class AppUpdateViewModel : Observable
         this.cancel = cancel;
     }
 
-    public static AppUpdateViewModel For(AutoUpdater auto) => new(() => auto.Ready, auto.RestartToUpdateAsync, () => auto.Updating, () => auto.Versions, auto.LogManualRefusal, () => auto.WaitingForDelivery, auto.CancelDeliveryWait);
+    public static AppUpdateViewModel For(AutoUpdater auto, Func<bool>? older = null, Func<Task<string?>>? rebootstrap = null) =>
+        new(() => auto.Ready, auto.RestartToUpdateAsync, () => auto.Updating, () => auto.Versions, auto.LogManualRefusal, () => auto.WaitingForDelivery, auto.CancelDeliveryWait,
+            older, rebootstrap);
 
     // The Updating screen (#1167): the window's content while the release is handed to Velopack,
     // only where the window was open when the install began. Its words are the screen's whole say:
@@ -149,24 +157,34 @@ public sealed class AppUpdateViewModel : Observable
     public string? Version => ready();
     // Said only when nothing else is: one banner at a time, a ready release's first (its press is the same).
     string? Skew => Version is null ? SkewNote.For(versions().App, versions().Host) : null;
-    public bool Shown => restarting || Version is not null || problem is not null || couldNot is not null || Skew is not null;
-    public bool CanRestart => waiting() || (!restarting && Version is not null);
+    // #7990: startup files older than the updater come first whenever they are, over a ready release and an update that
+    // did not install: a re-bootstrap that was interrupted keeps every update refusing until it is pressed again, so
+    // nothing may hide it. Its button is Update startup files, never Restart to update; a ready release's comes after.
+    public bool OffersRebootstrap => rebootstrap is not null && !waiting() && (rebootstrapping || !restarting) && older();
+    string? bootstrapProblem;
+    bool rebootstrapping;
+    public bool Shown => restarting || Version is not null || problem is not null || couldNot is not null || OffersRebootstrap || Skew is not null;
+    public bool CanRestart => waiting() || (!restarting && (Version is not null || OffersRebootstrap));
     // The button stays while a restart is being checked, so it keeps keyboard focus, and the
     // confirmation dialog has it to return to (ui.md §9.1 A4); RestartAsync ignores a second press.
-    public bool Offered => restarting || Version is not null;
+    public bool Offered => restarting || Version is not null || OffersRebootstrap;
     public string Message => waiting() ? "Waiting for delivery to finish before retrying the update. You can cancel this restart."
-        : restarting ? "Restarting to update\u2026"
+        : restarting ? (rebootstrapping ? "Updating startup files\u2026" : "Restarting to update\u2026")
+        : OffersRebootstrap ? (bootstrapProblem is { } b ? $"The startup files weren't updated because {b}" : OlderBootstrap)
+            + (Version is { } after ? $" Version {after} installs once they are." : "")
         : problem is { } p ? DidNotInstall(p, Version is not null)
         : couldNot is { } c ? c
         : Version is { } v ? Ready(v)
         : Skew ?? "";
+    public const string OlderBootstrap = "This installation's startup files predate the current updater. Update startup files to bring them up to date; your profile and sessions stay as they are.";
     // The bar's state, for its severity and its button (Creative on #719, 6675195544): a failed
     // install is a warning, and its button is Try again; while restarting, the button shows its
     // progress ring and says so to a screen reader, ignores presses, and keeps focus.
     public bool Restarting => restarting;
-    public bool Failed => !restarting && (problem is not null || couldNot is not null);
-    public string ActionLabel => waiting() ? "Cancel restart" : Failed && Version is not null ? "Try again" : "Restart to update";
-    public string ActionStatus => waiting() ? "Waiting for delivery" : restarting ? "Restarting\u2026" : "";
+    public bool Failed => !restarting && (OffersRebootstrap ? bootstrapProblem is not null : problem is not null || couldNot is not null);
+    public string ActionLabel => waiting() ? "Cancel restart" : Failed && (Version is not null || OffersRebootstrap) ? "Try again"
+        : OffersRebootstrap ? "Update startup files" : "Restart to update";
+    public string ActionStatus => waiting() ? "Waiting for delivery" : rebootstrapping ? "Updating startup files\u2026" : restarting ? "Restarting\u2026" : "";
 
     // The bar's words, and Settings' (ui.md §8: what it is and the next step, nothing to explain).
     public static string Ready(string version) => $"Version {version} is ready. Restart to update.";
@@ -267,6 +285,22 @@ public sealed class AppUpdateViewModel : Observable
             // What was ready once it failed: the problem is said until another release is ready,
             // or the next press.
             problemWith = Version;
+            Notify();
+        }
+    }
+
+    // #7990: the banner's Update startup files. Null once they are; otherwise why not, said in the bar until the next press.
+    public async Task<string?> RebootstrapAsync()
+    {
+        if (restarting || !OffersRebootstrap) { return null; }
+        restarting = rebootstrapping = true;
+        bootstrapProblem = null;
+        Notify();
+        try { return bootstrapProblem = await rebootstrap!(); }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { return bootstrapProblem = e.Message; }
+        finally
+        {
+            restarting = rebootstrapping = false;
             Notify();
         }
     }

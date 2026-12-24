@@ -31,6 +31,7 @@ public sealed partial class DeliveryJournal : IDisposable
     readonly Action<byte[]> append;
     readonly Action<string> log;
     readonly TimeProvider time;
+    readonly bool readOnly;
     readonly IDictionary<(string, string), DeliveryJournalRecord> latest;
     readonly Dictionary<(string, string), DeliveryJournalRecord> handoffs = [];
     readonly HashSet<(string, string)> handoffHistory = [];
@@ -49,9 +50,13 @@ public sealed partial class DeliveryJournal : IDisposable
     bool scratchEpoch, scratchModern, scratchDamaged;
 
     public DeliveryJournal(string diagnosticsFile, Action<string> log, TimeProvider? time = null)
-        : this(HostKey(diagnosticsFile), b => Append(JournalFile(diagnosticsFile), b), log,
-            Reservations(JournalFile(diagnosticsFile), out var tail), HeadAnchor(diagnosticsFile), time: time)
+        : this(diagnosticsFile, log, time, null, readOnly: false) { }
+
+    internal DeliveryJournal(string diagnosticsFile, Action<string> log, TimeProvider? time, Action<byte[]>? appendRecord, bool readOnly)
+        : this(HostKey(diagnosticsFile), appendRecord ?? (b => Append(JournalFile(diagnosticsFile), b)), log,
+            Reservations(JournalFile(diagnosticsFile), out var tail), HeadAnchor(diagnosticsFile), time: time, readOnly: readOnly)
     {
+        if (readOnly && tail.Torn != 0) { Dispose(); throw new InvalidDataException("Retired priority evidence has a torn tail."); }
         // Cut only after replay accepted every complete record: a replay refusal must leave the tail for review too.
         CutTornTail(JournalFile(diagnosticsFile), tail, log);
         ScratchHistoryAvailable = File.Exists(JournalFile(diagnosticsFile));
@@ -64,9 +69,10 @@ public sealed partial class DeliveryJournal : IDisposable
 
     internal DeliveryJournal(byte[] key, Action<byte[]> append, Action<string> log,
         IEnumerable<DeliveryJournalRecord>? reservations = null, IPriorityAnchor? anchor = null,
-        IDictionary<(string, string), DeliveryJournalRecord>? latestRecords = null, TimeProvider? time = null)
+        IDictionary<(string, string), DeliveryJournalRecord>? latestRecords = null, TimeProvider? time = null, bool readOnly = false)
     {
         this.time = time ?? TimeProvider.System;
+        this.readOnly = readOnly;
         latest = latestRecords ?? new Dictionary<(string, string), DeliveryJournalRecord>();
         this.anchor = anchor;
         hmac = new HMACSHA256(key);
@@ -79,6 +85,8 @@ public sealed partial class DeliveryJournal : IDisposable
         };
         this.log = log;
         var records = (reservations ?? []).ToArray();
+        if (records.Any(r => r is null || r.Header is null || r.Header.Id is null || r.Header.From is null || r.Session is null))
+        { throw new InvalidDataException("Delivery journal record is incomplete."); }
         ScratchHistoryAvailable = reservations is not null;
         var stateCounts = new Dictionary<DeliveryState, int>();
         var invalidStates = 0;
@@ -490,7 +498,7 @@ public sealed partial class DeliveryJournal : IDisposable
         hmac.ComputeHash(StrictUtf8.GetBytes((scratch ? ScratchDomain + "\0" : "") +
             JsonSerializer.Serialize(record, ProtocolJson.Options) + "\n" + body));
 
-    static void Append(string file, byte[] bytes)
+    internal static void Append(string file, byte[] bytes)
     {
         using var stream = new FileStream(file, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
         if (stream.Length > 0)
