@@ -25,6 +25,9 @@ public sealed record LaunchRequestRecord(string Id, LaunchRequestState State, st
     public string? DisplayRole { get; init; }
     public DateTimeOffset? QueueDeadline { get; init; }
     public DateTimeOffset? FollowingDeadline { get; init; }
+    // #9062 B2c: the launched process that owns this launch, by pid and exact start; set once, only on a launched record.
+    public int? ProcessId { get; init; }
+    public DateTimeOffset? ProcessStartedAt { get; init; }
     public bool Finished => State >= LaunchRequestState.Launched;
 }
 
@@ -223,6 +226,20 @@ public sealed class LaunchRequestStore
     // #9431: one a restart left failed "restarted" whose audit proves it started is settled launched, the only move out of a failure.
     public bool Recovered(string id, string session) => Move(id, LaunchRequestState.Launched, Checked(session, nameof(session)), null, restarted: true);
 
+    // #9062 B2c: the first process to claim a launched request owns it, saved before it is kept; afterwards only that same
+    // process (pid and exact start) does. False for any other process, or a request that is not launched.
+    public bool OwnProcess(string id, int pid, DateTimeOffset startedAt)
+    {
+        if (pid <= 0) { return false; }
+        lock (_gate)
+        {
+            if (!_records.TryGetValue(id, out var r) || r.State != LaunchRequestState.Launched) { return false; }
+            if (r.ProcessId is { } owner) { return owner == pid && r.ProcessStartedAt == startedAt; }
+            Commit(() => _records[r.Id] = r with { ProcessId = pid, ProcessStartedAt = startedAt });
+            return true;
+        }
+    }
+
     // Forward only: queued to launching or straight to a refusal or failure; launching to an
     // outcome. False, changing nothing, for anything else. Times never go back with a clock set
     // back, since changedAt before queuedAt reads as damage at the next start.
@@ -347,6 +364,8 @@ public sealed class LaunchRequestStore
                 if (r.DisplayRole is { } role) { w.WriteString("displayRole", role); }
                 if (r.QueueDeadline is { } queue) { w.WriteString("queueDeadline", queue); }
                 if (r.FollowingDeadline is { } following) { w.WriteString("followingDeadline", following); }
+                if (r.ProcessId is { } pid) { w.WriteNumber("processId", pid); }
+                if (r.ProcessStartedAt is { } processStarted) { w.WriteString("processStartedAt", processStarted.ToString("o", CultureInfo.InvariantCulture)); }
                 w.WriteString("queuedAt", r.QueuedAt.ToString("o", CultureInfo.InvariantCulture));
                 w.WriteString("changedAt", r.ChangedAt.ToString("o", CultureInfo.InvariantCulture));
                 w.WriteEndObject();
@@ -409,6 +428,9 @@ public sealed class LaunchRequestStore
             var session = Json.Str(item, "session");
             var code = Json.Str(item, "code");
             var stateText = Json.Str(item, "state");
+            var pid = Json.Int(item, "processId");
+            var processStarted = Time(item, "processStartedAt");
+            var processPresent = item.ValueKind == JsonValueKind.Object && (item.TryGetProperty("processId", out _) || item.TryGetProperty("processStartedAt", out _));
             // Older records allowed a claim without a display role; keep their dedupe evidence, not new launch admission.
             var metadata = new LaunchRequest { Request = id ?? "", Claim = Field<string?>(item, "claim"),
                 Assignment = item.ValueKind == JsonValueKind.Object && item.TryGetProperty("assignment", out var assigned)
@@ -421,10 +443,12 @@ public sealed class LaunchRequestStore
                 || (session is not null && !IsToken(session, 128)) || (code is not null && !IsToken(code, 128))
                 || (known == LaunchRequestState.Launched) != (session is not null)
                 || (known is LaunchRequestState.Refused or LaunchRequestState.Failed) != (code is not null)
+                || processPresent && (pid is not > 0 || processStarted is null || known != LaunchRequestState.Launched)
                 || LaunchProtocol.Check(metadata, requireClaimDisplayRole: false) is not null
                 || !records.TryAdd(id!, new(id!, known, hash, queued, changed) { Session = session, Code = code,
                     Claim = metadata.Claim, Assignment = metadata.Assignment, EndWhenIdle = metadata.EndWhenIdle, DisplayRole = metadata.DisplayRole,
-                    QueueDeadline = metadata.QueueDeadline, FollowingDeadline = metadata.FollowingDeadline }))
+                    QueueDeadline = metadata.QueueDeadline, FollowingDeadline = metadata.FollowingDeadline,
+                    ProcessId = processPresent ? pid : null, ProcessStartedAt = processPresent ? processStarted : null }))
             {
                 return null;
             }
