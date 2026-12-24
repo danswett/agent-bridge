@@ -20,12 +20,13 @@ public class MachineNameGuardTests
         "pwa/js/ui/sign-in-view.js",
     ];
 
-    static readonly Regex MachineName = new(@"VM[1-9]|DSWETT-|dswett-arm|ARM8", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    static readonly Regex MachineName = new(@"VM[1-9]|DSWET[T]-|AR[M]8", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     [Fact]
     public void Production_files_name_no_real_machine()
     {
-        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var root = AppContext.BaseDirectory;
+        while (!File.Exists(Path.Combine(root, "AgentBridge.slnx"))) { root = Path.GetDirectoryName(root) ?? throw new InvalidOperationException("No AgentBridge.slnx above the test's output."); }
         var hits = Files.SelectMany(file => File.ReadAllLines(Path.Combine(root, file))
                 .Select((line, i) => (file, line: i + 1, text: line))
                 .Where(l => MachineName.IsMatch(l.text)))
