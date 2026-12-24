@@ -285,13 +285,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 if (failure is null && await ConfigureAsync(resume, loaded) is { } refused) { lock (gate) { modeRefusal = refused; } return Unnamed(); }
             }
             // A failed load leaves no session, so the runtime is never reported up, and no commands the replay listed are kept.
-            lock (gate) { if (failure is null) { sessionId = resume; Emit("negotiated", null, null); Replay(); } else { resumeFailure = failure; commands = []; abandoned = true; Replay(keep: false); } }
+            lock (gate) { if (failure is null) { Permitted(); sessionId = resume; Emit("negotiated", null, null); Replay(); } else { resumeFailure = failure; commands = []; abandoned = true; Replay(keep: false); } }
             return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
         }
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
         var id = session.GetProperty("sessionId").GetString()!;
         if (await ConfigureAsync(id, session) is { } modeRefused) { lock (gate) { modeRefusal = modeRefused; } return Unnamed(); }
-        lock (gate) { sessionId = id; Emit("negotiated", null, null); Replay(); }
+        lock (gate) { Permitted(); sessionId = id; Emit("negotiated", null, null); Replay(); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
     }
     // #9322: the session is never named, as for a failed load, so the keeper sends nothing and ends.
@@ -355,6 +355,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         if (AllowAll is not { } allow) { return; }
         var wanted = allow ? "on" : "off";
         var (found, current, value) = Permission(allow);
+        lock (gate) { permissionAdvertised = found; }
         if (!found)
         {
             // The spawn alone decides (AcpPermissions): an Ask spawn carries no allow flag, and one that would is refused before it starts.
@@ -385,6 +386,15 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             Refused(AllowAllOption, wanted, $"acp:config-timeout: no answer within {ConfigureWithin.TotalSeconds:0.###} s");
             throw new TimeoutException($"acp:permissions-timeout: no answer within {ConfigureWithin.TotalSeconds:0.###} s");
         }
+    }
+    bool permissionAdvertised;
+    // #9783 P1: under gate, just before the session is named. A later set's answer or a config_option_update after the last answer can put
+    // allow_all back on, so an Ask launch whose runtime advertised allow_all is named only if the latest reads off: on, unreadable or since
+    // withdrawn fails it. A runtime that never advertised it keeps the spawn flag (PermitAsync), which this leaves alone.
+    void Permitted()
+    {
+        if (AllowAll != false || !permissionAdvertised) { return; }
+        if (Permission(false).Current != false) { throw new InvalidOperationException("acp:permissions-reverted: allow_all is not off when the session is named"); }
     }
     // Whether allow_all is advertised, what it is now (null: unreadable), and the advertised value that reads as the launch's choice.
     (bool Found, bool? Current, string? Value) Permission(bool allow)
