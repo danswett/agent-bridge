@@ -715,6 +715,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // Live or launching when the pass starts: never offered, so not counted towards an early stop (#8484 review).
         var busy = new HashSet<string>(live.Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
         lock (pendingGate) { busy.UnionWith(launchedOn.Where(x => starter.Running(x.Value)).Select(x => x.Key)); }
+        // #8484 review: and any discovery found during the profile and transcript reads above, so none of them counts towards the stop.
+        busy.UnionWith(source.Snapshot().Select(s => s.Id));
         var (eligible, omitted) = await ApprovedWithinBudgetAsync(ordered, busy, ct, budget, ownership);
         // The live list read after the hold, not the one taken before the awaits above: a session
         // that discovery found meanwhile is listed before its hold is said to clear, so a clear
@@ -722,6 +724,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var excluded = new HashSet<string>(live.Concat(source.Snapshot()).Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
         // And any a launch has started an agent on that has not registered yet.
         lock (pendingGate) { excluded.UnionWith(launchedOn.Where(x => starter.Running(x.Value)).Select(x => x.Key)); }
+        // #8484 review: the pass skipped the ownership reads of these, so they stay out even if one has since stopped.
+        excluded.UnionWith(busy);
         var offered = new List<Offered>();
         // The agent is named once the sessions that could be offered are of more than one kind:
         // agent-ha-bridge decides it over its cached list (the newest 200 in approved folders,
@@ -792,12 +796,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 // #9595 review: unbudgeted, it is read here only until enough could be offered, so the pass can still end early
                 // without reading past the sessions it offers; a resume (ownership: false) reads none.
                 OwnershipRead? read = w is null ? null
-                    : budget.CanBeCanceled ? options.InputOwnership?.Read(e.Id, token) ?? default
+                    : budget.CanBeCanceled ? (busy.Contains(e.Id) ? default(OwnershipRead) : options.InputOwnership?.Read(e.Id, token) ?? default)
                     : !ownership ? default(OwnershipRead)
                     : offerable < Config.ResumeCount && !busy.Contains(e.Id) ? options.InputOwnership?.Read(e.Id, token) ?? default : null;
                 lock (gate)
                 {
                     if (closed) { return; }
+                    // #8484 review: a read that returned after the deadline counts as not checked, not as offered.
+                    token.ThrowIfCancellationRequested();
                     checkedSoFar.Add((e, w, read));
                 }
                 if (w is null) { continue; }
@@ -1222,34 +1228,27 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (!fleet && !peer.StartsWith("agent:", StringComparison.Ordinal) && BusyReason() is { } busy) { return new LaunchResult(LaunchOutcome.Busy, busy) { Trust = BusyQuestion() }; }
 
             // Settle reads the resume list for a resume only; a transfer brings its own session.
-            var resolved = await ResolveAsync(ct, listResumable: request.Resume is not null, ownership: false);
             // A session its keeper still holds is said so first, held discovery or not: it is running, only headless.
+            // #8484 review: before the resume list, so a slow folder check elsewhere does not hold the refusal.
             if (request.Resume is { } ownedId && Owned(ownedId) is { } heldRefusal) { return heldRefusal; }
-            // An archived session is moved back before either lookup is trusted. A restore forgets the list, so it is read again.
+            // #9537: a resume resolves only the session it names, not the whole resume list, whose folder checks (git, per worktree)
+            // could hold it; Settle and StartAsync still check that session's folder and that it is not running.
+            var resolved = await ResolveAsync(ct, listResumable: false, ownership: false);
+            // An archived session is moved back before it is looked up.
             if (request.Resume is { } archivedId && CopilotLauncher(resolved.Executables) is not null
-                && await Task.Run(() => RestoreArchived(archivedId), ct) is { } restored)
+                && await Task.Run(() => RestoreArchived(archivedId), ct) is { } restored && !restored)
             {
-                if (!restored) { return Refused($"session {archivedId} is archived and could not be moved back to session-state; see the log"); }
-                resolved = await ResolveAsync(ct, listResumable: true, ownership: false);
+                return Refused($"session {archivedId} is archived and could not be moved back to session-state; see the log");
             }
-            // A resume not on the list while discovery is held may be of a session that is
-            // running unseen; that cannot be told until a complete pass, so it waits.
-            if (request.Resume is { } resumeId && source.Held is { } held
-                && !resolved.Resumable.Any(e => string.Equals(e.Id, resumeId, StringComparison.OrdinalIgnoreCase)))
-            {
-                return new LaunchResult(LaunchOutcome.Busy, HeldReason(held));
-            }
+            // #9541 review: and again after the list, which leaves out a session its keeper took meanwhile and Settle would call only running.
+            if (request.Resume is { } takenId && Owned(takenId) is { } takenRefusal) { return takenRefusal; }
             // Any resume is looked up among every stored session (owner, Dec 15: an agent's fleet resume as a person's).
             if (request.Resume is { } restoreId)
             {
-                // Found among every stored session, not only the newest resumeCount; Settle and
-                // StartAsync still check its folder and that it is not running.
-                if (!resolved.Resumable.Any(e => string.Equals(e.Id, restoreId, StringComparison.OrdinalIgnoreCase))
-                    && source.Get(restoreId) is null && !Starting(restoreId)
-                    && await FindAsync(resolved.Executables, restoreId, ct) is { } found)
-                {
-                    resolved = resolved with { Resumable = [.. resolved.Resumable, found] };
-                }
+                var found = source.Get(restoreId) is null && !Starting(restoreId) ? await FindAsync(resolved.Executables, restoreId, ct) : null;
+                // Not found while discovery is held, it may be running unseen; that cannot be told until a complete pass, so it waits.
+                if (found is null && source.Held is { } held) { return new LaunchResult(LaunchOutcome.Busy, HeldReason(held)); }
+                if (found is not null) { resolved = resolved with { Resumable = [found] }; }
                 if (restoring) { request = StillOffered(request, resolved); }
             }
             var (plan, problem) = Settle(request, resolved, worker, out var problemCode);
@@ -1260,14 +1259,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (request.Headless is null && worker && !fleet && peer.StartsWith("agent:", StringComparison.Ordinal))
             {
                 if (TypedByDefault(plan, request) is { } why) { log($"launch {Short(key)}: typed, not headless by default: {why}"); }
-                else
-                {
-                    // Owner ruling (Dec 15, full default): an effort or context only the host's own defaults give is not applied (the runtime
-                    // applies only the model); one asked for keeps the launch typed (TypedByDefault).
-                    if (plan.Effort.Length > 0 || plan.Context.Length > 0)
-                    { log($"launch {Short(key)}: headless by default; the host's default effort '{plan.Effort}' and context '{plan.Context}' are not applied"); }
-                    request = request with { Headless = true };
-                }
+                // Owner P1 (#8288 headless parity): an effort or context the request asks for no longer keeps the launch typed; the
+                // keeper's runtime applies it (HeadlessAsync forwards only fields the request set, never the host's defaults).
+                else { request = request with { Headless = true }; }
             }
             // An agent's resume (owner, Dec 15) is still held to an approved workspace the person has not excluded, now and at dispatch.
             string? Excluded() => fleet || worker || peer.StartsWith("agent:", StringComparison.Ordinal) ? AgentResumeUnsettled(plan) : null;
@@ -1353,8 +1347,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         : plan.Role is not null ? "a worker role runs typed (launch.workerMcp)"
         : plan.AgentScope is not null ? "the agent launch scope runs typed"
         : !plan.AllowAll ? AskTyped
-        // Asked for by the launcher; the host's own defaults alone do not keep it typed (they are not applied, logged in RunAsync).
-        : request.Effort is not null || request.Context is not null ? "an effort or context was asked for (the headless runtime applies only the model)"
         : request.Profile is not null || request.McpProfiles is { Count: > 0 } ? "a launch profile or MCP profiles"
         // Last: it may open the headless store, so a launch that is typed anyway never touches it.
         : options.Headless.Admits();
@@ -1388,6 +1380,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Workspace = plan.Workspace,
             Cwd = plan.Directory,
             Model = plan.Model.Length > 0 ? plan.Model : null,
+            // As HeadlessStart below: the host's default for a field the request left out is not forwarded, so it is not reported either.
+            Effort = request.Effort is not null && plan.Effort.Length > 0 ? plan.Effort : null,
+            Context = request.Context is not null && plan.Context.Length > 0 ? plan.Context : null,
             Permissions = plan.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask,
         };
         async Task<LaunchResult> Registered(Task<LaunchResult> registering, string? session)
@@ -1473,7 +1468,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             result = await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
                 plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = dispatch is null ? proofFresh : () => dispatch() ?? proofFresh?.Invoke(),
-                Depth = agentPrincipal is not null ? 1 : 0 }, ct);
+                // Only what the request named: the host's own defaults are not applied to a headless start (RunAsync, v1-launch.md).
+                Depth = agentPrincipal is not null ? 1 : 0, Effort = request.Effort is not null && plan.Effort.Length > 0 ? plan.Effort : null,
+                Context = request.Context is not null && plan.Context.Length > 0 ? plan.Context : null }, ct);
         }
         catch { GiveUp(failed: false); throw; }
         if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed) { GiveUp(failed: false); return result; }
@@ -1598,7 +1595,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var start = new HeadlessStart(new() { Request = s.Key.ToString("D") }, s.Key, "", s.Directory, "", s.Model, s.AllowAll, environment)
         {
             Committed = session => { if (credentials is not null) { _ = NameWithRetryAsync(s.Key, session, provisional); } },
-            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth,
+            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth, Effort = s.Effort, Context = s.Context,
         };
         if (held?.Invoke() is { } holder)
         {
@@ -1665,7 +1662,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (session.Cwd is not { } cwd || !Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) { return "folder-unknown"; }
         var key = Guid.NewGuid();
         if ((await CheckAccount(key, ct)).Refusal is { } refused) { return refused; }
-        var settings = new HeadlessSuspended(key, sessionId, cwd, session.Model is { Length: > 0 } model ? model : null, allowAll, provenance.DepthKept(sessionId));
+        // The effort and context it ran with too (headless parity, #8288): the keeper sets them again after loading it.
+        var settings = new HeadlessSuspended(key, sessionId, cwd, session.Model is { Length: > 0 } model ? model : null, allowAll, provenance.DepthKept(sessionId),
+            string.IsNullOrWhiteSpace(session.Effort) ? null : session.Effort, string.IsNullOrWhiteSpace(session.Context) ? null : session.Context);
         var (waiting, held) = hold?.Invoke(sessionId) ?? (null, null);
         if (waiting is not null) { return waiting; }
         HeadlessExit exited;
@@ -1874,7 +1873,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     : $"No resumable session '{Limits.KeepStart(resumeId, 64)}' on this machine; it is not on its resume list");
             }
             launcher = Launchers.Find(r.Agent ?? resume.Launcher);
-            var title = o.Resumable.FirstOrDefault(x => x.Id == resume.Id)?.Title ?? resume.Summary;
+            // #9584 review: a resume by id lists only its own session, unlabelled, so the title is the list's bounded label, never the raw summary.
+            var title = o.Resumable.FirstOrDefault(x => x.Id == resume.Id)?.Title ?? Title(resume, prefixed: false);
             if (launcher is null || !resolved.Executables.ContainsKey(launcher.Id))
             {
                 return (null, $"{launcher?.Label ?? r.Agent} is not installed here, so that session can't be resumed");
