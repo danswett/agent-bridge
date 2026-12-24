@@ -100,13 +100,15 @@ public sealed partial class ReplyService
     }
 
     // Whether the process a mark was made for is confirmed no longer running: the agent's processes were listed in full and
-    // none has its id with its start (an unknown start matches any). A list that cannot be read never confirms it.
+    // none has its id with its start (an unknown start matches any). A list that cannot be read never confirms it, and an
+    // unidentified runtime (its command line not read, which Windows lists while Known) with that id and start still holds it.
     bool Gone(AgentKind agent, int recPid, DateTimeOffset? recStart)
     {
         try
         {
             var observed = processes.Observe(agent);
-            return observed.Known && !observed.Processes.Any(p => p.Id == recPid && (recStart is not { } r || p.StartedAt is not { } s || s.UtcTicks == r.UtcTicks));
+            return observed.Known && !observed.Processes.Concat(observed.Unidentified)
+                .Any(p => p.Id == recPid && (recStart is not { } r || p.StartedAt is not { } s || s.UtcTicks == r.UtcTicks));
         }
         catch (Exception e) { log($"stopped-handoff marks: could not list {agent} processes: {e.GetType().Name}"); return false; }
     }
