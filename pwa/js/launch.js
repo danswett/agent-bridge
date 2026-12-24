@@ -58,8 +58,9 @@ const isControl = (c) => /[\u0000-\u001f\u007f-\u009f]/.test(c);
 const commandPart = (s, max) => typeof s === 'string' && s.length > 0 && s.length <= max && !/[^A-Za-z0-9_-]/.test(s);
 // LaunchProtocol.IsAssignment: ids only, never titles or other text (#9062).
 const MAX_ASSIGNMENT_REFERENCES = 4;
+const INT32_MAX = 2147483647; // the host reads the numbers as Int32
 const ASSIGNMENT_NAME = /^[A-Za-z0-9._-]{1,100}$/;
-const ids = (n) => n == null || (Array.isArray(n) && n.every((i) => Number.isInteger(i) && i > 0) && new Set(n).size === n.length);
+const ids = (n) => n == null || (Array.isArray(n) && n.every((i) => Number.isInteger(i) && i > 0 && i <= INT32_MAX) && new Set(n).size === n.length);
 const isAssignment = (a) => {
   const repo = typeof a.repository === 'string' ? a.repository.split('/') : [];
   return typeof a.project === 'string' && ASSIGNMENT_NAME.test(a.project) && repo.length === 2 && repo.every((s) => ASSIGNMENT_NAME.test(s))
@@ -188,7 +189,7 @@ export function readLaunchOptions(raw) {
   };
 }
 
-// session.launch's result: { outcome, reason, session, launched, trust }.
+// session.launch's result: { outcome, reason, code, session, launched, trust }.
 export function readLaunchResult(raw) {
   const r = obj(raw) ?? {};
   const l = obj(r.launched);

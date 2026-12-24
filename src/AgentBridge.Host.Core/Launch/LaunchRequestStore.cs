@@ -223,6 +223,8 @@ public sealed class LaunchRequestStore
     public bool Launched(string id, string session) => Move(id, LaunchRequestState.Launched, Checked(session, nameof(session)), null);
     public bool Refuse(string id, string code) => Move(id, LaunchRequestState.Refused, null, Checked(code, nameof(code)));
     public bool Fail(string id, string code) => Move(id, LaunchRequestState.Failed, null, Checked(code, nameof(code)));
+    // #9431: one a restart left failed "restarted" whose audit proves it started is settled launched, the only move out of a failure.
+    public bool Recovered(string id, string session) => Move(id, LaunchRequestState.Launched, Checked(session, nameof(session)), null, restarted: true);
 
     // #9062 B2c: the first process to claim a launched request owns it, saved before it is kept; afterwards only that same
     // process (pid and exact start) does. False for any other process, or a request that is not launched.
@@ -241,14 +243,15 @@ public sealed class LaunchRequestStore
     // Forward only: queued to launching or straight to a refusal or failure; launching to an
     // outcome. False, changing nothing, for anything else. Times never go back with a clock set
     // back, since changedAt before queuedAt reads as damage at the next start.
-    bool Move(string id, LaunchRequestState to, string? session, string? code)
+    bool Move(string id, LaunchRequestState to, string? session, string? code, bool restarted = false)
     {
         lock (_gate)
         {
             var now = _time.GetUtcNow();
             Prune(now);
             if (!_records.TryGetValue(id, out var r)) { return false; }
-            var allowed = r.State == LaunchRequestState.Queued ? to is LaunchRequestState.Launching or LaunchRequestState.Refused or LaunchRequestState.Failed
+            var allowed = restarted ? r is { State: LaunchRequestState.Failed, Code: "restarted" }
+                : r.State == LaunchRequestState.Queued ? to is LaunchRequestState.Launching or LaunchRequestState.Refused or LaunchRequestState.Failed
                 : r.State == LaunchRequestState.Launching && to >= LaunchRequestState.Launched;
             if (!allowed) { return false; }
             Commit(() =>
