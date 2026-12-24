@@ -118,6 +118,7 @@ if (command == "stop")
 {
     return await StopCommands.RunWithProfileAsync(arguments, Identity.DefaultRoot, () => Refused("end a session"), Console.Out, Console.Error);
 }
+if (command == "send" && arguments.ElementAtOrDefault(1) == "status") { return await SendStatusCommands.RunAsync(arguments, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "send") { return await SendCommands.RunAsync(arguments, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "bundles")
 {
@@ -488,6 +489,7 @@ switch (command)
     default:
         Console.Error.WriteLine("usage: agent-bridge-host sessions [--compact] | get <id> | watch [--json] | usage | history <id> [--before <cursor>] [--limit <n>] | reply <id> <request-uuid> \"<text>\" | sign-in --relay <url> | serve [--relay <url>] [--name <name>] [--local-only] | whoami");
         Console.Error.WriteLine(SendCommands.Usage);
+        Console.Error.WriteLine("       " + SendStatusCommands.Usage);
         Console.Error.WriteLine("       agent-bridge-host approve <session> <question> <request-uuid> <approve|deny> [--profile <name>]");
         Console.Error.WriteLine("       agent-bridge-host rename <session-id> \"<fleet name>\" [--profile <name>] (empty name clears)");
         Console.Error.WriteLine("       agent-bridge-host host-sign init [--profile <name>]");
@@ -643,8 +645,8 @@ async Task<int> ServeAsync(HostHandover handover)
     bool Owned(string id) { try { return hostInbox.Owns(id); } catch (Exception) { return false; } }
     // Before the source starts, so a headless session listed at start already reads as its fleet name. Only a title: a store that
     // can't be read leaves it the agent's own, where typing fails closed (InboxInputOwnership).
-    source.FleetTitle = fleetNames.HeadlessTitle(id => { try { return hostInbox.Owns(id); } catch (Exception) { return false; } });
-    source.Headless = id => { try { return hostInbox.Owns(id); } catch (Exception) { return false; } };
+    source.FleetTitle = fleetNames.HeadlessTitle(Owned);
+    source.Headless = Owned;
     // A process is held by every session discovery binds to it, by recorded pid or tracked process, so either binding refuses.
     IEnumerable<string> InboxHolders(int pid) => source.Snapshot().Where(s => s.ProcessId == pid || source.ProcessOf(s.Id)?.Id == pid).Select(s => s.Id);
     IConsoleInjector Fenced(IConsoleInjector inner) => new InboxOwnedConsoleFence(inner, InboxHolders, inputOwnership, Log);
@@ -692,7 +694,7 @@ async Task<int> ServeAsync(HostHandover handover)
             }, Log);
         }, log: Log, alive: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open is { HasExited: false }; },
         terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; })
-    { Profiles = Path.GetDirectoryName(identity.Folder) };
+    { Profiles = Path.GetDirectoryName(identity.Folder), Gate = deliveryGate };
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
     headless.Recover();
     // L5 activation cut 2: replies, lane mail and the first prompt to an inbox-owned session are inbox appends, and its keeper is woken.
@@ -737,11 +739,12 @@ async Task<int> ServeAsync(HostHandover handover)
     headless.ResumeFailed = (_, _) =>
     {
         var count = Interlocked.Increment(ref unresumed);
-        _ = push?.NotifyMachine("", machine.Name, count == 1 ? "A Copilot session could not be resumed after the app update. Resume it from Launch."
-            : $"{count} Copilot sessions could not be resumed after the app update. Resume them from Launch.", silent: false);
+        // Copilot review (#8484): its ownership row stays, so Launch neither lists it nor resumes it in a console; the notice names no path it can't take.
+        _ = push?.NotifyMachine("", machine.Name, count == 1 ? "A Copilot session could not be resumed after the app update."
+            : $"{count} Copilot sessions could not be resumed after the app update.", silent: false);
     };
     _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
-        () => source.Held is not null, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
+        () => source.Held is not null, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished } },
         (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token);
     // FABLE-TURNS-REVIEW step 2: the phone hears once when urgent mail is held behind a headless turn past ten minutes.
     if (push is not null)
@@ -778,6 +781,9 @@ async Task<int> ServeAsync(HostHandover handover)
     using var usageHttp = new UsageHttp(TimeSpan.FromSeconds(15));
     foreach (var problem in settings.UsageProblems) { Log($"config.json: {problem}"); }
     foreach (var problem in settings.SecurityProblems) { Log($"config.json: {problem}"); }
+    // #6840: an agents problem is said; only "on" turns the Phase-2 gates on, and an unreadable or fatal section keeps the last valid setting.
+    foreach (var problem in settings.AgentsProblems) { Log($"config.json: {problem}"); }
+    Log(HostSettings.RestrictionsOff(identity.Folder) ? "agents restrictions are off (Phase 1)" : "agents restrictions are on: Phase-2 gates apply");
     await using var usageMonitor = settings.Usage.Publish
         ? NewUsageMonitor(source, usageHttp, Log, () => OperatingSystem.IsWindows() ? haProbe!.Active() : null, NewUsageProbes(identity.Folder))
         : null;
@@ -1027,7 +1033,7 @@ async Task<int> ServeAsync(HostHandover handover)
         return new(band, state, state == "unavailable" ? null : record.SampledAt, now);
     }
     var fleetPublication = new AgentBridge.Host.Fleet.FleetPublication(source, machine.Id, share: settings.FleetShare,
-        name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf, replaces: launcher.ReplacesOf,
+        name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf, replaces: launcher.ReplacesOf, doorbell: (id, _) => { try { return laneComposition?.DoorbellOff(id); } catch (Exception) { return null; } },
         // Audit item 5: a lane that stopped delivering rides the signed health until it resumes (published at the next 20 s heartbeat).
         health: now => updates.RosterHealth(now) with
         {
@@ -1052,7 +1058,9 @@ async Task<int> ServeAsync(HostHandover handover)
         // Roster cut 7b (#6122): a Copilot execution's CLI version, used only with rosterExecutionIdentityV1 (off today).
         cliVersion: new AgentBridge.Host.Fleet.FleetCliVersions(options.CopilotHome, hostMeter.Time.For("FleetCliVersions")).Of,
         // FABLE-TURNS-REVIEW step 2: mail a headless keeper holds behind its open turn, from its fresh turn report.
-        turnHold: id => headless.Channels.TurnOf(id, DateTimeOffset.UtcNow) is { Turn: var t } ? (t.Since, t.Held, t.Urgent) : null);
+        turnHold: id => headless.Channels.TurnOf(id, DateTimeOffset.UtcNow) is { Turn: var t } ? (t.Since, t.Held, t.Urgent) : null,
+        // Roster cut 16a (#5743): each session's stop intent from the verified stop journal, used only with rosterStopIntentV1 (off today).
+        stopIntents: AgentBridge.Host.Reaping.SessionReaperStopIntents.Cached(agentAudit, TimeProvider.System));
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetPublication.Published = rosterStats.Published;
     fleetNames.Committed += fleetPublication.MetadataCommitted;
@@ -1089,6 +1097,9 @@ async Task<int> ServeAsync(HostHandover handover)
                 laneComposition is null ? null : laneComposition.HoldForHeadless)
             : null,
         PendingQueue = laneComposition is null ? null : laneComposition.ReadQueue,
+        // A session not yet kept (its keeper predates its transcript) falls back to the session's own history.
+        HeadlessHistory = (id, before, limit) => Owned(id)
+            && AgentBridge.Inbox.Keeper.KeeperTranscript.Read(Path.Combine(identity.Folder, "inbox", AgentBridge.Inbox.Keeper.KeeperTranscript.Folder), id, before, limit) is { Missing: not true } kept ? kept : null,
         OwnerReplies = ownerReplies,
         OwnerAuthority = (channel, intent) => OwnerReplyAuthority.Capture(channel, intent, trustedPeers),
         Drivers = drivers,
@@ -1284,7 +1295,7 @@ async Task<int> ServeAsync(HostHandover handover)
         ApplyDevBoxKeepAwake = keepAwake is null ? null : on => keepAwake.Enabled = on,
         DevBox = () => DevBoxCommands.Status(keepAwake?.State),
         Updates = updates,
-        Account = () => identity.Account is { } a ? new HostAccount(a.Login, a.AccountId) : null,
+        Account = () => identity.Account is { } a ? new HostAccount(a.Login, a.AccountId, RelayToken.ExpiresAt(a.Token)) : null,
         Credential = () => Volatile.Read(ref credential),
         Relay = ServeRelay,
         RelayFor = named => HostRelayChoice.ForBuild(named, !IsDevBuild())!,
@@ -1408,6 +1419,14 @@ async Task<int> ServeAsync(HostHandover handover)
         try { FleetAutoLaunch.Restore(placementRequests); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { placementRequests = null; }
         if (placementProblem is not null || placementRequests is null) { Log("fleet placement ledger could not be opened; auto placement is refused"); }
+        if (grantPipe.Requests is { } reviewLaunches)
+        {
+            // #6894: a dead reader's review claim is released; a claim this host placed on another host is never judged here.
+            _ = new ReviewClaimSweeper(reviewLaunches.All, key => placementRequests?.All().Any(r => r.Claim == key) != false,
+                () => source.Snapshot().Select(s => s.Id).ToList(), () => HostSettings.Load(identity.Folder) is ({ } current, null)
+                    ? (TimeSpan.FromMinutes(current.Agents.ReviewClaimMinutes), current.Agents.ReviewVerdictFolder) : (TimeSpan.MaxValue, null),
+                hostMeter.Time.For("ReviewClaimSweeper"), Log).RunAsync(stop.Token);
+        }
         service.FleetAutoLaunch = new FleetAutoLaunch(liteLink, grantCredentials, liteMode, agentAudit, placementRequests, async (query, ct) =>
         {
             var (current, problem) = HostSettings.Load(identity.Folder);
@@ -1487,7 +1506,7 @@ async Task<int> ServeAsync(HostHandover handover)
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
                 committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))),
             keeperAttention: new KeeperAttentionOp(headless.Launch, keeperAttentions),
-            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel),
+            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel, inboxDelivery.CancelRetry),
             clearEnded: d => source.Held is not null ? throw new InvalidOperationException("refused: discovery is held, so which sessions ended is unknown; try again shortly")
                 : hostInbox.ClearEnded(d, s => source.Get(s) is not null, headless.Channels.Connected))), Log); }
     catch (EndpointInUseException e)
@@ -1519,6 +1538,7 @@ async Task<int> ServeAsync(HostHandover handover)
     if (reaper is not null)
     {
         reaper.ReadStopIntents = () => AgentBridge.Host.Reaping.SessionReaperStopIntents.Read(agentAudit, Log);
+        reaper.Actions = AgentBridge.Host.Reaping.SessionReaperHost.Actions(identity.Folder, agentAudit, Log, liteDeliver.SystemNotices);
         tail.Run("reaper start", reaper.Start);
     }
     await using var rosterSnapshotJob = tail.Make("roster job", () => new AgentBridge.Host.Fleet.RosterSnapshotJob(identity.Folder, fleetRoster, () =>
@@ -1558,6 +1578,23 @@ async Task<int> ServeAsync(HostHandover handover)
         return null;
     };
     tail.Run("lane pump", () => lanePump?.Start());
+    // #8439 part 2: a keeper on an older release than this host's is refreshed at idle, one at a time (HeadlessLauncher.RefreshAsync).
+    if (local is not null)
+    {
+        tail.Run("keeper refresh", () => _ = Task.Run(async () =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromMinutes(1), stop.Token);
+                    await headless.RefreshAsync(hostVersion, launcher.ResumeRefreshedAsync, stop.Token);
+                }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
+                catch (Exception e) when (e is not OutOfMemoryException) { Log($"[keeper-release] a keeper refresh stopped: {e.GetType().Name}"); }
+            }
+        }));
+    }
     tail.Done();
     // The try covers the loop below; its body is left at its old indent so this stays a small diff.
     try
@@ -1673,7 +1710,12 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsTurn: relay.Capabilities.Contains(RosterTurn.RelayCapability),
                 relaySupportsTurnHold: relay.Capabilities.Contains(RosterTurnHold.RelayCapability),
                 relaySupportsReplaces: relay.Capabilities.Contains(RosterReplaces.RelayCapability),
+                // Dark (roster cut 16a, #5743): the same reader floor as cut 7 (shard rows are checked against the catalog), then
+                // relay.Capabilities.Contains(RosterStopIntent.RelayCapability).
+                relaySupportsStopIntent: false,
                 relaySupportsActivityTimes: relay.Capabilities.Contains(RosterActivityTimes.RelayCapability),
+                // #8544: same reader floor; a doorbell row also carries agentKind, which only the dark shard reader checks.
+                relaySupportsDoorbell: relay.Capabilities.Contains(RosterDoorbell.RelayCapability),
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),
@@ -1698,9 +1740,15 @@ async Task<int> ServeAsync(HostHandover handover)
         catch (RelayRefusedException e) when (e.Code is CloseCodes.AuthFailed or CloseCodes.ProofFailed)
         {
             diagnosticsJournal.Record(JournalEvents.RelayConnectFailed(e, e.Code, attempt.Elapsed, HostVersion()));
+            // A sign-in lasts 30 days and is checked only as a connection opens, so a host connected past its end learns it at the
+            // next reconnect (an update's, one VM at 14021): said so. Still tried again slowly: this machine's clock may be wrong, and
+            // the relay, not this reading, decides.
             var retry = HostRelayChoice.RefusedRetry(refusals++);
-            Log($"refused: {e.Message}; sign in again (the relay is tried again in {retry.TotalMinutes:0} min)");
-            control.SetRelay(RelayState.Refused, $"the relay refused this device's sign-in ({e.Message}); sign in again");
+            var ended = e.Code == CloseCodes.AuthFailed && RelayToken.ExpiresAt(account.Token) is { } end && end <= DateTimeOffset.UtcNow ? end : (DateTimeOffset?)null;
+            Log(ended is { } at ? $"refused: this machine's sign-in ended {at:yyyy-MM-dd HH:mm} UTC (they last 30 days); sign in again (the relay is tried again in {retry.TotalMinutes:0} min)"
+                : $"refused: {e.Message}; sign in again (the relay is tried again in {retry.TotalMinutes:0} min)");
+            control.SetRelay(RelayState.Refused, ended is { } on ? $"this machine's sign-in ended on {on.ToLocalTime():d}; sign in again"
+                : $"the relay refused this device's sign-in ({e.Message}); sign in again");
             if (!await WaitForSignInAsync(retry)) { break; }
             continue;
         }
