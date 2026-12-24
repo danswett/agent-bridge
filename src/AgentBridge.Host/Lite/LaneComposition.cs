@@ -165,6 +165,15 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         }
     }
 
+    // #8536: the doorbell-off code for a session's receipt (LiteDoorbell), or null while it rings, the lane is off or its mailbox is not open.
+    internal string? DoorbellOff(string session)
+    {
+        if (!Enabled()) { return null; }
+        MailboxDelivery? mail;
+        lock (sync) { mail = disposed ? null : mailbox; }
+        return mail?.DoorbellOff(session);
+    }
+
     internal DateTimeOffset? StoppedSince { get { lock (sync) { return laneStopped?.Since; } } }
 
     // Stamps the stop when an admission or journal write raises the doubt, not when health is next read; the first time is kept.
@@ -371,6 +380,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal string[] PendingTargets() => Built?.PendingTargets() ?? [];
     internal DateTimeOffset? WakeAt(string session) => Built?.WakeAt(session);
     internal bool Lingering(string session) => Built?.Lingering(session) == true;
+    internal bool Sighting(string session) => Built?.Sighting(session) == true;
 
     internal QueueDeferral? ReadDeferral(string session)
     {
@@ -433,6 +443,23 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
             { Route: MessageRoute.Mailbox or MessageRoute.Refused } => MessageRoute.Mailbox,
             _ => MessageRoute.Typed,
         };
+    }
+
+    // A host system notice (SystemNotices) files under the restart fence, so live and recovered reads judge it the same way.
+    internal SystemNotice Notify(DeliveryQueueItem item, string key)
+    {
+        var resolved = Resolve();
+        if (resolved is not { Status: LaneStatus.Ready, Scheduler: { } lane })
+        { return SystemNotice.Unavailable(resolved.Status == LaneStatus.Stopped ? LiteCodes.LaneStopped : "laneUnavailable"); }
+        if (recovery?.Invoke(item) is not { } fence) { return SystemNotice.Unavailable("noAuthority"); }
+        using var admission = gate.TryEnterDelivery();
+        if (admission is null) { return SystemNotice.Unavailable("deliveryHeld"); }
+        if (!Accepting) { return SystemNotice.Unavailable(LiteCodes.LaneStopped); }
+        SystemNotice filed;
+        try { filed = lane.FileNotice(item, key, () => Enabled() && fence.Current(), fence.Revoked); }
+        finally { NoteStop(); }
+        if (filed.Outcome == SystemNoticeOutcome.Filed) { Raise(Offered, item.Target); }
+        return filed;
     }
 
     DeliveryJournal? Known() { lock (sync) { return journal; } }

@@ -11,6 +11,8 @@ internal sealed record DeliveryOfferStatus(DeliveryOfferState State, string? Rea
     // Audit item 6: a typed item still waiting more than 30 s after its offer; Deferral is the lane's reason, if one is known.
     public bool Overdue { get; init; }
     public DeliveryDeferral? Deferral { get; init; }
+    // #6850: the lane the item was journaled in ("urgent", "normal" or "fyi"), so a retry or replay reports the original.
+    public string? Priority { get; init; }
 }
 internal sealed record DeliveryDeferral(string Reason, DateTimeOffset Since);
 
@@ -189,7 +191,8 @@ internal sealed partial class DeliveryLaneScheduler
                 recoverable.Add(request);
             }
             fences[(target, id)] = new(sender, current, Revoked, dispatch, verifiedPrincipal);
-            Enqueue(target, header, body, MailboxSenderClass.Of(sender), granted, preview, priority?.Topic);
+            Enqueue(target, header, body, MailboxSenderClass.Of(sender), granted, preview, priority?.Topic,
+                ownerNormal: sender.Owner && priority is { Priority: "normal" });
             if (granted is null && !sender.Owner && priority?.Topic is { } topic) { Supersede(target, id, topic, sender, verifiedPrincipal, notices); }
             return Query(request, target, sender);
         } }
@@ -280,6 +283,7 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 Overdue = overdue,
                 Deferral = !overdue ? null : refusal is not null ? new("targetRefusesInput", refusedSince[target]) : LaneDeferral(target),
+                Priority = record.Header.Priority,
             };
         }
     }
@@ -551,7 +555,7 @@ internal sealed partial class DeliveryLaneScheduler
                 if (authority.Principal is { } principal && Summary(session, principal, item, handedOff.Select(m => m.Item), geometry) is { } built)
                 { (summary, counted) = built; }
                 return string.Join("  ", handedOff.Select(member => authority.Principal is null
-                    ? DeliveryEnvelope.Format(member.Header, member.Item.Body) : member.Item.Body));
+                    ? Text(member.Header, member.Item) : member.Item.Body));
             }
         }
         try
@@ -606,18 +610,26 @@ internal sealed partial class DeliveryLaneScheduler
             if (redeliver.Count > 0)
             {
                 var offered = Reoffer(session, redeliver, generation + 1);
-                unconfirmed.RemoveAll(header => offered.Contains(header.Id));
+                unconfirmed.RemoveAll(header => offered.ContainsKey(header.Id));
                 if (unconfirmed.Count == 0) { return LaneResult.HandedOff; }
             }
+            var pending = false;
             if ((result.ResumeHandoff ?? (typedUnconfirmed ? Settled(session, time.GetTimestamp(), result.Recorded) : null)) is { } resume && !journal.Uncertain)
                 lock (sync)
                 {
                     var since = time.GetUtcNow();
                     // The fleet wire admits only LaneErrors' closed reasons; the local Reason keeps the precise cause.
                     parked[session] = new(resume, handedOff.Select(member => (member.Header, member.Item.Body)).ToArray(),
-                        new(result.ResumeHandoff is null ? TypedUnconfirmed : "composer-unverified", since, since, 0, false) { LaneError = "composer-unverified" });
+                        new(result.ResumeHandoff is null ? TypedUnconfirmed : "composer-unverified", since, since, 0, false) { LaneError = "composer-unverified" })
+                    { Why = result.Reason, Pending = result.ResumeHandoff is null ? [] : unconfirmed.Select(h => h.Id).ToArray() };
+                    pending = result.ResumeHandoff is not null;
                 }
-            foreach (var header in unconfirmed) { Unconfirmed(header); }
+            // #8537 review: a send the host may still take back out and offer again is not "not retried" yet.
+            foreach (var header in unconfirmed)
+            {
+                if (pending) { notice(new(session, header, $"Target {session}: cut off; recovery pending.", DeliveryNoticeCause.RecoveryPending)); }
+                else { Unconfirmed(header); }
+            }
             return LaneResult.Unconfirmed;
         }
         catch (Exception x) when (x is TargetRateHeldException or MailboxDamagedException && handedOff.Count == 0) { return LaneResult.Waiting; }
