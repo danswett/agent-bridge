@@ -135,7 +135,11 @@ public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt)
     // A pid reused by another process inside this window of the original's start is the residual risk ancestry auth accepts.
     public static readonly TimeSpan StartSlack = TimeSpan.FromSeconds(1);
 
-    public static bool SameStart(long startedTicks, long otherTicks) => Math.Abs(startedTicks - otherTicks) <= StartSlack.Ticks;
+    // Both starts must be DateTime ticks; a damaged journal's out-of-range value is never this process and must not overflow (#9654).
+    public static bool SameStart(long startedTicks, long otherTicks) => startedTicks is >= 0 and <= MaxTicks && otherTicks is >= 0 and <= MaxTicks
+        && Math.Abs(startedTicks - otherTicks) <= StartSlack.Ticks;
+
+    const long MaxTicks = 3155378975999999999; // DateTime.MaxValue.Ticks
 
     // A stored incarnation (pid, start ticks) is this process: an equal pid and an equal start, or both starts known and within StartSlack.
     public bool Is(int? pid, long? startedTicks) => pid == Id && (startedTicks == StartedAt?.UtcTicks

@@ -60,11 +60,11 @@ public sealed class AgentDoorbellComposerTests
         }
     }
 
-    static (CopilotDoorbellComposer, Screen, Action<SessionStatus>) Open(AgentKind agent, SessionStatus status = SessionStatus.Idle, string? question = null, bool agents = true, Action<Func<SessionProcess>>? moved = null, Func<string?>? turn = null)
+    static (CopilotDoorbellComposer, Screen, Action<SessionStatus>) Open(AgentKind agent, SessionStatus status = SessionStatus.Idle, string? question = null, bool agents = true, Action<Func<SessionProcess>>? moved = null, Func<string?>? turn = null, double movedBy = 1)
     {
         var screen = new Screen(agent); var state = status;
         var process = new SessionProcess(7, new DateTimeOffset(2026, 12, 13, 9, 0, 0, TimeSpan.Zero));
-        moved?.Invoke(() => process = process with { StartedAt = process.StartedAt!.Value.AddSeconds(2) });
+        moved?.Invoke(() => process = process with { StartedAt = process.StartedAt!.Value.AddSeconds(movedBy) });
         Session Now() => new() { Id = S, Agent = agent, Status = state, StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new Activity { Turn = turn?.Invoke() }, ProcessId = 7,
             Question = question is null ? null : new Question { Id = "q", Kind = QuestionKind.Approval, Message = question, AskedAt = DateTimeOffset.UnixEpoch } };
         return (new CopilotDoorbellComposer(_ => Now(), _ => process, screen, agents: agents), screen, s => state = s);
@@ -307,7 +307,8 @@ public sealed class AgentDoorbellComposerTests
     public void A_doorbell_cut_short_in_the_paste_is_cleared_and_nothing_else_is(AgentKind agent)
     {
         Func<SessionProcess>? move = null;
-        var (composer, screen, set) = Open(agent, moved: m => move = m);
+        // #9654 review: past StartSlack, so the journaled ring is another incarnation's (a same-run fence keeps the exact +1 s).
+        var (composer, screen, set) = Open(agent, moved: m => move = m, movedBy: 2);
         screen.Cursor = true;
         var start = Ring[..20]; var mine = (7, new DateTimeOffset(2026, 12, 13, 9, 0, 0, TimeSpan.Zero).UtcTicks);
         Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); // an empty box
@@ -342,6 +343,21 @@ public sealed class AgentDoorbellComposerTests
         var ring = (7, new DateTimeOffset(2026, 12, 13, 9, 0, 0, TimeSpan.Zero).AddMilliseconds(offsetMs).UtcTicks);
         Assert.Equal(same, composer.ClearOwn(S, Ring, () => true, ring));
         Assert.Equal(same ? "" : start, screen.Input);
+    }
+
+    // #9654 review: a damaged journal can hold a start outside DateTime's range; it is never this incarnation's ring, and never throws.
+    [Fact]
+    public void A_ring_journaled_with_an_out_of_range_start_is_refused_without_throwing()
+    {
+        var (composer, screen, _) = Open(AgentKind.Claude);
+        screen.Cursor = true;
+        var start = Ring[..20]; screen.Input = start;
+        var at = new DateTimeOffset(2026, 12, 13, 9, 0, 0, TimeSpan.Zero).UtcTicks;
+        foreach (var ticks in new[] { at + long.MinValue, -1L, long.MaxValue })
+        {
+            Assert.False(composer.ClearOwn(S, Ring, () => true, (7, ticks)));
+            Assert.Equal(start, screen.Input);
+        }
     }
 
     // #8354 review: a space typed after the ring's start is not the ring's (the trim hides it; the cursor past it shows it), a cursor
