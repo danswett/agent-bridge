@@ -58,8 +58,19 @@ public final class NativePushRegistration {
         register()
     }
 
-    /// Red-first stub (#2443 A6b).
-    public func sync(enabled _: Bool, permission _: NativePushPermission) {}
+    /// Applies the user's toggle and the system permission (#2443 A6b). Runs on
+    /// launch, on every toggle change and on every authorization refresh.
+    public func sync(enabled: Bool, permission: NativePushPermission) {
+        guard enabled else {
+            stop()
+            return
+        }
+        switch permission {
+        case .allowed: start()
+        case .denied: permissionDenied()
+        case .notDetermined: waitForPermission()
+        }
+    }
 
     public func stop() {
         end(as: .off)
