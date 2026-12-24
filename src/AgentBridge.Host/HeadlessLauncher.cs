@@ -621,6 +621,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // #8644: one keeper-release tick. The refresh and the re-show each get their own try, so a refresh that throws does not hold back that
     // tick's changed keepers from their rows, and one row that throws does not hold back the rest. Only the host's stop ends it.
     // #8719: every row's re-show is started before any is awaited, and one that faults later, as KeeperChangedAsync can, is logged too.
+    // Its stop, from a row's re-show as from the refresh, ends the tick rather than being logged as that row's failure.
     public static async Task KeeperTickAsync(Func<Task> refresh, Func<IReadOnlyList<string>> changed, Func<string, Task> show, Action<string> log, CancellationToken stop)
     {
         try { await refresh(); }
@@ -633,11 +634,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         foreach (var id in ids)
         {
             try { shows.Add(show(id)); }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { throw; }
             catch (Exception e) when (e is not OutOfMemoryException) { RowFailed(e); }
         }
         foreach (var shown in shows)
         {
             try { await shown; }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { throw; }
             catch (Exception e) when (e is not OutOfMemoryException) { RowFailed(e); }
         }
 

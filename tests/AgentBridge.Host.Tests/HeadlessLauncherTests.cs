@@ -732,6 +732,24 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Contains("a keeper row could not be shown again: ObjectDisposedException", line);
     }
 
+    // #8732's review: the host's stop ends a tick from a row's re-show too, thrown or faulted later, instead of becoming a row failure.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_keeper_tick_is_ended_by_the_stop_from_a_rows_reshow(bool later)
+    {
+        var logged = new List<string>();
+        using var stopped = new CancellationTokenSource();
+        stopped.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => HeadlessLauncher.KeeperTickAsync(
+            () => Task.CompletedTask,
+            () => ["a"],
+            later ? async _ => { await Task.Yield(); throw new OperationCanceledException(stopped.Token); } : _ => throw new OperationCanceledException(stopped.Token),
+            logged.Add,
+            stopped.Token));
+        Assert.Empty(logged);
+    }
+
     // #8439 part 4: each connected keeper's release as its session's row shows it; a refresh tick returns the sessions whose keeper changed.
     [Fact]
     public async Task A_keepers_release_and_wait_for_idle_are_shown_by_session_and_changes_are_returned()
