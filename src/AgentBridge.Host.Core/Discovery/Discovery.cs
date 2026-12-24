@@ -188,11 +188,26 @@ internal static class CopilotDiscovery
 
         var live = new Dictionary<string, DiscoveredSession>(StringComparer.OrdinalIgnoreCase);
         var settled = new HashSet<int>();
-        var wrappers = (relaunchOf ?? new Dictionary<int, int>()).Where(r => byPid.ContainsKey(r.Key) && byPid.ContainsKey(r.Value)).Select(r => r.Value).ToHashSet();
+        var childOf = (relaunchOf ?? new Dictionary<int, int>()).Where(r => byPid.ContainsKey(r.Key) && byPid.ContainsKey(r.Value))
+            .GroupBy(r => r.Value).ToDictionary(g => g.Key, g => g.First().Key);
+        var wrappers = childOf.Keys.ToHashSet();
         foreach (var process in processes)
         {
             var named = CommandLine.CopilotSessionId(process.CommandLine)
                 ?? (keeperNamed?.GetValueOrDefault(process.Id) is { } kept && Guid.TryParseExact(kept, "D", out var g) ? g.ToString("D") : null);
+            // #919: a /restart wrapper started without --session-id names none. It is passed over like a named one, unless it holds a
+            // lock in a folder its child neither holds nor names.
+            if (named is null && wrappers.Contains(process.Id))
+            {
+                var child = childOf[process.Id];
+                var childIds = candidates.Where(c => c.Pid == child).Select(c => c.Id).Append(CommandLine.CopilotSessionId(byPid[child].CommandLine)).OfType<string>().ToList();
+                if (candidates.Where(c => c.Pid == process.Id).All(c => childIds.Contains(c.Id, StringComparer.OrdinalIgnoreCase)))
+                {
+                    settled.Add(process.Id);
+                    partOf?.Add(process.Id);
+                }
+                continue;
+            }
             if (named is null) { continue; }
             if (wrappers.Contains(process.Id) && !candidates.Any(c => c.Pid == process.Id && !string.Equals(c.Id, named, StringComparison.OrdinalIgnoreCase)))
             {

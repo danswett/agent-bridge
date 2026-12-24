@@ -749,14 +749,16 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             var listed = observed.Processes.Where(p => !preparing.Contains(p.Id)).ToList();
             var runtimes = listed.Where(p => CommandLine.CopilotSessionId(p.CommandLine) is null && CommandLine.IsCopilotAcp(p.CommandLine)).ToList();
             var keeperNamed = runtimes.Count > 0 ? HeadlessSessions?.Invoke(runtimes) : null;
+            // #919: a /restart (a shared --log-dir) is accounted like a self-relaunch here; only convert to headless tells them apart.
+            var hops = observed.CopilotRelaunchOf.Concat(observed.CopilotRestartOf).GroupBy(r => r.Key).ToDictionary(g => g.Key, g => g.First().Value);
             var sessions = CopilotDiscovery.Find(_options.CopilotHome, listed, holds, observed.Unidentified,
-                observed.CopilotRelaunchOf, relaunchWrappers, keeperNamed);
+                hops, relaunchWrappers, keeperNamed);
             var accounted = sessions.Where(s => s.ProcessId is not null).Select(s => s.ProcessId!.Value).ToHashSet();
             // #7432: a CLI's self-relaunch wrapper is its session's once the child it waits on is accounted for (a chain of them, each in turn).
             for (var more = true; more;)
             {
                 more = false;
-                foreach (var (child, wrapper) in observed.CopilotRelaunchOf)
+                foreach (var (child, wrapper) in hops)
                 {
                     if (relaunchWrappers.Contains(wrapper) && accounted.Contains(child) && accounted.Add(wrapper)) { more = true; }
                 }

@@ -1145,8 +1145,10 @@ public class DiscoveryTests
     }
 
     // #919: an in-place /restart of a copilot started with no --session-id: the old copilot.exe stays, waiting on its one child, which
-    // keeps the --log-dir. Read as a relaunch like #7432. Another dir, two such children, an unknown start, an older child, or a wrapper
-    // with a --session-id (ids decide: different ones under one dir are two sessions) is no relaunch.
+    // keeps the --log-dir. Read as a restart: the edge joins the two for discovery and counting, but unlike an id relaunch (#7432) it
+    // never vouches for a lock holder, since a shared dir is not proof. Another dir, two such children, an unknown start, an older
+    // child, a wrapper with a --session-id (ids decide: different ones under one dir are two sessions), or a --log-dir seen only
+    // after `--` or inside a prompt is no restart.
     [Fact]
     public void A_copilot_restarted_in_place_into_a_child_with_its_log_dir_is_read_as_one()
     {
@@ -1171,12 +1173,19 @@ public class DiscoveryTests
             new("copilot", 601, t.AddMinutes(1), $"{Cli} --session-id {Y} --log-dir {Dir}", Parent: 600),
             new("copilot", 700, t, $"{Cli} --session-id {X} --log-dir {Dir}", Parent: 1), // an id above, none below
             new("copilot", 701, t.AddMinutes(1), $"{Cli} --log-dir {Dir}", Parent: 700),
+            new("copilot", 800, t, $"{Cli} --log-dir {Dir}", Parent: 1), // the dir only after `--`
+            new("copilot", 801, t.AddMinutes(1), $"{Cli} -- --log-dir={Dir}", Parent: 800),
+            new("copilot", 900, t, $"{Cli} --log-dir {Dir}", Parent: 1), // the dir only inside a prompt
+            new("copilot", 901, t.AddMinutes(1), $"{Cli} -p \"--log-dir={Dir}\"", Parent: 900),
+            new("copilot", 1000, t, $"{Cli} --log-dir {Dir}_3", Parent: 1), // the real dir comes first; the prompt's is ignored
+            new("copilot", 1001, t.AddMinutes(1), $"{Cli} --log-dir {Dir}_3 -i \"--log-dir={Dir}\"", Parent: 1000),
         };
 
         var (observation, _) = SystemProcessInspector.Classify(AgentKind.Copilot, "copilot", listing, listed: true, windows: true, _ => false);
 
         Assert.Equal(listing.Select(p => p.Id), observation.Processes.Select(p => p.Id));
-        Assert.Equal(new Dictionary<int, int> { [31164] = 2076 }, observation.CopilotRelaunchOf);
+        Assert.Equal(new Dictionary<int, int> { [31164] = 2076, [1001] = 1000 }, observation.CopilotRestartOf);
+        Assert.Empty(observation.CopilotRelaunchOf);
     }
 
     [Fact]
@@ -1208,8 +1217,9 @@ public class DiscoveryTests
 
         Assert.Equal([100, 200, 201, 300, 301, 400, 401, 500, 501, 510, 511, 600, 601], observation.Processes.Select(p => p.Id));
         // #919: a CLI with no --session-id waiting on one younger child under the same --log-dir is the /restart shape, so 500/501
-        // and 600/601 are each read as one relaunched session; both stay counted.
-        Assert.Equal(new Dictionary<int, int> { [501] = 500, [601] = 600 }, observation.CopilotRelaunchOf);
+        // and 600/601 are each read as one restarted session; both stay counted.
+        Assert.Equal(new Dictionary<int, int> { [501] = 500, [601] = 600 }, observation.CopilotRestartOf);
+        Assert.Empty(observation.CopilotRelaunchOf);
 
         var codex = new SystemProcessInspector.ListedProcess[]
         {

@@ -71,6 +71,9 @@ public sealed record AgentProcessObservation(IReadOnlyList<AgentProcess> Process
     // #7432: of Copilot's Processes, a CLI that relaunched itself (a /yolo toggle): child pid -> the wrapper above it that waits on it, both
     // naming one --session-id. Both stay listed; discovery decides whether the wrapper is that session's (CopilotDiscovery.Find).
     public IReadOnlyDictionary<int, int> CopilotRelaunchOf { get; init; } = new Dictionary<int, int>();
+    // #919: the same for a /restart of a copilot started without --session-id, tied only by one --log-dir. Discovery accounts the
+    // wrapper as that session's, but a log dir proves no identity, so convert to headless never trusts it (CopilotDiscovery.OtherHolder).
+    public IReadOnlyDictionary<int, int> CopilotRestartOf { get; init; } = new Dictionary<int, int>();
 }
 
 // The real machine, on Windows, macOS and Linux. Only reads: it opens a process for
@@ -384,6 +387,7 @@ public sealed partial class SystemProcessInspector : IProcessInspector
         // #7432: a Copilot CLI that relaunched itself (a /yolo toggle) waits on a child copilot it started with the same --session-id. Read
         // only: the one listed Copilot child naming that id, both start times known and the wrapper's no later. Both stay listed.
         var relaunches = new Dictionary<int, int>();
+        var restarts = new Dictionary<int, int>();
         if (agent == AgentKind.Copilot)
         {
             var parentOf = all.GroupBy(p => p.Id).ToDictionary(g => g.Key, g => g.First().Parent);
@@ -394,12 +398,15 @@ public sealed partial class SystemProcessInspector : IProcessInspector
                 var logDir = id is null ? CommandLine.CopilotLogDir(wrapper.CommandLine) : null;
                 if (id is null && logDir is null) { continue; }
                 // #919: an in-place /restart of a copilot started without --session-id keeps its --log-dir. A wrapper with an id is
-                // matched by the id alone, so differing ids under one log dir stay two sessions.
-                var children = found.Where(c => c.Id != wrapper.Id && parentOf.GetValueOrDefault(c.Id) == wrapper.Id
-                    && (id is not null
-                        ? string.Equals(CommandLine.CopilotSessionId(c.CommandLine), id, StringComparison.OrdinalIgnoreCase)
-                        : string.Equals(CommandLine.CopilotLogDir(c.CommandLine), logDir, StringComparison.OrdinalIgnoreCase))).ToList();
-                if (children is [var child] && child.StartedAt is { } childBorn && born <= childBorn) { relaunches[child.Id] = wrapper.Id; }
+                // matched by the id alone, so differing ids under one log dir stay two sessions. Only a wrapper with ONE listed
+                // Copilot child at all: counted before matching, so a second child under it names neither.
+                var children = found.Where(c => c.Id != wrapper.Id && parentOf.GetValueOrDefault(c.Id) == wrapper.Id).ToList();
+                if (children is not [var child] || child.StartedAt is not { } childBorn || born > childBorn) { continue; }
+                if (id is not null)
+                {
+                    if (string.Equals(CommandLine.CopilotSessionId(child.CommandLine), id, StringComparison.OrdinalIgnoreCase)) { relaunches[child.Id] = wrapper.Id; }
+                }
+                else if (string.Equals(CommandLine.CopilotLogDir(child.CommandLine), logDir, StringComparison.OrdinalIgnoreCase)) { restarts[child.Id] = wrapper.Id; }
             }
         }
         var launchers = new HashSet<int>();
@@ -438,7 +445,7 @@ public sealed partial class SystemProcessInspector : IProcessInspector
             if (found.Any(p => p.Id == child.Parent && p.Id != child.Id && !string.IsNullOrWhiteSpace(p.CommandLine) && p.StartedAt <= child.StartedAt))
             { helpers[child.Id] = child.Parent!.Value; }
         }
-        return (new(found, known) { Listed = listed, Unidentified = unidentified, Launchers = launchers, SearchHelpers = searches, ClaudeChildOf = helpers, CopilotLauncherOf = copilotLaunchers, CopilotLoaderOf = copilotLoaders, CopilotRelaunchOf = relaunches }, kept);
+        return (new(found, known) { Listed = listed, Unidentified = unidentified, Launchers = launchers, SearchHelpers = searches, ClaudeChildOf = helpers, CopilotLauncherOf = copilotLaunchers, CopilotLoaderOf = copilotLoaders, CopilotRelaunchOf = relaunches, CopilotRestartOf = restarts }, kept);
     }
 
     // A command line's arguments without its program, which differs between a launcher and
@@ -1082,6 +1089,8 @@ public static partial class CommandLine
         for (var i = 0; i < options.Count; i++)
         {
             string? value = null;
+            // A prompt's text is not an option: stop at `--` or a prompt option, as IsCopilotAcp does.
+            if (i > 0 && (options[i] == "--" || CopilotPromptOptions.Any(o => options[i] == o || options[i].StartsWith(o + "=", StringComparison.Ordinal)))) { break; }
             if (options[i] == "--log-dir" && i + 1 < options.Count) { value = options[++i]; }
             else if (options[i].StartsWith("--log-dir=", StringComparison.Ordinal)) { value = options[i]["--log-dir=".Length..]; }
             if (string.IsNullOrWhiteSpace(value)) { continue; }
