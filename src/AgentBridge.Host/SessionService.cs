@@ -697,11 +697,17 @@ public sealed class SessionService
         var request = data.Deserialize<AnswerRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.answer needs an id, a question and a request");
         var (watch, progress) = Watch(request.Progress);
         if (answers is null) { return new AnswerResult(AnswerOutcome.Refused, "this host does not take answers; answer at the machine"); }
+        // Before anything is resolved, so an arm that comes in meanwhile is the later input (Driver, v1-sessions.md); the same for a held approval.
+        var takeBack = BeginTakeBack(request.Id, request.Request);
         // A Claude permission prompt the host holds (#1003 C1) is settled by the broker, never typed: only a person's device through the relay may.
         if (ClaudeApprovals?.Answer(ClaudeApprovalQuestions.PrincipalOf(channel, person?.Invoke() == true), request,
             channel is SecureChannel held && EscapedApprovals is { } escapes ? escapes.For(held.PeerId, request) : null) is { } claude)
         {
-            if (claude.Outcome == AnswerOutcome.Delivered) { push?.Answered(channel.PeerId, request.Id, request.Question); }
+            if (claude.Outcome == AnswerOutcome.Delivered)
+            {
+                push?.Answered(channel.PeerId, request.Id, request.Question);
+                TakeBack(takeBack, answer: true);
+            }
             return claude;
         }
         Action<AnswerOutcome>? Prepare(Guid operation, Session session, Question question)
@@ -717,7 +723,6 @@ public sealed class SessionService
             return outcome => writer.Append(intent with { Outcome = outcome == AnswerOutcome.Delivered ? "delivered" : "refused",
                 Gate = gate with { Phase = "terminal", ReasonCode = outcome == AnswerOutcome.Delivered ? "none" : "refused" } });
         }
-        var takeBack = BeginTakeBack(request.Id, request.Request);
         // A confirmation is checked as coming from the device on the other end of a channel through
         // the relay, and from nowhere else: on this machine's pipe it is none, and refused as such.
         var confirmed = channel is SecureChannel secure && EscapedApprovals is { } escaped ? escaped.For(secure.PeerId, request) : null;

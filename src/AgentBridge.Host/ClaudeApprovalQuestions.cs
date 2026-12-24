@@ -72,6 +72,8 @@ public sealed class ClaudeApprovalQuestions
     internal AnswerResult? Answer(string principal, AnswerRequest request, IEscapedConfirmation? confirmed)
     {
         if (!request.Question.StartsWith(IdPrefix, StringComparison.Ordinal)) { return null; }
+        // As AnswerService checks before anything else: a request that is not a UUID settles nothing, and the prompt keeps waiting.
+        if (!Guid.TryParseExact(request.Request, "D", out _)) { return new(AnswerOutcome.Refused, "request must be a UUID"); }
         Held? prompt;
         lock (gate) { held.TryGetValue(request.Question, out prompt); }
         if (prompt is null || prompt.Verdict.IsCompleted || !string.Equals(prompt.Session, request.Id, StringComparison.OrdinalIgnoreCase))
