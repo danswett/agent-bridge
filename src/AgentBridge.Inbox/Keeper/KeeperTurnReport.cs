@@ -1,10 +1,15 @@
+using System.Globalization;
+using System.Text.Json.Nodes;
+
 namespace AgentBridge.Inbox.Keeper;
 
 // The turn a keeper's session is in, as the keeper reports it to its host: the turn's id, when its prompt was written, how many prompts are
-// held behind it and how many of those are urgent, and the runtime epoch the turn belongs to (what a host-admitted cancel is fenced on; null
-// from a keeper that does not say it), and the fault the keeper's adapter raised for it, if any (turn-silent: no runtime activity for too long;
-// sent only when set, so an older host still takes the report). None between turns.
-public sealed record KeeperTurn(string Turn, DateTimeOffset Since, int Held, int Urgent, Guid? Epoch = null, string? Fault = null);
+// held behind it and how many of those are urgent, the runtime epoch the turn belongs to (what a host-admitted cancel is fenced on; null
+// from a keeper that does not say it), the oldest op waiting behind it with when it was queued (#8600; null when none or unknown), and the
+// fault the keeper's adapter raised for it, if any (turn-silent: no runtime activity for too long; sent only when set, so an older host still
+// takes the report). None between turns.
+public sealed record KeeperTurn(string Turn, DateTimeOffset Since, int Held, int Urgent, Guid? Epoch = null, (Guid Op, DateTimeOffset Since)? Oldest = null,
+    string? Fault = null);
 
 // FABLE-TURNS-REVIEW step 1 (inbox-contract §6): the keeper tells its host when a turn opens, while it stays open (held and urgent counts), and
 // when it ends, so the host can show mail held behind a turn instead of a silent "queued". Sent on each change, again over each new connection
@@ -13,6 +18,26 @@ public static class KeeperTurnReport
 {
     public const string Op = "keeper.turn";
     public static readonly TimeSpan Every = TimeSpan.FromSeconds(15), Refresh = TimeSpan.FromMinutes(2), Stale = TimeSpan.FromMinutes(5);
+
+    // The op's data. oldest and fault are left out, never null, when there is none: a host from before #8660 refuses any field it does not know.
+    public static JsonObject Payload(Guid request, KeeperTurn? t)
+    {
+        var data = new JsonObject
+        {
+            ["request"] = request.ToString("D"), ["turn"] = t?.Turn, ["since"] = t?.Since.ToString("O", CultureInfo.InvariantCulture),
+            ["held"] = t?.Held ?? 0, ["urgent"] = t?.Urgent ?? 0, ["epoch"] = t?.Epoch?.ToString("D"),
+        };
+        if (t?.Fault is { } fault) { data["fault"] = fault; }
+        if (t?.Oldest is { } o) { data["oldest"] = new JsonObject { ["op"] = o.Op.ToString("D"), ["since"] = o.Since.ToString("O", CultureInfo.InvariantCulture) }; }
+        return data;
+    }
+
+    // #8600: the runtime's turn widened by the session's inbox backlog (mail behind a held admission the runtime does not hold yet), with the
+    // oldest op waiting; #8692: urgent is widened from the same backlog as held, so urgent never undercounts mail held there (and stays <= held).
+    // The backlog is read off the store only while the turn holds mail; null (unread): the runtime's own counts stand.
+    public static KeeperTurn? Merge(KeeperTurn? t, Func<(int Count, int Urgent, Guid? Oldest, DateTimeOffset? Since)?> backlog) =>
+        t is not { Held: > 0 } || backlog() is not { } b ? t
+            : t with { Held = Math.Max(t.Held, b.Count), Urgent = Math.Max(t.Urgent, b.Urgent), Oldest = b is { Oldest: { } o, Since: { } s } ? (o, s) : null };
 
     // Whether to report now, given what was last reported, over which connection and when (null: nothing reported yet, or the last send failed).
     public static bool Due(KeeperTurn? now, object? channel, (KeeperTurn? Turn, object? Channel, DateTimeOffset At)? last, DateTimeOffset at) =>
