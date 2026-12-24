@@ -63,7 +63,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     static string Short(string? id) => id is null ? "-" : id.Length > 8 ? id[..8] : id;
     static string Digest(FleetStopInput i) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
         System.Text.Encoding.UTF8.GetBytes($"fleet.end/1|{i.Request}|{i.Grant}|{i.Session}|{i.Target}")));
-    readonly GrantStore store = new(folder, key, new(folder), new([], [], [], [], [], [], [], []));
+    readonly GrantStore store = new(folder, key, new(folder) { LockTiming = stopAudit?.LockTiming }, new([], [], [], [], [], [], [], []));
     readonly AgentAuditLog audit = stopAudit ?? new(folder);
     readonly LocalApi.RefusalAudits refusals = new(TimeProvider.System);
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -185,7 +185,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
                 if (byRecord && settings.Agents.Restrictions && caller.Credential is { } c && (c.Depth != 0 || c.LaunchId == AgentCredentials.AdoptedLaunch)) { return Policy("restrictions-caller"); }
                 return settings.ReadOnly || sessions.ReadOnly?.Invoke() is not null || !settings.Agents.Enabled || !settings.Launch.Enabled ? "kill-switch" : null;
             }
-            var (rows, complete) = GateAuditProjection.Load(folder);
+            var (rows, complete) = GateAuditProjection.Load(folder, lockTiming: audit.LockTiming);
             if (!complete) { return Refused("audit-unavailable"); }
             // The request id is bound by its durable intent row, so a restart (an empty in-memory memory) never
             // dispatches it again, and a retry after the stop ended returns what was recorded instead of
