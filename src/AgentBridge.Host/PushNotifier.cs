@@ -16,6 +16,8 @@ public interface IPushSender
     string AccountId { get; }
     bool Connected { get; }
     Task<PushResult> PushAsync(string endpoint, byte[] body, int ttl, string urgency, string? topic);
+    Task<ApnsPushResult> ApnsPushAsync(string target, string token, string keyId, string record, string? collapseId, int priority, int ttl) =>
+        Task.FromResult(new ApnsPushResult("unsupported", null));
 }
 
 public sealed class RelayPushSender(RelayClient relay) : IPushSender
