@@ -6,14 +6,14 @@ namespace AgentBridge.Quality.Tests;
 // (data: URIs) are skipped, since base64 can spell anything.
 public class CanvasMachineNameGuardTests
 {
-    static readonly Regex MachineName = new(@"VM[1-9]|DSWETT-|dswett-arm|ARM8", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    static readonly Regex MachineName = new(@"VM[1-9]|DSWET[T]-|AR[M]8", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     static readonly Regex DataUri = new(@"data:[^""')\s]+", RegexOptions.CultureInvariant);
 
     [Fact]
     public void Canvas_mocks_name_no_real_machine()
     {
-        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var root = Root();
         var hits = Directory.EnumerateFiles(Path.Combine(root, "design", "canvas"), "*", SearchOption.AllDirectories)
             .Where(f => f.EndsWith(".html", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
             .Select(f => Path.GetRelativePath(root, f).Replace('\\', '/'))
@@ -24,5 +24,24 @@ public class CanvasMachineNameGuardTests
             .ToList();
 
         Assert.True(hits.Count == 0, "machine names in design canvas mocks (#2925):\n" + string.Join("\n", hits));
+    }
+
+    // quality-tool has no canvas triggers, so only a focused suite runs this guard on a canvas-only change.
+    [Theory]
+    [InlineData("design/canvas/sessions.html")]
+    [InlineData("design/canvas/state.json")]
+    public void A_canvas_change_selects_this_guard(string file)
+    {
+        var root = Root();
+        var selector = new Selector(Catalog.Load(Path.Combine(root, "quality", "catalog.yml")), ProjectGraph.Load(root));
+
+        Assert.Contains(selector.Select([file], ring: 1).Suites, s => s.Suite.Command?.Contains("FullyQualifiedName~CanvasMachineNameGuardTests", StringComparison.Ordinal) == true);
+    }
+
+    static string Root()
+    {
+        var root = AppContext.BaseDirectory;
+        while (!File.Exists(Path.Combine(root, "AgentBridge.slnx"))) { root = Path.GetDirectoryName(root) ?? throw new InvalidOperationException("No AgentBridge.slnx above the test's output."); }
+        return root;
     }
 }
