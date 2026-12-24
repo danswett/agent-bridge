@@ -105,7 +105,7 @@ public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool Plann
 
     // A person's Update (TurnWait, #8864): headless keepers between turns are held at once and those in a turn get
     // this long to finish it (never cut), retried on the host's clock; past it the stop is refused DeliveryBusy and
-    // every held keeper is given back. The host takes no longer than this whatever the app asks; the app's call
+    // the held keepers stay held for the app's retry (given back if none comes within CarryHolds). The host takes no longer than this whatever the app asks; the app's call
     // waits ReplacementCall beyond it.
     public static readonly TimeSpan PersonTurnWait = TimeSpan.FromMinutes(10);
     // An unattended auto-update gets a shorter wait (#2866): without one it needed every headless session
@@ -116,7 +116,7 @@ public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool Plann
 
     // The refusal past it: DeliveryBusy (the app retries on that prefix), with how many sessions were still in a turn.
     public static string TurnsBusy(int busy, TimeSpan wait) =>
-        $"{DeliveryBusy} ({busy} headless session{(busy == 1 ? "" : "s")} still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted, and every session held was resumed)";
+        $"{DeliveryBusy} ({busy} headless session{(busy == 1 ? "" : "s")} still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted, and those held stay held for the retry)";
     // The refusal at the stop itself (#9039): DeliveryBusy too, naming the turn that refused it.
     public static string TurnBusyNow(string why, bool resumed = false) =>
         $"{DeliveryBusy} ({why}; none was interrupted{(resumed ? ", and every session held was resumed" : "")})";
@@ -178,7 +178,9 @@ public enum RelayState { Off, SignedOut, Connecting, Connected, Refused }
 [UnknownAs(Idle)]
 public enum SignInState { Idle, Pending, Failed }
 
-public sealed record HostAccount(string Login, string AccountId);
+// ExpiresAt: when the relay's sign-in ends (its token's own expiry, RelayToken), so the app can say to sign in again before a
+// reconnect is refused; null when the token does not say.
+public sealed record HostAccount(string Login, string AccountId, DateTimeOffset? ExpiresAt = null);
 
 // Off: this host never goes to the relay (--local-only). SignedOut: nobody has signed in on
 // this profile. Refused: the relay turned the account down; sign in again.
@@ -283,6 +285,8 @@ public sealed record HostStatus
     public string? SenderCustody { get; init; }
     // An inbox store the host cannot open or read for input ownership (#7788); absent when every store reads, and on older hosts.
     public string? InboxStore { get; init; }
+    // What is wrong with config.json's agents section, naming each key (#6840); absent when it reads clean, and on older hosts.
+    public string? AgentsConfig { get; init; }
     // The Dev Box keep-awake, absent when this machine is not a Dev Box.
     public DevBoxStatus? DevBox { get; init; }
     // Read-only setup evidence; absent on older hosts and until the first scan completes.

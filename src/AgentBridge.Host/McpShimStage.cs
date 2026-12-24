@@ -86,6 +86,7 @@ internal static class McpShimStage
             try
             {
                 PrivateFolder.CopyNew(source, temp);
+                MakeMine(temp);
                 if (Hash(temp) != hash) { throw new InvalidDataException("the MCP shim changed while it was copied"); }
                 File.Move(temp, copy, overwrite: true);
             }
@@ -165,19 +166,56 @@ internal static class McpShimStage
         }
     }
 
+    // An elevated host's new files are owned by Administrators (its token's default owner), so OnlyMine would never trust the
+    // copy and a CLI holding it would leave the host registering itself (#9563). The folder's rule lets this user take it.
+    static void MakeMine(string path)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var me = WindowsIdentity.GetCurrent().User!;
+        if (Owner(path) is not { } owner || !me.Equals(owner)) { (Owners.Value ?? RealOwners).Set(path, me); }
+    }
+
     // Owned by this user, with every access rule (inherited from the private folder, or explicit) this user's.
     static bool OnlyMine(string path)
     {
         if (!OperatingSystem.IsWindows()) { return true; }
         var me = WindowsIdentity.GetCurrent().User!;
-        var security = new FileInfo(path).GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
-        if (!me.Equals(security.GetOwner(typeof(SecurityIdentifier)))) { return false; }
+        if (Owner(path) is not { } owner || !me.Equals(owner)) { return false; }
+        var security = new FileInfo(path).GetAccessControl(AccessControlSections.Access);
         foreach (FileSystemAccessRule rule in security.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier)))
         {
             if (!me.Equals(rule.IdentityReference)) { return false; }
         }
         return true;
     }
+
+    static SecurityIdentifier? Owner(string path) => (Owners.Value ?? RealOwners).Get(path);
+
+    // Test seam: a test host cannot elevate, so a test stands in the owners an elevated token gives its new files.
+    internal interface IOwners
+    {
+        SecurityIdentifier? Get(string path);
+        void Set(string path, SecurityIdentifier owner);
+    }
+
+    internal static readonly AsyncLocal<IOwners?> Owners = new();
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    sealed class FileOwners : IOwners
+    {
+        public SecurityIdentifier? Get(string path) =>
+            new FileInfo(path).GetAccessControl(AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier)) as SecurityIdentifier;
+
+        public void Set(string path, SecurityIdentifier owner)
+        {
+            var file = new FileInfo(path);
+            var security = file.GetAccessControl(AccessControlSections.Owner);
+            security.SetOwner(owner);
+            file.SetAccessControl(security);
+        }
+    }
+
+    static readonly IOwners RealOwners = OperatingSystem.IsWindows() ? new FileOwners() : null!;
 
     static string Hash(string path)
     {
