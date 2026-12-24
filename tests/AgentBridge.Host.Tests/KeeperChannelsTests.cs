@@ -18,12 +18,15 @@ public sealed class KeeperChannelsTests
         // Continuations run inline on close, so the forgetting is done when SetResult returns (no sleeps).
         public readonly TaskCompletionSource Closing = new();
         public Exception? Fails;
+        // Set: a keeper that stops reading, whose send never completes until cancelled.
+        public bool Stalls;
         public string PeerId => "keeper";
         public string PeerName => "keeper";
         public string PeerKind => "keeper";
         public bool IsOpen => !Closing.Task.IsCompleted;
         public Task Closed => Closing.Task;
-        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Fails is { } e ? Task.FromException<long>(e) : Send(name);
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Fails is { } e ? Task.FromException<long>(e) : Stalls ? Stall(name, ct) : Send(name);
+        async Task<long> Stall(string name, CancellationToken ct) { Sent.Add(name); await Task.Delay(Timeout.Infinite, ct); return 0; }
         Task<long> Send(string name) { Sent.Add(name); return Task.FromResult(0L); }
     }
 
@@ -254,7 +257,7 @@ public sealed class KeeperChannelsTests
     static JsonElement Answer(Guid request, bool ending, string? turn = null) => JsonSerializer.SerializeToElement(KeeperEndIfBetween.Payload(request, ending, turn));
 
     // #9148: end-if-between is asked only of a keeper whose last report on this connection said it can be, and is answered only by that
-    // keeper while asked. No answer in time, or a connection that closes first, is turn-open; the host never infers ending.
+    // keeper while asked. No answer in time, or a connection that closes first, is unanswered; the host infers neither ending nor turn-open.
     [Fact]
     public async Task End_if_between_is_asked_only_of_a_keeper_that_said_it_can_and_no_answer_is_a_turn_open()
     {
@@ -275,14 +278,14 @@ public sealed class KeeperChannelsTests
         Assert.Equal(new KeeperEndAnswer(false, "t2"), await asked);
         Assert.True(channels.Live(request));
 
-        Assert.Equal(new KeeperEndAnswer(false, null), await channels.EndIfBetweenAsync(request, default));
+        Assert.Equal(KeeperEndAnswer.Unanswered, await channels.EndIfBetweenAsync(request, default));
         Assert.Equal("unexpected", Reason(channels.EndResult(keeper, Answer(request, true))));
         asked = channels.EndIfBetweenAsync(request, default);
         Assert.Equal("taken", Result(channels.EndResult(keeper, Answer(request, true))));
         Assert.Equal(new KeeperEndAnswer(true, null), await asked);
         Assert.False(channels.Live(request));
 
-        // A report without it (a reconnect's first, or an older keeper) is not asked; a connection that closes while asked is turn-open.
+        // A report without it (a reconnect's first, or an older keeper) is not asked; a connection that closes while asked is unanswered.
         Assert.NotNull(channels.Report(keeper, Turn(request, null), DateTimeOffset.UtcNow));
         Assert.False(channels.EndsBetween(request));
         var fresh = new Chan();
@@ -291,7 +294,19 @@ public sealed class KeeperChannelsTests
         Assert.NotNull(channels.Report(fresh, Ends(request), DateTimeOffset.UtcNow));
         asked = channels.EndIfBetweenAsync(request, default);
         fresh.Closing.SetResult();
-        Assert.Equal(new KeeperEndAnswer(false, null), await asked);
+        Assert.Equal(KeeperEndAnswer.Unanswered, await asked);
         Assert.Null(await channels.EndIfBetweenAsync(request, default));
+    }
+
+    // #9796 review: the answer's bound starts before the send, so a keeper that stops reading holds the ask no longer than EndAnswer.
+    [Fact]
+    public async Task End_if_between_is_bounded_from_before_its_send()
+    {
+        var channels = new KeeperChannels(s => s == Session ? request : null) { EndAnswer = TimeSpan.FromMilliseconds(200) };
+        var keeper = new Chan { Stalls = true };
+        channels.Registered(request, keeper);
+        Assert.NotNull(channels.Report(keeper, Ends(request), DateTimeOffset.UtcNow));
+        Assert.Equal(KeeperEndAnswer.Unanswered, await channels.EndIfBetweenAsync(request, default).WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal([KeeperEndIfBetween.Event], keeper.Sent);
     }
 }

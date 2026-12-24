@@ -164,21 +164,23 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         lock (gate) { return channels.TryGetValue(request, out var channel) && channel.IsOpen && between.TryGetValue(request, out var said) && ReferenceEquals(channel, said); }
     }
 
-    // #9148: asks the keeper to end only if its session is between turns, and waits up to EndAnswer for its keeper.end-result. Null when no
-    // keeper was reached (as EndAsync's false); no answer in time, or the connection closing first, is turn-open: ending is never inferred.
+    // #9148: asks the keeper to end only if its session is between turns, and waits up to EndAnswer, from before the send, for its
+    // keeper.end-result. Null when no keeper was reached (as EndAsync's false). No answer in time (a keeper that stops reading holds the send
+    // no longer), or the connection closing first, is Unanswered: neither ending nor turn-open is inferred.
     public async Task<KeeperEndAnswer?> EndIfBetweenAsync(Guid request, CancellationToken ct)
     {
         if (!channels.TryGetValue(request, out var channel) || !channel.IsOpen) { return null; }
         var answer = new TaskCompletionSource<KeeperEndAnswer>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!asked.TryAdd(request, (channel, answer))) { return new(false, null); }
+        if (!asked.TryAdd(request, (channel, answer))) { return KeeperEndAnswer.Unanswered; }
         try
         {
-            try { await channel.SendEventAsync(KeeperEndIfBetween.Event, null, ct); }
-            catch (Exception e) when (e is IOException or ObjectDisposedException) { return null; }
             using var within = CancellationTokenSource.CreateLinkedTokenSource(ct);
             within.CancelAfter(EndAnswer);
+            try { await channel.SendEventAsync(KeeperEndIfBetween.Event, null, within.Token); }
+            catch (Exception e) when (e is IOException or ObjectDisposedException) { return null; }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return KeeperEndAnswer.Unanswered; }
             try { await Task.WhenAny(answer.Task, channel.Closed).WaitAsync(within.Token); } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
-            if (!answer.Task.IsCompletedSuccessfully) { return new(false, null); }
+            if (!answer.Task.IsCompletedSuccessfully) { return KeeperEndAnswer.Unanswered; }
             if (answer.Task.Result.Ending)
             {
                 lock (gate) { if (channels.TryGetValue(request, out var now) && ReferenceEquals(now, channel)) { ending[request] = channel; } }
@@ -231,5 +233,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     }
 }
 
-// #9148: a keeper's answer to keeper.end-if-between: ending, or not, with the open turn it named.
-public sealed record KeeperEndAnswer(bool Ending, string? Turn);
+// #9148: a keeper's answer to keeper.end-if-between: ending, or not, with the open turn it named. Unanswered: it may be either.
+public sealed record KeeperEndAnswer(bool Ending, string? Turn, bool Answered = true)
+{
+    public static KeeperEndAnswer Unanswered { get; } = new(false, null, false);
+}
