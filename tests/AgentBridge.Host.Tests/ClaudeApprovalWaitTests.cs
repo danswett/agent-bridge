@@ -115,6 +115,13 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
         Assert.Fail("the prompt was never registered");
     }
 
+    // The broker registers a prompt before ClaudeApprovalQuestions lists it (#9716 CCR): wait for the listing, not the registration.
+    async Task<AgentBridge.Protocol.Question> Published()
+    {
+        for (var i = 0; i < 400; i++) { if (questions.For(Session) is { } q) { return q; } await Task.Delay(25); }
+        throw new TimeoutException("the prompt was never listed");
+    }
+
     [Fact]
     public async Task Off_the_op_is_not_available_even_to_an_agent_that_passed_hello()
     {
@@ -312,7 +319,7 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
         var asking = ch.CallAsync(Op, new { @event = Event(command, tool: tool, input: input) });
         await Waiting(Id(command, tool, input: input));
 
-        var listed = questions.For(Session)!;
+        var listed = await Published();
         Assert.Equal(ShownText.Reveal(Listed(input ?? command, tool), rightToLeft: true), listed.Message);
         Assert.False(ShownText.HasMisleadingReference(listed.Message));
         Assert.True(ApprovalShape.DrawsAsWritten(ShownText.Reveal(listed.Message, rightToLeft: true)));
@@ -331,7 +338,7 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
         var asking = ch.CallAsync(Op, new { @event = Event(command) });
         await Waiting(Id(command));
 
-        Assert.False(ApprovalShape.DrawsAsWritten(ShownText.Reveal(questions.For(Session)!.Message, rightToLeft: true)));
+        Assert.False(ApprovalShape.DrawsAsWritten(ShownText.Reveal((await Published()).Message, rightToLeft: true)));
         Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, Id(command), Shown(command), "deny"));
         Assert.Equal("deny", Verdict(await asking));
     }
