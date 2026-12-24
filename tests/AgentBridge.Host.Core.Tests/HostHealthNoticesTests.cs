@@ -32,6 +32,24 @@ public class HostHealthNoticesTests
             notices.Select(n => n.Text));
     }
 
+    // #9712 review: each notice names its condition, which stays true only while the last pass still saw it.
+    [Fact]
+    public void A_notice_is_still_true_only_while_its_condition_holds()
+    {
+        var cpu = 90.0;
+        var now = T;
+        var health = new HostHealthNotices(() => Load(now, cpu), _ => null, new ReceiveHealthCounters());
+        health.Evaluate(now);
+        now = T.AddMinutes(6);
+        var notice = Assert.Single(health.Evaluate(now));
+        Assert.Equal(HostHealthNotices.Cpu, notice.Condition);
+        Assert.True(health.StillTrue(notice));
+        cpu = 10;
+        Assert.Empty(health.Evaluate(now = T.AddMinutes(7)));
+        Assert.False(health.StillTrue(notice));
+        Assert.False(health.StillTrue(notice with { Condition = null }));
+    }
+
     [Fact]
     public void A_healthy_host_raises_nothing()
     {

@@ -367,6 +367,9 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     // Whether the watch now explains a vanish (WatchOwners.Ended): a queued R3 it explains is never sent (#6584).
     public Func<string, bool>? MissingExplained { get; set; }
 
+    // Whether a queued R5 host notice's condition still holds (HostHealthNotices.StillTrue); a cleared one is never sent (#6579).
+    public Func<WatchNotice, bool>? HostStillTrue { get; set; }
+
     // FABLE-TURNS-REVIEW step 2 (HeldMailNotice): urgent mail held behind a headless turn past ten minutes, in the watch digest's class and
     // kind but its own slot, so neither replaces the other.
     public const string HeldKey = "~held";
@@ -420,8 +423,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     {
         if (outgoing.Watch is not { } notices) { return true; } // The separate "watch stopped" notice has no session episode.
         // Each notice is kept only while what it says is still true: the same prompt, the same idle episode (R2), still gone (R3), still finished (R4).
-        // R5 host notices (#6579) are about the machine, not discovery, so they are kept as they are; the next pass's digest replaces them.
-        var current = notices.Where(n => n.Rule == WatchRule.Host || source.Held is null && (n.Rule, source.Get(n.Session)) switch
+        // R5 host notices (#6579) are about the machine, not discovery: each is kept while its host condition still holds.
+        var current = notices.Where(n => n.Rule == WatchRule.Host ? HostStillTrue?.Invoke(n) != false : source.Held is null && (n.Rule, source.Get(n.Session)) switch
         {
             (WatchRule.Missing, var s) => s is null && MissingExplained?.Invoke(n.Session) != true,
             (WatchRule.Idle, var s) => s is { Status: SessionStatus.Idle } && s.StatusSince == n.Since,

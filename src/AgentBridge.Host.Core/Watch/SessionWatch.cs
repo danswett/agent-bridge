@@ -12,6 +12,8 @@ public sealed record WatchNotice(WatchRule Rule, string Session, string? Owner, 
     public string? Question { get; init; }
     public DateTimeOffset Since { get; init; }
     public string? Text { get; init; }
+    // Host (R5) only: which host condition the notice is about, so a queued one is dropped once that condition has cleared.
+    public string? Condition { get; init; }
 }
 
 public sealed record WatchSettings

@@ -651,7 +651,9 @@ async Task<int> ServeAsync(HostHandover handover)
     IEnumerable<string> InboxHolders(int pid) => source.Snapshot().Where(s => s.ProcessId == pid || source.ProcessOf(s.Id)?.Id == pid).Select(s => s.Id);
     IConsoleInjector Fenced(IConsoleInjector inner) => new InboxOwnedConsoleFence(inner, InboxHolders, inputOwnership, Log);
     // Five-second samples for sessions or feeds; otherwise only the minute host-log cadence.
-    await using var load = HostLoadSampling.Create(settings, source, new AgentBridge.Host.Core.Load.SystemProcessTable(), relay: !localOnly);
+    // The R5 host health watch runs whenever the session watch does (push on), and reads the samples (#6579).
+    var hostWatch = settings.SessionWatch && settings.Push;
+    await using var load = HostLoadSampling.Create(settings, source, new AgentBridge.Host.Core.Load.SystemProcessTable(), relay: !localOnly, watch: hostWatch);
     var lastLoadLog = DateTimeOffset.MinValue;
     load.Sampled += report =>
     {
@@ -756,6 +758,7 @@ async Task<int> ServeAsync(HostHandover handover)
     AgentBridge.Host.Core.Updates.UpdateChecks? updateChecks = null;
     var receiveHealth = new ReceiveHealthCounters();
     var hostHealth = new HostHealthNotices(() => load.Current, at => updateChecks?.Read(at), receiveHealth);
+    if (push is not null) { push.HostStillTrue = hostHealth.StillTrue; }
     _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
         () => source.Held is not null, new WatchSettings { Rules = watchOwners is null ? new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished }
             : new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished, WatchRule.Idle, WatchRule.Missing } },
@@ -953,7 +956,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var haAuth = new AgentBridge.HomeAssistant.HaAuthGuard(AgentBridge.HomeAssistant.HaAuthGuard.FileFor(identity.Folder), log: Log);
     await using var homeAssistant = HaRunning.Start(settings, identity.Folder, source, usageMonitor, haActive, IsDevBuild(), HostVersion(), Log, answers,
         HaReplies.For(replies, attachments), stops, launcher, hostUpdates, drivers, haAuth, () => load.Current, launchAudit: agentAudit);
-    load.SetConsumerDemand((!localOnly && settings.LoadEnabled) || homeAssistant is not null);
+    load.SetConsumerDemand(HostLoadSampling.Demand(settings, !localOnly, homeAssistant is not null, hostWatch));
     // What takes answering, replying, ending and launching away while it runs (design G5).
     // Asked afresh by what acts on it (updates, the readiness checks, the app's status).
     string? ServeReadOnly() => ReadOnlyReason() ?? g5.Active();

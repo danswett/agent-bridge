@@ -1380,6 +1380,22 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Empty(Received());
     }
 
+    // #9712 review: a host warning queued while offline is not sent on reconnect once its condition has cleared.
+    [Fact]
+    public async Task A_queued_host_notice_whose_condition_cleared_is_not_sent()
+    {
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) });
+        Subscribe(Phone);
+        sender.Connected = false;
+        notifier.NotifyWatch("This host needs you", "Host CPU high.",
+            [new WatchNotice(WatchRule.Host, "", null, TimeSpan.FromMinutes(5), false) { Text = "Host CPU high.", Condition = "cpu" }]);
+        notifier.HostStillTrue = _ => false;
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
     [Fact]
     public async Task A_queued_watch_digest_is_rebuilt_with_only_the_prompts_still_waiting()
     {

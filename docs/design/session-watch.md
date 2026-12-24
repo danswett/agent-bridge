@@ -112,7 +112,7 @@ no agent's grant.
 - Online but not receiving (#4248): no host-level signal exists today (only session-level `DeafSessionWatch`). **Default taken:** notify when
   the host's own delivery counters (`PushNotifier.NoteDeliveryFailure`, `ReplyService.Measured`) show 3 unconfirmed replies in 10 min (S5).
 - Wiring (#6579): HostHealthNotices runs both decisions in the watch pass and returns person-only WatchRule.Host notices; the digest puts
-  their text after the session part, and a queued digest keeps them until the next pass replaces it. The pending release comes from
+  their text after the session part, and a queued digest keeps each only while its condition (cpu, update, receive) still held at the last pass, so a host that recovered while the relay was down sends no stale warning on reconnect. While the watch runs it is a sampling consumer, so samples stay at the 5 s cadence it needs (it treats one older than 30 s as unknown). The pending release comes from
   UpdateChecks: the pass starts `IHostUpdates.CheckAsync` every 30 min without waiting on it, one in flight, with no Home Assistant
   dependency; a failed check means unknown (never a notice), and stopping the host cancels it. The reply counts come from
   ReplyService.Measured only.
