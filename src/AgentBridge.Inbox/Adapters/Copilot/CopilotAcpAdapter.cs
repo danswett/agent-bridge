@@ -389,12 +389,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     bool permissionAdvertised;
     // #9783 P1: under gate, just before the session is named. A later set's answer or a config_option_update after the last answer can put
-    // allow_all back on, so an Ask launch whose runtime advertised allow_all is named only if the latest reads off: on, unreadable or since
-    // withdrawn fails it. A runtime that never advertised it keeps the spawn flag (PermitAsync), which this leaves alone.
+    // allow_all back on, or advertise it on where it was absent, so an Ask launch is named only if the latest advertised allow_all reads off:
+    // on or unreadable fails it, and so does one since withdrawn after it was advertised. Absent throughout keeps the spawn flag (PermitAsync).
     void Permitted()
     {
-        if (AllowAll != false || !permissionAdvertised) { return; }
-        if (Permission(false).Current != false) { throw new InvalidOperationException("acp:permissions-reverted: allow_all is not off when the session is named"); }
+        if (AllowAll != false) { return; }
+        var (found, current, _) = Permission(false);
+        if (found ? current != false : permissionAdvertised) { throw new InvalidOperationException("acp:permissions-reverted: allow_all is not off when the session is named"); }
     }
     // Whether allow_all is advertised, what it is now (null: unreadable), and the advertised value that reads as the launch's choice.
     (bool Found, bool? Current, string? Value) Permission(bool allow)
