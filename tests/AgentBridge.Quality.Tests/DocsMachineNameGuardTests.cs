@@ -8,12 +8,12 @@ public class DocsMachineNameGuardTests
 {
     static readonly string[] Excluded = ["docs/protocol/vectors/", "docs/protocol/examples/"];
 
-    static readonly Regex MachineName = new(@"VM[1-9]|DSWETT-|dswett-arm|ARM8", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    static readonly Regex MachineName = new(@"VM[1-9]|DSWET[T]-|AR[M]8", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     [Fact]
     public void Docs_name_no_real_machine()
     {
-        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var root = Root();
         var files = Directory.EnumerateFiles(Path.Combine(root, "docs"), "*", SearchOption.AllDirectories)
             .Where(f => f.EndsWith(".md", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".html", StringComparison.OrdinalIgnoreCase))
             .Select(f => Path.GetRelativePath(root, f).Replace('\\', '/'))
@@ -27,5 +27,25 @@ public class DocsMachineNameGuardTests
             .ToList();
 
         Assert.True(hits.Count == 0, "machine names in docs (#2925):\n" + string.Join("\n", hits));
+    }
+
+    // Docs Markdown and HTML are no_test_paths, so only a focused suite runs this guard on a docs-only change.
+    [Theory]
+    [InlineData("docs/design/ui.md")]
+    [InlineData("docs/design/mock.html")]
+    [InlineData("docs/guide.md")]
+    public void A_docs_change_selects_this_guard(string file)
+    {
+        var root = Root();
+        var selector = new Selector(Catalog.Load(Path.Combine(root, "quality", "catalog.yml")), ProjectGraph.Load(root));
+
+        Assert.Contains(selector.Select([file], ring: 1).Suites, s => s.Suite.Command?.Contains("FullyQualifiedName~DocsMachineNameGuardTests", StringComparison.Ordinal) == true);
+    }
+
+    static string Root()
+    {
+        var root = AppContext.BaseDirectory;
+        while (!File.Exists(Path.Combine(root, "AgentBridge.slnx"))) { root = Path.GetDirectoryName(root) ?? throw new InvalidOperationException("No AgentBridge.slnx above the test's output."); }
+        return root;
     }
 }
