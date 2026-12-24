@@ -95,13 +95,15 @@ public sealed class DeliveryAdmissionTests
         // Launches only carry an agent credential when the host hands its store to the launcher and the launcher on to LaunchService (#720).
         Assert.Matches(@"restore, agentCredentials, diagnosticsJournal, machine\.Name, agentAudit, id => hooksNotSetUp\(id\)(, Fenced)?(, inputOwnership)?, headless\)", program);
         Assert.Contains("MachineName = machineName,", program);
-        Assert.Contains("Log, attachments, credentials: credentials, account: new CopilotLaunchAccount(launchHttp, log: Log))", program);
+        Assert.Contains("Log, attachments, credentials: credentials, account: new CopilotLaunchAccount(launchHttp, log: Log,", program);
+        Assert.Contains("signedIn: () => CopilotUsageCollector.LastLoggedIn(options.CopilotHome),", program);
+        Assert.Contains("stored: login => CopilotCredentials.StoredToken(OperatingSystem.IsWindows() ? new WindowsCredentialStore() : null, CopilotCredentials.GitHub, login)));", program);
         // The lease every planned departure takes is composed with remote management (#801), over the same gate.
         Assert.Contains("ManageComposition.For(settings, identity.Key, identity.Folder, deliveryGate,", program);
         Assert.Contains("new LifecycleCoordinator(delivery,", File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "ManageComposition.cs")));
         foreach (var name in new[] { "AnswerService", "ReplyService", "StopService" }) { Assert.Contains($"new {name}(gate,", program); }
         Assert.Contains("new LaunchService(deliveryGate,", program);
-        // #7314 (L4) adds the keeper end beside the input ownership.
-        Assert.Matches(@"new StopOptions \{ CopilotHome = options\.CopilotHome,(\s*//[^\n]*)?\s*InputOwnership = owners, InboxEnd = headless\.Channels\.EndAsync \}", program);
+        // #7314 (L4) adds the keeper end beside the input ownership; #7756 the folder an end keeps an untyped draft in.
+        Assert.Matches(@"new StopOptions \{ CopilotHome = options\.CopilotHome,(\s*//[^\n]*)?\s*InputOwnership = owners, InboxEnd = headless\.Channels\.EndAsync,(\s*//[^\n]*)?\s*DraftsFolder = Path\.Combine\(Path\.GetDirectoryName\(staging\)!, ""ended-drafts""\) \}", program);
     }
 }

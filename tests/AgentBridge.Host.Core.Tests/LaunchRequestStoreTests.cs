@@ -158,6 +158,24 @@ public sealed class LaunchRequestStoreTests : IDisposable
         Assert.Equal("restarted", record.Code);
     }
 
+    // #9431: only a record a restart failed can be settled launched from its audited start, once, and it stays so across a reopen.
+    [Fact]
+    public void Only_a_restarted_record_is_recovered_as_launched()
+    {
+        var store = Open();
+        foreach (var id in new[] { "restarted", "failed", "queued" }) { store.Enqueue(id, id); }
+        store.Begin("restarted");
+        store.Fail("failed", "failed");
+        var reopened = Open();
+
+        Assert.False(reopened.Recovered("failed", "session-a"));
+        Assert.False(reopened.Recovered("queued", "session-a"));
+        Assert.True(reopened.Recovered("restarted", "session-a"));
+        Assert.False(reopened.Recovered("restarted", "session-b"));
+        var settled = Open().Get("restarted")!;
+        Assert.Equal((LaunchRequestState.Launched, "session-a", null), (settled.State, settled.Session, settled.Code));
+    }
+
     [Theory]
     [InlineData(LaunchRequestState.Launched)]
     [InlineData(LaunchRequestState.Refused)]

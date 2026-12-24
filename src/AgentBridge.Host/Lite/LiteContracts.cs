@@ -13,13 +13,19 @@ public sealed record LiteOutcome(LiteKind Kind, string? Code, string Request, st
     public Guid? ReplyTo { get; init; }
     // e-s: whole seconds until the target's update deadline, only on a send held pending host-updating (inbox-contract §7.2).
     public int? RetryAfter { get; init; }
+    // #8536: LiteDoorbell's code when the receiver says the target gets no doorbell; null otherwise or from an older receiver.
+    public string? Doorbell { get; init; }
+    // The files the sending host read and hashed for this send, for its audit row only; never on the wire.
+    [System.Text.Json.Serialization.JsonIgnore] public IReadOnlyList<LiteFile>? Files { get; init; }
 }
 public sealed record LiteSendInput(string Machine, string Session, string Text, long? SentAt = null, string Priority = "normal", string? Reason = null, string? Request = null, string? Topic = null, Guid? ReplyTo = null) // Text max 4096 chars
 {
     // send --role (#6866, R2b): the seat this send was resolved through, so the relay route can have the put admitted by that seat.
     public RoleSeatPut? Seat { get; init; }
-    // Agent attachments (S1, LiteAttachments): full paths of files to send with the text, to a session on this machine only.
+    // Agent attachments (S1, LiteAttachments): full paths of files to send with the text, to a headless session here or on another machine present now.
     public IReadOnlyList<string> Files { get; init; } = [];
+    // agent.send --expects-reply: a receiver refusal then reads unconfirmed to the caller, so its record is kept for a receipt lookup.
+    public bool ExpectsReply { get; init; }
 }
 // Holder: the seat holder's full session id, which the relay admits against; the put still routes to its node.
 public sealed record RoleSeatPut(string RoleId, int Epoch, string Holder);
@@ -33,6 +39,16 @@ public sealed record LiteDelivery(bool Typed, string? Code)
     public DateTimeOffset? At { get; init; }
     // Set only by the lane's queued, which follows its protected payload and journal flush; Claude's own queue is memory only.
     public bool Durable { get; init; }
+    // The lane's Offer took this attempt's body against its journal record (HMAC), so the durable record answers for this body (#7458).
+    // Never an inbox, legacy typed or refused path: their pending or queued says nothing about the body the lane holds.
+    public bool LaneBody { get; init; }
+    // #8536: LiteDoorbell's code for the canonical session the typed or lane path used (a node id resolved, a replay's bound target), read
+    // when the deliverer routed it (#8562 review): before the keys for a typed send, as the lane took the offer. Inbox mail has none.
+    // Why it went where it went, not what it came to, so it stays out of equality.
+    public string? Doorbell { get; init; }
+    public bool Equals(LiteDelivery? other) => other is not null && Typed == other.Typed && Code == other.Code && Outcome == other.Outcome
+        && MayHaveTyped == other.MayHaveTyped && At == other.At && Durable == other.Durable && LaneBody == other.LaneBody;
+    public override int GetHashCode() => HashCode.Combine(Typed, Code, Outcome, MayHaveTyped, At, Durable, LaneBody);
 }
 internal interface ILiteReplayQuery
 {
@@ -43,6 +59,12 @@ internal interface ILiteReplayQuery
 }
 // What a receiver adds to a delivery acknowledgement when its host stopped lane delivery: "lane delivery stopped: <reason> since <t>".
 internal interface ILiteAttention { string? Attention { get; } }
+// The doorbell-off codes a receipt may carry; a sender passes on only these, never free text from a peer.
+public static class LiteDoorbell
+{
+    public const string Unproven = AgentBridge.Protocol.RosterDoorbell.ReaderUnproven;
+    public static bool IsCode(string? code) => code == Unproven;
+}
 public interface ILiteDeliver // L5 implements; L4 default stub returns (false, "notReplyTarget")
 {
     Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct);
@@ -54,4 +76,7 @@ public interface ILiteSender { Task<LiteOutcome> SendAsync(AgentCredential calle
 // A receipt lookup's answer (docs/protocol/agent-lite.md "Receipt lookup", #3875): the receiver's recorded outcome of the first attempt, or `unknown`
 // (no record, or the lookup itself failed: Code then starts "lookup:"). Only an answered receipt can say `refused`.
 public sealed record LiteReceiptReply(string Outcome, string? Code, string Request);
+// The receiver's durable record of a request it holds (the lane's journal or the mailbox row: Eng, Dec 14): what it became, for the
+// principal that sent it to that target, for as long as that record is kept. Null: not held there (unknown).
+public interface ILiteReceiptRecord { LiteDelivery? Recorded(VerifiedEnvelope envelope); }
 public interface ILiteReceipts { Task<LiteReceiptReply?> ReceiptAsync(AgentCredential caller, string request, CancellationToken ct); }  // L3 implements; L7 calls

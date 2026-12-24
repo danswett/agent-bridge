@@ -9,7 +9,7 @@ using Xunit;
 public sealed partial class MailboxActivationTests
 {
     [Fact]
-    public async Task An_unproven_readers_agent_mail_is_typed_two_minutes_after_its_probe_and_owner_words_are_typed_at_once()
+    public async Task An_unproven_readers_agent_mail_is_held_never_typed_and_owner_words_are_typed_at_once()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var (lane, pump) = Open(reader: false); using var owned = lane; await using var pumping = pump;
@@ -23,11 +23,10 @@ public sealed partial class MailboxActivationTests
         lane.Offer(owner.Request, S, owner.Sender, owner.Body, () => true, durable: owner); await pump.WhenIdleAsync();
         DeliveryOfferState? State(DeliveryQueueItem item) => lane.Status(item.Request, S, item.Sender)?.State;
         Assert.Equal((DeliveryOfferState.Delivered, true), (State(owner), State(agent) != DeliveryOfferState.Delivered)); // owner words go at once
-        time.Advance(TimeSpan.FromSeconds(119)); source.Change(); await pump.WhenIdleAsync();
+        // Owner HOLD (Dec 13 12:50 PT): never typed as a fallback, however long the reader stays unproven; only the probe repeats.
+        time.Advance(TimeSpan.FromMinutes(30)); source.Change(); await pump.WhenIdleAsync();
         Assert.NotEqual(DeliveryOfferState.Delivered, State(agent)); Assert.Single(typed.Sent);
-        time.Advance(TimeSpan.FromSeconds(1)); source.Change(); await pump.WhenIdleAsync();
-        Assert.Equal((DeliveryOfferState.Delivered, DeliveryOfferState.Delivered), (State(owner), State(agent)));
-        Assert.Equal(2, typed.Sent.Count); Assert.Equal(2, console.Sent.Count); // typed as before; the probe was the only keys of its own
+        Assert.All(console.Sent, s => Assert.True(s.Text is "" || s.Text == Doorbell.Probe(S)));
         Assert.Empty(journal!.Mailbox(S));
     }
 

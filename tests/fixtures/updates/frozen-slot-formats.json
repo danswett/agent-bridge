@@ -1,0 +1,73 @@
+{
+  "_comment": [
+    "#8413 B7 (H18): the slot files exactly as today's released code writes them (main at cd864c15a).",
+    "Machines converted by the bridge release keep a frozen root launcher (agent-bridge-hostw.exe in the install root) until #8402 replaces it;",
+    "it and today's app read these strictly and refuse any member they do not know. SlotFrozenFormatTests holds today's writers to these shapes.",
+    "Change a shape here only together with the launcher that reads it."
+  ],
+  "active-slot.json": {
+    "Current": {
+      "Slot": {
+        "RelativePath": "slots\\0.2.0-c428693f72dc94c35b9c6f7c87fbaf21212ba2e773d70d062830da0838751ca8",
+        "Version": "0.2.0",
+        "Digest": {
+          "Algorithm": "SHA256",
+          "Hex": "C428693F72DC94C35B9C6F7C87FBAF21212BA2E773D70D062830DA0838751CA8"
+        },
+        "ManifestIdentity": "AgentBridgeApp/0.2.0"
+      },
+      "Package": "packages/new.nupkg"
+    },
+    "Previous": {
+      "Slot": {
+        "RelativePath": "slots\\0.2.0-ba400c96a775c3f7cc42f88aff6ca84d51fd23ad9945c79eb666d044b8e3d90d",
+        "Version": "0.2.0",
+        "Digest": {
+          "Algorithm": "SHA256",
+          "Hex": "BA400C96A775C3F7CC42F88AFF6CA84D51FD23AD9945C79EB666D044B8E3D90D"
+        },
+        "ManifestIdentity": "AgentBridgeApp/0.2.0"
+      },
+      "Package": "packages/old.nupkg"
+    },
+    "Generation": 2
+  },
+  "slot-generation.json": {
+    "Generation": 3
+  },
+  "slot.verified.json": {
+    "Target": {
+      "Slot": {
+        "RelativePath": "slots\\0.2.0-c428693f72dc94c35b9c6f7c87fbaf21212ba2e773d70d062830da0838751ca8",
+        "Version": "0.2.0",
+        "Digest": {
+          "Algorithm": "SHA256",
+          "Hex": "C428693F72DC94C35B9C6F7C87FBAF21212BA2E773D70D062830DA0838751CA8"
+        },
+        "ManifestIdentity": "AgentBridgeApp/0.2.0"
+      },
+      "Package": "packages/new.nupkg"
+    },
+    "PackageLength": 8664,
+    "Files": [
+      {
+        "Name": "agent-bridge-host-hook.exe",
+        "Length": 1970,
+        "Sha256": "F384B7290355DF19CB4D031CB51DC2C48BC6AE2B64BBB9AE0C4D0433E6C13E49"
+      },
+      {
+        "Name": "agent-bridge-host.deps.json",
+        "Length": 116,
+        "Sha256": "BBFBAD2AF27F645F75347C3225BFE7C9F38281E011E67A6F10EA9E37B24CD457"
+      }
+    ],
+    "Required": [
+      "AgentBridge.deps.json",
+      "AgentBridge.dll"
+    ]
+  },
+  "slot-activation.json": {
+    "On": true,
+    "ChangedAt": "2025-12-18T09:00:00+00:00"
+  }
+}

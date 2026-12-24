@@ -508,7 +508,9 @@ public abstract class AnswerFlowTests : IAsyncLifetime
 
     static async Task<JsonElement> AnswerResultAsync(SecureChannel ch, object fields, string request, string question = "q2")
     {
-        var response = await ch.RequestAsync(Ops.SessionAnswer, new { id = Id, question, request, fields });
+        // The host types and confirms each field before it answers; a loaded runner can take that past the channel's default 15 s
+        // (https://github.com/danswett/agent-bridge/issues/8033), so the wait here only bounds a failure.
+        var response = await ch.RequestAsync(Ops.SessionAnswer, new { id = Id, question, request, fields }, TimeSpan.FromSeconds(60));
         Assert.True(response.GetProperty("ok").GetBoolean(), response.GetRawText());
         return response.GetProperty("result");
     }

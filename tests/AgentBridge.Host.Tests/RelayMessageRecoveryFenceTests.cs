@@ -161,14 +161,15 @@ public sealed class RelayMessageRecoveryFenceTests
             Assert.True(reopened.HasPending(Target));
 
             source.Asking = false;
-            // Mailbox-default PR2: the unproven reader gets its probe first; with no read, the relay message is typed once the window closes.
+            // Mailbox-default PR2: the unproven reader gets its probe first. Owner HOLD (Dec 13 12:50 PT): with no read the relay message
+            // is held, never typed as a fallback however long the window has closed; it stays queued for the reader.
             Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(Target));
             Assert.Empty(replier.Typed);
-            clock.Advance(TimeSpan.FromMinutes(2));
+            clock.Advance(TimeSpan.FromMinutes(30));
             await reopened.Screens.RefreshAsync(Target);
-            Assert.Equal(LaneResult.HandedOff, await scheduler.DeliverNextAsync(Target));
-            Assert.Contains(Body, Assert.Single(replier.Typed), StringComparison.Ordinal);
-            Assert.False(reopened.HasPending(Target));
+            await scheduler.DeliverNextAsync(Target); // the 10-minute re-probe, never the message
+            Assert.Empty(replier.Typed);
+            Assert.Equal(DeliveryOfferState.Queued, reopened.Status(message.Request, Target, message.Sender)!.State); // held for the reader
         }
         finally { Directory.Delete(root, true); }
     }

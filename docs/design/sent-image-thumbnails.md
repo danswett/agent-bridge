@@ -1,6 +1,6 @@
-# Sent-image thumbnails from the host (design, not built)
+# Sent-image thumbnails from the host
 
-**Status:** proposed. Owner ask, tied to #7529.
+**Status:** slices 1-3 built. Owner ask, tied to #7529.
 
 ## Problem
 
@@ -26,7 +26,9 @@ reads a staged file back. The host deletes staged copies after `KeepStagedFor` (
    attachment id to its exact `@<staged path>` (`attachments: [{id, ref}]`,
    v1-sessions.md). The app keeps a thumbnail (240 px, PNG) of each image
    it sends, keyed by `(host, ref)`, in its local app data. It keeps at most 200 and none
-   older than 30 days. This needs no host change and covers most of the owner's pastes.
+   older than 30 days. An interrupted write's temporary file goes once it is 10 minutes
+   old, never one a save in this app is still writing or moving, however old (#8393).
+   This needs no host change and covers most of the owner's pastes.
 2. **The host.** For everything else (another device's sends, or a cleared cache) the
    app asks the host, using the new message below.
 
@@ -47,7 +49,9 @@ no reason, so the reply leaks nothing about which check failed:
 - `ref` matches an `@<path>` reference in one of that session's recorded prompts, as
   history already parses them.
 - `ref`'s full path, resolved, lies directly inside the store's `attachments` folder, has
-  a name the store issued (`<32 hex>-<name>`), and is not a reparse point.
+  a name the store issued (`<32 hex>-<name>`), and is not a reparse point. On Windows the
+  checks are repeated on the opened handles: the folder, held open, is no reparse point, and
+  the file's final path sits directly in the folder's final path.
 - The file still exists, is an image by extension and by its decoded header, and is at
   most 100 MiB.
 
@@ -64,7 +68,8 @@ Result: `{ "width": <px>, "height": <px>, "type": "image/png" | "image/jpeg", "d
 - `width` and `height` give the **original** size, so the bubble's caption and box need
   no second request.
 - The host caches thumbnails in memory: 64 entries, LRU. A request runs at most 4 decodes
-  at once, and the host answers `busy` beyond that.
+  at once, and the host answers `busy` beyond that. A decode not done in 10 seconds answers
+  `too-large`, is remembered so it is not tried again, and keeps its slot until it ends.
 - Read-only: it never resets the sweep's 24 h clock.
 
 ## Client behaviour
@@ -84,7 +89,8 @@ Result: `{ "width": <px>, "height": <px>, "type": "image/png" | "image/jpeg", "d
 - Path confinement: the full-path check, the issued-name check, refusing reparse points,
   and requiring the ref to be in the session's own prompts. This rules out reading any
   other file on the host.
-- Re-encoding strips metadata; the decoder runs with a size limit.
+- Re-encoding strips metadata; the decoder runs with a size limit (32 megapixels), only for
+  the formats staging takes, preferring Microsoft's codecs.
 - Same audience as `session.history`, so no new reader gets access.
 
 ## Slices
@@ -93,5 +99,8 @@ Result: `{ "width": <px>, "height": <px>, "type": "image/png" | "image/jpeg", "d
 2. Host: `session.attachment.thumbnail` with protocol vectors and tests, including one that
    the largest reply stays under 48 KiB. `too-large` is sent only after every check above
    passes, so it reveals nothing `not-found` hides.
-3. App: fetch from the host for cache misses.
+3. App: fetch from the host for cache misses (built). While a request runs the box shows a
+   progress ring; `not-found` says "No longer on the host", `too-large` "Preview too large",
+   and `busy` is asked once more, 3 s later, into the same box. Replies are checked (type, size, signature)
+   and kept in the same cache.
 4. PWA: show sent images.

@@ -187,6 +187,16 @@ public sealed partial class RelayFleetRoster
     static string? Text(JsonElement frame, string key) =>
         frame.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
+    // A session's fleet name in the roster as last published (the doorbell's label): no read, wait or lock, so it is safe under
+    // the ringer's mailbox lock. Null with no publication, no row, no name, or rows that disagree. Display only; it grants nothing.
+    internal string? PublishedName(string machine, string session)
+    {
+        if (Volatile.Read(ref published) is not { } view) { return null; }
+        var names = view.Index.Find(session, machine).Where(m => m.Id == machine).SelectMany(m => FleetSessionIndex.Find(m.Sessions, session))
+            .Select(s => s.Name).Distinct(StringComparer.Ordinal).Take(2).ToArray();
+        return names is [{ Length: > 0 } name] ? name : null;
+    }
+
     public Task<FleetRosterSnapshot> ReadForIdAsync(string id, string? machine, CancellationToken ct)
     {
         return ReadMeasuredAsync(Volatile.Read(ref relay), Volatile.Read(ref published), ct, id, machine);

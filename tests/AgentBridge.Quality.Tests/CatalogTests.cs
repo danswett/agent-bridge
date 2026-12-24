@@ -126,8 +126,9 @@ public class CatalogTests
         var catalog = Catalog.Load(Path.Combine(root, "quality", "catalog.yml"));
         var owners = File.ReadAllLines(Path.Combine(root, ".github", "CODEOWNERS"));
         var sensitive = MergeRuleConfig.Load(Path.Combine(root, "quality", "merge-rule.yml")).SensitivePaths.Select(path => new Glob(path, ignoreCase: true)).ToArray();
-        var evaluatorKey = Assert.Single(File.ReadLines(Path.Combine(root, ".github", "workflows", "merge-rule.yml")),
-            line => line.TrimStart().StartsWith("key: merge-rule-evaluator-", StringComparison.Ordinal));
+        // One key, whichever job reads it: evaluate, and the merge job, which restores the same entry.
+        var evaluatorKey = Assert.Single(File.ReadLines(Path.Combine(root, ".github", "workflows", "merge-rule.yml")).Select(line => line.Trim())
+            .Where(line => line.StartsWith("key: merge-rule-evaluator-", StringComparison.Ordinal)).Distinct());
         foreach (var include in XDocument.Load(Path.Combine(project, "AgentBridge.Quality.csproj")).Descendants("Compile").Attributes("Include"))
         {
             var file = Path.GetRelativePath(root, Path.GetFullPath(include.Value.Replace('\\', '/'), project)).Replace('\\', '/');
@@ -139,6 +140,28 @@ public class CatalogTests
             // The evaluator is cached per main's exact commit, which pins every source it links (#7462).
             Assert.Contains("${{ steps.main.outputs.sha }}", evaluatorKey, StringComparison.Ordinal);
         }
+    }
+
+    // The folder's tests are mostly partials of classes named for other things, so "TypedDelivery" alone
+    // matched 20 of its 125 and the suite its triggers select skipped the rest.
+    [Fact]
+    public void The_typed_delivery_suite_filter_names_every_test_class_in_its_folder()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var suite = Assert.Single(Catalog.Load(Path.Combine(root, "quality", "catalog.yml")).Suites, s => s.Id == "typed-delivery-contract");
+        var terms = Regex.Matches(suite.Command ?? "", @"FullyQualifiedName~([^|""]+)").Select(m => m.Groups[1].Value).ToList();
+        Assert.NotEmpty(terms);
+        var classes = Directory.EnumerateFiles(Path.Combine(root, "tests", "AgentBridge.Host.Tests", "TypedDelivery"), "*.cs")
+            .SelectMany(file =>
+            {
+                var text = File.ReadAllText(file);
+                var ns = Regex.Match(text, @"(?m)^namespace\s+([\w.]+)\s*;");
+                return Regex.Matches(text, @"\bclass\s+(\w+Tests)\b").Select(m => (ns.Success ? ns.Groups[1].Value + "." : "") + m.Groups[1].Value + ".");
+            })
+            .Distinct().ToList();
+        Assert.NotEmpty(classes);
+        var unmatched = classes.Where(c => !terms.Any(t => c.Contains(t, StringComparison.Ordinal))).ToList();
+        Assert.Empty(unmatched);
     }
 
     [Fact]
