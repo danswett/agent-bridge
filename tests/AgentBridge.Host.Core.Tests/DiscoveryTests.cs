@@ -225,6 +225,50 @@ public class DiscoveryTests
         Assert.True(held || source.ProcessOf(A)?.Id == 42120 || source.ProcessOf(B)?.Id == 42120, "the child is shown nowhere");
     }
 
+    // #919 invariant, over every /restart chain of 1-4 links (each named or not, locked in A, in B or nowhere; B's transcript newest):
+    // the session each live process resolves to (its lock, else its --session-id) is shown, or the source holds.
+    [Fact]
+    public async Task Every_restart_chain_keeps_each_live_session_shown_or_held()
+    {
+        (string? Named, string? Lock)[] kinds = [(null, A), (null, B), (A, null), (A, A), (A, B)];
+        IEnumerable<(string? Named, string? Lock)[]> Chains(int n) =>
+            n == 0 ? [[]] : from c in Chains(n - 1) from k in kinds select (c.Append(k).ToArray());
+        var failures = new List<string>();
+        foreach (var chain in Enumerable.Range(1, 4).SelectMany(Chains))
+        {
+            using var f = new Fixture();
+            var born = Fixture.T0.AddHours(-2);
+            foreach (var (id, at) in new[] { (A, Fixture.T0.AddMinutes(-10)), (B, Fixture.T0) })
+            {
+                var t = f.CopilotSession(id, lockPid: null);
+                Fixture.Append(t, Copilot.User(id, 1));
+                File.SetLastWriteTimeUtc(t, at.UtcDateTime);
+            }
+            for (var i = 0; i < chain.Length; i++)
+            {
+                var pid = 1000 + i;
+                var start = born.AddMinutes(10 * i);
+                if (chain[i].Lock is { } held)
+                {
+                    var file = Path.Combine(f.CopilotHome, "session-state", held, $"inuse.{pid}.lock");
+                    File.WriteAllText(file, $"{pid}");
+                    File.SetLastWriteTimeUtc(file, start.AddMinutes(1).UtcDateTime);
+                }
+                f.Processes.Run(AgentKind.Copilot, pid, chain[i].Named is { } n ? $"copilot --log-dir D --session-id {n}" : "copilot --log-dir D", start);
+                if (i > 0) { f.Processes.Restarts[pid] = pid - 1; }
+            }
+            await using var source = f.Source();
+            await source.RefreshAsync();
+            string Short(string? id) => id is null ? "-" : id == A ? "A" : "B";
+            var name = string.Join(" -> ", chain.Select(k => $"({Short(k.Named)},{Short(k.Lock)})"));
+            foreach (var id in chain.Select(k => k.Lock ?? k.Named!).Distinct())
+            {
+                if (source.ProcessOf(id) is null && source.Held is null) { failures.Add($"{name}: {Short(id)} unheld"); }
+            }
+        }
+        Assert.True(failures.Count == 0, string.Join("\n", failures));
+    }
+
     [Fact]
     public async Task A_Copilot_named_on_a_command_line_has_no_claimable_startedAt()
     {

@@ -236,7 +236,10 @@ internal static class CopilotDiscovery
                 continue;
             }
             if (named is null) { continue; }
-            if (wrappers.Contains(process.Id) && !candidates.Any(c => c.Pid == process.Id && !string.Equals(c.Id, named, StringComparison.OrdinalIgnoreCase)))
+            // #919 invariant: every session id a live process anywhere in a relaunch chain resolves to stays shown or held. So a wrapper is
+            // elided only when it resolves to the same session as its child; the caller's accounting then follows the chain link by link.
+            if (wrappers.Contains(process.Id) && !candidates.Any(c => c.Pid == process.Id && !string.Equals(c.Id, named, StringComparison.OrdinalIgnoreCase))
+                && string.Equals(EffectiveId(process.Id), EffectiveId(childOf[process.Id]), StringComparison.OrdinalIgnoreCase))
             {
                 settled.Add(process.Id);
                 partOf?.Add(process.Id);
