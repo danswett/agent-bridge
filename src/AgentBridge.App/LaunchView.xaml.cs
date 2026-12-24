@@ -74,6 +74,8 @@ public sealed partial class LaunchView : UserControl
     // The pickers' choices go to the view model by hand: a two-way x:Bind on SelectedItem cannot
     // cast object to Choice, and a picker whose items were just replaced says null, which the
     // view model ignores.
+    void OnApproveFolder(object sender, RoutedEventArgs e) => viewModel?.ApproveFolder();
+
     void OnPicked(object sender, SelectionChangedEventArgs e)
     {
         if (viewModel is null || sender is not ComboBox { SelectedItem: Choice choice, Tag: string field }) { return; }
