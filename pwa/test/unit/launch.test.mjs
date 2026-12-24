@@ -176,6 +176,14 @@ test('launch options drop absent or malformed resumable omissions', () => {
   }
 });
 
+// #9660 review: the host reads assignment numbers as Int32, so a larger one is refused here, not approved and then refused there.
+test('an assignment number past Int32 is refused before it is sent', () => {
+  const claimed = (prs) => checkLaunch({ agent: 'copilot', workspace: 'B', claim: '#9062', displayRole: 'builder',
+    assignment: { project: 'slipgates', repository: 'danswett/agent-bridge', workItems: [9062], prs } });
+  assert.equal(claimed([2147483647]), null);
+  assert.match(claimed([2147483648]), /assignment holds ids only/);
+});
+
 test('a launch the machine would refuse is caught before it is sent, in the machine\'s words', () => {
   assert.equal(checkLaunch({ agent: 'copilot', workspace: 'B', prompt: 'hello' }), null);
   assert.equal(checkLaunch({ agent: 'copilot', resume: 'x', prompt: '' }), null);

@@ -45,6 +45,31 @@ public class LaunchTests
         Assert.Null(LaunchProtocol.Check(Launch() with { DisplayRole = "builder" }));
     }
 
+    // #9062: the committed claim's ids, typed, so no host parses the opaque claim.
+    [Fact]
+    public void An_assignment_is_ids_only_and_needs_a_claim()
+    {
+        var assignment = new LaunchAssignment { Project = "slipgates", Repository = "danswett/agent-bridge", WorkItems = [9062], Prs = [9657] };
+        var launch = Launch() with { Claim = "agent-bridge#9062|builder", DisplayRole = "builder", Assignment = assignment };
+        Assert.Null(LaunchProtocol.Check(launch));
+        var json = JsonSerializer.Serialize(launch, ProtocolJson.Options);
+        Assert.Contains("""
+            "assignment":{"project":"slipgates","repository":"danswett/agent-bridge","workItems":[9062],"prs":[9657]}
+            """, json);
+        Assert.Equal(launch, JsonSerializer.Deserialize<LaunchRequest>(json, ProtocolJson.Options));
+        Assert.Null(LaunchProtocol.Check(launch with { Assignment = new LaunchAssignment { Project = "slipgates", Repository = "o/r" } }));
+
+        Assert.Equal("assignment requires claim", LaunchProtocol.Check(Launch() with { DisplayRole = "builder", Assignment = assignment }));
+        const string IdsOnly = "assignment holds ids only: a project, an owner/name repository and at most 4 distinct positive work item and PR numbers";
+        foreach (var bad in new LaunchAssignment[]
+        {
+            assignment with { Project = "slip gates" }, assignment with { Project = null }, assignment with { Repository = "agent-bridge" },
+            assignment with { Repository = "o/r/x" }, assignment with { WorkItems = [0] }, assignment with { Prs = [9657, 9657] },
+            assignment with { WorkItems = [1, 2, 3], Prs = [4, 5] },
+        })
+        { Assert.Equal(IdsOnly, LaunchProtocol.Check(launch with { Assignment = bad })); }
+    }
+
     [Fact]
     public void A_launch_names_only_launchers_and_permissions_the_protocol_knows()
     {

@@ -20,6 +20,7 @@ public sealed record LaunchRequestRecord(string Id, LaunchRequestState State, st
     public string? Session { get; init; }
     public string? Code { get; init; }
     public string? Claim { get; init; }
+    public LaunchAssignment? Assignment { get; init; }
     public bool? EndWhenIdle { get; init; }
     public string? DisplayRole { get; init; }
     public DateTimeOffset? QueueDeadline { get; init; }
@@ -140,7 +141,7 @@ public sealed class LaunchRequestStore
             if (_used.TryGetValue(id, out var used)) { return new(used.TextHash == hash ? EnqueueStatus.Used : EnqueueStatus.Conflict, null); }
             var record = new LaunchRequestRecord(id, LaunchRequestState.Queued, hash, now, now)
             {
-                Claim = metadata?.Claim, EndWhenIdle = metadata?.EndWhenIdle, DisplayRole = metadata?.DisplayRole,
+                Claim = metadata?.Claim, Assignment = metadata?.Assignment, EndWhenIdle = metadata?.EndWhenIdle, DisplayRole = metadata?.DisplayRole,
                 QueueDeadline = metadata?.QueueDeadline, FollowingDeadline = metadata?.FollowingDeadline,
             };
             List<string> dropped = [];
@@ -341,6 +342,7 @@ public sealed class LaunchRequestStore
                 if (r.Session is { } s) { w.WriteString("session", s); }
                 if (r.Code is { } c) { w.WriteString("code", c); }
                 if (r.Claim is { } claim) { w.WriteString("claim", claim); }
+                if (r.Assignment is { } assignment) { w.WritePropertyName("assignment"); JsonSerializer.Serialize(w, assignment, ProtocolJson.Options); }
                 if (r.EndWhenIdle is { } end) { w.WriteBoolean("endWhenIdle", end); }
                 if (r.DisplayRole is { } role) { w.WriteString("displayRole", role); }
                 if (r.QueueDeadline is { } queue) { w.WriteString("queueDeadline", queue); }
@@ -409,6 +411,8 @@ public sealed class LaunchRequestStore
             var stateText = Json.Str(item, "state");
             // Older records allowed a claim without a display role; keep their dedupe evidence, not new launch admission.
             var metadata = new LaunchRequest { Request = id ?? "", Claim = Field<string?>(item, "claim"),
+                Assignment = item.ValueKind == JsonValueKind.Object && item.TryGetProperty("assignment", out var assigned)
+                    ? assigned.Deserialize<LaunchAssignment>(ProtocolJson.Options) : null,
                 EndWhenIdle = Field<bool?>(item, "endWhenIdle"), DisplayRole = Field<string?>(item, "displayRole"),
                 QueueDeadline = Field<DateTimeOffset?>(item, "queueDeadline"), FollowingDeadline = Field<DateTimeOffset?>(item, "followingDeadline") };
             LaunchRequestState? state = Enum.GetValues<LaunchRequestState>().Where(s => Name(s) == stateText).Select(s => (LaunchRequestState?)s).FirstOrDefault();
@@ -419,7 +423,7 @@ public sealed class LaunchRequestStore
                 || (known is LaunchRequestState.Refused or LaunchRequestState.Failed) != (code is not null)
                 || LaunchProtocol.Check(metadata, requireClaimDisplayRole: false) is not null
                 || !records.TryAdd(id!, new(id!, known, hash, queued, changed) { Session = session, Code = code,
-                    Claim = metadata.Claim, EndWhenIdle = metadata.EndWhenIdle, DisplayRole = metadata.DisplayRole,
+                    Claim = metadata.Claim, Assignment = metadata.Assignment, EndWhenIdle = metadata.EndWhenIdle, DisplayRole = metadata.DisplayRole,
                     QueueDeadline = metadata.QueueDeadline, FollowingDeadline = metadata.FollowingDeadline }))
             {
                 return null;

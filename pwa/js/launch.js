@@ -64,6 +64,16 @@ const utf8 = (s) => new TextEncoder().encode(s).length;
 const cut = (s) => { let out = ''; for (const ch of s) { if (utf8(out + ch) > 64) { break; } out += ch; } return out; };
 const isControl = (c) => /[\u0000-\u001f\u007f-\u009f]/.test(c);
 const commandPart = (s, max) => typeof s === 'string' && s.length > 0 && s.length <= max && !/[^A-Za-z0-9_-]/.test(s);
+// LaunchProtocol.IsAssignment: ids only, never titles or other text (#9062).
+const MAX_ASSIGNMENT_REFERENCES = 4;
+const INT32_MAX = 2147483647; // the host reads the numbers as Int32
+const ASSIGNMENT_NAME = /^[A-Za-z0-9._-]{1,100}$/;
+const ids = (n) => n == null || (Array.isArray(n) && n.every((i) => Number.isInteger(i) && i > 0 && i <= INT32_MAX) && new Set(n).size === n.length);
+const isAssignment = (a) => {
+  const repo = typeof a.repository === 'string' ? a.repository.split('/') : [];
+  return typeof a.project === 'string' && ASSIGNMENT_NAME.test(a.project) && repo.length === 2 && repo.every((s) => ASSIGNMENT_NAME.test(s))
+    && ids(a.workItems) && ids(a.prs) && (a.workItems?.length ?? 0) + (a.prs?.length ?? 0) <= MAX_ASSIGNMENT_REFERENCES;
+};
 
 // Null when the launch can be sent; otherwise why not, in the host's words.
 export function checkLaunch(l) {
@@ -101,6 +111,10 @@ export function checkLaunch(l) {
   if (attachments.length > MAX_ATTACHMENTS) { return `a launch carries at most ${MAX_ATTACHMENTS} attachments`; }
   if (attachments.some((a) => !a || typeof a.id !== 'string' || !UUID.test(a.id))) { return 'each attachment must be the UUID of one sent with attachment.start'; }
   if (new Set(attachments.map((a) => a.id.toLowerCase())).size !== attachments.length) { return 'the same attachment is in the launch twice'; }
+  if (l.assignment != null) {
+    if (l.claim == null) { return 'assignment requires claim'; }
+    if (!isAssignment(l.assignment)) { return `assignment holds ids only: a project, an owner/name repository and at most ${MAX_ASSIGNMENT_REFERENCES} distinct positive work item and PR numbers`; }
+  }
   const prompt = l.prompt ?? '';
   if (utf8(prompt) > MAX_PROMPT) { return `the prompt is longer than ${MAX_PROMPT / 1024} KiB; send the rest as an attachment or a reply once it has started`; }
   // Judged by its first visible character, as the host does (INVISIBLE, #448).
