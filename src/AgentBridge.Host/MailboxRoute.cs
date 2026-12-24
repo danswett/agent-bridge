@@ -105,7 +105,7 @@ internal sealed class InboxReaderAdverts : IInboxReaderAdverts
 
     public IReadOnlyCollection<DoorbellTarget> Proven { get { lock (gate) { return [.. proof.Values.Select(p => p.Target)]; } } }
 
-    // Under gate: a kept proof whose exact incarnation is live again proves it; a different live process drops it.
+    // Under gate: a kept proof whose incarnation is live again proves it; a different live process drops it.
     void Restore()
     {
         var stale = time.GetUtcNow() - Retention;
@@ -114,7 +114,8 @@ internal sealed class InboxReaderAdverts : IInboxReaderAdverts
             var now = Incarnation(session);
             if (now is null && kept.At > stale) { continue; }
             restored.Remove(session);
-            if (now == kept.Target) { Prove(kept.Target, read: true); }
+            // #8927 review: a restarted host re-estimates the same live process's start within StartSlack; that live incarnation is proven.
+            if (now is not null && kept.Target.Same(now)) { Prove(now, read: true); }
         }
     }
 

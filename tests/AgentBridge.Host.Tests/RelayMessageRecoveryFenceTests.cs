@@ -62,7 +62,11 @@ public sealed class RelayMessageRecoveryFenceTests
         source.Process = new(42, DateTimeOffset.UnixEpoch.AddMilliseconds(400)); // #8927: a restart's re-estimate keeps it
         Assert.True(current());
         Assert.False(revoked());
+        // #8939 design note: the same pid with a start outside the slack is held (not current), never revoked; only another pid revokes.
         source.Process = new(42, DateTimeOffset.UnixEpoch.AddSeconds(2));
+        Assert.False(current());
+        Assert.False(revoked());
+        source.Process = new(43, DateTimeOffset.UnixEpoch);
         Assert.False(current());
         Assert.True(revoked());
     }
@@ -244,8 +248,80 @@ public sealed class RelayMessageRecoveryFenceTests
         finally { Directory.Delete(root, true); }
     }
 
+    // #8927 review: the production mail recovery wiring (MailRecovery over RecoveryFence). Mail whose live process has the same pid but a
+    // start outside StartSlack is held, never dropped as revoked, even when another pass judges it; only another pid revokes it.
+    [Fact]
+    public void Mailboxed_mail_on_a_same_pid_start_mismatch_is_held_and_only_another_pid_drops_it()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var root = Path.Combine(Path.GetTempPath(), "relay-mailbox-hold-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var clock = new FakeTimeProvider(); var source = new Source(); var replier = new Replier(); var gate = new DeliveryGate(clock);
+            var recovery = LiteComposition.MailRecovery(LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", _ => true), () => null, () => true);
+            MailboxDelivery? mail = null; DeliveryJournal? opened = null;
+            using var lane = new LaneComposition(() => new AgentMessagingSettings { LaneDelivery = true }, () => true, gate, replier,
+                new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, false)), clock), root, _ => { }, clock, recovery: recovery)
+            {
+                RelayAdmission = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", _ => true, admission: true),
+                OpenMailbox = (journal, _) => { opened = journal; return mail = Mailbox(root, journal, clock, source, replier, gate, recovery); },
+            };
+            Assert.Equal(DeliveryOfferState.Queued, new LaneCompositionRelayHandoff(lane).Offer(Message(clock)).State);
+            Assert.Equal("mailboxed", Assert.Single(opened!.Mailbox(Target)).State);
+            source.Process = new(42, DateTimeOffset.UnixEpoch.AddSeconds(2));
+            Assert.False(mail!.Authorized(Target));
+            Assert.Equal("mailboxed", Assert.Single(opened.Mailbox(Target)).State);
+            source.Process = new(43, DateTimeOffset.UnixEpoch);
+            Assert.False(mail.Authorized(Target));
+            Assert.Equal("revoked", Assert.Single(opened.Mailbox(Target)).Reason);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    // #8927 review: mail recorded at start T (filed, or migrated from the typed lane after a restart) is owed its doorbell by the live
+    // proven incarnation a restarted host re-estimates at T+400 ms, with no fresh send or manual read.
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task Mail_recorded_at_a_skewed_start_rings_the_live_proven_incarnation_after_a_restart(bool migrate)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var root = Path.Combine(Path.GetTempPath(), "relay-mailbox-skew-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var clock = new FakeTimeProvider(); var source = new Source(); var replier = new Replier(); var gate = new DeliveryGate(clock);
+            var recovery = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", _ => true);
+            var (mode, draft) = (migrate ? MessageDeliverySettings.Off : MessageDeliverySettings.All, true);
+            DeliveryJournal? opened = null;
+            LaneComposition Open() => new(() => new AgentMessagingSettings { LaneDelivery = true }, () => true, gate, replier,
+                new LaneScreens((_, _) => Task.FromResult<(bool?, bool?)>((true, !draft)), clock), root, _ => { }, clock, recovery: recovery)
+            {
+                RelayAdmission = LiteComposition.RecoveryFence(source, LostLaunchRecords, () => "account", _ => true, admission: true),
+                MailboxOff = () => MailboxDelivery.IsOff(mode),
+                OpenMailbox = (journal, _) => { opened = journal; return Mailbox(root, journal, clock, source, replier, gate, recovery, mode: () => mode); },
+            };
+            var message = Message(clock);
+            using (var first = Open())
+            {
+                Assert.Equal(DeliveryOfferState.Queued, new LaneCompositionRelayHandoff(first).Offer(message).State);
+                await first.Screens.RefreshAsync(Target);
+                Assert.Equal(LaneResult.Waiting, await first.Resolve().Scheduler!.DeliverNextAsync(Target));
+                Assert.Equal(migrate ? 0 : 1, opened!.Mailbox(Target).Count());
+            }
+            (source.Process, mode, draft) = (new(42, DateTimeOffset.UnixEpoch.AddMilliseconds(400)), MessageDeliverySettings.All, false);
+            using var reopened = Open();
+            var scheduler = reopened.Resolve().Scheduler!;
+            await reopened.Screens.RefreshAsync(Target);
+            for (var pass = 0; pass < 3 && replier.Bells.Count == 0; pass++) { await scheduler.DeliverNextAsync(Target); }
+            Assert.Contains("--session-id " + FleetSessionId.Short(Target), Assert.Single(replier.Bells), StringComparison.Ordinal);
+            Assert.Empty(replier.Typed);
+            Assert.Equal(message.Request, Assert.Single(opened!.Mailbox(Target)).Id);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     static MailboxDelivery Mailbox(string root, DeliveryJournal journal, TimeProvider clock, Source source, Replier replier, DeliveryGate gate,
-        Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> recovery, bool proven = true)
+        Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)> recovery, bool proven = true, Func<string>? mode = null)
     {
         var queue = new DeliveryQueueStore(root);
         var store = new MailboxStore(root, journal, queue, _ => { }, clock);
@@ -254,7 +330,7 @@ public sealed class RelayMessageRecoveryFenceTests
         var process = source.Process!;
         var target = new DoorbellTarget(Target, process.Id, process.StartedAt!.Value.UtcTicks);
         if (proven) { adverts.Prove(target); }
-        return new(() => MessageDeliverySettings.All, _ => source.Agent, _ => false, readers, store,
+        return new(mode ?? (() => MessageDeliverySettings.All), _ => source.Agent, _ => false, readers, store,
             new DoorbellRinger(store, journal, replier, clock, _ => { }, gate), journal, _ => 0,
             entry => queue.TryLoad(entry.Id) is { } item ? recovery(item) : null, _ => new HashSet<Guid>())
         { Time = clock, Current = _ => target };
