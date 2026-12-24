@@ -1,6 +1,8 @@
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Lite;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 using Codec = AgentBridge.Roster.Codec;
@@ -8,8 +10,30 @@ using Codec = AgentBridge.Roster.Codec;
 // #8954 sender B: the record of an unconfirmed send, the probe and what its answer maps to (agent-lite.md "Receipt lookup").
 public partial class AgentLiteSenderTests
 {
-    static AgentLiteSender Probing(Rig r, bool open = true) =>
-        new(r.Mode, r.Link, _ => r.Live, () => r.Signer, OwnStatic, null, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20)) { ReceiptPeers = _ => open };
+    // The gate is the peer's own advert in presence (#9133): open lists "receipt" on the host entry, closed lists nothing.
+    static AgentLiteSender Probing(Rig r, bool open = true)
+    {
+        r.Link.Hosts = [new PresenceEntry(Other, "node-b", "host", DateTimeOffset.UnixEpoch, open ? PeerCaps.Host : null)];
+        return new(r.Mode, r.Link, _ => r.Live, () => r.Signer, OwnStatic, null, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20));
+    }
+
+    // Only a host's advert opens the gate: an app entry with the same id, a host that has left, or a cap the reader does not know send nothing.
+    [Theory]
+    [InlineData("app", "receipt")]
+    [InlineData("host", "other")]
+    [InlineData(null, "receipt")]
+    public async Task A_peer_that_is_not_a_present_advertising_host_gets_no_probe(string? kind, string cap)
+    {
+        using var r = new Rig();
+        r.Link.Reply = (message, _) => Task.FromResult(new LiteAck("unconfirmed", null, RequestOf(message), 0));
+        var sender = Probing(r);
+        var sent = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
+        r.Link.Hosts = kind is null ? [] : [new PresenceEntry(Other, "node-b", kind, DateTimeOffset.UnixEpoch, [cap])];
+        var opened = r.Link.Opened;
+
+        Assert.Equal(new LiteReceiptReply("unknown", AgentLiteSender.LookupUnsupported, sent.Request), await sender.ReceiptAsync(Caller, sent.Request, default));
+        Assert.Equal(opened, r.Link.Opened);
+    }
 
     static string RequestOf(object message)
     {
