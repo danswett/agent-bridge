@@ -163,6 +163,26 @@ public sealed class InboxReadOpsTests : IDisposable
         Assert.Equal(new InboxReply(Refused: "request"), await Call("inbox.unread", new { session = Canon, page = "last" }, inCanon, ops));
     }
 
+    // #9121: unread counts only what a read would show (doorbell-mailbox-delivery.md), so held mail alone rings nothing and
+    // `inbox wait` never loops on a read that exits held-only.
+    [Fact]
+    public async Task Unread_counts_only_what_a_read_would_show_so_held_mail_alone_is_empty()
+    {
+        var fenced = new MailboxReader(store, journal, id => blobs.GetValueOrDefault(id), i => !i.Body.StartsWith("held", StringComparison.Ordinal),
+            () => [new InboxSession(Canon, new(44, started), "account")], logs.Add);
+        var ops = LocalApi.Handler(null!, null!, null!, logs.Add, mailbox: new InboxReadOps(fenced));
+        var inCanon = new ProcessAncestry([new(900, started, "pwsh.exe"), new PeerProcess(44, started, "node.exe")], true);
+        Offer("agent", "held one", session: Canon, pid: 44);
+        var count = (lines.Count, logs.Count);
+        Assert.Equal(new InboxReply(Text: ""), await Call("inbox.unread", new { session = Canon }, inCanon, ops));
+        Offer("agent", "shown", session: Canon, pid: 44); Offer("agent", "held two", session: Canon, pid: 44);
+        count = (lines.Count, logs.Count);
+        Assert.Equal(new InboxReply(Text: "[ab:inbox r=0 n=1 seq=m2-m2 run: agent-bridge-host inbox read --session-id 0f8e2c1a3b4d4e5f --through m2]"),
+            await Call("inbox.unread", new { session = Canon }, inCanon, ops));
+        Assert.Equal(count, (lines.Count, logs.Count));
+        Assert.Equal(["mailboxed", "mailboxed", "mailboxed"], journal.Mailbox(Canon).Select(e => e.State));
+    }
+
     [Fact]
     public async Task No_reader_a_non_pipe_channel_or_a_malformed_request_is_refused_before_anything_is_read()
     {
