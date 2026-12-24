@@ -1,6 +1,6 @@
 namespace AgentBridge.Host;
 
-public enum DeparturePurpose { Update, RemoteRestart, RemoteStop, WatchdogRecovery, Sleep, Shutdown, Reboot, SignOut }
+public enum DeparturePurpose { Update, RemoteRestart, RemoteStop, WatchdogRecovery, Sleep, Shutdown, Reboot, SignOut, Stop }
 // LeaseExpired and Ineligible are appended so existing values keep their numbers. LeaseExpired is the
 // coordinator's own outcome (the provisional lease outlived its lifetime before commit), never a
 // condition's kind; Ineligible is a purpose's own eligibility (#801's remote restart).

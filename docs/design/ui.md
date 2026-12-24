@@ -1095,7 +1095,8 @@ owner changes them too.
   words, "15 waiting to be typed, oldest 25m" (no age when the host sends none), before the lane
   or draft fact. Both apps read the host's own count, in the same words. Neither shows a figure
   while the machine's rows are not its host's word: offline, reconnecting, or back but with its
-  snapshot not yet confirmed (the phone's `stale`, the app's `Machine.Current`). The app's
+  snapshot not yet confirmed (the phone's `stale`, the app's `Machine.Current`); on the phone that
+  includes Details' Status value (#9769). The app's
   Queue tab badge and note count in the same words ("3 waiting to be typed"). Freshness bound:
   while synced, the figure is live, because each change is pushed with the session. A host that
   goes silent leaves presence within about 50 s (the relay's 20 s keepalive plus its 30 s
@@ -2452,7 +2453,8 @@ machine, online ones first, then the account's offline machines (#213):
        legacy companion or a discovery hold, roster.md Dual view) says so: "64 idle · partial, 64 of
        100" and "Show 64 of 100", or "partial" and "Show 64 listed" with no `total`; with no rows,
        "100 sessions · none listed" or "Partial · none listed". **View sessions** and **Show sessions**
-       keep the existing machine callback. Can run stays absent when unreported.
+       keep the existing machine callback. Can run stays absent when unreported. A card drawn from an
+       unsigned record (every record until hostSign, #1776) reads "Unverified" above Running (#9465).
     6. **Launch here.** In Actions when the machine is Online and not View only. Opens the New
        session flow (§6.15) with this machine chosen. Offline, View only and "Discovery held" hide it, and a
        line says why in text, not only a tooltip.
