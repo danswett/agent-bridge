@@ -22,7 +22,7 @@
 // choice (../transfer.js); otherwise it says to answer at the machine, and how to allow it.
 import { h } from './dom.js';
 import { ago } from './time.js';
-import { ASK, ALLOW_ALL, MAX_PROMPT, TRUST, approveRoute, checkLaunch, classifyRefusal, fleetNameProblem, suggestFleetName } from '../launch.js';
+import { ASK, ALLOW_ALL, MAX_PROMPT, TRUST, approveRoute, checkLaunch, classifyRefusal, fleetNameProblem, headlessAbsent, suggestFleetName } from '../launch.js';
 import { LaunchFollow, sameQuestion, samePrompt } from '../launch-follow.js';
 import { choiceLabel } from '../launch-machines.js';
 import { TUNING, goneNote, recall, remember } from '../launch-memory.js';
@@ -256,6 +256,8 @@ export class LaunchPanel {
   // overwrites; the agent and workspace it was suggested for; the names this page's launches took, until the registry lists them.
   #nameEdited = false;
   #nameFor = null;
+  // May start agents changed since the last launch went: its outcome then leaves the tick as the person left it.
+  #mayStartEdited = false;
   #sentNames = new Set();
   #busyTimer = null;
   // Folder-trust questions the machine stopped listing, by machine and id: when the neutral line
@@ -303,6 +305,10 @@ export class LaunchPanel {
     // The Headless tick (session-adoption.md section 4), as the desktop Launch form has it: no console, its input its inbox. It reads the
     // agent picked, each keeping its own (#headlessFor).
     e.headless = h('input', { type: 'checkbox', name: 'headless', onchange: () => { this.#headlessFor[e.agent.value] = e.headless.checked; this.#drawHeadless(); } });
+    // May start agents (#2777): ticked by default; ticked again after a launch starts unless changed since it went (#settled).
+    e.mayStartAgents = h('input', { type: 'checkbox', name: 'mayStartAgents', checked: true, onchange: () => { this.#mayStartEdited = true; this.#drawMore(); } });
+    // A coordinator's role (#4318), for a new session; never a worker role. Blank sends none.
+    e.coordinatorRole = h('input', { type: 'text', name: 'coordinatorRole', autocomplete: 'off', placeholder: 'Leave blank for a worker. A lead, Quality or SRE session: its role name', oninput: () => this.#drawMore() });
     // Plan mode (owner, Dec 16): an explicit choice for each launch, never a default.
     e.plan = h('input', { type: 'checkbox', name: 'plan' });
     e.prompt = h('textarea', { name: 'prompt', rows: 4, placeholder: 'What should the session do first? (optional)', oninput: () => this.#drawCount() });
@@ -311,7 +317,7 @@ export class LaunchPanel {
     e.fleetName = h('input', { type: 'text', name: 'fleetName', maxlength: 64, autocomplete: 'off', placeholder: 'Optional. The name agents find this session by',
       'aria-describedby': 'launch-fleet-name-error', oninput: () => { this.#nameEdited = true; this.#drawNameError(); } });
     e.fleetNameError = h('span', { id: 'launch-fleet-name-error', class: 'note warn launch-fleet-name-error', 'aria-live': 'polite', hidden: true });
-    for (const c of [e.resume, e.agent, e.workspace, e.profile, e.model, e.effort, e.context, e.permissions, e.prompt, e.fleetName]) { c.classList.add('text-input'); }
+    for (const c of [e.resume, e.agent, e.workspace, e.profile, e.model, e.effort, e.context, e.permissions, e.prompt, e.fleetName, e.coordinatorRole]) { c.classList.add('text-input'); }
     // A remembered choice no longer offered, said once at its control (ui.md 6.15 rule 4).
     e.gone = Object.fromEntries(['agent', 'workspace', ...TUNING].map((k) => [k, h('span', { class: 'note launch-gone', hidden: true })]));
     e.fields = {
@@ -325,7 +331,11 @@ export class LaunchPanel {
       permissions: field('Permissions', e.permissions),
       headless: h('label', { class: 'check launch-headless', hidden: true }, e.headless, ' Headless (no console: messages go to its inbox)'),
       headlessNeeds: h('p', { class: 'note launch-headless-needs', hidden: true }, 'Headless needs Allow all: a headless session cannot answer permission prompts, so with Ask it starts in a console.'),
+      headlessAbsent: h('p', { class: 'note launch-headless-absent', hidden: true }),
       plan: h('label', { class: 'check launch-plan', hidden: true }, e.plan, ' Plan mode (Codex plans before it acts)'),
+      mayStartAgents: h('label', { class: 'check launch-may-start', hidden: true }, e.mayStartAgents, ' May start agents (the session can start more sessions)'),
+      mayStartAbsent: h('p', { class: 'note launch-may-start-absent', hidden: true }, 'Not with Headless'),
+      coordinatorRole: field('Role (coordinators only)', e.coordinatorRole),
       prompt: field('First message', e.prompt, e.count),
       fleetName: field('Fleet name', e.fleetName, e.fleetNameError),
     };
@@ -345,7 +355,7 @@ export class LaunchPanel {
       h('summary', { 'aria-describedby': 'launch-more-description' }, h('span', { class: 'launch-more-title' }, 'More options'), e.moreSummary),
       e.moreDescription,
       h('div', { class: 'launch-more-body' },
-        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'headlessNeeds', 'plan'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete, e.unlisted] : [e.fields[name]])));
+        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'headlessNeeds', 'headlessAbsent', 'plan', 'mayStartAgents', 'mayStartAbsent', 'coordinatorRole'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete, e.unlisted] : [e.fields[name]])));
     e.more.open = this.#readMoreOpen();
     e.form = h('form', { class: 'launch-form', novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.#press(); } },
       e.fields.agent, e.fields.workspace, e.resumeLink, e.fields.prompt, e.fields.fleetName, e.more,
@@ -695,13 +705,17 @@ export class LaunchPanel {
     const o = this.#options;
     const worktree = o?.workspaces.find((w) => w.label === e.workspace.value)?.isolate === true;
     const agent = this.#agent(e.agent.value);
-    const offered = agent?.id === 'copilot' ? (o?.headless ?? agent.headless) === true : agent?.id === 'codex' && agent.headless;
     // #8558: only with the permissions a headless launch needs (a headless session cannot answer permission prompts): the machine's for
     // Copilot, and Allow all for Codex, whose approval requests nothing answers yet. With others it hides and says so.
     const needs = agent?.id === 'codex' ? ALLOW_ALL : o?.headlessPermissions;
-    const shown = offered && !this.#resumable() && !worktree;
+    const resumable = this.#resumable();
+    // ui.md 6.15 rule 4: where the tick is absent, why, in its place.
+    const absent = headlessAbsent({ agent, machineHeadless: o?.headless, resumed: !!resumable, isolate: worktree, machine: this.#target?.machineName });
+    const shown = !absent;
     e.fields.headless.hidden = !(shown && (!needs || e.permissions.value === needs));
     e.fields.headlessNeeds.hidden = !(shown && e.fields.headless.hidden);
+    e.fields.headlessAbsent.hidden = !absent;
+    if (e.fields.headlessAbsent.textContent !== (absent ?? '')) { e.fields.headlessAbsent.textContent = absent ?? ''; }
     e.headless.checked = this.#headlessFor[agent?.id] === true;
     // Effort and context stay shown, and are sent, with Copilot's Headless ticked: its headless start applies them as a console one does
     // (#8288, #8424). A ticked headless Codex launch still hides them and sends neither: nothing applies them there yet.
@@ -711,6 +725,13 @@ export class LaunchPanel {
     // it was not picked in sight for.
     e.fields.plan.hidden = !(ticked && agent?.id === 'codex' && agent.plan);
     if (e.fields.plan.hidden) { e.plan.checked = false; }
+    // May start agents (LaunchViewModel ShowMayStartAgents): where the host's agent launch switch is on, for a new session of an agent
+    // other than Codex, and not with Headless ticked, which says so in its place. Hidden, it sends no agentScope.
+    const mayStart = o?.agentLaunch === true && !resumable && !!agent && agent.id !== 'codex';
+    e.fields.mayStartAgents.hidden = !(mayStart && !ticked);
+    e.fields.mayStartAbsent.hidden = !(mayStart && ticked);
+    // A coordinator's role is for a new session only.
+    e.fields.coordinatorRole.hidden = !!resumable;
   }
 
   #agent(id) { return this.#options?.agents.find((a) => a.id === id) ?? null; }
@@ -747,6 +768,9 @@ export class LaunchPanel {
     if (e.permissions.value !== ALLOW_ALL) { parts.push(label(e.permissions)); }
     if (!e.fields.headless.hidden && !e.headless.checked) { parts.push('Headless off'); }
     if (!e.fields.plan.hidden && e.plan.checked) { parts.push('Plan mode'); }
+    if (!e.fields.mayStartAgents.hidden && !e.mayStartAgents.checked) { parts.push('May not start agents'); }
+    const role = e.coordinatorRole.value.trim();
+    if (!e.fields.coordinatorRole.hidden && role) { parts.push(`Role ${role}`); }
     return parts;
   }
 
@@ -957,6 +981,10 @@ export class LaunchPanel {
     if (!e.fields.headless.hidden && e.headless.checked) { launch.headless = true; }
     // Omitted unless ticked, never false: a host from before the field sees the request it always saw.
     if (!e.fields.plan.hidden && e.plan.checked) { launch.plan = true; }
+    // Omitted unless shown and ticked (LaunchViewModel AgentScope): never for Headless, Codex or a resume.
+    if (!e.fields.mayStartAgents.hidden && e.mayStartAgents.checked) { launch.agentScope = 'read+reply+launch'; }
+    const role = e.coordinatorRole.value.trim();
+    if (!e.fields.coordinatorRole.hidden && role) { launch.coordinatorRole = role; }
     return launch;
   }
 
@@ -1011,6 +1039,7 @@ export class LaunchPanel {
     }
     this.#jumped = null;
     this.#localLine = null;
+    this.#mayStartEdited = false;
     this.#refusedResume = launch.resume ?? null;
     this.launched(target.hostId);
     this.service.submit({ hostId: target.hostId, launch });
@@ -1348,7 +1377,11 @@ export class LaunchPanel {
     // unless ticked again (Try again resends the launch as it was), and ticked again after a launch starts. Codex's is off after either.
     const failed = entry?.state === 'failed' || (entry?.state === 'done' && entry.outcome === 'refused');
     const started = entry?.state === 'done' && ['started', 'unconfirmed'].includes(entry.outcome);
-    if (failed || started) { this.#headlessFor = { copilot: started, codex: false }; this.#drawHeadless(); }
+    if (failed || started) { this.#headlessFor = { copilot: started, codex: false }; }
+    // May start agents is ticked again after a launch starts, unless changed since it went (LaunchViewModel.cs:901).
+    if (started && !this.#mayStartEdited) { this.els.mayStartAgents.checked = true; }
+    if (entry?.state === 'done' && entry.outcome === 'started') { this.els.coordinatorRole.value = ''; }
+    if (failed || started) { this.#drawHeadless(); this.#drawMore(); }
     if (entry?.state !== 'done') { return; }
     if (entry.outcome === 'refused' && entry.answer?.resume && hostId === this.#target?.hostId) { this.#refusedResume = entry.answer.resume; }
     if (started && hostId === this.#target?.hostId && entry.answer?.resume && entry.answer.resume === this.#refusedResume) { this.#refusedResume = null; this.#resumeGone = false; }

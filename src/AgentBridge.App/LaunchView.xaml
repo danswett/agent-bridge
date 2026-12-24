@@ -236,11 +236,17 @@
                                 Text="Headless needs Allow all: a headless session cannot answer permission prompts, so with Ask it starts in a console."
                                 Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap" AutomationProperties.AutomationId="LaunchHeadlessNeedsAllowAll"
                                 Visibility="{x:Bind local:Ui.Show(ViewModel.ShowHeadlessNeedsAllowAll), Mode=OneWay}" />
+                            <TextBlock
+                                Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap" AutomationProperties.AutomationId="LaunchHeadlessAbsent"
+                                Text="{x:Bind ViewModel.HeadlessAbsent, Mode=OneWay}" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowHeadlessAbsent), Mode=OneWay}" />
                             <CheckBox
                                 Content="May start agents (the session can start more sessions)"
                                 AutomationProperties.AutomationId="LaunchMayStartAgents"
                                 Visibility="{x:Bind local:Ui.Show(ViewModel.ShowMayStartAgents), Mode=OneWay}"
                                 IsChecked="{x:Bind ViewModel.MayStartAgents, Mode=TwoWay}" />
+                            <TextBlock
+                                Text="Not with Headless" Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap" AutomationProperties.AutomationId="LaunchMayStartAgentsAbsent"
+                                Visibility="{x:Bind local:Ui.Show(ViewModel.ShowMayStartAgentsAbsent), Mode=OneWay}" />
                             <TextBox
                                 Header="Role (coordinators only)"
                                 AutomationProperties.AutomationId="LaunchCoordinatorRole"

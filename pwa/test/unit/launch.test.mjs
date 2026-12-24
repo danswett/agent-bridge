@@ -135,6 +135,26 @@ test('launch options leave out launchers this app does not know and anything unr
   assert.deepEqual([o.agents[0].headless, o.agents[0].plan], [false, false]);
   const codex = readLaunchOptions({ agents: [{ id: 'codex', label: 'Codex', kind: 'codex', headless: true, plan: true }, { id: 'copilot', label: 'Copilot', kind: 'copilot', headless: 'yes', plan: 1 }] }).agents;
   assert.deepEqual(codex.map((a) => [a.headless, a.plan]), [[true, true], [false, false]]);
+  // The agent launch switch (v1-launch.md agentScope): only a stated true offers May start agents.
+  assert.equal(o.agentLaunch, false);
+  assert.equal(readLaunchOptions({ agentLaunch: true }).agentLaunch, true);
+  assert.equal(readLaunchOptions({ agentLaunch: 'true' }).agentLaunch, false);
+});
+
+test('where Headless cannot apply, one line says why, and none where it can (ui.md 6.15 rule 4)', () => {
+  const copilot = { id: 'copilot', label: 'Copilot', headless: false };
+  const codex = { id: 'codex', label: 'Codex', headless: false };
+  const at = (o) => launch.headlessAbsent({ agent: copilot, machineHeadless: true, resumed: false, isolate: false, machine: 'DEV', ...o });
+  assert.equal(at({}), null);
+  assert.equal(at({ resumed: true }), "Headless isn't available for a resumed session");
+  assert.equal(at({ isolate: true }), "Headless isn't available for an isolated workspace");
+  assert.equal(at({ machineHeadless: false }), "Headless isn't available on DEV");
+  assert.equal(at({ machineHeadless: null }), "Headless isn't available on DEV");
+  assert.equal(at({ machineHeadless: null, agent: { ...copilot, headless: true } }), null);
+  assert.equal(at({ agent: codex }), "Headless isn't available for Codex");
+  assert.equal(at({ agent: { ...codex, headless: true } }), null);
+  assert.equal(at({ agent: { id: 'claude', label: 'Claude Code', headless: true } }), "Headless isn't available for Claude Code");
+  assert.equal(at({ agent: null }), null);
 });
 
 test('launch options keep well-formed resumable omissions without requiring a known reason', () => {
