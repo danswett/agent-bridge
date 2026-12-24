@@ -417,6 +417,15 @@ export function watchMoves({ holder, controls, also = [], skip = () => false, mo
     },
     // Where they are now, as the place to measure moves from (a new set of answers drawn).
     settle() { was = null; read(false); },
+    // The app scrolled el by `by` where the browser doesn't anchor (WebKit), to keep what a reader
+    // sees in place or to pin the latest: not a scroll to take off, as anchoring isn't. Whatever moved anyway (something
+    // that changed between the top of the view and the answers) is read now. Says whether it moved.
+    kept(el, by) {
+      let i = 0;
+      for (let below = holder; below.parentElement && below.parentElement !== el; below = below.parentElement) { i += 1; }
+      if (was && wasBy[i]) { wasBy[i][0] += by; }
+      return read(true) === true;
+    },
     // Read now, as a click comes (#491): something laid out since the last frame's read (an update
     // in the task just before the click) is found before the click is let through, not a frame
     // later. Nothing the person did is exempt here. Says whether it found a move.
@@ -685,8 +694,6 @@ export class SessionCard {
     e.reasoningText = h('p', { class: 'plain' });
     e.reasoning = h('details', { class: 'reasoning', hidden: true }, h('summary', null, 'Show reasoning'), e.reasoningText);
     e.reasoning.addEventListener('toggle', () => {
-      // Reading a disclosure spends any pending initial-history placement.
-      this.#placed = true;
       e.reasoning.querySelector('summary').textContent = e.reasoning.open ? 'Hide reasoning' : 'Show reasoning';
     });
     e.truncated = h('p', { class: 'note truncated', hidden: true }, 'Earlier text not shown: the response was longer than the machine sends.');
@@ -913,7 +920,10 @@ export class SessionCard {
     this.historyStore?.live(this.hostId, s);
     if (this.#unwatch) { this.#drawTurns(); }
     const e = this.els;
-    const state = sessionStatus(s);
+    // #6853: the queue figure is the host's word only while its machine is synced. Away, back but
+    // its snapshot still confirming, or in a return's grace, every surface drops it.
+    const figure = this.#stale ? { ...s, queueDeferral: s.queueDeferral && { ...s.queueDeferral, pendingCount: null } } : s;
+    const state = sessionStatus(figure);
     for (const el of [this.element, this.view]) {
       el.dataset.id = s.id;
       if (this.hostId) { el.dataset.hostId = this.hostId; }
@@ -954,7 +964,7 @@ export class SessionCard {
     // Rule 7 on a row: "Driven by an agent" in agent colour, in place of the status words; not over
     // rules 10-12 (#800), which say what is wrong. The glyph keeps the driven badge either way.
     const drivenDrawn = rw.driven && !ATTENTION_RULES.has(rw.rule);
-    const queue = stale ? null : queueSummary(s);
+    const queue = queueSummary(figure);
     const laneBadge = stale ? null : s.queueDeferral?.laneError ? 'Lane parked' : s.status === 'errored' ? 'Errored' : null;
     const badgeFirst = !stale && s.status === 'errored';
     const firstFact = drivenDrawn ? 'Driven by an agent' : badgeFirst ? laneBadge : rw.facts[0];
@@ -976,7 +986,7 @@ export class SessionCard {
     // does, or a driven row needing sign-in reads "Driven by an agent" over "Needs sign-in".
     // A status fact can carry a delegate's name, read without its commas there, as in the
     // glyph's name (§9.2).
-    const remaining = statusWithoutQueue(s, rw);
+    const remaining = statusWithoutQueue(figure, rw);
     this.#rowName = {
       drawn: [title, aloud(firstFact), this.labelled && this.machineName ? this.machineName : where, badgeFirst ? null : laneBadge, queue],
       unsaid: [
@@ -1463,6 +1473,7 @@ export class SessionCard {
     if (selected) {
       if (this.#fromRow) {
         this.#placed = false;
+        this.#bottomed = false;
         this.#follow.open();
       }
       this.#openTurns();
@@ -1626,6 +1637,8 @@ export class SessionCard {
   #historyPage = 0;
   #follow;
   #placed = false;
+  // A draw pinned this view; a disclosure read first spends #placed without pinning (#9573).
+  #bottomed = false;
 
   // Read input that reached the scroller before its scroll event was dispatched.
   #sticking() {
@@ -1648,8 +1661,21 @@ export class SessionCard {
     sc.addEventListener('keydown', (ev) => { if (['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' '].includes(ev.key)) { gesture(); } });
     this.els.scroll.addEventListener('scroll', () => {
       this.#sticking();
+      // A placed view that comes back to the bottom may be pinned there again (#9697).
+      if (this.#placed && this.#follow.reading) { this.#bottomed = true; }
       if (performance.now() - gestureAt < 1000) { this.#nearTop(); }
-    }, { passive: true });
+    }, { passive: true });    // Any reasoning disclosure, live or stored, spends a pending initial placement. Opening one moves the
+    // view off the pin; closing one can return it to the bottom with no scroll event (WebKit) (#9697).
+    sc.addEventListener('toggle', (ev) => {
+      if (!ev.target.matches?.('details.reasoning, details.history-reasoning')) { return; }
+      this.#placed = true;
+      this.#bottomed = false;
+      if (!ev.target.open) {
+        this.#follow.read();
+        this.#bottomed = this.#follow.reading;
+      }
+    }, true);
+
     this.#unwatch = this.historyStore.watch(this.hostId, this.#s.id, (_snapshot, change) => {
       if (change.kind === 'newest') { this.#historyPage++; }
       this.#drawTurns();
@@ -1714,6 +1740,26 @@ export class SessionCard {
     return shown;
   }
 
+  // Without scroll anchoring (WebKit), what is at the top of a reader's view is kept there across
+  // change(), wherever the change was; a follower, or a browser that anchors, is left alone.
+  #pinRead(change) {
+    const sc = this.els.scroll;
+    const doc = sc.ownerDocument;
+    if (this.#sticking() || browserAnchors(doc) || !sc.getClientRects().length) { change(); return; }
+    const box = sc.getBoundingClientRect();
+    const probe = (doc.elementsFromPoint?.(box.left + box.width / 2, box.top + 1) ?? []).find((el) => el !== sc && sc.contains(el));
+    const at = probe?.getBoundingClientRect().top;
+    change();
+    // A probe hidden by the change has no box; its 0 is not a move (#9574).
+    if (!probe?.isConnected || !sc.contains(probe) || !probe.getClientRects().length) { return; }
+    const moved = probe.getBoundingClientRect().top - at;
+    if (Math.abs(moved) < 1) { return; }
+    const was = sc.scrollTop;
+    const keep = () => { sc.scrollTop = was + moved; };
+    if (this.collapse) { this.collapse.appScroll(keep); } else { keep(); }
+    this.#follow.remember();
+    this.#moves?.kept(sc, sc.scrollTop - was);
+  }
   #drawTurns() {
     const full = this.historyStore.get(this.hostId, this.#s.id);
     const kept = this.#trimClosed(full.turns);
@@ -1729,24 +1775,31 @@ export class SessionCard {
     });
     this.#renderMessageTimes(full);
     const slot = this.els.question;
+    const asked = this.#s.question && this.#s.question.id !== this.#slotQuestion;
     if (this.#s.question) { this.#slotQuestion = this.#s.question.id; } else if (!slot.hasChildNodes()) { this.#slotQuestion = null; }
     const sc = this.els.scroll;
     const readAt = !this.turns.latest && !this.#sticking() ? sc.scrollTop : null;
+    // Only a view already at the bottom is re-pinned there; a reader at the top stays put, and a question just asked is brought into sight instead (#9652).
+    const pinned = this.#sticking() && this.#follow.following && sc.scrollTop > 0 && !asked;
     const records = new Map(this.#closed.map((r) => [r.questionId, r.element]));
     if (this.#receipt && this.#s.question && this.#receipt.questionId !== this.#s.question.id) { records.set(this.#receipt.questionId, this.#receipt.element); }
     const inline = { slot, questionId: this.#slotQuestion, activeId: this.#s.question?.id, records, kept };
-    const current = this.#follow.snapshot({ ...full, turns }, inline);
-    const snapshot = current.more && this.#atCap(full) ? { ...current, more: false, start: { limited: true } } : current;
-    // A scrolled reader keeps frozen message content, but not a stale question placement.
-    const shown = snapshot.turns.map((t) => {
-      const source = turns.find((x) => x.id === t.id);
-      const wanted = source?.parts.filter((p) => p.kind === 'question' && local.some((r) => r.questionId === p.question?.id)) ?? [];
-      const parts = t.parts.filter((p) => p.kind !== 'question' || !local.some((r) => r.questionId === p.question?.id)
-        || wanted.some((q) => q.question.id === p.question.id));
-      parts.push(...wanted.filter((p) => !parts.some((q) => q.kind === 'question' && q.question?.id === p.question.id)));
-      return this.#withQuestionParts(t, parts);
+    // WebKit doesn't anchor: what a reader has at the top stays there while the live exchange and history redraw.
+    let drawn = false;
+    this.#pinRead(() => {
+      const current = this.#follow.snapshot({ ...full, turns }, inline);
+      const snapshot = current.more && this.#atCap(full) ? { ...current, more: false, start: { limited: true } } : current;
+      // A scrolled reader keeps frozen message content, but not a stale question placement.
+      const shown = snapshot.turns.map((t) => {
+        const source = turns.find((x) => x.id === t.id);
+        const wanted = source?.parts.filter((p) => p.kind === 'question' && local.some((r) => r.questionId === p.question?.id)) ?? [];
+        const parts = t.parts.filter((p) => p.kind !== 'question' || !local.some((r) => r.questionId === p.question?.id)
+          || wanted.some((q) => q.question.id === p.question.id));
+        parts.push(...wanted.filter((p) => !parts.some((q) => q.kind === 'question' && q.question?.id === p.question.id)));
+        return this.#withQuestionParts(t, parts);
+      });
+      drawn = this.turns.render({ ...snapshot, turns: shown }, this.#follow.shown?.activity.turn ?? null, inline);
     });
-    const drawn = this.turns.render({ ...snapshot, turns: shown }, this.#follow.shown?.activity.turn ?? null, inline);
     this.#syncStoredLatest();
     // Not in a turn (none holds it, or the history is not drawn): back where the live exchange ends.
     const questionHost = this.#follow.questionHost ?? this.els.stream;
@@ -1779,8 +1832,19 @@ export class SessionCard {
     // a pressed mouse or one resting on the view (ui.md §5.3): the view stays put.
     const held = this.#placed && (this.#touches || this.#pressing || this.#hovering);
     if (this.#sticking() && drawn && sc.getClientRects().length && !held) {
-      this.#follow.after(!this.#placed);
-      if (full.phase !== 'loading' || full.turns.length) { this.#placed = true; }
+      // WebKit re-pins a placed view to the bottom; answers that slide with it are the app's move,
+      // not the reader's scroll, so they take no click for a moment (#9554).
+      // Only a view this draw pinned re-pins: one a disclosure placed first stays put (#9573).
+      const repin = this.#placed && this.#bottomed && pinned && !(this.#s.question && this.collapse?.covered() > 0) && !browserAnchors(sc.ownerDocument);
+      const before = sc.scrollTop;
+      // A scroll the app makes leaves the header as it was.
+      const follow = () => this.#follow.after(!this.#placed || repin);
+      if (repin && this.collapse) { this.collapse.appScroll(follow); } else { follow(); }
+      if (repin && sc.scrollTop !== before) { this.#moves?.kept(sc, sc.scrollTop - before); }
+      if (full.phase !== 'loading' || full.turns.length) {
+        if (!this.#placed) { this.#bottomed = true; }
+        this.#placed = true;
+      }
     }
     // Replacement can move the question after the history anchor aimed its smooth scroll.
     this.#keepRevealed();

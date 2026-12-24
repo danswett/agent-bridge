@@ -11,6 +11,8 @@ internal sealed record DeliveryOfferStatus(DeliveryOfferState State, string? Rea
     // Audit item 6: a typed item still waiting more than 30 s after its offer; Deferral is the lane's reason, if one is known.
     public bool Overdue { get; init; }
     public DeliveryDeferral? Deferral { get; init; }
+    // #6850: the lane the item was journaled in ("urgent", "normal" or "fyi"), so a retry or replay reports the original.
+    public string? Priority { get; init; }
 }
 internal sealed record DeliveryDeferral(string Reason, DateTimeOffset Since);
 
@@ -189,7 +191,8 @@ internal sealed partial class DeliveryLaneScheduler
                 recoverable.Add(request);
             }
             fences[(target, id)] = new(sender, current, Revoked, dispatch, verifiedPrincipal);
-            Enqueue(target, header, body, MailboxSenderClass.Of(sender), granted, preview, priority?.Topic);
+            Enqueue(target, header, body, MailboxSenderClass.Of(sender), granted, preview, priority?.Topic,
+                ownerNormal: sender.Owner && priority is { Priority: "normal" });
             if (granted is null && !sender.Owner && priority?.Topic is { } topic) { Supersede(target, id, topic, sender, verifiedPrincipal, notices); }
             return Query(request, target, sender);
         } }
@@ -283,6 +286,7 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 Overdue = overdue,
                 Deferral = !overdue ? null : refusal is not null ? new("targetRefusesInput", refusedSince[target]) : LaneDeferral(target),
+                Priority = record.Header.Priority,
             };
         }
     }
@@ -554,7 +558,7 @@ internal sealed partial class DeliveryLaneScheduler
                 if (authority.Principal is { } principal && Summary(session, principal, item, handedOff.Select(m => m.Item), geometry) is { } built)
                 { (summary, counted) = built; }
                 return string.Join("  ", handedOff.Select(member => authority.Principal is null
-                    ? DeliveryEnvelope.Format(member.Header, member.Item.Body) : member.Item.Body));
+                    ? Text(member.Header, member.Item) : member.Item.Body));
             }
         }
         try
