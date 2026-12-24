@@ -1,6 +1,9 @@
 using System.Net;
+using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Launch;
+using AgentBridge.Protocol;
+using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -104,5 +107,47 @@ public sealed class ReviewClaimRelaunchTests : IDisposable
         using var http = new HttpClient(reply);
         Assert.Equal(expected, await ReviewClaimSweeper.LiveHeadAsync(http, ReviewClaimSweeper.Parse(Key)!, CancellationToken.None));
         Assert.Equal("https://api.github.com/repos/danswett/agent-bridge/pulls/6894", reply.Asked!.ToString());
+    }
+
+    const string Roles = """{"reader-gpt":{"kind":"reviewer","agent":"copilot","models":[{"model":"gpt-6-sol","effort":"high"}],"brief":"Read only."}}""";
+
+    (ReviewClaimHostActions Host, List<(AgentCredential Caller, JsonElement Body)> Sent, AgentCredential Caller) HostActions(string config)
+    {
+        File.WriteAllText(Path.Combine(folder, HostSettings.FileName), config);
+        var caller = new AgentCredentials(folder, "machine").HostCaller(ReviewClaimHostActions.Principal);
+        var sent = new List<(AgentCredential, JsonElement)>();
+        return (new ReviewClaimHostActions(new HttpClient(), () => caller, (c, data) =>
+        {
+            sent.Add((c, data.Clone()));
+            return Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = "s-new" });
+        }, folder), sent, caller);
+    }
+
+    // P2b: the relaunch is the catalog role reader-<family>, its brief before the head prompt, in agents.reviewClaims.relaunchWorkspace,
+    // under the same claim key and a new request id, as the host's review-sweeper caller.
+    [Fact]
+    public async Task The_host_relaunch_launches_the_family_catalog_role_in_the_set_workspace_under_the_same_claim()
+    {
+        var (host, sent, caller) = HostActions("""{"agents":{"reviewClaims":{"relaunchWorkspace":"App"}},"fleet":{"roles":""" + Roles + "}}");
+
+        Assert.Equal("s-new", await host.RelaunchAsync(ReviewClaimSweeper.Parse(Key)!, "Review it.", CancellationToken.None));
+        var (who, body) = Assert.Single(sent);
+        Assert.Same(caller, who);
+        var r = body.Deserialize<LaunchRequest>(ProtocolJson.Options)!;
+        Assert.True(Guid.TryParseExact(r.Request, "D", out _));
+        Assert.Equal(("copilot", "App", "gpt-6-sol", "high", "reviewer", Key, "Read only.\n\nReview it."),
+            (r.Agent, r.Workspace, r.Model, r.Effort, r.DisplayRole, r.Claim, r.Prompt));
+        Assert.Null(AgentLaunchRequestCheck.Check(body, [], false));
+    }
+
+    [Theory]
+    [InlineData("""{"fleet":{"roles":""" + Roles + "}}")]
+    [InlineData("""{"agents":{"reviewClaims":{"relaunchWorkspace":"App"}},"fleet":{"roles":{"reader-sonnet":{"kind":"reviewer","agent":"copilot","models":[{"model":"m"}]}}}}""")]
+    [InlineData("""{"agents":{"reviewClaims":{"relaunchWorkspace":"App"}},"fleet":{"roles":{"reader-gpt":{"kind":"reviewer","models":[{"model":"m"}]}}}}""")]
+    public async Task Without_a_relaunch_workspace_a_family_role_or_its_agent_nothing_is_launched(string config)
+    {
+        var (host, sent, _) = HostActions(config);
+        Assert.Null(await host.RelaunchAsync(ReviewClaimSweeper.Parse(Key)!, "Review it.", CancellationToken.None));
+        Assert.Empty(sent);
     }
 }

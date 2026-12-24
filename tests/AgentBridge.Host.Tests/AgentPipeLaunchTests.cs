@@ -76,6 +76,29 @@ public sealed class AgentPipeLaunchTests : IDisposable
     string[] AuditRows() => Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "launches-*.jsonl")
         .SelectMany(File.ReadAllLines).Where(l => l.Contains("\"refused\"")).ToArray();
 
+    // #6894 P2b: the host's review-sweeper caller launches through every check of an agent launch, as its own principal. It exists only in
+    // this process and is never saved, so a copy of it (all a pipe or relay caller could present) is not live and launches nothing.
+    [Fact]
+    public async Task The_host_review_sweeper_launches_as_its_own_principal_and_a_copy_of_it_is_refused()
+    {
+        var pipe = Open();
+        var host = pipe.Credentials.HostCaller(ReviewClaimHostActions.Principal);
+        Assert.Same(host, pipe.Credentials.HostCaller(ReviewClaimHostActions.Principal));
+        Assert.Equal("agent:machine/review-sweeper", pipe.Credentials.PrincipalOf(host));
+        Assert.True(pipe.Credentials.IsLive(host));
+        Assert.DoesNotContain("review-sweeper", File.ReadAllText(Path.Combine(folder, AgentCredentials.FileName)));
+
+        Assert.Equal(LaunchOutcome.Started, (await pipe.Launch.LaunchAsync(host, Body())).Outcome);
+        Assert.Equal(1, launcher.Launches);
+
+        var copy = host with { };
+        Assert.False(pipe.Credentials.IsLive(copy));
+        var refused = await pipe.Launch.LaunchAsync(copy, Body(Guid.NewGuid().ToString("D")));
+        Assert.Equal(LaunchOutcome.Refused, refused.Outcome);
+        Assert.Contains("no longer live", refused.Reason);
+        Assert.Equal(1, launcher.Launches);
+    }
+
     // #5650: the host's idle end finds the launch's provenance from the stored record id alone, as the launcher derived it.
     [Fact]
     public void A_stored_pipe_record_id_maps_to_the_launcher_id_and_no_other_record_does()

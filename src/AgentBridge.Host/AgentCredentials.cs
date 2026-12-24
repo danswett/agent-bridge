@@ -704,6 +704,18 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
             ? credential.Principal ?? throw new ArgumentException("script credential has no principal", nameof(credential))
             : SessionPrincipal(credential.Session);
 
+    // #6894 P2b: this host's own caller (review-sweeper): agent:<machine>/<name>, depth 0, the launch scope. Made here and held only in
+    // memory: it has no token, is never written to the file and never crosses the pipe or relay, so only this instance is live.
+    AgentCredential? host;
+    public AgentCredential HostCaller(string name)
+    {
+        lock (gate)
+        {
+            return host ??= new AgentCredential($"host-{name}", name, "host", Environment.ProcessId, default, AgentProtocol.ScopeReadReplyLaunch, 0, [],
+                time.GetUtcNow(), DateTimeOffset.MaxValue);
+        }
+    }
+
     internal string SessionPrincipal(string session) => AgentProtocol.Principal(machine, session);
 
     // The credential behind this channel's agent connection, or null when it has none or it has
