@@ -2007,7 +2007,7 @@ summary {
   margin: 0; padding: 0; color: var(--ab-text2); font-size: var(--type-meta);
 }
 .sessions-head .connection-strip[hidden] { display: none; }
-.sessions-head[data-strip="true"] > :not(.connection-strip) { visibility: hidden; }
+.sessions-head[data-strip="true"] > :not(.connection-strip, .sr-only) { visibility: hidden; }
 .end-session[data-stop="confirm"] .end-button { color: var(--ab-danger-text); font-weight: 600; }
 .end-session .stop-status { margin: 0 0 6px; }
 .end-session .resend { margin-bottom: 6px; }

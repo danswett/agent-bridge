@@ -1022,6 +1022,10 @@ export class SessionsPage {
     const stripText = connectionStripText({ away, ready: connection.ready, wasReady: this.#wasReady, selected: !!hosts.selection, detail: connection.detail });
     const strip = !!stripText;
     const stripEl = this.$('connection-strip');
+    // The strip's words go to a live region already on the page (as main.js's banners do): one
+    // unhidden with them already in it is not reliably read out. Focus moved onto it reads it instead.
+    const said = this.$('connection-said');
+    let say = strip && stripEl.textContent !== stripText;
     if (stripEl.textContent !== stripText) { stripEl.textContent = stripText; }
     if (stripEl.hidden === strip) {
       const head = stripEl.closest('.sessions-head');
@@ -1031,7 +1035,10 @@ export class SessionsPage {
       stripEl.hidden = !strip;
       stripEl.closest('.sessions-head').dataset.strip = strip ? 'true' : 'false';
       if (moveFocus) { stripEl.tabIndex = -1; stripEl.focus(); }
+      say = strip && !moveFocus;
+      if (!strip || moveFocus) { said.textContent = ''; }
     }
+    if (say && said.textContent !== stripText) { said.textContent = stripText; }
     this.#drawCount(hosts.sessions.size);
   }
 
