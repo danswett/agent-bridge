@@ -1114,6 +1114,19 @@ even if hello was stale. A host implementing queue delivery supplies it on every
 Slice 1 defines the contract and models only; hosts must not advertise queue support
 until the delivery path implements it.
 
+**Owner normal and urgent (#6850).** On the host's owner reply lane, `mode: "queue"` is
+the owner's normal priority: the reply never joins the running turn; it takes an agent's
+normal send's path. With `agentMessaging.copilotBusyQueue` off (the default) it waits for
+the session to be idle; with it on, a working Copilot gets it through its native queue
+(Ctrl+Q), which runs it after the turn. `steer`, or `mode` absent, is urgent and joins
+the running turn, as before. A normal reply offered again under a fresh id (nothing
+typed, or a cut-off paste taken back out) stays normal. The lane's result `mode` is the lane the
+reply was saved in (`queue` or `steer`); a retry or replay with another `mode` reports the
+original. Paths outside the lane (direct typing, the person mailbox, non-Copilot
+sessions) leave the result `mode` absent, which reads as `steer`. The host still does
+not advertise `sessions.reply.queue`; clients send `queue` for normal regardless, so an
+older host that ignores `mode` keeps steering.
+
 **Host-owned intent (#2568 A-i).** `ReplyRequest.Intent` is an in-process carrier,
 not a wire field or the requested `mode`. It defaults to `Unknown`. Only the host's
 current local App/HostCli classification or a current pinned-person relay lease
@@ -1381,8 +1394,9 @@ blob store where the host offers `sessions.attach.blob`
 (below) and types the reply as agent-ha-bridge does: `@<path>` for each file, in order,
 then the text, one line, then the submit key chosen by `mode`: `@C:\…\attachments\9f2c…-screenshot.png What do you
 see?`. Copilot CLI attaches a file a prompt mentions that way. A path can't hold
-whitespace (nothing quotes it), so a host whose folder has a space in its path refuses
-replies with attachments. The text rules above apply to the text alone, so a reply of
+whitespace (nothing quotes it), so a host whose folder has a space in its path stages
+under the folder's 8.3 short name, and refuses replies with attachments only when the
+volume gives it none. The text rules above apply to the text alone, so a reply of
 files only is allowed, and one whose text starts with `/` or `!` is still refused.
 
 **Names and types.** Any file is accepted. A host keeps a safe form of the name: the

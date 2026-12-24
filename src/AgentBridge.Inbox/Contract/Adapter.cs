@@ -41,7 +41,10 @@ public enum CancelScope { Turn, Session }
 public sealed record AdapterResult(Outcome Outcome, string? NativeId = null, string? Reason = null, bool ProvenNoEffect = false, ReceiptState? State = null);
 // Stated: the adapter's own word for the phase. Left unsaid (every adapter before steering), an open turn is Working and none is Idle,
 // so nothing reads as Background unless an adapter that can tell says so.
-public sealed record RuntimeSnapshot(string? TurnId, IReadOnlySet<Guid> OpenQuestions, TurnPhase? Stated = null)
+// Unshown: requests of the open turn that the adapter could not open as questions (it raised a request-unopened event for each), so
+// nothing can answer them: the turn waits on them until it is cancelled or the runtime withdraws them. Zero for every adapter that
+// has no such request.
+public sealed record RuntimeSnapshot(string? TurnId, IReadOnlySet<Guid> OpenQuestions, TurnPhase? Stated = null, int Unshown = 0)
 {
     public TurnPhase Phase => Stated ?? (TurnId is null ? TurnPhase.Idle : TurnPhase.Working);
 }
