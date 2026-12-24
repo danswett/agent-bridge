@@ -981,6 +981,31 @@ public sealed class IntakeTests : IDisposable
         Assert.False(File.Exists(Path.Combine(_f.CodexRegistrations, "s.json")));
     }
 
+    // #6584: the session watch hears an ended registration's clean exit before it is deleted, bound to its process.
+    [Fact]
+    public void An_ended_Codex_registration_is_reported_with_its_process_before_it_is_pruned()
+    {
+        _f.CodexRegistration("s", 63, null, updated: Fixture.T0.AddMinutes(-5));
+        Spooled("0001", "codex", "hook", new { session_id = "s", hook_event_name = "SessionEnd" });
+        var pruned = new List<(AgentKind, string, int, bool)>();
+        var path = Path.Combine(_f.CodexRegistrations, "s.json");
+        var intake = new HookIntake(new HookIntakeOptions
+        {
+            RuntimeRoot = _f.Runtime,
+            ClaudeHome = _f.ClaudeHome,
+            UseFileSystemWatcher = false,
+            PruneInterval = TimeSpan.Zero,
+            EndedPruned = (agent, id, pid) => pruned.Add((agent, id, pid, File.Exists(path))),
+        }, _f.Processes, _f.Time, _log.Add);
+        _intakes.Add(intake);
+
+        intake.Pass();
+        intake.Pass();
+
+        Assert.False(File.Exists(path));
+        Assert.Equal([(AgentKind.Codex, "s", 63, true)], pruned);
+    }
+
     // Copilot on #813: standing back because the claim failed is not standing back for the daemon.
     // Nobody here took the spool in, so a SessionEnd still in it leaves Codex's endings unsettled.
     [Fact]

@@ -35,6 +35,9 @@ public sealed class HookIntakeOptions
     // ended session's registration was gone before it was read, and read as a death.
     public Func<bool> KeepEndings { get; init; } = () => false;
 
+    // Told (agent, session, pid) just before an ended registration is deleted, so the session watch keeps that clean exit (#6584).
+    public Action<AgentKind, string, int>? EndedPruned { get; init; }
+
     // A Claude registration whose process has gone is deleted once it is this old; a Codex one
     // with no process recorded likewise. ($script:ClaudeSessionStaleMinutes, CodexSessionStaleMinutes.)
     public TimeSpan StaleAfter { get; init; } = TimeSpan.FromMinutes(240);
@@ -944,6 +947,11 @@ public sealed class HookIntake : IHookNotices, IAsyncDisposable
                 if (!running && (ended || pid > 0 || stale))
                 {
                     if (!Ours()) { return; }
+                    if (ended && pid > 0)
+                    {
+                        try { _options.EndedPruned?.Invoke(AgentKind.Codex, Json.Str(doc.RootElement, "SessionId")!, pid); }
+                        catch (Exception e) { _log($"hook intake: ended-prune notice failed ({e.GetType().Name})"); }
+                    }
                     Delete(file);
                 }
             }

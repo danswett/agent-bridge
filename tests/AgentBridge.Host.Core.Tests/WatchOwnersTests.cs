@@ -148,7 +148,36 @@ public class WatchOwnersTests
         rig.Now = T.AddMinutes(1);
         rig.Pass(loop);
         Assert.Empty(rig.Sent);
-        Assert.Equal([("aaaaaaaa-1", Launched, T.AddMinutes(1))], rig.Noted);
+        // A stop closes its record when it happens; a clean exit when the watch reads it.
+        Assert.Equal([("aaaaaaaa-1", Launched, how == "stop" ? T : T.AddMinutes(1))], rig.Noted);
+    }
+
+    [Fact]
+    public void A_stop_between_samples_closes_its_exact_record_with_no_watch_pass()
+    {
+        var rig = new Rig();
+        rig.Launch("aaaaaaaa-1");
+        rig.Owners.Stopped("aaaaaaaa-1", 40, Launched);
+        Assert.Equal([("aaaaaaaa-1", Launched, T)], rig.Noted);
+    }
+
+    [Theory]
+    [InlineData(40, true)]
+    [InlineData(41, false)]
+    public void A_clean_exit_pruned_before_the_watch_reads_it_is_still_not_R3_for_that_process(int pid, bool explained)
+    {
+        var rig = new Rig();
+        rig.Launch("aaaaaaaa-1");
+        rig.Live = [S("aaaaaaaa-1", SessionStatus.Working, T)];
+        var loop = rig.Loop();
+        rig.Pass(loop);
+        rig.Owners.EndedPruned(AgentKind.Copilot, "aaaaaaaa-1", pid);
+        rig.Owners.Observe(rig.Live, held: false);
+        rig.Vanish("aaaaaaaa-1");
+        rig.Now = T.AddMinutes(1);
+        rig.Pass(loop);
+        Assert.Equal(explained ? [] : ["1 session needs you|1 missing: aaaaaaaa"], rig.Sent);
+        Assert.Equal(explained ? [("aaaaaaaa-1", Launched, T.AddMinutes(1))] : [], rig.Noted);
     }
 
     [Theory]
@@ -166,7 +195,8 @@ public class WatchOwnersTests
         rig.Now = T.AddMinutes(1);
         rig.Pass(loop);
         Assert.Equal(["1 session needs you|1 missing: aaaaaaaa"], rig.Sent);
-        Assert.Empty(rig.Noted);
+        // The stop closes only the incarnation it named, never the bound one by its start alone; the watch explains nothing.
+        Assert.Equal(pid == 40 ? [("aaaaaaaa-1", Launched.AddSeconds(laterSeconds), T)] : [], rig.Noted);
     }
 
     [Fact]

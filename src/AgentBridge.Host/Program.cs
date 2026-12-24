@@ -741,9 +741,18 @@ async Task<int> ServeAsync(HostHandover handover)
         _ = push?.NotifyMachine("", machine.Name, count == 1 ? "A Copilot session could not be resumed after the app update."
             : $"{count} Copilot sessions could not be resumed after the app update.", silent: false);
     };
+    // Session watch S3 (#6584): R2 and R3 for sessions with a durable owner record, only while sessionWatch.ownerRules is on. Off, nothing is
+    // recorded or read and the watch is R1 only, as before.
+    var ownerRecords = settings.SessionWatchOwnerRules ? new OwnerRecordStore(identity.Folder, identity.Key, Log) : null;
+    ownerRecords?.Prune(DateTimeOffset.UtcNow);
+    var watchOwners = ownerRecords is null ? null : new WatchOwners(source.ProcessOf, ownerRecords.OwnerOf,
+        SessionEnds.For(options), ownerRecords.Ended, () => DateTimeOffset.UtcNow);
+    // A queued R3 is withdrawn once a delayed stop or clean exit explains the vanish.
+    if (push is not null && watchOwners is not null) { push.MissingExplained = watchOwners.Ended; }
     _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
-        () => source.Held is not null, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished } },
-        (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token);
+        () => source.Held is not null, new WatchSettings { Rules = watchOwners is null ? new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished }
+            : new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished, WatchRule.Idle, WatchRule.Missing } },
+        (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token, owners: watchOwners);
     // FABLE-TURNS-REVIEW step 2: the phone hears once when urgent mail is held behind a headless turn past ten minutes.
     if (push is not null)
     {
@@ -822,7 +831,8 @@ async Task<int> ServeAsync(HostHandover handover)
     AppDomain.CurrentDomain.UnhandledException += (_, e) => HostCrashes.RecordFatal(diagnosticsJournal, e.ExceptionObject, HostVersion());
     // Bound to the readiness scan once that exists: a launch asks the cached scan and never reads an agent's files.
     Func<string, bool> hooksNotSetUp = static _ => false;
-    var launcher = Launcher(source, g5, attachments, transfers, deliveryGate, restore, agentCredentials, diagnosticsJournal, machine.Name, agentAudit, id => hooksNotSetUp(id), Fenced, inputOwnership, headless);
+    var launcher = Launcher(source, g5, attachments, transfers, deliveryGate, restore, agentCredentials, diagnosticsJournal, machine.Name, agentAudit, id => hooksNotSetUp(id), Fenced, inputOwnership, headless,
+        ownerRecords is null ? null : (session, principal, launchedAt) => ownerRecords.Record(session, principal, launchedAt));
     // A headless launch a restart left unfinished is bound once its session registers, or given up (its audit's replay never reaches it).
     launcher.RecoverHeadless();
     _ = launcher.RetainResumableAsync(TimeSpan.FromMinutes(10), TimeSpan.FromHours(6), stop.Token);
@@ -886,6 +896,7 @@ async Task<int> ServeAsync(HostHandover handover)
     {
         stopper.LaunchHeld = launcher.HeldForReply;
         stopper.AgentLaunched = id => launcher.IsAgentLaunched(id, source.ProcessOf(id));
+        if (watchOwners is not null) { stopper.SessionEnded = watchOwners.Stopped; }
     }
     // A Copilot session whose host stopped taking messages (#687) is ended and resumed when that
     // costs nothing (docs/host-launch.md); never when anything is running or typed.
@@ -1149,7 +1160,7 @@ async Task<int> ServeAsync(HostHandover handover)
     {
         Log(refreshed);
     }
-    await using var intake = StartIntake(haProbe, () => restore.JudgingEndings, diagnosticsJournal, stop.Token);
+    await using var intake = StartIntake(haProbe, () => restore.JudgingEndings, diagnosticsJournal, stop.Token, watchOwners is null ? null : watchOwners.EndedPruned);
     runningIntake = intake;
 
     // The desktop app's way in (docs/protocol/local-pipe.md): the same sessions ops, and the
@@ -1826,7 +1837,7 @@ async Task<int> ServeAsync(HostHandover handover)
 // Launching and resuming sessions from other devices (docs/host-launch.md): only in the folders
 // the profile's config.json approves, and on Windows only for now. The agent starts in a console
 // of its own on this desktop, so the host must run here, as the user, unelevated.
-LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, AttachmentStore? attachments, SessionTransfers transfers, DeliveryGate deliveryGate, IRestorePending restore, ILaunchCredentials? credentials, IDiagnosticsJournal journal, string machineName, AgentAuditLog audit, Func<string, bool> hooksNotSetUp, Func<IConsoleInjector, IConsoleInjector> fenced, IInputOwnership owners, HeadlessLauncher headless)
+LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, AttachmentStore? attachments, SessionTransfers transfers, DeliveryGate deliveryGate, IRestorePending restore, ILaunchCredentials? credentials, IDiagnosticsJournal journal, string machineName, AgentAuditLog audit, Func<string, bool> hooksNotSetUp, Func<IConsoleInjector, IConsoleInjector> fenced, IInputOwnership owners, HeadlessLauncher headless, Action<string, string, DateTimeOffset>? recordOwner)
 {
     foreach (var problem in settings.LaunchProblems.Concat(settings.Launch.RetentionWarnings)) { Log($"config.json: {problem}"); }
     IAgentStarter starter = OperatingSystem.IsWindows()
@@ -1870,6 +1881,8 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         Journal = journal,
         AgentWorktreeCheck = AgentLaunchWorktreeCheck.Check,
         Headless = headless,
+        // The durable owner of an agent's launch (#6584), only while sessionWatch.ownerRules is on.
+        RecordOwner = recordOwner,
         HeadlessOn = () => HostSettings.CurrentAgents(serveFolder!) is { Problem: null, Policy.HeadlessCopilot: true },
         HeadlessFormsOn = () => KeeperRegisterOp.FormsOn(HostSettings.CurrentAgents(serveFolder!)),
         AgentWorktreeRefusalAudit = (request, principal, reason) => audit.Append(
@@ -1964,7 +1977,7 @@ void RestartSelf(bool checkStop)
 // Hook intake (docs/host-hooks.md): only for a profile that has migrated from agent-ha-bridge,
 // and only where agent-ha-bridge's daemon can be seen, since the intake must stand back
 // whenever it runs (G5). Null when off.
-HookIntake? StartIntake(AgentHaBridgeProbe? probe, Func<bool> keepEndings, IDiagnosticsJournal journal, CancellationToken cancellationToken)
+HookIntake? StartIntake(AgentHaBridgeProbe? probe, Func<bool> keepEndings, IDiagnosticsJournal journal, CancellationToken cancellationToken, Action<AgentKind, string, int>? endedPruned)
 {
     if (intakeProblem is not null) { Log(intakeProblem); }
     if (intakeState is null) { return null; }
@@ -1980,6 +1993,7 @@ HookIntake? StartIntake(AgentHaBridgeProbe? probe, Func<bool> keepEndings, IDiag
         ClaudeHome = options.ClaudeHome,
         AgentHaBridgeActive = active,
         KeepEndings = keepEndings,
+        EndedPruned = endedPruned,
         // The one journal diagnostics.get reads (#737, #802).
         Journal = journal,
     }, new SystemProcessInspector(), log: Log);
