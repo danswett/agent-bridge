@@ -36,7 +36,10 @@ public sealed class TokenRenewalTests
         var ends = time.GetUtcNow().AddDays(9);
         var renewed = renewal.Offer(Dana, Device, "host", ends, knownBefore: true, DeviceRoster.Admission.Approved);
         Assert.NotNull(renewed);
-        Assert.Equal(Dana, tokens.Validate(renewed!.Value.Token, out var expires));
+        Assert.Equal(Dana, tokens.Validate(renewed!.Value.Token, out var expires, out var wasRenewed));
+        Assert.True(wasRenewed);
+        tokens.Validate(tokens.Issue(Dana).Token, out _, out var signedIn);
+        Assert.False(signedIn);
         Assert.True(expires > ends.AddDays(20));
         Assert.Null(renewal.Offer(Dana, Device, "host", ends, knownBefore: true, DeviceRoster.Admission.Open));
         time.Advance(TimeSpan.FromHours(24));
