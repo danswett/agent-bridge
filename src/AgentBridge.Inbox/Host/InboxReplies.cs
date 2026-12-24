@@ -165,17 +165,26 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
         if (Envelope.Validate(envelope, account, now) is { } invalid) { return Refused(invalid); }
         var (receipt, refused) = inbox.Admit(envelope, owned: true);
         if (receipt is null) { return new(AnswerOutcome.Busy, refused ?? "inbox:refused"); }
-        if (receipt.State == IdentityConflict && !IsRetry(inbox, envelope)) { return Refused("identity-conflict"); }
+        // Two same-key calls that missed the retry lookup may fence different turns; the later one replays the first if caller and session match.
+        if (receipt.State == IdentityConflict && !IsRetry(inbox, envelope)) { return Replay(inbox, key, session, origin) ?? Refused("identity-conflict"); }
         wake(session);
-        return (inbox.Outcome(key)?.Receipt ?? receipt) switch
-        {
-            { Reconciling: true } or { State: CancelUnknown } => new(AnswerOutcome.Unconfirmed, "cancel-unknown"),
-            { State: Cancelled } => new(AnswerOutcome.Delivered),
-            { State: CancelRequested } => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + "cancel-requested"),
-            { State: AlreadyCompleted or TargetEnded or RejectedStale } r => new(AnswerOutcome.Stale, r.Reason ?? r.State.ToString()),
-            var r => Refused(r.Reason ?? r.State.ToString()),
-        };
+        return CancelOutcome(inbox.Outcome(key)?.Receipt ?? receipt);
     }
+
+    // What a turn cancel's receipt tells its sender: also how a retry reports the first one's retained outcome (HostInboxDelivery.CancelRetry).
+    public static ReplyResult CancelOutcome(Receipt receipt) => receipt switch
+    {
+        { Reconciling: true } or { State: CancelUnknown } => new(AnswerOutcome.Unconfirmed, "cancel-unknown"),
+        { State: Cancelled } => new(AnswerOutcome.Delivered),
+        { State: CancelRequested } => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + "cancel-requested"),
+        { State: AlreadyCompleted or TargetEnded or RejectedStale } r => new(AnswerOutcome.Stale, r.Reason ?? r.State.ToString()),
+        var r => Refused(r.Reason ?? r.State.ToString()),
+    };
+
+    // The retained outcome of the turn cancel first admitted under this key by the same caller for the same session; null when it is not one.
+    public static ReplyResult? Replay(InboxStore inbox, Guid key, string session, Origin origin) =>
+        inbox.SentOutcome(key) is ({ Verb: Verb.CancelTurn, ExpectedTurnId: not null, Destination: { RuntimeEpoch: not null } to }, var first, var receipt)
+            && string.Equals(to.LogicalSessionId, session, StringComparison.OrdinalIgnoreCase) && first == origin ? CancelOutcome(receipt) : null;
 
     // Everything its sender set matches but when it was made, which a later envelope always changes. Another sender, destination or text is not.
     static bool IsRetry(InboxStore inbox, Envelope env) => inbox.Sent(env.Fields.OperationId) is { } first && first.Origin == env.Origin &&

@@ -358,6 +358,8 @@ body[data-signed-in="false"] .content { padding-bottom: max(var(--ab-space-6), v
 }
 @media (min-width: 1280px) {
   .session-header .inspector-button { display: inline-grid; }
+  /* One control for the right pane (#1247): Details is in it, shown with the toggle. */
+  .session-header .details-button { display: none; }
   body[data-inspector="shown"] .view-tabs { display: none; }
   body[data-inspector="shown"] .view-body { grid-template-columns: minmax(0, 1fr) var(--inspector-w); }
   body[data-inspector="shown"] .session-view .conversation { display: flex; }
@@ -579,12 +581,15 @@ body[data-signed-in="false"] .content { padding-bottom: max(var(--ab-space-6), v
 .tile-running-title { min-width: 0; }
 .tile-running-state, .tile-running-detail { color: var(--ab-text2); }
 .tile-running-state.needs { color: var(--ab-text); font-weight: 600; }
+.tile-running-state.errored { color: var(--ab-danger-text); }
 .tile-running-all { margin-block-end: var(--ab-space-2); }
 .tile-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--ab-space-2); }
 .tile-actions-note { grid-column: 1 / -1; }
 .tile-actions .button { min-width: 0; min-height: var(--tap); padding: var(--ab-space-2); white-space: normal; }
 .machine .button { font-weight: 400; }
 .machine-tile .machine-more { padding: 0; }
+/* Two bars' height, kept while none is drawn, so one arriving or going moves nothing under a press. */
+.tile-load { display: grid; gap: var(--ab-space-2); align-content: start; min-height: calc(4 * var(--type-meta-line) + 3 * var(--ab-space-2)); }
 .machine-load { display: grid; grid-template-columns: 7ch minmax(0, 1fr) 8ch; align-items: center; gap: var(--ab-space-2); font-size: var(--type-meta); line-height: var(--type-meta-line); color: var(--ab-text2); }
 .machine-load-track { height: 10px; border: 1px solid var(--ab-stroke2); border-radius: var(--ab-radius-control); overflow: hidden; background: var(--ab-subtle); }
 .machine-load-fill { display: block; height: 100%; background: var(--ab-text2); }
@@ -1346,7 +1351,7 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
 }
 
 /* ---- the conversation (ui.md §6.4) ---- */
-.conversation { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.conversation { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .stream-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: var(--ab-space-6) var(--conversation-gutter); }
 /* The reading measure: about 68 characters, a step larger than the UI around it. */
 .stream {
@@ -1385,9 +1390,20 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
 .history-top [hidden] { display: none; }
 .history-load { min-height: 44px; padding: 0 var(--ab-space-4); font: inherit; color: inherit; background: none; border: 1px solid var(--ab-stroke2); border-radius: var(--ab-radius-card); cursor: pointer; }
 .history-load:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+/* Zero height, straight after the scroller: its button rides over the transcript's foot (#9101 review).
+   session-card.js lifts it clear of a question's answers and of Jump to latest or Question waiting under it. */
+.conversation-unread-anchor { position: relative; flex: none; height: 0; }
+.conversation-unread {
+  position: absolute; z-index: 2; inset-inline-start: 50%; transform: translateX(-50%); width: max-content;
+  bottom: calc(var(--foot-h, 0px) + var(--ab-space-4)); max-width: calc(100% - var(--ab-space-4));
+  background: var(--ab-card); box-shadow: 0 8px 24px var(--ab-shadow);
+}
+.history-turn[data-first-unread] { border-block-start: 2px solid var(--ab-bridge); padding-block-start: var(--ab-space-3); }
 /* A message's time (#1619, ui.md §6.4). The owner's row always exists, so a time arriving later moves nothing. */
 .msg-time-row { display: flex; min-height: var(--type-meta-line); }
 .msg-time-owner { justify-content: flex-end; }
+/* Replies of one live turn, each earlier one ended by its time and a rule (#4581). */
+.response .reply-break { padding-bottom: var(--ab-space-2); margin-bottom: var(--ab-space-3); border-bottom: 1px solid var(--ab-stroke2); }
 .msg-time { position: relative; margin: 0; padding: 0; border: 0; background: none; font: inherit; font-size: var(--type-meta); line-height: var(--type-meta-line); color: var(--ab-text2); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; text-align: start; }
 /* A 44px target that does not grow the row. */
 .msg-time::after { content: ""; position: absolute; inset: calc((var(--type-meta-line) - 44px) / 2) -8px; }
