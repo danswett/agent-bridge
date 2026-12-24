@@ -308,6 +308,34 @@ public sealed class CopilotAcpAdapterTests
         Assert.True(await agent.Silent());
     }
 
+    // #9783 P1 (Q25 m931): allow_all absent when the launch is configured but advertised on before the session is named, by a later set's answer
+    // or a config_option_update after the last answer, fails an Ask launch too, new or loaded: the latest advertised value decides, not the first.
+    [Theory]
+    [InlineData(false, "answer")]
+    [InlineData(false, "update")]
+    [InlineData(true, "answer")]
+    [InlineData(true, "update")]
+    public async Task An_ask_launch_whose_allow_all_appears_on_after_being_absent_fails_before_any_prompt(bool load, string how)
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", resume: load ? "sess_1" : null) { AllowAll = false, Options = new(Model: "opus") };
+        var held = new HeldContext();
+        var negotiate = HeldNegotiation(held);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+        var options = Configs(Option("model", "sonnet", "sonnet", "opus"));
+        agent.Reply(await agent.Next(), load ? options : """{"sessionId":"sess_1",""" + options[1..]);
+        var set = await Set("model", "opus");
+        held.Open.Reset();
+        var answer = Option("model", "opus", "sonnet", "opus");
+        agent.Reply(set, Configs(how == "answer" ? [answer, Option("allow_all", "on", "off", "on")] : [answer]));
+        if (how == "update") { agent.Say(ConfigUpdate(answer + "," + Option("allow_all", "on", "off", "on"))); }
+        await Handled();
+        held.Open.Set();
+        var failed = await Assert.ThrowsAnyAsync<Exception>(() => negotiate.WaitAsync(HangGuard));
+        Assert.StartsWith("acp:permissions-", failed.Message, StringComparison.Ordinal);
+        Assert.Null(adapter.SessionId);
+        Assert.True(await agent.Silent());
+    }
+
     // A runtime that does not advertise allow_all keeps the spawn flag alone (AcpPermissions: an Ask spawn carries no allow flag, and one that
     // would is refused before it starts), so approvals stay as the spawn set them; that is logged, and the launch goes on (Eng m912).
     [Theory]
