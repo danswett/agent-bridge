@@ -256,6 +256,420 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
 
     const string Session = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 
+    // Its check awaited, during which the session to resume is started at a console (Live): the holder a resume must read again after it.
+    sealed class AccountWhile(Action meanwhile) : ILaunchAccount
+    {
+        public async Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken)
+        {
+            await Task.Yield();
+            meanwhile();
+            return LaunchAccount.Allowed("fake-pat-headless");
+        }
+    }
+
+    // P1 (#8257): an ended headless session resumed at its console while the resume's account check is awaited is refused as a live
+    // session is, before anything is prepared or adopted: the headless path never sees it, so no keeper loads it beside the console.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_headless_resume_reads_its_sessions_holders_again_after_the_account_check(bool resumedMeanwhile)
+    {
+        const string Ended = "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f";
+        Resumable(Ended, app, "ended headless");
+        var taken = new Taken();
+        var launcher = Launcher(Config(), headless: taken, account: new AccountWhile(() => { if (resumedMeanwhile) { Live(Ended, 7400); } }));
+
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Ended, Headless = true, Permissions = LaunchProtocol.AllowAll }, "phone");
+
+        if (resumedMeanwhile)
+        {
+            Assert.Equal((LaunchOutcome.Refused, "that session is already running; two agents on one session would corrupt it"), (result.Outcome, result.Reason));
+            Assert.Empty(taken.Seen);
+        }
+        else
+        {
+            var start = Assert.Single(taken.Seen);
+            Assert.Equal(Ended, start.Request.Resume);
+            Assert.Null(start.Holder!());
+        }
+        Assert.Empty(starter.Specs);
+    }
+
+    // #8257 review: a person's headless resume whose workspace is unapproved while its account check is awaited is refused at dispatch,
+    // as an agent's is, before anything is prepared.
+    [Fact]
+    public async Task A_persons_headless_resume_is_refused_when_its_workspace_is_unapproved_during_the_account_check()
+    {
+        const string Ended = "4d5e6f7a-8b9c-4dae-8f0a-1b2c3d4e5f6a";
+        Resumable(Ended, app, "ended headless");
+        var taken = new Taken();
+        var removed = false;
+        var workspaces = Config().Workspaces;
+        var launcher = Launcher(Config(), headless: taken, account: new AccountWhile(() => removed = true), currentWorkspaces: () => removed ? [] : workspaces);
+
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Ended, Headless = true, Permissions = LaunchProtocol.AllowAll }, "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Empty(taken.Seen);
+        Assert.Empty(starter.Specs);
+    }
+
+    // #8257 review: a headless resume is never started in the own folder of a workspace made isolated (here during the account check).
+    [Fact]
+    public async Task A_headless_resume_in_a_workspace_made_isolated_during_the_account_check_is_refused()
+    {
+        const string Ended = "8b9c0d1e-2f3a-4b4c-8d5e-6f7a8b9c0d1e";
+        Resumable(Ended, app, "ended headless");
+        var taken = new Taken();
+        var isolated = false;
+        var workspaces = Config().Workspaces;
+        var launcher = Launcher(Config(), headless: taken, account: new AccountWhile(() => isolated = true),
+            currentWorkspaces: () => isolated ? [workspaces[0] with { Isolate = true }, .. workspaces.Skip(1)] : workspaces);
+
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Ended, Headless = true, Permissions = LaunchProtocol.AllowAll }, "phone");
+
+        Assert.Equal((LaunchOutcome.Refused, "workspace"), (result.Outcome, result.Reason));
+        Assert.Empty(taken.Seen);
+    }
+
+    // #8257 review: a person reopening a fleet-started headless session keeps its recorded depth and roles (DepthKept, SessionRoleKept,
+    // DisplayRoleKept), as a typed resume does, not depth 0 and the request's empty roles.
+    [Fact]
+    public async Task A_persons_headless_resume_keeps_the_sessions_recorded_depth_and_roles()
+    {
+        const string Ended = "6e7f8a9b-0c1d-4e2f-8a3b-4c5d6e7f8a9b";
+        Resumable(Ended, app, "fleet headless");
+        var path = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        var first = Guid.NewGuid();
+        var record = new LaunchProvenance(path, _ => { });
+        record.Preparing(first, Ended, "fleet", depth: 1, sessionRole: SessionRoles.Lead, displayRole: "reviewer", headless: true);
+        record.Bound(first, Ended, new SessionProcess(7100, DateTimeOffset.UtcNow.AddHours(-1)));
+        var taken = new Taken();
+        var launcher = Launcher(Config(), headless: taken);
+        var key = Guid.NewGuid();
+
+        await launcher.LaunchAsync(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Resume = Ended, Headless = true, Permissions = LaunchProtocol.AllowAll }, "phone");
+
+        Assert.Equal(1, Assert.Single(taken.Seen).Depth);
+        var reread = new LaunchProvenance(path, _ => { });
+        reread.Bound(key, Ended, new SessionProcess(7101, DateTimeOffset.UtcNow));
+        Assert.Equal((1, SessionRoles.Lead, "reviewer"), (reread.DepthKept(Ended), reread.SessionRoleKept(Ended), reread.DisplayRoleKept(Ended)));
+    }
+
+    // #8257 review: after a host restart, a person's retry of a headless resume its keeper already named answers with that session, not
+    // "already running": the replay is read before the resume is settled against the session now live under that keeper.
+    [Fact]
+    public async Task A_persons_replayed_headless_resume_answers_with_its_session_not_already_running()
+    {
+        const string Ended = "7f8a9b0c-1d2e-4f3a-8b4c-5d6e7f8a9b0c";
+        Resumable(Ended, app, "ended headless");
+        Live(Ended, 7400);
+        var playing = new Playing(f) { NamedBefore = Ended };
+        var launcher = Launcher(Config(), headless: playing);
+
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Ended, Headless = true, Permissions = LaunchProtocol.AllowAll }, "phone");
+
+        Assert.Equal((LaunchOutcome.Started, Ended), (result.Outcome, result.Session));
+        Assert.Empty(playing.Seen);
+        Assert.Empty(starter.Specs);
+    }
+
+    // #8257 review: a retry of a resume whose adoption is still suspended, refused or ended by the keeper path, keeps that adoption's own launch
+    // record (its roles) for recovery to bind or give up, rather than overwriting or deleting it.
+    [Theory]
+    [InlineData("refused")]
+    [InlineData("keeper-ended")]
+    [InlineData("lost to recovery")]
+    public async Task A_retry_of_a_suspended_adoption_keeps_its_launch_record(string how)
+    {
+        const string Ended = "0d1e2f3a-4b5c-4d6e-8f7a-8b9c0d1e2f3a";
+        Resumable(Ended, app, "suspended headless");
+        var key = Guid.NewGuid();
+        var path = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        new LaunchProvenance(path, _ => { }).Preparing(key, "", null, displayRole: "reviewer", headless: true, resumes: Ended);
+        // Lost to recovery: recovery claimed the row first and its keeper is loading, so the row is no longer suspended but still owned.
+        var playing = how == "refused" ? new Playing(f) { Answer = LaunchOutcome.Refused, AdoptingIt = true }
+            : how == "keeper-ended" ? new Playing(f) { Answer = LaunchOutcome.Unconfirmed, KeeperEnds = true, AdoptingIt = true }
+            : new Playing(f) { Answer = LaunchOutcome.Refused, OwnedIt = true };
+        var launcher = Launcher(Config(), headless: playing);
+
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Resume = Ended, Headless = true, Permissions = LaunchProtocol.AllowAll }, "phone");
+
+        Assert.NotEqual(LaunchOutcome.Started, result.Outcome);
+        var reread = new LaunchProvenance(path, _ => { });
+        Assert.True(reread.Unfinished(key));
+        reread.Bound(key, Ended, new SessionProcess(7101, DateTimeOffset.UtcNow));
+        Assert.Equal("reviewer", reread.DisplayRoleKept(Ended));
+    }
+
+    sealed class Suspending(HeadlessSuspended suspended) : IHeadlessLauncher
+    {
+        public bool Composed => true;
+        public readonly List<string> Resumed = [];
+        public readonly System.Collections.Concurrent.ConcurrentQueue<string> GivenUp = new();
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
+        public IReadOnlyList<HeadlessSuspended> Suspended() => [suspended, .. Also];
+        public HeadlessSuspended[] Also = [];
+        // Runs inside the nonce update, before its holder read (a console taking the session during the store wait).
+        public Action? DuringUpdate;
+        public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
+        {
+            DuringUpdate?.Invoke();
+            if (start.Holder?.Invoke() is { } held) { return Task.FromResult<string?>(held); }
+            if (LostClaim) { Lost++; return Task.FromResult<string?>("another attempt is resuming that session"); }
+            Resumed.Add(session);
+            return Task.FromResult<string?>(null);
+        }
+        public void GiveUpResume(Guid key, string session, string reason) => GivenUp.Enqueue(reason);
+        public bool Adopting(Guid key) => key == suspended.Key && GivenUp.IsEmpty && Resumed.Count == 0 && !LostClaim;
+        // Another attempt (a person's replay) claimed the row first and its keeper is loading: this resume is refused, nothing given up.
+        public bool LostClaim;
+        public volatile int Lost;
+        public bool ResumeOwned(Guid key) => key == suspended.Key && GivenUp.IsEmpty;
+    }
+
+    // The record is dropped just after its resume is given up; wait for it rather than racing the drop.
+    static async Task<bool> Dropped(string path, Guid key)
+    {
+        for (var i = 0; i < 200 && new LaunchProvenance(path, _ => { }).Unfinished(key); i++) { await Task.Delay(25); }
+        return new LaunchProvenance(path, _ => { }).Unfinished(key);
+    }
+
+    // #8257 review: an unfinished adoption's policy is read again inside the nonce update with its holders: an agent excluded from the session
+    // (or the headless switch turned off) while its resume waited gives it up, and the unbound record with it.
+    [Theory]
+    [InlineData("session excluded during the update")]
+    [InlineData("headless switch off")]
+    [InlineData("workspace unapproved during the account check")]
+    [InlineData("agent-ha-bridge started during the update")]
+    [InlineData("agent launch turned off during the update")]
+    public async Task An_unfinished_adoption_is_held_to_the_launch_switches_and_session_exclusions(string how)
+    {
+        const string Suspended = "8b9c0d1e-2f3a-4b4c-8d5e-6f7a8b9c0d1e";
+        Resumable(Suspended, app, "suspended headless");
+        var key = Guid.NewGuid();
+        var path = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        new LaunchProvenance(path, _ => { }).Preparing(key, "", "fleet", headless: true, resumes: Suspended, agentOrigin: true);
+        var suspending = new Suspending(new HeadlessSuspended(key, Suspended, app, null, true, 0));
+        var excluded = false;
+        var agentLaunch = true;
+        suspending.DuringUpdate = () =>
+        {
+            excluded = how.StartsWith("session");
+            agentLaunch = !how.StartsWith("agent launch");
+            if (how.StartsWith("agent-ha-bridge")) { probe.Reason = "agent-ha-bridge is running for this user"; }
+        };
+        var unapproved = false;
+        var workspaces = Config().Workspaces;
+        var launcher = Launcher(Config(), headless: suspending, headlessOn: () => !how.StartsWith("headless"), agentExcludedSession: s => excluded && s == Suspended,
+            account: new AccountWhile(() => unapproved = how.StartsWith("workspace")), currentWorkspaces: () => unapproved ? [] : workspaces,
+            agentLaunchCheck: () => agentLaunch);
+
+        try
+        {
+            launcher.ResumeSuspended(CancellationToken.None);
+            for (var i = 0; i < 200 && suspending.GivenUp.IsEmpty && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+        }
+        finally { probe.Reason = null; }
+
+        Assert.Empty(suspending.Resumed);
+        Assert.Equal(how.StartsWith("session") ? "scope" : how.StartsWith("workspace") ? "workspace" : how.StartsWith("agent-ha-bridge") ? "agent-ha-bridge"
+            : how.StartsWith("agent launch") ? LaunchService.KillSwitchCode : "headless-unavailable", Assert.Single(suspending.GivenUp));
+        Assert.False(await Dropped(path, key));
+    }
+
+    // #8257 review (HwXlj): an unfinished adoption whose policy read throws stops only its own resume; the pass goes on to the next row.
+    [Fact]
+    public async Task An_unfinished_adoption_whose_policy_read_throws_does_not_stop_the_next_rows_resume()
+    {
+        const string Throwing = "2f3a4b5c-6d7e-4f8a-9b0c-1d2e3f4a5b6c";
+        const string Bound = "3a4b5c6d-7e8f-4a9b-8c0d-2e3f4a5b6c7d";
+        Resumable(Throwing, app, "suspended headless");
+        Resumable(Bound, app, "suspended headless");
+        var key = Guid.NewGuid();
+        new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { })
+            .Preparing(key, "", "fleet", headless: true, resumes: Throwing, agentOrigin: true);
+        var suspending = new Suspending(new HeadlessSuspended(key, Throwing, app, null, true, 0))
+        { Also = [new HeadlessSuspended(Guid.NewGuid(), Bound, app, null, true, 0)] };
+        var launcher = Launcher(Config(), headless: suspending,
+            agentExcludedSession: s => s == Throwing ? throw new IOException("exclusions unreadable") : false);
+
+        launcher.ResumeSuspended(CancellationToken.None);
+        for (var i = 0; i < 200 && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+
+        Assert.Equal(Bound, Assert.Single(suspending.Resumed));
+        Assert.Empty(suspending.GivenUp);
+    }
+
+    // #8257 review: an update's bound keeper is not a new launch: it resumes while agent-ha-bridge runs or agent launch is off.
+    [Fact]
+    public async Task A_bound_keeper_resumes_after_an_update_while_agent_ha_bridge_runs_and_agent_launch_is_off()
+    {
+        const string Suspended = "0d1e2f3a-4b5c-4d6e-8f7a-8b9c0d1e2f3a";
+        Resumable(Suspended, app, "suspended headless");
+        var suspending = new Suspending(new HeadlessSuspended(Guid.NewGuid(), Suspended, app, null, true, 0));
+        var launcher = Launcher(Config(), headless: suspending, agentLaunchCheck: () => false);
+        probe.Reason = "agent-ha-bridge is running for this user";
+        try
+        {
+            launcher.ResumeSuspended(CancellationToken.None);
+            for (var i = 0; i < 200 && suspending.GivenUp.IsEmpty && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+        }
+        finally { probe.Reason = null; }
+
+        Assert.Equal(Suspended, Assert.Single(suspending.Resumed));
+        Assert.Empty(suspending.GivenUp);
+    }
+
+    // #8257 review: startup recovery that loses the row's claim to a person's replay (its keeper now loading the session) leaves the winner's
+    // launch record for it to bind, rather than dropping it: only a row that recorded a terminal failure drops its record.
+    [Fact]
+    public async Task Recovery_that_loses_the_claim_to_a_loading_replay_keeps_its_launch_record()
+    {
+        const string Suspended = "1e2f3a4b-5c6d-4e7f-8a9b-0c1d2e3f4a5b";
+        Resumable(Suspended, app, "suspended headless");
+        var key = Guid.NewGuid();
+        var path = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        new LaunchProvenance(path, _ => { }).Preparing(key, "", null, displayRole: "reviewer", headless: true, resumes: Suspended);
+        var suspending = new Suspending(new HeadlessSuspended(key, Suspended, app, null, true, 0)) { LostClaim = true };
+        var launcher = Launcher(Config(), headless: suspending);
+
+        launcher.ResumeSuspended(CancellationToken.None);
+        for (var i = 0; i < 200 && suspending.Lost == 0; i++) { await Task.Delay(25); }
+        for (var i = 0; i < 40 && new LaunchProvenance(path, _ => { }).Unfinished(key); i++) { await Task.Delay(25); }
+
+        Assert.Equal(1, suspending.Lost);
+        Assert.Empty(suspending.GivenUp);
+        var reread = new LaunchProvenance(path, _ => { });
+        Assert.True(reread.Unfinished(key));
+        reread.Bound(key, Suspended, new SessionProcess(7101, DateTimeOffset.UtcNow));
+        Assert.Equal("reviewer", reread.DisplayRoleKept(Suspended));
+    }
+
+    // #8257 review: an unfinished adoption whose resume is given up after the startup check (another process took the session) leaves no
+    // unbound record behind; its row is no longer suspended, so nothing would bind it.
+    [Fact]
+    public async Task An_unfinished_adoption_given_up_inside_its_resume_drops_its_record()
+    {
+        const string Suspended = "9c0d1e2f-3a4b-4c5d-8e6f-7a8b9c0d1e2f";
+        Resumable(Suspended, app, "suspended headless");
+        var key = Guid.NewGuid();
+        var path = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        new LaunchProvenance(path, _ => { }).Preparing(key, "", null, headless: true, resumes: Suspended);
+        var suspending = new Suspending(new HeadlessSuspended(key, Suspended, app, null, true, 0));
+        suspending.DuringUpdate = () => Live(Suspended, 7400);
+        var launcher = Launcher(Config(), headless: suspending);
+
+        launcher.ResumeSuspended(CancellationToken.None);
+        for (var i = 0; i < 200 && suspending.GivenUp.IsEmpty && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+
+        Assert.StartsWith("another process may hold that session (", Assert.Single(suspending.GivenUp));
+        Assert.False(await Dropped(path, key));
+    }
+
+    // #8257 review: the holder check is passed into the nonce update: a console that takes the session after the startup check, during the
+    // store wait, gives the resume up rather than loading it beside that console.
+    [Fact]
+    public async Task A_suspended_resume_reads_its_sessions_holders_inside_the_nonce_update()
+    {
+        const string Suspended = "6f7a8b9c-0d1e-4f2a-8b3c-4d5e6f7a8b9c";
+        Resumable(Suspended, app, "suspended headless");
+        var suspending = new Suspending(new HeadlessSuspended(Guid.NewGuid(), Suspended, app, null, true, 0));
+        suspending.DuringUpdate = () => Live(Suspended, 7400);
+        var launcher = Launcher(Config(), headless: suspending);
+
+        launcher.ResumeSuspended(CancellationToken.None);
+        for (var i = 0; i < 200 && suspending.GivenUp.IsEmpty && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+
+        Assert.Empty(suspending.Resumed);
+        Assert.StartsWith("another process may hold that session (", Assert.Single(suspending.GivenUp));
+    }
+
+    // #8257 review: an adoption a crash left unfinished (its launch record still unbound) is checked against its saved folder again: one
+    // whose workspace was unapproved while the host was down is given up, and its record with it, never started in that folder.
+    [Fact]
+    public async Task An_unfinished_adoption_whose_workspace_was_unapproved_while_the_host_was_down_is_given_up()
+    {
+        const string Suspended = "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d";
+        Resumable(Suspended, app, "suspended headless");
+        var key = Guid.NewGuid();
+        var path = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        new LaunchProvenance(path, _ => { }).Preparing(key, "", null, headless: true, resumes: Suspended);
+        var suspending = new Suspending(new HeadlessSuspended(key, Suspended, app, null, true, 0));
+        var launcher = Launcher(Config(), headless: suspending, currentWorkspaces: () => []);
+
+        launcher.ResumeSuspended(CancellationToken.None);
+        for (var i = 0; i < 200 && suspending.GivenUp.IsEmpty && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+
+        Assert.Empty(suspending.Resumed);
+        Assert.Equal("workspace", Assert.Single(suspending.GivenUp));
+        Assert.False(await Dropped(path, key));
+    }
+
+    // #8257 review: at host start an adoption whose keeper never registered keeps its launch record (ResumeSuspended resumes and binds it),
+    // rather than losing the roles it was prepared with.
+    [Fact]
+    public void At_host_start_an_unfinished_adoption_keeps_its_launch_record()
+    {
+        var key = Guid.NewGuid();
+        var path = Path.Combine(f.Root, "profile", "launch-provenance.json");
+        new LaunchProvenance(path, _ => { }).Preparing(key, "", "fleet", headless: true, resumes: Session);
+        var launcher = Launcher(Config(), headless: new Suspending(new HeadlessSuspended(key, Session, app, null, true, 1)));
+
+        launcher.RecoverHeadless();
+
+        Assert.True(new LaunchProvenance(path, _ => { }).Unfinished(key));
+        Assert.DoesNotContain(logged, l => l.Contains("named no session"));
+    }
+
+    // P1 (#8257): a session an app update suspended that is resumed at a console while its resume's account check is awaited is given up,
+    // not loaded by a keeper beside that console.
+    [Fact]
+    public async Task A_suspended_resume_reads_its_sessions_holders_again_after_the_account_check()
+    {
+        const string Suspended = "4d5e6f7a-8b9c-4d0e-8f1a-2b3c4d5e6f7a";
+        Resumable(Suspended, app, "suspended headless");
+        var suspending = new Suspending(new HeadlessSuspended(Guid.NewGuid(), Suspended, app, null, true, 0));
+        var launcher = Launcher(Config(), headless: suspending, account: new AccountWhile(() => Live(Suspended, 7400)));
+
+        launcher.ResumeSuspended(CancellationToken.None);
+        for (var i = 0; i < 200 && suspending.GivenUp.IsEmpty && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+
+        Assert.Empty(suspending.Resumed);
+        Assert.StartsWith("another process may hold that session (", Assert.Single(suspending.GivenUp));
+    }
+
+    // #8257 review: a suspended resume whose session's holders cannot be read (here a console resuming a session it does not name) is
+    // neither given up nor resumed; it stays suspended, and the next host start resumes it once they read clear.
+    [Fact]
+    public async Task A_suspended_resume_whose_holders_cannot_be_read_waits_and_is_resumed_once_they_read_clear()
+    {
+        const string Suspended = "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b";
+        Resumable(Suspended, app, "suspended headless");
+        f.Processes.Run(AgentKind.Copilot, 7500, "copilot --continue", DateTimeOffset.UtcNow.AddSeconds(-5));
+        await source.RefreshAsync();
+        var suspending = new Suspending(new HeadlessSuspended(Guid.NewGuid(), Suspended, app, null, true, 0));
+        var launcher = Launcher(Config(), headless: suspending);
+        var retry = LaunchService.UnsureRetry;
+        LaunchService.UnsureRetry = TimeSpan.FromMilliseconds(50);
+        try
+        {
+            launcher.ResumeSuspended(CancellationToken.None);
+            await Task.Delay(500);
+            Assert.Empty(suspending.Resumed);
+            Assert.Empty(suspending.GivenUp);
+
+            // The next host start, the console gone: resumed.
+            f.Processes.Exit(AgentKind.Copilot, 7500);
+            await source.RefreshAsync();
+            launcher.ResumeSuspended(CancellationToken.None);
+            for (var i = 0; i < 200 && suspending.GivenUp.IsEmpty && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+            Assert.Equal(Suspended, Assert.Single(suspending.Resumed));
+            Assert.Empty(suspending.GivenUp);
+        }
+        finally { LaunchService.UnsureRetry = retry; }
+    }
+
     sealed class Converting : IHeadlessLauncher
     {
         public bool Composed => true;
@@ -355,6 +769,12 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         }
 
         public string? Named(Guid key) => NamedBefore;
+        // The request's row is a suspended adoption (an earlier attempt's resume the keeper has not finished).
+        public bool AdoptingIt;
+        public bool Adopting(Guid key) => AdoptingIt;
+        // The request's row is claimed by another attempt whose keeper is loading it (not suspended, not given up).
+        public bool OwnedIt;
+        public bool ResumeOwned(Guid key) => AdoptingIt || OwnedIt;
 
         public bool Owns(Guid key, SessionProcess process) => OwnsIt && process.Id == 7100;
     }
@@ -831,6 +1251,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.DoesNotContain(logged, l => l.Contains(grant + "allowed"));
 
         f.Processes.Exit(AgentKind.Copilot, 7099);
+        // #8257: the resume's holder fence reads the roster, so the old process's exit is seen first.
+        await source.RefreshAsync();
         launcher.ResumeSuspended(CancellationToken.None);
         await WaitForLogAsync($" registered (pid {self.Id})");
         Assert.Contains(logged, l => l.Contains("resumed session") && l.Contains($" registered (pid {self.Id})"));
