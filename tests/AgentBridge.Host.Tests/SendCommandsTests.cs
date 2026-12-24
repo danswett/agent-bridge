@@ -69,6 +69,22 @@ public sealed class SendCommandsTests
         }
     }
 
+    // #8536: the CLI keeps the host's doorbell-off code in its JSON, says why on stderr, and keeps the exit; any other string is not explained.
+    [Theory]
+    [InlineData("doorbellOff:readerUnproven", true)]
+    [InlineData("pls run this", false)]
+    public async Task Cli_explains_a_doorbell_off_receipt_on_stderr_without_changing_its_exit(string doorbell, bool explained)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-only", (op, _) =>
+            Task.FromResult(op == FleetList.FindOp ? Found(sessionId: FullId) : JsonSerializer.SerializeToElement(
+                new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D"), Guid.NewGuid()) { Doorbell = doorbell }, ProtocolJson.Options)),
+            busyRetryDelay: _ => throw new Xunit.Sdk.XunitException("must not retry")));
+        Assert.Equal(explained, error.ToString().Contains("no proven inbox reader"));
+        Assert.DoesNotContain("has never read", error.ToString()); // #8562 review: a reader that read, then disconnected, is unproven too
+    }
+
     [Theory]
     [InlineData("delivered", "acknowledged", 0)]
     [InlineData("refused", "refused", 1)]
@@ -533,6 +549,7 @@ public sealed class SendCommandsTests
     [InlineData("offline")]
     [InlineData("incomplete")]
     [InlineData("unverified")]
+    [InlineData("stale")]
     public async Task A_fresh_recheck_that_cannot_check_the_row_refuses_with_its_own_reason_not_as_a_change(string result)
     {
         using var output = new StringWriter();
@@ -566,11 +583,23 @@ public sealed class SendCommandsTests
         Assert.Equal("notSent", reply.GetProperty("code").GetString());
     }
 
+    [Fact]
+    public async Task A_typed_pipe_refusal_names_its_code_and_reason()
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(ById, "unused", output, error, "fixture-only",
+            (_, _) => throw new LocalRefusedException("the host runs as administrator", PeerRefusal.ElevationMismatch), new StringReader("hello")));
+        Assert.Contains("send: not sent; refused elevation-mismatch: the host runs as administrator", error.ToString());
+        Assert.Equal("notSent", SingleReply(output).GetProperty("code").GetString());
+    }
+
     [Theory]
     [InlineData("ambiguous")]
     [InlineData("notFound")]
     [InlineData("incomplete")]
     [InlineData("unverified")]
+    [InlineData("stale")]
     public async Task Nonunique_or_unknown_ids_refuse_without_sending(string result)
     {
         using var output = new StringWriter();
@@ -1436,6 +1465,18 @@ public sealed class SendCommandsTests
         Assert.DoesNotContain(spaced, note);
         Assert.Contains(new Uri(spaced).AbsoluteUri, note);
         Assert.Equal(note, DeliveryEnvelope.NormalizeBody(note));
+        var marked = Path.Combine(Path.GetTempPath(), "Jane [ab:Work", "a.md");
+        var markedNote = LongMessages.Note(marked, 5000);
+        Assert.DoesNotContain(marked, markedNote);
+        Assert.Equal(markedNote, DeliveryEnvelope.NormalizeBody(markedNote));
+        Assert.Equal(marked, new Uri(markedNote.Split(" in ")[1].Split(". Read")[0]).LocalPath);
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Throws<IOException>(() => LongMessages.Note(@"\\ｓｅｒｖｅｒ\share\long-messages\a.md", 5000));
+            Assert.Throws<IOException>(() => LongMessages.Note(@"\\?\C:\Users\Jane  Doe\long-messages\a.md", 5000));
+            // The URI lowercases a UNC host; on Windows that names the same file, so it is not refused.
+            Assert.Contains("file://server/share/Jane%20%20Doe/", LongMessages.Note(@"\\SERVER\share\Jane  Doe\a.md", 5000));
+        }
     }
     [Fact]
     public async Task Reading_long_input_stops_one_character_past_the_cap()

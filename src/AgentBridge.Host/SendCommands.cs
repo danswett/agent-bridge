@@ -15,6 +15,9 @@ public static class SendCommands
 {
     public const string Usage = "agent-bridge-host send ((--session-id <id> | --role <catalog role>) [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--reply-to <correlation>] [--request-id <id>] [(--urgent | --priority urgent) --reason <text> | --priority normal] [--topic <word>] [--attach <path>]... [--profile <name>]";
 
+    // A send with files to another machine waits while they are sealed into the relay's blob store and the target host fetches them
+    // (AgentLiteSender.StageFor, 20 minutes), then for the usual acknowledgement.
+    internal static readonly TimeSpan AttachTimeout = TimeSpan.FromMinutes(22);
     static readonly TimeSpan[] BusyRetryDelays = [TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(90), TimeSpan.FromSeconds(180)];
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
@@ -120,6 +123,8 @@ public static class SendCommands
                 _ => throw new JsonException(),
             };
             output.WriteLine(JsonSerializer.Serialize(reply with { Outcome = outcome }, ProtocolJson.Options));
+            // #8536: the receiver typed or held it because the target has no proven inbox reader; the exit code is unchanged.
+            if (reply.Doorbell == LiteDoorbell.Unproven) { error.WriteLine("send: doorbell off: the target session has no proven inbox reader (it never read its inbox, or its reader disconnected), so this went typed (or is held for a probe)"); }
             return exit;
         }
     }
@@ -171,7 +176,8 @@ public static class SendCommands
                 await using var channel = exchange is null ? await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile))) : null;
                 exchange ??= async (op, data) => op == Ops.Hello
                     ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
-                    : await channel!.CallAsync(op, data, timeout: op == FleetList.FindOp ? FleetList.ClientFindReplyTimeout : null);
+                    : await channel!.CallAsync(op, data, timeout: op == FleetList.FindOp ? FleetList.ClientFindReplyTimeout
+                        : op == LiteAgentSend.Op && attachments is not null ? AttachTimeout : null);
                 // This host's own device id, from hello: a long send goes only to a session on this machine.
                 string? self = null;
                 if (token is not null)
@@ -204,7 +210,7 @@ public static class SendCommands
                         return new("refused", "noRoleHolder", "");
                     }
                     var result = SessionsFindCommands.Text(found, "result");
-                    if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified")
+                    if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified" or "stale")
                     {
                         error.WriteLine($"send: refused; fleet.find {result}");
                         return new("refused", result, AgentLiteSender.ValidRequest(requestId) ? requestId! : "");
@@ -271,7 +277,7 @@ public static class SendCommands
                             catch (HostErrorException e) when (Unavailable(e) || NoHolder(e)) { again = null; }
                             // A fresh read that could not check the row says nothing about the target: refuse with its own reason, not as a change.
                             if (again is { ValueKind: JsonValueKind.Object } unsure && unsure.TryGetProperty("result", out var code)
-                                && code.ValueKind == JsonValueKind.String && code.GetString() is { } reason && reason is "offline" or "incomplete" or "unverified")
+                                && code.ValueKind == JsonValueKind.String && code.GetString() is { } reason && reason is "offline" or "incomplete" or "unverified" or "stale")
                             {
                                 error.WriteLine($"send: refused; fleet.find {reason} on the fresh re-check");
                                 return new("refused", reason, "");
@@ -431,7 +437,13 @@ public static class SendCommands
         { error.WriteLine("send: refused; invalidArgument"); return (new("refused", "invalidArgument", ""), byId ? 1 : 2); }
         catch (Exception e) when (SessionsFindCommands.Failure(e) || e is UnauthorizedAccessException or ArgumentException or McpToolException)
         {
-            var detail = e is HostErrorException or McpToolException ? McpHost.Scrub(e.Message, token) : e.GetType().Name;
+            var detail = e switch
+            {
+                HostErrorException or McpToolException => McpHost.Scrub(e.Message, token),
+                // #9085: a typed pipe refusal names why (elevation-mismatch, pipe-owner, ...), not only its type.
+                LocalRefusedException { Code: { } refusal } => $"refused {refusal}: {e.Message}",
+                _ => e.GetType().Name,
+            };
             var code = sent && Regex.Match(detail, @"\Arefused: ([A-Za-z]+):", RegexOptions.CultureInvariant) is { Success: true } match ? match.Groups[1].Value : null;
             if (!sent && e is HostErrorException or McpToolException && FleetLookupOutcome.Code(detail) is { } lookup)
             { code = lookup; }

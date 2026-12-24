@@ -29,8 +29,16 @@ public sealed class RosterFieldCatalogTests
             "laneHold",
             // Roster cut 14 (#5728), behind rosterLastToolV1 and rosterTurnV1.
             "lastTool", "turn",
+            // FABLE-TURNS-REVIEW step 2, behind rosterTurnHoldV1.
+            "turnHold",
             // The exact session a launch replaces, behind rosterReplacesV1.
-            "replaces"]));
+            "replaces",
+            // Roster cut 16a (#5743), behind rosterStopIntentV1.
+            "stopIntent",
+            // Roster cut 14 (#5728), behind rosterActivityTimesV1.
+            "lastActivityAt", "lastProgressAt",
+            // Why a session rings no doorbell (#8544), behind rosterDoorbellV1.
+            "doorbell"]));
         Assert.All(RosterFieldCatalog.Fields, f => Assert.Contains(f.Freshness, "ESLVUT"));
         Assert.Equal(1, RosterFieldCatalog.Version);
     }
@@ -44,8 +52,8 @@ public sealed class RosterFieldCatalogTests
             ["claim"] = "rosterClaimV1", ["metadata"] = "rosterMetadataV1", ["fieldObservedAt"] = "rosterFieldObservedAt",
             ["modelContext"] = "rosterModelContextV1", ["evidence"] = "rosterEvidence", ["laneErrors"] = "registryLaneErrors",
             ["screenProof"] = "rosterScreenProofV1", ["sessionHealth"] = "rosterSessionHealthV1", ["durableError"] = "rosterDurableErrorV1",
-            ["wait"] = "rosterWaitV1", ["executionIdentity"] = "rosterExecutionIdentityV1", ["laneHold"] = "rosterLaneHoldV1", ["lastTool"] = "rosterLastToolV1", ["turn"] = "rosterTurnV1",
-            ["replaces"] = "rosterReplacesV1",
+            ["wait"] = "rosterWaitV1", ["executionIdentity"] = "rosterExecutionIdentityV1", ["laneHold"] = "rosterLaneHoldV1", ["lastTool"] = "rosterLastToolV1", ["turn"] = "rosterTurnV1", ["turnHold"] = "rosterTurnHoldV1",
+            ["replaces"] = "rosterReplacesV1", ["stopIntent"] = "rosterStopIntentV1", ["activityTimes"] = "rosterActivityTimesV1", ["doorbell"] = "rosterDoorbellV1",
         };
         var groups = RosterFieldCatalog.Fields.Select(f => f.Group).Distinct().ToDictionary(g => g.Name, g => g.Capability);
         Assert.Equal(expected.OrderBy(p => p.Key), groups.OrderBy(p => p.Key));
@@ -72,6 +80,8 @@ public sealed class RosterFieldCatalogTests
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"error\":{\"kind\":\"other\"}", "bad-record")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"openAsks\":-1", "bad-record")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"screenIdle\":true", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"doorbell\":\"doorbellOff:readerUnproven\"", "ok")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"doorbell\":\"off\"", "bad-record")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"screenIdle\":true,\"mainInputReady\":false,\"screenObservedAt\":\"2026-12-11T00:00:00.000Z\"", "ok")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"fieldObservedAt\":{\"state\":\"2026-12-11T00:00:00.000Z\"}", "ok")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"fieldObservedAt\":{\"model\":\"2026-12-11T00:00:00.000Z\"}", "bad-record")]

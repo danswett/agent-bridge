@@ -15,7 +15,8 @@ namespace AgentBridge.Inbox.Host;
 // - the request key is the operation id and its own sender stream (epoch 1, sequence 1), so a retry finds the same operation and reports
 //   its receipt instead of admitting again; ordering across replies is the store's admission order, which the keeper drains in;
 // - the destination is the logical session, successor allowed, so a relaunched or adopted incarnation still receives it;
-// - ACP has no steer, so every reply is a next-turn append; a console box clear is unsupported here. Attachments come only as files the host
+// - every reply is a next-turn append, urgent when the host's lane scheduler marked it (ReplyRequest.Urgent), so an adapter that can steer
+//   takes it into a running turn; a console box clear is unsupported here. Attachments come only as files the host
 //   already staged (HostInboxDelivery): the payload is then an InboxPrompt body naming them, and a request with attachments but none is refused;
 // - delivered means the runtime ingested it (runtime-ingested or later, inbox-contract §1); provider admission (the runtime API took the
 //   write) is still queued, "provider-admitted"; custody not yet admitted is queued; reconciling is unconfirmed. A queued reason starts
@@ -40,7 +41,7 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
             ? new Origin(OriginKind.Agent, peer ?? "local", agent.Id) : new Origin(OriginKind.Person, peer ?? "local", null);
         var now = clock();
         var envelope = Envelope.Create(new(1, key, account, new(request.Id, AddressMode.SuccessorAllowed, null), key, 1, 1, Verb.Append,
-            MessageClass.Normal, Schedule.NextTurn, null, null, null, attached == 0 ? "text/plain" : InboxPrompt.ContentType, bytes.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)),
+            request.Urgent ? MessageClass.Urgent : MessageClass.Normal, Schedule.NextTurn, null, null, null, attached == 0 ? "text/plain" : InboxPrompt.ContentType, bytes.Length, Convert.ToHexStringLower(SHA256.HashData(bytes)),
             bytes, now, null, key.ToString("D"), null, null), origin);
         if (Envelope.Validate(envelope, account, now) is { } invalid) { return Refused(invalid); }
         // §4, as for answers: this host is the append's sender and its custody is this store, so a session's settled appends are acknowledged
@@ -143,17 +144,26 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
         if (Envelope.Validate(envelope, account, now) is { } invalid) { return Refused(invalid); }
         var (receipt, refused) = inbox.Admit(envelope);
         if (receipt is null) { return new(AnswerOutcome.Busy, refused ?? "inbox:refused"); }
-        if (receipt.State == IdentityConflict && !IsRetry(inbox, envelope)) { return Refused("identity-conflict"); }
+        // Two same-key calls that missed the retry lookup may fence different turns; the later one replays the first if caller and session match.
+        if (receipt.State == IdentityConflict && !IsRetry(inbox, envelope)) { return Replay(inbox, key, session, origin) ?? Refused("identity-conflict"); }
         wake(session);
-        return (inbox.Outcome(key)?.Receipt ?? receipt) switch
-        {
-            { Reconciling: true } or { State: CancelUnknown } => new(AnswerOutcome.Unconfirmed, "cancel-unknown"),
-            { State: Cancelled } => new(AnswerOutcome.Delivered),
-            { State: CancelRequested } => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + "cancel-requested"),
-            { State: AlreadyCompleted or TargetEnded or RejectedStale } r => new(AnswerOutcome.Stale, r.Reason ?? r.State.ToString()),
-            var r => Refused(r.Reason ?? r.State.ToString()),
-        };
+        return CancelOutcome(inbox.Outcome(key)?.Receipt ?? receipt);
     }
+
+    // What a turn cancel's receipt tells its sender: also how a retry reports the first one's retained outcome (HostInboxDelivery.CancelRetry).
+    public static ReplyResult CancelOutcome(Receipt receipt) => receipt switch
+    {
+        { Reconciling: true } or { State: CancelUnknown } => new(AnswerOutcome.Unconfirmed, "cancel-unknown"),
+        { State: Cancelled } => new(AnswerOutcome.Delivered),
+        { State: CancelRequested } => new(AnswerOutcome.Queued, ReplyResult.InboxQueued + "cancel-requested"),
+        { State: AlreadyCompleted or TargetEnded or RejectedStale } r => new(AnswerOutcome.Stale, r.Reason ?? r.State.ToString()),
+        var r => Refused(r.Reason ?? r.State.ToString()),
+    };
+
+    // The retained outcome of the turn cancel first admitted under this key by the same caller for the same session; null when it is not one.
+    public static ReplyResult? Replay(InboxStore inbox, Guid key, string session, Origin origin) =>
+        inbox.SentOutcome(key) is ({ Verb: Verb.CancelTurn, ExpectedTurnId: not null, Destination: { RuntimeEpoch: not null } to }, var first, var receipt)
+            && string.Equals(to.LogicalSessionId, session, StringComparison.OrdinalIgnoreCase) && first == origin ? CancelOutcome(receipt) : null;
 
     // Everything its sender set matches but when it was made, which a later envelope always changes. Another sender, destination or text is not.
     static bool IsRetry(InboxStore inbox, Envelope env) => inbox.Sent(env.Fields.OperationId) is { } first && first.Origin == env.Origin &&
