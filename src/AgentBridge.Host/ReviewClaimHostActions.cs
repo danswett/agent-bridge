@@ -9,6 +9,8 @@ internal sealed class ReviewClaimHostActions(HttpClient http, Func<AgentCredenti
 {
     public const string Principal = "review-sweeper";
 
+    public bool RelaunchOff => HostSettings.Load(folder) is not ({ Agents.ReviewRelaunchWorkspace: not null }, null);
+
     public Task<string?> HeadAsync(ReviewClaimSweeper.Claim claim, CancellationToken ct) => ReviewClaimSweeper.LiveHeadAsync(http, claim, ct);
 
     public Task<string?> RelaunchAsync(ReviewClaimSweeper.Claim claim, string prompt, CancellationToken ct)

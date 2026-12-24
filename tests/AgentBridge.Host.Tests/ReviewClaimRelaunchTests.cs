@@ -20,9 +20,12 @@ public sealed class ReviewClaimRelaunchTests : IDisposable
     sealed class Actions : IReviewClaimActions
     {
         public string? Head = ReviewClaimRelaunchTests.Head;
+        public bool Off;
+        public int HeadReads;
         public readonly List<(string Key, string Prompt)> Relaunches = [];
         public readonly List<string> Sends = [];
-        public Task<string?> HeadAsync(ReviewClaimSweeper.Claim claim, CancellationToken ct) => Task.FromResult(Head);
+        public bool RelaunchOff => Off;
+        public Task<string?> HeadAsync(ReviewClaimSweeper.Claim claim, CancellationToken ct) { HeadReads++; return Task.FromResult(Head); }
         public Task<string?> RelaunchAsync(ReviewClaimSweeper.Claim claim, string prompt, CancellationToken ct)
         { Relaunches.Add((claim.Key, prompt)); return Task.FromResult<string?>("req-" + Relaunches.Count); }
         public Task<bool> EscalateAsync(ReviewClaimSweeper.Claim claim, string text, CancellationToken ct) { Sends.Add(text); return Task.FromResult(true); }
@@ -78,6 +81,21 @@ public sealed class ReviewClaimRelaunchTests : IDisposable
         Assert.False(File.Exists(LedgerPath));
     }
 
+    // P2b ships dark: with relaunch off (no agents.reviewClaims.relaunchWorkspace) a release reads no PR head, writes no ledger entry
+    // and relaunches nothing, so turning it on later starts every claim with its one relaunch.
+    [Fact]
+    public async Task With_relaunch_off_a_release_reads_no_head_and_writes_no_ledger_entry()
+    {
+        actions.Off = true;
+        Launch("r1");
+        time.Advance(TimeSpan.FromMinutes(46));
+        await Pass(Sweeper());
+        Assert.Equal(0, actions.HeadReads);
+        Assert.Empty(actions.Relaunches);
+        Assert.False(File.Exists(LedgerPath));
+        Assert.Contains(lines, l => l == $"review-claim not relaunched claim={Key} reason=off");
+    }
+
     [Fact]
     public async Task An_unreadable_ledger_relaunches_and_escalates_nothing()
     {
@@ -129,6 +147,7 @@ public sealed class ReviewClaimRelaunchTests : IDisposable
     public async Task The_host_relaunch_launches_the_family_catalog_role_in_the_set_workspace_under_the_same_claim()
     {
         var (host, sent, caller) = HostActions("""{"agents":{"reviewClaims":{"relaunchWorkspace":"App"}},"fleet":{"roles":""" + Roles + "}}");
+        Assert.False(host.RelaunchOff);
 
         Assert.Equal("s-new", await host.RelaunchAsync(ReviewClaimSweeper.Parse(Key)!, "Review it.", CancellationToken.None));
         var (who, body) = Assert.Single(sent);
@@ -147,6 +166,7 @@ public sealed class ReviewClaimRelaunchTests : IDisposable
     public async Task Without_a_relaunch_workspace_a_family_role_or_its_agent_nothing_is_launched(string config)
     {
         var (host, sent, _) = HostActions(config);
+        Assert.Equal(!config.Contains("relaunchWorkspace"), host.RelaunchOff);
         Assert.Null(await host.RelaunchAsync(ReviewClaimSweeper.Parse(Key)!, "Review it.", CancellationToken.None));
         Assert.Empty(sent);
     }
