@@ -695,6 +695,24 @@ public sealed class LifecycleCoordinatorTests
         Assert.Equal("stop", Assert.Single(transport.Messages).Reason);
     }
 
+    // A fault reading whether the relay is negotiated is an announce not sent: the host still stops, so the stop's fence is not left held.
+    [Fact]
+    public async Task The_apps_Stop_still_stops_when_reading_negotiation_faults()
+    {
+        var time = new FakeTimeProvider();
+        var left = 0;
+        var transport = new Transport { ThrowNegotiated = true };
+        var lifecycle = new LifecycleCoordinator(new DeliveryGate(time), Conditions(), transport, time);
+        var control = StopControl(lifecycle, () => Interlocked.Increment(ref left));
+
+        Assert.False(await lifecycle.AnnounceStopAsync().WaitAsync(Bound));
+        var reply = Assert.IsType<ChannelReply>(await control.HandleAsync(null!, HostOps.Stop, default));
+        await reply.Then(null!).WaitAsync(Bound);
+
+        Assert.Equal(1, Volatile.Read(ref left));
+        Assert.Empty(transport.Messages);
+    }
+
     // #970 1a-i path 2: Ctrl+C and Ctrl+Break at the host's console announce `stop` before the host stops.
     [Theory]
     [InlineData(ConsoleSignal.ControlC)]
