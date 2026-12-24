@@ -70,11 +70,12 @@ function read(raw) {
   };
 }
 
-// What adoption took from a session's own row: given back if the row is its own again (#8188).
+// What adoption took from a session's own row: given back if the row is its own again (#8188). The load keeps
+// every backup; #place bounds them, never dropping a live holder's.
 function adoptedFrom(v) {
   const out = Object.create(null);
   if (!v || typeof v !== 'object') { return out; }
-  for (const [k, r] of Object.entries(v).slice(-MAX_KEYS)) {
+  for (const [k, r] of Object.entries(v)) {
     if (r && typeof r.role === 'string') {
       out[k] = { role: r.role, pinned: r.pinned === true, listed: r.listed === true, group: typeof r.group === 'string' ? r.group : null };
     }

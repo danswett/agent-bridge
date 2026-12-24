@@ -248,6 +248,22 @@ test('a row adopted before another machine lists the same session id gets its ow
   }
 });
 
+test('past 300 live holders, a reload keeps every live holder\'s backup, so the oldest still gets its own pin back', () => {
+  const storage = new MemoryStorage();
+  const o = new SessionOrder({ storage });
+  const role = (i) => `${ACCT}/00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+  const live = Array.from({ length: 301 }, (_, i) => entry(`x${i}`, 1));
+  o.arrange(live);
+  o.setPinned(orderKey('h1', 'x0'), true);
+  o.setHolders(new Map(live.map((e, i) => [e.session.id, role(i)])));
+  o.arrange(live);
+
+  const reloaded = new SessionOrder({ storage });
+  reloaded.setHolders(new Map());
+  reloaded.arrange(live);
+  assert.equal(reloaded.isPinned(orderKey('h1', 'x0')), true);
+});
+
 test('a live holder\'s own pin and group survive another role cycling through 300 successors, and ended ones are forgotten', () => {
   const storage = new MemoryStorage();
   const o = new SessionOrder({ storage });

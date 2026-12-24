@@ -99,9 +99,14 @@ internal sealed class InboxReaderAdverts : IInboxReaderAdverts
                 Restore();
                 Save();
             }
+            // #7699: outside the lock, since the registrations' lock is taken before this one.
+            Settled?.Invoke();
         };
         lock (gate) { Restore(); Save(); }
     }
+
+    // Raised once each source change has been applied to the proofs.
+    internal event Action? Settled;
 
     public IReadOnlyCollection<DoorbellTarget> Proven { get { lock (gate) { return [.. proof.Values.Select(p => p.Target)]; } } }
 
