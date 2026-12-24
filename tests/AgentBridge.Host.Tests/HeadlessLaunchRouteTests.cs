@@ -831,6 +831,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.DoesNotContain(logged, l => l.Contains(grant + "allowed"));
 
         f.Processes.Exit(AgentKind.Copilot, 7099);
+        // #8257: the resume's holder fence reads the roster, so the old process's exit is seen first.
+        await source.RefreshAsync();
         launcher.ResumeSuspended(CancellationToken.None);
         await WaitForLogAsync($" registered (pid {self.Id})");
         Assert.Contains(logged, l => l.Contains("resumed session") && l.Contains($" registered (pid {self.Id})"));
