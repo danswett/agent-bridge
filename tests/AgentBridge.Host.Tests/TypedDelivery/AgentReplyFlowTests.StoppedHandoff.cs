@@ -262,6 +262,32 @@ public sealed partial class AgentReplyFlowTests
         finally { try { Directory.Delete(dir, true); } catch (IOException) { } }
     }
 
+    // #9670 review (Q24): Windows lists a runtime whose command line was not read as unidentified while the list stays Known, so a
+    // restart then must not take the marked process for gone: its mark holds until it is recognised again and refuses the next reply.
+    [Fact]
+    public async Task A_restart_keeps_the_mark_of_a_process_listed_only_as_unidentified()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        var live = source.ProcessOf(CodexId)!;
+        var listed = f.Processes.GetAgentProcesses(AgentKind.Codex).Single(p => p.Id == live.Id);
+        var marks = new MemoryMarks();
+        marks.Save(new FragmentMark(CodexId, live.Id, live.StartedAt!.Value));
+        f.Processes.KnownWithUnidentified = true;
+        f.Processes.Unidentify(AgentKind.Codex, live.Id);
+
+        var restarted = Replier();
+        restarted.UseMarks(marks);
+        Assert.Single(marks.Kept.Values);
+
+        f.Processes.Exit(AgentKind.Codex, live.Id);
+        f.Processes.Run(AgentKind.Codex, live.Id, listed.CommandLine, listed.StartedAt);
+        console.Rows = CodexIdle("journal envelope q1 left");
+        var next = await restarted.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+        Assert.Empty(console.Plans);
+    }
+
     // #8504 (c), CCR r4987534367: Codex shows a pasted burst only after buffering it, two to four seconds on (docs/host-replies.md),
     // so its box reading empty just after the stop is not yet proof: the paste that then shows stays marked, and no reply joins it.
     [Fact]
