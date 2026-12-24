@@ -44,6 +44,11 @@ public static class LocalApi
             AuditScriptAction(credentials?.ScriptPrincipal(channel), op, "refused", audit, e.Message);
             throw;
         }
+        // IsCredentialed, not Of: a revoked or expired credential never makes its pipe the person's.
+        string? PersonTrust() => channel is LocalChannel && !channel.Closed.IsCompleted && credentials?.IsCredentialed(channel) != true
+            && callers.Classify(channel, fresh: true).Kind == CallerKind.App ? null : "only the person in the local app may answer folder trust";
+        if (op == TrustProtocol.Answer && PersonTrust() is { } noPerson)
+        { log?.Invoke($"folder-trust answer refused: {noPerson}"); return new TrustAnswerResult(TrustAnswerOutcome.Refused, noPerson); }
         if (op == LaunchProtocol.Launch && credentials?.IsScriptConnection(channel) == true)
         {
             InvalidOperationException FleetRefusal(string why)
@@ -544,6 +549,7 @@ public static class LocalApi
             CallerKind.App => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability)
                 || channel is LocalChannel && credentials?.Of(channel) is null), HostOps.Capability, HostOps.WorkspacesCapability,
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AdoptCapability, HostOps.ScriptCredentialsCapability } : [],
+                .. sessions.AnswersLocalTrust && PersonTrust() is null ? new[] { TrustProtocol.Capability } : [],
                 .. control.HasAgentReadiness ? new[] { HostOps.AgentReadinessCapability } : [],
                 .. control.HasAgentSetup ? new[] { HostOps.AgentSetupCapability, HostOps.AgentMcpSetupCapability, HostOps.AgentMcpMultiAgentSetupCapability } : [],
                 .. control.HasAgentInstall ? new[] { HostOps.AgentInstallCapability } : [],
@@ -555,6 +561,7 @@ public static class LocalApi
         }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop or Pauses.Op)
             && callers.Classify(channel).Kind is (CallerKind.App or CallerKind.HostCli) ? audit : null,
             replyIntent: op == Ops.SessionReply ? ReplyIntentNow : null,
+            personTrust: op is (LaunchProtocol.Options or LaunchProtocol.Launch or TrustProtocol.Answer) && PersonTrust() is null ? PersonTrust : null,
             // A pipe that ever said hello with a credential is never the person's, even once it expired or was revoked (#8477 review).
             untracedAnswer: op == Ops.SessionAnswer && channel is LocalChannel
                 ? () => credentials?.IsCredentialed(channel) == true || callers.Classify(channel, fresh: true).Kind == CallerKind.Other : null,
