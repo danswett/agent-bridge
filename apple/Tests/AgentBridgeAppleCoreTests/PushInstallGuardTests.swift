@@ -1,5 +1,6 @@
 @testable import AgentBridgeAppleCore
 import Foundation
+import Security
 import Testing
 
 private final class MemoryMarker: PushInstallMarker, @unchecked Sendable {
@@ -66,4 +67,16 @@ private let host = "https://a.example"
 @Test func pushKeychainServiceIsSeparateFromIdentitySecrets() {
     #expect(KeychainPushKeyStore.service == "dev.agentbridge.apple.push")
     #expect(DefaultsPushInstallMarker.key.hasPrefix(KeychainPushKeyStore.service))
+}
+
+@Test func pushKeychainQueryIsAfterFirstUnlockThisDeviceNonSyncWithInjectedAccessGroup() {
+    let query = KeychainPushKeyStore(accessGroup: "TEAM.dev.agentbridge.shared").query(account: "k1")
+    #expect(query[kSecAttrService] as? String == KeychainPushKeyStore.service)
+    #expect(query[kSecAttrAccessGroup] as? String == "TEAM.dev.agentbridge.shared")
+    #expect(query[kSecAttrAccount] as? String == "k1")
+    #expect(query[kSecAttrSynchronizable] as? Bool == false)
+    #expect(query[kSecUseDataProtectionKeychain] as? Bool == true)
+    #expect(KeychainPushKeyStore().query(account: nil)[kSecAttrAccessGroup] == nil)
+    let saved = KeychainPushKeyStore.saveAttributes(Data([1]))
+    #expect(saved[kSecAttrAccessible] as? String == kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
 }

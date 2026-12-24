@@ -6,11 +6,13 @@ import Security
 public struct KeychainPushKeyStore: PushKeyStore {
     public static let service = "dev.agentbridge.apple.push"
 
-    public init() {}
+    /// The shared access group the A9 notification extension reads from; nil uses the app's default group.
+    public let accessGroup: String?
+
+    public init(accessGroup: String? = nil) { self.accessGroup = accessGroup }
 
     public func load(_ name: String) throws -> Data? {
-        var query = Self.base()
-        query[kSecAttrAccount] = name
+        var query = self.query(account: name)
         query[kSecReturnData] = true
         query[kSecMatchLimit] = kSecMatchLimitOne
         var result: CFTypeRef?
@@ -21,9 +23,8 @@ public struct KeychainPushKeyStore: PushKeyStore {
     }
 
     public func save(_ data: Data, name: String) throws {
-        var query = Self.base()
-        query[kSecAttrAccount] = name
-        let changes: [CFString: Any] = [kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        var query = self.query(account: name)
+        let changes = Self.saveAttributes(data)
         var status = SecItemUpdate(query as CFDictionary, changes as CFDictionary)
         if status == errSecItemNotFound {
             changes.forEach { query[$0.key] = $0.value }
@@ -33,14 +34,12 @@ public struct KeychainPushKeyStore: PushKeyStore {
     }
 
     public func remove(_ name: String) throws {
-        var query = Self.base()
-        query[kSecAttrAccount] = name
-        let status = SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query(account: name) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw PushKeyCustodyError.store }
     }
 
     public func names(prefix: String) throws -> [String] {
-        var query = Self.base()
+        var query = self.query(account: nil)
         query[kSecReturnAttributes] = true
         query[kSecMatchLimit] = kSecMatchLimitAll
         var result: CFTypeRef?
@@ -50,9 +49,16 @@ public struct KeychainPushKeyStore: PushKeyStore {
         return items.compactMap { $0[kSecAttrAccount as String] as? String }.filter { $0.hasPrefix(prefix) }.sorted()
     }
 
-    private static func base() -> [CFString: Any] {
-        [kSecClass: kSecClassGenericPassword, kSecAttrService: service,
-         kSecUseDataProtectionKeychain: true, kSecAttrSynchronizable: false]
+    /// Every call targets this service in the data-protection Keychain, never synchronized.
+    func query(account: String?) -> [CFString: Any] {
+        var query: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: Self.service,
+                                      kSecUseDataProtectionKeychain: true, kSecAttrSynchronizable: false]
+        if let account { query[kSecAttrAccount] = account }
+        return query
+    }
+
+    static func saveAttributes(_ data: Data) -> [CFString: Any] {
+        [kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
     }
 }
 
