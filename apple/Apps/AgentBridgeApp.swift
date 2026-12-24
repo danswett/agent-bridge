@@ -20,8 +20,7 @@ struct AgentBridgeApp: App {
                     store.notifications.push = pushDelegate.push
                     Task { await store.notifications.refreshAuthorization() }
                 }
-            #endif
-            #if os(macOS)
+            #elseif os(macOS)
                 .frame(minWidth: 720, minHeight: 480)
             #endif
         }
