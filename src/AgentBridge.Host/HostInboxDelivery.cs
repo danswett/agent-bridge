@@ -160,6 +160,24 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         }
     }
 
+    // A retry of a turn cancel first admitted under this request key, by the same caller for the same session (TurnCancelOp): it reports that
+    // first cancel's retained outcome even after its turn ended, and with no read-only gate or wake, since it admits nothing new. Null when the
+    // key is not such a cancel (or its row is gone), so the caller fences a new one on the current turn; busy when the store cannot be read, as
+    // no custody is known. The envelope and receipt come from one read, so a sweep between them cannot send a retry through Cancel (#8174 review).
+    public ReplyResult? CancelRetry(Guid key, string session, Origin origin)
+    {
+        try
+        {
+            if (inbox.OrCreate() is not { } store) { return new(AnswerOutcome.Busy, Unavailable); }
+            return InboxReplies.Replay(store, key, session, origin);
+        }
+        catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
+        {
+            log($"inbox: a turn cancel retry for {session} did not complete ({e.GetType().Name})");
+            return new(AnswerOutcome.Busy, Unavailable);
+        }
+    }
+
     // A reply with attachments: its files staged and named in the append, or why not. One at a time, so a retry racing its first try never
     // claims the same attachments twice.
     async Task<ReplyResult> AttachedAsync(InboxReplies replies, ReplyRequest request, string? peer, CancellationToken ct)
@@ -237,9 +255,10 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     }
 
     // A claim's files, staged privately, as the prompt names them. Throws, leaving nothing staged, as AttachmentStore.Stage does.
+    // Their paths travel in JSON, not a typed @ mention, so a spaced folder keeps its long name.
     static List<InboxPromptFile> Stage(AttachmentStore files, Claim claim) =>
         // A staged name is 32 hex digits, a dash, then the safe name the person sees.
-        [.. files.Stage(claim).Select(path => new InboxPromptFile(Path.GetFullPath(path), Path.GetFileName(path)[33..],
+        [.. files.Stage(claim, mentionable: false).Select(path => new InboxPromptFile(Path.GetFullPath(path), Path.GetFileName(path)[33..],
             AttachmentFiles.MimeType(path), new FileInfo(path).Length))];
 
     // Under `staging`. At the cap the oldest entry makes room. A pending entry another reply displaces under its key is settled: released when

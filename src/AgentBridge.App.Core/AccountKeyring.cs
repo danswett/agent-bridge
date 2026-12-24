@@ -71,7 +71,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         try
         {
             var text = new UTF8Encoding(false, true).GetString(bytes);
-            if (JsonNode.Parse(text) is not JsonObject v || Keys(v) != "account,commitment,epoch,holders,pending,v") return null;
+            if (OrderRecord.ParseKeeping(bytes) is not JsonObject v || Keys(v) != "account,commitment,epoch,holders,pending,v") return null;
             if (Text(v["v"]) != "p1" || Text(v["account"]) != account || Text(v["epoch"]) is not { } epoch || !Codec.IsId(epoch)) return null;
             if (Text(v["commitment"]) is not { } commitment || !Codec.TryBase64Url(commitment, out var c) || c.Length != 32) return null;
             if (v["holders"] is not JsonArray h || h.Count is < 1 or > MaxHolders) return null;
@@ -91,7 +91,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
             return new(account, epoch, commitment, holders!, valid, pending.Count - valid.Count);
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or FormatException
-            or System.Text.Json.JsonException or DecoderFallbackException) { return null; }
+            or System.Text.Json.JsonException or DecoderFallbackException or OrderRecordException) { return null; }
     }
 
     byte[] Point => AccountKey.PublicPoint(identity.Key);
