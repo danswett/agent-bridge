@@ -1,4 +1,4 @@
-﻿using System.Runtime.ExceptionServices;
+using System.Runtime.ExceptionServices;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.Discovery;
 using AgentBridge.Host.Core.Intake;
@@ -1142,6 +1142,41 @@ public class DiscoveryTests
 
         Assert.Equal(listing.Select(p => p.Id), observation.Processes.Select(p => p.Id));
         Assert.Equal(new Dictionary<int, int> { [42120] = 7100 }, observation.CopilotRelaunchOf);
+    }
+
+    // #919: an in-place /restart of a copilot started with no --session-id: the old copilot.exe stays, waiting on its one child, which
+    // keeps the --log-dir. Read as a relaunch like #7432. Another dir, two such children, an unknown start, an older child, or a wrapper
+    // with a --session-id (ids decide: different ones under one dir are two sessions) is no relaunch.
+    [Fact]
+    public void A_copilot_restarted_in_place_into_a_child_with_its_log_dir_is_read_as_one()
+    {
+        var t = DateTimeOffset.Parse("2026-11-02T21:08:10Z", System.Globalization.CultureInfo.InvariantCulture);
+        const string Cli = @"C:\Users\u\AppData\Local\GitHubCopilotCLI\copilot.exe";
+        const string Dir = @"C:\Users\u\AppData\Local\agency\logs\session_20261102_130810_19304";
+        const string X = "fda163a6-d439-416d-b081-2789c3aba15b", Y = "9838438a-039c-46c8-8fbf-98da076e4d51";
+        var listing = new SystemProcessInspector.ListedProcess[]
+        {
+            new("copilot", 2076, t, $"{Cli} --log-dir {Dir}", Parent: 19304),
+            new("copilot", 31164, t.AddDays(3), $"{Cli} --log-dir={Dir}\\ --yolo", Parent: 2076),
+            new("copilot", 200, t, $"{Cli} --log-dir {Dir}", Parent: 1), // another dir below it
+            new("copilot", 201, t.AddMinutes(1), $"{Cli} --log-dir {Dir}_2", Parent: 200),
+            new("copilot", 300, t, $"{Cli} --log-dir {Dir}", Parent: 1), // two such children
+            new("copilot", 301, t.AddMinutes(1), $"{Cli} --log-dir {Dir}", Parent: 300),
+            new("copilot", 302, t.AddMinutes(1), $"{Cli} --log-dir {Dir}", Parent: 300),
+            new("copilot", 400, null, $"{Cli} --log-dir {Dir}", Parent: 1), // no start time to tell
+            new("copilot", 401, t, $"{Cli} --log-dir {Dir}", Parent: 400),
+            new("copilot", 500, t.AddMinutes(5), $"{Cli} --log-dir {Dir}", Parent: 1), // a child older than it
+            new("copilot", 501, t, $"{Cli} --log-dir {Dir}", Parent: 500),
+            new("copilot", 600, t, $"{Cli} --session-id {X} --log-dir {Dir}", Parent: 1), // ids differ, the dir is the same
+            new("copilot", 601, t.AddMinutes(1), $"{Cli} --session-id {Y} --log-dir {Dir}", Parent: 600),
+            new("copilot", 700, t, $"{Cli} --session-id {X} --log-dir {Dir}", Parent: 1), // an id above, none below
+            new("copilot", 701, t.AddMinutes(1), $"{Cli} --log-dir {Dir}", Parent: 700),
+        };
+
+        var (observation, _) = SystemProcessInspector.Classify(AgentKind.Copilot, "copilot", listing, listed: true, windows: true, _ => false);
+
+        Assert.Equal(listing.Select(p => p.Id), observation.Processes.Select(p => p.Id));
+        Assert.Equal(new Dictionary<int, int> { [31164] = 2076 }, observation.CopilotRelaunchOf);
     }
 
     [Fact]

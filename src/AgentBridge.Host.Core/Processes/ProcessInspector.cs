@@ -389,9 +389,16 @@ public sealed partial class SystemProcessInspector : IProcessInspector
             var parentOf = all.GroupBy(p => p.Id).ToDictionary(g => g.Key, g => g.First().Parent);
             foreach (var wrapper in found)
             {
-                if (CommandLine.CopilotSessionId(wrapper.CommandLine) is not { } id || wrapper.StartedAt is not { } born) { continue; }
+                if (wrapper.StartedAt is not { } born) { continue; }
+                var id = CommandLine.CopilotSessionId(wrapper.CommandLine);
+                var logDir = id is null ? CommandLine.CopilotLogDir(wrapper.CommandLine) : null;
+                if (id is null && logDir is null) { continue; }
+                // #919: an in-place /restart of a copilot started without --session-id keeps its --log-dir. A wrapper with an id is
+                // matched by the id alone, so differing ids under one log dir stay two sessions.
                 var children = found.Where(c => c.Id != wrapper.Id && parentOf.GetValueOrDefault(c.Id) == wrapper.Id
-                    && string.Equals(CommandLine.CopilotSessionId(c.CommandLine), id, StringComparison.OrdinalIgnoreCase)).ToList();
+                    && (id is not null
+                        ? string.Equals(CommandLine.CopilotSessionId(c.CommandLine), id, StringComparison.OrdinalIgnoreCase)
+                        : string.Equals(CommandLine.CopilotLogDir(c.CommandLine), logDir, StringComparison.OrdinalIgnoreCase))).ToList();
                 if (children is [var child] && child.StartedAt is { } childBorn && born <= childBorn) { relaunches[child.Id] = wrapper.Id; }
             }
         }
@@ -1063,6 +1070,26 @@ public static partial class CommandLine
             found = value;
         }
         return found?.ToLowerInvariant();
+    }
+
+    // The --log-dir a Copilot CLI was started with (`--log-dir <dir>` or `--log-dir=<dir>`), read from the options like the
+    // session id. An in-place /restart keeps it, tying the restarted child to the copilot still waiting above it (#919).
+    // Two different dirs name neither.
+    public static string? CopilotLogDir(string? commandLine)
+    {
+        var options = Split(commandLine);
+        string? found = null;
+        for (var i = 0; i < options.Count; i++)
+        {
+            string? value = null;
+            if (options[i] == "--log-dir" && i + 1 < options.Count) { value = options[++i]; }
+            else if (options[i].StartsWith("--log-dir=", StringComparison.Ordinal)) { value = options[i]["--log-dir=".Length..]; }
+            if (string.IsNullOrWhiteSpace(value)) { continue; }
+            value = value.TrimEnd('\\', '/');
+            if (found is not null && !string.Equals(found, value, StringComparison.OrdinalIgnoreCase)) { return null; }
+            found = value;
+        }
+        return found;
     }
 
     // A headless keeper's runtime (AcpRuntime): `copilot --acp`, whose command line names no session (#8665).
