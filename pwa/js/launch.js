@@ -38,6 +38,14 @@ export function classifyRefusal(reason, code) {
   const m = NOT_OFFERED.exec(reason) ?? NO_WORKSPACE.exec(reason) ?? UNKNOWN.exec(reason);
   return m ? { kind: 'notOffered', control: m[1], value: m[1] === 'workspace' ? null : m[2] || null } : { kind: 'other' };
 }
+// ui.md 6.15 rule 5 (#7713): a fleet name suggested from the agent and workspace, in the host's characters only, with " 2", " 3" past
+// a name taken; room is kept for the number. Empty when nothing is left of them.
+export function suggestFleetName(agentLabel, workspace, taken) {
+  const base = `${agentLabel ?? ''} ${workspace ?? ''}`.replace(/[^A-Za-z0-9_.+()-]+/g, ' ').trim().slice(0, 61).trim();
+  if (!base || !agentLabel) { return ''; }
+  for (let i = 1; i < 100; i++) { const name = i === 1 ? base : `${base} ${i}`; if (!taken(name)) { return name; } }
+  return '';
+}
 const MAX_NAME = 256;
 const MAX_ATTACHMENTS = 10;
 const MAX_COMMAND_BODY = 2048;
@@ -181,6 +189,9 @@ export function readLaunchOptions(raw) {
     // The host admits a headless Copilot launch now (agents.headless.copilot on): the form may offer its Headless tick. Null when it
     // does not say, so agents[copilot].headless may; a stated false wins.
     headless: typeof o.headless === 'boolean' ? o.headless : null,
+    // L1b: false beside an offered Headless tick while the person's agents.headless.forms is off (that session's forms are cancelled);
+    // null otherwise, read as on.
+    headlessForms: o.headlessForms === false ? false : null,
     // #8558: with headless, the permissions a headless launch needs (allowAll: a headless session cannot answer permission prompts).
     headlessPermissions: str(o.headlessPermissions),
     trust: (Array.isArray(o.trust) ? o.trust : []).map(readTrustQuestion).filter(Boolean),
