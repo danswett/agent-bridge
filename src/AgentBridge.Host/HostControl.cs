@@ -227,7 +227,8 @@ public sealed class HostControl
 
     HostStatus StatusLocked(bool fresh = false)
     {
-        var now = Configured();
+        var (loaded, _) = HostSettings.Load(options.Folder);
+        var now = Settings(loaded, HostConfigFile.ReadName(options.Folder), options.Folder);
         return new HostStatus
         {
             Version = options.Version,
@@ -254,6 +255,8 @@ public sealed class HostControl
             PathWarning = options.PathWarning(),
             SenderCustody = options.SenderCustody(),
             InboxStore = options.InboxStore(),
+            AgentsConfig = loaded.AgentsProblems.Count == 0 ? null
+                : $"agents config has a problem: {string.Join("; ", loaded.AgentsProblems)}; run agent-bridge-host config show",
             DevBox = options.DevBox(),
             Agents = options.Agents?.Snapshot,
             AgentInstallation = options.AgentInstall?.Snapshot,
