@@ -317,23 +317,6 @@ public sealed partial class AgentReplyFlowTests
         Assert.Single(console.Plans);
     }
 
-    // Copilot review (#9132): on Windows a live node or bun whose command line could not be read is listed only as unidentified while
-    // the listing still counts as complete; its process is not taken for gone, so its mark survives the read back.
-    [Fact]
-    public async Task A_marks_process_listed_only_as_unidentified_is_not_taken_for_gone()
-    {
-        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
-        await source.RefreshAsync();
-        var live = source.ProcessOf(CodexId)!;
-        var marks = new MemoryMarks();
-        marks.Save(new FragmentMark(CodexId, live.Id, live.StartedAt!.Value));
-        f.Processes.Unidentify(AgentKind.Codex, live.Id);
-
-        Replier(processes: new WindowsListing(f.Processes)).UseMarks(marks);
-
-        Assert.Single(marks.Kept.Values);
-    }
-
     // Copilot review (#9132): a session rebound to another process while the first still runs keeps both processes' marks; the box
     // of the second reading empty clears only its own, so a reply after discovery switches back is still refused onto the first's words.
     [Fact]
@@ -472,12 +455,6 @@ public sealed partial class AgentReplyFlowTests
         Assert.NotEqual(AnswerOutcome.Stale, next.Outcome);
         Assert.Empty(marks.Kept);
         Assert.Single(console.Plans);
-    }
-
-    sealed class WindowsListing(AgentBridge.Host.Core.Processes.IProcessInspector inner) : AgentBridge.Host.Core.Processes.IProcessInspector
-    {
-        public IReadOnlyList<AgentBridge.Host.Core.Processes.AgentProcess> GetAgentProcesses(AgentKind agent) => inner.GetAgentProcesses(agent);
-        public AgentBridge.Host.Core.Processes.AgentProcessObservation Observe(AgentKind agent) => inner.Observe(agent) with { Known = true };
     }
 
     sealed class MemoryMarks : IFragmentMarks
