@@ -14,7 +14,8 @@ public static class RosterRoleMetadata
         ["name"] = ["launcher-claim", "person-claim", "host-observed"],
         ["lifecycle"] = ["launcher-claim"],
         ["launch"] = ["launcher-claim", "host-observed"],
-        ["assignment"] = ["launcher-claim", "person-claim", "host-observed"],
+        // #9727: session-claim is the session's own fleet.assign, for assignment only; untrusted like every host-origin source.
+        ["assignment"] = ["launcher-claim", "person-claim", "host-observed", "session-claim"],
         ["queue"] = ["host-observed"],
         ["usage"] = ["host-observed"],
     };
