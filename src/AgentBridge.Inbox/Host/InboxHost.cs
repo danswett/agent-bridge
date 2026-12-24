@@ -34,6 +34,9 @@ public sealed class InboxHost : IDisposable
     // "unknown:written-unconfirmed" and is never sent again.
     public const string Resent = "resent:held-unwritten", Unconfirmed = "unknown:written-unconfirmed";
     public const int MaxResends = 1;
+    // Steered mail (an urgent append injected into a running turn) stays provider-admitted for good, as the runtime never shows it ingested; once
+    // that turn has ended its receipt says so and is final (Receipt.IsTerminal): it holds no update or quota and is never asked about again.
+    public const string SteerSettled = Receipt.SteerSettled;
     public static readonly TimeSpan CancelWait = TimeSpan.FromSeconds(60);
 
     readonly InboxStore store;
@@ -232,9 +235,11 @@ public sealed class InboxHost : IDisposable
         AdapterResult q;
         try { q = await adapter.QueryOutcomeAsync(id, ct); }
         catch (Exception error) when (error is not OutOfMemoryException) { return false; }
-        var next = q is { Outcome: Outcome.Evidence, State: { } state } ? Forward(r, state)
+        var next = q is { Outcome: Outcome.Evidence, State: ProviderAdmitted, Reason: SteerSettled }
+                && (r.State is ProviderAdmitted && !r.Reconciling || r.State is Queued && r.Reconciling) ? new Receipt(ProviderAdmitted, false, SteerSettled)
+            : q is { Outcome: Outcome.Evidence, State: { } state } ? Forward(r, state)
             : q.ProvenNoEffect && r.State is Queued or CancelRequested ? q.Reason == Resent ? Again(id, r) : new Receipt(r.State)
-            : q is { Outcome: Outcome.Unknown, Reason: Unconfirmed } && r.Reason == PossibleEffect ? r with { Reason = Unconfirmed } : null;
+            : q is { Outcome: Outcome.Unknown, Reason: Unconfirmed } && r is { Reconciling: true } && r.Reason != Unconfirmed ? r with { Reason = Unconfirmed } : null;
         if (next is not null) { store.Transition(id, revision, next, q.ProvenNoEffect); }
         return true;
     }
