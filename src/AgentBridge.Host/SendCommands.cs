@@ -123,6 +123,8 @@ public static class SendCommands
                 _ => throw new JsonException(),
             };
             output.WriteLine(JsonSerializer.Serialize(reply with { Outcome = outcome }, ProtocolJson.Options));
+            // #8536: the receiver typed or held it because the target has no proven inbox reader; the exit code is unchanged.
+            if (reply.Doorbell == LiteDoorbell.Unproven) { error.WriteLine("send: doorbell off: the target session has no proven inbox reader (it never read its inbox, or its reader disconnected), so this went typed (or is held for a probe)"); }
             return exit;
         }
     }
@@ -435,7 +437,13 @@ public static class SendCommands
         { error.WriteLine("send: refused; invalidArgument"); return (new("refused", "invalidArgument", ""), byId ? 1 : 2); }
         catch (Exception e) when (SessionsFindCommands.Failure(e) || e is UnauthorizedAccessException or ArgumentException or McpToolException)
         {
-            var detail = e is HostErrorException or McpToolException ? McpHost.Scrub(e.Message, token) : e.GetType().Name;
+            var detail = e switch
+            {
+                HostErrorException or McpToolException => McpHost.Scrub(e.Message, token),
+                // #9085: a typed pipe refusal names why (elevation-mismatch, pipe-owner, ...), not only its type.
+                LocalRefusedException { Code: { } refusal } => $"refused {refusal}: {e.Message}",
+                _ => e.GetType().Name,
+            };
             var code = sent && Regex.Match(detail, @"\Arefused: ([A-Za-z]+):", RegexOptions.CultureInvariant) is { Success: true } match ? match.Groups[1].Value : null;
             if (!sent && e is HostErrorException or McpToolException && FleetLookupOutcome.Code(detail) is { } lookup)
             { code = lookup; }
