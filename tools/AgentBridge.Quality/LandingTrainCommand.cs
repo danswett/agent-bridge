@@ -24,11 +24,13 @@ static class LandingTrainCommand
               for; it writes no branch, opens, closes, comments on and merges nothing, and leaves an open
               candidate alone. FILE (--summary) gets each line. --max is the batch size (default 8, 1 to
               50). A candidate still pending MINUTES after it was opened (default 90, 10 to 1440) is
-              closed; its CI run is not cancelled. A batch closed twice on one main with its CI
-              unfinished is not built a third time: the train says it is stuck, exit 1, until main
-              moves. Exit 1 if GitHub couldn't be read or written.
+              closed and marked in its title; its CI run is not cancelled. Its members are built once
+              more; members closed that way twice on one main count as red there (halved, or left out).
+              Exit 1 if GitHub couldn't be read or written.
         """;
     const string Sha = "[0-9a-f]{40}";
+    // The end of a candidate's title once the deadline closed it.
+    internal const string NoVerdict = " (no verdict)";
     // The most candidates one main may have: each is read again on every run that plans.
     const int Names = 100;
     internal const int DefaultDeadline = 90;
@@ -83,13 +85,14 @@ static class LandingTrainCommand
             return (exit, said.ToString().ReplaceLineEndings("\n").Split('\n').Select(l => l.StartsWith("::error::", StringComparison.Ordinal) ? l[9..] : l)
                 .LastOrDefault(l => l.StartsWith(says, StringComparison.Ordinal)) ?? "");
         }
-        // Candidates in a state, as "number branch tip opened" lines: this repository's landing/ branches, opened by the train.
+        // Candidates in a state, as "number branch tip opened no-verdict" lines: this repository's landing/ branches, opened by
+        // the train. no-verdict is the mark the deadline's close leaves in the title: what CI says of that tip later does not undo it.
         List<string[]>? Candidates(string query)
         {
-            var jq = $".[] | select((.head.ref | startswith(\"landing/\")) and .user.login == \"{login}\" and .head.repo.full_name == \"{repository}\") | \"\\(.number) \\(.head.ref) \\(.head.sha) \\(.created_at)\"";
+            var jq = $".[] | select((.head.ref | startswith(\"landing/\")) and .user.login == \"{login}\" and .head.repo.full_name == \"{repository}\") | \"\\(.number) \\(.head.ref) \\(.head.sha) \\(.created_at) \\(.title | endswith(\"{NoVerdict}\"))\"";
             if (gh(["api", .. query.StartsWith("state=open", StringComparison.Ordinal) ? new[] { "--paginate" } : [], api + "pulls?base=main&per_page=100&" + query, "--jq", jq]) is not { Exit: 0 } read) return null;
             var found = read.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(l => l.Split(' ')).ToList();
-            return found.All(c => c.Length == 4 && DateTimeOffset.TryParse(c[3], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _) && Regex.IsMatch(c[0], @"\A[1-9][0-9]*\z") && Regex.IsMatch(c[1], @"\Alanding/[0-9a-z][0-9a-z-]{0,39}\z") && Regex.IsMatch(c[2], $@"\A{Sha}\z")) ? found : null;
+            return found.All(c => c.Length == 5 && c[4] is "true" or "false" && DateTimeOffset.TryParse(c[3], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _) && Regex.IsMatch(c[0], @"\A[1-9][0-9]*\z") && Regex.IsMatch(c[1], @"\Alanding/[0-9a-z][0-9a-z-]{0,39}\z") && Regex.IsMatch(c[2], $@"\A{Sha}\z")) ? found : null;
         }
         // A candidate from its own commits, tip back to the first commit landing-candidate did not write: the main it was
         // built on, its members in order and its tree. Null when unreadable; no members when the tip is not a candidate's.
@@ -107,13 +110,14 @@ static class LandingTrainCommand
         }
         // The pull request is closed last, so a run that fails or dies part way leaves it open and the next run does the
         // whole of this again: at worst a second comment, never a branch or a reason lost. A branch already gone is fine.
-        int Close(string[] c, string why)
+        int Close(string[] c, string why, bool noVerdict = false)
         {
             output.WriteLine($"landing: closing candidate #{c[0]} ({c[1]}): {why}");
             if (gh(["api", "-X", "POST", api + $"issues/{c[0]}/comments", "-f", "body=Landing train: closed. " + why]).Exit != 0) return Fail($"candidate #{c[0]} could not be commented");
             if (gh(["api", "-X", "DELETE", api + "git/refs/heads/" + c[1]]) is { Exit: not 0 } kept && !(kept.Out + kept.Err).Contains("Reference does not exist", StringComparison.Ordinal))
                 return Fail($"the branch {c[1]} could not be deleted");
-            return gh(["api", "-X", "PATCH", api + "pulls/" + c[0], "-f", "state=closed"]).Exit != 0 ? Fail($"candidate #{c[0]} could not be closed") : 0;
+            return gh(["api", "-X", "PATCH", api + "pulls/" + c[0], "-f", "state=closed", .. noVerdict ? new[] { "-f", $"title=landing: candidate {c[1]["landing/".Length..]}{NoVerdict}" } : []]).Exit != 0
+                ? Fail($"candidate #{c[0]} could not be closed") : 0;
         }
 
         if (Candidates("state=open&sort=created&direction=asc") is not { } open) return Fail("the open candidates could not be read");
@@ -134,7 +138,7 @@ static class LandingTrainCommand
             // long after it was opened is closed. Its run is left to end by itself: this job's token cancels no run.
             if (said.Groups[1].Value == "pending")
                 return (clock?.Invoke() ?? DateTimeOffset.UtcNow) - DateTimeOffset.Parse(c[3], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal) > TimeSpan.FromMinutes(deadline)
-                    ? Close(c, $"no verdict {deadline} minutes after it was opened ({verdict.Line})") : 0;
+                    ? Close(c, $"no verdict {deadline} minutes after it was opened ({verdict.Line})", noVerdict: true) : 0;
             if (said.Groups[1].Value != "green") return Close(c, verdict.Line);
 
             var land = Do("landing: ", "landing-land", ["--repository", repository, "--repo", dir, "--pr", c[0], "--main", built.Main, "--tip", c[2], "--members", string.Join(',', built.Members), .. files]);
@@ -160,17 +164,29 @@ static class LandingTrainCommand
         // What was red on this main, newest first: a batch is halved, and a member that was red alone is left out.
         same.Reverse();
         var (alone, green) = (new HashSet<string>(StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal));
-        // Batches closed on this main with CI unfinished on their tip, and how often: the deadline's, in practice.
-        var late = new Dictionary<string, int>(StringComparer.Ordinal);
-        List<string>? half = null;
+        // The deadline's closes on this main (section 6), by the members each candidate was built with (the builder may have
+        // dropped a planned one, so the plan is never the key). The first is retried: it is no verdict, even if its run
+        // ends green later (nothing landed). The second makes those members red here, as a red run would: a batch is
+        // halved and one member is left out, so the train goes on to others and never builds the same candidate a third time.
+        var read = new List<(string[] C, List<string> Members, string Verdict)>();
         foreach (var c in same)
         {
             if (Walk(c[2]) is not { } was || LandingVerdictCommand.Gate(Read, c[2]) is not { } gate) return Fail($"closed candidate #{c[0]} could not be read");
-            if (was.Main == main && gate.Verdict == "green") green.Add(string.Join(',', was.Members));
-            if (was.Main == main && gate.Verdict == "pending") late[string.Join(',', was.Members)] = late.GetValueOrDefault(string.Join(',', was.Members)) + 1;
-            if (was.Main != main || gate.Verdict != "red") continue;
-            if (was.Members.Count == 1) alone.Add(was.Members[0]);
-            else if (c == same[0]) half = was.Members.Take((was.Members.Count + 1) / 2).ToList();
+            if (was.Main == main) read.Add((c, was.Members, gate.Verdict));
+        }
+        var late = read.Where(r => r.C[4] == "true" && r.Verdict != "red").GroupBy(r => string.Join(',', r.Members)).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+        List<string>? half = null;
+        var told = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (c, was, verdict) in read)
+        {
+            var key = string.Join(',', was);
+            var twice = verdict != "red" && c[4] == "true" && late.GetValueOrDefault(key) >= 2;
+            if (verdict == "green" && c[4] != "true") green.Add(key);
+            if (verdict != "red" && !twice) continue;
+            if (twice && told.Add(key))
+                output.WriteLine($"landing: {string.Join(", ", was.Select(m => "#" + m.Split('@')[0]))} got no verdict twice on this main and counts as red here");
+            if (was.Count == 1) alone.Add(was[0]);
+            else if (c == same[0]) half = was.Take((was.Count + 1) / 2).ToList();
         }
         var plan = Do("landing: batch ", "landing-plan", ["--repository", repository, "--repo", dir, "--max", max.ToString(CultureInfo.InvariantCulture),
             .. alone.Count > 0 ? new[] { "--except", string.Join(',', alone.Order(StringComparer.Ordinal)) } : [], .. summary]);
@@ -189,9 +205,6 @@ static class LandingTrainCommand
             output.WriteLine("landing: no batch: this batch was already green on this main");
             return plan.Exit;
         }
-        // Retried once (section 6): a batch that twice got no verdict on this main is not built a third time.
-        if (late.GetValueOrDefault(string.Join(',', members)) >= 2)
-            return Fail($"stuck: the batch {string.Join(", ", members.Select(m => "#" + m.Split('@')[0]))} was closed twice on this main with CI unfinished on its candidate; the train waits for main to move");
         var name = $"{main[..8]}-{next}";
         // A dry run stops here: it writes nothing to GitHub, not even the builder's scratch branch (Engineering, Dec 22).
         if (mode != "on")

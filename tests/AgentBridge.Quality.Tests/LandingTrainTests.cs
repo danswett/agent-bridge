@@ -20,6 +20,8 @@ public sealed class LandingTrainTests
     readonly HashSet<string> unfinished = [];
     const string Opened = "2026-01-01T00:00:00Z";
     int made;
+    // Closed candidates (by number) whose title carries the deadline's mark.
+    readonly HashSet<string> noVerdict = [];
 
     // A candidate on main: one single-parent commit a member, messages as landing-candidate writes them. Returns its tip.
     string Chain(params string[] members)
@@ -42,7 +44,7 @@ public sealed class LandingTrainTests
             var method = a.Contains("-X") ? a[a.ToList().IndexOf("-X") + 1] : "GET";
             var kind = method == "GET" ? path.StartsWith("pulls?", StringComparison.Ordinal) ? path.Contains("state=open") ? "open" : "closed"
                     : path == "git/ref/heads/main" ? "main" : path.StartsWith("git/commits/", StringComparison.Ordinal) ? "commit" : path.StartsWith("actions/runs/", StringComparison.Ordinal) ? "gates" : path.StartsWith("actions/workflows/ci.yml/runs?head_sha=", StringComparison.Ordinal) ? "runs" : "other"
-                : method == "PATCH" && a.Contains("state=closed") ? "close " + path : method == "DELETE" ? "delete " + path
+                : method == "PATCH" && a.Contains("state=closed") ? "close " + path + (a.FirstOrDefault(x => x.StartsWith("title=", StringComparison.Ordinal)) is { } title ? " " + title : "") : method == "DELETE" ? "delete " + path
                 : method == "POST" && path.EndsWith("/comments", StringComparison.Ordinal) ? "comment " + path : method == "POST" && path == "pulls" ? "pull " + a.First(x => x.StartsWith("head=", StringComparison.Ordinal)) : "other";
             Assert.NotEqual("other", kind);
             if (kind.StartsWith("delete git/refs/heads/landing", StringComparison.Ordinal) && !failing.Split(' ').Contains("delete") && !left.Remove(kind[22..]) && !open.Any(o => o.Split(' ')[1] == kind[22..]))
@@ -60,7 +62,7 @@ public sealed class LandingTrainTests
             }
             return (0, kind switch
             {
-                "open" => string.Join('\n', open.Select(c => $"{c} {Opened}")), "closed" => string.Join('\n', closed.Where(c => c.Split(' ')[1] == path.Split("head=o:")[1]).Select(c => $"{c} {Opened}")), "main" => Main, "commit" => commits[path[12..]],
+                "open" => string.Join('\n', open.Select(c => $"{c} {Opened} false")), "closed" => string.Join('\n', closed.Where(c => c.Split(' ')[1] == path.Split("head=o:")[1]).Select(c => $"{c} {Opened} {(noVerdict.Contains(c.Split(' ')[0]) ? "true" : "false")}")), "main" => Main, "commit" => commits[path[12..]],
                 "runs" => path.Split("head_sha=")[1].Split('&')[0] is var tip && unfinished.Contains(tip) ? $"{Ran(tip)}:1:in_progress" : $"{Ran(tip)}:1:completed",
                 "gates" => gates[ran[int.Parse(path.Split('/')[2]) - 1]], _ when kind.StartsWith("pull ", StringComparison.Ordinal) => "40", _ => "",
             } + "\n", "");
@@ -273,24 +275,41 @@ public sealed class LandingTrainTests
         if (written > 0) Assert.Contains($"landing: closing candidate #30 (landing/abcdefab-1): no verdict {(deadline.Length > 0 ? deadline : "90")} minutes after it was opened (landing: verdict pending pr=#30 ", run.Log, StringComparison.Ordinal);
     }
 
-    // The same members are retried once: a batch closed twice on this main with CI unfinished is not built a third time.
+    // The deadline's close is marked in the candidate's title, and the mark is what counts afterwards, not what CI says of that
+    // tip later. Once: the same members are built again, even if the closed run has since gone green (nothing landed).
+    // Twice: they count as red on this main, so a batch is halved and one member is left out, and the train goes on.
     [Fact]
-    public void A_batch_closed_twice_without_a_verdict_on_this_main_is_retried_once_and_then_the_train_is_stuck()
+    public void Members_closed_without_a_verdict_are_built_once_more_and_the_second_time_count_as_red()
     {
+        open.Add($"30 landing/abcdefab-1 {Chain("7@" + H7, "8@" + H8)}");
+        Run(age: 91);
+        Assert.Equal("close pulls/30 title=landing: candidate abcdefab-1 (no verdict)", writes[^1]);
+        open.Clear();
+
+        // Closed by the deadline, and its run ended green afterwards: built again all the same.
         Closed(21, "green", "7@" + H7, "8@" + H8);
-        unfinished.Add(closed[^1].Split(' ')[2]);
+        noVerdict.Add("21");
         Assert.Contains($" --members 7@{H7},8@{H8} --name abcdefab-2 ", (Run(plan: $"#7@{H7},#8@{H8}"), steps[^1]).Item2, StringComparison.Ordinal);
+        // Not marked, the same green candidate is not built again (a landing that stopped).
+        noVerdict.Clear();
+        Assert.Contains("landing: no batch: this batch was already green on this main\n", Run(plan: $"#7@{H7},#8@{H8}").Log, StringComparison.Ordinal);
+
+        // A second close without a verdict, the run still unfinished: the batch is halved, as after a red run.
+        noVerdict.Add("21");
         Closed(22, "green", "7@" + H7, "8@" + H8);
+        noVerdict.Add("22");
         unfinished.Add(closed[^1].Split(' ')[2]);
-        steps.Clear();
-        writes.Clear();
-
         var run = Run(plan: $"#7@{H7},#8@{H8}");
+        Assert.Contains("landing: #7, #8 got no verdict twice on this main and counts as red here\n", run.Log, StringComparison.Ordinal);
+        Assert.Contains($" --members 7@{H7} --name abcdefab-3 ", steps[^1], StringComparison.Ordinal);
 
-        Assert.Equal((1, "landing-plan", 0), (run.Exit, Assert.Single(steps).Split(' ')[0], writes.Count));
-        Assert.EndsWith("::error::landing-train: stuck: the batch #7, #8 was closed twice on this main with CI unfinished on its candidate; the train waits for main to move; nothing more was done\n", run.Log, StringComparison.Ordinal);
-        // Another batch on the same main is built as usual.
-        Assert.Contains($" --members 7@{H7} --name abcdefab-3 ", (Run(plan: $"#7@{H7}"), steps[^1]).Item2, StringComparison.Ordinal);
+        // The builder may drop a planned member, so the count goes by what each candidate was built with: #7 alone, twice,
+        // is left out of the plan, whatever else was planned beside it.
+        closed.Clear(); noVerdict.Clear();
+        foreach (var n in new[] { 23, 24 }) { Closed(n, "green", "7@" + H7); noVerdict.Add(n.ToString()); }
+        steps.Clear();
+        Run(plan: $"#8@{H8}");
+        Assert.Contains($" --except 7@{H7} ", steps[0] + " ", StringComparison.Ordinal);
     }
 
     // Each candidate of a main is read again on every run that plans, so one main gets a bounded number of them.

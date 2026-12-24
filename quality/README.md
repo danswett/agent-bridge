@@ -2386,9 +2386,10 @@ to `landing-plan` (`--except N@HEAD,...`), so they take no place in the batch it
 none is forgotten however many pull requests the repository closes; a main gets at most 100 and then waits to move. Before
 it builds, the train deletes a `landing/` or `landing-scratch/` branch of the next name: with no candidate open it can only
 be what a run that died before opening its pull request left. A candidate still pending 90 minutes after it was opened
-(`--deadline`, 10 to 1440) is closed, so one with no verdict cannot hold the only train; its CI run is not cancelled. The
-same batch is then built once more, and a batch closed twice on one main with CI unfinished on its candidate is not built a
-third time: the train fails its step as stuck until main moves. A landing that stops part way
+(`--deadline`, 10 to 1440) is closed, so one with no verdict cannot hold the only train; its CI run is not cancelled, and
+its title is marked `(no verdict)`. The mark, not what CI says of that tip later, is what counts: the same members are built
+once more, and members closed that way twice on one main count as red there (a batch is halved, one member is left out
+until main moves or its head changes), so the train goes on to others. A landing that stops part way
 leaves the rest to the merge step's one merge a run. No workflow runs it yet (`LandingTrainTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request

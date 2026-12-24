@@ -12,7 +12,7 @@
   "      for; it writes no branch, opens, closes, comments on and merges nothing, and leaves an open",
   "      candidate alone. FILE (--summary) gets each line. --max is the batch size (default 8, 1 to",
   "      50). A candidate still pending MINUTES after it was opened (default 90, 10 to 1440) is",
-  "      closed; its CI run is not cancelled. A batch closed twice on one main with its CI",
-  "      unfinished is not built a third time: the train says it is stuck, exit 1, until main",
-  "      moves. Exit 1 if GitHub couldn't be read or written."
+  "      closed and marked in its title; its CI run is not cancelled. Its members are built once",
+  "      more; members closed that way twice on one main count as red there (halved, or left out).",
+  "      Exit 1 if GitHub couldn't be read or written."
 ]}
