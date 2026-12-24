@@ -43,12 +43,12 @@ internal sealed class StuckTurnCancelService(Func<IReadOnlyList<Session>> sessio
         }
     }
 
-    internal void Pass()
+    internal TimeSpan? Pass()
     {
         if (!enabled())
         {
             if (!offSaid) { offSaid = true; log("stuck turn: off (agents.headless.cancelStuckTurns is false, or the agent settings are unreadable); no turn is cancelled"); }
-            watched.Clear(); return;
+            watched.Clear(); return null;
         }
         offSaid = false;
         var (now, at) = (time.GetUtcNow(), time.GetTimestamp());
@@ -66,6 +66,7 @@ internal sealed class StuckTurnCancelService(Func<IReadOnlyList<Session>> sessio
             log($"stuck turn: {Short(session.Id)} turn {turn.Turn} open {(int)(now - turn.Since).TotalMinutes} min with {turn.Held} held and nothing running: cancel {result.Outcome}{(result.Reason is { } why ? $" ({why})" : "")}");
         }
         foreach (var gone in watched.Keys.Where(id => !seen.Contains(id)).ToList()) { watched.Remove(gone); }
+        return null;
     }
 
     // Nothing running: the agent is idle at its prompt with no background agent or shell and no question waiting on the person. A shell
