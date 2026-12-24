@@ -46,5 +46,33 @@ internal sealed class ReviewClaimHostActions(HttpClient http, Func<AgentCredenti
         }
     }
 
-    public Task<bool> EscalateAsync(ReviewClaimSweeper.Claim claim, string text, CancellationToken ct) => Task.FromResult(false);
+    // P2c: one send to the holder of agents.reviewClaims.escalateRole's seat, at its node, fenced by that seat. Never retried: a failure
+    // is one log line with its reason, and the ledger has already recorded the escalation.
+    public async Task<bool> EscalateAsync(ReviewClaimSweeper.Claim claim, string text, CancellationToken ct)
+    {
+        var reason = await SendAsync();
+        if (reason is not null) { Log?.Invoke($"review-claim escalation not sent claim={claim.Key} reason={reason}"); }
+        return reason is null;
+
+        async Task<string?> SendAsync()
+        {
+            if (HostSettings.Load(folder) is not ({ Agents.ReviewEscalateRole: { } role }, null)) { return "no-role"; }
+            if (Seats is null || Roster is null || Sender is null) { return "unwired"; }
+            var stage = "seat";
+            try
+            {
+                var seat = await Seats.ReadAsync(role, ct);
+                if (seat.Error is not null) { return "seat-error"; }
+                if (seat.HolderSessionId is not { } holder || !FleetSessionId.IsCanonical(holder) || seat.Epoch < 1) { return "no-holder"; }
+                stage = "roster";
+                var snapshot = await Roster.ReadForIdAsync(holder, null, ct);
+                var (machine, row) = snapshot.Machines.SelectMany(m => m.Sessions.Select(s => (m, s))).FirstOrDefault(p => FleetSessionMatch.Matches(p.s, holder));
+                if (row is null) { return "no-row"; }
+                stage = "send";
+                var sent = await Sender.SendAsync(caller(), new LiteSendInput(machine!.Id, row.Node, text) { Seat = new RoleSeatPut(seat.RoleId, seat.Epoch, holder) }, ct);
+                return sent.Kind is LiteKind.Delivered or LiteKind.Queued or LiteKind.Pending ? null : "send-" + sent.Kind.ToString().ToLowerInvariant();
+            }
+            catch (Exception e) when (e is not OperationCanceledException) { return stage + "-error"; }
+        }
+    }
 }
