@@ -15,7 +15,15 @@ public sealed class CodexAppServerAdapterTests
     sealed class FakeServer : IAcpLines
     {
         readonly Channel<string> toClient = Channel.CreateUnbounded<string>(), fromClient = Channel.CreateUnbounded<string>();
-        public async ValueTask<string?> ReadLineAsync(CancellationToken ct) => await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
+        int reads;
+        public async ValueTask<string?> ReadLineAsync(CancellationToken ct) { Interlocked.Increment(ref reads); return await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null; }
+        // Says a line and returns once the client asks for the next one: the line has then been handled (docs/contributor-workflow.md handoff).
+        public async Task Handled(Action say)
+        {
+            var asked = Volatile.Read(ref reads);
+            say();
+            for (var waited = 0; Volatile.Read(ref reads) == asked; waited += 5) { if (waited > 5000) { throw new TimeoutException(); } await Task.Delay(5); }
+        }
         public bool FailWrites; // the stream stays open but writes fail
         // While turn/start is written: the turn completes, turn/start is answered and the stream closes; the write completes only once Hold does.
         public (string Turn, Task Hold)? EndDuringStart;
@@ -268,7 +276,7 @@ public sealed class CodexAppServerAdapterTests
         Assert.Equal<string>(["fault:turn-silent", "turn-heard", "ingested"], (await Events(5))[^3..]);
         await Quiet(TurnSettle.SilentAfter * 2);
         Assert.Null(await Silent());
-        server.ItemDone("turn_1"); // no event says when it is read: check until silent, within a few checks of the bound
+        await server.Handled(() => server.ItemDone("turn_1")); // the client has read it before any check counts: silent within a few checks of the bound
         for (var i = 0; i < TurnSettle.SilentAfter / TurnSettle.SilentCheck + 10 && await Silent() is null; i++) { await Check(TurnSettle.SilentCheck); }
         Assert.Equal("turn-silent", await Silent());
     }
