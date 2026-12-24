@@ -58,7 +58,17 @@ public static class AccountKey
     internal static byte[] WrapAad(AccountKeyWrapContext c, byte[] header) => Framing.F(Label("key wrap aad"),
         Framing.Utf8(c.Account), Framing.Utf8(c.Generation), Hex(c.ManifestHash, 32), Hex(c.AddHash, 32), header[..103]);
 
-    static byte[] PublicPoint(ECDiffieHellman key)
+    // Section 3's key commitment, for a manifest that names it (section 6's Phase 1 profile).
+    public static byte[] KeyCommitment(byte[] epochKey, AccountKeyContext c)
+    {
+        Check(c);
+        var input = Framing.F(Label("key commitment"), Framing.Utf8(c.Account), Framing.Utf8(c.Generation),
+            Hex(c.Epoch, 16), Fixed(epochKey, 32));
+        try { return SHA256.HashData(input); }
+        finally { CryptographicOperations.ZeroMemory(input); }
+    }
+
+    internal static byte[] PublicPoint(ECDiffieHellman key)
     {
         var p = key.ExportParameters(false);
         if (p.Curve.Oid.Value != ECCurve.NamedCurves.nistP256.Oid.Value) throw new AccountKeyException("key");
@@ -134,14 +144,8 @@ public static class AccountKey
         {
             using var aes = new AesGcm(kek, 16);
             aes.Decrypt(input.AsSpan(103, 12), input.AsSpan(115, 32), input.AsSpan(147, 16), key, WrapAad(c, input));
-            var commitmentInput = Framing.F(Label("key commitment"), Framing.Utf8(c.Account),
-                Framing.Utf8(c.Generation), Hex(c.Epoch, 16), key);
-            try
-            {
-                if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(commitmentInput), expectedCommitment))
-                    throw new AccountKeyException("commitment");
-            }
-            finally { CryptographicOperations.ZeroMemory(commitmentInput); }
+            if (!CryptographicOperations.FixedTimeEquals(KeyCommitment(key, c), expectedCommitment))
+                throw new AccountKeyException("commitment");
             accepted = true;
             return key;
         }

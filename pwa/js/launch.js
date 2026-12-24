@@ -188,7 +188,7 @@ export function readLaunchOptions(raw) {
   };
 }
 
-// session.launch's result: { outcome, reason, session, launched, trust }.
+// session.launch's result: { outcome, reason, code, session, launched, trust }.
 export function readLaunchResult(raw) {
   const r = obj(raw) ?? {};
   const l = obj(r.launched);
