@@ -139,7 +139,9 @@ public sealed class ClaudeClient(IAcpLines lines)
             if (still?.Invoke() == false) { return false; }
             if (closed) { throw new ClaudeClosedException(); }
             if (begin?.Invoke() == false) { return false; }
-            write = lines.WriteLineAsync(line, CancellationToken.None).AsTask();
+            // A writer that throws before returning its task may have written part of the line too: it fails as a faulted write does (#8377 CCR).
+            try { write = lines.WriteLineAsync(line, CancellationToken.None).AsTask(); }
+            catch (Exception e) when (e is not OutOfMemoryException) { write = Task.FromException(e); }
             try { await write.WaitAsync(ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { abandoned = true; throw; }
             return true;
