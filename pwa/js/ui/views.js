@@ -1474,10 +1474,27 @@ function machineHealth(health) {
     h('span', { class: 'tile-health-word' }, word));
 }
 
-// A session's place in the Running counts (ui.md §6.6.1 rule 5), as fleet-card.js read its roster state.
-const RUNNING_WORDS = [['working', 'working', 'Working'], ['idle', 'idle', 'Idle'], ['needs', 'needs you', 'Needs you'], ['errored', 'error', 'Error'], ['ending', 'ending', 'Ending']];
+// A session's place in the Running counts (ui.md §6.6.1 rule 5), as fleet-card.js read its roster
+// state, in the Windows app's count order (#7737).
+const RUNNING_WORDS = [['working', 'working', 'Working'], ['idle', 'idle', 'Idle'], ['needs', 'needs you', 'Needs you'], ['ending', 'ending', 'Ending'], ['errored', 'error', 'Error'], ['unknown', 'not confirmed', 'Not confirmed yet']];
 function runningState(session) {
-  return RUNNING_WORDS.some(([s]) => s === session.running) ? session.running : 'idle';
+  return RUNNING_WORDS.some(([s]) => s === session.running) ? session.running : 'unknown';
+}
+
+// Rows as the Windows app orders them (#7737): needs you, working, idle, ending, error, not
+// confirmed; then by title ignoring case, untitled first; then by id, so a redraw never reorders.
+const RUNNING_RANK = ['needs', 'working', 'idle', 'ending', 'errored', 'unknown'];
+function runningOrder(a, b) {
+  return RUNNING_RANK.indexOf(runningState(a)) - RUNNING_RANK.indexOf(runningState(b))
+    || (a.title ?? '').localeCompare(b.title ?? '', undefined, { sensitivity: 'accent' })
+    || (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0);
+}
+
+// "5 machines · 4 online · 1 tight" (§6.6.1 rule 9): tight counts an online machine whose complete
+// roster record says Tight; no tight machine, or none published, leaves the part out.
+function machineSummary(total, hosts, healths, complete) {
+  const tight = hosts.filter((d) => complete(d.id) && healths.get(d.id)?.word === 'tight').length;
+  return [`${total} machine${total === 1 ? '' : 's'}`, `${hosts.length} online`, tight ? `${tight} tight` : null].filter(Boolean).join(' \u00b7 ');
 }
 
 // "3 working · 5 idle · 1 needs you", zero counts left out; null with nothing held.
@@ -1588,7 +1605,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   const hosts = presence.filter((d) => d.id !== me && d.kind === 'host');
   // Activity reorders the roster's list, but must not replace a tile's controls mid-press.
   const runningSessions = new Map(hosts.map((d) => [
-    d.id, [...sessions(d.id)].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    d.id, [...sessions(d.id)].sort(runningOrder),
   ]));
   // Whether each list is all of it (fleet-card.js): a known-empty roster is not missing data.
   const rosters = new Map(hosts.map((d) => [d.id, roster(d.id) ?? null]));
@@ -1630,7 +1647,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   const summary = list.parentElement?.querySelector(':scope > .machine-summary');
   if (summary) {
     const total = hosts.length + offline.length;
-    summary.textContent = total ? `${total} machine${total === 1 ? '' : 's'} \u00b7 ${hosts.length} online` : '';
+    summary.textContent = total ? machineSummary(total, hosts, healths, (id) => rosters.get(id)?.complete === true) : '';
     summary.hidden = total === 0;
   }
   // Drawn again only when something in it changes. It is asked to redraw on every session

@@ -87,12 +87,32 @@ test('the Fleet tile holds its Header first, inside the region named by the mach
   assert.equal(drawn.children[0], header);
 });
 
-test('the Fleet Running line counts held sessions by state, leaving zero counts out', () => {
-  const drawn = runningTile([held('working'), held('idle'), held('idle'), held('waiting'), held('working'), held('errored')]);
+test('the Fleet Running line counts held sessions by state in the app\'s order, leaving zero counts out', () => {
+  const drawn = runningTile([held('unknown'), held('errored'), held('working'), held('ending'), held('idle'), held('idle'), held('waiting'), held('working')]);
   const [toggle] = byClass(drawn, 'tile-running-toggle');
-  assert.equal(text(toggle), 'Running, 2 working \u00b7 2 idle \u00b7 1 needs you \u00b7 1 error');
-  assert.equal(toggle.props['aria-label'], 'Running, 2 working \u00b7 2 idle \u00b7 1 needs you \u00b7 1 error on Test machine');
+  assert.equal(text(toggle), 'Running, 2 working \u00b7 2 idle \u00b7 1 needs you \u00b7 1 ending \u00b7 1 error \u00b7 1 not confirmed');
+  assert.equal(toggle.props['aria-label'], 'Running, 2 working \u00b7 2 idle \u00b7 1 needs you \u00b7 1 ending \u00b7 1 error \u00b7 1 not confirmed on Test machine');
   assert.equal(text(byClass(runningTile([held('idle')]), 'tile-running-toggle')[0]), 'Running, 1 idle');
+});
+
+test('Fleet Running rows go needs you, working, idle, ending, error, not confirmed, then by title ignoring case, then id', () => {
+  const [runningOrder] = vm.runInNewContext(`${source}\n[runningOrder]`, {}, { filename: 'views.js' });
+  const rows = [
+    held('unknown', { id: 'u' }), held('errored', { id: 'e' }), held('idle', { id: 'i2', title: 'beta' }),
+    held('ending', { id: 'x' }), held('idle', { id: 'i1', title: 'Alpha' }), held('working', { id: 'w' }),
+    held('waiting', { id: 'n' }), held('idle', { id: 'i4', title: null }), held('idle', { id: 'i3', title: 'BETA' }),
+  ];
+  assert.deepEqual(rows.sort(runningOrder).map((s) => s.id), ['n', 'w', 'i4', 'i1', 'i2', 'i3', 'x', 'e', 'u']);
+});
+
+test('the Fleet page line adds how many online machines are tight, by a complete record only', () => {
+  const [machineSummary] = vm.runInNewContext(`${source}\n[machineSummary]`, {}, { filename: 'views.js' });
+  const hosts = ['a', 'b', 'c', 'd'].map((id) => ({ id }));
+  const healths = new Map([['a', { word: 'tight' }], ['b', { word: 'tight' }], ['c', { word: 'healthy' }], ['d', null], ['off', { word: 'offline' }]]);
+  assert.equal(machineSummary(5, hosts, healths, (id) => id !== 'b'), '5 machines \u00b7 4 online \u00b7 1 tight');
+  assert.equal(machineSummary(5, hosts, healths, () => true), '5 machines \u00b7 4 online \u00b7 2 tight');
+  assert.equal(machineSummary(5, hosts, healths, () => false), '5 machines \u00b7 4 online', 'an incomplete record counts no tight');
+  assert.equal(machineSummary(1, [{ id: 'c' }], healths, () => true), '1 machine \u00b7 1 online');
 });
 
 test('a Fleet Running row says its state and model · effort · context, and no empty line', () => {
