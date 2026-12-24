@@ -1949,6 +1949,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         release.SetResult();
         await reading;
         Assert.Equal("", launch.FleetNameError);
+        Assert.Empty(main.FleetCards); // nor its cards (#7771 review): not the last account's machines or update status
     }
 
     [Fact]
