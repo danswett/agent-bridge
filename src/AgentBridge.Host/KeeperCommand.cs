@@ -83,6 +83,8 @@ public static class KeeperCommand
                     {
                         NegotiateWithin = NegotiateWithin, Options = new(launch.Model, launch.Effort, launch.Mode, launch.Context),
                         Log = refusal => error.WriteLine($"keeper: launch option not applied: {refusal}"),
+                        // #8288 row 16: the session's turns, kept beside its store for the host's session.history.
+                        Transcript = new KeeperTranscript(Path.Combine(host!.Store, KeeperTranscript.Folder)),
                     };
                     var forms = new KeeperQuestionReports(launch.RequestId, () => adapter.SessionId, adapter.RuntimeEpoch, () => link.Current, error.WriteLine, adapter: adapter);
                     // #8288 row 1 (N1b): the runtime's schedules go to the keeper's ledger, which outlives the runtime's memory.
@@ -123,6 +125,11 @@ public static class KeeperCommand
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"),
                         // The runtime exiting before the session to resume was loaded is a failed resume too (§7.6: exit 9 and its line).
                         exit => launch.Resume is null || adapter.SessionId is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"));
+                    if (code == KeeperServe.NoSession && adapter.ModeRefusal is { } mode)
+                    {
+                        error.WriteLine($"{KeeperServe.ModeRefusedCode} keeper: launch ended before its first prompt: {Plain(mode)}");
+                        return KeeperServe.ModeRefused;
+                    }
                     if (code != KeeperServe.NoSession || adapter.ResumeFailure is not { } why) { return code; }
                     return NotLoaded(why);
                     int NotLoaded(string reason)

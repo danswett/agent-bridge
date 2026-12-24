@@ -43,13 +43,17 @@ An observation is exactly `[revision,observedAt,source,trust,quality]`:
 |---|---|
 | revision | Integer 0..9007199254740991, durable producer group revision, not heartbeat count or authority. |
 | observedAt | UTC calendar instant, exactly `YYYY-MM-DDTHH:mm:ssZ` (20 ASCII bytes). |
-| source | `launcher-claim`, `person-claim`, `host-observed`, `service-verified`, or `provider-verified`. Names the asserter, not the transport. |
+| source | `launcher-claim`, `person-claim`, `host-observed`, `session-claim`, `service-verified`, or `provider-verified`. Names the asserter, not the transport. |
 | trust | `untrusted` or `verified`. Same-user-writable inputs, including local launch records, are always untrusted even when host-signed. |
 | quality | `known`, `unknown`, or `partial`. Unknown requires null value; known requires the full typed value. Partial permits only usage with explicitly partial coverage. |
 
 Only independently authenticated service/provider evidence at the referenced
 revision can be verified; a source string or host signature cannot establish it.
-`launcher-claim`, `person-claim` and `host-observed` MUST be `untrusted`.
+`launcher-claim`, `person-claim`, `host-observed` and `session-claim` MUST be `untrusted`.
+`session-claim` is what a session said about itself (its own `fleet.assign`, #9727):
+neither a launcher's nor a person's word, nor a host measurement. It is admitted
+for `assignment` only, ranks below `launcher-claim` when sources mix, and never
+authorizes, routes, grants or names; readers show it as self-reported.
 Host-origin records MUST reject `verified`, regardless of their claimed source.
 Only authenticated service/provider projections may set `verified`, and only
 after independently establishing revision-bound evidence outside the host record;
@@ -97,7 +101,7 @@ Gates apply to the observation and value together, per field as listed:
 | displayRole | `{role,roleId?}`; role=`lead`/`builder`/`reviewer`/`helper`/`manual`; roleId=canonical v4 uuid. Maximum role word is `reviewer` (8). No holder/binding/class/custody fields. | Person or launcher claim; role A, roleId C. Omit roleId independently when gated or unproven; do not infer absence/continuity. |
 | lifecycle | `{class,policyRef,protected,keepAlive,endWhenIdle}`; class=`persistent`/`reviewer-once`/`builder-assignment`/`manual`; policyRef=id; remaining fields bool. | Approved policy reference plus launcher claim; A. Unknown protection never means false. No stop permission. |
 | launch | `{requestId,launcherKind,launcherSessionId?,launcherActivationId?,leadSessionId?,leadActivationId?}`; IDs uuid; launcherKind=`person`/`agent`. Agent launcher and lead pairs are each both present or both absent; person forbids the launcher pair. Partial pairs reject the whole record. Only a provenance-verified session/activation pair identifies an execution; a session ID alone does not. | Committed host launch provenance; all C. Not composer provenance, grants or successor proof. |
-| assignment | `{project,provider,repository,refs,branch?,head?,worktreeId?,statusRef?}`; project/worktreeId/statusRef=id; repository=id, or an `owner/name` label of exactly two 1-100 character `[A-Za-z0-9_.-]` segments, neither starting with `.`, 128 characters at most in all (never a path or URL); provider=`github`/`ado`/`other`; refs=0..4 `{kind,id,head?}`; kind=`issue`/`pr`; id=opaque provider reference; head=sha only for PR. branch=1..128 ASCII `[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*`, no `.`/`..` segments; a branch label, never a filesystem path or executable ref; head=sha. | Durable committed non-seat work claim/provider adapter; all C+P. References never authorize side reads to decide session facts. No assignee-seat/custody meaning. |
+| assignment | `{project,provider,repository,refs,branch?,head?,worktreeId?,statusRef?}`; project/worktreeId/statusRef=id; repository=id, or an `owner/name` label of exactly two 1-100 character `[A-Za-z0-9_.-]` segments, neither starting with `.`, 128 characters at most in all (never a path or URL); provider=`github`/`ado`/`other`; refs=0..4 `{kind,id,head?}`; kind=`issue`/`pr`; id=opaque provider reference; head=sha only for PR. branch=1..128 ASCII `[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*`, no `.`/`..` segments; a branch label, never a filesystem path or executable ref; head=sha. | Durable committed non-seat work claim/provider adapter, or the session's own `session-claim`; all C+P. References never authorize side reads to decide session facts. No assignee-seat/custody meaning. |
 | queue | `{depth,oldestAt}`; depth integer 0..2147483647; oldestAt=time or null. Null iff depth=0; nonempty queue requires actual oldest enqueue time <= observation. Counts cover every pending lane once. | Recipient scheduler/journal after commit; A. Derive age at read time; no message content. |
 | usage | `{buckets,coverage}`; buckets=0..4 `{provider,unit,used,scale,windowId}`; provider/windowId=id; unit=`tokens`/`credits`; used=bounded integer; scale integer 0..9, amount=used/10^scale; coverage=`complete`/`partial`/`unknown`. Unknown observation has null payload, not buckets=[]. | Measured native attribution/checkpoint producer; all U. Per-execution totals, not replicated account allowance or inferred dollars. |
 
