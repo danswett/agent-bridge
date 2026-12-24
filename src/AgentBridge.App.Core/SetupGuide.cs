@@ -63,6 +63,8 @@ public static class SetupGuide
         result.Add(new("cli-signin", "Sign in to the CLI itself", SetupStepState.Yours,
             signInRow is null ? "Open the CLI once in a terminal and sign in if it asks. Settings can't see this yet."
                 : $"Choose Sign in on the {signInRow.Label} row below and finish in the window it opens. Settings can't see this yet."));
+        result.Add(new("launch-folder", "Set up the launch folder", SetupStepState.Yours,
+            "Choose Set up launch folder below, then answer Copilot's own folder-trust question on Launch. Workspace and device approvals are separate."));
         result.Add(readiness.AgentsVerified
             ? new("session", "Verify selected agents", SetupStepState.Done, "Every selected agent passed a fresh new-session test.")
             : new("session", "Verify selected agents", nextTaken ? SetupStepState.Waiting : SetupStepState.Next,

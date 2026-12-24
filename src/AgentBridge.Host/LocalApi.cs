@@ -47,6 +47,11 @@ public static class LocalApi
         // IsCredentialed, not Of: a revoked or expired credential never makes its pipe the person's.
         string? PersonTrust() => channel is LocalChannel && !channel.Closed.IsCompleted && credentials?.IsCredentialed(channel) != true
             && callers.Classify(channel, fresh: true).Kind == CallerKind.App ? null : "only the person in the local app may answer folder trust";
+        if (op == HostOps.LaunchFolder)
+        {
+            if (PersonTrust() is { } refusal) { throw Refuse(op, callers.Classify(channel), refusal, log); }
+            return await control.LaunchFolderAsync(data, PersonTrust);
+        }
         if (op == TrustProtocol.Answer && PersonTrust() is { } noPerson)
         { log?.Invoke($"folder-trust answer refused: {noPerson}"); return new TrustAnswerResult(TrustAnswerOutcome.Refused, noPerson); }
         if (op == LaunchProtocol.Launch && credentials?.IsScriptConnection(channel) == true)
@@ -554,7 +559,8 @@ public static class LocalApi
                 .. control.HasAgentSetup ? new[] { HostOps.AgentSetupCapability, HostOps.AgentMcpSetupCapability, HostOps.AgentMcpMultiAgentSetupCapability } : [],
                 .. control.HasAgentInstall ? new[] { HostOps.AgentInstallCapability } : [],
                 .. control.HasAgentVerification ? new[] { HostOps.AgentVerificationCapability } : [],
-                .. control.HasAgentSignIn ? new[] { HostOps.AgentSignInCapability } : []] },
+                .. control.HasAgentSignIn ? new[] { HostOps.AgentSignInCapability } : [],
+                .. control.HasLaunchFolder ? new[] { HostOps.LaunchFolder } : []] },
             CallerKind.Agent => hello with { Capabilities = [.. hello.Capabilities.Where(AgentCapabilities.Contains),
                 .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AncestryHelloCapability } : [], .. Signals()] },
             _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability)), .. Signals()] },

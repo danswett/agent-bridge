@@ -108,6 +108,7 @@ public sealed partial class MainWindow : Window
             DrawSettingsDot(s);
             // The first launch with no agent set up opens on Get started (#384).
             s.GuideWanted += () => DispatcherQueue.TryEnqueueGuarded(() => ShowPage("settings"));
+            s.LaunchFolderOpened += () => ShowPage("launch");
         }
         SessionsView.ViewModel = viewModel;
         SessionsView.Launch = launch;

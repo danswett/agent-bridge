@@ -95,7 +95,7 @@ public interface ISessionLauncher
     // Whether it takes launch.trust.answer at all (hello's launch.trust).
     bool AnswersTrust => false;
     TrustQuestion ForPerson(TrustQuestion question) => question;
-    Task<TrustAnswerResult> AnswerPersonTrustAsync(Guid request, string question, bool trust, string by, Func<string?> authorized) =>
+    Task<TrustAnswerResult> AnswerPersonTrustAsync(Guid request, string question, bool trust, string by, Func<string?> authorized, bool remember = false) =>
         Task.FromResult(new TrustAnswerResult(TrustAnswerOutcome.Refused, "person trust is unavailable"));
 
     // The devices approved at the machine to answer from (LaunchService.TrustDevices).
@@ -362,7 +362,34 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         queue = new(options.Time, options.Config.QueueMax, options.Config.QueueWait);
     }
 
-    LaunchConfig Config => options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config;
+    sealed record SetupFolder(WorkspaceConfig Folder, bool Seen);
+    SetupFolder? setupFolder;
+    public void ApplyLaunchFolder(WorkspaceConfig workspace) => Volatile.Write(ref setupFolder, new(workspace, false));
+    LaunchConfig Config => options.CurrentWorkspaces is { } current
+        ? WithSetupFolder(options.Config with { Workspaces = current() }, live: true)
+        : WithSetupFolder(options.Config, live: false);
+    // The live list is authoritative: a setup folder removed from it since setup is never approved again here (#5156). It matches
+    // on label and exact path. Once the live list has held it and is then seen without it, the setup is retired: a later approval,
+    // or another folder reusing the label, never makes it the default again. A read before it is seen (a stale list) retires nothing and
+    // still offers the folder, as the default unless another folder holds its label.
+    LaunchConfig WithSetupFolder(LaunchConfig config, bool live)
+    {
+        if (Volatile.Read(ref setupFolder) is not { } setup) { return config; }
+        var folder = setup.Folder;
+        var paths = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        if (config.Workspaces.Any(w => w.Label == folder.Label && paths.Equals(w.Path, folder.Path)))
+        {
+            if (live && !setup.Seen) { Interlocked.CompareExchange(ref setupFolder, setup with { Seen = true }, setup); }
+            return config with { DefaultWorkspace = folder.Label };
+        }
+        if (live && setup.Seen)
+        {
+            Interlocked.CompareExchange(ref setupFolder, null, setup);
+            return config;
+        }
+        return config.Workspaces.Any(w => w.Label == folder.Label) ? config
+            : config with { Workspaces = [.. config.Workspaces, folder], DefaultWorkspace = folder.Label };
+    }
 
     // ResumableRetention, when launch.resumableKeep turns it on: a dry run, counting only; moving comes with a cross-process hold
     // that every profile sharing the Copilot home honours (#8170 read). Null, deciding nothing, while discovery is held (a session
@@ -3264,13 +3291,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public Task<TrustAnswerResult> AnswerTrustAsync(Guid request, string questionId, bool trust, string device, string by, CancellationToken cancellationToken = default) =>
         trustAnswers.Once(request, () => AnswerTrustOnceAsync(questionId, trust, device, by), r => log($"folder-trust answer {Short(request)} from {by}: {r.Outcome.ToString().ToLowerInvariant()}{(r.Reason is { } why ? $" ({why})" : "")}"));
 
-    public Task<TrustAnswerResult> AnswerPersonTrustAsync(Guid request, string question, bool trust, string by, Func<string?> authorized) =>
-        trustAnswers.Once(request, () => AnswerTrustOnceAsync(question, trust, "", by, authorized),
+    public Task<TrustAnswerResult> AnswerPersonTrustAsync(Guid request, string question, bool trust, string by, Func<string?> authorized, bool remember = false) =>
+        trustAnswers.Once(request, () => AnswerTrustOnceAsync(question, trust, "", by, authorized, remember),
             r => log($"folder-trust answer {Short(request)} from {by}: {r.Outcome.ToString().ToLowerInvariant()}{(r.Reason is { } why ? $" ({why})" : "")}"));
 
     static TrustAnswerResult TrustRefused(string reason) => new(TrustAnswerOutcome.Refused, reason);
 
-    async Task<TrustAnswerResult> AnswerTrustOnceAsync(string questionId, bool trust, string device, string by, Func<string?>? person = null)
+    async Task<TrustAnswerResult> AnswerTrustOnceAsync(string questionId, bool trust, string device, string by, Func<string?>? person = null, bool remember = false)
     {
         string? Stopped(string d) => probe.Active() ?? (person is null ? this.Stopped(d) : person());
         string Refusal(string d) => person is null ? this.Refusal(d) : Stopped(d) ?? "person trust is unavailable";
@@ -3291,7 +3318,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (p.TrustTyped) { return TrustRefused("an answer was already typed into its window; answer at the machine"); }
             if (!AgentAlive(p)) { return TrustRefused($"{label} has closed"); }
             var window = p.Window ?? p.Started.ProcessId;
-            var screen = await ReadTrustAsync(p, window);
+            var screen = await ReadTrustAsync(p, window, remember);
             if (screen is null) { return TrustRefused("its window does not show that question in full now, so nothing was typed; answer at the machine"); }
             // The question the command was signed for, folder, root and words: one that changed is
             // another question, under another id.
@@ -3318,7 +3345,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 }
                 if (moved.Status != InjectionStatus.Typed) { return TrustUnconfirmed("the highlight may have moved, but whether it did is not known"); }
                 var asked = screen;
-                screen = await ReadTrustAsync(p, window);
+                screen = await ReadTrustAsync(p, window, remember);
                 if (screen is null || screen.Selected != screen.TrustAt) { return TrustUnconfirmed("the highlight was not seen on the option that trusts the folder, so Enter was not pressed"); }
                 // Enter's expectations come from this read, so it must be the question the command
                 // was signed for: the same as before the move, and still under that id.
@@ -3410,12 +3437,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         return owner.StartedAt is not { } at || starter.Running(new Started(owner.Id, at));
     }
 
-    async Task<StartupQuestions.TrustScreen?> ReadTrustAsync(Pending p, int window)
+    async Task<StartupQuestions.TrustScreen?> ReadTrustAsync(Pending p, int window, bool remember = false)
     {
         try
         {
             var screen = await injector.ReadScreenAsync(window);
-            return StartupQuestions.ReadTrust(p.Launcher.Kind, screen.Rows, p.Launched.Cwd ?? "");
+            return StartupQuestions.ReadTrust(p.Launcher.Kind, screen.Rows, p.Launched.Cwd ?? "", remember);
         }
         catch (Exception) { return null; }
     }
