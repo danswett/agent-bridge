@@ -23,4 +23,15 @@ public static class FleetLaunchBinding
         try { return store.Bind(activation, new FleetAssignment(project, repository, [.. a.WorkItems ?? []], [.. a.Prs ?? []])); }
         catch (ArgumentException) { return null; }
     }
+
+    // #9663 review: settled once bound, or once no launch with an assignment is still queued or launching from before this process
+    // started (a launching record has no session yet, so it may still become this process's launch). Unsettled, the publisher
+    // asks again for the same activation; the bind itself still needs a launched record and its own process.
+    public static bool Settle(FleetAssignments store, IEnumerable<LaunchRequestRecord> launches,
+        Func<string, int, DateTimeOffset, bool> own, string session, SessionProcess process, string activation)
+    {
+        var all = launches.ToList();
+        return Bind(store, all, own, session, process, activation) is not null || process.StartedAt is not { } started
+            || !all.Any(r => r is { State: LaunchRequestState.Queued or LaunchRequestState.Launching, Assignment: not null } && started >= r.QueuedAt);
+    }
 }

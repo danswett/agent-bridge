@@ -66,7 +66,7 @@ public sealed class FleetLaunchBindingTests : IDisposable
         var launches = new[] { Launched(session: session.Id) };
         var publisher = new FleetPublisher(source, "machine", time: time,
             activations: new FleetActivations(folder, time), errors: new DurableSessionErrors(folder, time),
-            activated: (id, process, activation) => FleetLaunchBinding.Bind(store, launches, Own, id, process, activation));
+            activated: (id, process, activation) => FleetLaunchBinding.Settle(store, launches, Own, id, process, activation));
         JsonElement? row = null;
         Assert.True(await publisher.PublishAsync((r, _) => { row = r.GetProperty("sessions")[0].Clone(); return Task.CompletedTask; },
             force: true, relaySupportsEvidence: true, relaySupportsLaneErrors: true, relaySupportsDurableErrors: true));
@@ -101,7 +101,7 @@ public sealed class FleetLaunchBindingTests : IDisposable
             var store = new FleetAssignments(folder, time);
             var publisher = new FleetPublisher(source, "machine", time: time,
                 activations: new FleetActivations(folder, time), errors: new DurableSessionErrors(folder, time),
-                activated: (id, process, activation) => FleetLaunchBinding.Bind(store, launches, Own, id, process, activation));
+                activated: (id, process, activation) => FleetLaunchBinding.Settle(store, launches, Own, id, process, activation));
             JsonElement? row = null;
             Assert.True(await publisher.PublishAsync((r, _) => { row = r.GetProperty("sessions")[0].Clone(); return Task.CompletedTask; },
                 force: true, relaySupportsEvidence: true, relaySupportsLaneErrors: true, relaySupportsDurableErrors: true));
@@ -114,6 +114,35 @@ public sealed class FleetLaunchBindingTests : IDisposable
         Assert.Equal(first, again);
         Assert.Null(restarted.Read(again));
     }
+    // #9663 review: publication can see the process while its launch is still launching; the bind waits for launched, then binds once.
+    [Fact]
+    public async Task A_process_published_while_its_launch_is_launching_binds_once_it_is_launched()
+    {
+        var source = new FleetPublisherTests.Source();
+        var session = FleetPublisherTests.NewSession(1);
+        source.Sessions = [session];
+        source.Binding = _ => StartedAt(-1.5);
+        source.TranscriptRead = _ => true;
+        var store = new FleetAssignments(folder, time);
+        var launches = new[] { Launched(state: LaunchRequestState.Launching) };
+        var calls = 0;
+        var publisher = new FleetPublisher(source, "machine", time: time,
+            activations: new FleetActivations(folder, time), errors: new DurableSessionErrors(folder, time),
+            activated: (id, process, activation) => { calls++; return FleetLaunchBinding.Settle(store, launches, Own, id, process, activation); });
+        JsonElement? row = null;
+        async Task Publish() => Assert.True(await publisher.PublishAsync((r, _) => { row = r.GetProperty("sessions")[0].Clone(); return Task.CompletedTask; },
+            force: true, relaySupportsEvidence: true, relaySupportsLaneErrors: true, relaySupportsDurableErrors: true));
+        await Publish();
+        var activation = row!.Value.GetProperty("activationId").GetString()!;
+        Assert.Null(store.Read(activation));
+        launches[0] = Launched(session: session.Id);
+        await Publish();
+        Assert.Equal([9062], store.Read(activation)!.Assignment!.WorkItems);
+        // Settled: later polls never ask again.
+        await Publish();
+        Assert.Equal(2, calls);
+    }
+
     sealed class AssignmentComparer : IEqualityComparer<FleetAssignment?>
     {
         public bool Equals(FleetAssignment? a, FleetAssignment? b) => a is not null && b is not null && a.Project == b.Project

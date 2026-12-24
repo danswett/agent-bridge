@@ -203,7 +203,9 @@ skew); an earlier process inherits nothing. The launch is owned, in the
 launch request store, by the first such process by pid and exact start, so a
 later process of the same session (a resume, even inside the window) inherits
 nothing; and only a freshly saved activation binds, so a lost assignment file
-never replays an old launch to a reused activation. No record, or an unusable file
+never replays an old launch to a reused activation. An activation minted while
+a launch is still queued or launching stays pending in that host run and is
+bound once the launch is launched. No record, or an unusable file
 (never overwritten), means unknown, never unassigned. It is capped, oldest
 dropped and counted, publishes and enforces nothing, and is not the shared
 service record.
