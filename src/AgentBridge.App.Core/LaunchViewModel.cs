@@ -305,7 +305,7 @@ public sealed partial class LaunchViewModel : Observable
     // sends nothing). Ticked by default (owner decision, Dec 15) and ticked again after a launch starts; a failed send leaves it unticked, so
     // the next launch goes as a console session unless the person ticks it again.
     public bool Headless { get => headless; set { if (Set(ref headless, value)) { RaiseHeadless(); } } }
-    void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); }
+    void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); Raise(nameof(ShowFormsOff)); }
     void RaiseShowHeadless() { Raise(nameof(ShowHeadless)); Raise(nameof(ShowHeadlessNeedsAllowAll)); RaiseHeadless(); }
     // #8558: a headless session cannot answer permission prompts, so the host refuses a headless Ask launch; the tick shows only with the
     // permissions the machine names (launch.options headlessPermissions), as the PWA reads them. A host that names none holds it to nothing.
@@ -313,6 +313,8 @@ public sealed partial class LaunchViewModel : Observable
         && options.Workspaces.FirstOrDefault(w => w.Label == workspace?.Value)?.Isolate != true;
     public bool ShowHeadless => HeadlessOffered && (options?.HeadlessPermissions is not { Length: > 0 } needs || permissions?.Value == needs);
     public bool ShowHeadlessNeedsAllowAll => HeadlessOffered && !ShowHeadless;
+    // L1b: beside a ticked Headless tick while the host says the person's agents.headless.forms is off: that session's forms are cancelled.
+    public bool ShowFormsOff => ShowHeadless && headless && options?.HeadlessForms == false;
     public string CountText
     {
         get
@@ -765,7 +767,7 @@ public sealed partial class LaunchViewModel : Observable
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
             nameof(AgentNote), nameof(WorkspaceNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote), nameof(PermissionsNote),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ResumeIncompleteText), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(FleetNameError), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ResumeIncompleteText), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(FleetNameError), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowFormsOff), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(ShowApproveFolder), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);

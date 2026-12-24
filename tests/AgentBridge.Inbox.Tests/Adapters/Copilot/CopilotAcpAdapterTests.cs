@@ -1421,7 +1421,7 @@ public sealed class CopilotAcpAdapterTests
         adapter.Scheduled += n => { lock (seen) { seen.Add(n); } };
         var prompt = await Working("/every 1h report");
         Runtime("session.schedule_created", """{"id":1,"intervalMs":3600000,"prompt":"report","recurring":true,"origin":"user"}""");
-        Runtime("session.schedule_created", """{"id":2,"prompt":"tidy","recurring":true,"selfPaced":true}""");
+        Runtime("session.schedule_created", """{"id":2,"prompt":"tidy","selfPaced":true}"""); // self-paced without the recurring flag is still recurring
         Runtime("session.schedule_created", """{"id":3,"intervalMs":60000,"prompt":"x","recurring":false}""", session: "sess_2");
         Runtime("session.schedule_created", """{"id":4,"intervalMs":60000,"prompt":"x","recurring":false}""", agentId: "sub-1");
         Runtime("session.schedule_created", """{"id":5,"recurring":false}"""); // no prompt, no interval: not a schedule
@@ -1440,6 +1440,39 @@ public sealed class CopilotAcpAdapterTests
         }
     }
 
+    // #8288 row 1 (N1c): a loaded session's schedules are re-armed by keeper prompts, which go ahead of held mail and behind each other.
+    [Fact]
+    public async Task Keeper_prompts_go_ahead_of_held_mail_in_their_own_order()
+    {
+        Assert.Equal("acp:not-negotiated", adapter.Arm("/every 1h report"));
+        var prompt = await Working("mine");
+        var mail = adapter.SendAsync(Env("mail"), default);
+        Assert.Null(adapter.Arm("/every 1h report"));
+        Assert.Null(adapter.Arm("/after 5m tidy"));
+        Assert.True(await agent.Silent() && !mail.IsCompleted);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        agent.Reply(await Prompted("/every 1h report"), """{"stopReason":"end_turn"}""");
+        agent.Reply(await Prompted("/after 5m tidy"), """{"stopReason":"end_turn"}""");
+        await Prompted("mail");
+        Assert.Equal(Outcome.Admitted, (await mail.WaitAsync(HangGuard)).Outcome);
+    }
+    // #9337 (r5013162729): nothing is steered while a keeper prompt is held (it would get ahead of the re-arm) or running (it would land in it).
+    [Fact]
+    public async Task Nothing_is_steered_while_a_keeper_prompt_is_held_or_running()
+    {
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        Assert.Null(adapter.Arm("/every 1h report"));
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        Assert.True(await agent.Silent() && !urgent.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        var keeper = await Prompted("/every 1h report");
+        Assert.True(await agent.Silent() && !urgent.IsCompleted);
+        agent.Reply(keeper, """{"stopReason":"end_turn"}""");
+        await Prompted("now");
+        Assert.Equal(Outcome.Admitted, (await urgent.WaitAsync(HangGuard)).Outcome);
+    }
     [Fact]
     public async Task A_question_asked_in_a_runtime_turn_is_answerable_in_it_and_closed_when_it_settles()
     {
@@ -1574,6 +1607,20 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal<string>(["negotiated", "turn-start", "prompt-error", "turn-start", "turn-end:end_turn", "turn-start"], await Events(6));
         Assert.Equal((Outcome.Evidence, S.Processed, "acp-turn-1"), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var r ? (r.Outcome, r.State, r.NativeId) : default);
         Assert.Null(adapter.Fault);
+    }
+    // #8305 (Arm): a keeper prompt goes ahead of held mail waiting to go again after an error answer, not behind it.
+    [Fact]
+    public async Task A_keeper_prompt_goes_ahead_of_a_prompt_backing_off()
+    {
+        Clocked();
+        await Ready();
+        await adapter.SendAsync(Env("first"), default);
+        Fail(await Prompted("first"));
+        var backoff = await clock.Pending(TimeSpan.FromSeconds(2));
+        Assert.Null(adapter.Arm("/every 1h report"));
+        backoff.SetResult();
+        agent.Reply(await Prompted("/every 1h report"), """{"stopReason":"end_turn"}""");
+        agent.Reply(await Prompted("first"), """{"stopReason":"end_turn"}""");
     }
     [Fact]
     public async Task Error_answers_in_a_row_fault_the_session_under_fixed_log_codes_and_a_normal_turn_end_recovers_it()

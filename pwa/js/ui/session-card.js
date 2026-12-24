@@ -920,9 +920,7 @@ export class SessionCard {
     this.historyStore?.live(this.hostId, s);
     if (this.#unwatch) { this.#drawTurns(); }
     const e = this.els;
-    // #6853: the queue figure is the host's word only while its machine is synced. Away, back but
-    // its snapshot still confirming, or in a return's grace, every surface drops it.
-    const figure = this.#stale ? { ...s, queueDeferral: s.queueDeferral && { ...s.queueDeferral, pendingCount: null } } : s;
+    const figure = this.#figure(s);
     const state = sessionStatus(figure);
     for (const el of [this.element, this.view]) {
       el.dataset.id = s.id;
@@ -1053,7 +1051,7 @@ export class SessionCard {
     // The rows, as the shared table sets them. What moves with the clock is drawn again by the
     // tick, in place, so only the rest, and which rows there are, decide a redraw. Started's own time
     // is in the key: another start is another <time>.
-    const rows = detailRows(s, { status: stale ? words.text : null, machine: this.machineName || null, away: !!stale });
+    const rows = detailRows(figure, { status: stale ? words.text : null, machine: this.machineName || null, away: !!stale });
     if (this.#changed('facts', rows.map((r) => (CLOCK_ROWS.has(r.kind) ? [r.kind, r.at] : [r.kind, r.text])))) {
       this.#renderFacts(rows);
     }
@@ -1376,7 +1374,7 @@ export class SessionCard {
   // while the machine is away), changed where they are, so a selection in another row stays.
   #tickFacts(s, now) {
     if (!this.#factCells?.size) { return; }
-    for (const row of detailRows(s, { status: this.#detailsStatus, machine: this.machineName || null, away: this.#detailsAway, now })) {
+    for (const row of detailRows(this.#figure(s), { status: this.#detailsStatus, machine: this.machineName || null, away: this.#detailsAway, now })) {
       const dd = CLOCK_ROWS.has(row.kind) ? this.#factCells.get(row.kind) : null;
       // Started's words are in its <time>, which keeps its datetime and its full timestamp's tooltip.
       const at = row.kind === 'started' ? dd?.firstElementChild ?? dd : dd;
@@ -1402,6 +1400,12 @@ export class SessionCard {
     if (same(stale, this.#stale)) { return; }
     this.#stale = stale ?? null;
     if (this.#s) { this.update(this.#s); }
+  }
+
+  // #6853: the queue figure is the host's word only while its machine is synced. Away, back but
+  // its snapshot still confirming, or in a return's grace, every surface drops it, Details too (#9769).
+  #figure(s) {
+    return this.#stale ? { ...s, queueDeferral: s.queueDeferral && { ...s.queueDeferral, pendingCount: null } } : s;
   }
 
   // ui.md §2.2 (#269), as facts (details-rows.js's awayWords).

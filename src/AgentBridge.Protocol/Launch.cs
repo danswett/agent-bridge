@@ -296,6 +296,9 @@ public sealed record LaunchOptions
     // Set when the host admits a headless Copilot launch now (its headless path is composed and agents.headless.copilot is on): a client may
     // then offer the Headless tick (headless on the launch).
     public bool? Headless { get; init; }
+    // L1b: false beside an offered Headless tick while the person-set agents.headless.forms is off (an agent's forms are then cancelled);
+    // absent otherwise, which a client reads as on.
+    public bool? HeadlessForms { get; init; }
     // #8558: with Headless, the permissions a headless launch needs ("allowAll": a headless session cannot answer permission prompts). A
     // client offers the Headless tick only while these are picked.
     public string? HeadlessPermissions { get; init; }

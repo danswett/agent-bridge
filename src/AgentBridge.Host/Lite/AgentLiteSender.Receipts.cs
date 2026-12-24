@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using AgentBridge.AgentEnvelope;
+using AgentBridge.Protocol;
 using Codec = AgentBridge.Roster.Codec;
 
 namespace AgentBridge.Host.Lite;
@@ -14,8 +15,6 @@ public sealed partial class AgentLiteSender : ILiteReceipts
     // The link a probe goes over: straight to the peer, never through custody, so a lookup is never held or resent. Null with a custodial
     // link answers unsupported.
     internal ILiteLink? Probes { get; init; }
-    // Which peers answer a probe safely: a strict older host can drop the link on one (Eng, #8954). Null asks only this host.
-    public Func<string, bool>? ReceiptPeers { get; init; }
 
     public async Task<LiteReceiptReply?> ReceiptAsync(AgentCredential caller, string request, CancellationToken ct)
     {
@@ -29,7 +28,9 @@ public sealed partial class AgentLiteSender : ILiteReceipts
         // A receipt carries no reply marker, so it cannot prove a reply send was accepted as one: asked of nobody.
         if (sent.Reply) { return Unknown(LookupUnsupported); }
         var probes = Probes ?? (link is CustodialLiteLink ? null : link);
-        if (probes is null || sent.Peer != link.Self && ReceiptPeers?.Invoke(sent.Peer) != true) { return Unknown(LookupUnsupported); }
+        // Only a present host that advertises receipt is asked: a strict older host can drop the link on an unknown frame (#9133).
+        if (probes is null || sent.Peer != link.Self
+            && !probes.Presence.Any(p => p.Id == sent.Peer && p.Kind == "host" && PeerCaps.Has(p.Caps, PeerCaps.Receipt))) { return Unknown(LookupUnsupported); }
         if (link.Account != sent.From.Account || signer() is not { } key) { return Unknown(LookupUnavailable); }
         byte[] envelope;
         try { envelope = LiteProfile.SealReceipt(sent.From, new LiteTarget(sent.Peer, sent.Session, Zero12), request, time.GetUtcNow().ToUnixTimeSeconds(), key.Sign); }
