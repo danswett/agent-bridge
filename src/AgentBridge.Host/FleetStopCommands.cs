@@ -63,7 +63,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
     static string Short(string? id) => id is null ? "-" : id.Length > 8 ? id[..8] : id;
     static string Digest(FleetStopInput i) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
         System.Text.Encoding.UTF8.GetBytes($"fleet.end/1|{i.Request}|{i.Grant}|{i.Session}|{i.Target}")));
-    readonly GrantStore store = new(folder, key, new(folder), new([], [], [], [], [], [], [], []));
+    readonly GrantStore store = new(folder, key, new(folder) { LockTiming = stopAudit?.LockTiming }, new([], [], [], [], [], [], [], []));
     readonly AgentAuditLog audit = stopAudit ?? new(folder);
     readonly LocalApi.RefusalAudits refusals = new(TimeProvider.System);
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)

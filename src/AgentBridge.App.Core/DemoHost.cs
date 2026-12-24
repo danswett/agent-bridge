@@ -468,6 +468,8 @@ public sealed partial class DemoHost : IAsyncDisposable
     public string NextUserCode { get; set; } = "WDJB-MJHT";
     // A host whose discovery is held holds a resume back (#1064): set, resumes come back busy with this reason.
     public string? ResumeHeldReason { get; set; }
+    // The self-test's Launch gallery (#7717): the next launch gets this outcome, not the demo's own, so each is drawn from a real request.
+    public LaunchResult? NextLaunch { get; set; }
     public string NextVerificationUri { get; set; } = "https://github.com/login/device";
     internal TimeProvider Time { get; set; } = TimeProvider.System;
     // How long the next code lives, and how long the next start's result takes (its code comes first).
@@ -711,6 +713,7 @@ public sealed partial class DemoHost : IAsyncDisposable
         lock (gate)
         {
             if (launches.TryGetValue(r.Request, out var again)) { return again; }
+            if (NextLaunch is { } next) { NextLaunch = null; return launches[r.Request] = next; }
             var choices = LaunchChoices();
             if (LaunchProtocol.Check(r) is { } problem) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, problem); }
             if (r.Resume is not null && ResumeHeldReason is { } held) { return new LaunchResult(LaunchOutcome.Busy, $"Held: session discovery is waiting on {held}, so whether that session is still running cannot be told yet. Try again in a minute or two."); }

@@ -445,6 +445,7 @@ static partial class SelfTest
             if (!Stage("themes")) { goto signin; }
             await CheckMachinesPage(window, main, Check, outFile);
                 await CheckResumeHeld(window, launch, remote, Check, outFile);
+            await CaptureLaunchGallery(window, launch, remote, Check, outFile);
             await CheckMachineDiagnosis(window, remote, Check);
             await CheckNarrowest(window, Check, outFile);
             // The theme passes draw the Sessions page with a delegate in its strip and inspector.
