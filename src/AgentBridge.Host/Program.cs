@@ -356,7 +356,7 @@ switch (command)
                 {
                     // A debug stream, as `sessions` and `get`: question.input (sensitive) is never in it, whoever runs it.
                     var ev = raw.Data is Session session ? raw with { Data = SensitiveFields.ForOthers(session) } : raw;
-                    Console.WriteLine(json ? JsonSerializer.Serialize(new { ev = ev.Name, data = ev.Data }, ProtocolJson.Options) : SessionCommands.Describe(ev));
+                    Console.WriteLine(json ? SessionCommands.OfflineWatchJson(ev) : SessionCommands.Describe(ev));
                 }
             }
             catch (OperationCanceledException) { }
@@ -606,15 +606,13 @@ async Task<int> ServeAsync(HostHandover handover)
     Func<IDisposable?, CancellationToken, Task<IDisposable?>>? suspendKeepers = null;
     Task<IDisposable?> PrepareUpdateStop(TimeSpan? turnWait, CancellationToken cancellation) => plannedStops.PrepareUpdateStopAsync(
         turnWait is { } wait && holdTurns is { } hold ? ct => hold(wait, ct) : null, suspendKeepers, cancellation);
-    async Task StopOnCancelAsync()
-    {
-        try { if (await PrepareStop() is not null) { stop.Cancel(); } }
-        catch (Exception ex) { Log($"the host could not prepare to stop: {ex}"); }
-    }
+    // Composed later (the relay's lifecycle); a Ctrl+C before then stops without an announce, as there is no socket to announce on.
+    LifecycleCoordinator? consoleLifecycle = null;
     Console.CancelKeyPress += (_, e) =>
     {
         e.Cancel = true;
-        _ = StopOnCancelAsync();
+        var signal = e.SpecialKey == ConsoleSpecialKey.ControlBreak ? ConsoleSignal.ControlBreak : ConsoleSignal.ControlC;
+        _ = ConsoleStop.StopAsync(signal, Volatile.Read(ref consoleLifecycle), PrepareStop, stop.Cancel, Log);
     };
     // Who drives each session (the purple edge): one record for the host's own clients and the
     // Home Assistant cards, so both show the same.
@@ -981,6 +979,7 @@ async Task<int> ServeAsync(HostHandover handover)
         },
         push, name, Log, watchdog: departureWatchdog, otherHosts: OperatingSystem.IsWindows() ? HostUpdateGate.OtherHosts : null);
     var (manage, lifecycle) = (composed.Manage, composed.Lifecycle);
+    Volatile.Write(ref consoleLifecycle, lifecycle);
     handingOver = manage.HandingOver;
     manage.Start();
     // Updates asked for from the account's other devices, which the app beside this host installs
@@ -1499,7 +1498,7 @@ async Task<int> ServeAsync(HostHandover handover)
             .ChangePriority(op, data, () => identity.Account?.AccountId, new(Wire.DeviceId(identity.Key.Public), profile), current), mailbox: liteDeliver.Inbox, replyMarkers: replyMarkers,
             // Headless launch (L1a-2b): admitted while agents.headless.copilot is on; the registration is composed with the launch path (L3).
             keeperRegister: new KeeperRegisterOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Registration,
-                details: headless.Details, registered: headless.Channels.Registered),
+                details: headless.Details, registered: headless.Channels.Registered, forms: () => KeeperRegisterOp.FormsOn(HostSettings.CurrentAgents(identity.Folder))),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
                 committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))),
             keeperAttention: new KeeperAttentionOp(headless.Launch, keeperAttentions),
@@ -1536,6 +1535,7 @@ async Task<int> ServeAsync(HostHandover handover)
     {
         reaper.ReadStopIntents = () => AgentBridge.Host.Reaping.SessionReaperStopIntents.Read(agentAudit, Log);
         reaper.Actions = AgentBridge.Host.Reaping.SessionReaperHost.Actions(identity.Folder, agentAudit, Log, liteDeliver.SystemNotices);
+        reaper.ReadBacklog = session => liteDeliver.Composition?.Built?.ReadBacklog(session);
         tail.Run("reaper start", reaper.Start);
     }
     await using var rosterSnapshotJob = tail.Make("roster job", () => new AgentBridge.Host.Fleet.RosterSnapshotJob(identity.Folder, fleetRoster, () =>
@@ -1622,7 +1622,8 @@ async Task<int> ServeAsync(HostHandover handover)
             control.SetRelay(RelayState.Connecting, reconnects > 0 ? $"reconnecting (attempt {reconnects})" : null);
             attempt.Restart();
             // Roster cut 6 (#6121): this host assembles shard pages (RelayFleetRoster.Shards), so it says so; publishing stays a separate flag.
-            await using var relay = await RelayClient.ConnectAsync(relayUri, account.Token, identity.Key, name, "host", current.Token, streamRegistry: true, registryShards: true);
+            // #9133: this connection's LiteReceiver answers a receipt probe (refused while the mode is off), so it advertises receipt.
+            await using var relay = await RelayClient.ConnectAsync(relayUri, account.Token, identity.Key, name, "host", current.Token, streamRegistry: true, registryShards: true, caps: PeerCaps.Host);
             diagnosticsJournal.Record(JournalEvents.RelayConnected(attempt.Elapsed, HostVersion()));
             var remote = hostMeter.Counted(trustedPeers.Handler(service, agentAudit));
             var hub = new ChannelHub(relay, identity.Key, name, "host", trustedPeers.Allows)
@@ -1870,6 +1871,7 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         AgentWorktreeCheck = AgentLaunchWorktreeCheck.Check,
         Headless = headless,
         HeadlessOn = () => HostSettings.CurrentAgents(serveFolder!) is { Problem: null, Policy.HeadlessCopilot: true },
+        HeadlessFormsOn = () => KeeperRegisterOp.FormsOn(HostSettings.CurrentAgents(serveFolder!)),
         AgentWorktreeRefusalAudit = (request, principal, reason) => audit.Append(
             new("local", request.ToString("D"), principal, [], LaunchProtocol.Launch, "local", "refused", reason)),
     }, Log, attachments, credentials: credentials, account: new CopilotLaunchAccount(launchHttp, log: Log,

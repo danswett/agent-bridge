@@ -2334,7 +2334,9 @@ workflow runs it yet (`LandingPlanTests`).
 it has GitHub merge the exact head into a scratch branch (`landing-scratch/NAME`), then writes one single-parent commit with
 the merge's tree on the candidate's tip, which is the parent and tree GitHub's squash of that member onto main will have. A
 member that conflicts or adds nothing is left out; any other failure stops the build with nothing published. The scratch
-branch is deleted at the end, and only `--publish on` with main unmoved creates `landing/NAME`. It never merges a pull
+branch is deleted at the end, and only `--publish on` with main unmoved creates `landing/NAME`; main is read again once that
+branch exists, and a main that moved takes the branch away. A delete GitHub refuses (the scratch branch's, or that
+take-back) leaves the branch, named in a warning or the error, to be deleted by hand. It never merges a pull
 request or touches main, it needs a token that may write contents, and no workflow runs it yet (`LandingCandidateTests`).
 `agent-bridge-quality landing-verdict` (slice T5) reads what the pull request ring said about a candidate, which is tested
 as a pull request from `landing/NAME` into main. It is `green` only when that pull request is open at the candidate's tip,
@@ -2386,7 +2388,14 @@ to `landing-plan` (`--except N@HEAD,...`), so they take no place in the batch it
 none is forgotten however many pull requests the repository closes; a main gets at most 100 and then waits to move. Before
 it builds, the train deletes a `landing/` or `landing-scratch/` branch of the next name: with no candidate open it can only
 be what a run that died before opening its pull request left. A landing that stops part way
-leaves the rest to the merge step's one merge a run. No workflow runs it yet (`LandingTrainTests`).
+leaves the rest to the merge step's one merge a run (`LandingTrainTests`). merge-rule.yml's merge job runs it as its step
+before the merge step, in that job's group (so one run acts at a time) and with that job's token, only while the repository
+variable `LANDING_TRAIN` is `shadow` or `on` and `AB_LANDING_TRAIN_LOGIN` names the train's bot. Its failure is an error on the
+run and never stops the merge step. With the train `on` the merge step merges
+nothing (`MERGE_STEP_HOLD`, set from the two variables and not from the train's step): the train lands pull requests,
+and one ordinary merge would move main under an open candidate or land a head a candidate run rejected. It still
+disarms and refreshes. A candidate's branch is no candidate of the merge step or of `landing-plan`: their
+list leaves out `landing/` heads (`MergeJobWorkflowTests`, `MergeStepTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
