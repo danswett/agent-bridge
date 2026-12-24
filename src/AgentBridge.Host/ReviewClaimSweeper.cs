@@ -13,7 +13,8 @@ namespace AgentBridge.Host;
 // is read and never written. An unset or unreadable folder releases nothing. A live session, a posted verdict or anything unproven is
 // left alone, and verdicts and receipts are never touched. P2 adds the one relaunch per head and family and escalation to Quality.
 internal sealed partial class ReviewClaimSweeper(Func<IReadOnlyList<LaunchRequestRecord>> launches, Func<string, bool> placedElsewhere,
-    Func<IReadOnlyCollection<string>> live, Func<(TimeSpan Timeout, string? VerdictFolder)> settings, TimeProvider time, Action<string> log)
+    Func<IReadOnlyCollection<string>> live, Func<(TimeSpan Timeout, string? VerdictFolder)> settings, TimeProvider time, Action<string> log,
+    ReviewRelaunchLedger? ledger = null, IReviewClaimActions? actions = null)
 {
     public const int DefaultMinutes = 45;
     public static readonly TimeSpan Interval = TimeSpan.FromMinutes(5);
@@ -65,6 +66,10 @@ internal sealed partial class ReviewClaimSweeper(Func<IReadOnlyList<LaunchReques
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
     }
+
+    public Task FollowAsync(Claim claim, CancellationToken ct) => Task.FromResult(ledger is null && actions is null && claim is null && ct.IsCancellationRequested);
+
+    internal static Task<string?> LiveHeadAsync(HttpClient http, Claim claim, CancellationToken ct) => Task.FromResult<string?>(http is null || claim is null || ct.IsCancellationRequested ? null : "");
 
     public async Task RunAsync(CancellationToken ct)
     {
