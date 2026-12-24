@@ -263,8 +263,10 @@ internal sealed class MailboxReader
     // The named session and the caller's process ancestry must resolve to the same one live session. Start
     // times match within a second, as AgentAncestry does, since sessions and process chains read them apart.
     internal InboxSession? Resolve(string? session, ProcessAncestry caller, out InboxReply refused) => Bind(session, caller, out refused);
+    // #7699: whether a registration would bind now, without logging a refusal (asked on every session change).
+    internal bool Binds(string session, ProcessAncestry caller) => Bind(session, caller, out _, quiet: true) is not null;
 
-    InboxSession? Bind(string? session, ProcessAncestry caller, out InboxReply refused, IReadOnlyList<InboxSession>? sessions = null)
+    InboxSession? Bind(string? session, ProcessAncestry caller, out InboxReply refused, IReadOnlyList<InboxSession>? sessions = null, bool quiet = false)
     {
         sessions ??= live();
         var matches = sessions.Where(s => s.Process.StartedAt is { } x && caller.Processes.Any(p => p.Id == s.Process.Id &&
@@ -275,6 +277,7 @@ internal sealed class MailboxReader
             : matches.Length > 1 ? "ancestry-ambiguous"
             : matches.Length == 0 || !FleetSessionId.Names(session, matches[0].Id) ? "session-mismatch" : null;
         if (reason is null) { refused = new(); return matches[0]; }
+        if (quiet) { refused = new(Refused: reason); return null; }
         // A named id is logged only when it is a live session's, never as the caller typed it.
         var named = sessions.FirstOrDefault(s => FleetSessionId.Names(session, s.Id))?.Id ?? "unknown";
         refused = Refuse(reason, $"session={named} ancestry={string.Join(',', matches.Select(m => m.Id))}");

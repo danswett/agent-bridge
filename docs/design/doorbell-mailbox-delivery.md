@@ -61,7 +61,8 @@ priority, mailbox only and never typed. Its UUID is the journal's keyed derivati
 predict and take it first), so a repeat is `Known`, not filed twice.
 It is `Ended` only when the session has no process, and otherwise `Unavailable` with a code that writes no journal
 record, so a later try may still file it. The codes: `invalidNotice` (bad session, key or text), `sessionResolutionIncomplete`,
-`incarnationUnknown`, `signedOut`, `uncertain` (a write failed partway; a retry answers `Known` if it filed), `laneStopped`,
+`incarnationUnknown`,
+`incarnationChanged` (a caller bound the notice to a process the session no longer runs), `signedOut`, `uncertain` (a write failed partway; a retry answers `Known` if it filed), `laneStopped`,
 `laneUnavailable`, `noAuthority` (this lane has no restart fence to file under), `deliveryHeld`, `requestReused` (the key
 was filed with other words), `notMailbox`, `journalUncertain`, `mailbox-damaged`, `authorityChanged`, the mailbox's own
 admission codes (`storeFull`, `lowDisk`, ...), and `mailboxUnavailable` (the mailbox neither took nor typed it, with no code).
@@ -583,9 +584,18 @@ return to that exact incarnation. CLI read evidence is kept in `inbox-readers.tx
 (owner P0, Dec 12, 2026), so a host restart or update keeps a reader whose process lives on; it is
 restored only when the session's live process has the same PID and start time.
 A registration alone is enough: the session does not have to call `read_inbox` first.
-The MCP server retries cold/unacknowledged registrations with backoff capped at 30 seconds, renews live
-registrations, and reconciles after a successful same-pipe read. Each acknowledgement requires the host
-to bind that open pipe to the current incarnation again; none of these retries creates CLI evidence.
+A host that advertises `inbox.register.signal` (#7699) is registered with once per connection. It
+remembers each pipe that registered for a session and may yet bind: one refused only because the
+mailbox was not open or the caller did not bind yet, or one whose proof was lost. When the mailbox opens
+or the session source changes, it sends that pipe an `inbox.register` event once the pipe's ancestry
+binds to the session's live incarnation (checked without logging), at most once for each incarnation; a
+refusal or an acknowledgement re-arms the pipe, so an ambiguity that clears without a new incarnation is
+still signalled. The MCP server registers again only then. A repeat registration while
+that pipe's proof is live is acknowledged without walking ancestry again or logging. Against an older
+host the MCP server retries cold/unacknowledged registrations with backoff capped at 30 seconds, renews
+live registrations, and reconciles after a successful same-pipe read. Each acknowledgement that binds
+requires the host to bind that open pipe to the current incarnation again; none of these retries creates
+CLI evidence.
 Mail already mailboxed owes no ring while no reader is proven; once a new registration or read
 proves the reader again, the lane wakes the pump so that mail rings without waiting for a new offer.
 

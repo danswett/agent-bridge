@@ -29,6 +29,9 @@ public sealed class LiteDeliver(
 
     // Audit item 5: the receipt says when this host has stopped lane delivery; typed outcomes and codes are unchanged.
     string? ILiteAttention.Attention => Composition?.DeliveryStopped is { } stop ? LaneDeliveryStop.Text(stop.Reason, stop.Since) : null;
+    // #8536: the doorbell-off code for the session a send is routed to, read as it is routed (#8562 review); null when it rings or is unknown.
+    internal Func<string, string?>? DoorbellFor { get; init; }
+    string? DoorbellOff(string session) { try { return DoorbellFor is { } bell ? bell(session) : Composition?.DoorbellOff(session); } catch (Exception e) when (e is not OutOfMemoryException) { return null; } }
 
     readonly TimeProvider time = clock ?? TimeProvider.System;
     static readonly TimeSpan SettleMargin = TimeSpan.FromMilliseconds(100);
@@ -43,6 +46,21 @@ public sealed class LiteDeliver(
     internal bool ClaimDirect(Guid request, object token) { lock (laning) { return !laning.ContainsKey(request) && directs.TryAdd(request, token); } }
     internal bool ClaimLane(Guid request) { lock (laning) { if (directs.ContainsKey(request)) { return false; } Laning(request, 1); return true; } }
     internal bool DirectHeld(Guid request) => directs.ContainsKey(request);
+    // #8562 review: the doorbell reason read as each lane request was routed. A same-ID replay routes nothing, so it reports this one, not
+    // the reader's proof now. In memory and bounded: after a restart or an eviction a replay reports none, never a reason that did not apply.
+    internal const int RoutedDoorbellsMax = 1024;
+    readonly Dictionary<(Guid, DeliverySender), string?> routedDoorbells = [];
+    readonly Queue<(Guid, DeliverySender)> routedOrder = new();
+    void RoutedDoorbell(Guid request, DeliverySender sender, string? doorbell)
+    {
+        lock (routedDoorbells)
+        {
+            if (!routedDoorbells.TryAdd((request, sender), doorbell)) { return; }
+            routedOrder.Enqueue((request, sender));
+            while (routedOrder.Count > RoutedDoorbellsMax) { routedDoorbells.Remove(routedOrder.Dequeue()); }
+        }
+    }
+    string? RoutedDoorbellOf(Guid request, DeliverySender sender) { lock (routedDoorbells) { return routedDoorbells.GetValueOrDefault((request, sender)); } }
     internal DeliveryLaneScheduler? Lane { get; init; }
     internal AgentBridge.Host.Fleet.Grants.GrantAudience? Receiver { get; init; }
     // Unset or off, delivery keeps the legacy path.
@@ -176,14 +194,14 @@ public sealed class LiteDeliver(
             $"{body.Principal.Machine}/{body.Principal.SenderId}");
         var request = Guid.Parse(body.Request);
         // The notice is kept by request id alone, so only a dropped or unconfirmed answer takes it: a refused reuse of the id learns nothing.
-        LiteDelivery Told(DeliveryOfferStatus status)
+        LiteDelivery Told(DeliveryOfferStatus status, string? doorbell)
         {
             if (status.State is DeliveryOfferState.Refused or DeliveryOfferState.Dropped)
             { LiteRefusals.Log(log, target, body.Request, LiteRefusalCause.Lane); }
             // Audit item 6: a host-wide stop outranks the lane's own reason. Read after Query: its stop lock never nests in the lane's.
             if (status.Overdue && Composition?.DeliveryStopped is { } stop) { status = status with { Deferral = new("lane-stopped", stop.Since) }; }
             // Told answers only Offer outcomes except a refused query: any state but refused or dropped took this body against the journal.
-            var told = FromLane(status) with { LaneBody = status.State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped) };
+            var told = FromLane(status) with { LaneBody = status.State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped), Doorbell = doorbell };
             return status.State is DeliveryOfferState.Dropped or DeliveryOfferState.Unconfirmed && Notices?.Describe(request) is { } notice
                 ? told with { Code = notice } : told;
         }
@@ -207,8 +225,8 @@ public sealed class LiteDeliver(
             if (history.BoundTarget(request, sender) is { } bound && NamesNode(bound, target)) { id = bound; }
             var prior = history.Query(request, id, sender);
             // A false fence forbids new admission while Offer verifies the existing body's HMAC.
-            if (prior.State != DeliveryOfferState.Refused) { return Told(Offer(request, id, sender, laneBody, () => false)); }
-            if (query) { return Told(prior); }
+            if (prior.State != DeliveryOfferState.Refused) { return Told(Offer(request, id, sender, laneBody, () => false), RoutedDoorbellOf(request, sender)); }
+            if (query) { return Told(prior, RoutedDoorbellOf(request, sender)); }
             if (Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
         }
         if (lane is not null) { Resolve(); }
@@ -260,7 +278,11 @@ public sealed class LiteDeliver(
             // Owner P0, messages never time out: mail the mailbox files skips the read (Offer never sizes filed mail). It waited on the
             // injector's One behind typing and screen reads, gate allowed to queued up to 21 s (Dec 14), past the sender's ack timeout.
             var fit = lane.Files(durable, sender, priority) ? null : await ComposerFitAsync(pid, ct);
-            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, fit, () => Signed() && (!byNode || FromNodeId(target) == id))); // #8824 Q17: no launch capture; recovery judges the target anew
+            // #8824 Q17: no launch capture; recovery judges the target anew
+            var offered = Offer(request, id, sender, laneBody, Current, Revoked, durable, fit, () => Signed() && (!byNode || FromNodeId(target) == id));
+            var bell = DoorbellOff(id);
+            if (offered.State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped)) { RoutedDoorbell(request, sender, bell); }
+            return Told(offered, bell);
             }
             finally { Laning(request, -1); }
         }
@@ -316,6 +338,8 @@ public sealed class LiteDeliver(
         }
         // The slot is taken before the rate token is spent, so a held or full refusal never burns the window and so never turns into busy (receipt 7110190967 P1-1).
         if (!WithinRate(id)) { store?.Release(body.Request, peer); return Refused(LiteCodes.Busy, LiteRefusalCause.TargetCap); }
+        // The doorbell reason is read as the message is routed to typing, not once the keys have gone (#8562 review).
+        var doorbell = DoorbellOff(id);
         // ReplyService runs StillCurrent again after waiting for the shared typing slot and once more
         // just before the injector starts. The host rechecks kill, remote, current grant, process generation and account at both fences.
         var keysWent = false;
@@ -375,7 +399,7 @@ public sealed class LiteDeliver(
                 result.Refusal == ReplyRefusal.Asking ? LiteRefusalCause.Question : null),
         };
         // The wire code stays a refusal, but one the replier does not prove NoKeysSent may have typed, so its receipt must never say refused (#3891).
-        return delivery is { Typed: false, Outcome: null } && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent ? delivery with { MayHaveTyped = true } : delivery;
+        return (delivery is { Typed: false, Outcome: null } && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent ? delivery with { MayHaveTyped = true } : delivery) with { Doorbell = doorbell };
 
         LiteDelivery Refused(string code, LiteRefusalCause? cause = null)
         {
@@ -528,19 +552,35 @@ public sealed class LiteDeliver(
         Durable = status.State == DeliveryOfferState.Queued,
     };
 
-    // Any gate allowing is enough; one that throws allows nothing.
+    // Any gate allowing is enough; one that throws allows nothing. #9135: a refusal a later gate overrides (restrictions off) is logged once
+    // per target, gate and reason, not on every send (one VM logged 232); refused by every gate, each refusal is logged.
+    readonly HashSet<string> overridden = [];
     async Task<bool> AllowedAsync(VerifiedEnvelope envelope, string target)
     {
+        List<(string Line, string Once)>? refused = null;
         foreach (var gate in gates)
         {
+            var line = $"lite deliver: to {Clean(target)} request {Clean(envelope.Body.Request)} gate {gate.GetType().Name}: ";
             try
             {
                 var decision = await gate.CheckAsync(envelope, target);
-                log($"lite deliver: to {Clean(target)} request {Clean(envelope.Body.Request)} gate {gate.GetType().Name}: {(decision.Allowed ? "allowed" : "refused")}{(decision.Reason is { } reason ? ": " + Clean(reason) : "")}");
-                if (decision.Allowed) { return true; }
+                var reason = decision.Reason is { } r ? ": " + Clean(r) : "";
+                if (decision.Allowed)
+                {
+                    foreach (var (refusal, once) in refused ?? [])
+                    {
+                        bool first;
+                        lock (overridden) { if (overridden.Count >= 4096) { overridden.Clear(); } first = overridden.Add(once); }
+                        if (first) { log(refusal + " (overridden; logged once for this session)"); }
+                    }
+                    log(line + "allowed" + reason);
+                    return true;
+                }
+                (refused ??= []).Add((line + "refused" + reason, $"{target}\n{gate.GetType().Name}\n{reason}"));
             }
-            catch (Exception e) when (e is not OperationCanceledException) { log($"lite deliver: to {Clean(target)} request {Clean(envelope.Body.Request)} gate {gate.GetType().Name}: failed: {e.GetType().Name}"); }
+            catch (Exception e) when (e is not OperationCanceledException) { (refused ??= []).Add((line + "failed: " + e.GetType().Name, $"{target}\n{gate.GetType().Name}\n{e.GetType().Name}")); }
         }
+        foreach (var (line, _) in refused ?? []) { log(line); }
         return false;
     }
 
