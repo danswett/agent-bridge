@@ -68,6 +68,18 @@ public interface ISessionSource : IAsyncDisposable
     Task<HistoryResult> HistoryAsync(string id, string? before, int limit, CancellationToken cancellationToken = default) =>
         Task.FromResult(HistoryResult.NotAvailable("this machine keeps no history"));
 
+    // A page a headless session's keeper kept (#8316), read as HistoryAsync reads: HistoryResult.Gone
+    // once the session is not listed, and off the caller's thread, which may be the relay's dispatcher.
+    // Null when the keeper kept nothing, for HistoryAsync to read the session's own transcript.
+    Task<HistoryResult?> KeptHistoryAsync(string id, Func<HistoryResult?> kept, CancellationToken cancellationToken = default) =>
+        Task.Run(kept, cancellationToken);
+
+    // Whether WithReplies says anything: the sessions.history.replies capability (#9100).
+    bool ServesReplies => false;
+
+    // The newest page with the session's recorded reply count and the turn of it that holds the newest reply.
+    HistoryResult WithReplies(string id, HistoryResult page) => page;
+
     // Where a live session's files are, for a host that types into it and then reads what
     // the agent recorded: its transcript and, for Claude and Codex, agent-ha-bridge's hook
     // registration. Null once it has gone, or from a source that does not know.
@@ -123,7 +135,22 @@ public interface ISessionSource : IAsyncDisposable
     string? OtherHolder(string id, ISet<SessionProcess> console) => "holders-unknown";
 }
 
-public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt);
+public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt)
+{
+    // Reads of one process's start differ by a rounding; a restarted Linux host re-estimates it up to about a second off (#8927).
+    // A pid reused by another process inside this window of the original's start is the residual risk ancestry auth accepts.
+    public static readonly TimeSpan StartSlack = TimeSpan.FromSeconds(1);
+
+    // Both starts must be DateTime ticks; a damaged journal's out-of-range value is never this process and must not overflow (#9654).
+    public static bool SameStart(long startedTicks, long otherTicks) => startedTicks is >= 0 and <= MaxTicks && otherTicks is >= 0 and <= MaxTicks
+        && Math.Abs(startedTicks - otherTicks) <= StartSlack.Ticks;
+
+    const long MaxTicks = 3155378975999999999; // DateTime.MaxValue.Ticks
+
+    // A stored incarnation (pid, start ticks) is this process: an equal pid and an equal start, or both starts known and within StartSlack.
+    public bool Is(int? pid, long? startedTicks) => pid == Id && (startedTicks == StartedAt?.UtcTicks
+        || StartedAt is { } started && startedTicks is { } ticks && SameStart(started.UtcTicks, ticks));
+}
 
 public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete);
 public sealed record SessionStopSafetySnapshot(long Generation, DiscoveryHeld? Held, IReadOnlyList<SessionStopSafety> Sessions);

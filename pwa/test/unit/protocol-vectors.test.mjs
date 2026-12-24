@@ -401,7 +401,7 @@ const BUILDS = {
   HistoryRequest: {
     build: async (j) => {
       const t = fakeTransport();
-      const p = new HostClient(t, { timeoutMs: 1000 }).history(j.id, { before: j.before, limit: j.limit });
+      const p = new HostClient(t, { timeoutMs: 1000 }).history(j.id, { before: j.before, limit: j.limit, replies: j.replies });
       await respond(t, 'session.history', { missing: true });
       await p;
       return t.lastRequest('session.history').data;
@@ -459,6 +459,7 @@ const NOT_REPLAYED = {
   RosterFieldObservedAt: 'host registry observation stamps are not projected by the PWA yet',
   RosterScreenProof: 'host registry screen proof is not projected by the PWA yet (#5793)',
   RosterSessionHealth: 'registry health fields use the signed registry schema, not a standalone PWA record reader',
+  RosterStopIntentValue: 'host-to-host stop intent in the signed registry; the PWA never reads it',
   HealthObservation: 'signed registry health is not projected by the PWA yet',
   MachineHealth: 'signed registry health is not projected by the PWA yet',
   LaneDeliveryStop: 'signed registry health is not projected by the PWA yet',
@@ -480,6 +481,7 @@ const NOT_REPLAYED = {
   PushListResult: 'the PWA does not call push.list',
   PushDevice: 'the PWA does not call push.list',
   AttachmentRef: 'written as ReplyRequest\'s attachments, replayed there',
+  AttachmentFacts: 'host-only: what a signed agent message says a file is; never on the wire',
   BlobRef: 'written by the blob-store path of uploadAttachment, which needs a relay',
   ResumableIncomplete: 'read only within LaunchOptions, and not yet by the PWA (#95 S3)',
   LaunchDefaults: 'read only within LaunchOptions, where it must name an agent and a workspace offered',
@@ -535,8 +537,8 @@ const NOT_REPLAYED = {
   ShowWindowResult: 'the PWA does not read session.window.show results yet (#5058)',
   ClearInputRequest: 'sent as a plain { id, confirm? } object by sessions-page clearInput; no typed writer yet (owner P0, Dec 14)',
   ClearInputResult: 'read by ClearInput by outcome only, an unknown one shown as not cleared (clear-input.test.mjs)',
-  ToHeadlessRequest: 'the PWA does not send session.to-headless yet (its row menu is C3)',
-  ToHeadlessResult: 'the PWA does not read session.to-headless results yet (its row menu is C3)',
+  ToHeadlessRequest: 'sent as a plain { id } object by sessions-page toHeadless; no typed writer yet',
+  ToHeadlessResult: 'read by ToHeadless by outcome only, an unknown one shown as not converted (to-headless.test.mjs)',
 
   JournalEntry: 'read by readEntry into what Review shows, not as sent; test/unit/diagnostics.test.mjs replays it',
   JournalStage: 'part of JournalEntry, read by readEntry',
@@ -566,6 +568,7 @@ const NOT_REPLAYED = {
   FleetFlagsRead: 'each host\'s fleet flags read, shown in the Windows app only; the PWA view is a follow-up (#6873)',
   PausedList: 'the session.paused reply; the PWA has no relieve view yet',
   PausedSession: 'part of PausedList; the PWA has no relieve view yet',
+  LaunchAssignment: 'part of LaunchRequest, sent by fleet launchers only; the PWA checks it in checkLaunch (#9062)',
 };
 
 // ---- the replay ----

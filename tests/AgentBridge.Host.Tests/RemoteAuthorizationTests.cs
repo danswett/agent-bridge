@@ -534,6 +534,23 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
         await Task.Delay(200);
         Assert.False(otherChannel.Events.TryRead(out _));
     }
+    // #8288 row 16: a person's device reads a headless session's keeper transcript over the relay, through the same session.history.
+    [Fact]
+    public async Task A_remote_history_read_reaches_the_keeper_transcript()
+    {
+        var folder = Path.Combine(fixture.Root, "transcripts");
+        var kept = new AgentBridge.Inbox.Keeper.KeeperTranscript(folder);
+        kept.Begin(TurnKind.Scheduled, "every 5m");
+        kept.End(SessionId);
+        kept.Flush();
+        host.Hub.Handler = authorization.Handler(new SessionService(source, new MachineInfo(host.Id, "Host", "windows", "0.1.0"))
+        { Drivers = drivers, HeadlessHistory = (id, before, limit) => AgentBridge.Inbox.Keeper.KeeperTranscript.Read(folder, id, before, limit) });
+        var peer = await PeerAsync();
+        Pin(peer, TrustedPeerStore.Person);
+        var channel = await peer.Hub.OpenAsync(host.Id, Patience);
+        var history = Result(await channel.RequestAsync(HistoryProtocol.Op, new { id = SessionId }, Patience)).Deserialize<HistoryResult>(ProtocolJson.Options)!;
+        Assert.Equal((TurnKind.Scheduled, "every 5m"), (history.Turns!.Single().Kind!.Value, history.Turns!.Single().Prompt!.Text));
+    }
     [Theory]
     [InlineData(TrustedPeerStore.Host)]
     [InlineData(TrustedPeerStore.Person)]
@@ -682,6 +699,36 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
         Assert.All(rows, row => Assert.Equal(mode == "hit" ? ("pwa", "ios") : (null, null), (row.Gate!.ClientKind, row.Gate.ClientPlatform)));
         var stored = string.Concat(Directory.GetFiles(Path.Combine(profile, AgentAuditLog.FolderName)).Select(File.ReadAllText));
         Assert.DoesNotContain("forged", stored);
+    }
+
+    // question.input (sensitive) reaches only the person's own device over the relay; another host, a tool or agent (test kind)
+    // on it, and a service never get it. With agents.restrictions off another host may rename, but it is still not the person.
+    [Theory]
+    [InlineData(false, "pwa", null, true, false)]
+    [InlineData(false, "host", null, false, false)]
+    [InlineData(false, "test", null, false, false)]
+    [InlineData(true, "pwa", TrustedPeerStore.Person, true, false)]
+    [InlineData(true, "host", TrustedPeerStore.Service, false, false)]
+    [InlineData(true, "pwa", TrustedPeerStore.Service, false, false)]
+    [InlineData(false, "host", null, false, true)]
+    [InlineData(false, "pwa", null, true, true)]
+    public async Task Question_input_goes_over_the_relay_only_to_the_persons_device(bool pins, string kind, string? role, bool shown, bool restrictionsOff)
+    {
+        var asking = new FleetPublisherTests.Source();
+        asking.Sessions = [asking.Sessions[0] with { Status = SessionStatus.Waiting,
+            Question = FleetPublisherTests.Ask(QuestionKind.Approval) with { Input = "deploy --token secret-token-6c1" } }];
+        authorization.Dispose();
+        authorization = new RemoteAuthorization(pins, store, time, () => restrictionsOff);
+        authorization.Attach(host.Hub);
+        host.Hub.Handler = authorization.Handler(new SessionService(asking, new MachineInfo(host.Id, "Host", "windows", "0.1.0")));
+        var peer = await PeerAsync(kind);
+        if (role is not null) { Pin(peer, role); }
+        var channel = await peer.Hub.OpenAsync(host.Id, Patience);
+
+        var sent = Result(await channel.RequestAsync(Ops.SessionGet, new { id = asking.Sessions[0].Id }, Patience)).GetRawText();
+
+        Assert.Contains("private question text", sent);
+        Assert.Equal(shown, sent.Contains("secret-token-6c1", StringComparison.Ordinal));
     }
 
     // The roster's own record of the device (kind and platform), never the channel's declaration.
@@ -1098,11 +1145,13 @@ sealed class AnswerAuditStub(ISessionSource source) : ISessionAnswerer
     public static string Ask => Copilot.ToolStart("q1", "ask_user", new { message = "Continue?" }, 4);
     public bool Available => true;
     public int Deliveries { get; private set; }
+    public List<string?> Senders { get; } = [];
 
     public Task<AnswerResult> AnswerAsync(AnswerRequest request, CancellationToken cancellationToken = default,
         DeliveryWatch? watch = null, IEscapedConfirmation? confirmed = null, string? sender = null)
     {
         Deliveries++;
+        Senders.Add(sender);
         return Task.FromResult(new AnswerResult(AnswerOutcome.Delivered));
     }
 

@@ -361,6 +361,9 @@ public static class ProtocolVectors
             .Valid("zero", new(0, 0, null, "medium", "long"))
             .Valid("maximum-counters", new(int.MaxValue, long.MaxValue, null, null, null))
             .Valid("unavailable", new(1, null, "not-found", null, null));
+        f.Record<RosterStopIntentValue>(HostToHost)
+            .Valid("none", RosterStopIntent.None)
+            .Valid("attempted", new("attempted", Request, 7));
         f.Record<PendingMessage>(Host)
             .Valid("pending", new PendingMessage(Request, "agent:node/session", T0, 3, "normal", 7, "preview"));
         f.Record<SessionQueue>(Host).Valid("unavailable", SessionQueue.Unavailable);
@@ -851,6 +854,8 @@ public static class ProtocolVectors
             .Valid("discarded", new AttachmentDiscarded(true))
             .Valid("nothing-to-discard", new AttachmentDiscarded(false));
         f.Record<AttachmentRef>(Client).Valid("one", new AttachmentRef { Id = FileA });
+        // Host-only: what a signed agent message says a file is; never sent on the wire itself.
+        f.Record<AttachmentFacts>(Host).Valid("one", new AttachmentFacts("screenshot.png", 1024, Sha));
         f.Record<BlobRef>(Client).Valid("one", blob);
     }
 
@@ -941,6 +946,8 @@ public static class ProtocolVectors
         f.Record<FleetLaunchAgent>(HostToHost).Valid("installed-native-agent", new FleetLaunchAgent("copilot", ["gpt-6.1-sol"], [], []));
         f.Record<FleetLaunchWorkspace>(HostToHost).Valid("isolated-label-only", new FleetLaunchWorkspace("repo"));
         LaunchRequest New() => new() { Request = Request, Agent = "copilot", Workspace = "agent-bridge" };
+        var assigned = new LaunchAssignment { Project = "slipgates", Repository = "danswett/agent-bridge", WorkItems = [9062], Prs = [9659] };
+        f.Record<LaunchAssignment>(Client).Valid("ids-only", assigned).Valid("a-project-and-repository", new LaunchAssignment { Project = "slipgates", Repository = "danswett/agent-bridge" });
         var eleven = Enumerable.Range(0, 11).Select(i => new AttachmentRef { Id = $"00000000-0000-4000-8000-{i:000000000000}" }).ToList();
         f.Record<LaunchRequest>(Client, VectorChecks.Launch)
             .Valid("the-machines-defaults", new LaunchRequest { Request = Request })
@@ -950,6 +957,10 @@ public static class ProtocolVectors
             .Valid("a-transfer", New() with { Transfer = Bring })
             .Valid("a-prompt-at-its-16-KiB-limit", New() with { Prompt = Repeat('a', LaunchProtocol.MaxPrompt) })
             .Valid("a-model-with-brackets-and-colons", New() with { Model = "gpt-5.6[1m]:latest" })
+            .Valid("a-claimed-assignment", New() with { Claim = "#9062", DisplayRole = "builder", Assignment = assigned })
+            .Refused("an-assignment-without-a-claim", New() with { Assignment = assigned })
+            .Refused("an-assignment-with-a-title", New() with { Claim = "#9062", DisplayRole = "builder", Assignment = assigned with { Project = "Fix the roster" } })
+            .Refused("an-assignment-over-four-references", New() with { Claim = "#9062", DisplayRole = "builder", Assignment = assigned with { Prs = [1, 2, 3, 4] } })
             .Refused("a-prompt-led-by-a-byte-order-mark", New() with { Prompt = "\uFEFF/clear" })
             .Refused("a-prompt-led-by-a-hangul-filler", New() with { Prompt = "\u3164/clear" })
             .Refused("a-shell-command-led-by-a-variation-selector", New() with { Prompt = "\uFE0F!dir" })
@@ -1224,6 +1235,8 @@ public static class ProtocolVectors
             .Valid("the-newest-page", new HistoryRequest { Id = SessionId })
             .Valid("an-earlier-page", new HistoryRequest { Id = SessionId, Before = Cursor, Limit = 20 })
             .Valid("the-most-a-page-holds", new HistoryRequest { Id = SessionId, Limit = HistoryLimits.MaxTurns })
+            // Only the newest page answers it, and only from a host that offers sessions.history.replies (#9100).
+            .Valid("the-newest-page-with-its-replies", new HistoryRequest { Id = SessionId, Replies = true })
             .Refused("no-turns", new HistoryRequest { Id = SessionId, Limit = 0 })
             .Refused("more-than-a-page-holds", new HistoryRequest { Id = SessionId, Limit = HistoryLimits.MaxTurns + 1 })
             .Refused("a-blank-session", new HistoryRequest { Id = " " })
@@ -1280,6 +1293,12 @@ public static class ProtocolVectors
             .Valid("the-start-of-the-session", new HistoryResult { Turns = [Whole], Start = new HistoryStart { At = T0 } })
             .Valid("the-most-a-host-serves", new HistoryResult { Turns = [Whole], Start = new HistoryStart { Limited = true } })
             .Valid("no-messages-yet", new HistoryResult { Turns = [], Start = new HistoryStart { At = T0 } })
+            .Valid("the-newest-page-with-its-replies", new HistoryResult { Turns = [Scheduled], Start = new HistoryStart { At = T0 }, ReplyCount = 1, LastReply = "cmVwbHk", LastReplyTurn = TurnB })
+            // The host recorded replies, but the newest is on no turn it served (#9100).
+            .Valid("a-recorded-reply-the-page-does-not-show", new HistoryResult { Turns = [Scheduled], Before = Cursor, ReplyCount = 7, LastReply = "cmVwbHk" })
+            .Reads("a-reply-count-that-is-not-a-number", Broken(new HistoryResult { Turns = [], Before = Cursor, ReplyCount = 3 }, j => j["replyCount"] = "3"))
+            .Reads("a-last-reply-turn-that-is-not-text", Broken(new HistoryResult { Turns = [], Before = Cursor, ReplyCount = 3, LastReplyTurn = TurnB }, j => j["lastReplyTurn"] = 4))
+            .Reads("a-last-reply-that-is-not-text", Broken(new HistoryResult { Turns = [], Before = Cursor, ReplyCount = 3, LastReply = "cmVwbHk" }, j => j["lastReply"] = 5))
             .Valid("partial", new HistoryResult { Turns = [new HistoryTurn { Id = TurnA, At = T0, Unreadable = true }, Scheduled], Before = Cursor, Partial = true })
             .Valid("missing", HistoryResult.Gone)
             .Valid("stale", HistoryResult.StaleCursor)

@@ -35,7 +35,7 @@ public sealed partial class FleetStopTests : IDisposable
     string Folder => Path.Combine(f.Root, "default");
     StopTarget Target => new(id, new(700, started));
     FleetStopCommands Open() => new(Folder, key, () => "123", Device, credentials, sessions, source, stops,
-        pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)));
+        pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)), new(Folder) { LockTiming = FixtureLockTiming() });
 
     public FleetStopTests()
     {
@@ -54,7 +54,7 @@ public sealed partial class FleetStopTests : IDisposable
             new() { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = TimeSpan.FromMilliseconds(10) });
         sessions = new(source, new(Device, "fixture", "windows", "1"), stops: stops);
         var scope = new GrantScope([Device], ["repo"], ["copilot"], ["small"], ["default"], ["medium"], ["default"], ["ask"]);
-        store = new(Folder, key, new(Folder), scope);
+        store = new(Folder, key, new(Folder) { LockTiming = FixtureLockTiming() }, scope);
         grant = new(1, Guid.NewGuid(), "123", new("123", Device, "AQ", started, new('a', 64)), new(Device, "default"),
             [new("123", Device, caller.Session, caller.Id, new(100, started))], ["launch", "stop"], scope,
             new(3, 3, 2), started, 1, started.AddHours(8), StopTargets: []);
@@ -655,7 +655,7 @@ public sealed partial class FleetStopTests : IDisposable
         var changing = new SessionService(source, new(Device, "fixture", "windows", "1"), stops: stops)
         { ReadOnly = () => { Settings(sessions: id); return null; } };
         var handler = new FleetStopCommands(Folder, key, () => "123", Device, credentials, changing, source, stops,
-            pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)));
+            pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)), new(Folder) { LockTiming = FixtureLockTiming() });
         Assert.Equal("policy", (await End(handler)).Reason);
         Assert.Equal(0, injector.Calls);
     }
@@ -721,6 +721,30 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.IsType<TimeoutException>(error.InnerException);
     }
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stop_that_finishes_while_its_wait_is_pending_fails_with_its_outcome_not_a_timeout(bool faults)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stop = new TaskCompletionSource<FleetStopReceipt>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var changed = false;
+
+        var waiting = ChangeAndRelease(entered.Task, release, () => changed = true, TimeSpan.FromSeconds(30), stop.Task);
+        await Task.Yield();
+        Assert.False(waiting.IsCompleted);
+        Assert.False(release.Task.IsCompleted);
+        var cause = new InvalidOperationException("stop failed");
+        if (faults) { stop.SetException(cause); }
+        else { stop.SetResult(new FleetStopReceipt(Guid.NewGuid(), Guid.NewGuid(), 1, "refused", "fixture", null, null, null)); }
+
+        if (faults) { Assert.Same(cause, await Assert.ThrowsAsync<InvalidOperationException>(() => waiting)); }
+        else { Assert.Contains("refused/fixture", (await Assert.ThrowsAsync<Xunit.Sdk.XunitException>(() => waiting)).Message); }
+        Assert.True(release.Task.IsCompletedSuccessfully);
+        Assert.False(changed);
+        Assert.False(entered.Task.IsCompleted);
+    }
+    [Theory]
     [InlineData("working")]
     [InlineData("question")]
     public async Task Changes_during_the_last_grant_transaction_refuse_agent_stop_without_keys(string change)
@@ -751,13 +775,18 @@ public sealed partial class FleetStopTests : IDisposable
         async Task Wait() { entered.SetResult(); await release.Task; }
         if (injectorSlot) { injector.BeforeSlot = Wait; }
         else { source.BeforeEnding = Wait; }
-        var run = End();
+        // A clock that never advances, so the 10 ms typing budget cannot expire on a loaded runner before the hook (#8921).
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        var frozen = new StopService(deliveryGate, source, f.Processes, probe, injector, control,
+            new() { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = TimeSpan.FromMilliseconds(10), Time = clock });
+        var run = End(new(Folder, key, () => "123", Device, credentials, new(source, new(Device, "fixture", "windows", "1"), stops: frozen), source, frozen,
+            pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started))));
         await ChangeAndRelease(entered.Task, release, () =>
         {
             switch (change)
             {
                 case "revoke": Assert.True(store.Revoke(grant.Id, 1).Usable); break;
-                case "prompt": stops.LaunchHeld = _ => "startup question"; break;
+                case "prompt": frozen.LaunchHeld = _ => "startup question"; break;
                 case "question": Fixture.Append(Path.Combine(f.CopilotHome, "session-state", id, "events.jsonl"), Copilot.ToolStart("q9", "ask_user", new { message = "Which?" }, 5)); break;
                 case "working": source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working }; break;
                 case "held": source.Held = new("unknown", [AgentKind.Copilot]); break;
@@ -765,18 +794,25 @@ public sealed partial class FleetStopTests : IDisposable
                 case "policy": File.WriteAllText(Path.Combine(Folder, HostSettings.FileName), """{"agents":{"enabled":false}}"""); break;
                 case "workspace": Settings("other"); break;
             }
-        }, TimeSpan.FromSeconds(5));
+        }, TimeSpan.FromSeconds(30), run);
         var result = await run;
         Assert.Equal("refused", result.Outcome);
         if (change == "revoke") { Assert.Equal("grant-revoked", result.Reason); }
         Assert.Equal(0, injector.Calls);
         Assert.Equal(0, control.Terminations);
     }
-    static async Task ChangeAndRelease(Task entered, TaskCompletionSource release, Action change, TimeSpan timeout)
+    // Waits for the stop to enter its hook or to finish without it, whichever comes first: a slow runner
+    // gets the whole budget (#7500), and a stop that never reaches the hook fails with its receipt.
+    static async Task ChangeAndRelease(Task entered, TaskCompletionSource release, Action change, TimeSpan timeout, Task<FleetStopReceipt>? run = null)
     {
         try
         {
-            await TestTimeoutDiagnostics.WaitAsync(entered, timeout);
+            await TestTimeoutDiagnostics.WaitAsync(run is null ? entered : Task.WhenAny(entered, run), timeout);
+            if (!entered.IsCompleted && run is not null)
+            {
+                var done = await run;
+                throw new Xunit.Sdk.XunitException($"The stop finished before its wait was entered: {done.Outcome}/{done.Reason}");
+            }
             change();
         }
         finally { release.SetResult(); }
@@ -888,7 +924,7 @@ public sealed partial class FleetStopTests : IDisposable
         var channel = new Chan();
         credentials.Accept(channel, who ?? caller);
         var handle = LocalApi.Handler(sessions, null!, new FixedCallerGuard(new Caller(CallerKind.Agent, "fixture")),
-            credentials: credentials, fleetStop: Open(), audit: new(Folder), fleet: missingRoster ? null : new FleetList(credentials, roster ?? new EndRoster(id))
+            credentials: credentials, fleetStop: Open(), audit: new(Folder) { LockTiming = FixtureLockTiming() }, fleet: missingRoster ? null : new FleetList(credentials, roster ?? new EndRoster(id))
             { PlatformSupported = platformSupported, LookupRetryDelay = (_, _) => Task.CompletedTask });
         return async (op, data) => op is Ops.Hello or AgentProtocol.Hello ? JsonSerializer.SerializeToElement(new { })
             : JsonSerializer.SerializeToElement(await handle(channel, op, JsonSerializer.SerializeToElement(data, ProtocolJson.Options)), ProtocolJson.Options);
@@ -1161,12 +1197,18 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal(("ended", null, calls), (again.Outcome, again.Reason, injector.Calls));
         Assert.Contains(GateAuditProjection.Load(Folder).Rows, r => r.Action == "fleet.end.replay" && r.Request == request.ToString());
     }
+    // #9535/#9649: the fixtures' audit-lock clock runs at 1/lockSlowdown of real time, so rows contending on a loaded runner wait
+    // about 30 s rather than the production 2 s, and a lock that is never released still fails in bounded time.
+    long lockSlowdown = 15;
+    AuditLockTiming FixtureLockTiming() => new(() => Environment.TickCount64 / lockSlowdown, () => Thread.Sleep(20));
+    FileStream HoldAuditLock() => new(Path.Combine(Folder, AgentAuditLog.FolderName) + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
     // #2741: an agent ends a session an agent started, by the host's own launch record (no grant), never by guess.
     FleetStopCommands Provenance(Func<string, SessionProcess?, bool> fleetWorker, bool pending = false, ISessionLauncher? launcher = null, bool auditFailure = false,
         StopService? stopper = null, Func<string, bool>? oneShot = null, Func<AgentCredential, FleetStopInput, Task<FleetStopReceipt>>? remote = null, List<string>? logs = null) => new(Folder, key, () => "123", Device, credentials,
         new(source, new(Device, "fixture", "windows", "1"), stops: stopper ?? stops, launcher: launcher ?? new Worker(fleetWorker)), source, stopper ?? stops,
         inspect: pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started)),
-        stopAudit: auditFailure ? new(Folder, maxBytes: 0) : null, log: logs is null ? null : logs.Add)
+        // #9506: concurrent batch rows contend for the audit lock; the slowed fixture clock keeps a slow runner from refusing audit-unavailable.
+        stopAudit: auditFailure ? new(Folder, maxBytes: 0) : new(Folder) { LockTiming = FixtureLockTiming() }, log: logs is null ? null : logs.Add)
         { IsRemote = remote is null ? null : target => target is not null && target != Device, RemoteEnd = remote };
     Task<FleetStopReceipt> EndByRecord(FleetStopCommands handler, string? session = null, string? target = null, bool force = false) => handler.HandleAsync(caller,
         JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, session ?? id, target, Force: force ? true : null), ProtocolJson.Options));
@@ -1233,6 +1275,17 @@ public sealed partial class FleetStopTests : IDisposable
     {
         Own();
         var receipt = await Open().HandleAsync(caller, JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), grant.Id, id, Force: true), ProtocolJson.Options));
+        Assert.Equal(("refused", "bad-argument", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+    }
+    // The stop journal reads a refusal whose target is its own request as unbound, so a request may not be its session's id (#7409).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_request_id_equal_to_its_session_is_refused(bool shortForm)
+    {
+        Own();
+        var session = shortForm ? id.Replace("-", "")[..16] : id;
+        var receipt = await Open().HandleAsync(caller, JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.Parse(id), grant.Id, session), ProtocolJson.Options));
         Assert.Equal(("refused", "bad-argument", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
     }
     // #7512: --target names this host by its device id or its node id (agent_bridge_ + the id's first 16 hex); any other host is scope.
@@ -1345,6 +1398,22 @@ public sealed partial class FleetStopTests : IDisposable
             JsonSerializer.SerializeToElement(new FleetStopInput(1, Guid.NewGuid(), Guid.Empty, id), ProtocolJson.Options));
         Assert.Equal((outcome, reason, reason is null ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
         Assert.Equal(why is null ? Array.Empty<string>() : [$"fleet end {id[..8]}: refused policy ({why})"], logs);
+    }
+    // #9129: a discovery hold (an unrecognised claude process, as on one VM) refuses only a target the host cannot place, as "scope" on the
+    // wire with the check in the host log; a session whose process the host knows is ended through it, as a person's end is.
+    [Theory]
+    [InlineData(true, "discovery-held")]
+    [InlineData(false, "no-process")]
+    public async Task A_discovery_hold_refuses_only_an_unknown_target(bool held, string why)
+    {
+        if (held) { source.Held = new("an unrecognised claude process (pid 1)", [AgentKind.Claude, AgentKind.Copilot]); }
+        var unknown = Guid.NewGuid().ToString();
+        var logs = new List<string>();
+        var receipt = await EndByRecord(Provenance((_, _) => false, logs: logs), unknown);
+        Assert.Equal(("refused", "scope", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
+        Assert.Equal([$"fleet end {unknown[..8]}: refused scope ({why})"], logs);
+        var known = await EndByRecord(Provenance((_, _) => false));
+        Assert.Equal(("ended", null, 1), (known.Outcome, known.Reason, injector.Calls));
     }
     [Fact]
     public async Task A_session_a_person_started_or_with_an_unreadable_launch_record_is_ended_too()
@@ -1677,6 +1746,28 @@ public sealed partial class FleetStopTests : IDisposable
         var receipt = await EndByRecord(Provenance((_, process) => expect != "person" && process is { Id: 700 }));
         // One with no launch record (owner, Dec 15) is ended as a forced end: terminated, nothing typed, no recovery hold.
         Assert.Equal(expect == "person" ? ("ended", null, 0, 0) : ("ended", null, 1, injector.Calls), (receipt.Outcome, receipt.Reason, control.Trees, injector.Calls));
+    }
+    // #9141 review: a discovery hold does not stop the record recovery of a known hung or errored worker either.
+    [Theory]
+    [InlineData(AttentionKind.NotResponding)]
+    [InlineData(AttentionKind.Error)]
+    public async Task A_discovery_hold_does_not_stop_a_record_recovery_of_a_known_hung_or_errored_worker(AttentionKind kind)
+    {
+        Own(); Hung(kind);
+        control.ExitOnTyping = false;
+        source.Held = new("an unrecognised claude process (pid 1)", [AgentKind.Claude, AgentKind.Copilot]);
+        var receipt = await EndByRecord(Provenance((_, process) => process is { Id: 700 }));
+        Assert.Equal(("ended", null, 1), (receipt.Outcome, receipt.Reason, control.Trees));
+    }
+    // #9141 review: only the record's provenance (byRecord) passes a discovery hold; agentEnd alone, a direct end, stays held.
+    [Fact]
+    public async Task A_discovery_hold_still_holds_a_direct_agent_end_that_is_not_by_the_record()
+    {
+        Own();
+        source.Held = new("an unrecognised claude process (pid 1)", [AgentKind.Claude, AgentKind.Copilot]);
+        var result = await stops.StopAuditedAsync(new() { Id = id, Request = Guid.NewGuid().ToString() }, null, personConfirmation: false, agentEnd: true);
+        Assert.Equal((StopOutcome.Confirm, "person-required"), (result.Outcome, result.Reason));
+        Assert.Equal((0, 0, 0), (control.Trees, control.Terminations, injector.Calls));
     }
     [Theory]
     [InlineData("recovered")]
