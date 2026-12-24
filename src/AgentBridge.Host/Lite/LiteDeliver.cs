@@ -118,11 +118,22 @@ public sealed class LiteDeliver(
     {
         var body = envelope.Body;
         if ((Lane ?? Composition?.Built) is not { } lane || !Guid.TryParseExact(body.Request, "D", out var request)) { return null; }
-        var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId : $"{body.Principal.Machine}/{body.Principal.SenderId}");
         var target = body.Target.Session ?? "";
-        var bound = lane.BoundTarget(request, sender);
-        var status = lane.Query(request, bound is not null && (bound == target || NamesNode(bound, target)) ? bound : target, sender);
-        return status.State is DeliveryOfferState.Refused or DeliveryOfferState.Dropped ? null : FromLane(status);
+        // #7468: a relay-routed send (X2b) is held under its relay principal agent:<host>/<session>, not the direct one, so an agent's
+        // probe asks under both; the envelope verified for this probe names the same host and session either way.
+        string[] senders = body.Principal.Kind == "script" ? [body.Principal.SenderId]
+            : [$"{body.Principal.Machine}/{body.Principal.SenderId}", $"agent:{body.Principal.Machine}/{body.Principal.Session}"];
+        foreach (var id in senders)
+        {
+            var sender = new DeliverySender(id);
+            var bound = lane.BoundTarget(request, sender);
+            var at = bound is not null && (bound == target || NamesNode(bound, target)) ? bound : target;
+            var status = lane.Query(request, at, sender);
+            // A relay-held body carries the digest its relay envelope verified with, so the sender can match it after a lost relay ack.
+            if (status.State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped))
+            { return FromLane(status) with { DataSha256 = Composition?.RelayDigests.Find(request, id, at) }; }
+        }
+        return null;
     }
 
     // A lane binding is history: it still answers for the node id it was addressed by.

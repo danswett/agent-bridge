@@ -33,9 +33,14 @@ internal static class RelayMessageEvidence
         Verify(plain, d, account, self, peers, out _);
 
     // `key` is the pinned signing key the envelope verified against, so drain can require that same key still be pinned.
-    public static (string? Text, string? Refusal) Verify(ReadOnlySpan<byte> plain, RelayMessageDelivery d, string account, string self, ILitePeers? peers, out byte[]? key)
+    public static (string? Text, string? Refusal) Verify(ReadOnlySpan<byte> plain, RelayMessageDelivery d, string account, string self, ILitePeers? peers, out byte[]? key) =>
+        Verify(plain, d, account, self, peers, out key, out _);
+
+    // `digest` is the envelope's dataSha256, set only once the text verified against it (#7468).
+    public static (string? Text, string? Refusal) Verify(ReadOnlySpan<byte> plain, RelayMessageDelivery d, string account, string self, ILitePeers? peers, out byte[]? key, out string? digest)
     {
         key = null;
+        digest = null;
         if (plain.Length < 4 || plain[0] != Version) { return (null, Malformed); }
         var length = BinaryPrimitives.ReadUInt16BigEndian(plain[1..]);
         if (length < 1 || plain.Length - 3 - length < 1) { return (null, Malformed); }
@@ -56,6 +61,7 @@ internal static class RelayMessageEvidence
         if (b.Request != d.Request.ToString("D") || p.Kind != "agent" || p.Machine != d.SenderHost || d.Principal != $"agent:{d.SenderHost}/{p.Session}"
             || b.Target.Machine != self || b.Target.Session != d.Session) { return (null, Binding); }
         key = peer.SignPoint;
+        digest = b.DataSha256;
         return (text, null);
     }
 
