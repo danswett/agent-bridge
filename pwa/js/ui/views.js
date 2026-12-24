@@ -1553,6 +1553,7 @@ function machineTile({ name, header = null, raw, health, now, bars = null, sessi
   return h('section', { class: 'machine-tile', 'aria-label': name }, header, h('div', { class: 'tile-body' },
     machineHealth(health),
     h('p', { class: 'tile-measured' }, measurementAge(health, now)),
+    roster && !roster.verified ? h('p', { class: 'tile-unverified', title: 'Sessions and health from an unsigned roster record' }, 'Unverified') : null,
     // The bars' place is kept with or without them: one arriving or going never moves the buttons.
     h('div', { class: 'tile-load' }, bars ? [machineLoadBar(bars.cpu, 'CPU', bars), machineLoadBar(bars.memory, 'Memory', bars)] : null),
     h('div', { class: 'tile-running' }, toggle, contents),
