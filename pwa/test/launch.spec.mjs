@@ -323,6 +323,29 @@ test.describe('on a phone', () => {
     await launchButton(page).tap();
     await expect(status(page)).toHaveText('Session started in a new worktree.');
     expect((await log(page)).at(-1).fleetName).toBeUndefined();
+
+    // That launch used the clear: the blank box is suggested afresh, as after a named launch (#7970).
+    await expect(name).toHaveValue('Copilot agent-bridge 2');
+    await openPanel(page);
+    await field(page, 'agent').selectOption('codex');
+    await expect(name).toHaveValue('Codex agent-bridge');
+  });
+
+  test('a clear made on one machine is suggested afresh once an unnamed launch on another starts', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    const name = field(page, 'fleetName');
+    await name.fill('');
+    await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
+    await launchButton(page).tap();
+    await expect.poll(async () => (await log(page)).length).toBe(1);
+    expect((await log(page))[0].fleetName).toBeUndefined();
+    await page.evaluate(() => window.agentBridgeDemo.launchPanel.setTarget(null));
+    await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
+    await page.waitForTimeout(300);
+    await page.evaluate(() => window.agentBridgeDemo.retarget());
+    await field(page, 'agent').selectOption('codex');
+    await expect(name).toHaveValue('Codex agent-bridge');
   });
 
   test('a session that takes the typed fleet name marks the box at once, before Launch is pressed', async ({ page }) => {

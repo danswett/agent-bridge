@@ -216,6 +216,8 @@ export class LaunchPanel {
   // launched sessions with, not suggested again though their sessions may not be listed yet.
   #nameEdited = false;
   #launchedNames = new Set();
+  // Launches started unnamed on a machine not shown, each handled once (the service reports an entry many times).
+  #heldUnnamed = new Set();
 
   // titles: every machine's listed live sessions' titles (a session launched with a fleet name is listed under it).
   constructor(root, { service, jump = () => false, pick = () => {}, launched = () => {}, waiting = () => {}, sessions = () => [], session = () => null, titles = () => [], storage = storageOrNull() }) {
@@ -1271,8 +1273,9 @@ export class LaunchPanel {
 
   // So does the fleet name a started launch took: its session holds it, so a second launch under it would be refused.
   // A launch that started holds its name now: the box is suggested afresh, past it.
+  // One started with none (the box blank) used that clear: a box still blank is suggested afresh too (#7970).
   #clearName(sent) {
-    if (sent == null) { return; }
+    if (sent == null) { this.#unnamedStarted(); return; }
     this.#launchedNames.add(sent);
     if (this.els.fleetName.value !== sent) { return; }
     this.els.fleetName.value = '';
@@ -1283,10 +1286,22 @@ export class LaunchPanel {
   // A launch started on a machine not shown (picked away while it ran) holds its name too: the
   // box, unless edited, is suggested past it; an edit is kept, its problem drawn again.
   #heldName(entry) {
-    const sent = entry?.state === 'done' && entry.outcome === 'started' ? entry.answer?.fleetName : null;
+    const started = entry?.state === 'done' && entry.outcome === 'started';
+    const sent = started ? entry.answer?.fleetName : null;
+    if (started && sent == null && entry.hostId !== this.#target?.hostId && !this.#heldUnnamed.has(entry.request)) {
+      this.#heldUnnamed.add(entry.request);
+      this.#unnamedStarted();
+      return;
+    }
     if (sent == null || entry.hostId === this.#target?.hostId || this.#launchedNames.has(sent)) { return; }
     this.#launchedNames.add(sent);
     if (this.els.fleetName.value === sent) { this.#nameEdited = false; }
+    this.#suggestName();
+  }
+
+  #unnamedStarted() {
+    if (this.els.fleetName.value.trim()) { return; }
+    this.#nameEdited = false;
     this.#suggestName();
   }
 
