@@ -17,6 +17,7 @@ export const sessionMembers = Object.freeze([
   "replacesChain",
   "lastActivityAt",
   "lastProgressAt",
+  "doorbell",
   "model",
   "contextUse",
   "activationId",
