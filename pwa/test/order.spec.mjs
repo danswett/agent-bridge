@@ -506,6 +506,23 @@ test('a mouse drag holds off remote changes until the drop, like a grab (#9544 r
   await expect.poll(() => order(page)).toEqual(['demo-fresh', COPILOT, DELEGATING, CLAUDE, CODEX]);
 });
 
+test('a mouse drag is put back when the window loses focus, and live changes draw again (#9545 review)', async ({ page }) => {
+  await openDemo(page);
+  await card(page, DELEGATING).hover();
+  const from = await card(page, DELEGATING).locator('.drag-handle').boundingBox();
+  const target = await card(page, CLAUDE).boundingBox();
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(target.x + target.width / 2, target.y + 10, { steps: 6 });
+  await expect(card(page, CLAUDE)).toHaveClass(/\bdrop-before\b/);
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await expect(page.locator('.drop-before, .drop-after, .dragging')).toHaveCount(0);
+  await upsert(page, 'demo-fresh', { agent: 'copilot', title: 'Fresh session', status: 'idle', startedAt: later(), updatedAt: later() });
+  await expect.poll(() => order(page)).toEqual(['demo-fresh', ...FIRST]);
+  await page.mouse.up();
+  expect(await order(page)).toEqual(['demo-fresh', ...FIRST]);
+});
+
 test('Move button: the grabbed session ending cancels the grab and focus goes to the next row', async ({ page }) => {
   await openDemo(page);
   await mover(page, CLAUDE).focus();

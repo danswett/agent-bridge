@@ -929,6 +929,7 @@ export class SessionListView {
       document.removeEventListener('pointerup', up);
       document.removeEventListener('pointercancel', cancel);
       document.removeEventListener('keydown', esc, true);
+      win?.removeEventListener('blur', blurred);
       el.classList.remove('dragging');
       const target = drop;
       mark(null);
@@ -944,10 +945,14 @@ export class SessionListView {
     const up = (ev) => { if (ev.pointerId === e.pointerId) { finish(true); } };
     const cancel = (ev) => { if (ev.pointerId === e.pointerId) { finish(false); } };
     const esc = (ev) => { if (ev.key === 'Escape') { ev.preventDefault(); finish(false); } };
+    // Another window taking focus mid-drag sends no pointerup or pointercancel: the drag is put back (#9545 review).
+    const win = this.container.ownerDocument.defaultView;
+    const blurred = () => finish(false);
     document.addEventListener('pointermove', move);
     document.addEventListener('pointerup', up);
     document.addEventListener('pointercancel', cancel);
     document.addEventListener('keydown', esc, true);
+    win?.addEventListener('blur', blurred);
   }
 
   // Grab, move, drop (ui.md §6.1): Space or Enter on the Move button grabs its row, Up and Down
