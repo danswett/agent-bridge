@@ -244,6 +244,13 @@ finds the same PID, process start and transcript times. That unchanged reconfirm
 the bounded probe: nothing is typed or sent. The state starts at the stalled transcript
 time, so a host restart reconfirms once and names the same episode. The mark only feeds
 the G2 notice; it never ends or kills a session.
+**Backlog notice (G3):** with stalePolicy and supervisorActions both on, each pass reads
+every observed session's lane backlog. When BacklogPolicy finds it Overloaded (15
+queued, or the oldest older than 30 minutes, on evidence under 90 seconds old), the
+same boundary files one host notice to that session. The notice id hashes the
+profile, session and oldest undelivered message id, so it repeats neither on later
+passes nor after a restart; once that message is delivered, a new overload is a new
+notice. Unavailable or stale backlog evidence, or backing-up below overload, sends nothing.
 
 Recovery/probing has bounded attempts, concurrency and backoff per episode.
 The initial proposal is one probe, at most ten seconds, after 60 seconds of
