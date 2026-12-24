@@ -35,7 +35,7 @@ public sealed class LocalServer : IAsyncDisposable
     public event Action<LocalChannel>? Accepted;
     public event Action<string>? Refused;
     // Tests decide who is refused; the real policy is PeerPolicy's.
-    internal Func<PipePeer, string?>? Check { get; set; }
+    internal Func<PipePeer, PeerRefusal?>? Check { get; set; }
 
     LocalServer(LocalEndpoint endpoint, Func<IProtocolChannel, string, JsonElement, Task<object?>> handler, Action<string>? log, JsonSerializerOptions? json)
     {
@@ -76,10 +76,9 @@ public sealed class LocalServer : IAsyncDisposable
         var identity = WindowsIdentity.GetCurrent();
         var user = identity.User!;
         var security = new PipeSecurity();
-        // Owned by the token's default owner, which is what a CurrentUserOnly client compares
-        // with its own: the user, or Administrators in an elevated administrator's token. So an
-        // app and a host at the same elevation agree, and a mismatch fails at the client before
-        // the host's own elevation check. Only this user, never over the network.
+        // Owned by the token's default owner. The client checks the serving process's user, not
+        // this owner, so the same user elevated gets in (#9085). Only this user, never over the
+        // network.
         security.SetOwner(identity.Owner ?? user);
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
         security.AddAccessRule(new PipeAccessRule(user, PipeAccessRights.FullControl, AccessControlType.Allow));
@@ -121,7 +120,7 @@ public sealed class LocalServer : IAsyncDisposable
                 return;
             }
             var peer = WindowsPeers.Of(pipe);
-            var refusal = Check?.Invoke(peer) ?? PeerPolicy.Refusal(peer, WindowsPeers.CurrentUser(), WindowsPeers.CurrentElevated());
+            var refusal = Check?.Invoke(peer) ?? PeerPolicy.Refuse(peer, WindowsPeers.CurrentUser(), WindowsPeers.CurrentElevated());
             if (refusal is not null)
             {
                 _ = RefuseAsync(pipe, refusal, $"process {peer.ProcessId} ({peer.ProcessName ?? "?"})");
@@ -179,9 +178,10 @@ public sealed class LocalServer : IAsyncDisposable
 
     // Tells the process why, so the app can say it: the reason as an event first, then as the
     // error of whatever it asks (its hello), then the pipe closes.
-    async Task RefuseAsync(Stream stream, string reason, string who)
+    async Task RefuseAsync(Stream stream, PeerRefusal refusal, string who)
     {
-        log($"local pipe: refused {who}: {reason}");
+        var (code, reason) = (refusal.Code, refusal.Reason);
+        log($"local pipe: refused {who} ({code}): {reason}");
         Refused?.Invoke(reason);
         var answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var channel = new LocalChannel(stream, "refused", "", "local", (_, _, _) =>
@@ -191,7 +191,7 @@ public sealed class LocalServer : IAsyncDisposable
         }, json);
         try
         {
-            await channel.SendEventAsync(RefusedEvent, new { reason }).WaitAsync(TimeSpan.FromSeconds(2));
+            await channel.SendEventAsync(RefusedEvent, new { reason, code }).WaitAsync(TimeSpan.FromSeconds(2));
             channel.Start();
             await answered.Task.WaitAsync(TimeSpan.FromSeconds(5));
             // The error goes out after the handler throws; give it a moment to be written.
