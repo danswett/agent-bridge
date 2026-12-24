@@ -50,11 +50,17 @@ public sealed class WatchOwners(Func<string, SessionProcess?> processOf, Func<st
     }
 
     // The host's own end of a session (StopService), any path: person, Home Assistant, fleet stop or end-when-idle.
-    // Its exact record is closed here, so a session stopped between samples, or with the watch or push off, is never left open.
+    // Its exact record is closed here, so a session stopped between samples, or with the watch or push off, is never left open. The record
+    // has no pid, so a stop naming another pid at the bound process's start never closes it (#9711 review).
     public void Stopped(string id, int pid, DateTimeOffset started)
     {
-        lock (gate) { stopped[id] = (pid, started); }
-        noteEnded(id, started, now());
+        bool other;
+        lock (gate)
+        {
+            stopped[id] = (pid, started);
+            other = bound.GetValueOrDefault(id) is { } b && b.Started == started && b.Pid != pid;
+        }
+        if (!other) { noteEnded(id, started, now()); }
     }
 
     // The hook intake is about to delete this ended registration (HookIntakeOptions.EndedPruned): its clean exit is kept for the bound

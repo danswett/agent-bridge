@@ -73,6 +73,25 @@ public sealed class OwnerRecordStoreTests : IDisposable
         Assert.Null(Open().OwnerOf(Session, T));
     }
 
+    [Fact]
+    public void A_stop_naming_another_pid_at_the_same_start_leaves_the_watched_owner_open_and_its_vanish_is_R3()
+    {
+        Open().Record(Session, Agent, T);
+        var sent = new List<string>();
+        var processes = new Dictionary<string, SessionProcess> { [Session] = new(40, T) };
+        var live = new List<Session> { new() { Id = Session, Agent = AgentKind.Copilot, Status = SessionStatus.Working, StatusSince = T, UpdatedAt = T, Activity = new() } };
+        var owners = new WatchOwners(id => processes.GetValueOrDefault(id), Open().OwnerOf, new NoEnds(), Open().Ended, () => T.AddHours(1));
+        var loop = SessionWatchLoop.Create(() => live, () => false, new() { Rules = new HashSet<WatchRule> { WatchRule.Missing } },
+            (_, body, _) => sent.Add(body), () => T.AddHours(1), _ => { }, owners);
+        loop.Pass();
+        owners.Stopped(Session, 41, T);
+        Assert.Equal(Agent, Open().OwnerOf(Session, T));
+        live.Clear();
+        processes.Clear();
+        loop.Pass();
+        Assert.Equal(["1 missing: 22222222"], sent);
+    }
+
     sealed class NoEnds : ISessionEnds { public bool? Ended(AgentKind agent, string id) => null; }
 
     [Theory]
