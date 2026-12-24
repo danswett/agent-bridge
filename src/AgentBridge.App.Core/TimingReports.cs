@@ -29,7 +29,9 @@ public sealed class TimingReports(Func<IReadOnlyList<TurnTiming>> drain, Func<bo
     {
         arm(null);
         if (link is not { } l || !pending()) { return; }
-        _ = l.ReportTimingsAsync(drain);
+        var sending = l.ReportTimingsAsync(drain);
         if (pending()) { arm(l.TimingsDueIn); }
+        // A turn held while that request was still going is tried again as it ends, not left to the wake (#8832 review).
+        if (!sending.IsCompleted) { _ = sending.ContinueWith(_ => ui(Report), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default); }
     }
 }

@@ -128,4 +128,46 @@ public sealed class TurnsSettledTests : IAsyncLifetime
         reports.Report();
         Assert.Null(armed[^1]);
     }
+
+    sealed class SlowTimingsLink : ITimingsLink
+    {
+        public List<TaskCompletionSource> Requests { get; } = [];
+        // Set as the second request starts, from wherever Report ran it: awaited instead of polling Requests.
+        public TaskCompletionSource Retried { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TimeSpan? TimingsDueIn { get; set; }
+        public event Action? Changed { add { } remove { } }
+        public Task ReportTimingsAsync(Func<IReadOnlyList<TurnTiming>> drain)
+        {
+            // Like AppTimings.PostAsync: one request at a time, so a turn settling meanwhile is held.
+            if (Requests.Count > 0 && !Requests[^1].Task.IsCompleted) { return Task.CompletedTask; }
+            drain();
+            var request = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Requests.Add(request);
+            if (Requests.Count == 2) { Retried.TrySetResult(); }
+            return request.Task;
+        }
+    }
+
+    // #8832 review: a turn held while an earlier request was still going goes as that request ends, not at the wake armed for
+    // a minute later.
+    [Fact]
+    public async Task A_turn_held_behind_a_request_still_going_is_tried_again_as_it_ends()
+    {
+        var gate = new object();
+        List<TurnTiming> waiting = [new(900, 1)];
+        var link = new SlowTimingsLink { TimingsDueIn = TimeSpan.FromSeconds(59) };
+        var reports = new TimingReports(() => { lock (gate) { var d = waiting.ToArray(); waiting.Clear(); return d; } }, () => { lock (gate) { return waiting.Count > 0; } }, _ => { });
+        reports.LinkMade(link);
+        Assert.Single(link.Requests);
+
+        lock (gate) { waiting.Add(new(1100, 1)); }
+        reports.Report();
+        Assert.Single(link.Requests);
+
+        link.Requests[0].SetResult();
+        // The held turn is tried again as the first request ends; the timeout only guards against a hang.
+        await link.Retried.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(2, link.Requests.Count);
+        lock (gate) { Assert.Empty(waiting); }
+    }
 }
