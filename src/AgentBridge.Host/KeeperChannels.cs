@@ -55,9 +55,12 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     public object Report(IProtocolChannel channel, JsonElement data, DateTimeOffset now)
     {
         // A null turn and since may be written or left out (the writer may omit nulls); nothing else is taken. Other fields, which a newer keeper
-        // may add, are ignored, not refused (#8600), so this host still takes a newer keeper's turn.
-        JsonElement t = default, s = default, e = default, f = default;
-        Guid epoch = default;
+        // may add, are ignored, not refused (#8600), so this host still takes a newer keeper's turn. oldest {op, since} is the oldest op waiting
+        // behind the turn (#8600), absent when none: the writer leaves it out, so a null oldest or an empty-GUID op is refused (#9334), and it names
+        // one only behind an open turn holding mail, so an oldest between turns or with nothing held is refused too.
+        JsonElement t = default, s = default, e = default, f = default, o = default;
+        Guid epoch = default, oldest = default;
+        DateTimeOffset queued = default;
         if (data.ValueKind != JsonValueKind.Object
             || !data.TryGetProperty("request", out var r) || r.ValueKind != JsonValueKind.String || !Guid.TryParseExact(r.GetString(), "D", out var request)
             || data.TryGetProperty("turn", out t) && t.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)
@@ -69,10 +72,16 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
             || s.ValueKind == JsonValueKind.String && !DateTimeOffset.TryParseExact(s.GetString(), "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
             || data.TryGetProperty("epoch", out e) && e.ValueKind is not JsonValueKind.Null
                 && (e.ValueKind != JsonValueKind.String || !Guid.TryParseExact(e.GetString(), "D", out epoch) || epoch == Guid.Empty)
+            || data.TryGetProperty("oldest", out o)
+                && (o.ValueKind != JsonValueKind.Object || t.ValueKind != JsonValueKind.String || held == 0
+                    || !o.TryGetProperty("op", out var op) || op.ValueKind != JsonValueKind.String || !Guid.TryParseExact(op.GetString(), "D", out oldest)
+                    || oldest == Guid.Empty
+                    || !o.TryGetProperty("since", out var q) || q.ValueKind != JsonValueKind.String
+                    || !DateTimeOffset.TryParseExact(q.GetString(), "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out queued))
             || data.TryGetProperty("fault", out f) && f.ValueKind is not JsonValueKind.Null
                 && (f.ValueKind != JsonValueKind.String || f.GetString() is not { Length: > 0 and <= 64 } token || !token.All(ch => ch is (>= 'a' and <= 'z') or '-') || t.ValueKind != JsonValueKind.String))
         {
-            return Refused("bad-argument", "keeper.turn needs a request, a turn and its start (both null or absent between turns), held and urgent counts, and an optional runtime epoch and turn fault (a lower-case token)");
+            return Refused("bad-argument", "keeper.turn needs a request, a turn and its start (both null or absent between turns), held and urgent counts, and an optional runtime epoch, oldest op and turn fault (a lower-case token)");
         }
         if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
         { return Refused("not-registered", "no keeper is registered for that request on this connection"); }
@@ -83,12 +92,14 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
             return new { result = "reported" };
         }
         var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent, epoch == Guid.Empty ? null : epoch,
-            f.ValueKind == JsonValueKind.String ? f.GetString() : null);
+            Oldest: o.ValueKind == JsonValueKind.Object ? (oldest, queued) : null,
+            Fault: f.ValueKind == JsonValueKind.String ? f.GetString() : null);
         turns[request] = (turn, now);
         if (was.Turn?.Turn != id)
         {
             if (was.Turn is { } previous) { Log($"[keeper-turn] launch {request:D} turn {previous.Turn} ended"); }
-            Log($"[keeper-turn] launch {request:D} turn {id} opened {turn.Since.UtcDateTime:HH:mm:ss}Z, {held} held ({urgent} urgent)");
+            var first = turn.Oldest is { } w ? $", the oldest op {w.Op:D} queued {w.Since.UtcDateTime:HH:mm:ss}Z" : "";
+            Log($"[keeper-turn] launch {request:D} turn {id} opened {turn.Since.UtcDateTime:HH:mm:ss}Z, {held} held ({urgent} urgent){first}");
         }
         else if (was.Turn.Held != held || was.Turn.Urgent != urgent) { Log($"[keeper-turn] launch {request:D} turn {id}: {held} held ({urgent} urgent)"); }
         if (turn.Fault != (was.Turn?.Turn == id ? was.Turn.Fault : null))

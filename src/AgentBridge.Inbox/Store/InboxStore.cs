@@ -430,6 +430,19 @@ public sealed partial class InboxStore : IDisposable
         }
     }
 
+    // Sent and its receipt in one read, so a sweep or clear-ended between two reads cannot leave one without the other (#8174 review).
+    public (EnvelopeFields Fields, Origin Origin, Receipt Receipt)? SentOutcome(Guid operationId)
+    {
+        lock (gate)
+        {
+            if (Rows("SELECT o.envelope, r.state, r.reconciling, r.reason FROM operations o JOIN receipts r ON r.op = o.id WHERE o.id = $0",
+                r => ((byte[])r[0], new Receipt((ReceiptState)r.GetInt32(1), r.GetBoolean(2), r.IsDBNull(3) ? null : r.GetString(3))), operationId)
+                is not [var (meta, receipt)]) { return null; }
+            var stored = JsonSerializer.Deserialize(Crypt(operationId, meta, false, 1), StoreJson.Default.StoredEnvelope)!;
+            return (stored.Fields with { Payload = default }, stored.Origin, receipt);
+        }
+    }
+
     public IReadOnlyList<(long Cursor, Guid Op, long Revision, ReceiptState State)> Outbox(long after) =>
         Rows("SELECT cursor, op, revision, state FROM outbox WHERE cursor > $0 ORDER BY cursor", r => (r.GetInt64(0), r.GetGuid(1), r.GetInt64(2), (ReceiptState)r.GetInt32(3)), after);
 
