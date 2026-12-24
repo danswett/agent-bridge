@@ -277,7 +277,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 JsonElement loaded = default;
                 try { loaded = await acp.RequestAsync("session/load", new(resume, cwd, []), AcpJson.Default.AcpLoadSession, default); }
                 catch (Exception e) when (e is not OutOfMemoryException) { failure = $"acp:load-failed: {e.GetType().Name}: {e.Message}"; }
-                if (failure is null) { await ConfigureAsync(resume, loaded); }
+                if (failure is null && await ConfigureAsync(resume, loaded) is { } refused) { lock (gate) { modeRefusal = refused; } return Unnamed(); }
             }
             // A failed load leaves no session, so the runtime is never reported up, and no commands the replay listed are kept.
             lock (gate) { if (failure is null) { sessionId = resume; Emit("negotiated", null, null); Replay(); } else { resumeFailure = failure; commands = []; abandoned = true; Replay(keep: false); } }
@@ -285,11 +285,22 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
         var id = session.GetProperty("sessionId").GetString()!;
-        await ConfigureAsync(id, session);
+        if (await ConfigureAsync(id, session) is { } modeRefused) { lock (gate) { modeRefusal = modeRefused; } return Unnamed(); }
         lock (gate) { sessionId = id; Emit("negotiated", null, null); Replay(); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
     }
-    async Task ConfigureAsync(string id, JsonElement result)
+    // #9322: the session is never named, as for a failed load, so the keeper sends nothing and ends.
+    Negotiation Unnamed()
+    {
+        lock (gate) { commands = []; abandoned = true; Replay(keep: false); }
+        return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
+    }
+    // #9322: the mode the launch asked for, refused or not offered. A launch never runs on in another mode (plan refused could edit files):
+    // negotiation completes with no session, and the keeper ends before the first prompt.
+    public string? ModeRefusal { get { lock (gate) { return modeRefusal; } } }
+    string? modeRefusal;
+    // Returns the mode's refusal, if the mode asked for was not applied; the options after it are then not sent.
+    async Task<string?> ConfigureAsync(string id, JsonElement result)
     {
         lock (gate)
         {
@@ -298,35 +309,44 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (pendingConfig is { } e && e.Of == id) { config = e.Options; }
             pendingConfig = null;
         }
-        if (Options is not { } o) { return; }
+        if (Options is not { } o) { return null; }
         // The model first: what a model offers (its efforts, its context tiers) is read again after it changes.
         foreach (var (configId, wanted) in new[] { ("model", o.Model), ("reasoning_effort", o.Effort), ("mode", o.Mode), ("contextTier", o.Context) })
         {
             if (wanted is null) { continue; }
             var (value, current) = Offered(configId, wanted);
             if (current) { continue; }
-            if (value is null) { Refused(configId, wanted, "acp:config-not-offered"); continue; }
-            using var bound = new CancellationTokenSource(ConfigureWithin, clock);
-            try
+            string? reason = null;
+            if (value is null) { reason = "acp:config-not-offered"; }
+            else
             {
-                var answer = await acp.RequestAsync("session/set_config_option", new(id, configId, value), AcpJson.Default.AcpSetConfigOption, bound.Token);
-                lock (gate) { if (updates == updatesAtAnswer) { Advertised(answer); } }
+                using var bound = new CancellationTokenSource(ConfigureWithin, clock);
+                try
+                {
+                    var answer = await acp.RequestAsync("session/set_config_option", new(id, configId, value), AcpJson.Default.AcpSetConfigOption, bound.Token);
+                    lock (gate) { if (updates == updatesAtAnswer) { Advertised(answer); } }
+                }
+                // The runtime's error text may echo anything, and this goes to host.log: a fixed label and its code only, as AcpTrace logs shapes.
+                catch (AcpException e) { reason = $"acp:config-refused: code {e.Code}"; }
+                catch (OperationCanceledException) when (bound.IsCancellationRequested)
+                { reason = $"acp:config-timeout: no answer within {ConfigureWithin.TotalSeconds:0.###} s"; }
             }
-            // The runtime's error text may echo anything, and this goes to host.log: a fixed label and its code only, as AcpTrace logs shapes.
-            catch (AcpException e) { Refused(configId, wanted, $"acp:config-refused: code {e.Code}"); }
-            catch (OperationCanceledException) when (bound.IsCancellationRequested)
-            { Refused(configId, wanted, $"acp:config-timeout: no answer within {ConfigureWithin.TotalSeconds:0.###} s"); }
+            if (reason is null) { continue; }
+            var refusal = Refused(configId, wanted, reason);
+            if (configId == "mode") { return refusal; }
         }
+        return null;
     }
     void Advertised(JsonElement result)
     {
         if (result.ValueKind == JsonValueKind.Object && result.TryGetProperty("configOptions", out var o) && o.ValueKind == JsonValueKind.Array) { lock (gate) { config = o.Clone(); } }
     }
-    void Refused(string configId, string wanted, string reason)
+    string Refused(string configId, string wanted, string reason)
     {
         var refusal = $"{configId}={wanted}: {reason}";
         lock (gate) { refusals.Add(refusal); }
         Log?.Invoke(refusal);
+        return refusal;
     }
     // The advertised value for what the launch asked (a mode also by its name, the URL's fragment), and whether it is already current.
     (string? Value, bool Current) Offered(string configId, string wanted)

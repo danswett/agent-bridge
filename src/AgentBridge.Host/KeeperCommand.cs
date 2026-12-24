@@ -123,6 +123,11 @@ public static class KeeperCommand
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"),
                         // The runtime exiting before the session to resume was loaded is a failed resume too (§7.6: exit 9 and its line).
                         exit => launch.Resume is null || adapter.SessionId is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"));
+                    if (code == KeeperServe.NoSession && adapter.ModeRefusal is { } mode)
+                    {
+                        error.WriteLine($"{KeeperServe.ModeRefusedCode} keeper: launch ended before its first prompt: {Plain(mode)}");
+                        return KeeperServe.ModeRefused;
+                    }
                     if (code != KeeperServe.NoSession || adapter.ResumeFailure is not { } why) { return code; }
                     return NotLoaded(why);
                     int NotLoaded(string reason)
