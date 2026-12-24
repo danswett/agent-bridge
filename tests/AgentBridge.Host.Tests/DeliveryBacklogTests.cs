@@ -61,6 +61,49 @@ public sealed class DeliveryBacklogTests
         Assert.Equal(r.Clock.GetUtcNow(), backlog.ObservedAt);
     }
 
+    static DeliveryQueueItem Mail(Rig r, string body) =>
+        new(Guid.NewGuid(), Session, Session, Sender, body, "account", new(42, DateTimeOffset.UnixEpoch), r.Clock.GetUtcNow());
+
+    // #9831: unread mailbox messages are backlog too; the host's own notices are not, so a notice never feeds itself.
+    [Fact]
+    public void Unread_mailbox_messages_count_toward_depth_and_the_oldest_but_host_notices_do_not()
+    {
+        using var r = new Rig();
+        var oldest = Mail(r, "first");
+        Assert.True(r.Journal.Mailboxed(oldest, "agent", "urgent", 5));
+        r.Clock.Advance(TimeSpan.FromMinutes(1));
+        r.Scheduler.Enqueue(Session, r.Header("fyi"), "typed", DeliveryClass.Agent);
+        for (var i = 0; i < 14; i++)
+        {
+            Assert.True(r.Journal.Mailboxed(Mail(r, "m" + i), "agent", "normal", 2));
+            r.Clock.Advance(TimeSpan.FromMinutes(1));
+        }
+        Assert.True(r.Journal.Mailboxed(Mail(r, "notice"), "system", "normal", 6));
+        r.Clock.Advance(TimeSpan.FromMinutes(10));
+
+        var backlog = r.Scheduler.ReadBacklog(Session);
+
+        Assert.True(backlog.Available);
+        Assert.Equal((16, 1, 14, 1), (backlog.Depth, backlog.Urgent, backlog.Normal, backlog.Fyi));
+        Assert.Equal(oldest.At, backlog.OldestAt);
+        Assert.Equal(TimeSpan.FromMinutes(25), backlog.OldestAge);
+        Assert.Equal(oldest.Request.ToString("D"), backlog.OldestId);
+    }
+
+    // #9831: a session the backlog notice cannot reach (no mailbox here) is not measured for one.
+    [Fact]
+    public void A_recipient_a_backlog_notice_cannot_reach_is_not_measured()
+    {
+        using var r = new Rig();
+        r.Scheduler.Enqueue(Session, r.Header(), "typed", DeliveryClass.Agent);
+
+        var backlog = r.Scheduler.ReadBacklog(Session, new(42, DateTimeOffset.UnixEpoch));
+
+        Assert.False(backlog.Available);
+        Assert.Equal(DeliveryBacklogReason.NotMailbox, backlog.Reason);
+        Assert.Equal(0, backlog.Depth);
+    }
+
     [Fact]
     public void A_healthy_empty_queue_is_a_known_zero_with_no_oldest_item()
     {

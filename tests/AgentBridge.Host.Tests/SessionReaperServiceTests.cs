@@ -778,7 +778,7 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Func<SessionReaperSettings>? config = null)
     {
         var service = Supervised(() => Working(target), config ?? (() => Acting));
-        service.ReadBacklog = session => { Assert.Equal(target.Session, session); return queue(); };
+        service.ReadBacklog = (session, process) => { Assert.Equal((target.Session, target.Process), (session, process)); return queue(); };
         return service;
     }
 
@@ -840,7 +840,7 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         });
         var reads = 0;
         var read = service.ReadBacklog!;
-        service.ReadBacklog = missing == "no-hook" ? null : session => { reads++; return read(session); };
+        service.ReadBacklog = missing == "no-hook" ? null : (session, process) => { reads++; return read(session, process); };
         await service.CycleAsync();
         clock.Advance(TimeSpan.FromMinutes(1));
         await service.CycleAsync();

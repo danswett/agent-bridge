@@ -1,6 +1,7 @@
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.AgentMessaging;
+using AgentBridge.Host.Supervision;
 using AgentBridge.Protocol;
 using Xunit;
 
@@ -84,5 +85,36 @@ public sealed partial class PersonReplyMailboxTests
         Assert.Equal(SystemNotice.Unavailable("invalidNotice"), Notices().Notify(S, "k\uD800", "notice"));
         Assert.Empty(Mail());
         Assert.Equal(SystemNoticeOutcome.Filed, Notices().Notify(S, "k", "notice").Outcome);
+    }
+
+    // #9831: scheduler to SystemNotices. Unread mail alone is a measured backlog, its notice reaches the same session, the
+    // notice does not add to the backlog, and a session a notice cannot reach is not measured at all.
+    [Fact]
+    public async Task Unread_mail_alone_is_an_overloaded_backlog_whose_notice_files_and_an_unreachable_session_is_not_measured()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var service = Service();
+        for (var i = 0; i < 15; i++) { await Reply(service, "phone", new { id = S, request = Guid.NewGuid().ToString("D"), text = "message " + i }); }
+        var process = Assert.IsType<SessionProcess>(sessions.Process);
+        var backlog = lane.Built!.ReadBacklog(S, process);
+        Assert.Equal((true, 15), (backlog.Available, backlog.Depth));
+        var target = new BacklogPolicyTarget("default", Guid.NewGuid(), Guid.NewGuid(), Guid.Parse(S), Guid.NewGuid());
+        var facts = new BacklogPolicyFacts(target, backlog.Depth, backlog.OldestAge, backlog.ObservedAt, true, true);
+        Assert.Equal(BacklogPolicySeverity.Overloaded,
+            new BacklogPolicy(BacklogPolicySettings.Default, time).Evaluate(BacklogPolicyState.Initial(target), facts).Severity);
+
+        var boundary = new SupervisorNoticeBoundary((session, key, text, observed) => Notices().Notify(session, key, text, observed));
+        var identity = new SessionHealthIdentity("default", Guid.NewGuid(), S, Guid.NewGuid(), process);
+        Assert.Equal(SupervisorActionOutcome.Requested,
+            await boundary.ExecuteAsync(new(Guid.NewGuid(), identity, SupervisorActionKind.NotifyBacklog), default));
+        Assert.Equal(SupervisorNoticeBoundary.BacklogText, Assert.Single(Mail(), m => m.Class == "system") is { } notice
+            && blobs.TryGetValue(notice.Id, out var blob) ? blob.Body : null);
+        Assert.Equal(15, lane.Built!.ReadBacklog(S, process).Depth);
+
+        mode = MessageDeliverySettings.Off;
+        Assert.Equal(DeliveryBacklogReason.NotMailbox, lane.Built!.ReadBacklog(S, process).Reason);
+        Assert.Equal(SupervisorActionOutcome.Refused,
+            await boundary.ExecuteAsync(new(Guid.NewGuid(), identity, SupervisorActionKind.NotifyBacklog), default));
+        Assert.Empty(replier.Typed);
     }
 }

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Supervision;
 
 namespace AgentBridge.Host.Reaping;
@@ -49,7 +50,7 @@ public sealed class SessionReaperService : IAsyncDisposable
     internal SessionEvidenceSnapshot HealthSnapshot => health.Current;
     internal SupervisorActionAdapter? Actions { get; set; }
     // Null when the session has no delivery lane to measure.
-    internal Func<string, DeliveryBacklog?>? ReadBacklog { get; set; }
+    internal Func<string, SessionProcess, DeliveryBacklog?>? ReadBacklog { get; set; }
     // Episodes already told this host run; the notice journal keeps the same answer across restarts.
     readonly HashSet<Guid> noticed = [];
     int filed;
@@ -230,7 +231,7 @@ public sealed class SessionReaperService : IAsyncDisposable
         foreach (var id in evidence.Select(fact => fact.Identity))
         {
             if (!Guid.TryParse(id.Session, out var session)) continue;
-            if (read(id.Session) is not { } queue) continue;
+            if (read(id.Session, id.Process) is not { } queue) continue;
             var target = new BacklogPolicyTarget(id.Profile, host, id.HostRun, session, id.Launch);
             var facts = new BacklogPolicyFacts(target, queue.Available ? queue.Depth : null, queue.OldestAge ?? TimeSpan.Zero,
                 queue.ObservedAt, queue.Available, queue.Available);
