@@ -48,7 +48,12 @@ public sealed class FleetAssignTests : IDisposable
         return chan;
     }
 
-    FleetAssign Op(FleetAssignments? into = null) => new(store, activations, into ?? assignments, audit: new AgentAuditLog(root));
+    // The process each session runs now, as the host's session source reports it.
+    readonly Dictionary<string, SessionProcess> running = new()
+    { ["sess-1"] = new(100, Started), ["sess-2"] = new(200, Started), ["sess-4"] = new(400, Started) };
+
+    FleetAssign Op(FleetAssignments? into = null) => new(store, activations, into ?? assignments, audit: new AgentAuditLog(root),
+        processOf: id => running.GetValueOrDefault(id));
 
     static JsonElement Body(object o) => JsonSerializer.SerializeToElement(o, ProtocolJson.Options);
 
@@ -57,7 +62,6 @@ public sealed class FleetAssignTests : IDisposable
     [Fact]
     public void A_session_claims_then_releases_the_assignment_of_its_own_activation()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var chan = Hello(AgentProtocol.ScopeReadReply);
 
         Op().Handle(chan, Body(new { action = "claim", assignment = Work }));
@@ -87,7 +91,6 @@ public sealed class FleetAssignTests : IDisposable
     [Fact]
     public void Another_session_a_restarted_process_or_a_bad_request_writes_nothing()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var reply = Hello(AgentProtocol.ScopeReadReply);
         var cases = new (Chan Chan, object Data, string Says)[]
         {
@@ -113,6 +116,40 @@ public sealed class FleetAssignTests : IDisposable
         File.WriteAllText(Path.Combine(root, "bad", FleetAssignments.FileName), "{");
         var unusable = Assert.Throws<InvalidOperationException>(() => Op(new FleetAssignments(Path.Combine(root, "bad"), TimeProvider.System)).Handle(reply, Body(new { action = "release" })));
         Assert.Equal("refused: fleet.assign: the assignment store is unusable; nothing was written", unusable.Message);
+    }
+
+    // #9672 review: a person writes only the saved activation of the process the session runs now. A process with an unknown start
+    // (published under a run-only activation) or one not yet saved leaves the saved predecessor alone, refused.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_person_never_writes_the_saved_predecessor_of_a_session_s_current_process(bool startKnown)
+    {
+        var predecessor = activations.Get("sess-2", new SessionProcess(200, Started));
+        running["sess-2"] = new(201, startKnown ? Started.AddMinutes(1) : null);
+        if (!startKnown) { activations.Get("sess-2", running["sess-2"]); }
+
+        var refused = Assert.Throws<InvalidOperationException>(
+            () => Op().Handle(new Chan(), Body(new { action = "claim", session = "sess-2", assignment = Work }), person: true));
+        Assert.Contains("has no activation on this host", refused.Message);
+        running.Remove("sess-2");
+        Assert.Throws<InvalidOperationException>(() => Op().Handle(new Chan(), Body(new { action = "release", session = "sess-2" }), person: true));
+        Assert.Null(assignments.Read(predecessor));
+    }
+
+    // #9672 review: a store that loaded but cannot save (locked, disk full) refuses as unusable, never a generic error.
+    [Fact]
+    public void A_store_write_that_fails_is_the_unusable_refusal()
+    {
+        var folder = Path.Combine(root, "locked");
+        Directory.CreateDirectory(folder);
+        var into = new FleetAssignments(folder, TimeProvider.System);
+        Directory.CreateDirectory(Path.Combine(folder, FleetAssignments.FileName));
+
+        var refused = Assert.Throws<InvalidOperationException>(
+            () => Op(into).Handle(new Chan(), Body(new { action = "claim", session = "sess-2", assignment = Work }), person: true));
+        Assert.Equal("refused: fleet.assign: the assignment store is unusable; nothing was written", refused.Message);
+        Assert.Null(into.Read(activations.Current("sess-2", running["sess-2"])!));
     }
 
     [Fact]
