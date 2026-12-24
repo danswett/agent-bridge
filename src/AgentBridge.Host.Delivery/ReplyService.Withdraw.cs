@@ -28,14 +28,15 @@ public sealed partial class ReplyService
     // Stopped handoffs per session since its last whole one, which bounds the stop, take out and offer again loop.
     readonly ConcurrentDictionary<string, int> withdrawals = new(StringComparer.Ordinal);
 
-    // The one injector site for the keys a lane resume types into a Claude or Codex box: the recovery Enter and taking a
-    // stopped handoff back out. Both are one fenced send held to the pinned box (#6337 ratchet: no new sites).
+    // The one injector site for the keys a lane resume types into a Claude or Codex box: the recovery Enter, taking a
+    // stopped handoff back out and the end-of-line look on a box one left marked. Each is one fenced send held to the pinned box (#6337 ratchet: no new sites).
     Task<InjectionResult> ResumeKeysAsync(int pid, KeyPlan plan) => injector.InjectAsync(pid, plan);
 
     // One stopped handoff's take-back, shared by the first try and every resume: Owned is what the handoff planned and
     // Typed how many of its characters the sends provably put there; Unchanged holds the transcript to where the handoff
     // began; Pressed survives a failed look after a clear; Lost, once the box showed anything else, means nothing is ever
-    // pressed for it again.
+    // pressed for it again; Probed, once the end-of-line look went (#8962 review), means the host's words are out and the box is
+    // never cleared again, whichever take-back looks next.
     internal sealed class Taking(AgentKind agent, int pid, string owned, int typed, Func<string?> fence, Func<bool> unchanged, bool requireIdle, IReadOnlyList<ScreenRow> was)
     {
         public AgentKind Agent { get; } = agent;
@@ -48,6 +49,7 @@ public sealed partial class ReplyService
         public IReadOnlyList<ScreenRow> Was { get; } = was;
         public bool Pressed;
         public bool Lost;
+        public bool Probed;
     }
 
     // Takes the typed start of `Owned` back out of the box with clear-to-start, held to the cursor that proved where the
@@ -63,7 +65,6 @@ public sealed partial class ReplyService
     async Task<string?> WithdrawAsync(Taking t)
     {
         long? emptySince = null;
-        var probed = false;
         for (var round = 0; round <= WithdrawRounds + 1; round++)
         {
             ConsoleScreen screen;
@@ -82,7 +83,7 @@ public sealed partial class ReplyService
             if (box.Empty && !t.Unchanged()) { return TranscriptAdvanced; }
             // #8962 review: trimmed rows hide a person's space past the cursor, so after the Ctrl+E look only a known cursor on the
             // box's first cell credits the clear (Find already reads any other known cursor as a box not empty).
-            if (box.Empty && probed) { return screen.Cursor == new ScreenCell(2, box.Rows[1].Row) ? null : "composer-unverified"; }
+            if (box.Empty && t.Probed) { return screen.Cursor == new ScreenCell(2, box.Rows[1].Row) ? null : "composer-unverified"; }
             // Copilot review (#8962): Ctrl+U erased only up to the cursor, so a person's space after it still reads as an empty
             // box. Ctrl+E alone, held to the empty box's first cell, moves past any such space; a box no longer empty is not ours.
             if (box.Empty && (round > WithdrawRounds || screen.Cursor != new ScreenCell(2, box.Rows[1].Row) || t.Fence() is not null)) { return "composer-unverified"; }
@@ -90,7 +91,7 @@ public sealed partial class ReplyService
             if (!box.Empty && t.Lost) { return ForeignDraft; }
             // Copilot review (#8962): the end-of-line look follows a box already read empty, so words shown after it were typed by
             // someone else, even ones that match the handoff's start.
-            if (!box.Empty && probed) { t.Lost = true; return ForeignDraft; }
+            if (!box.Empty && t.Probed) { t.Lost = true; return ForeignDraft; }
             // #8527 review (r4987542642): a box showing every planned word still claims only what was provably written.
             if (!box.Empty && (t.Agent == AgentKind.Claude ? !box.BeginsExactly(t.Agent, t.Owned, t.Typed, screen.Cursor) : !box.Holds(t.Owned) && !box.Begins(t.Owned))) { t.Lost = true; return ForeignDraft; }
             // #8527 review (GsvUR): read before any reason not to press (Codex, a moved fence, the last round), so words
@@ -111,7 +112,7 @@ public sealed partial class ReplyService
             catch (Exception e) { log($"the injector failed taking back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
             // #8624: a press its own fence stopped because the transcript moved meets a moved transcript, never offered again.
             if (result.Status != InjectionStatus.Typed) { return t.Unchanged() ? "composer-unverified" : TranscriptAdvanced; }
-            if (box.Empty) { probed = true; } else { t.Pressed = true; }
+            if (box.Empty) { t.Probed = true; } else { t.Pressed = true; }
             await Task.Delay(options.PollInterval, options.Time);
         }
         return "composer-unverified";

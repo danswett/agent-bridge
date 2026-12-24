@@ -1,4 +1,4 @@
-﻿using System.Security.Cryptography;
+using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
@@ -1395,6 +1395,64 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         }
         Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
         Assert.Equal(mode == "unread" ? [] : ["\u0005"], after);
+    }
+
+    // Copilot review (#8962): a fenced reply's end-of-line look on a marked box is held to the request's fence, not just the
+    // target guard, so a request that stops being current while the worker attaches types nothing.
+    [Fact]
+    public async Task A_fenced_reply_types_no_end_of_line_look_on_a_marked_box_once_it_stops_being_current()
+    {
+        await IdleClaudeLaneAsync();
+        var frame = "journal envelope q1 " + new string('x', 84) + " " + new string('x', 30);
+        var injects = 0;
+        console.OnInject = plan =>
+        {
+            switch (Typed(plan))
+            {
+                case "\u0015": (console.Rows, console.Cursor) = (ClaudeCleared(), null); return;
+                case "\u0005": console.NoCursor = true; return;
+            }
+            console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : 105)]);
+        };
+        console.Result = plan => injects < 2 || Withdrawing(plan) ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var service = Replier();
+        var result = await HandOffAsync(service, ClaudeId, frame);
+        Assert.Equal("composer-unverified", await result.ResumeHandoff!());
+        var pressed = console.Plans.Count;
+        (console.Result, console.NoCursor, console.Cursor, console.OnInject) = (null, false, new ScreenCell(2, 5), null);
+        var current = true;
+        console.Attached = () => current = false;
+        var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message", StillCurrent = () => current }, Peer);
+        Assert.NotEqual(AnswerOutcome.Delivered, next.Outcome);
+        Assert.Empty(console.Plans.Skip(pressed));
+    }
+
+    // Copilot review (#8962): the end-of-line look is remembered across resumes, so a read that fails after it and a resume
+    // that then finds a draft matching the handoff's start never erases that draft: it was typed after the host's words left.
+    [Fact]
+    public async Task A_resume_after_a_failed_read_past_the_end_of_line_look_leaves_a_matching_draft_alone()
+    {
+        await IdleClaudeLaneAsync();
+        var frame = "journal envelope q1 " + new string('x', 84) + " " + new string('x', 30);
+        var injects = 0;
+        console.OnInject = plan =>
+        {
+            switch (Typed(plan))
+            {
+                case "\u0015": (console.Rows, console.Cursor) = (ClaudeCleared(), null); return;
+                case "\u0005": console.FailReads = true; return;
+            }
+            console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : 105)]);
+        };
+        console.Result = plan => injects < 2 || Withdrawing(plan) ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var result = await HandOffAsync(Replier(), ClaudeId, frame);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        (console.FailReads, console.Rows, console.Cursor) = (false, ClaudeIdle("journal"), new ScreenCell(9, 5));
+        Assert.Equal("foreign-draft", await result.ResumeHandoff!());
+        Assert.Equal(["\u0015", "\u0005"], console.Plans.Where(p => Withdrawing(p.Plan)).Select(p => Typed(p.Plan)));
+        Assert.Equal("journal", console.Rows[5][2..].TrimEnd());
     }
 
     // Copilot review (#8962): after the end-of-line look the host's words are out, so anything the box shows then was typed

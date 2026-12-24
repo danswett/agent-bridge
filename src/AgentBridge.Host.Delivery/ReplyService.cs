@@ -1052,11 +1052,12 @@ public sealed partial class ReplyService : ISessionReplier, IProtectedInputObser
             var first = new ScreenCell(2, box.Rows[1].Row);
             var pinned = box.ForHandoff(agent, rows, requireIdle);
             if (cursor != first || pinned.Checks!.Any(c => !c.Passes(rows, cursor))) { return null; }
-            string? Look() => guard.Refuse(pid);
+            // Copilot review (#8962): a fenced request's look is held to its fence too; an unfenced one only to the target guard.
+            string? Look() => stillCurrent is null ? guard.Refuse(pid) : Fence();
             try
             {
                 var keys = new KeyPlan([new KeySend("\u0005", false, 0, 0, pinned.Rows, pinned.Checks!.Append(ScreenRowCheck.Cursor(first)).ToArray())]) { Proceed = Look, Final = Look };
-                if ((await injector.InjectAsync(pid, keys)).Status != InjectionStatus.Typed) { return null; }
+                if ((await ResumeKeysAsync(pid, keys)).Status != InjectionStatus.Typed) { return null; }
                 var seen = await injector.ReadScreenAsync(pid);
                 return seen.Rows is { } after && Find(agent, after, cursor: seen.Cursor) is { Empty: true } shown && seen.Cursor == new ScreenCell(2, shown.Rows[1].Row)
                     ? (seen, after, shown) : null;
