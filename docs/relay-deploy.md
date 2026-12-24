@@ -37,7 +37,7 @@ and naming changes, and this branch adds operational behaviour. Compared side by
 
 | Area | Spike (live) | Product | Effect on a cutover |
 |---|---|---|---|
-| Endpoints | `/`, `/healthz`, `/v1/push/key`, `POST /v1/auth/device`, `POST /v1/auth/token`, `/v1/ws` | Same, plus `/readyz`; `/healthz` adds `version` | None: additive |
+| Endpoints | `/`, `/healthz`, `/v1/push/key`, `POST /v1/auth/device`, `POST /v1/auth/token` (optional `device`, A3), `/v1/ws` | Same, plus `/readyz`; `/healthz` adds `version` | None: additive |
 | Root page | Plain text (live has `ServePwa` off) | Same text without "(spike S4)"; the image has no PWA at all | None. The PWAs are on GitHub Pages |
 | Wire frames | `Wire.cs`: hello/challenge/proof/ready, 17-byte routing header, `MaxFrame`, `MaxControl` 4096 | Byte-identical; the proof label is still `agent-bridge-s4-relay-proof` | None |
 | Close codes | 4001, 4003, 4008, 4009, 4013, 4029, 1012 | Same values | None. Hosts still stop on 4001/4003 and reconnect on anything else |

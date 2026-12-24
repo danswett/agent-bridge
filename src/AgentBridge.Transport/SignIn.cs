@@ -18,7 +18,9 @@ public static class SignIn
     // GitHub's device flow, through the relay: the relay holds the OAuth app's client id,
     // exchanges the GitHub token for its own account token, and keeps neither secret nor
     // GitHub token. show(userCode, verificationUri) tells the person what to enter where.
-    public static async Task<SignInResult> DeviceFlowAsync(HttpClient http, Uri relay, Action<string, string> show, CancellationToken ct = default)
+    // device: the id of the device signing in, so the relay binds the token to it and only its key can use it (A3); an older relay
+    // ignores it and issues an unbound one.
+    public static async Task<SignInResult> DeviceFlowAsync(HttpClient http, Uri relay, Action<string, string> show, CancellationToken ct = default, string? device = null)
     {
         var start = await http.PostAsync(new Uri(relay, "/v1/auth/device"), null, ct);
         start.EnsureSuccessStatusCode();
@@ -30,7 +32,7 @@ public static class SignIn
         while (DateTime.UtcNow < deadline)
         {
             await Task.Delay(TimeSpan.FromSeconds(interval), ct);
-            var r = await http.PostAsJsonAsync(new Uri(relay, "/v1/auth/token"), new { deviceCode }, ct);
+            var r = await http.PostAsJsonAsync(new Uri(relay, "/v1/auth/token"), device is null ? (object)new { deviceCode } : new { deviceCode, device }, ct);
             if (r.StatusCode == HttpStatusCode.Accepted)
             {
                 if (await JsonOf(r, ct) is { } waiting && waiting.TryGetProperty("interval", out var i)) { interval = i.GetInt32(); }

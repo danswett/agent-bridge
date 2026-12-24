@@ -347,6 +347,25 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
         finally { renewRequests.TryRemove(id, out _); }
     }
 
+    // A token for the app beside this host, bound to the app's device id (A3; the relay's TokenRenewal.AppToken): only for a host whose
+    // own token is bound. Null when refused or unanswered (an older relay never answers).
+    // appPub: the app's public key; the relay derives the device id it binds the token to from it.
+    public async Task<(string Token, DateTimeOffset ExpiresAt)?> AppTokenAsync(byte[] appPub, CancellationToken ct = default)
+    {
+        var id = Interlocked.Increment(ref nextPush);
+        try
+        {
+            var result = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+            renewRequests[id] = result;
+            await SendTextAsync(new { t = "app-token", id, pub = Wire.Hex(appPub) }, ct);
+            var r = await result.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            return r.TryGetProperty("token", out var token) && token.ValueKind == JsonValueKind.String && token.GetString() is { Length: > 0 and <= 4096 } fresh
+                && r.TryGetProperty("expiresAt", out var until) && until.ValueKind == JsonValueKind.String && until.TryGetDateTimeOffset(out var at) ? (fresh, at) : null;
+        }
+        catch (Exception e) when (e is TimeoutException or InvalidOperationException) { return null; }
+        finally { renewRequests.TryRemove(id, out _); }
+    }
+
     // Ends, never faults, when the connection does; the caller then reconnects.
     public Task Completion => loop;
     public WebSocketCloseStatus? CloseStatus => ws.CloseStatus;
@@ -367,7 +386,8 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
     }.Uri;
 
     // kind is one of the relay's device kinds: host, app, pwa, phone or test.
-    public static async Task<RelayClient> ConnectAsync(Uri relay, string token, P256KeyPair key, string name, string kind, CancellationToken ct = default, string? start = null, bool streamRegistry = false, bool registryShards = false, IReadOnlyList<string>? caps = null)
+    // boundTokens: a host that gives its app a token of the app's own (AppTokenAsync), so the relay binds its renewals to it (A3).
+    public static async Task<RelayClient> ConnectAsync(Uri relay, string token, P256KeyPair key, string name, string kind, CancellationToken ct = default, string? start = null, bool streamRegistry = false, bool registryShards = false, IReadOnlyList<string>? caps = null, bool boundTokens = false)
     {
         var ws = new ClientWebSocket();
         // Keeps NATs, proxies and the hosting ingress from timing out an idle host. The timeout
@@ -389,6 +409,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
                     : new { maxFrameBytes = RegistryStreamProtocol.MaxFrameBytes, stale = true, pages = true } })!.AsObject();
             // caps (#9133) only when there are some, so every other hello is as before.
             if (caps is { Count: > 0 }) { hello["caps"] = JsonSerializer.SerializeToNode(caps); }
+            if (boundTokens) { hello["boundTokens"] = true; }
             await c.SendTextAsync(hello, ct);
             var challenge = await c.ReceiveControlAsync("challenge", ct);
             var eph = Wire.Unhex(challenge.GetProperty("eph").GetString()!);
@@ -582,7 +603,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
                         case "feedback-result":
                             if (blobRequests.TryRemove(j.GetProperty("id").GetInt64(), out var b)) { b.TrySetResult(j.Clone()); }
                             break;
-                        case "token-challenge" or "token-renew-result":
+                        case "token-challenge" or "token-renew-result" or "app-token-result":
                             if (j.TryGetProperty("id", out var renewId) && renewId.TryGetInt64(out var renewKey) && renewRequests.TryGetValue(renewKey, out var renew)) { renew.TrySetResult(j.Clone()); }
                             break;
                         // A custody message is answered as custody-result (subjectCustodyV1), on the same request IDs.
