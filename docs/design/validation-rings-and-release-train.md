@@ -384,7 +384,9 @@ timing for now, not its design. With the variable unset, nothing changes.
   own R0 and R1 aren't required. The release notes say `built from main at SHA, N commits behind main's head HEAD`.
   The train sets `use_ab_ci`, so its plan, Windows product shards, product-complete and light jobs run on the dedicated
   release pool (`ab-ci-release`, docs/design/ci-runners.md) instead of queueing behind PR and main CI; packing, signing and
-  publishing stay on fresh hosted runners.
+  publishing stay on fresh hosted runners. With the repository variable `AB_CI_TRAIN_POOL` set to `hosted` (Dec 23) the train
+  leaves `use_ab_ci` off and all of it runs on hosted runners: a Windows product shard took 6.4 minutes hosted, and the
+  release pool's two Windows runners take the nine shards in turn. Delete the variable to go back to the pool.
 - **One release at a time** (Dec 17; on Dec 16 run 49925559263's re-run ran beside run 49935890097, a newer commit's
   release, and published nothing, 109 minutes in all; on Dec 17 run 50029815534 was a second dispatch of one commit).
   Every release dispatch of main
