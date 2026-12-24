@@ -1257,12 +1257,14 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(("Delete project directory", "delete"), (shown.Title, shown.Kind));
     }
 
+    // Each row leads with its own short name: xunit cuts long strings to 50 characters, and rows sharing a display name can't be retried (#9820).
     [Theory]
-    [InlineData("""{"toolCallId":"unknown"},"options":[{"optionId":"allow_once"}]""")]
-    [InlineData("""{"toolCallId":"t","title":"rm"},"options":[]""")]
-    [InlineData("""{"toolCallId":"t","title":"rm"},"options":[{"name":"Allow"}]""")]
-    public async Task A_request_that_cannot_say_what_it_would_allow_or_offers_no_usable_option_fails_closed(string rest)
+    [InlineData("unknown-tool-call", """{"toolCallId":"unknown"},"options":[{"optionId":"allow_once"}]""")]
+    [InlineData("no-options", """{"toolCallId":"t","title":"rm"},"options":[]""")]
+    [InlineData("option-without-id", """{"toolCallId":"t","title":"rm"},"options":[{"name":"Allow"}]""")]
+    public async Task A_request_that_cannot_say_what_it_would_allow_or_offers_no_usable_option_fails_closed(string why, string rest)
     {
+        _ = why;
         await Working();
         agent.Say("""{"jsonrpc":"2.0","id":4,"method":"session/request_permission","params":{"sessionId":"sess_1","toolCall":""" + rest + "}}");
         var response = await agent.Next();
