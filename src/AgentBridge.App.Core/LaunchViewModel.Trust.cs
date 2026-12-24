@@ -334,7 +334,7 @@ public sealed partial class LaunchViewModel
                 }
                 late = null;
             }
-            if (TrustResult(d)?.Session is { } id) { main.Open(answer.Machine, id, untilItArrives: true); }
+            if (TrustResult(d)?.Session is { } id) { main.Open(answer.Machine, id, untilItArrives: true, focus: true); }
         }
         // Not trusted: that launch's agent closed, and nothing it leaves behind is its start.
         else if (TrustOutcome(d) == "declined" && Following(answer)) { late = null; }
