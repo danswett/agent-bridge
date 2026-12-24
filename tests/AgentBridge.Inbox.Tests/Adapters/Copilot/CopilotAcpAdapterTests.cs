@@ -21,10 +21,13 @@ public sealed class CopilotAcpAdapterTests
         public async ValueTask<string?> ReadLineAsync(CancellationToken ct) => await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
         public string? DuringPrompt; // turn content delivered and handled while the prompt write is still in progress
         public Action? OnPrompt; // runs once while the next prompt is being written
+        public string? HoldOn;
+        public readonly TaskCompletionSource Holding = new(TaskCreationOptions.RunContinuationsAsynchronously), Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public async ValueTask WriteLineAsync(string line, CancellationToken ct)
         {
             if (OnPrompt is { } on && line.Contains("\"session/prompt\"")) { OnPrompt = null; on(); }
             if (DuringPrompt is { } kind && line.Contains("\"session/prompt\"")) { Update(kind); Say("""{"jsonrpc":"2.0","method":"_ping"}"""); DuringPrompt = null; }
+            if (HoldOn is { } stall && line.Contains(stall)) { HoldOn = null; Holding.SetResult(); await Hold.Task; } // the first such write stalls until released
             while (toClient.Reader.Count > 0) { await Task.Delay(5, ct); } // a line is read only after earlier ones were handled
             await fromClient.Writer.WriteAsync(line, ct);
         }
@@ -1902,6 +1905,315 @@ public sealed class CopilotAcpAdapterTests
         if (sent) { Fail(prompt); } else { agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}}}"""); }
         Assert.Equal(sent ? "turn-end:error" : "unknown", (await Events(4))[^1]);
         if (sent) { await Prompted("second"); } else { Assert.True(await agent.Silent() && !held.IsCompleted); }
+    }
+
+    // #8288 §11.2 item 5 (N1e): a runtime turn with no session/update for the stuck bound is cancelled, so it cannot hold mail for ever.
+    readonly DateTimeOffset start = DateTimeOffset.UtcNow;
+    long minutes; // read from the adapter's threads, so whole-word
+    void Advance(long by) => Interlocked.Add(ref minutes, by);
+    async Task<Task<AdapterResult>> StuckRuntimeTurn(string meta = "{}")
+    {
+        adapter = new(new AcpClient(agent) { Trace = sent }, @"C:\work") { Clock = () => start.AddMinutes(Interlocked.Read(ref minutes)), StuckRuntimeTurn = TimeSpan.FromMinutes(30), StuckCheckEvery = TimeSpan.FromMilliseconds(5) };
+        await Ready(meta: meta);
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start").AsTask().WaitAsync(HangGuard);
+        var held = adapter.SendAsync(Env("after"), default);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        return held;
+    }
+    // The cancel was handed to the transport: AcpClient traces a frame before its write, so this holds even while that write waits.
+    readonly AcpTrace sent = new();
+    async Task CancelQueued()
+    {
+        using var guard = new CancellationTokenSource(HangGuard);
+        while (!sent.Since(0).Any(l => l.Line.Contains("out: session/cancel", StringComparison.Ordinal))) { await Task.Delay(5, guard.Token); }
+    }
+    // #8353 HmCha: waits until the watch has recorded this of the runtime turn, so the clock moves only after it did.
+    DateTimeOffset At(long m) => start.AddMinutes(m);
+    async Task Watched(Func<(DateTimeOffset Seen, DateTimeOffset? Pending), bool> holds)
+    {
+        using var guard = new CancellationTokenSource(HangGuard);
+        while (adapter.RuntimeWatch is not { } w || !holds(w)) { await Task.Delay(5, guard.Token); }
+    }
+    async Task Cancelled()
+    {
+        var cancel = await agent.Next();
+        Assert.Equal(("session/cancel", "sess_1"), (cancel.GetProperty("method").GetString(), cancel.GetProperty("params").GetProperty("sessionId").GetString()));
+        Assert.True(await agent.Silent()); // once
+    }
+
+    [Fact]
+    public async Task A_stuck_runtime_turn_is_cancelled_and_ends_interrupted_on_its_idle()
+    {
+        var held = await StuckRuntimeTurn();
+        Advance(31);
+        await Cancelled();
+        Assert.Equal("acp-run-1", adapter.Running?.Turn);
+        Runtime("assistant.idle");
+        await Prompted("after");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:aborted", "turn-start"], await Events(4));
+    }
+
+    // P1 on #8353 (HIAhr): urgent mail arriving after the stuck cancel is never steered into the turn being aborted, where its idle would
+    // settle it unseen: it is held for the next prompt.
+    [Fact]
+    public async Task Urgent_mail_after_a_stuck_runtime_turn_is_cancelled_waits_for_the_next_prompt()
+    {
+        var held = await StuckRuntimeTurn(Steering);
+        Advance(31);
+        await Cancelled();
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        Assert.True(await agent.Silent() && !urgent.IsCompleted);
+        Runtime("assistant.idle");
+        agent.Reply(await Prompted("now"), """{"stopReason":"end_turn"}""");
+        await Prompted("after");
+        Assert.Equal(Outcome.Admitted, (await urgent.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+    }
+
+    // #9273 on #8353: a steer paused at its mark when the turn goes stuck is never written after session/cancel: the cancel waits for it.
+    [Fact]
+    public async Task A_stuck_cancel_waits_for_a_steer_being_marked()
+    {
+        var held = await StuckRuntimeTurn(Steering);
+        var (marking, release) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        adapter.BeforeWrite = _ => { marking.TrySetResult(); release.Task.Wait(HangGuard); return true; };
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        await marking.Task.WaitAsync(HangGuard);
+        Advance(31);
+        Assert.True(await agent.Silent()); // no session/cancel while the steer is being marked
+        release.SetResult();
+        var steer = await agent.Next();
+        Assert.Equal("_session/steering", steer.GetProperty("method").GetString());
+        agent.Reply(steer, """{"outcome":"injected"}""");
+        Assert.Equal(Outcome.Admitted, (await urgent.WaitAsync(HangGuard)).Outcome);
+        await Cancelled();
+        Runtime("assistant.idle");
+        await Prompted("after");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+    }
+
+    // #8353 HmCgc: a steer held at its mark across both bounds keeps the cancel's second bound running, so the turn still closes there.
+    [Fact]
+    public async Task A_steer_held_across_both_bounds_still_lets_the_second_bound_close_the_turn()
+    {
+        var held = await StuckRuntimeTurn(Steering);
+        var (marking, release) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        adapter.BeforeWrite = _ => { marking.TrySetResult(); release.Task.Wait(HangGuard); return true; };
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        await marking.Task.WaitAsync(HangGuard);
+        Advance(31);
+        await Watched(w => w.Pending == At(31));
+        Advance(31);
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-end:aborted").AsTask().WaitAsync(HangGuard);
+        release.SetResult();
+        agent.Reply(await Prompted("now"), """{"stopReason":"end_turn"}""");
+        await Prompted("after"); // no session/cancel at any point
+        Assert.Equal(Outcome.Admitted, (await urgent.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+    }
+
+
+    [Fact]
+    public async Task A_runtime_turn_that_keeps_streaming_is_never_cancelled()
+    {
+        var held = await StuckRuntimeTurn();
+        for (var i = 0; i < 5; i++)
+        {
+            agent.Update("agent_message_chunk");
+            await Handled(); // seen before the clock moves, so the bound counts from it
+            Advance(20);
+            Assert.True(await agent.Silent());
+        }
+        Assert.False(held.IsCompleted);
+        Runtime("assistant.idle");
+        await Prompted("after");
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:idle"], await Events(3));
+    }
+
+    [Fact]
+    public async Task Our_own_turn_is_not_cancelled_by_the_runtime_stuck_bound()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work") { Clock = () => start.AddMinutes(Interlocked.Read(ref minutes)), StuckRuntimeTurn = TimeSpan.FromMinutes(30), StuckCheckEvery = TimeSpan.FromMilliseconds(5) };
+        var prompt = await Working("mine");
+        Advance(120);
+        Assert.True(await agent.Silent());
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn"], await Events(3));
+    }
+
+    [Fact]
+    public async Task A_cancelled_runtime_turn_with_no_idle_closes_after_another_bound_and_releases_mail()
+    {
+        var held = await StuckRuntimeTurn();
+        Advance(31);
+        await Cancelled();
+        agent.Update("agent_message_chunk"); // streaming on after the cancel does not keep it open
+        Advance(31);
+        await Prompted("after");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:aborted", "turn-start"], await Events(4));
+        Assert.Equal("acp-turn-1", adapter.Running?.Turn);
+        Runtime("assistant.idle"); // a late idle ends nothing more
+        Assert.True(await agent.Silent());
+    }
+
+    // #8353 threads: a session/cancel whose write is still stalled at the second bound is abandoned there. Mail is released at the bound, and
+    // the stale cancel never reaches the transport later, where its session scope would abort the successor's turn.
+    [Fact]
+    public async Task A_cancel_write_still_stalled_at_the_second_bound_is_abandoned_and_never_written_later()
+    {
+        var held = await StuckRuntimeTurn();
+        agent.HoldOn = "elicitation-not-offered";
+        agent.Say("""{"jsonrpc":"2.0","id":900,"method":"elicitation/create","params":{"sessionId":"sess_1","mode":"form"}}""");
+        await agent.Holding.Task.WaitAsync(HangGuard); // its refusal holds the transport, so the cancel waits behind it
+        Advance(31);
+        await CancelQueued(); // the watch sends the cancel, which waits for the transport
+        Advance(31);
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-end:aborted").AsTask().WaitAsync(HangGuard);
+        agent.Hold.SetResult();
+        Assert.Equal(900, (await agent.Next()).GetProperty("id").GetInt64());
+        await Prompted("after"); // no session/cancel before it
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.True(await agent.Silent());
+    }
+
+    // Q2 P1 on #8353: the turn's own idle ends it while its session/cancel still waits behind a refusal's write. The stale cancel is
+    // dropped there, so it is never written later into whatever turn follows, where its session scope would abort it.
+    [Fact]
+    public async Task A_cancel_still_waiting_when_its_turn_goes_idle_is_dropped_and_never_written_later()
+    {
+        var held = await StuckRuntimeTurn();
+        agent.HoldOn = "elicitation-not-offered";
+        agent.Say("""{"jsonrpc":"2.0","id":900,"method":"elicitation/create","params":{"sessionId":"sess_1","mode":"form"}}""");
+        await agent.Holding.Task.WaitAsync(HangGuard); // its refusal holds the transport, so the cancel waits behind it
+        Advance(31);
+        await CancelQueued(); // the watch sends the cancel, which waits for the transport
+        Runtime("assistant.idle");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-end:aborted").AsTask().WaitAsync(HangGuard);
+        agent.Hold.SetResult();
+        Assert.Equal(900, (await agent.Next()).GetProperty("id").GetInt64());
+        await Prompted("after"); // no session/cancel before it
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.True(await agent.Silent());
+    }
+
+    // Q8 P1 on #8353: the watch picks the stuck turn while an answer's response is still being written; the turn's own idle then ends it and
+    // mail moves on. The session-scoped cancel must not follow, or it would abort the successor's turn.
+    [Fact]
+    public async Task A_stuck_runtime_turn_that_ends_while_its_cancel_waits_is_not_cancelled_after_mail_moves_on()
+    {
+        var held = await StuckRuntimeTurn();
+        AskPermission("7");
+        var q = await Asked();
+        agent.HoldOn = "\"result\"";
+        var answer = adapter.AnswerAsync(q, Answer(q, "allow_once"), default);
+        await agent.Holding.Task.WaitAsync(HangGuard);
+        Advance(31);
+        Assert.True(await agent.Silent()); // the watch now waits behind the answer's write
+        Runtime("assistant.idle");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind.StartsWith("turn-end", StringComparison.Ordinal)).AsTask().WaitAsync(HangGuard);
+        agent.Hold.SetResult();
+        Assert.Equal(7, (await agent.Next()).GetProperty("id").GetInt32());
+        Assert.Equal(Outcome.Answered, (await answer.WaitAsync(HangGuard)).Outcome);
+        var prompt = await Prompted("after");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.True(await agent.Silent()); // no session/cancel
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "question", "turn-end:idle", "question-answered", "turn-start", "turn-end:end_turn"], await Events(7));
+    }
+
+    // #8353 Hhzjt: an open question alone keeps a runtime turn from being stuck, with no answer write in flight to hold the cancel back.
+    [Fact]
+    public async Task A_runtime_turn_with_an_open_question_is_not_cancelled_past_the_stuck_bound()
+    {
+        var held = await StuckRuntimeTurn();
+        AskPermission("7");
+        await Asked();
+        Advance(31);
+        Assert.True(await agent.Silent());
+        Advance(31);
+        Assert.True(await agent.Silent()); // no session/cancel, and the turn is not closed
+        Assert.Equal("acp-run-1", adapter.Running?.Turn);
+        Assert.False(held.IsCompleted);
+    }
+
+    // #8353 Hhzig: a zero or negative bound would cancel at once or spin the watch, and a negative delay throws inside it, unmonitored.
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(-1, 1)]
+    [InlineData(1, 0)]
+    [InlineData(1, -1)]
+    public void The_stuck_bounds_must_be_positive(int stuckMs, int everyMs) => Assert.Throws<ArgumentOutOfRangeException>(() =>
+        new CopilotAcpAdapter(new AcpClient(agent), @"C:\work") { StuckRuntimeTurn = TimeSpan.FromMilliseconds(stuckMs), StuckCheckEvery = TimeSpan.FromMilliseconds(everyMs) });
+
+    // #8353 HjKHO: the check period goes to Task.Delay, which throws inside the watch past its maximum (uint.MaxValue - 1 ms), leaving the turn
+    // unwatched; refused when set instead. The maximum itself is accepted. Below 1 ms (HmCf3) Task.Delay waits nothing and the watch spins.
+    [Fact]
+    public void The_stuck_check_period_must_fit_a_delay()
+    {
+        var max = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new CopilotAcpAdapter(new AcpClient(agent), @"C:\work") { StuckCheckEvery = TimeSpan.FromTicks(1) });
+        Assert.Equal(TimeSpan.FromMilliseconds(1), new CopilotAcpAdapter(new AcpClient(agent), @"C:\work") { StuckCheckEvery = TimeSpan.FromMilliseconds(1) }.StuckCheckEvery);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new CopilotAcpAdapter(new AcpClient(agent), @"C:\work") { StuckCheckEvery = max + TimeSpan.FromMilliseconds(1) });
+        Assert.Throws<ArgumentOutOfRangeException>(() => new CopilotAcpAdapter(new AcpClient(agent), @"C:\work") { StuckCheckEvery = TimeSpan.MaxValue });
+        Assert.Equal(max, new CopilotAcpAdapter(new AcpClient(agent), @"C:\work") { StuckCheckEvery = max }.StuckCheckEvery);
+    }
+
+    // P2 on #8353: an earlier answer's write stalls while the turn is stuck and no idle ever comes. The watch cannot send the cancel behind
+    // it, but the second bound still closes the turn, with no session/cancel, so mail moves on once the transport frees.
+    [Fact]
+    public async Task A_stuck_runtime_turn_whose_cancel_cannot_start_still_closes_at_the_second_bound()
+    {
+        var held = await StuckRuntimeTurn();
+        AskPermission("7");
+        var q = await Asked();
+        agent.HoldOn = "\"result\"";
+        var answer = adapter.AnswerAsync(q, Answer(q, "allow_once"), default);
+        await agent.Holding.Task.WaitAsync(HangGuard);
+        Advance(31);
+        Assert.True(await agent.Silent()); // the watch now waits behind the answer's write
+        await Watched(w => w.Pending == At(31));
+        Advance(31);
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-end:aborted").AsTask().WaitAsync(HangGuard);
+        agent.Hold.SetResult();
+        Assert.Equal(7, (await agent.Next()).GetProperty("id").GetInt32());
+        Assert.Equal(Outcome.Answered, (await answer.WaitAsync(HangGuard)).Outcome);
+        await Prompted("after"); // no session/cancel before it
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.True(await agent.Silent());
+    }
+
+    // #8353 HjKIX: the cancel waits behind a stalled answer, and the turn then shows life (an update, or a question opened and claimed). When
+    // it is stuck again, the queued cancel's old stamp must not close it at once: it gets a fresh second bound from then.
+    [Fact]
+    public async Task A_stuck_runtime_turn_that_shows_life_while_its_cancel_waits_gets_a_fresh_second_bound()
+    {
+        var held = await StuckRuntimeTurn();
+        AskPermission("7");
+        var q = await Asked();
+        agent.HoldOn = "\"result\"";
+        var answer = adapter.AnswerAsync(q, Answer(q, "allow_once"), default);
+        await agent.Holding.Task.WaitAsync(HangGuard);
+        Advance(31);
+        Assert.True(await agent.Silent()); // the cancel now waits behind the answer's write
+        await Watched(w => w.Pending == At(31));
+        Advance(1);
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"still here"}}}}""");
+        await Watched(w => w.Seen == At(32));
+        Advance(30); // stuck again, 31 minutes after the cancel was queued
+        await Watched(w => w.Pending == At(62));
+        Assert.True(await agent.Silent());
+        Assert.Equal("acp-run-1", adapter.Running?.Turn); // not closed on the stale stamp
+        Advance(30);
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-end:aborted").AsTask().WaitAsync(HangGuard);
+        agent.Hold.SetResult();
+        Assert.Equal(7, (await agent.Next()).GetProperty("id").GetInt32());
+        Assert.Equal(Outcome.Answered, (await answer.WaitAsync(HangGuard)).Outcome);
+        await Prompted("after"); // no session/cancel before it
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.True(await agent.Silent());
     }
 
     // #8288 row 2 (N2): the slash commands the runtime lists (ACP available_commands_update) are the session's commands[], each update

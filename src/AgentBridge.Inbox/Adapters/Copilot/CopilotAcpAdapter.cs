@@ -114,8 +114,40 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     Turn? current, writing; // writing: its prompt write has started; current: written, awaiting its stopReason
     // #8288 row 1: a turn the runtime started itself (a scheduled prompt, background work), from its assistant.turn_start to its assistant.idle.
     // It holds prompts as our own turn does, and its questions bind to it. Never one while ours is writing or running.
-    sealed record RuntimeTurn(string Id, DateTimeOffset Since) { public readonly List<Op> Steered = []; }
+    // Seen: its last session/update (or start); Cancelled: StuckRuntimeTurn passed with none, and session/cancel was sent for it.
+    sealed class RuntimeTurn(string id, DateTimeOffset since)
+    {
+        public string Id => id;
+        public DateTimeOffset Since { get; } = since;
+        public DateTimeOffset Seen = since;
+        public bool Cancelled;
+        // When its cancel began waiting behind an answer or steer still being written (#8353): the second bound runs from here.
+        public DateTimeOffset? Pending;
+        public readonly List<Op> Steered = [];
+        // Its session/cancel write, abandoned at the second bound; Released: that write's responding and holdPrompts were given back.
+        public readonly CancellationTokenSource Write = new();
+        public int Released;
+    }
     RuntimeTurn? runtime;
+    // For tests (#8353 HmCha): what the watch last recorded of the runtime turn, so a test moves its clock only after the watch did.
+    internal (DateTimeOffset Seen, DateTimeOffset? Pending)? RuntimeWatch { get { lock (gate) { return runtime is { } r ? (r.Seen, r.Pending) : null; } } }
+    // §11.2 item 5: a runtime turn whose end is never seen would hold mail for ever. One with no session/update for StuckRuntimeTurn (the
+    // keeper's long-turn bound, KeeperWatch.After) is sent session/cancel and ends interrupted ("aborted") on its next assistant.idle, or once
+    // a second bound passes without one. A turn with an open question waits on a person, not stuck. Checked every StuckCheckEvery.
+    // Both must be positive: zero would cancel every runtime turn at once or spin the watch, and a negative delay throws inside it.
+    // StuckCheckEvery also feeds Task.Delay, which throws above uint.MaxValue - 1 ms and would leave the watch dead, so it is capped there.
+    public TimeSpan StuckRuntimeTurn { get; init { ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(value, TimeSpan.Zero); field = value; } } = KeeperWatch.After;
+    public TimeSpan StuckCheckEvery
+    {
+        get;
+        init
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(value, TimeSpan.FromMilliseconds(1)); // Task.Delay waits nothing below 1 ms
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(value, MaxDelay);
+            field = value;
+        }
+    } = KeeperWatch.Every;
+    internal static readonly TimeSpan MaxDelay = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
     string? pendingPrompt;
     long runs;
     // #8288 row 9 (N9): background work the session still runs. `settling`: the main loop went idle (assistant.idle) but the session has not
@@ -951,6 +983,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     {
         lock (gate)
         {
+            // Only before its cancel: a runtime that streams on after one still ends within the second bound.
+            if (method == "session/update" && runtime is { Cancelled: false } run && Text(p, "sessionId") == sessionId) { run.Seen = Clock(); }
             var update = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("update", out var up) ? up : default;
             if (method == "session/update" && Text(update, "sessionUpdate") == "config_option_update" && Text(p, "sessionId") is { } of
                 && update.TryGetProperty("configOptions", out var options) && options.ValueKind == JsonValueKind.Array)
@@ -1084,6 +1118,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (Text(p, "type") == "user.message" && writing is null && current is null && runtime is null) { pendingPrompt = Text(data, "content"); }
         }
         if (notice is not null) { Scheduled?.Invoke(notice); return; }
+        RuntimeTurn? stale = null;
         lock (gate)
         {
             if (sessionId is null || Text(p, "sessionId") != sessionId || lost || writing is not null || current is not null) { return; }
@@ -1094,21 +1129,106 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                     Transcript?.Begin(TurnKind.Scheduled, pendingPrompt);
                     pendingPrompt = null;
                     Emit("turn-start", null, null, turnId: runtime.Id);
+                    _ = WatchRuntimeAsync(runtime);
                     ArmSteer();
                     return;
                 case "assistant.idle" when runtime is { } r:
-                    foreach (var steered in r.Steered) { steered.Now.Settled = true; }
-                    orphaned = EndUnderGate(r.Id);
-                    Transcript?.End(sessionId);
                     var aborted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("aborted", out var a) && a.ValueKind == JsonValueKind.True;
-                    Emit("turn-end:" + (aborted ? "aborted" : "idle"), null, null, turnId: r.Id);
-                    runtime = null;
+                    orphaned = EndRuntimeUnderGate(r, aborted || r.Cancelled);
+                    stale = r.Cancelled ? r : null;
                     break;
                 default: return;
             }
         }
+        // Q2 P1: a cancel still waiting for the transport is session-scoped and would abort whatever turn follows; drop it.
         Transcript?.Flush();
-        _ = Task.Run(async () => { await CloseOrphansAsync(orphaned); await PumpAsync(); });
+        stale?.Write.Cancel();
+        Settle(orphaned);
+    }
+    Asked[] EndRuntimeUnderGate(RuntimeTurn r, bool aborted)
+    {
+        foreach (var steered in r.Steered) { steered.Now.Settled = true; }
+        var orphaned = EndUnderGate(r.Id);
+        Transcript?.End(sessionId!);
+        Emit("turn-end:" + (aborted ? "aborted" : "idle"), null, null, turnId: r.Id);
+        runtime = null;
+        return orphaned;
+    }
+    void Settle(Asked[] orphaned) => _ = Task.Run(async () => { await CloseOrphansAsync(orphaned); await PumpAsync(); });
+    async Task WatchRuntimeAsync(RuntimeTurn r)
+    {
+        while (true)
+        {
+            await Task.Delay(StuckCheckEvery);
+            bool abandon;
+            lock (gate)
+            {
+                if (runtime != r) { return; }
+                if (!Stuck(r)) { continue; }
+                if (!r.Cancelled && r.Pending is null) { r.Pending = Clock(); _ = CancelWhenFreeAsync(r); continue; }
+                // Life since the cancel was queued (an update, or a question opened and then claimed before its write could take `responding`):
+                // stuck again, it gets a fresh second bound from now, not the stale stamp; the queued cancel still decides again when it starts.
+                if (!r.Cancelled && r.Seen > r.Pending) { r.Pending = Clock(); continue; }
+                abandon = r.Cancelled || Clock() - r.Pending >= StuckRuntimeTurn;
+                if (!abandon) { continue; }
+                Settle(EndRuntimeUnderGate(r, true)); // no idle followed the cancel, or it never got to start: closed, so mail moves on
+            }
+            Transcript?.Flush();
+            // A cancel still waiting on the transport, or still waiting to start, is abandoned, so it is never written later into the
+            // successor's turn, and mail is released now rather than when the stalled write gives up (#8353).
+            r.Write.Cancel();
+            if (r.Cancelled) { ReleaseCancel(r); }
+            return;
+        }
+    }
+    // After any answer still being written, as CancelAsync does, and decided again under it: the turn may have ended meanwhile and mail
+    // moved on, and session/cancel is session-scoped, so a stale one would abort the successor's turn. Apart from the watch, so a stalled
+    // write ahead of it cannot hold off the second bound (#8353).
+    async Task CancelWhenFreeAsync(RuntimeTurn r)
+    {
+        while (true)
+        {
+            try { await responding.WaitAsync(r.Write.Token); }
+            catch (OperationCanceledException) { return; } // the second bound closed the turn first; nothing is held
+            string? session = null;
+            lock (gate)
+            {
+                var stuck = runtime == r && Stuck(r);
+                // Not while a steer is out: one paused at its mark would be written after the cancel, into the turn being aborted (#9273).
+                // Its Pending is kept, so the second bound still runs, and the cancel is tried again after the steer (#8353 HmCgc).
+                if (!stuck || !steering) { r.Pending = null; } // the watch may try again, with a fresh bound
+                // holdPrompts keeps any next prompt back until the cancel is written, even if the turn's own idle ends it first.
+                // cancelling too, so urgent mail is not steered into the turn being aborted (#8353 HIAhr).
+                if (stuck && !steering) { (r.Cancelled, r.Seen, session, holdPrompts, cancelling) = (true, Clock(), sessionId!, holdPrompts + 1, r.Id); }
+                else { responding.Release(); }
+                if (!stuck) { return; }
+            }
+            if (session is not null) { await CancelRuntimeAsync(r, session); return; }
+            try { await Task.Delay(StuckCheckEvery, r.Write.Token); }
+            catch (OperationCanceledException) { return; }
+        }
+    }
+    // Under gate: no session/update for the stuck bound, and no open question (a turn waiting on a person is not stuck).
+    bool Stuck(RuntimeTurn r)
+    {
+        var now = Clock();
+        if (!r.Cancelled && questions.Values.Any(q => q.Turn == r.Id)) { r.Seen = now; }
+        return now - r.Seen >= StuckRuntimeTurn;
+    }
+    // Holds `responding` and one holdPrompts, taken by the watch. A failed write leaves the transport closing, which ends the turn.
+    async Task CancelRuntimeAsync(RuntimeTurn r, string session)
+    {
+        try { await acp.NotifyAsync("session/cancel", new AcpCancel(session), AcpJson.Default.AcpCancel, r.Write.Token); }
+        catch (Exception e) when (e is not OutOfMemoryException) { }
+        finally { ReleaseCancel(r); }
+    }
+    // Once per turn: by the write's end or, if it is still stalled, by the second bound.
+    void ReleaseCancel(RuntimeTurn r)
+    {
+        if (Interlocked.Exchange(ref r.Released, 1) != 0) { return; }
+        lock (gate) { holdPrompts--; }
+        responding.Release();
+        _ = PumpAsync();
     }
     // session/request_permission for our session becomes one open question, bound to the turn it was asked in. Its id is derived from this
     // incarnation and the agent's request id, so a duplicate keeps its mapping, a replay after it was answered or closed never reopens it,
