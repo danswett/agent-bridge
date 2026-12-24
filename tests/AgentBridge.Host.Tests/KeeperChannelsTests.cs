@@ -223,6 +223,27 @@ public sealed class KeeperChannelsTests
         Assert.Null(channels.ContextOf(Session, now));
     }
 
+    // #9772 CCR: context use is optional on a roster row, so publishing it never depends on the inbox: with no usage cached the session is not
+    // looked up at all, and a lookup that fails is unknown, not a failed roster.
+    [Fact]
+    public void Context_use_never_looks_up_a_session_without_usage_and_a_failed_lookup_is_unknown()
+    {
+        var lookups = 0;
+        var fail = false;
+        var channels = new KeeperChannels(s => { lookups++; if (fail) { throw new IOException("inbox locked"); } return s == Session ? request : null; });
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+
+        Assert.Null(channels.ContextOf(Session, now));
+        Assert.Equal(0, lookups);
+
+        channels.Report(keeper, JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null, new KeeperUsage(1200, 200000))), now);
+        Assert.NotNull(channels.ContextOf(Session, now));
+        fail = true;
+        Assert.Null(channels.ContextOf(Session, now));
+    }
+
     // A connection that broke between the open check and the send is the same as none: the stop then terminates the keeper.
     [Fact]
     public async Task A_send_on_a_broken_connection_is_answered_false()
