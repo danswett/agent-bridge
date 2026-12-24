@@ -61,6 +61,8 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
     // I/O success does not recover state omitted by a skim or dropped line. Only a
     // restart that parses the entire transcript can establish complete evidence.
     public bool Complete { get; private set; }
+    // A line of the parsed part dropped (oversized) since the last restart: lost, unlike the skimmed part of a bounded cold read.
+    public bool Dropped { get; private set; }
 
     // Tests: how many times the file was opened.
     internal int Opens { get; private set; }
@@ -133,6 +135,7 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
             _readEpoch = Guid.NewGuid();
             sink.Reset();
             Complete = true;
+            Dropped = false;
             _offset = 0;
             _aligned = true;
             _anchorLength = 0;
@@ -153,7 +156,7 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
             var skimEnd = Math.Min(parseFrom, from + options.MaxSkimBytes);
             // Lines that start before the window are skimmed whole, so the line straddling
             // its edge is neither lost nor seen twice.
-            (position, aligned) = Scan(stream, from, length, aligned, stopAtLineStart: skimEnd, sink.Skim, sink);
+            (position, aligned) = Scan(stream, from, length, aligned, stopAtLineStart: skimEnd, sink.Skim, sink, parsing: false);
             if (position < skimEnd || (position < parseFrom && skimEnd < parseFrom))
             {
                 // Skim budget spent (or one line longer than all of it): jump to the
@@ -165,7 +168,7 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
         }
         // A trailing line with no newline yet stays unread: the offset stops just past the
         // last newline, so it is read whole once it is finished.
-        (_offset, _aligned) = Scan(stream, position, length, aligned, stopAtLineStart: long.MaxValue, sink.Parse, sink);
+        (_offset, _aligned) = Scan(stream, position, length, aligned, stopAtLineStart: long.MaxValue, sink.Parse, sink, parsing: true);
         AfterParse?.Invoke();
         _anchorLength = ReadAnchor(stream, _offset, _anchor);
         return restart ? TailOutcome.Restarted : TailOutcome.Appended;
@@ -201,7 +204,7 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
     // fragment of a line that began earlier and is dropped. Stops once a line starts at or
     // beyond stopAtLineStart. Lines over MaxLineBytes are dropped, not buffered: the sink is
     // told of each with its first bytes, all of it that is kept.
-    (long Consumed, bool Aligned) Scan(FileStream stream, long start, long end, bool aligned, long stopAtLineStart, Action<ReadOnlyMemory<byte>> onLine, ILineSink sink)
+    (long Consumed, bool Aligned) Scan(FileStream stream, long start, long end, bool aligned, long stopAtLineStart, Action<ReadOnlyMemory<byte>> onLine, ILineSink sink, bool parsing)
     {
         if (start >= end) { return (start, aligned); }
         stream.Seek(start, SeekOrigin.Begin);
@@ -253,7 +256,7 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
                                 onLine(whole);
                             }
                         }
-                        if (oversized) { Complete = false; sink.Dropped(head.Line()); }
+                        if (oversized) { Complete = false; Dropped |= parsing; sink.Dropped(head.Line()); }
                     }
                     dropping = false;
                     oversized = false;

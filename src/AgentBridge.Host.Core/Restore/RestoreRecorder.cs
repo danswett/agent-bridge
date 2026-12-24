@@ -382,6 +382,20 @@ public sealed class RestoreRecorder : IRestorePending, ISessionRestorer, IAsyncD
         }
     }
 
+    // Why restore is not settled for this run (a switch's health gate, SwitchHealthReport): not started, failed, or its record
+    // unreadable, so what it owes is unknown; null once it started from a record it read (or none).
+    public string? Unsettled
+    {
+        get
+        {
+            lock (gate)
+            {
+                return failed ? "restore failed to start" : unreadable ? "the restore record could not be read"
+                    : !running ? "restore has not started" : null;
+            }
+        }
+    }
+
     // After the source's first discovery pass (SessionSource.StartAsync). Whatever stops it is said,
     // and leaves this run keeping every worktree: what is owed is unknown then, and unknown is never
     // read as nothing owed. The host goes on serving: a record that stopped it at start would stop it
@@ -575,10 +589,11 @@ public sealed class RestoreRecorder : IRestorePending, ISessionRestorer, IAsyncD
     // Before the source's first pass (Program): every restored session's boundary held on it, so a
     // host started again after a restore never publishes the interrupted run's question as asked, and
     // answerable (Engineering's second-family review of #837). Held, not shown: the badge and Continue
-    // were that run's. An unreadable record holds none; Start sets it aside.
-    public static void HoldBoundaries(string path, IRestoreMarks marks)
+    // were that run's. An unreadable record holds none, and why is returned; Start sets it aside. Null otherwise (none is no problem).
+    public static string? HoldBoundaries(string path, IRestoreMarks marks)
     {
-        if (RestoreFiles.Read(path).File is not { } file) { return; }
+        var (file, problem) = RestoreFiles.Read(path);
+        if (file is null) { return problem; }
         var interrupted = InterruptedAt(file);
         foreach (var (id, at) in Boundaries(file))
         {
@@ -586,6 +601,7 @@ public sealed class RestoreRecorder : IRestorePending, ISessionRestorer, IAsyncD
             // questions kept, those are told by identity; without (an older record), by time.
             marks.Hold(id, new SessionRestored { At = at, Cause = RestoreCause.Crash }, interrupted.GetValueOrDefault(id));
         }
+        return null;
     }
 
     // The resume path, once the launcher exists (it is made after the recorder): what this start found

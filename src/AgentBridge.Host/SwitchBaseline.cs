@@ -13,6 +13,9 @@ namespace AgentBridge.Host;
 // switch without a baseline fails its health gate. Null when written, otherwise why not.
 static class SwitchBaseline
 {
+    // A switch restart's marks: the baseline, then (only once it is written) the profile's next host as the successor.
+    public static string? ForSwitch(string profile, string? root, string transaction, long generation, string machine, ISessionSource sessions) =>
+        Write(root, transaction, generation, machine, sessions) ?? SwitchHealthReport.MarkSuccessor(profile, transaction, generation);
     // self is this host's process (id, start in UTC ticks) and now the clock; both default to the real ones.
     public static string? Write(string? root, string transaction, long generation, string machine, ISessionSource sessions,
         (int Pid, long Started)? self = null, TimeProvider? time = null)

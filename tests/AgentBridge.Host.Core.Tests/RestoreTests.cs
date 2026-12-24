@@ -326,6 +326,25 @@ public sealed class RestoreTests : IDisposable
         Assert.Equal("run2", Written().Instance);
     }
 
+    // U4b: a switch's health gate asks whether restore settled (SwitchHealthReport); from an unreadable record it did not,
+    // and the boundaries held before the first pass say why.
+    [Fact]
+    public async Task Restore_is_settled_only_once_started_from_a_record_it_read()
+    {
+        await using (var r = Recorder())
+        {
+            Assert.Null(RestoreRecorder.HoldBoundaries(Record, marks));
+            Assert.Equal("restore has not started", r.Unsettled);
+            r.Start();
+            Assert.Null(r.Unsettled);
+        }
+        File.WriteAllText(Record, "{ not json");
+        Assert.NotNull(RestoreRecorder.HoldBoundaries(Record, marks));
+        await using var again = Recorder();
+        again.Start();
+        Assert.Equal("the restore record could not be read", again.Unsettled);
+    }
+
     // Engineering on #837: a record holding a field longer than the host ever writes (a 70,000
     // character title) is set aside as malformed, as any unreadable record: read, it made
     // machine.restore larger than a message, and hello could not be sent.

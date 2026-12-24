@@ -63,6 +63,9 @@ public sealed class SessionSourceOptions
     // can change it there. Null outside tests.
     public Action<string>? AfterRegistrationRead { get; init; }
 
+    // Runs before a session's tracker reads it, by the session's id, so a test can fail that read. Null outside tests.
+    internal Action<string>? BeforeTrackerUpdate { get; init; }
+
     // The host's permissions.remoteApproval: whether Copilot's permission prompts are offered
     // to other devices to approve or deny. Off, they show as answered only at the machine.
     public bool CopilotRemoteApproval { get; init; } = true;

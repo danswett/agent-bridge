@@ -152,7 +152,12 @@ public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt)
         || StartedAt is { } started && startedTicks is { } ticks && SameStart(started.UtcTicks, ticks));
 }
 
-public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete);
+// TranscriptDropped: a record of the transcript's parsed part was dropped, which an intentionally bounded cold read is not.
+public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete)
+{
+    public bool TranscriptDropped { get; init; }
+    public bool TranscriptMissing { get; init; }
+}
 public sealed record SessionStopSafetySnapshot(long Generation, DiscoveryHeld? Held, IReadOnlyList<SessionStopSafety> Sessions);
 
 public enum SessionChangeKind { Upserted, Removed }
