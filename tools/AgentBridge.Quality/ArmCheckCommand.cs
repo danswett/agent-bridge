@@ -12,7 +12,8 @@ sealed class AutoArmConfig
     /// <summary>
     /// Each receipt context's model prefix: a receipt is clean only when its description starts with
     /// it, then the model's version, then CLEAN and FULL (any ':' or ',' between), and any sha it names
-    /// is the head. DELTA, carry, remerge, partial or qualified reads, Opus and Copilot never count.
+    /// is the head; or CLEAN and DELTA after a CLEAN FULL on an earlier commit (see the three-argument Clean).
+    /// Carry, remerge, partial or qualified reads, Opus and Copilot never count.
     /// </summary>
     public Dictionary<string, string> ReceiptPrefixes { get; set; } = new(StringComparer.Ordinal)
     {
@@ -42,12 +43,25 @@ sealed class AutoArmConfig
     static readonly Regex Carried = new(@"\s*\(carried from [0-9a-f]{7,40}\)\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     // A status sits on the head commit, so a receipt that names no sha is about the head; one that names a sha must name the head.
-    public bool Clean(StatusFact? receipt, string head) => receipt is { State: "success", Description: { } text }
+    public bool Clean(StatusFact? receipt, string head) => Read(receipt, head, "FULL");
+
+    /// <summary>
+    /// The one clean match for arm-check and everything that judges through it (landing-plan, merge-step): a CLEAN FULL read
+    /// of the head, or a CLEAN DELTA read of it when <paramref name="earlier"/> (this pull request's own earlier commits,
+    /// each with its allowed posters' receipts) holds a CLEAN FULL read in the same context on a commit whose sha it names
+    /// (#9875, owner A: README's "a re-push after a CLEAN review is a Delta", applied to merge readiness).
+    /// </summary>
+    public bool Clean(StatusFact? receipt, string head, IEnumerable<(string Oid, StatusFact Receipt)> earlier) =>
+        Clean(receipt, head) || (Read(receipt, head, "DELTA")
+            && earlier.Any(e => e.Receipt.Context == receipt!.Context && Clean(e.Receipt, e.Oid)));
+
+    // The tier word itself is the read's kind; any other qualifier, DELTA beside FULL included, still fails it.
+    bool Read(StatusFact? receipt, string sha, string tier) => receipt is { State: "success", Description: { } text }
         && ReceiptPrefixes.TryGetValue(receipt.Context, out var prefix)
-        && Regex.Match(text, @"\A" + Regex.Escape(prefix) + @"[\w.\-]+[:,]?\s+CLEAN[:,]?\s+FULL\b(?<rest>.*)\z",
+        && Regex.Match(text, @"\A" + Regex.Escape(prefix) + @"[\w.\-]+[:,]?\s+CLEAN[:,]?\s+(?<tier>" + tier + @")\b(?<rest>.*)\z",
             RegexOptions.CultureInvariant | RegexOptions.Singleline) is { Success: true } match
-        && Sha.Matches(Carried.Replace(match.Groups["rest"].Value, "")).All(s => head.StartsWith(s.Value, StringComparison.OrdinalIgnoreCase))
-        && !Qualified.IsMatch(text);
+        && Sha.Matches(Carried.Replace(match.Groups["rest"].Value, "")).All(s => sha.StartsWith(s.Value, StringComparison.OrdinalIgnoreCase))
+        && !Qualified.IsMatch(text.Remove(match.Groups["tier"].Index, match.Groups["tier"].Length));
 }
 
 static class ArmCheckCommand
@@ -278,7 +292,8 @@ static class ArmCheckCommand
         // a failed receipt beneath it (merge-rule reads the REST history then), so it refuses here.
         if (MergeRuleCommand.ReceiptsHidden(config, pr))
             no.Add("incomplete a receipt context's newest status isn't an allowed poster's, so it may hide a failed receipt");
-        foreach (var receipt in receipts.OfType<StatusFact>().Where(r => !config.AutoArm.Clean(r, at)))
+        var earlier = EarlierReceipts(config, json, head, receiptContexts);
+        foreach (var receipt in receipts.OfType<StatusFact>().Where(r => !config.AutoArm.Clean(r, at, earlier)))
             no.Add($"receipt-not-clean {receipt.Context} is {receipt.State} on {head}: {receipt.Description}");
         if (threads.GetProperty("nodes").EnumerateArray().Any(t => !t.GetProperty("isResolved").GetBoolean()
             && t.GetProperty("comments").GetProperty("nodes").EnumerateArray().FirstOrDefault() is { ValueKind: JsonValueKind.Object } first
@@ -325,10 +340,32 @@ static class ArmCheckCommand
             warning = $"sensitive WHOLE={whole} is over the soft {soft}";
 
         // Guard 7: a sensitive change needs both receipts clean, each with its context's model prefix.
-        if (sensitive && !receipts.All(r => config.AutoArm.Clean(r, at)))
+        if (sensitive && !receipts.All(r => config.AutoArm.Clean(r, at, earlier)))
             no.Add($"families a sensitive change needs both receipts clean on {head}: "
                 + string.Join(", ", config.AutoArm.ReceiptPrefixes.Select(p => $"{p.Key} {p.Value}*")));
         return no;
+    }
+
+    // The receipts on this pull request's own earlier commits (its complete `history`, oldest first, ending at the head),
+    // each context's newest from an allowed poster. A history that is missing, cut short or not ending at the head gives
+    // none, so a DELTA read never counts on it.
+    static List<(string Oid, StatusFact Receipt)> EarlierReceipts(MergeRuleConfig config, JsonElement json, string head, string[] contexts)
+    {
+        if (!json.TryGetProperty("history", out var history) || !Complete(history))
+            return [];
+        var commits = history.GetProperty("nodes").EnumerateArray().Select(n => n.GetProperty("commit")).ToList();
+        if (commits.Count == 0 || commits[^1].GetProperty("oid").GetString() != head)
+            return [];
+        return [.. commits.SkipLast(1)
+            .Where(c => c.GetProperty("status") is { ValueKind: JsonValueKind.Object })
+            .SelectMany(c => c.GetProperty("status").GetProperty("contexts").EnumerateArray().Select(x => (Oid: c.GetProperty("oid").GetString() ?? "", Status: x)))
+            .Where(x => contexts.Contains(x.Status.GetProperty("context").GetString())
+                && x.Status.TryGetProperty("creator", out var who) && who.ValueKind == JsonValueKind.Object
+                && config.IndependentReview.Posters.Contains(who.GetProperty("login").GetString() ?? "", StringComparer.OrdinalIgnoreCase))
+            .Select(x => (x.Oid, new StatusFact(x.Status.GetProperty("context").GetString()!,
+                (x.Status.TryGetProperty("state", out var s) ? s.GetString() ?? "" : "").ToLowerInvariant(),
+                x.Status.TryGetProperty("description", out var d) && d.ValueKind == JsonValueKind.String ? d.GetString() : null,
+                x.Status.GetProperty("creator").GetProperty("login").GetString(), DateTimeOffset.MinValue)))];
     }
 
     static bool Complete(JsonElement connection) => connection.TryGetProperty("totalCount", out var total)

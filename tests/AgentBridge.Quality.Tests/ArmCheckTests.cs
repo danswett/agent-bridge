@@ -335,6 +335,79 @@ public sealed class ArmCheckTests : IDisposable
     public void Guard2_a_wrong_sha_or_a_partial_read_is_not_clean(string context, string description) =>
         No("receipt-not-clean", Run(pr => Status(pr, context)["description"] = description.Replace("HEAD40", Head, StringComparison.Ordinal)));
 
+    // #9875 (owner A): a CLEAN DELTA read of the head counts on a sensitive change when an earlier commit on this pull request's
+    // own commit list has a CLEAN FULL read in the same context. Anything else stays not clean (fail closed).
+    const string Earlier = "2222222222222222222222222222222222222222";
+
+    static void History(JsonNode pr, params (string Context, string Description, string Poster)[] earlier)
+    {
+        var contexts = new JsonArray(earlier.Select(e => (JsonNode)new JsonObject
+        {
+            ["context"] = e.Context, ["state"] = "SUCCESS", ["description"] = e.Description.Replace("OLD8", Earlier[..8], StringComparison.Ordinal),
+            ["creator"] = new JsonObject { ["login"] = e.Poster },
+        }).ToArray());
+        pr["history"] = new JsonObject
+        {
+            ["totalCount"] = 2,
+            ["nodes"] = new JsonArray(
+                new JsonObject { ["commit"] = new JsonObject { ["oid"] = Earlier, ["status"] = new JsonObject { ["contexts"] = contexts } } },
+                new JsonObject { ["commit"] = new JsonObject { ["oid"] = Head, ["status"] = null } }),
+        };
+    }
+
+    const string FullGpt = "gpt-6.1-sol CLEAN FULL @OLD8", FullSonnet = "claude-sonnet-5.5 CLEAN FULL exact head";
+
+    [Theory]
+    [InlineData("independent-review", "gpt-6.1-sol CLEAN DELTA exact head HEAD40; no introduced P1")]
+    [InlineData("independent-review", "gpt-6.1-sol: CLEAN, DELTA @HEAD8")]
+    [InlineData("independent-review-2", "claude-sonnet-5.5 CLEAN DELTA exact head")]
+    public void Guard7_a_clean_delta_at_the_head_counts_after_a_clean_full_read_on_an_earlier_commit_of_the_pull_request(string context, string delta) =>
+        Clear(Run(pr =>
+        {
+            SetFile(pr, "AGENTS.md", 10);
+            History(pr, ("independent-review", FullGpt, "agent-bridge-receipts"), ("independent-review-2", FullSonnet, "danswett"));
+            Status(pr, context)["description"] = delta.Replace("HEAD40", Head, StringComparison.Ordinal).Replace("HEAD8", Head[..8], StringComparison.Ordinal);
+        }));
+
+    [Theory]
+    [InlineData("no-history", "gpt-6.1-sol CLEAN DELTA exact head")]
+    [InlineData("no-full", "gpt-6.1-sol CLEAN DELTA exact head")]
+    [InlineData("delta-only", "gpt-6.1-sol CLEAN DELTA exact head")]
+    [InlineData("other-sha", "gpt-6.1-sol CLEAN DELTA exact head")]
+    [InlineData("other-context", "gpt-6.1-sol CLEAN DELTA exact head")]
+    [InlineData("untrusted", "gpt-6.1-sol CLEAN DELTA exact head")]
+    [InlineData("failed", "gpt-6.1-sol CLEAN DELTA exact head")]
+    [InlineData("full", "gpt-6.1-sol CLEAN DELTA PARTIAL exact head")]
+    [InlineData("full", "gpt-6.1-sol CLEAN DELTA CARRY")]
+    [InlineData("full", "gpt-6.1-sol CLEAN DELTA @DEADBEEF")]
+    [InlineData("full", "gpt-6.1-sol NOT CLEAN DELTA")]
+    [InlineData("full", "claude-opus-5.5 CLEAN DELTA exact head")]
+    public void Guard7_a_delta_without_a_clean_full_read_on_an_earlier_commit_of_its_own_context_is_not_clean(string earlier, string delta)
+    {
+        var result = Run(pr =>
+        {
+            SetFile(pr, "AGENTS.md", 10);
+            switch (earlier)
+            {
+                case "no-full": History(pr); break;
+                case "delta-only": History(pr, ("independent-review", "gpt-6.1-sol CLEAN DELTA @OLD8", "danswett")); break;
+                // A FULL read naming a sha that isn't its commit: a force-pushed head or another pull request's.
+                case "other-sha": History(pr, ("independent-review", "gpt-6.1-sol CLEAN FULL @b886e37f", "danswett")); break;
+                // Only the other context has a FULL read: the DELTA's own context never had one.
+                case "other-context": History(pr, ("independent-review-2", FullSonnet, "danswett")); break;
+                case "untrusted": History(pr, ("independent-review", FullGpt, "someone-else")); break;
+                case "failed":
+                    History(pr, ("independent-review", FullGpt, "danswett"));
+                    pr["history"]!["nodes"]![0]!["commit"]!["status"]!["contexts"]![0]!["state"] = "FAILURE";
+                    break;
+                case "full": History(pr, ("independent-review", FullGpt, "danswett")); break;
+            }
+            Status(pr, "independent-review")["description"] = delta;
+        });
+        No("receipt-not-clean", result);
+        No("families", result);
+    }
+
     // Hex case never matters: the head sha in any case arms, a different sha in any case doesn't.
     [Theory]
     [InlineData("gpt-6.1-sol CLEAN FULL @abcdef12", true)]
