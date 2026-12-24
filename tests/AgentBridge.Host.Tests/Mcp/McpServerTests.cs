@@ -21,6 +21,7 @@ public sealed class McpServerTests
         public readonly List<TimeSpan?> Timeouts = [];
         public bool Open = true;
         public Func<string, JsonNode?> Answer = op => op == "session.get" ? new JsonObject { ["status"] = "idle", ["activity"] = new JsonObject { ["response"] = "r" } } : new JsonObject { ["sessions"] = new JsonArray(), ["outcome"] = "delivered", ["session"] = "s9" };
+        public string? Hang;
         public string? Principal => principal;
         public bool IsOpen => Open;
         public bool Has(string capability) => caps.Contains(capability);
@@ -29,6 +30,8 @@ public sealed class McpServerTests
             Ops.Add(op);
             Data.Add(JsonSerializer.SerializeToNode(data, ProtocolJson.Options));
             Timeouts.Add(timeout);
+            // A host that never answers and ignores the timeout it was given, as a send stuck behind the channel's lock does.
+            if (op == Hang) { return new TaskCompletionSource<JsonElement>().Task; }
             return Task.FromResult(JsonSerializer.SerializeToElement(Answer(op)));
         }
     }
@@ -755,6 +758,65 @@ public sealed class McpServerTests
                         Call(11, "send_to_agent_session", """{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":"x"}"""));
                     string[] allowed = ["sessions.list", "session.get", "session.launch", "launch.options", "usage.get", "fleet.end", "agent.send"];
         Assert.All(conn.Ops, op => Assert.Contains(op, allowed));
+    }
+
+    // FABLE step 5 (interim nudge): urgent mail held behind a headless turn is unreachable by read_inbox, so each tool result says it is
+    // waiting, in a second content item; only when the host offers inbox.waiting, and silently nothing when the host cannot answer.
+    [Fact]
+    public async Task Urgent_mail_held_behind_the_open_turn_is_named_after_each_tool_result()
+    {
+        var conn = new Conn("agent:m/s", "sessions.read", "inbox.waiting");
+        var inner = conn.Answer;
+        conn.Answer = op => op == "inbox.waiting" ? new JsonObject { ["held"] = 3, ["urgent"] = 2, ["minutes"] = 41 } : inner(op);
+        var content = (await RunAsync(With(conn), Call(2, "list_agent_sessions")))[0]["result"]!["content"]!.AsArray();
+        Assert.Equal(2, content.Count);
+        Assert.StartsWith("{", (string?)content[0]!["text"]);
+        Assert.Equal("Slipgates: 2 urgent messages are held for you behind your open turn (running 41 min). read_inbox cannot show them; ending this turn lets the keeper deliver them. Finish or stop any background agents you no longer need, and end the turn.", (string?)content[1]!["text"]);
+        Assert.Equal(["sessions.list", "inbox.waiting"], conn.Ops.Where(o => o is "sessions.list" or "inbox.waiting"));
+        Assert.Equal(TimeSpan.FromSeconds(2), conn.Timeouts[conn.Ops.IndexOf("inbox.waiting")]);
+
+        conn.Answer = op => op == "inbox.waiting" ? new JsonObject { ["held"] = 1, ["urgent"] = 1, ["minutes"] = 7 } : inner(op);
+        Assert.Equal("Slipgates: 1 urgent message is held for you behind your open turn (running 7 min). read_inbox cannot show it; ending this turn lets the keeper deliver it. Finish or stop any background agents you no longer need, and end the turn.",
+            (string?)(await RunAsync(With(conn), Call(6, "list_agent_sessions")))[0]["result"]!["content"]![1]!["text"]);
+
+        conn.Answer = op => op == "inbox.waiting" ? new JsonObject { ["held"] = 1, ["urgent"] = 0, ["minutes"] = 41 } : inner(op);
+        Assert.Single((await RunAsync(With(conn), Call(3, "list_agent_sessions")))[0]["result"]!["content"]!.AsArray());
+        conn.Answer = op => op == "inbox.waiting" ? throw new InvalidOperationException("refused: unknown op") : inner(op);
+        var failed = (await RunAsync(With(conn), Call(4, "list_agent_sessions")))[0]["result"]!;
+        Assert.Null(failed["isError"]);
+        Assert.Single(failed["content"]!.AsArray());
+
+        var older = new Conn("agent:m/s", "sessions.read");
+        Assert.Single((await RunAsync(With(older), Call(5, "list_agent_sessions")))[0]["result"]!["content"]!.AsArray());
+        Assert.DoesNotContain("inbox.waiting", older.Ops);
+    }
+
+    // #8124 review: the nudge's 2 s bounds the whole ask, so a host whose send never completes cannot hold the tool result.
+    [Fact]
+    public async Task A_nudge_the_host_never_answers_gives_up_and_the_result_still_returns()
+    {
+        var conn = new Conn("agent:m/s", "sessions.read", "inbox.waiting") { Hang = "inbox.waiting" };
+        var run = RunAsync(With(conn), Call(2, "list_agent_sessions"));
+        Assert.Same(run, await Task.WhenAny(run, Task.Delay(TimeSpan.FromSeconds(20))));
+        Assert.Single((await run)[0]["result"]!["content"]!.AsArray());
+    }
+
+    // #8124 review: read_inbox asks for the nudge before it takes its session's ingest-log lock, never while holding it.
+    [Fact]
+    public async Task Read_inbox_asks_for_the_nudge_before_it_reads_the_inbox_under_the_ingest_lock()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "mcp-nudge-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var conn = new Conn("agent:m/s", "inbox.read", "inbox.waiting");
+            var inner = conn.Answer;
+            conn.Answer = op => op == "inbox.waiting" ? new JsonObject { ["held"] = 1, ["urgent"] = 1, ["minutes"] = 3 } : inner(op);
+            await RunInAsync(With(conn), folder, Call(2, "read_inbox"));
+            Assert.Single(conn.Ops, op => op == "inbox.waiting");
+            Assert.True(conn.Ops.IndexOf("inbox.waiting") < conn.Ops.IndexOf("inbox.read"), string.Join(",", conn.Ops));
+        }
+        finally { Directory.Delete(folder, true); }
     }
 
     // #6861 S2: read_send_receipt asks agent.receipt on the already-authenticated connection, with the request alone, and answers

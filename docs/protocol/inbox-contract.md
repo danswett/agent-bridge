@@ -207,6 +207,8 @@ The person's app, or a lead (a person-launched lead session, on its own live cre
 
 The host also cancels a stuck turn itself (FABLE-TURNS-REVIEW step 9, `agents.headless.cancelStuckTurns`, on by default): when a session's fresh report shows a turn open, with an epoch and mail held, for 10 minutes while the session has shown no background agent or shell, no open question and no working status for those same 10 minutes, it admits the same exact-turn `cancel-turn` once, with the host as origin and a request derived from the session, turn and epoch, and logs `stuck turn:` with the outcome. Anything running resets the clock. A finished sub-agent is not proof, since a finished agent can be woken again, so a looping turn is reported (`[keeper-turn-long]`) and left to a lead's `turn.cancel`.
 
+An agent session may ask its own host `inbox.waiting` (offered in its hello when the host takes turn reports; answered only for the caller's own attributed session): `{held, urgent, minutes}` from that live report, all zero between turns or once stale. Until the keeper can steer urgent mail into a running turn, the MCP server asks after each tool call and, when `urgent` is above zero, adds a second text item to the result saying that many urgent messages are held behind the open turn, that `read_inbox` cannot show them, and that ending the turn delivers them (FABLE-TURNS-REVIEW step 5, interim).
+
 | State | Copilot | Claude | Codex |
 |---|---|---|---|
 | busy / turn start | Turn/assistant events (Q exact names) [R2] | Streaming messages after send [R7] | `turn/started` [R9] |

@@ -15,6 +15,9 @@ public sealed record KeeperTurn(string Turn, DateTimeOffset Since, int Held, int
 public static class KeeperTurnReport
 {
     public const string Op = "keeper.turn";
+    // FABLE step 5 (interim nudge): an agent session asks its host how much of its own mail is held behind its open turn. Offered in the agent's
+    // hello under the same name when the host takes turn reports.
+    public const string WaitingOp = "inbox.waiting";
     public static readonly TimeSpan Every = TimeSpan.FromSeconds(15), Refresh = TimeSpan.FromMinutes(2), Stale = TimeSpan.FromMinutes(5);
 
     // The op's data. oldest is left out, never null, when there is none: a host from before #8660 refuses any field it does not know.
