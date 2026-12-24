@@ -695,6 +695,43 @@ public sealed class LifecycleCoordinatorTests
         Assert.Equal("stop", Assert.Single(transport.Messages).Reason);
     }
 
+    // #970 1a-i path 2: Ctrl+C and Ctrl+Break at the host's console announce `stop` before the host stops.
+    [Theory]
+    [InlineData(ConsoleSignal.ControlC)]
+    [InlineData(ConsoleSignal.ControlBreak)]
+    public async Task Ctrl_C_or_Break_announces_stop_before_the_host_stops(ConsoleSignal signal)
+    {
+        var time = new FakeTimeProvider();
+        var order = new List<string>();
+        var transport = new Transport { Send = m => { lock (order) { order.Add($"{m.Phase} {m.Reason}"); } return Task.FromResult(true); } };
+        var lifecycle = new LifecycleCoordinator(new DeliveryGate(time), Conditions(), transport, time);
+
+        await ConsoleStop.StopAsync(signal, lifecycle, () => Task.FromResult<IDisposable?>(new Lease()), () => { lock (order) { order.Add("stopped"); } }, _ => { })
+            .WaitAsync(Bound);
+
+        Assert.Equal(["planned stop", "stopped"], order);
+    }
+
+    // Closing the console, logging off and shutting down are not a person's Stop: they keep their own purposes or none.
+    [Theory]
+    [InlineData(ConsoleSignal.Close)]
+    [InlineData(ConsoleSignal.Logoff)]
+    [InlineData(ConsoleSignal.Shutdown)]
+    public async Task Console_close_logoff_or_shutdown_does_not_announce_stop(ConsoleSignal signal)
+    {
+        var time = new FakeTimeProvider();
+        var transport = new Transport();
+        var stopped = 0;
+        var lifecycle = new LifecycleCoordinator(new DeliveryGate(time), Conditions(), transport, time);
+
+        await ConsoleStop.StopAsync(signal, lifecycle, () => Task.FromResult<IDisposable?>(new Lease()), () => stopped++, _ => { }).WaitAsync(Bound);
+
+        Assert.Equal(1, stopped);
+        Assert.Empty(transport.Messages);
+    }
+
+    sealed class Lease : IDisposable { public void Dispose() { } }
+
     static HostControl StopControl(LifecycleCoordinator lifecycle, Action stop) => new(new HostControlOptions
     {
         Profile = "test",

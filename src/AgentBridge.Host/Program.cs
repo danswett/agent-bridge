@@ -606,15 +606,13 @@ async Task<int> ServeAsync(HostHandover handover)
     Func<IDisposable?, CancellationToken, Task<IDisposable?>>? suspendKeepers = null;
     Task<IDisposable?> PrepareUpdateStop(TimeSpan? turnWait, CancellationToken cancellation) => plannedStops.PrepareUpdateStopAsync(
         turnWait is { } wait && holdTurns is { } hold ? ct => hold(wait, ct) : null, suspendKeepers, cancellation);
-    async Task StopOnCancelAsync()
-    {
-        try { if (await PrepareStop() is not null) { stop.Cancel(); } }
-        catch (Exception ex) { Log($"the host could not prepare to stop: {ex}"); }
-    }
+    // Composed later (the relay's lifecycle); a Ctrl+C before then stops without an announce, as there is no socket to announce on.
+    LifecycleCoordinator? consoleLifecycle = null;
     Console.CancelKeyPress += (_, e) =>
     {
         e.Cancel = true;
-        _ = StopOnCancelAsync();
+        var signal = e.SpecialKey == ConsoleSpecialKey.ControlBreak ? ConsoleSignal.ControlBreak : ConsoleSignal.ControlC;
+        _ = ConsoleStop.StopAsync(signal, Volatile.Read(ref consoleLifecycle), PrepareStop, stop.Cancel, Log);
     };
     // Who drives each session (the purple edge): one record for the host's own clients and the
     // Home Assistant cards, so both show the same.
@@ -981,6 +979,7 @@ async Task<int> ServeAsync(HostHandover handover)
         },
         push, name, Log, watchdog: departureWatchdog, otherHosts: OperatingSystem.IsWindows() ? HostUpdateGate.OtherHosts : null);
     var (manage, lifecycle) = (composed.Manage, composed.Lifecycle);
+    Volatile.Write(ref consoleLifecycle, lifecycle);
     handingOver = manage.HandingOver;
     manage.Start();
     // Updates asked for from the account's other devices, which the app beside this host installs
