@@ -145,6 +145,7 @@ public sealed class KeeperMainTests
         { "effort-empty", "keeper:bad-arguments", Codex("allowAll", "--effort", "") },
         { "effort-upper", "keeper:bad-arguments", Codex("allowAll", "--effort", "HIGH") },
         { "effort-newline", "keeper:bad-arguments", Codex("allowAll", "--effort", "high\nmodel=x") },
+        { "effort-trailing-newline", "keeper:bad-arguments", Codex("allowAll", "--effort", "high\n") },
         { "effort-json", "keeper:bad-arguments", Codex("allowAll", "--effort", "high\",\"model\":\"x") },
         { "effort-space", "keeper:bad-arguments", Codex("allowAll", "--effort", "high model_reasoning_summary=none") },
         { "effort-assign", "keeper:bad-arguments", Codex("allowAll", "--effort", "x=y") },
