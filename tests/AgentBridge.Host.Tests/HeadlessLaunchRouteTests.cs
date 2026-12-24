@@ -832,7 +832,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
 
         f.Processes.Exit(AgentKind.Copilot, 7099);
         launcher.ResumeSuspended(CancellationToken.None);
-        Assert.True(SpinWait.SpinUntil(() => logged.Any(l => l.Contains("resumed session") && l.Contains($"registered (pid {self.Id})")), TimeSpan.FromSeconds(10)), string.Join(" | ", logged));
+        await WaitForLogAsync($" registered (pid {self.Id})");
+        Assert.Contains(logged, l => l.Contains("resumed session") && l.Contains($" registered (pid {self.Id})"));
         await source.RefreshAsync();
         lock (typist.Typed) { typist.Typed.Clear(); }
 
