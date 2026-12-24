@@ -569,6 +569,7 @@ const NOT_REPLAYED = {
   FleetFlagsRead: 'each host\'s fleet flags read, shown in the Windows app only; the PWA view is a follow-up (#6873)',
   PausedList: 'the session.paused reply; the PWA has no relieve view yet',
   PausedSession: 'part of PausedList; the PWA has no relieve view yet',
+  LaunchAssignment: 'part of LaunchRequest, sent by fleet launchers only; the PWA checks it in checkLaunch (#9062)',
 };
 
 // ---- the replay ----

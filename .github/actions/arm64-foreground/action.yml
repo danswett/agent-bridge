@@ -3,7 +3,5 @@ description: Dismiss the Microsoft account popup before foreground-dependent nat
 runs:
   using: composite
   steps:
-    - shell: pwsh
-      run: |
-        . (Join-Path $env:GITHUB_ACTION_PATH 'dismiss.ps1')
-        Invoke-Arm64PopupDismiss
+    - shell: bash
+      run: dotnet run --project "$GITHUB_ACTION_PATH/../../../tools/AgentBridge.Quality" -c Release -- arm64-foreground

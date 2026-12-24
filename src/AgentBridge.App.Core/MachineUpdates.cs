@@ -61,6 +61,8 @@ public sealed class MachineUpdateViewModel : Observable
                 // No check has finished there yet (automatic updates off, or the first one failed):
                 // nothing newer found is not the same as nothing newer.
                 _ when s.CheckedAt is null => $"Running {s.Current}; not checked for updates yet.",
+                // A newer pre-release it passed over is not "up to date" (#8409).
+                _ when s.Skipped is { } skipped => $"{AppUpdateViewModel.SkippedLine(s.Current, skipped)} Checked {Words.Ago(s.CheckedAt.Value, time.GetUtcNow())}.",
                 _ => $"Up to date: {s.Current}, checked {Words.Ago(s.CheckedAt.Value, time.GetUtcNow())}.",
             };
         }
