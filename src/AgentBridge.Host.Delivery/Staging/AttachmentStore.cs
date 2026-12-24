@@ -121,6 +121,10 @@ public sealed class Claim
 //     KeepStagedFor. A reply that types nothing deletes its staged copies at once and leaves
 //     the attachments held, so the person can send again.
 // Names and contents never reach the log.
+// The staging folder has a space in its path even by its short name, so no agent can be
+// given a file in it: each takes an @ mention up to the first space (#1015).
+public sealed class SpacedFolderException(string message) : IOException(message);
+
 public sealed partial class AttachmentStore : IDisposable
 {
     readonly AttachmentOptions options;
@@ -428,8 +432,10 @@ public sealed partial class AttachmentStore : IDisposable
 
     // Writes a claim's files into the staging folder, in the reply's order, and returns their
     // paths. Throws, leaving nothing written behind, when a file cannot be handed over or the
-    // folder cannot be made private.
-    public IReadOnlyList<string> Stage(Claim claim)
+    // folder cannot be made private. Mentionable: the paths go in a typed @ mention, so a spaced
+    // folder is named by its short name, or refused (SpacedFolderException); the inbox, whose
+    // paths travel in JSON, keeps the long one.
+    public IReadOnlyList<string> Stage(Claim claim, bool mentionable = true)
     {
         var names = new List<string>();
         foreach (var h in claim.Items)
@@ -440,6 +446,7 @@ public sealed partial class AttachmentStore : IDisposable
             names.Add(name);
         }
         var root = PrivateFolder.Ensure(options.StagingRoot);
+        if (mentionable) { root = MentionableFolder(root) ?? throw new SpacedFolderException("the host's attachment folder has a space in its path, which an @ mention cannot carry"); }
         var paths = new List<string>();
         try
         {
@@ -462,6 +469,28 @@ public sealed partial class AttachmentStore : IDisposable
         claim.Staged = paths;
         return paths;
     }
+
+    // The folder as an @ mention can carry it: each part with a space by its 8.3 short name (a
+    // profile under "C:\Users\Dan Swett"), every other part as it is, so "attachments" stays a
+    // part the sent views find. Null when a part has no short name without a space.
+    public static string? MentionableFolder(string folder)
+    {
+        if (!folder.Any(char.IsWhiteSpace)) { return folder; }
+        var leaf = Path.GetFileName(folder);
+        if (Path.GetDirectoryName(folder) is not { } parent || leaf.Length == 0 || MentionableFolder(parent) is not { } shortParent) { return null; }
+        if (leaf.Any(char.IsWhiteSpace))
+        {
+            if (!OperatingSystem.IsWindows()) { return null; }
+            var buffer = new char[1024];
+            var n = GetShortPathNameW(folder, buffer, buffer.Length);
+            leaf = n > 0 && n < buffer.Length ? Path.GetFileName(new string(buffer, 0, n)) : "";
+            if (leaf.Length == 0 || leaf.Any(char.IsWhiteSpace)) { return null; }
+        }
+        return Path.Join(shortParent, leaf);
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    static extern int GetShortPathNameW(string longPath, char[] shortPath, int length);
 
     // Enough of a file's start to tell its format.
     static byte[] Head(string path)

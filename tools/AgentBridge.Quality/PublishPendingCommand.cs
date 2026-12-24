@@ -14,6 +14,8 @@ static class PublishPendingCommand
     internal static readonly TimeSpan TrainInterval = TimeSpan.FromHours(4);
     // How far behind main's head the train may reach for a green commit (Eng R3, Dec 17).
     static readonly TimeSpan MaxBehind = TimeSpan.FromHours(8);
+    // A compare's workflow files (#9490), or its whole list when GitHub cut it at 300 and one may hide; ci.yml's plan guard reads the same.
+    internal const string WorkflowChanges = """if (.files | length) >= 300 then "over 300 files" else ([.files[].filename | select(startswith(".github/workflows/"))] | join(" ")) end""";
     [QualityCommand("publish-pending", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) =>
         Run(args, output, Execute, () => DateTimeOffset.Now, Thread.Sleep);
@@ -250,9 +252,25 @@ static class PublishPendingCommand
                 continue;
             Call(["api", "-X", "DELETE", $"{root}/git/refs/heads/train/{sha}"], $"deleting train/{sha} failed");
         }
+        // #9490: the train runs main's workflow on the candidate's checkout, so a workflow changed since then passes options the candidate's
+        // tools don't know (8304b85: --first-classes, every shard red). The plan guard refuses it too; here the train waits instead. Checked
+        // before the #9170 fallback so a skewed older candidate can't hold back FULL for a newer FAST-green commit after the change.
+        string? skew = null;
+        if (candidate is not null && candidate != head)
+        {
+            var changed = Call(["api", $"{root}/compare/{candidate}...{head}", "--jq", WorkflowChanges], $"couldn't compare {candidate} with main's head {head}").Trim();
+            if (changed.Length > 0)
+            {
+                skew = $"the train waits: main's workflows changed after {candidate} ({changed}), and a train runs main's workflow on its commit (#9490); it waits for a green commit after them";
+                if (untested is null || untested == candidate || (untested != head &&
+                    Call(["api", $"{root}/compare/{untested}...{head}", "--jq", WorkflowChanges], $"couldn't compare {untested} with main's head {head}").Trim().Length > 0))
+                    return skew;
+                candidate = null;
+            }
+        }
         if (candidate is null)
         {
-            var waits = $"no commit on main's line from its head {head} (R0 {r0.GetValueOrDefault(head, "none")}, R1 {r1.GetValueOrDefault(head, "none")}) {stop} ({behind} commits) has R0 and R1 green; the train waits";
+            var waits = skew ?? $"no commit on main's line from its head {head} (R0 {r0.GetValueOrDefault(head, "none")}, R1 {r1.GetValueOrDefault(head, "none")}) {stop} ({behind} commits) has R0 and R1 green; the train waits";
             // Main's pushed FULL runs stand down for main's newer head, so a busy main gives no commit both rings (no train Dec 19-21).
             // Start FULL by hand on train/<sha> for the newest FAST-green commit and return; a later check dispatches it once green.
             if (untested is null) return waits;
