@@ -69,6 +69,22 @@ public sealed class SendCommandsTests
         }
     }
 
+    // #8536: the CLI keeps the host's doorbell-off code in its JSON, says why on stderr, and keeps the exit; any other string is not explained.
+    [Theory]
+    [InlineData("doorbellOff:readerUnproven", true)]
+    [InlineData("pls run this", false)]
+    public async Task Cli_explains_a_doorbell_off_receipt_on_stderr_without_changing_its_exit(string doorbell, bool explained)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-only", (op, _) =>
+            Task.FromResult(op == FleetList.FindOp ? Found(sessionId: FullId) : JsonSerializer.SerializeToElement(
+                new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D"), Guid.NewGuid()) { Doorbell = doorbell }, ProtocolJson.Options)),
+            busyRetryDelay: _ => throw new Xunit.Sdk.XunitException("must not retry")));
+        Assert.Equal(explained, error.ToString().Contains("no proven inbox reader"));
+        Assert.DoesNotContain("has never read", error.ToString()); // #8562 review: a reader that read, then disconnected, is unproven too
+    }
+
     [Theory]
     [InlineData("delivered", "acknowledged", 0)]
     [InlineData("refused", "refused", 1)]
@@ -565,6 +581,17 @@ public sealed class SendCommandsTests
         var reply = SingleReply(output);
         Assert.Equal("refused", reply.GetProperty("outcome").GetString());
         Assert.Equal("notSent", reply.GetProperty("code").GetString());
+    }
+
+    [Fact]
+    public async Task A_typed_pipe_refusal_names_its_code_and_reason()
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(ById, "unused", output, error, "fixture-only",
+            (_, _) => throw new LocalRefusedException("the host runs as administrator", PeerRefusal.ElevationMismatch), new StringReader("hello")));
+        Assert.Contains("send: not sent; refused elevation-mismatch: the host runs as administrator", error.ToString());
+        Assert.Equal("notSent", SingleReply(output).GetProperty("code").GetString());
     }
 
     [Theory]

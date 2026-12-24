@@ -226,8 +226,13 @@ What stops when it is on:
   tested candidate: the only atomic form. It needs the automation App allowed to update main without a pull request,
   and members would show as closed with a comment naming their commit, not as merged. The fast-forward stays an
   option, to be decided from two counts under `on`, kept apart: landings that stopped before a merge because main had
-  moved (nothing untested reached main), and misses found only after a merge, by the tree check that follows each
-  squash and the last one (an untested tree did reach main). The second is the race this decision is about.
+  moved (nothing untested reached main), and races: a squash whose own commit, as GitHub returned it, has both a
+  parent that is not the expected one (main as the candidate was built on, or the squash before it) and a tree that
+  is not the candidate's at that step (an untested tree did reach main). The second is the race this decision is
+  about. Two other misses stop the train and are reported apart from both counts: a squash on the expected parent
+  whose tree is not the candidate's (GitHub's squash differs from the candidate's, section 11; no outside write), and
+  a main that some other write advanced after a squash that did land the expected tree, found by the same check on
+  live main.
 - For the Chief, not the owner: the variable `AB_LANDING_TRAIN_LOGIN` (#9377) names the train's bot login. It must be
   the automation App's bot, never a person's login.
 
@@ -243,10 +248,10 @@ What stops when it is on:
 | T5b | `landing-land`: both tree checks, landing, the after-check; in two pull requests, the first a no-change extraction from the merge step | T5a |
 | T5c | `landing-train`: the candidate's pull request opened and closed, halving after a red batch; then the merge job's step for it and candidates left out of the merge step's list. The step can run in `shadow` from here | T5b |
 | T5d | the deadline, comments on members, candidates left out of sweeps and counts. `on` waits for this slice as well as O2 and O3: without the deadline a candidate with no verdict holds the only train (section 6), and live candidates would be in the ordinary sweeps and counts | T5c |
-| T6 | the batch checkpoint in `carry`; one train a run in place of one pull request a run | T5 |
+| T6 | the batch checkpoint in `carry`; one train a run in place of one pull request a run | T5d |
 | T7 | refresh of heads whose run failed on a red main. #8560 (merged) refreshes only heads refused for staleness alone, and only when `FRESHNESS_RULE` and `FRESHNESS_REFRESH` are both `on`; section 8 leaves `FRESHNESS_RULE` unset. T7 can reuse its mechanism but needs its own trigger: a run that failed because main was red | #8560 |
 | T8 | main accepts the candidate's run for an identical tree | Quality's written agreement (`quality/pr-result-reuse.md`) |
-| T9 | runbooks and rules: waves, push-pause and the lanes retire; `quality/README.md` and AGENTS.md record the train | T5 |
+| T9 | runbooks and rules: waves, push-pause and the lanes retire; `quality/README.md` and AGENTS.md record the train | T5d |
 
 ## 11. Open points
 

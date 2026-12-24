@@ -379,6 +379,26 @@ public sealed class SessionReaperNativeEvidenceTests
         Assert.NotEqual(Assert.Single(before.Sessions).Process, Assert.Single(after.Sessions).Process);
     }
 
+    [Fact]
+    public async Task Reaper_settings_reach_the_unresponsive_producer_through_native_acquisition()
+    {
+        using var fixture = new Fixture();
+        var clock = new FakeTimeProvider(Now);
+        var stalled = Now.AddMinutes(-11);
+        await using var source = new Source { Current = Idle with
+        {
+            Status = SessionStatus.Working, StatusSince = stalled, AnsweredAt = stalled, LastActivityAt = stalled,
+        } };
+        var credentials = new AgentCredentials(fixture.Root, "fixture", clock, rootAlive: (_, _) => true);
+        _ = credentials.Mint(Idle.Id, Guid.NewGuid().ToString(), Process.Id, Process.StartedAt!.Value, AgentProtocol.ScopeRead);
+        var health = new SessionHealthNativeEvidence("fixture", credentials);
+        var config = new SessionReaperSettings { StalePolicy = true, UnresponsiveEvidence = true };
+        _ = await SessionReaperNativeEvidence.ReadAsync("fixture", source, clock, CancellationToken.None, health, config);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var result = await SessionReaperNativeEvidence.ReadAsync("fixture", source, clock, CancellationToken.None, health, config);
+        Assert.True(Assert.Single(result.Health!).Observation!.BoundedProbeExhausted);
+    }
+
     sealed class Source : ISessionSource
     {
         public SessionSource? Native { get; init; }
