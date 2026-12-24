@@ -156,8 +156,9 @@ hold_labels: [hold, do-not-merge]
 # with a closing reference arms only with this label. A receipt is clean only when its description
 # starts with its context's prefix, the model's version, then "CLEAN FULL" at the head (any sha
 # named must match it; a PARTIAL or other qualified read, Opus and Copilot never count). A "CLEAN DELTA"
-# at the head counts only after a CLEAN FULL in the same context on an earlier commit of the pull
-# request's own commit list (#9875); a sensitive change needs both. The prefixes may only restate
+# (or "DELTA CLEAN") at the head counts only after a CLEAN FULL in the same context on an earlier
+# commit of the pull request's own commit list; one naming OLD..HEAD needs OLD itself clean there
+# (#9875); a sensitive change needs both. The prefixes may only restate
 # Quality's ruling below; any other value refuses to load.
 auto_arm:
   last_slice_label: last-slice

@@ -47,21 +47,54 @@ sealed class AutoArmConfig
 
     /// <summary>
     /// The one clean match for arm-check and everything that judges through it (landing-plan, merge-step): a CLEAN FULL read
-    /// of the head, or a CLEAN DELTA read of it when <paramref name="earlier"/> (this pull request's own earlier commits,
-    /// each with its allowed posters' receipts) holds a CLEAN FULL read in the same context on a commit whose sha it names
-    /// (#9875, owner A: README's "a re-push after a CLEAN review is a Delta", applied to merge readiness).
+    /// of the head, or a DELTA read of it ("CLEAN DELTA" or "DELTA CLEAN") backed by <paramref name="earlier"/> (this pull
+    /// request's own earlier commits, oldest first, each with its allowed posters' receipts) in the same context (#9875, owner
+    /// A: README's "a re-push after a CLEAN review is a Delta", applied to merge readiness). A DELTA naming its range OLD..HEAD
+    /// needs OLD to be one commit on that list that is itself clean in the context, by a FULL read or by this same rule; one
+    /// naming no range needs a CLEAN FULL read on any earlier commit, and trusts the reader to have covered the commits since.
     /// </summary>
-    public bool Clean(StatusFact? receipt, string head, IEnumerable<(string Oid, StatusFact Receipt)> earlier) =>
-        Clean(receipt, head) || (Read(receipt, head, "DELTA")
-            && earlier.Any(e => e.Receipt.Context == receipt!.Context && Clean(e.Receipt, e.Oid)));
+    public bool Clean(StatusFact? receipt, string head, IReadOnlyList<(string Oid, StatusFact Receipt)> earlier)
+    {
+        if (Clean(receipt, head))
+            return true;
+        if (!Read(receipt, head, "DELTA", out var from))
+            return false;
+        var same = earlier.Where(e => e.Receipt.Context == receipt!.Context);
+        if (from is null)
+            return same.Any(e => Clean(e.Receipt, e.Oid));
+        var bases = earlier.Select(e => e.Oid).Distinct().Where(o => o.StartsWith(from, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (bases.Count != 1)
+            return false;
+        var before = earlier.TakeWhile(e => e.Oid != bases[0]).ToList();
+        return same.Any(e => e.Oid == bases[0] && Clean(e.Receipt, e.Oid, before));
+    }
 
-    // The tier word itself is the read's kind; any other qualifier, DELTA beside FULL included, still fails it.
-    bool Read(StatusFact? receipt, string sha, string tier) => receipt is { State: "success", Description: { } text }
-        && ReceiptPrefixes.TryGetValue(receipt.Context, out var prefix)
-        && Regex.Match(text, @"\A" + Regex.Escape(prefix) + @"[\w.\-]+[:,]?\s+CLEAN[:,]?\s+(?<tier>" + tier + @")\b(?<rest>.*)\z",
-            RegexOptions.CultureInvariant | RegexOptions.Singleline) is { Success: true } match
-        && Sha.Matches(Carried.Replace(match.Groups["rest"].Value, "")).All(s => sha.StartsWith(s.Value, StringComparison.OrdinalIgnoreCase))
-        && !Qualified.IsMatch(text.Remove(match.Groups["tier"].Index, match.Groups["tier"].Length));
+    bool Read(StatusFact? receipt, string sha, string tier) => Read(receipt, sha, tier, out _);
+
+    // One delta range OLD..HEAD, its end the head; the base comes back for Clean to check.
+    static readonly Regex Range = new(@"\b(?<from>[0-9a-f]{7,40})\.\.(?<to>[0-9a-f]{7,40})\b", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+    // The tier word itself is the read's kind; any other qualifier, DELTA beside FULL included, still fails it. A DELTA read
+    // may put its tier before CLEAN and may name one range; a FULL read keeps the one form.
+    bool Read(StatusFact? receipt, string sha, string tier, out string? from)
+    {
+        from = null;
+        var words = tier == "DELTA" ? @"(?:CLEAN[:,]?\s+(?<tier>DELTA)|(?<tier>DELTA)[:,]?\s+CLEAN)" : @"CLEAN[:,]?\s+(?<tier>" + tier + ")";
+        if (receipt is not { State: "success", Description: { } text } || !ReceiptPrefixes.TryGetValue(receipt.Context, out var prefix)
+            || Regex.Match(text, @"\A" + Regex.Escape(prefix) + @"[\w.\-]+[:,]?\s+" + words + @"\b(?<rest>.*)\z",
+                RegexOptions.CultureInvariant | RegexOptions.Singleline) is not { Success: true } match
+            || Qualified.IsMatch(text.Remove(match.Groups["tier"].Index, match.Groups["tier"].Length)))
+            return false;
+        var rest = Carried.Replace(match.Groups["rest"].Value, "");
+        if (tier == "DELTA" && Range.Matches(rest) is { Count: > 0 } ranges)
+        {
+            if (ranges.Count > 1 || !sha.StartsWith(ranges[0].Groups["to"].Value, StringComparison.OrdinalIgnoreCase))
+                return false;
+            from = ranges[0].Groups["from"].Value;
+            rest = rest.Remove(ranges[0].Index, ranges[0].Length);
+        }
+        return Sha.Matches(rest).All(s => sha.StartsWith(s.Value, StringComparison.OrdinalIgnoreCase));
+    }
 }
 
 static class ArmCheckCommand

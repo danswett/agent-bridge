@@ -408,6 +408,86 @@ public sealed class ArmCheckTests : IDisposable
         No("families", result);
     }
 
+    // A commit between the FULL read (Earlier) and the head, never read unless a test says so.
+    const string Middle = "3333333333333333333333333333333333333333";
+
+    // A three-commit history, oldest first: Earlier, Middle, the head; each receipt is a danswett status on its commit.
+    static void Chain(JsonNode pr, params (string Oid, string Context, string Description)[] receipts)
+    {
+        JsonNode? Contexts(string oid) => receipts.Any(r => r.Oid == oid) ? new JsonObject
+        {
+            ["contexts"] = new JsonArray([.. receipts.Where(r => r.Oid == oid).Select(r => (JsonNode)new JsonObject
+            {
+                ["context"] = r.Context, ["state"] = "SUCCESS", ["description"] = Shas(r.Description),
+                ["creator"] = new JsonObject { ["login"] = "danswett" },
+            })]),
+        } : null;
+        pr["history"] = new JsonObject
+        {
+            ["totalCount"] = 3,
+            ["nodes"] = new JsonArray([.. new[] { Earlier, Middle, Head }.Select(oid =>
+                (JsonNode)new JsonObject { ["commit"] = new JsonObject { ["oid"] = oid, ["status"] = Contexts(oid) } })]),
+        };
+    }
+
+    static string Shas(string text) => text.Replace("OLD8", Earlier[..8], StringComparison.Ordinal)
+        .Replace("MID8", Middle[..8], StringComparison.Ordinal).Replace("HEAD8", Head[..8], StringComparison.Ordinal);
+
+    // Fable on #9876: the receipts Quality posts today say "DELTA CLEAN" as often as "CLEAN DELTA", and a delta read names its
+    // range OLD..HEAD. A named range's base must be a commit on the list that is itself clean in that context, FULL or DELTA.
+    [Theory]
+    [InlineData("independent-review", "gpt-6.1-sol DELTA CLEAN; nonblocking recovery P2; held dark", "none")]
+    [InlineData("independent-review-2", "claude-sonnet-5.5 CLEAN DELTA OLD8..HEAD8 exact head HEAD8", "none")]
+    [InlineData("independent-review", "gpt-6.1-sol CLEAN DELTA MID8..HEAD8", "delta-at-middle")]
+    [InlineData("independent-review", "gpt-6.1-sol DELTA CLEAN MID8..HEAD8; no P1", "delta-at-middle")]
+    public void Guard7_a_delta_in_either_word_order_or_naming_a_range_from_a_clean_commit_counts(string context, string delta, string middle) =>
+        Clear(Run(pr =>
+        {
+            SetFile(pr, "AGENTS.md", 10);
+            var receipts = new List<(string, string, string)> { (Earlier, "independent-review", FullGpt), (Earlier, "independent-review-2", FullSonnet) };
+            if (middle == "delta-at-middle")
+                receipts.Add((Middle, "independent-review", "gpt-6.1-sol CLEAN DELTA OLD8..MID8"));
+            Chain(pr, [.. receipts]);
+            Status(pr, context)["description"] = Shas(delta);
+        }));
+
+    [Theory]
+    // The range starts at a commit no one read: the FULL read on Earlier says nothing about Middle.
+    [InlineData("gpt-6.1-sol CLEAN DELTA MID8..HEAD8", "full")]
+    [InlineData("gpt-6.1-sol DELTA CLEAN MID8..HEAD8", "full")]
+    // The base is clean only in the other context, or its own DELTA has no clean base.
+    [InlineData("gpt-6.1-sol CLEAN DELTA MID8..HEAD8", "middle-other-context")]
+    [InlineData("gpt-6.1-sol CLEAN DELTA MID8..HEAD8", "middle-delta-unanchored")]
+    // A base off the list, a range that doesn't end at the head, two ranges, a qualified or failed word order.
+    [InlineData("gpt-6.1-sol CLEAN DELTA deadbeef..HEAD8", "full")]
+    [InlineData("gpt-6.1-sol CLEAN DELTA OLD8..deadbeef", "full")]
+    [InlineData("gpt-6.1-sol CLEAN DELTA OLD8..MID8 MID8..HEAD8", "full")]
+    [InlineData("gpt-6.1-sol DELTA CLEAN PARTIAL", "full")]
+    [InlineData("gpt-6.1-sol DELTA NOT CLEAN", "full")]
+    // A history that is cut short, or doesn't end at the head, gives no earlier receipts.
+    [InlineData("gpt-6.1-sol CLEAN DELTA exact head", "cut-short")]
+    [InlineData("gpt-6.1-sol CLEAN DELTA OLD8..HEAD8", "not-at-head")]
+    public void Guard7_a_delta_range_must_start_at_a_clean_commit_on_a_complete_history(string delta, string history)
+    {
+        var result = Run(pr =>
+        {
+            SetFile(pr, "AGENTS.md", 10);
+            var receipts = new List<(string, string, string)> { (Earlier, "independent-review", FullGpt), (Earlier, "independent-review-2", FullSonnet) };
+            if (history == "middle-other-context")
+                receipts.Add((Middle, "independent-review-2", "claude-sonnet-5.5 CLEAN FULL @MID8"));
+            if (history == "middle-delta-unanchored")
+                receipts = [(Earlier, "independent-review-2", FullSonnet), (Middle, "independent-review", "gpt-6.1-sol CLEAN DELTA OLD8..MID8")];
+            Chain(pr, [.. receipts]);
+            if (history == "cut-short")
+                pr["history"]!["totalCount"] = 4;
+            if (history == "not-at-head")
+                pr["history"]!["nodes"]![2]!["commit"]!["oid"] = "4444444444444444444444444444444444444444";
+            Status(pr, "independent-review")["description"] = Shas(delta);
+        });
+        No("receipt-not-clean", result);
+        No("families", result);
+    }
+
     // Hex case never matters: the head sha in any case arms, a different sha in any case doesn't.
     [Theory]
     [InlineData("gpt-6.1-sol CLEAN FULL @abcdef12", true)]
