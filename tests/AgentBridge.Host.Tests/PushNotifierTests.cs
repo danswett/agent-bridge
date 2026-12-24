@@ -2548,6 +2548,7 @@ public sealed class PushNotifierTests : IDisposable
         source.Upsert(S("s1", SessionStatus.Waiting, question: Q("q1")));
         await After(TimeSpan.FromSeconds(2));
         Assert.Empty(apns.All);
+        await After(TimeSpan.FromSeconds(31));
 
         Native(ApnsPushRequest.Subscribe, token: "0b0b");
         sender.ApnsRespond.Enqueue(new ApnsPushResult("invalid-registration", null));
