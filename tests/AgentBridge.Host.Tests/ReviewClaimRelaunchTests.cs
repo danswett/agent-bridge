@@ -47,6 +47,19 @@ public sealed class ReviewClaimRelaunchTests : IDisposable
         foreach (var claim in sweeper.Sweep()) { await sweeper.FollowAsync(claim, CancellationToken.None); }
     }
 
+    // #9810: the release is kept in the ledger, so a restart does not log it again; its follow-up still runs.
+    [Fact]
+    public async Task A_release_is_logged_once_across_a_restart()
+    {
+        actions.Off = true;
+        Launch("r1");
+        time.Advance(TimeSpan.FromMinutes(46));
+        await Pass(Sweeper());
+        await Pass(Sweeper());
+        Assert.Single(lines, l => l.StartsWith("review-claim released ", StringComparison.Ordinal));
+        Assert.Equal(2, lines.Count(l => l == $"review-claim not relaunched claim={Key} reason=off"));
+    }
+
     [Fact]
     public async Task A_dead_claim_is_relaunched_once_with_the_same_key_and_a_second_death_escalates_once_even_after_a_restart()
     {

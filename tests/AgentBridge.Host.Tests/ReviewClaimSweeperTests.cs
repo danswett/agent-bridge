@@ -13,10 +13,12 @@ public sealed class ReviewClaimSweeperTests : IDisposable
     readonly HashSet<string> live = new(StringComparer.Ordinal);
     readonly HashSet<string> placed = new(StringComparer.Ordinal);
     readonly List<string> lines = [];
+    bool discovered = true;
 
     public void Dispose() => Directory.Delete(folder, true);
 
-    ReviewClaimSweeper Sweeper(string? verdicts) => new(() => records, placed.Contains, () => live, () => (TimeSpan.FromMinutes(45), verdicts), time, lines.Add);
+    ReviewClaimSweeper Sweeper(string? verdicts, Func<IReadOnlyList<LaunchRequestRecord>>? launches = null) =>
+        new(launches ?? (() => records), placed.Contains, () => discovered ? live.ToList() : null, () => (TimeSpan.FromMinutes(45), verdicts), time, lines.Add);
     ReviewClaimSweeper Sweeper() => Sweeper(folder);
 
     void Launch(string id, LaunchRequestState state, string? session, string claim = Key) =>
@@ -112,6 +114,83 @@ public sealed class ReviewClaimSweeperTests : IDisposable
         live.Add("s-new");
         time.Advance(TimeSpan.FromMinutes(50));
         Assert.Empty(Sweeper().Sweep());
+    }
+
+    // #9810: each release needs every launch under its key proven dead; anything unknown keeps the claim.
+    [Fact]
+    public void A_newer_refusal_does_not_hide_an_older_live_launch()
+    {
+        Launch("r1", LaunchRequestState.Launched, "s-live");
+        live.Add("s-live");
+        time.Advance(TimeSpan.FromMinutes(50));
+        Launch("r2", LaunchRequestState.Refused, null);
+        time.Advance(TimeSpan.FromMinutes(50));
+        Assert.Empty(Sweeper().Sweep());
+    }
+
+    [Theory]
+    [InlineData(LaunchRequestState.Launching, null)]
+    [InlineData(LaunchRequestState.Failed, "restarted")]
+    [InlineData(LaunchRequestState.Failed, "unconfirmed")]
+    public void A_launch_whose_outcome_is_unknown_is_never_released(LaunchRequestState state, string? code)
+    {
+        records.Add(new("r1", state, "hash", time.GetUtcNow(), time.GetUtcNow()) { Claim = Key, Code = code });
+        time.Advance(TimeSpan.FromHours(6));
+        Assert.Empty(Sweeper().Sweep());
+    }
+
+    [Fact]
+    public void Until_discovery_accounts_for_every_session_no_session_is_gone()
+    {
+        Launch("r1", LaunchRequestState.Launched, "s-dead");
+        time.Advance(TimeSpan.FromMinutes(46));
+        discovered = false;
+        Assert.Empty(Sweeper().Sweep());
+        discovered = true;
+        Assert.Single(Sweeper().Sweep());
+    }
+
+    [Fact]
+    public void A_launch_that_registers_while_the_pass_reads_is_not_gone()
+    {
+        Launch("r1", LaunchRequestState.Launching, null);
+        time.Advance(TimeSpan.FromMinutes(46));
+        var sweeper = Sweeper(folder, () =>
+        {
+            records[0] = records[0] with { State = LaunchRequestState.Launched, Session = "s-late" };
+            live.Add("s-late");
+            return records;
+        });
+        Assert.Empty(sweeper.Sweep());
+    }
+
+    [Fact]
+    public void A_launch_that_registered_within_the_last_interval_is_not_yet_gone()
+    {
+        Launch("r1", LaunchRequestState.Launching, null);
+        time.Advance(TimeSpan.FromMinutes(46));
+        records[0] = records[0] with { State = LaunchRequestState.Launched, Session = "s-late", ChangedAt = time.GetUtcNow() };
+        Assert.Empty(Sweeper().Sweep());
+        time.Advance(ReviewClaimSweeper.Interval);
+        Assert.Single(Sweeper().Sweep());
+    }
+
+    [Fact]
+    public void A_verdict_that_cannot_be_read_is_not_missing()
+    {
+        var claim = ReviewClaimSweeper.Parse(Key)!;
+        Assert.Null(ReviewClaimSweeper.Verdict(folder, claim, _ => throw new IOException("busy")));
+        Assert.Null(ReviewClaimSweeper.Verdict(folder, claim, _ => throw new UnauthorizedAccessException()));
+        Assert.False(ReviewClaimSweeper.Verdict(folder, claim));
+    }
+
+    [Fact]
+    public void The_longest_timeout_still_judges_a_refusal_before_its_record_is_pruned()
+    {
+        Assert.True(TimeSpan.FromMinutes(ReviewClaimSweeper.MaxMinutes) + ReviewClaimSweeper.Interval < LaunchRequestStore.Retention);
+        var s = HostSettings.Parse("""{ "agents": { "reviewClaims": { "timeoutMinutes": 1440 } } }""", "config.json").Settings;
+        Assert.Equal(ReviewClaimSweeper.DefaultMinutes, s.Agents.ReviewClaimMinutes);
+        Assert.NotEmpty(s.AgentsProblems);
     }
 
     [Fact]

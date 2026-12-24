@@ -14,10 +14,10 @@ namespace AgentBridge.Host;
 // is read and never written. An unset or unreadable folder releases nothing. A live session, a posted verdict or anything unproven is
 // left alone, and verdicts and receipts are never touched. P2 (FollowAsync) adds the one relaunch per head and family and escalation.
 internal sealed partial class ReviewClaimSweeper(Func<IReadOnlyList<LaunchRequestRecord>> launches, Func<string, bool> placedElsewhere,
-    Func<IReadOnlyCollection<string>> live, Func<(TimeSpan Timeout, string? VerdictFolder)> settings, TimeProvider time, Action<string> log,
+    Func<IReadOnlyCollection<string>?> live, Func<(TimeSpan Timeout, string? VerdictFolder)> settings, TimeProvider time, Action<string> log,
     ReviewRelaunchLedger? ledger = null, IReviewClaimActions? actions = null)
 {
-    public const int DefaultMinutes = 45;
+    public const int DefaultMinutes = 45, MaxMinutes = 1440;
     public static readonly TimeSpan Interval = TimeSpan.FromMinutes(5);
     readonly HashSet<string> released = new(StringComparer.Ordinal);
 
@@ -34,7 +34,7 @@ internal sealed partial class ReviewClaimSweeper(Func<IReadOnlyList<LaunchReques
         var result = new List<Claim>();
         if (folder is null) { return result; }
         var now = time.GetUtcNow();
-        var alive = live();
+        var alive = live() ?? [];
         var newest = launches().Select(r => (Record: r, Claim: Parse(r.Claim))).Where(x => x.Claim is not null)
             .GroupBy(x => x.Claim!.Key, StringComparer.Ordinal).Select(g => g.MaxBy(x => x.Record.QueuedAt));
         foreach (var (record, claim) in newest)
@@ -57,7 +57,7 @@ internal sealed partial class ReviewClaimSweeper(Func<IReadOnlyList<LaunchReques
     }
 
     // Whether a verdict for this head and family was posted: null when the folder cannot be read, so nothing is released.
-    internal static bool? Verdict(string folder, Claim claim)
+    internal static bool? Verdict(string folder, Claim claim, Func<string, FileAttributes>? attributes = null)
     {
         var name = $"{claim.Repository.Split('/')[1]}-{claim.Pr.ToString(CultureInfo.InvariantCulture)}-{claim.Head[..8]}-{claim.Family}.txt";
         try
