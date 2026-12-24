@@ -669,3 +669,13 @@ test('closing stale question notices leaves a failures notice alone: it is no qu
   await closeStaleNotices({ getNotifications: async () => shown }, 'h1', new SessionsStore(), () => true);
   assert.deepEqual(closed, ['question']);
 });
+
+test('a watch digest is no one session\'s question: an unrelated roster update leaves it shown', async () => {
+  const closed = [];
+  const notice = (data) => ({ data, close: () => closed.push(data.session) });
+  const shown = [notice({ machine: 'h1', kind: 'question', session: '', class: 'needsYou' }), notice({ machine: 'h1', kind: 'question', session: 's9', question: 'q9' })];
+  const store = new SessionsStore();
+  store.upsert({ id: 'other', status: 'working', updatedAt: 't' });
+  await closeStaleNotices({ getNotifications: async () => shown }, 'h1', store, () => true);
+  assert.deepEqual(closed, ['s9']);
+});

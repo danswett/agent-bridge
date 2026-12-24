@@ -116,6 +116,32 @@ test('queue-only changes redraw the list and stale rows do not claim live lane s
   await expect(listed.locator('.badge')).toHaveCount(0);
 });
 
+// #6853's bound: the figure is live only while its machine is synced. A machine that leaves presence
+// (the relay drops a silent host within its 20 s + 30 s keepalive) hides it at once, and only a
+// whole snapshot after it is back shows it again; while that snapshot is still coming it stays hidden.
+test('a queue figure goes when its machine leaves presence and is shown again once it is back and synced', async ({ page }) => {
+  await page.goto('?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const id = 'demo-lane-offline';
+  await page.evaluate((id) => {
+    const now = new Date().toISOString();
+    window.agentBridgeDemo.upsert({ id, title: 'Lane offline', agent: 'copilot', status: 'idle', activity: {}, updatedAt: now,
+      queueDeferral: { pendingCount: 2, oldestAgeSeconds: 60 } });
+  }, id);
+  const listed = row(page, id);
+  await expect(listed.locator('.row-queue')).toHaveText('2 waiting to be typed, oldest 1m');
+  await page.evaluate(() => window.agentBridgeDemo.setOnline(window.agentBridgeDemo.host.machine.id, false));
+  await expect(listed).toBeVisible();
+  await expect(listed.locator('.row-queue')).toBeHidden();
+  // Back, its snapshot not yet whole: its rows show, but the figure is not the host's word yet.
+  await page.evaluate(() => window.agentBridgeDemo.host.holdSnapshot());
+  await page.evaluate(() => window.agentBridgeDemo.setOnline(window.agentBridgeDemo.host.machine.id, true));
+  await expect(listed).toHaveAttribute('data-stale', 'confirming');
+  await expect(listed.locator('.row-queue')).toBeHidden();
+  await page.evaluate(() => window.agentBridgeDemo.host.releaseSnapshot());
+  await expect(listed.locator('.row-queue')).toHaveText('2 waiting to be typed, oldest 1m');
+});
+
 test('a session card shows and clears draft blocking without replacing the question', async ({ page }) => {
   await page.goto('?demo=1&static=1');
   await page.waitForSelector('html[data-demo-ready]');
