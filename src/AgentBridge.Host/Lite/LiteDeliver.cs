@@ -505,8 +505,22 @@ public sealed class LiteDeliver(
         if (!Signed()) { return Refused(LiteReceiver.NotSameAccount); }
         if (targetFence is not null && stillAllowed?.Invoke() != true || !owners.InboxOwns(id) || !Addressed())
         { return Refused(LiteCodes.NotReplyTarget); }
+        // Contract §2: an agent's urgent is decided as the typed lane decides it (Offer), before the append; a retry gets the first decision.
+        var urgent = false;
+        string? demoted = null;
+        if (envelope.RequestedPriority == "urgent")
+        {
+            if ((Lane ?? (Composition?.Resolve() is { Status: LaneStatus.Ready, Scheduler: { } ready } ? ready : null)) is not { } lane)
+            { return Refused("urgent-unavailable"); }
+            PriorityDecision decision;
+            try { decision = lane.DecideInboxPriority(Guid.Parse(body.Request), id, sender, text, new(envelope.RequestedPriority, envelope.PriorityReason, envelope.Topic), Receiver); }
+            catch (InvalidOperationException) { return Refused(LiteCodes.Busy); }
+            if (!decision.Accepted) { return Refused("priorityRefused"); }
+            urgent = decision.Priority == "urgent";
+            if (!urgent && decision.Reason is { } why) { demoted = $"Priority demoted to normal: {why}."; }
+        }
         // Files go by reference: the inbox claims them from the store under the sender's principal, as it claims an owner's uploads.
-        var mail = new ReplyRequest { Id = id, Request = body.Request, Text = Frame(body.Principal, body.Request, text), Sender = sender,
+        var mail = new ReplyRequest { Id = id, Request = body.Request, Text = Frame(body.Principal, body.Request, text), Sender = sender, Urgent = urgent,
             Attachments = files.Count == 0 ? null : [.. files.Select(f => new AttachmentRef { Id = f.Id, Signed = new(f.Name, f.Size, f.Sha256) })] };
         // When the keeper delivers it, the prompt is this agent's (no keys go, so no arm can watch for it). Expected before custody: the inbox
         // wakes the keeper before it answers, so the prompt can show before the inbox call returns. Withdrawn if the inbox takes no custody
@@ -518,7 +532,10 @@ public sealed class LiteDeliver(
         catch { if (added == true) { driver!.WithdrawAgentPrompt(mail.Request); } throw; }
         if (added == true && result.Outcome is not (AnswerOutcome.Queued or AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed))
         { driver!.WithdrawAgentPrompt(mail.Request); }
-        return FromInbox(result);
+        // #8104 review: a demotion reports why, as the typed lane's does (beside, never instead of, the inbox's own reason), once the inbox took it.
+        var delivery = FromInbox(result);
+        return demoted is null || delivery.Outcome is not (LiteKind.Delivered or LiteKind.Queued or LiteKind.Unconfirmed) ? delivery
+            : delivery with { Code = delivery.Code is { Length: > 0 } code ? $"{demoted} {code}" : demoted };
     }
 
     // An inbox outcome as the sender hears it: custody is queued (durable), no custody yet is pending, and only the runtime taking it is delivered.
