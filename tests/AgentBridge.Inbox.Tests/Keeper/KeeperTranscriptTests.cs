@@ -247,10 +247,11 @@ public sealed class KeeperTranscriptTests
         var folder = Folder();
         try
         {
-            Directory.CreateDirectory(Path.Combine(folder, "sess_1.json")); // the move onto it fails
             var kept = new KeeperTranscript(folder);
             kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
             kept.End("sess_1");
+            // Made after End, which loads the session: there an unreadable file skips the write, so the move and its cleanup never ran (#9815).
+            Directory.CreateDirectory(Path.Combine(folder, "sess_1.json")); // the move onto it fails
             kept.Flush();
             Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
         }
@@ -663,6 +664,53 @@ public sealed class KeeperTranscriptTests
             Assert.Equal(before[0].Id, after[0].Id);
             Assert.DoesNotContain(after[0].Parts, p => p.Tool is not null);
             Assert.Equal("t1", after[1].Parts.Single(p => p.Tool is not null).Tool!.Id);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // A fitted turn that kept no tool and no reasoning may have lost only reasoning, so its responses are still whole: a replay whose answer
+    // merely contains the saved one is a different turn (#9815: 3 responses of 12500 chars between 2 thoughts of 4096, the budget drops both thoughts).
+    [Fact]
+    public void A_fitted_turn_that_lost_only_its_reasoning_needs_the_same_answer()
+    {
+        var folder = Folder();
+        try
+        {
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            void Speak(Action<JsonElement> apply)
+            {
+                for (var i = 0; i < 3; i++)
+                {
+                    if (i > 0) { apply(Update("agent_thought_chunk", new string('t', 4096))); }
+                    apply(Update("agent_message_chunk", new string('a', 12500)));
+                }
+            }
+            var kept = new KeeperTranscript(folder);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "x");
+            Speak(u => kept.Apply(u));
+            kept.End("sess_1");
+            kept.Flush();
+            var before = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
+            Assert.Equal(2, before[0].PartsMore);
+            Assert.Equal(3, before[0].Parts.Count(p => p.Kind == AgentBridge.Protocol.HistoryPartKind.Response && p.Text!.Length == 12500));
+            Assert.DoesNotContain(before[0].Parts, p => p.Kind == AgentBridge.Protocol.HistoryPartKind.Reasoning);
+            var resumed = new KeeperTranscript(folder);
+            resumed.BeginReplay();
+            resumed.ApplyReplay(Update("user_message_chunk", "x"));
+            Speak(resumed.ApplyReplay);
+            resumed.ApplyReplay(Update("agent_message_chunk", "NOT"));
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            var after = new List<AgentBridge.Protocol.HistoryTurn>();
+            for (string? cursor = null; ;)
+            {
+                var page = KeeperTranscript.Read(folder, "sess_1", cursor, 50);
+                after.InsertRange(0, page.Turns!);
+                if ((cursor = page.Before) is null) { break; }
+            }
+            Assert.Equal(2, after.Count);
+            Assert.Equal(before[0].Id, after[0].Id);
+            Assert.Equal(AgentBridge.Protocol.UserMessageFrom.Other, after[1].Prompt!.From);
         }
         finally { Directory.Delete(folder, true); }
     }

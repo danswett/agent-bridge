@@ -112,6 +112,29 @@ and a one-local-reviewer reserve. Those remain unchanged in S3b. The umbrella's
 immediate verdict-idle/one-shot target requires a separately reviewed policy
 migration, explicitly covering thresholds and reserve semantics; this design
 does not silently reinterpret the current policy or enable new defaults.
+
+Completion status (G5, #4887): the one-shot row and an idle-end for reviewers
+are partly met by `EndWhenIdleService` (#5650), outside the reaper. It ends a
+`--end-when-idle` launch at its first quiet idle after observed work, held 30
+seconds, and only while that launch's own provenance binds the session's
+current process, so startup idle and resumed sessions never qualify. It
+observes work and quiet only: it does not verify that the main turn completed
+or hold for an expected reply, so completion 2a is partial (#5650 shipped flag
+persistence only; see [launcher parity §4.6](native-launcher.md#46-end-when-idle-but-not-while-awaiting-an-answer)).
+
+It ends a reviewer an agent launched (never a resume or a lead) once it has
+been quiet for 10 minutes after observed work. A reviewer launched with
+`endWhenIdle: false` gets no hold. An eligible explicit `--end-when-idle`
+takes the 30-second path, which wins over the 10-minute fallback; an eligible
+reviewer idle with agent-error attention still gets 10 minutes. Both run unless
+`agents.endWhenIdle.enabled` is stated false (Chief S53/S54).
+
+The reaper's 60-minute reviewer age and one-reviewer reserve are dry-run reaper
+policy only, not a backstop: `SessionReaperService` stops no session, and
+`EndWhenIdleService` does not apply the reserve. Ending a reviewer at its
+verdict, rather than after the quiet hold, needs a verdict source attributable
+to the session's current review episode. It remains gated with G6.
+
 Builder PR evidence is authenticated lifecycle input only, never effect authority.
 PR/CI interpretation, review, receipts, arming and merging remain repo-side,
 not an engine-owned automation loop.

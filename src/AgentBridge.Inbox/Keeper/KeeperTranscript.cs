@@ -186,14 +186,15 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         var fitted = lost && ProtocolJson.ByteCount(saved) * 2 >= HistoryLimits.MaxTurnBytes;
         // The budget drops every tool before any other kind, so a fitted turn that still kept a tool lost only tools. One that kept none
         // may have lost only reasoning, and one whose reasoning or responses sit at their cap may have lost only that kind, so its tools
-        // stay strict; a mismatch then appends the replay, which may repeat a turn but never overwrites one (#9599 review).
+        // stay strict; a mismatch then appends the replay, which may repeat a turn but never overwrites one (#9599 review). Only a cut
+        // response, or responses at their cap, relax the answer.
         var lostTools = lost && savedTools.Length >= HistoryLimits.ToolsPerTurn
             || fitted && savedTools.Length > 0
                 && Count(saved, HistoryPartKind.Reasoning) < HistoryLimits.TextsPerTurn && Count(saved, HistoryPartKind.Response) < HistoryLimits.TextsPerTurn;
-        var lostSaid = fitted && savedTools.Length == 0 && Count(saved, HistoryPartKind.Reasoning) == 0
-            // PartsMore does not say which kind the cap dropped, so responses at their cap count as lost only when no other kind is at its
-            // cap too. When it is ambiguous, stay strict: a mismatch appends the replay, which may duplicate but never overwrites.
-            || lost && Count(saved, HistoryPartKind.Response) >= HistoryLimits.TextsPerTurn
+        // A fitted turn that kept no tool and no reasoning may have lost only reasoning, its responses whole, so it does not relax them
+        // either (#9815). PartsMore does not say which kind the cap dropped, so responses at their cap count as lost only when no other
+        // kind is at its cap too. When it is ambiguous, stay strict: a mismatch appends the replay, which may duplicate but never overwrites.
+        var lostSaid = lost && Count(saved, HistoryPartKind.Response) >= HistoryLimits.TextsPerTurn
                 && Count(saved, HistoryPartKind.Reasoning) < HistoryLimits.TextsPerTurn && savedTools.Length < HistoryLimits.ToolsPerTurn
             || saved.Parts.Any(p => p.Kind == HistoryPartKind.Response && p.Truncated == true);
         var toolsMatch = lostTools ? Within(savedTools, replayTools) : savedTools.SequenceEqual(replayTools);
