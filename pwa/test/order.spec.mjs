@@ -490,6 +490,22 @@ test('Move button: a grab holds off remote changes until the drop', async ({ pag
   await expect.poll(() => order(page)).toEqual(['demo-fresh', ...FIRST]);
 });
 
+test('a mouse drag holds off remote changes until the drop, like a grab (#9544 review)', async ({ page }) => {
+  await openDemo(page);
+  await card(page, DELEGATING).hover();
+  const from = await card(page, DELEGATING).locator('.drag-handle').boundingBox();
+  const target = await card(page, CLAUDE).boundingBox();
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(target.x + target.width / 2, target.y + 10, { steps: 6 });
+  await expect(card(page, CLAUDE)).toHaveClass(/\bdrop-before\b/);
+  await upsert(page, 'demo-fresh', { agent: 'copilot', title: 'Fresh session', status: 'idle', startedAt: later(), updatedAt: later() });
+  await page.waitForTimeout(200);
+  expect(await order(page)).toEqual(FIRST);
+  await page.mouse.up();
+  await expect.poll(() => order(page)).toEqual(['demo-fresh', COPILOT, DELEGATING, CLAUDE, CODEX]);
+});
+
 test('Move button: the grabbed session ending cancels the grab and focus goes to the next row', async ({ page }) => {
   await openDemo(page);
   await mover(page, CLAUDE).focus();
