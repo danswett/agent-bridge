@@ -54,4 +54,19 @@ public sealed class KeeperTurnReportTests
             () => T0, log.Add, TimeSpan.Zero, done.Token);
         Assert.Equal([silent, Open, silent with { Held = 3 }, Open with { Held = 3 }, null], sent);
         Assert.Equal(["keeper: the host does not take turn faults; the turn is reported without them"], log);
-    }}
+    }
+
+    // #8600 PR3: the report names the oldest op waiting behind the turn, and when it was queued. With none it is left out entirely, never
+    // null, so a host from before #8660 (which refused any field it did not know) still takes it.
+    [Fact]
+    public void The_report_names_the_oldest_waiting_op_and_leaves_it_out_when_there_is_none()
+    {
+        var (request, op) = (Guid.NewGuid(), Guid.NewGuid());
+        var with = System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, Open with { Oldest = (op, T0.AddMinutes(-40)) }));
+        Assert.Equal(op.ToString("D"), with.GetProperty("oldest").GetProperty("op").GetString());
+        Assert.Equal("2026-12-16T17:20:00.0000000+00:00", with.GetProperty("oldest").GetProperty("since").GetString());
+        Assert.Equal(2, with.GetProperty("held").GetInt32());
+        Assert.False(System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, Open)).TryGetProperty("oldest", out _));
+        Assert.False(System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null)).TryGetProperty("oldest", out _));
+    }
+}

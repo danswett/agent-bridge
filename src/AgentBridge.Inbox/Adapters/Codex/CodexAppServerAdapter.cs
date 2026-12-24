@@ -98,7 +98,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         lock (gate) { return n with { Snapshot = new(current?.Id, new HashSet<Guid>(questions.Keys)) }; }
     }
     // The turn as a keeper reports it to its host, with its turn-silent fault when raised. Codex has no urgent class: none are urgent.
-    public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, t.Since, held.Count, 0, RuntimeEpoch, t.Silent ? TurnSettle.TurnSilent : null) : null; } } }
+    public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, t.Since, held.Count, 0, RuntimeEpoch, Fault: t.Silent ? TurnSettle.TurnSilent : null) : null; } } }
     // What an open question asks a person. Null once it is closed.
     public CodexQuestion? Question(Guid questionId) { lock (gate) { return questions.GetValueOrDefault(questionId)?.Question; } }
     // Bound to this thread and to the turn the request names; its identity includes both and the request id, so an id the server uses
