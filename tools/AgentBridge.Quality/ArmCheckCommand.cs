@@ -77,9 +77,9 @@ sealed class AutoArmConfig
 
     bool Read(StatusFact? receipt, string sha, string tier) => Read(receipt, sha, tier, out _);
 
-    // A DELTA's range is exactly OLD..HEAD: two 7-40 hex shas joined by two dots, standing alone, its end the head. Any other
-    // ".." in a DELTA receipt (a short, long, spaced, one-sided or three-dot range, or a stray marker) fails it rather than read
-    // as range-less; the one allowance is a sha cut short with "..." that ends the receipt, as on #9835 ("exact head 1cde19f0fde1...").
+    // A DELTA receipt is scanned whole for "..", before any other parsing: it may hold one OLD..HEAD after the tier (two 7-40
+    // hex shas joined by exactly two dots, standing alone, its end the head) and one "..." closing a sha at its end, as on #9835
+    // ("exact head 1cde19f0fde1..."). Any other ".." anywhere (model token, tier, between tokens, trailing) fails it.
     static readonly Regex Range = new(@"(?<![\w.])(?<from>[0-9a-f]{7,40})\.\.(?<to>[0-9a-f]{7,40})(?![\w.])", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
     static readonly Regex CutShort = new(@"(?<=\b[0-9a-f]{7,40})\.\.\.\s*\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
@@ -88,6 +88,16 @@ sealed class AutoArmConfig
     bool Read(StatusFact? receipt, string sha, string tier, out string? from)
     {
         from = null;
+        Match? range = null;
+        if (tier == "DELTA" && receipt?.Description is { } described)
+        {
+            // Only suffixes come off, so an index into what's left is one into the receipt.
+            var whole = CutShort.Replace(Carried.Replace(described, ""), "");
+            var ranges = Range.Matches(whole);
+            if (ranges.Count > 1 || (ranges.Count == 1 ? whole.Remove(ranges[0].Index, ranges[0].Length) : whole).Contains("..", StringComparison.Ordinal))
+                return false;
+            range = ranges.Count == 1 ? ranges[0] : null;
+        }
         var words = tier == "DELTA" ? @"(?:CLEAN[:,]?\s+(?<tier>DELTA)|(?<tier>DELTA)[:,]?\s+CLEAN)" : @"CLEAN[:,]?\s+(?<tier>" + tier + ")";
         if (receipt is not { State: "success", Description: { } text } || !ReceiptPrefixes.TryGetValue(receipt.Context, out var prefix)
             || Regex.Match(text, @"\A" + Regex.Escape(prefix) + @"[\w.\-]+[:,]?\s+" + words + @"\b(?<rest>.*)\z",
@@ -95,21 +105,13 @@ sealed class AutoArmConfig
             || Qualified.IsMatch(text.Remove(match.Groups["tier"].Index, match.Groups["tier"].Length)))
             return false;
         var rest = Carried.Replace(match.Groups["rest"].Value, "");
-        if (tier == "DELTA")
+        if (range is not null)
         {
-            // The model token takes dots, so the scan starts at the receipt's first character, not after the tier.
-            if (text[..match.Groups["rest"].Index].Contains("..", StringComparison.Ordinal))
+            var at = range.Index - match.Groups["rest"].Index;
+            if (at < 0 || !sha.StartsWith(range.Groups["to"].Value, StringComparison.OrdinalIgnoreCase))
                 return false;
-            rest = CutShort.Replace(rest, "");
-            if (Range.Matches(rest) is { Count: > 0 } ranges)
-            {
-                if (ranges.Count > 1 || !sha.StartsWith(ranges[0].Groups["to"].Value, StringComparison.OrdinalIgnoreCase))
-                    return false;
-                from = ranges[0].Groups["from"].Value;
-                rest = rest.Remove(ranges[0].Index, ranges[0].Length);
-            }
-            if (rest.Contains("..", StringComparison.Ordinal))
-                return false;
+            from = range.Groups["from"].Value;
+            rest = rest.Remove(at, range.Length);
         }
         return Sha.Matches(rest).All(s => sha.StartsWith(s.Value, StringComparison.OrdinalIgnoreCase));
     }
