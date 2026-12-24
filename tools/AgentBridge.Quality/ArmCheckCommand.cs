@@ -77,8 +77,10 @@ sealed class AutoArmConfig
 
     bool Read(StatusFact? receipt, string sha, string tier) => Read(receipt, sha, tier, out _);
 
-    // One delta range OLD..HEAD, its end the head; the base comes back for Clean to check.
-    static readonly Regex Range = new(@"\b(?<from>[0-9a-f]{7,40})\.\.(?<to>[0-9a-f]{7,40})\b", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    // Anything shaped like a range (two words joined by two or more dots) is one; it counts only as OLD..HEAD, two 7-40 hex
+    // shas and exactly two dots, its end the head, so a short, long, non-hex or three-dot range is never read as range-less.
+    static readonly Regex Range = new(@"\b(?<from>[0-9a-z]+)(?<dots>\.{2,})(?<to>[0-9a-z]+)\b", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    static readonly Regex RangeSha = new(@"\A[0-9a-f]{7,40}\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     // The tier word itself is the read's kind; any other qualifier, DELTA beside FULL included, still fails it. A DELTA read
     // may put its tier before CLEAN and may name one range; a FULL read keeps the one form.
@@ -94,7 +96,8 @@ sealed class AutoArmConfig
         var rest = Carried.Replace(match.Groups["rest"].Value, "");
         if (tier == "DELTA" && Range.Matches(rest) is { Count: > 0 } ranges)
         {
-            if (ranges.Count > 1 || !sha.StartsWith(ranges[0].Groups["to"].Value, StringComparison.OrdinalIgnoreCase))
+            if (ranges.Count > 1 || ranges[0].Groups["dots"].Length != 2 || !RangeSha.IsMatch(ranges[0].Groups["from"].Value)
+                || !RangeSha.IsMatch(ranges[0].Groups["to"].Value) || !sha.StartsWith(ranges[0].Groups["to"].Value, StringComparison.OrdinalIgnoreCase))
                 return false;
             from = ranges[0].Groups["from"].Value;
             rest = rest.Remove(ranges[0].Index, ranges[0].Length);

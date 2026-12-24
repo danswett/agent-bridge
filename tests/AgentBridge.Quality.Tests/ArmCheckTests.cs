@@ -537,6 +537,23 @@ public sealed class ArmCheckTests : IDisposable
         Assert.False(new AutoArmConfig().Clean(delta, Head, earlier, [Read, Unread, Head]));
     }
 
+    // QL on #9876 (CCR r5045350555): a range that isn't two 7-40 hex shas joined by exactly two dots must never read as range-less.
+    [Theory]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 333333..11111111")]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 22222222..111111")]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 333333...11111111")]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 22222222...11111111")]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 22222222..HEAD")]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 22222222222222222222222222222222222222222..11111111")]
+    public void Guard7_a_malformed_delta_range_is_not_clean_even_after_a_full_pair(string delta)
+    {
+        StatusFact Receipt(string c, string d) => new(c, "success", d, "danswett", DateTimeOffset.UnixEpoch);
+        List<(string, StatusFact)> earlier = [(Earlier, Receipt("independent-review", "gpt-6.1-sol CLEAN FULL")),
+            (Earlier, Receipt("independent-review-2", "claude-sonnet-5.5 CLEAN FULL"))];
+        Assert.True(new AutoArmConfig().Clean(Receipt("independent-review", "gpt-6.1-sol CLEAN DELTA 22222222..11111111"), Head, earlier));
+        Assert.False(new AutoArmConfig().Clean(Receipt("independent-review", delta), Head, earlier));
+    }
+
     // Hex case never matters: the head sha in any case arms, a different sha in any case doesn't.
     [Theory]
     [InlineData("gpt-6.1-sol CLEAN FULL @abcdef12", true)]
