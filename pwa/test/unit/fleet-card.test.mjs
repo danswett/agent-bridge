@@ -11,10 +11,10 @@ test('a Fleet card says nothing for a machine without a live roster record', () 
   assert.equal(rosterCard(entry({ sessions: [] }, false)), null, 'a stale record is not shown as current');
 });
 
-test('a Fleet card puts each roster state in its Running count, a wait or an error as needs you', () => {
+test('a Fleet card puts each roster state in its Running count, only a wait as needs you and an error on its own', () => {
   const states = ['working', 'idle', 'waiting', 'awaitingAnswer', 'errored', 'ending', 'starting', undefined];
   const card = rosterCard(entry({ sessions: states.map((state, i) => ({ id: i, name: `s${i}`, state })) }));
-  assert.deepEqual(card.sessions.map((s) => s.running), ['working', 'idle', 'needs', 'needs', 'needs', 'ending', 'idle', 'idle']);
+  assert.deepEqual(card.sessions.map((s) => s.running), ['working', 'idle', 'needs', 'needs', 'errored', 'ending', 'idle', 'idle']);
   assert.deepEqual(card.sessions[0], { id: '0', title: 's0', running: 'working', model: null, effort: null, context: null });
 });
 

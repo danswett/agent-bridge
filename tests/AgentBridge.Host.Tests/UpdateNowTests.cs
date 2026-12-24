@@ -147,7 +147,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
 
     static async Task<UpdateCommandResult> SendAsync(SecureChannel ch, object data)
     {
-        var response = await ch.RequestAsync(UpdateProtocol.Install, data);
+        var response = await ch.RequestAsync(UpdateProtocol.Install, data, Bound);
         Assert.True(response.GetProperty("ok").GetBoolean(), response.GetRawText());
         return response.GetProperty("result").Deserialize<UpdateCommandResult>(ProtocolJson.Options)!;
     }
@@ -156,7 +156,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
 
     static async Task<UpdateState> StateAsync(SecureChannel ch)
     {
-        var response = await ch.RequestAsync(UpdateProtocol.Get, new { });
+        var response = await ch.RequestAsync(UpdateProtocol.Get, new { }, Bound);
         Assert.True(response.GetProperty("ok").GetBoolean(), response.GetRawText());
         return response.GetProperty("result").Deserialize<UpdateState>(ProtocolJson.Options)!;
     }
@@ -952,7 +952,7 @@ public sealed class UpdateNowTests : IAsyncLifetime
         sessions.Set(S(Id(1), question: QuestionKind.Approval, title: "The secret project"), S(Id(2), question: QuestionKind.Form), S(Id(3), SessionStatus.Working));
         var (_, ch) = await OpenAsync();
 
-        var response = await ch.RequestAsync(UpdateProtocol.Get, new { });
+        var response = await ch.RequestAsync(UpdateProtocol.Get, new { }, Bound);
         var busy = response.GetProperty("result").Deserialize<UpdateState>(ProtocolJson.Options)!.Busy!;
 
         Assert.Equal(
