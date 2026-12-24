@@ -107,7 +107,7 @@ public static class KeeperCommand
                     // waiting and since when (#8600).
                     _ = KeeperTurnReport.RunAsync(() => Behind(adapter.TurnReport, Backlog),
                         () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
-                        async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t), ct: c), "reported"),
+                        async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t, KeeperEndIfBetween.Ends), ct: c), "reported"),
                         () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
                     var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
                         // Each connection the session is named on (reconnects too) is told the forms still open.
@@ -122,7 +122,10 @@ public static class KeeperCommand
                         session => Drain(host!, session, adapter, error, d => Volatile.Write(ref opened, d)), link.Events, async () => await runtime.DisposeAsync(), ct,
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"),
                         // The runtime exiting before the session to resume was loaded is a failed resume too (§7.6: exit 9 and its line).
-                        exit => launch.Resume is null || adapter.SessionId is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"));
+                        exit => launch.Resume is null || adapter.SessionId is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"),
+                        // #9148: the Copilot adapter ends between turns on request (ends: if-between in each report above), decided under its prompt gate.
+                        c => KeeperEndIfBetween.AnswerAsync(launch.RequestId, () => (adapter.TryCloseBetweenTurns(out var open), open),
+                            async (data, c2) => Refusal(await link.Current.CallAsync(KeeperEndIfBetween.Op, data, ct: c2), "taken"), error.WriteLine, c));
                     if (code != KeeperServe.NoSession || adapter.ResumeFailure is not { } why) { return code; }
                     return NotLoaded(why);
                     int NotLoaded(string reason)

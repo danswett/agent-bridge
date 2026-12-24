@@ -120,6 +120,24 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // How much background work is running: nonzero from the loop's idle until the session's, or while a subagent runs. A "background" event
     // says each change.
     public int BackgroundWork { get { lock (gate) { return Background; } } }
+    // #9148: `stirred`: the runtime took a user.message (a schedule firing, or one typed into the runtime) and the session has not been idle
+    // since, so a turn may be about to start. `closing`: the keeper agreed to end between turns; no prompt goes or is steered after it.
+    bool stirred, closing;
+    // #9148 (inbox-contract §6 keeper.end-if-between): decided under the gate that sends prompts. False, with the open turn's id when there is
+    // one, while any turn is open or starting: our prompt writing or running, a runtime turn, a response that must reach the agent, a prompt
+    // held to go next, a user.message not yet followed by session.idle, or background work. Otherwise true, and from then on (idempotent) no
+    // prompt is sent or steered. A turn the runtime starts on its own after this is not refused; the keeper ends the runtime next.
+    public bool TryCloseBetweenTurns(out string? open)
+    {
+        lock (gate)
+        {
+            open = Live;
+            if (closing) { return true; }
+            if (open is not null || steering || holdPrompts > 0 || held.Count > 0 || stirred || Background > 0) { return false; }
+            closing = true;
+            return true;
+        }
+    }
     string? Live => (current ?? writing)?.Id ?? runtime?.Id; // under gate: the turn a question or tool call now belongs to
     bool early, quiesced, lost, retrying; // early: turn content arrived for `writing` before its write completed
     bool steering; // under gate: a steer is out (marked, written or awaiting its answer); no other is chosen until it settles
@@ -414,7 +432,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     bool CanSteer(out (string Id, List<Op> Steered) running)
     {
         running = current is { } t ? (t.Id, t.Steered) : runtime is { } r ? (r.Id, r.Steered) : default;
-        if (!Steers || lost || quiesced || steering || running.Id is null || cancelling == running.Id) { return false; }
+        if (!Steers || lost || quiesced || closing || steering || running.Id is null || cancelling == running.Id) { return false; }
         return current is null || !current.Op.Now.Reconciling;
     }
     void Steer(Op op, (string Id, List<Op> Steered) running)
@@ -655,7 +673,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         Turn turn; InboxPromptBody body; string session;
         lock (gate)
         {
-            if (writing is not null || current is not null || runtime is not null || steering || holdPrompts > 0 || quiesced || lost || retrying || held.Count == 0) { return; }
+            if (writing is not null || current is not null || runtime is not null || steering || holdPrompts > 0 || quiesced || closing || lost || retrying || held.Count == 0) { return; }
             // A prompt going again after an error answer keeps its turn id: its admission, receipt and any cancel all name that one.
             (writing, early) = (turn = new(held[0].Now.Turn ?? $"acp-turn-{++turns}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously)), false);
             held[0].Withdrawal.Unregister(); held[0].Cancel = default;
@@ -985,7 +1003,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 case "subagent.started" when Text(data, "toolCallId") is { } call && agents.Count < capacity: agents.Add(call); break;
                 case "subagent.completed" or "subagent.failed" when Text(data, "toolCallId") is { } call: agents.Remove(call); break;
                 case "assistant.idle" when !sub: settling = true; break;
-                case "session.idle" when !sub: settling = false; agents.Clear(); break;
+                case "session.idle" when !sub: settling = stirred = false; agents.Clear(); break;
+                case "user.message" when !sub: stirred = true; break;
             }
             if (Background != before) { Emit("background", null, null); }
         }
@@ -1142,7 +1161,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             foreach (var op in held.Where(o => o.Admission.Task.IsCompleted)) { op.Now.Reconciling = true; }
             Emit("unknown", current, null, turnId: runtime?.Id); // a runtime turn's end can no longer be seen either
             runtime = null;
-            settling = false; agents.Clear(); // nor can the end of its background work
+            settling = stirred = false; agents.Clear(); // nor can the end of its background work
             foreach (var q in questions.Values) { Retire(q.Question.Id, q.Turn); Emit("question-closed", null, null, q.Question.Id); } // no response can reach the agent any more
             questions.Clear();
             resolving.Clear(); // nor can its evidence: answered questions stay admitted, never resolved
