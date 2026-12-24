@@ -1413,7 +1413,7 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Equal("1 session needs you", notice.GetProperty("title").GetString());
         Assert.Equal("1 waiting at a prompt: bbbbbbbb", notice.GetProperty("body").GetString());
         Assert.DoesNotContain("secret", notice.GetRawText());
-    }
+    }
     // #6579 (S5c): a host notice is not about a session, so a rebuilt digest keeps it even after every session part has gone.
     [Fact]
     public async Task A_queued_watch_keeps_its_host_notice_when_the_session_part_has_gone()
