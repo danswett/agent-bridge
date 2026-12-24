@@ -36,7 +36,8 @@ internal static class SessionReaperNativeEvidence
                 AskingQuestion = !known ? null : current.Question is not null || current.WaitingOn is not null
                     || current.Status == SessionStatus.Waiting ? true : current.Attention is null ? false : null,
             });
-            if (readHealth is not null) facts!.Add(readHealth(observed, revision, began));
+            // The guarded generation, not the client revision: unaged background can clear with no revision bump.
+            if (readHealth is not null) facts!.Add(readHealth(observed, snapshot.Generation, began));
         }
         CheckDiscovery();
         // Roles, custody, completion, git/PR, verdict and durable stop intents remain unproved.
