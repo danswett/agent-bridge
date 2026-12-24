@@ -1433,6 +1433,15 @@ function announceHealth(list, machines, healths) {
   region.textContent = said.join('. ');
 }
 
+// The account goes (SessionsPage.clear): its machines' Health words, said and remembered, go with it.
+export function forgetMachineHealth(list) {
+  if (!list) { return; }
+  saidMachineHealth.delete(list);
+  drawnMachineHealth.delete(list);
+  const region = list.parentElement?.querySelector(':scope > .machine-health-announce');
+  if (region) { region.textContent = ''; }
+}
+
 // The roster's band (fleet-card.js): its word, each with a shape-distinct icon, and how old it is.
 const HEALTH_WORDS = {
   healthy: ['\u25cf', 'Healthy'], tight: ['\u25d0', 'Tight'], full: ['\u25a0', 'Full'],
