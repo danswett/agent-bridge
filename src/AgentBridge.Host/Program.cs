@@ -749,6 +749,8 @@ async Task<int> ServeAsync(HostHandover handover)
     ownerRecords?.Prune(DateTimeOffset.UtcNow);
     var watchOwners = ownerRecords is null ? null : new WatchOwners(source.ProcessOf, ownerRecords.OwnerOf,
         SessionEnds.For(options), ownerRecords.Ended, () => DateTimeOffset.UtcNow);
+    // A queued R3 is withdrawn once a delayed stop or clean exit explains the vanish.
+    if (push is not null && watchOwners is not null) { push.MissingExplained = watchOwners.Ended; }
     _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
         () => source.Held is not null, new WatchSettings { Rules = watchOwners is null ? new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished }
             : new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished, WatchRule.Idle, WatchRule.Missing } },
@@ -1159,7 +1161,7 @@ async Task<int> ServeAsync(HostHandover handover)
     {
         Log(refreshed);
     }
-    await using var intake = StartIntake(haProbe, () => restore.JudgingEndings, diagnosticsJournal, stop.Token);
+    await using var intake = StartIntake(haProbe, () => restore.JudgingEndings, diagnosticsJournal, stop.Token, watchOwners is null ? null : watchOwners.EndedPruned);
     runningIntake = intake;
 
     // The desktop app's way in (docs/protocol/local-pipe.md): the same sessions ops, and the
@@ -1973,7 +1975,7 @@ void RestartSelf(bool checkStop)
 // Hook intake (docs/host-hooks.md): only for a profile that has migrated from agent-ha-bridge,
 // and only where agent-ha-bridge's daemon can be seen, since the intake must stand back
 // whenever it runs (G5). Null when off.
-HookIntake? StartIntake(AgentHaBridgeProbe? probe, Func<bool> keepEndings, IDiagnosticsJournal journal, CancellationToken cancellationToken)
+HookIntake? StartIntake(AgentHaBridgeProbe? probe, Func<bool> keepEndings, IDiagnosticsJournal journal, CancellationToken cancellationToken, Action<AgentKind, string, int>? endedPruned)
 {
     if (intakeProblem is not null) { Log(intakeProblem); }
     if (intakeState is null) { return null; }
@@ -1989,6 +1991,7 @@ HookIntake? StartIntake(AgentHaBridgeProbe? probe, Func<bool> keepEndings, IDiag
         ClaudeHome = options.ClaudeHome,
         AgentHaBridgeActive = active,
         KeepEndings = keepEndings,
+        EndedPruned = endedPruned,
         // The one journal diagnostics.get reads (#737, #802).
         Journal = journal,
     }, new SystemProcessInspector(), log: Log);
