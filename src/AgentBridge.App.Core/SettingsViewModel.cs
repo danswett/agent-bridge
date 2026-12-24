@@ -165,7 +165,8 @@ public sealed partial class SettingsViewModel : Observable
         LinkState.Connected => $"Running (pid {Status?.ProcessId}, since {Status?.StartedAt.ToLocalTime():g})"
             + (Status?.PathWarning is { } warning ? $" - {warning}" : "")
             + (Status?.SenderCustody is { } custody ? $" - {custody}" : "")
-            + (Status?.InboxStore is { } inbox ? $" - {inbox}" : ""),
+            + (Status?.InboxStore is { } inbox ? $" - {inbox}" : "")
+            + (Status?.AgentsConfig is { } agents ? $" - {agents}" : ""),
         LinkState.Refused => $"The host refused this app: {host.StateDetail}",
         LinkState.NotRunning => manager.HostInstalled ? "Not running" : "Not installed beside the app",
         _ => host.StateDetail is { } d ? $"Connecting… ({d})" : "Connecting…",
@@ -300,7 +301,19 @@ public sealed partial class SettingsViewModel : Observable
         : $"Checked at {report.CheckedAt.ToLocalTime():g}. Detection alone does not verify sign-in, hook trust or a new session."
             + (Status.ReadOnly is { } why ? $" This host is read-only: {why}." : "");
 
-    public string AccountText => Status?.Account is { } a ? $"Signed in as {a.Login}" : "Not signed in: this machine's sessions are only in this app";
+    public string AccountText => AccountWords(Status?.Account, clock.GetUtcNow());
+
+    // How long before a sign-in ends the account line says to sign in again (#7608: a sign-in lasts 30 days and a host connected past
+    // its end is refused at its next reconnect).
+    public static readonly TimeSpan SignInEndsWarning = TimeSpan.FromDays(7);
+
+    public static string AccountWords(HostAccount? account, DateTimeOffset now) => account switch
+    {
+        null => "Not signed in: this machine's sessions are only in this app",
+        { ExpiresAt: { } ends } when ends <= now => $"Signed in as {account.Login}, but that sign-in ended on {ends.ToLocalTime():d}: sign in again",
+        { ExpiresAt: { } ends } when ends - now <= SignInEndsWarning => $"Signed in as {account.Login} until {ends.ToLocalTime():g}: sign in again before then to stay connected",
+        _ => $"Signed in as {account.Login}",
+    };
     public string RelayText => Status?.Relay is not { } r ? "" : r.State switch
     {
         RelayState.Connected => $"Connected to {Host(r.Url)}",
@@ -751,7 +764,7 @@ public sealed partial class SettingsViewModel : Observable
         ? WhenReadyBetweenTurns
         : WhenReadyRestart;
     public const string WhenReadyRestart = "Nothing restarts until you choose Restart to update, here or on the banner at the top of the app.";
-    public const string WhenReadyBetweenTurns = "Installs without waiting for running turns; still waits for questions to be answered and sessions to be read in full.";
+    public const string WhenReadyBetweenTurns = "Installs without waiting for running turns or questions; waits only until its sessions are read in full.";
 
     public string? Error { get => error; private set { if (Set(ref error, value)) { Raise(nameof(HasError)); } } }
     public bool HasError => error is not null;

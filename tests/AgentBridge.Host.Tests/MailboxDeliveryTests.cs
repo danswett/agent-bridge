@@ -2,6 +2,7 @@ using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.AgentMessaging;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Host.Lite;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -84,6 +85,15 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             if (Clears == false || !Holding || Foreign is not null || !clear()) { return false; }
             if (Clears == true) { Holding = false; }
             return Clears;
+        }
+        public bool Reenters; // ReenterOwn: its own line whose Enter went is entered again
+        public int Reentered;
+        public bool? ReenterOwn(string session, string text, Func<bool> enter, (int Pid, long StartedAt)? recovered = null)
+        {
+            Reentered++;
+            if (!Reenters || !Holding || Foreign is not null || !enter()) { return false; }
+            Holding = false;
+            return true;
         }
     }
 
@@ -256,7 +266,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         var pid = 42;
         switch (why)
         {
-            case "unproven": doors.Close(target); break;
+            case "unproven": doors.Close(target); break; // advertised at construction, then its reader disconnected
             case "codex": agent = AgentKind.Codex; break;
             case "fleet-only": mode = MessageDeliverySettings.Fleet; break;
             default: pid = 43; break;
@@ -314,6 +324,48 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal(3, composer.Typed.Count); Assert.Empty(typed);
         Assert.Null(rig.Lane.ReadStuck(S)); // a new hold, not stuck
+    }
+
+    // #7329 review: a granted urgent item bypasses the hold and stays on the typed route, so the card's count leaves it out.
+    [Fact]
+    public async Task A_granted_urgent_item_is_not_counted_as_mail_the_mailbox_holds()
+    {
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S)); // the probe
+        var since = time.GetUtcNow();
+        time.Advance(DeliveryLaneScheduler.StuckAfter);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S)); // probed again, and the hold is now stuck
+        Assert.Equal(new MailboxStuck("reader-unproven", 1, since), rig.Lane.ReadStuck(S));
+        var person = new DeliverySender("person", Owner: true); var audience = new GrantAudience(new string('a', 32), "profile");
+        rig.Journal.ReceivingAccount = () => person.Id;
+        rig.Journal.IssuePriority(new PriorityCapability(Guid.NewGuid(), "agent", new("person", audience.Device, "verified-person-proof",
+            time.GetUtcNow(), new string('b', 64)), audience, time.GetUtcNow(), time.GetUtcNow().AddHours(2), 3), person, audience, () => true, time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Pending, rig.Lane.Offer(Guid.NewGuid(), S, new("agent"), "urgent words", () => true,
+            priority: new("urgent", "stop wrong work"), receiver: audience).State);
+        Assert.Equal(new MailboxStuck("reader-unproven", 1, since), rig.Lane.ReadStuck(S));
+    }
+
+    // #8536: the sender's receipt names why a covered session gets no doorbell: its live incarnation has no proven reader.
+    [Theory]
+    [InlineData("unproven", true)]
+    [InlineData("proven", false)]
+    [InlineData("off", false)]
+    [InlineData("notFleetLaunched", false)]
+    [InlineData("noIncarnation", false)]
+    public void DoorbellOff_names_a_covered_unproven_session_and_nothing_else(string state, bool named)
+    {
+        bound = _ => target;
+        switch (state)
+        {
+            case "unproven": doors.Close(target); break; // advertised at construction, then its reader disconnected
+            case "off": doors.Close(target); mode = MessageDeliverySettings.Off; break;
+            case "notFleetLaunched": doors.Close(target); mode = MessageDeliverySettings.Fleet; break;
+            case "noIncarnation": doors.Close(target); bound = null; break;
+        }
+        var rig = Open();
+        Assert.Equal(named ? LiteDoorbell.Unproven : null, rig.Mail!.DoorbellOff(S));
     }
 
     [Fact]
@@ -468,12 +520,12 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Single(composer.Typed); Assert.Empty(typed);
     }
 
-    [Theory, InlineData("off"), InlineData("fleet-only"), InlineData("claude"), InlineData("proven"), InlineData("no-mailbox")]
-    public async Task Only_a_covered_unproven_Copilot_incarnation_with_a_mailbox_is_probed(string why)
+    [Theory, InlineData("off"), InlineData("fleet-only"), InlineData("codex"), InlineData("proven"), InlineData("no-mailbox")]
+    public async Task Only_a_covered_unproven_Copilot_or_Claude_incarnation_with_a_mailbox_is_probed(string why)
     {
         bound = _ => target;
         if (why != "proven") { doors.Close(target); }
-        (mode, agent) = (why == "off" ? MessageDeliverySettings.Off : why == "fleet-only" ? MessageDeliverySettings.Fleet : mode, why == "claude" ? AgentKind.Claude : agent);
+        (mode, agent) = (why == "off" ? MessageDeliverySettings.Off : why == "fleet-only" ? MessageDeliverySettings.Fleet : mode, why == "codex" ? AgentKind.Codex : agent);
         var rig = Open(withMailbox: why != "no-mailbox");
         Offer(rig);
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
@@ -533,7 +585,8 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     sealed class NoSessions(SessionProcess? process = null) : AgentBridge.Host.Core.ISessionSource
     {
         public long Revision => 0;
-        public event EventHandler<AgentBridge.Host.Core.SessionChange>? Changed { add { } remove { } }
+        public event EventHandler<AgentBridge.Host.Core.SessionChange>? Changed;
+        public void Raise() => Changed?.Invoke(this, new(AgentBridge.Host.Core.SessionChangeKind.Upserted, S, null, 1));
         public IReadOnlyList<Session> Snapshot() => [];
         public Session? Get(string id) => id == S && process is not null ? new() { Id = S, Agent = AgentKind.Copilot,
             ProcessId = process.Id, Status = SessionStatus.Idle, Activity = new(),

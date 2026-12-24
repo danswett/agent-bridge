@@ -56,6 +56,16 @@ One exception (#6215): a queued owner reply (the app's typed lane path) that the
 `owner` mail when the mailbox covers its session, and after a restart it is judged on the owner reply queue's own fence,
 never a Lite grant. Where the mailbox does not cover the session it is refused at offer (`tooLargeToVerify`, naming about
 how many characters fit now), so the person sees the refusal instead of a queued reply that is refused at handoff.
+The host files its own notice for one session through `SystemNotices.Notify(session, key, text)`: `system` class, normal
+priority, mailbox only and never typed. Its UUID is the journal's keyed derivation of the session and key (no agent can
+predict and take it first), so a repeat is `Known`, not filed twice.
+It is `Ended` only when the session has no process, and otherwise `Unavailable` with a code that writes no journal
+record, so a later try may still file it. The codes: `invalidNotice` (bad session, key or text), `sessionResolutionIncomplete`,
+`incarnationUnknown`,
+`incarnationChanged` (a caller bound the notice to a process the session no longer runs), `signedOut`, `uncertain` (a write failed partway; a retry answers `Known` if it filed), `laneStopped`,
+`laneUnavailable`, `noAuthority` (this lane has no restart fence to file under), `deliveryHeld`, `requestReused` (the key
+was filed with other words), `notMailbox`, `journalUncertain`, `mailbox-damaged`, `authorityChanged`, the mailbox's own
+admission codes (`storeFull`, `lowDisk`, ...), and `mailboxUnavailable` (the mailbox neither took nor typed it, with no code).
 Not messages, and unchanged: words a person types at the machine (`console`), answers to an
 agent's question, approvals and trust prompts. Ingress limits do not change: the Lite path stays
 at 4096 characters per message. The mailbox removes only the composer-size bound at delivery.
@@ -122,7 +132,9 @@ Parking follows the pending ring itself: any pending
 ring whose Enter this process never confirmed (refused, a composer call that threw, or one recovered
 after a restart) is parked the same way, and so is a submitted ring still unsighted 10 s after its
 last key (the composer's word is not proof). Parking is computed whenever pending state is read, and
-the lane pump looks once more when that 10 s window closes, since no event marks it. Typed work waiting behind it shows that reason, and a
+the lane pump looks once more when that 10 s window closes, since no event marks it. Inside that window a change of
+the session also reads the ring's transcript, keyless and without a console read, so a prompt the agent took at once
+settles before the window can park it (Chief S54: a ring recorded in 2 s had parked the lane until a later look). Typed work waiting behind it shows that reason, and a
 queued mail receipt says the doorbell is parked. A retired parked ring's state never attaches to its
 replacement. A journal write that fails while the ring is
 checked (for example a revoked message's drop) latches the shared gate's journal uncertainty.
@@ -566,9 +578,18 @@ return to that exact incarnation. CLI read evidence is kept in `inbox-readers.tx
 (owner P0, Dec 12, 2026), so a host restart or update keeps a reader whose process lives on; it is
 restored only when the session's live process has the same PID and start time.
 A registration alone is enough: the session does not have to call `read_inbox` first.
-The MCP server retries cold/unacknowledged registrations with backoff capped at 30 seconds, renews live
-registrations, and reconciles after a successful same-pipe read. Each acknowledgement requires the host
-to bind that open pipe to the current incarnation again; none of these retries creates CLI evidence.
+A host that advertises `inbox.register.signal` (#7699) is registered with once per connection. It
+remembers each pipe that registered for a session and may yet bind: one refused only because the
+mailbox was not open or the caller did not bind yet, or one whose proof was lost. When the mailbox opens
+or the session source changes, it sends that pipe an `inbox.register` event once the pipe's ancestry
+binds to the session's live incarnation (checked without logging), at most once for each incarnation; a
+refusal or an acknowledgement re-arms the pipe, so an ambiguity that clears without a new incarnation is
+still signalled. The MCP server registers again only then. A repeat registration while
+that pipe's proof is live is acknowledged without walking ancestry again or logging. Against an older
+host the MCP server retries cold/unacknowledged registrations with backoff capped at 30 seconds, renews
+live registrations, and reconciles after a successful same-pipe read. Each acknowledgement that binds
+requires the host to bind that open pipe to the current incarnation again; none of these retries creates
+CLI evidence.
 Mail already mailboxed owes no ring while no reader is proven; once a new registration or read
 proves the reader again, the lane wakes the pump so that mail rings without waiting for a new offer.
 
@@ -614,7 +635,8 @@ The mailbox retains the offer's sticky revocation fence through reads and replay
 pages until their payload is trimmed; a failed trim retains the fence too.
 
 **Probe before typed delivery (mailbox-default PR2; owner GO Dec 12, 2026, via Chief S52: option A,
-T = 2 minutes, owner words never delayed).** When the setting covers a Copilot session, the mailbox
+T = 2 minutes, owner words never delayed; Claude Code too since #8536).** When the setting covers a
+Copilot or Claude Code session, the mailbox
 is healthy and the session's live incarnation is not a proven reader, an agent or system item at
 the head of its typed lane does not type at once. The host first types one probe line,
 `[ab:inbox n=0 run: agent-bridge-host inbox read --session-id <id>]`, once per incarnation, at a
@@ -658,11 +680,21 @@ principal, so it has no chain or provenance to carry, and the op carries no text
   a cooldown, so a flag that is not offered is lost. B1 makes `FlagEvery` a retry: while the hold
   stands, the lane's first look at least `FlagEvery` after the last try flags it again, whether that try
   was offered, refused or failed. The lane looks at least every `Reprobe` or `Refile` while it holds.
+  When several holds are due, the one whose last offered flag is oldest goes first (one never offered
+  first of all), so a receiver's hourly cap rotates through them: with 21 continuously stuck sessions,
+  the one left `limited` this hour is first the next, and none waits more than two hours, provided each
+  try reaches the receiver and is not refused `busy` (another flag's reads in flight, below). A `busy` or
+  unreachable try is not offered and, having counted against the per-session cap, waits for the next
+  `FlagEvery` like any other, so under contention or slow seat reads the wait is two hours plus one
+  `FlagEvery` per such try: the rotation bounds how often a hold is passed over, not the receiver's availability.
 - **The op.** `agent.mailbox.flag`, host role only (RemoteAuthorization), one hop, never forwarded.
   Its data is fixed: `{ "v": 1, "session", "reason", "held", "since", "chief", "roleId", "epoch" }`.
-  `session` is the stuck session's full id, `reason` is one of `reader-unproven`, `probe-unfit`,
-  `mailbox-unfiled`, `held` is 1 to 10000, `since` is UTC, and `chief`, `roleId` and `epoch` are the
-  holding the sender resolved. There are no other fields and no free text.
+  JSON types: `v`, `held` and `epoch` are integers; the rest are strings. `session` is the stuck
+  session's full id, `reason` is one of `reader-unproven`, `probe-unfit`, `mailbox-unfiled`, `held`
+  is 1 to 10000, and `since` is when the hold began, an RFC 3339 UTC time ending in `Z` (.NET's `"O"`
+  round-trip form, 7 fractional digits; any other offset or form is `malformed`). The last three name
+  the Chief seat holding the sender resolved: `roleId` is the seat's `RoleSeatId`, `chief` the session
+  id holding it, and `epoch` that holding's seat epoch. There are no other fields and no free text.
 - **The receiver's checks, in order:** (1) the channel passes `LiteChannel.Untrusted` (a present
   same-account host whose channel key hashes to its id), else `untrusted`; (2) a strict parse: unknown
   fields, another reason, `held` out of range, or `since` more than 5 minutes ahead are `malformed`,
@@ -674,23 +706,36 @@ principal, so it has no chain or provenance to carry, and the op carries no text
   `chief` holding at `epoch`, and `chief` is live here, else `not-holder` (the sender resolves afresh
   next time); a seat or registry read that fails, or an offer that throws, is `unavailable`. The caps are the receiver's own and come before the registry and seat reads, so a faulty
   sender can flood neither the Chief nor the seat client, whose reads share slots with seat renewals.
+  The caps bound the rate, not a burst, so flags also have their own concurrency: at most one flag's
+  registry and seat reads are in flight on the receiver at a time, across all senders, and a flag that
+  arrives meanwhile is refused `busy`, never queued. One of the seat client's two slots therefore always
+  stays free for a renewal, however slow a seat reply is.
 - **What the Chief sees.** The receiver writes the text itself from the checked fields and the sending
   host's authenticated machine id (the channel peer's, never its roster name, which that host
   chooses): today's line plus `on host <machine id>`. It offers it to the Chief as the local path does,
   as `agent-bridge-host` agent-class mail, filed or typed like any other. It answers
   `{ "applied", "code" }`; the sender logs a refusal and tries again at the next retry.
 - **Switches.** Neither sent nor applied while `FleetMode` is off (LiteKill or fleet messaging off) or
-  the receiver is read-only; the host log and `mailboxStuck` still show the hold. Own account only.
+  the receiver is read-only; the host log and `mailboxStuck` still show the hold. A receiver that gets
+  one anyway answers it right after check (1), before the parse and uncounted by the caps:
+  `{ "applied": false, "code": "messaging-off" }` or `"read-only"`, codes the sender logs like any
+  refusal. Own account only. A
+  flag to another host also needs the sender's `FleetMode.RelayOn`, as any remote send does
+  ([fleet-flags.md](fleet-flags.md), `AgentLiteSender`): with `messaging:on, relay:off` it is logged
+  `not offered (relay-off)`, and only a holder on this host is offered it.
 - **Threats.** Fleet flags already trust same-account hosts, and so does B1. A compromised one can
   claim a false stuck box for its own sessions only, at the capped rate, in text it does not write.
   Nothing it sends is typed as given, and nothing changes delivery state on the receiver.
 - **Slices.** B1a adds the receiver: the op, its checks, its text and its answer, documented in
   [v1-sessions.md](../protocol/v1-sessions.md) beside `agent.fleet.flags`. Its tests use a fake seat
-  client and registry. They cover each refusal code, the caps holding before any seat read, a Chief
+  client and registry. They cover each refusal code, the caps holding before any seat read, a burst
+  against a blocked seat client (one read in flight, the rest `busy`, a renewal still served), a Chief
   that moved seat between resolve and apply, and a text that never carries a roster name. B1b adds the
   sender: seat resolution, a local holder by seat, the retry, the peer send and its log lines. Its
   tests cover no `chiefRole`, no holder, a local holder found only through its claimed seat, and a
-  refused flag tried again after `FlagEvery` while the hold stands, but not before. Each slice stays
+  refused flag tried again after `FlagEvery` while the hold stands, but not before, 21 stuck sessions
+  each flagged within two hours under the receiver's cap with no try refused `busy`, and relay off sending nothing to another host
+  while a local holder is still offered. Each slice stays
   under the size cap. Both need #7243 and the production role seats.
 
 **Activation (#5865, first slice).** The Lite host now opens the mailbox with the lane's journal: the
