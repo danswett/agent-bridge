@@ -447,10 +447,12 @@ public sealed class MailboxReaderTests : IDisposable
         var missing = Offer("agent", "missing words"); blobs.Remove(missing.Request);
         var authority = Offer("agent", "revoked words", sender: "gone"); revoked.Add("gone");
         // Blob-only mutations: the journal record still names the bound process and sender.
-        DeliveryQueueItem[] blobs3 = [Offer("agent", "w"), Offer("agent", "w"), Offer("agent", "w")];
+        DeliveryQueueItem[] blobs3 = [Offer("agent", "w"), Offer("agent", "w"), Offer("agent", "w"), Offer("agent", "w")];
         blobs[blobs3[0].Request] = blobs3[0] with { Process = new(41, started) };
         blobs[blobs3[1].Request] = blobs3[1] with { Process = new(42, started.AddSeconds(2)) };
         blobs[blobs3[2].Request] = blobs3[2] with { Sender = new("forged") };
+        // #9648 review: StartSlack is for a live retry only; a stored blob binds its record's start exactly, so +400 ms is held.
+        blobs[blobs3[3].Request] = blobs3[3] with { Process = new(42, started.AddMilliseconds(400)) };
         var count = lines.Count;
         var reply = reader.Read("s1", InS1);
         Assert.Contains("good words", reply.Text);
@@ -462,7 +464,7 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Equal(new[] { good.Request }, reader.InFlight("s1"));
         Assert.Null(reader.Commit("s1", InS1, reply.Page!).Refused);
         Assert.Equal(count + 3, lines.Count);
-        Assert.Equal(["read", .. Enumerable.Repeat("mailboxed", 6)], States());
+        Assert.Equal(["read", .. Enumerable.Repeat("mailboxed", 7)], States());
         var purged = Offer("agent", "purged words"); torn = true;
         Assert.Throws<IOException>(() => store.Commit("s1", [new(purged.Request, "dropped", "purged")]));
         Assert.Equal(new InboxReply(Refused: "uncertain"), reader.Read("s1", InS1)); Assert.Equal("page", reader.Replay("s1", InS1, reply.Page!).Refused);

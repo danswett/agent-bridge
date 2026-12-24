@@ -39,7 +39,10 @@ public sealed class DeliveryJournalMailboxTests
         Assert.False(journal.SameOffer(agent, "owner"));
         Assert.False(journal.SameOffer(agent with { Process = agent.Process with { Id = 43 } }, "agent"));
         Assert.False(journal.SameOffer(agent with { Process = agent.Process with { StartedAt = agent.Process.StartedAt!.Value.AddSeconds(2) } }, "agent"));
-        Assert.True(journal.SameOffer(agent with { Process = agent.Process with { StartedAt = agent.Process.StartedAt!.Value.AddMilliseconds(400) } }, "agent")); // #8927: a restart's re-estimate
+        var reestimated = agent with { Process = agent.Process with { StartedAt = agent.Process.StartedAt!.Value.AddMilliseconds(400) } };
+        Assert.True(journal.SameOffer(reestimated, "agent", live: true)); // #8927: a live retry after a restart's re-estimate
+        Assert.False(journal.SameOffer(reestimated, "agent")); // #9648 review: a stored blob binds its record's start exactly
+        Assert.False(journal.SameOffer(agent with { Process = agent.Process with { StartedAt = agent.Process.StartedAt!.Value.AddSeconds(2) } }, "agent", live: true));
         Assert.Null(journal.SameOffer(Item(), "agent"));
         Assert.Throws<InvalidOperationException>(() => Accept(journal, agent));
         Assert.Equal(2, lines.Count);

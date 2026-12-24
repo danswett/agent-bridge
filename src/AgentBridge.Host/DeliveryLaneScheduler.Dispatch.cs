@@ -85,7 +85,7 @@ internal sealed partial class DeliveryLaneScheduler
             if (journal.MailboxOwns(request))
             {
                 return journal.MailboxBody(request, body) && (durable is null || durable.Request == request &&
-                    journal.SameOffer(durable, MailboxSenderClass.Name(MailboxSenderClass.Of(sender)), evenHeld: true) == true) ? Query(request, target, sender)
+                    journal.SameOffer(durable, MailboxSenderClass.Name(MailboxSenderClass.Of(sender)), evenHeld: true, live: true) == true) ? Query(request, target, sender)
                     : new(DeliveryOfferState.Refused, $"Target {target}: UUID belongs to another sender, target or body.", "requestReused");
             }
             // A readable payload with no journal record is an admitted request whose host died before its Enqueued record.
