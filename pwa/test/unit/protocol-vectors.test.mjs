@@ -401,7 +401,7 @@ const BUILDS = {
   HistoryRequest: {
     build: async (j) => {
       const t = fakeTransport();
-      const p = new HostClient(t, { timeoutMs: 1000 }).history(j.id, { before: j.before, limit: j.limit });
+      const p = new HostClient(t, { timeoutMs: 1000 }).history(j.id, { before: j.before, limit: j.limit, replies: j.replies });
       await respond(t, 'session.history', { missing: true });
       await p;
       return t.lastRequest('session.history').data;
@@ -459,6 +459,7 @@ const NOT_REPLAYED = {
   RosterFieldObservedAt: 'host registry observation stamps are not projected by the PWA yet',
   RosterScreenProof: 'host registry screen proof is not projected by the PWA yet (#5793)',
   RosterSessionHealth: 'registry health fields use the signed registry schema, not a standalone PWA record reader',
+  RosterStopIntentValue: 'host-to-host stop intent in the signed registry; the PWA never reads it',
   HealthObservation: 'signed registry health is not projected by the PWA yet',
   MachineHealth: 'signed registry health is not projected by the PWA yet',
   LaneDeliveryStop: 'signed registry health is not projected by the PWA yet',
@@ -567,6 +568,7 @@ const NOT_REPLAYED = {
   FleetFlagsRead: 'each host\'s fleet flags read, shown in the Windows app only; the PWA view is a follow-up (#6873)',
   PausedList: 'the session.paused reply; the PWA has no relieve view yet',
   PausedSession: 'part of PausedList; the PWA has no relieve view yet',
+  LaunchAssignment: 'part of LaunchRequest, sent by fleet launchers only; the PWA checks it in checkLaunch (#9062)',
 };
 
 // ---- the replay ----

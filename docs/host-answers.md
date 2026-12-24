@@ -802,9 +802,12 @@ order, committed with its own Enter:
   none of which holds a wide character. Everything else is refused whatever its width: CJK,
   fullwidth and halfwidth forms, emoji, arrows and other symbols, other scripts, a combining
   or enclosing mark, a format or control character, private use, any surrogate. Precomposed
-  accented letters pass. (A console in an East Asian code page may draw some of the admitted
-  characters two cells wide; there the read-back stops the answer after the words are typed,
-  not before.) The Enter that finishes a review screen (next) is never sent for words of your own:
+  accented letters pass. A console in an East Asian code page may draw some of the admitted
+  characters (East Asian Ambiguous) two cells wide, so the screen read also reports the
+  console's output code page, read while attached. In 932, 936, 949, 950 or any double-byte
+  code page, only printable ASCII is admitted and anything else is refused before any key
+  (#8063). When the code page is not known (a failed read), the rule above holds alone and
+  the read-back stops an answer drawn wider than typed. The Enter that finishes a review screen (next) is never sent for words of your own:
   this prompt submits directly, so that Enter, bound to no screen, would have nothing of the
   answer to finish; words not recorded in time are unconfirmed.
 * **The review screen.** Claude can end on a screen that needs one more Enter. If nothing
@@ -950,6 +953,7 @@ In order, for every answer:
    ones deleted), and a new ledger is written in its place with a floor, the time it healed,
    kept across restarts (as version 2, which an earlier build refuses rather than miss the
    floor). Every question asked at or before the floor counts as claimed (`answerAtMachine`),
+   as does one whose transcript line carried no time (its time is only when the host read it),
    so nothing perhaps half typed is typed again; a question asked after it can be answered
    from another device. The host log names the kept file, and the account's devices are told.
    If that fails, nothing is typed until the next start tries again.
@@ -1074,7 +1078,8 @@ If neither the namespace listing nor the task scheduler can be read, it counts a
 may have landed. A send may carry screen rows and their text, written only if every row
 still reads so. `agent-bridge-injector.exe <pid> --screen` types nothing and prints the
 visible rows, each at the console buffer's full width (the width the agent draws to, wider
-than the window where a screen clamps it). `agent-bridge-injector.exe <pid> --widen <n> <created>`
+than the window where a screen clamps it), then where the cursor is and the console's output
+code page. `agent-bridge-injector.exe <pid> --widen <n> <created>`
 types nothing either: only while the process is still the one created then (held open
 throughout), it makes the console's buffer at least n columns wide and prints the width (the
 host does not call it now: launches take the window's own width, host-launch.md, Width). It is a separate process because Windows ends every process attached to
