@@ -1666,8 +1666,10 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 // and the roster's lastActivityAt (#5728): a tool result whose call the tracker does not hold moves it alone.
                 // TurnStartedAt (the roster's turn.startedAt) and AnsweredAt (its lastProgressAt) are checked too: a client's own JSON
                 // cannot tell a time that moved alone, and the publisher must still be woken for it (#7589 review).
+                // BackgroundUnaged too: the last aged-out shell ending moves it alone, and the stuck-turn quiet timer reads it (#8174 review).
                 if (entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.NamedTitle != shown.NamedTitle
-                    || entry.ListForm?.LastActivityAt != shown.LastActivityAt || entry.ListForm?.TurnStartedAt != shown.TurnStartedAt)
+                    || entry.ListForm?.LastActivityAt != shown.LastActivityAt || entry.ListForm?.TurnStartedAt != shown.TurnStartedAt
+                    || entry.Unbudgeted?.BackgroundUnaged != shown.BackgroundUnaged)
                 {
                     rosterMoved = entry.ListForm?.NamedTitle != shown.NamedTitle || entry.ListForm?.LastActivityAt != shown.LastActivityAt
                         || entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.TurnStartedAt != shown.TurnStartedAt;

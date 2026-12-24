@@ -48,9 +48,17 @@ public static class AppHandover
     public static bool Confirmed(WaitHandle ack, Func<bool> left, TimeSpan wait)
     {
         var clock = Stopwatch.StartNew();
-        while (clock.Elapsed < wait)
+        return Confirmed(ack, left, wait, () => clock.Elapsed);
+    }
+
+    // The same, against a given clock (tests drive it).
+    public static bool Confirmed(WaitHandle ack, Func<bool> left, TimeSpan wait, Func<TimeSpan> elapsed)
+    {
+        while (true)
         {
-            var rest = wait - clock.Elapsed;
+            // #8974 (1): one reading per pass, so the rest waited for is never negative (WaitOne throws, and -1 ms waits forever).
+            var rest = wait - elapsed();
+            if (rest <= TimeSpan.Zero) { break; }
             if (ack.WaitOne(rest < Poll ? rest : Poll)) { return true; }
             if (left()) { break; }
         }

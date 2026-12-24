@@ -487,6 +487,57 @@ public sealed class HostSettingsTests : IDisposable
         Assert.Equal(before, File.ReadAllBytes(path));
     }
 
+    // #8629: a retention value already invalid in the file (serve ignores it) is warned about, never a reason to refuse an unrelated
+    // change; a change that sets that key, or makes another retention value invalid, is still refused, and a valid value fixes it.
+    [Fact]
+    public void An_invalid_retention_value_already_in_the_file_blocks_only_changes_to_retention()
+    {
+        With("""{"push":{"enabled":false},"launch":{"resumableKeep":10}}""");
+        var path = Path.Combine(folder, HostSettings.FileName);
+
+        Assert.Equal(0, Run("config", "set", "launch.remoteFolderTrust", "true"));
+        Assert.Contains("Warning: launch.resumableKeep is not 0 (off) or at least 50", Said);
+        Assert.True(With(File.ReadAllText(path)).Settings.Launch.RemoteFolderTrust);
+
+        var before = File.ReadAllBytes(path);
+        Assert.Equal(1, Run("config", "set", "launch.resumableKeep", "20"));
+        Assert.Contains("Not written: launch.resumableKeep", Said);
+        Assert.Equal(1, Run("config", "set", "launch.resumableMinAgeDays", "0"));
+        Assert.Contains("Not written: launch.resumableMinAgeDays", Said);
+        Assert.Equal(before, File.ReadAllBytes(path));
+
+        Assert.Equal(0, Run("config", "set", "launch.resumableKeep", "60"));
+        Assert.DoesNotContain("Warning", Said);
+    }
+
+    // #8632 review: a change repairing an unrelated invalid value (which leaves the file's parse with no retention warnings at all)
+    // still finds the retention value already there, warns about it and writes.
+    [Theory]
+    [InlineData("""{"push":{"enabled":"no"},"launch":{"resumableKeep":10}}""", "push.enabled", "false")]
+    [InlineData("""{"push":{"enabled":false},"launch":{"resumableKeep":10,"permissions":"bogus"}}""", "launch.permissions", "ask")]
+    public void A_repair_elsewhere_keeps_an_invalid_retention_value_already_in_the_file_as_a_warning(string file, string key, string value)
+    {
+        With(file);
+        Assert.Equal(0, Run("config", "set", key, value));
+        Assert.Contains("Warning: launch.resumableKeep is not 0 (off) or at least 50", Said);
+        Assert.DoesNotContain("Not written", Said);
+    }
+
+    // #8632 review: an app workspace approval cannot show a warning, so it keeps refusing over an invalid retention value and says why.
+    [Fact]
+    public void An_app_workspace_approval_still_refuses_over_an_invalid_retention_value_and_names_it()
+    {
+        With("""{"push":{"enabled":false},"launch":{"resumableKeep":10}}""");
+        var path = Path.Combine(folder, HostSettings.FileName);
+        var before = File.ReadAllBytes(path);
+        var work = Directory.CreateDirectory(Path.Combine(folder, "work")).FullName;
+
+        var added = WorkspaceApproval.Add(folder, work, "work", false, _ => false);
+        Assert.Equal(WorkspaceApproval.Unwritable, added.Code);
+        Assert.Contains("launch.resumableKeep", added.Detail);
+        Assert.Equal(before, File.ReadAllBytes(path));
+    }
+
     [Fact]
     public void The_home_assistant_connector_is_off_by_default_and_a_wrong_section_turns_off_only_it()
     {

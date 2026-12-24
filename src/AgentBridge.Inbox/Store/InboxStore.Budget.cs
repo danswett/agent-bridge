@@ -211,10 +211,11 @@ public sealed partial class InboxStore
                     ? "backpressure: db" : null;
         }
     }
+    internal long ProgressWaitMs = 30_000;
     // Transitions and acks: wait, without writing, until the WAL plus this writer's worst case fits the cap; the checkpoint is retried each round.
     T Progress<T>(Func<T> write)
     {
-        var deadline = Environment.TickCount64 + 30_000;
+        var deadline = Environment.TickCount64 + ProgressWaitMs;
         while (true)
         {
             using (new HostGate(host))
@@ -223,7 +224,9 @@ public sealed partial class InboxStore
                 if (Measure().Wal + ProgressWal <= limits.Wal) { return write(); }
                 WalWaits++;
             }
-            if (!Checkpoint() && Environment.TickCount64 > deadline) { throw new StoreBackpressureException("backpressure: wal-wait"); }
+            // Measure is host-wide but Checkpoint truncates only this store, so a successful checkpoint is no progress (#9483).
+            if (Environment.TickCount64 > deadline) { throw new StoreBackpressureException("backpressure: wal-wait"); }
+            Checkpoint();
             Thread.Sleep(20);
         }
     }
