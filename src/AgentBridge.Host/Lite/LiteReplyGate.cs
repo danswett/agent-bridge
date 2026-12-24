@@ -85,7 +85,7 @@ public static class LiteComposition
             lane = new LaneComposition(currentSettings, modeOn, gate, replier, LaneScreens.Create(source, injector, TimeProvider.System, log, ProcessEnded,
                 new ComposerSamples(Path.Combine(folder, "logs", "composer-samples"), TimeProvider.System, copilotHome, log)), folder, log,
                 recovery: recovery) { Diagnostics = diagnostics, TargetRefusal = guard is null ? null : session => source.ProcessOf(session) is { } p ? guard.Refuse(p.Id) : null, RelayAdmission = RecoveryFence(source, targetFence, account, trusted, admission: true), ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, mailRecovery, account, gate, adverts,
-                    opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly,
+                    opened => { reader = opened; inbox!.Signal(); }, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly,
                     id => launcher.IsFleetWorker(id, source.ProcessOf(id)), drivers, ownership, senderNames),
                 // Owner (Dec 13): a stuck box is flagged to the Chief; until role send ships only this host's own Chief session is reached
                 // (Chief S53, plan A), as ordinary agent-class mail from the host, so it is filed or typed like any other.
