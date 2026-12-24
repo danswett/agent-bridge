@@ -12,7 +12,7 @@ static class LandingTrainCommand
 {
     internal const string Usage = """
           landing-train --repository OWNER/REPO --repo DIR --login LOGIN --mode shadow|on [--max K]
-                        [--summary FILE] [--output FILE]
+                        [--deadline MINUTES] [--summary FILE] [--output FILE]
               One step of the landing train. A candidate is an open pull request into main from this
               repository's landing/NAME, opened by LOGIN (the train's bot). --mode on: more than one open,
               every newer one is closed. One open: landing-verdict on it. pending waits. green lands it with
@@ -23,11 +23,15 @@ static class LandingTrainCommand
               --mode shadow is a dry run: it plans and says which members it would build a candidate
               for; it writes no branch, opens, closes, comments on and merges nothing, and leaves an open
               candidate alone. FILE (--summary) gets each line. --max is the batch size (default 8, 1 to
-              50). Exit 1 if GitHub couldn't be read or written.
+              50). A candidate still pending MINUTES after it was opened (default 90, 10 to 1440) is
+              closed; its CI run is not cancelled. A batch closed twice on one main with its CI
+              unfinished is not built a third time: the train says it is stuck, exit 1, until main
+              moves. Exit 1 if GitHub couldn't be read or written.
         """;
     const string Sha = "[0-9a-f]{40}";
     // The most candidates one main may have: each is read again on every run that plans.
     const int Names = 100;
+    internal const int DefaultDeadline = 90;
 
     internal delegate int Step(string command, IReadOnlyList<string> args, TextWriter output);
 
@@ -44,19 +48,20 @@ static class LandingTrainCommand
         });
     }
 
-    internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh, Step step)
+    internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh, Step step, Func<DateTimeOffset>? clock = null)
     {
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
-        for (var i = 0; i + 1 < args.Count && args[i] is "--repository" or "--repo" or "--login" or "--mode" or "--max" or "--summary" or "--output"; i += 2)
+        for (var i = 0; i + 1 < args.Count && args[i] is "--repository" or "--repo" or "--login" or "--mode" or "--max" or "--deadline" or "--summary" or "--output"; i += 2)
             options.TryAdd(args[i], args[i + 1]);
-        var max = LandingPlanCommand.DefaultMax;
+        var (max, deadline) = (LandingPlanCommand.DefaultMax, DefaultDeadline);
         if (args.Count != options.Count * 2 || !options.TryGetValue("--repo", out var dir)
             || !options.TryGetValue("--repository", out var repository) || !Regex.IsMatch(repository, @"\A[\w.-]+/[\w.-]+\z")
             || !options.TryGetValue("--login", out var login) || !Regex.IsMatch(login, @"\A[A-Za-z0-9-]+\[bot\]\z")
             || !options.TryGetValue("--mode", out var mode) || mode is not ("shadow" or "on")
-            || options.TryGetValue("--max", out var k) && !(int.TryParse(k, NumberStyles.None, CultureInfo.InvariantCulture, out max) && max is >= 1 and <= LandingPlanCommand.MaxMax))
+            || options.TryGetValue("--max", out var k) && !(int.TryParse(k, NumberStyles.None, CultureInfo.InvariantCulture, out max) && max is >= 1 and <= LandingPlanCommand.MaxMax)
+            || options.TryGetValue("--deadline", out var d) && !(int.TryParse(d, NumberStyles.None, CultureInfo.InvariantCulture, out deadline) && deadline is >= 10 and <= 1440))
         {
-            output.WriteLine("landing-train: usage: landing-train --repository OWNER/REPO --repo DIR --login LOGIN --mode shadow|on [--max K] [--summary FILE] [--output FILE]");
+            output.WriteLine("landing-train: usage: landing-train --repository OWNER/REPO --repo DIR --login LOGIN --mode shadow|on [--max K] [--deadline MINUTES] [--summary FILE] [--output FILE]");
             return 2;
         }
         var api = $"repos/{repository}/";
@@ -78,13 +83,13 @@ static class LandingTrainCommand
             return (exit, said.ToString().ReplaceLineEndings("\n").Split('\n').Select(l => l.StartsWith("::error::", StringComparison.Ordinal) ? l[9..] : l)
                 .LastOrDefault(l => l.StartsWith(says, StringComparison.Ordinal)) ?? "");
         }
-        // Candidates in a state, as "number branch tip" lines: this repository's landing/ branches, opened by the train.
+        // Candidates in a state, as "number branch tip opened" lines: this repository's landing/ branches, opened by the train.
         List<string[]>? Candidates(string query)
         {
-            var jq = $".[] | select((.head.ref | startswith(\"landing/\")) and .user.login == \"{login}\" and .head.repo.full_name == \"{repository}\") | \"\\(.number) \\(.head.ref) \\(.head.sha)\"";
+            var jq = $".[] | select((.head.ref | startswith(\"landing/\")) and .user.login == \"{login}\" and .head.repo.full_name == \"{repository}\") | \"\\(.number) \\(.head.ref) \\(.head.sha) \\(.created_at)\"";
             if (gh(["api", .. query.StartsWith("state=open", StringComparison.Ordinal) ? new[] { "--paginate" } : [], api + "pulls?base=main&per_page=100&" + query, "--jq", jq]) is not { Exit: 0 } read) return null;
             var found = read.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(l => l.Split(' ')).ToList();
-            return found.All(c => c.Length == 3 && Regex.IsMatch(c[0], @"\A[1-9][0-9]*\z") && Regex.IsMatch(c[1], @"\Alanding/[0-9a-z][0-9a-z-]{0,39}\z") && Regex.IsMatch(c[2], $@"\A{Sha}\z")) ? found : null;
+            return found.All(c => c.Length == 4 && DateTimeOffset.TryParse(c[3], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _) && Regex.IsMatch(c[0], @"\A[1-9][0-9]*\z") && Regex.IsMatch(c[1], @"\Alanding/[0-9a-z][0-9a-z-]{0,39}\z") && Regex.IsMatch(c[2], $@"\A{Sha}\z")) ? found : null;
         }
         // A candidate from its own commits, tip back to the first commit landing-candidate did not write: the main it was
         // built on, its members in order and its tree. Null when unreadable; no members when the tip is not a candidate's.
@@ -125,7 +130,11 @@ static class LandingTrainCommand
             // The verdict is on the head read here, and landing-land is given the same head: what lands is what was judged.
             var verdict = Do("landing: verdict ", "landing-verdict", "--repository", repository, "--pr", c[0], "--main", built.Main, "--tip", c[2], "--tree", built.Tree);
             if (verdict.Exit != 0 || Regex.Match(verdict.Line, @"\Alanding: verdict (green|red|pending|void) ") is not { Success: true } said) return Fail($"candidate #{c[0]}'s verdict could not be read");
-            if (said.Groups[1].Value == "pending") return 0;
+            // The deadline (section 6): a candidate with no verdict holds the only train, so one that is still pending this
+            // long after it was opened is closed. Its run is left to end by itself: this job's token cancels no run.
+            if (said.Groups[1].Value == "pending")
+                return (clock?.Invoke() ?? DateTimeOffset.UtcNow) - DateTimeOffset.Parse(c[3], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal) > TimeSpan.FromMinutes(deadline)
+                    ? Close(c, $"no verdict {deadline} minutes after it was opened ({verdict.Line})") : 0;
             if (said.Groups[1].Value != "green") return Close(c, verdict.Line);
 
             var land = Do("landing: ", "landing-land", ["--repository", repository, "--repo", dir, "--pr", c[0], "--main", built.Main, "--tip", c[2], "--members", string.Join(',', built.Members), .. files]);
@@ -151,11 +160,14 @@ static class LandingTrainCommand
         // What was red on this main, newest first: a batch is halved, and a member that was red alone is left out.
         same.Reverse();
         var (alone, green) = (new HashSet<string>(StringComparer.Ordinal), new HashSet<string>(StringComparer.Ordinal));
+        // Batches closed on this main with CI unfinished on their tip, and how often: the deadline's, in practice.
+        var late = new Dictionary<string, int>(StringComparer.Ordinal);
         List<string>? half = null;
         foreach (var c in same)
         {
             if (Walk(c[2]) is not { } was || LandingVerdictCommand.Gate(Read, c[2]) is not { } gate) return Fail($"closed candidate #{c[0]} could not be read");
             if (was.Main == main && gate.Verdict == "green") green.Add(string.Join(',', was.Members));
+            if (was.Main == main && gate.Verdict == "pending") late[string.Join(',', was.Members)] = late.GetValueOrDefault(string.Join(',', was.Members)) + 1;
             if (was.Main != main || gate.Verdict != "red") continue;
             if (was.Members.Count == 1) alone.Add(was.Members[0]);
             else if (c == same[0]) half = was.Members.Take((was.Members.Count + 1) / 2).ToList();
@@ -177,6 +189,9 @@ static class LandingTrainCommand
             output.WriteLine("landing: no batch: this batch was already green on this main");
             return plan.Exit;
         }
+        // Retried once (section 6): a batch that twice got no verdict on this main is not built a third time.
+        if (late.GetValueOrDefault(string.Join(',', members)) >= 2)
+            return Fail($"stuck: the batch {string.Join(", ", members.Select(m => "#" + m.Split('@')[0]))} was closed twice on this main with CI unfinished on its candidate; the train waits for main to move");
         var name = $"{main[..8]}-{next}";
         // A dry run stops here: it writes nothing to GitHub, not even the builder's scratch branch (Engineering, Dec 22).
         if (mode != "on")
