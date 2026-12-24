@@ -44,6 +44,10 @@ public sealed record AgentPolicy
     // turn left open with mail held behind it and nothing running (StuckTurnCancelService). Unstated is on; stated false or null is off.
     public bool? CancelStuckTurns { get; init; }
     public bool StuckTurnCancelOn => CancelStuckTurns != false;
+    // agents.reviewClaims (#6894): how old a dead reader's review claim is before it is released (ReviewClaimSweeper), and the
+    // verdict folder it reads, never writes, to prove no verdict was posted; unset, nothing is released.
+    public int ReviewClaimMinutes { get; init; } = ReviewClaimSweeper.DefaultMinutes;
+    public string? ReviewVerdictFolder { get; init; }
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
