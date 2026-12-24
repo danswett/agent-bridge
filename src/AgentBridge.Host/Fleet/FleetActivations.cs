@@ -42,8 +42,13 @@ public sealed class FleetActivations
 
     public int Count { get { lock (gate) { return entries.Count; } } }
 
-    public string Get(string sessionId, SessionProcess? process, string? errorGeneration = null)
+    public string Get(string sessionId, SessionProcess? process, string? errorGeneration = null) => Get(sessionId, process, errorGeneration, out _);
+
+    // Saved: this call minted and saved the activation; a reused one (this process seen before, perhaps by an earlier host
+    // run) is false, so whatever is done once per activation (#9062 B2c: binding its launch) is never redone after a restart.
+    public string Get(string sessionId, SessionProcess? process, string? errorGeneration, out bool saved)
     {
+        saved = false;
         if (process is not { Id: > 0 }) { return Mint(); }
         if (process.StartedAt is not { } started) { return Uncertain(sessionId, process.Id); }
         var start = Stamp(started);
@@ -58,6 +63,7 @@ public sealed class FleetActivations
             // Saved before it is kept: an id the file does not hold is never handed out as one that survives a restart.
             Save(next);
             entries = next;
+            saved = true;
             return minted.ActivationId;
         }
     }

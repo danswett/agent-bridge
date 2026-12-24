@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Host.Delivery.Launch;
+using CopilotAuth = AgentBridge.Host.Delivery.CopilotAuth;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -495,6 +496,19 @@ public sealed class LaunchPieceTests : IDisposable
         var limits = SessionJob.LimitsFor(config.SessionCaps);
         Assert.Equal(0x2000u | (memoryMiB > 0 ? 0x200u : 0u), limits.Basic.Flags);
         Assert.Equal((nuint)(memoryMiB * 1024L * 1024), limits.JobMemory);
+    }
+
+    [Theory]
+    [InlineData(null, CopilotAuth.Auto, true)]
+    [InlineData("pat", CopilotAuth.Pat, true)]
+    [InlineData("cli", CopilotAuth.Cli, true)]
+    [InlineData("danswett", CopilotAuth.Auto, false)]
+    public void Launch_copilotAuth_is_auto_unless_set_and_an_unknown_value_turns_launching_off(string? auth, CopilotAuth read, bool enabled)
+    {
+        var (config, problems) = Config(auth is null ? "{}" : "{\"copilotAuth\":\"" + auth + "\"}");
+
+        Assert.Equal(enabled, config.Enabled);
+        if (enabled) { Assert.Equal(read, config.CopilotAuth); } else { Assert.Contains("launch.copilotAuth 'danswett' is not auto, pat or cli", problems.Single()); }
     }
 
     [WindowsFact]
