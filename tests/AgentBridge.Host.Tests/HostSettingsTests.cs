@@ -156,13 +156,28 @@ public sealed class HostSettingsTests : IDisposable
     [Theory]
     [InlineData("""{"sessionWatch":{"enabled":"false"}}""", "sessionWatch.enabled is not true or false")]
     [InlineData("""{"sessionWatch":false}""", "sessionWatch is not an object")]
+    [InlineData("""{"sessionWatch":{"ownerRules":1}}""", "sessionWatch.ownerRules is not true or false")]
     public void Session_watch_enabled_that_is_not_a_boolean_fails_the_load(string text, string expected)
     {
         var (settings, problem) = With(text);
         Assert.Contains(expected, problem);
         Assert.False(settings.SessionWatch);
+        Assert.False(settings.SessionWatchOwnerRules);
         Assert.False(settings.Push);
         Assert.True(settings.ReadOnly);
+    }
+
+    // #6584: R2/R3 stay off until the owner turns them on.
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("""{"sessionWatch":{"enabled":true}}""", false)]
+    [InlineData("""{"sessionWatch":{"ownerRules":false}}""", false)]
+    [InlineData("""{"sessionWatch":{"ownerRules":true}}""", true)]
+    public void Session_watch_owner_rules_default_off(string? text, bool on)
+    {
+        var (settings, problem) = With(text);
+        Assert.Null(problem);
+        Assert.Equal(on, settings.SessionWatchOwnerRules);
     }
 
     [Theory]
