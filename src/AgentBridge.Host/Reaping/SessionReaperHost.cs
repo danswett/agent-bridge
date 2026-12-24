@@ -11,12 +11,27 @@ public static class SessionReaperHost
         var health = new SessionHealthNativeEvidence(profile ?? folder, credentials);
         // Native evidence provides guarded quiescence only; durable stop observations are deny-only and cannot prove coverage.
         // Roles, custody/completion, git/PR state and verdicts remain unproved.
-        return new(folder, machine, (config, ct) => SessionReaperNativeEvidence.ReadAsync(machine, source, TimeProvider.System, ct,
-            config.StalePolicy ? health : null), () =>
-        {
-            var (settings, problem) = HostSettings.Load(folder);
-            if (problem is not null) { throw new InvalidDataException("host config unavailable"); }
-            return settings.Reaper;
-        }, log, stopping: stopping);
+        SessionReaperService service = new(folder, machine, (config, ct) => SessionReaperNativeEvidence.ReadAsync(machine, source, TimeProvider.System, ct,
+            config.StalePolicy ? health : null, config), () => Settings(folder), log, stopping: stopping);
+        EventHandler<SessionChange> changed = (_, _) => service.Nudge();
+        source.Changed += changed;
+        service.Subscription = new Unsubscribe(() => source.Changed -= changed);
+        return service;
+    }
+
+    // Stale notices only, and only with both stalePolicy and supervisorActions on; without a host notice lane, none.
+    internal static SupervisorActionAdapter? Actions(string folder, AgentAuditLog audit, Action<string> log, SystemNotices? notices)
+        => notices is null ? null : new(() => Settings(folder), audit, log, new SupervisorNoticeBoundary((session, key, text, observed) => notices.Notify(session, key, text, observed)));
+
+    static SessionReaperSettings Settings(string folder)
+    {
+        var (settings, problem) = HostSettings.Load(folder);
+        if (problem is not null) { throw new InvalidDataException("host config unavailable"); }
+        return settings.Reaper;
+    }
+
+    sealed class Unsubscribe(Action detach) : IDisposable
+    {
+        public void Dispose() => detach();
     }
 }

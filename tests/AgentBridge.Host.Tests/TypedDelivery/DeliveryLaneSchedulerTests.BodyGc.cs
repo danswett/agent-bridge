@@ -22,6 +22,7 @@ public sealed partial class DeliveryLaneSchedulerTests : IDisposable
         var sender = new DeliverySender("user");
         var delivered = Saved(Guid.NewGuid(), "first", sender);
         var pending = Saved(Guid.NewGuid(), "second", sender);
+        // Saved at UnixEpoch, so past the 7 days a never-routed body is kept for a relay re-offer (S8).
         var orphan = Saved(Guid.NewGuid(), "never journaled", sender);
         using var original = new Fake(dispatch: true, store: store);
         foreach (var item in new[] { delivered, pending })

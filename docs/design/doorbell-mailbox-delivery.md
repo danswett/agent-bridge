@@ -56,6 +56,16 @@ One exception (#6215): a queued owner reply (the app's typed lane path) that the
 `owner` mail when the mailbox covers its session, and after a restart it is judged on the owner reply queue's own fence,
 never a Lite grant. Where the mailbox does not cover the session it is refused at offer (`tooLargeToVerify`, naming about
 how many characters fit now), so the person sees the refusal instead of a queued reply that is refused at handoff.
+The host files its own notice for one session through `SystemNotices.Notify(session, key, text)`: `system` class, normal
+priority, mailbox only and never typed. Its UUID is the journal's keyed derivation of the session and key (no agent can
+predict and take it first), so a repeat is `Known`, not filed twice.
+It is `Ended` only when the session has no process, and otherwise `Unavailable` with a code that writes no journal
+record, so a later try may still file it. The codes: `invalidNotice` (bad session, key or text), `sessionResolutionIncomplete`,
+`incarnationUnknown`,
+`incarnationChanged` (a caller bound the notice to a process the session no longer runs), `signedOut`, `uncertain` (a write failed partway; a retry answers `Known` if it filed), `laneStopped`,
+`laneUnavailable`, `noAuthority` (this lane has no restart fence to file under), `deliveryHeld`, `requestReused` (the key
+was filed with other words), `notMailbox`, `journalUncertain`, `mailbox-damaged`, `authorityChanged`, the mailbox's own
+admission codes (`storeFull`, `lowDisk`, ...), and `mailboxUnavailable` (the mailbox neither took nor typed it, with no code).
 Not messages, and unchanged: words a person types at the machine (`console`), answers to an
 agent's question, approvals and trust prompts. Ingress limits do not change: the Lite path stays
 at 4096 characters per message. The mailbox removes only the composer-size bound at delivery.
@@ -122,7 +132,9 @@ Parking follows the pending ring itself: any pending
 ring whose Enter this process never confirmed (refused, a composer call that threw, or one recovered
 after a restart) is parked the same way, and so is a submitted ring still unsighted 10 s after its
 last key (the composer's word is not proof). Parking is computed whenever pending state is read, and
-the lane pump looks once more when that 10 s window closes, since no event marks it. Typed work waiting behind it shows that reason, and a
+the lane pump looks once more when that 10 s window closes, since no event marks it. Inside that window a change of
+the session also reads the ring's transcript, keyless and without a console read, so a prompt the agent took at once
+settles before the window can park it (Chief S54: a ring recorded in 2 s had parked the lane until a later look). Typed work waiting behind it shows that reason, and a
 queued mail receipt says the doorbell is parked. A retired parked ring's state never attaches to its
 replacement. A journal write that fails while the ring is
 checked (for example a revoked message's drop) latches the shared gate's journal uncertainty.
@@ -204,8 +216,8 @@ Rules:
     pointer. Read empty afterward, the ring retires as `lane-clear` and the doorbell rings afresh; a
     person's words, a longer line or more than one row get no key. A probe (section 5) is recovered the
     same way: one cut short is cleared instead of submitted, and one whose Enter went but that still
-    sits in an idle box after its two-minute window gets at most two recoveries; a cleared probe ends
-    probing for that incarnation, so its held mail is typed.
+    sits in an idle box after its two-minute window gets at most two recoveries; a cleared probe is
+    tried again at the next re-probe, and its held mail stays held (owner HOLD, never typed).
   - Anything unknown (unreadable screen or transcript, a foreign draft, an `Ending` status, a
     changed or unproven binding) keeps the ring pending and the lane parked, named on the roster
     as `doorbell-parked` with the #5527 reason (an unknown transcript or composer, or no known binding, only until the bounded
@@ -325,7 +337,12 @@ body the journal is done with: at once after an authenticated terminal of any ou
 re-offer answer from it), and once its last record is 7 days old and authenticates the body for an
 unsigned (pre-#6428) terminal state or a possible send with replay identity. A UUID with a possible
 send that is replay evidence keeps its body, the only thing that reconciles it at each restart;
-held, pending and mailbox-owned bodies stay too.
+held, pending and mailbox-owned bodies stay too. A body the journal never routed (a crash before
+its append) is kept until it is 7 days old: it is the only proof of the original while the relay
+can still re-offer it, so a conflicting offer of that UUID is refused, never queued (relay S8).
+A running host collects such a body once it is 7 days old (an hourly sweep), and keeps at most 256
+of them or 8 MiB, dropping the oldest first and logging each drop (#8315). A body whose sender
+offers it again is the journal's from then on.
 Held scratch, including prior-build holds, lives in private `.transactions/held`, outside staging
 but charged to mailbox admission: 64 MiB including overhead, 1024 files. Exhaustion keeps staging
 charged and refuses a required upgrade boundary, not existing-history typed fallback. Pre-boundary
@@ -366,7 +383,9 @@ Two doors, one host operation:
 - MCP: tool `read_inbox` `{ "through": "m122", "page": "<token>", "session": "<id>" }`, listed
   only for an attributed agent principal with the host capability `inbox.read` (same rule as
   `reply_to_agent_session`). The server's attributed session is the named id; `session` is
-  optional and, if given, must equal it.
+  optional and, if given, must equal it. The result carries the page text in both `content` and
+  `structuredContent` (with `page`, `through`, `more`), so a client that shows only one of them
+  never sees a cursor without the messages it is about to commit.
 
 **Who may read (Q2).** Two independent bindings must agree. The named session id (from the
 doorbell or the MCP attribution) says which mailbox. The host then classifies the caller by
@@ -559,9 +578,18 @@ return to that exact incarnation. CLI read evidence is kept in `inbox-readers.tx
 (owner P0, Dec 12, 2026), so a host restart or update keeps a reader whose process lives on; it is
 restored only when the session's live process has the same PID and start time.
 A registration alone is enough: the session does not have to call `read_inbox` first.
-The MCP server retries cold/unacknowledged registrations with backoff capped at 30 seconds, renews live
-registrations, and reconciles after a successful same-pipe read. Each acknowledgement requires the host
-to bind that open pipe to the current incarnation again; none of these retries creates CLI evidence.
+A host that advertises `inbox.register.signal` (#7699) is registered with once per connection. It
+remembers each pipe that registered for a session and may yet bind: one refused only because the
+mailbox was not open or the caller did not bind yet, or one whose proof was lost. When the mailbox opens
+or the session source changes, it sends that pipe an `inbox.register` event once the pipe's ancestry
+binds to the session's live incarnation (checked without logging), at most once for each incarnation; a
+refusal or an acknowledgement re-arms the pipe, so an ambiguity that clears without a new incarnation is
+still signalled. The MCP server registers again only then. A repeat registration while
+that pipe's proof is live is acknowledged without walking ancestry again or logging. Against an older
+host the MCP server retries cold/unacknowledged registrations with backoff capped at 30 seconds, renews
+live registrations, and reconciles after a successful same-pipe read. Each acknowledgement that binds
+requires the host to bind that open pipe to the current incarnation again; none of these retries creates
+CLI evidence.
 Mail already mailboxed owes no ring while no reader is proven; once a new registration or read
 proves the reader again, the lane wakes the pump so that mail rings without waiting for a new offer.
 
@@ -607,22 +635,31 @@ The mailbox retains the offer's sticky revocation fence through reads and replay
 pages until their payload is trimmed; a failed trim retains the fence too.
 
 **Probe before typed delivery (mailbox-default PR2; owner GO Dec 12, 2026, via Chief S52: option A,
-T = 2 minutes, owner words never delayed).** When the setting covers a Copilot session, the mailbox
+T = 2 minutes, owner words never delayed; Claude Code too since #8536).** When the setting covers a
+Copilot or Claude Code session, the mailbox
 is healthy and the session's live incarnation is not a proven reader, an agent or system item at
 the head of its typed lane does not type at once. The host first types one probe line,
 `[ab:inbox n=0 run: agent-bridge-host inbox read --session-id <id>]`, once per incarnation, at a
 typed handoff's safe point and under a doorbell's claim, typing slot and doubt fences, but with no
 ring record: it owes no sighting, parks nothing and never fences a later doorbell, and it never
-parses as a pointer. Its mail then waits up to 2 minutes from the probe's Enter (a busy composer
-retries later; a probe left whole in the box without its Enter stays owed and is submitted as the
-composer's own text first, as a ring's is, even ahead of owner words; a probe a fresh read shows
-cannot fit the console ends probing for that incarnation), and the lane pump wakes when that window closes. A read in the window proves the
-reader; its proof wakes the lane, migration files the held mail and the doorbell rings, so that
-mail is never typed. With no read it is typed exactly as before, and that incarnation is not probed
-again; a restarted process gets its own probe. Owner words never wait, and a granted urgent agent
-item, which stays typed even for a proven reader, does not wait either. Probe state is in memory,
-so a restarted host may probe a session once more. No `--profile` is named: only the `default`
-profile activates the mailbox.
+parses as a pointer. Its mail then waits (a busy composer retries later; a probe left whole in the
+box without its Enter stays owed and is submitted as the composer's own text first, as a ring's is,
+even ahead of owner words). A read proves the reader; its proof wakes the lane, migration files the
+held mail and the doorbell rings, so that mail is never typed. **Owner HOLD (Dec 13, 2026, 12:50 PT,
+via Chief S53):** a full message is never typed as a fallback. With no read, the mail stays in custody
+and the probe is typed again every 10 minutes (`DeliveryLaneScheduler.Reprobe`); a probe a fresh read
+shows cannot fit the console is tried again at the same interval, and the mail stays held meanwhile.
+A proven reader's mail that migration could not file (the store full or below its disk floor) is held
+too, and migration tries again every minute (`Refile`). The setting turned off is the person's choice
+of the typed route, not a fallback, so it releases the hold. A hold still standing after 10 minutes
+(`StuckAfter`) is flagged once in the host log, and owner words going first do not restart its clock:
+`mailbox stuck: session=<id> reason=reader-unproven|probe-unfit|mailbox-unfiled held=<count> since=<time>`,
+beside the `mailbox hold:` line logged when it starts. The stuck box is also flagged to the Chief: a host
+running the Chief's session (`agents.chiefRole`) offers it one message from `agent-bridge-host` (session,
+reason, held count), at most once per stuck session per hour; other hosts log only until role send ships. A restarted process gets its own probe at once. Owner
+words never wait, and a granted urgent agent item, which stays typed even for a proven reader, does
+not wait either. Probe state is in memory, so a restarted host may probe a session once more. No
+`--profile` is named: only the `default` profile activates the mailbox.
 
 **Activation (#5865, first slice).** The Lite host now opens the mailbox with the lane's journal: the
 `inbox.read`/`inbox.commit` pipe ops serve once the lane is up (`unavailable` before), a successful

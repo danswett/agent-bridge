@@ -24,6 +24,8 @@ public sealed partial class SessionView
     // What the list was last made from, so a card's every change doesn't parse its response again.
     SessionCardViewModel? blocksOf;
     string? blocksFrom;
+    // The turn of the reply last shown, to tell a new reply from the shown one growing.
+    string? replyTurn;
     int responseAnchors;
 
     ScrollViewer? ConversationScroll { get; set; }
@@ -56,20 +58,44 @@ public sealed partial class SessionView
 
     // The reply as it streams: each update reads only what it added past the blocks already closed.
     readonly MarkdownModel.Growing reply = new();
+    // The turn's earlier replies as read, which no longer grow (#4581).
+    readonly Dictionary<string, IReadOnlyList<MdBlock>> earlier = [];
+
+    // The turn's replies as one list of blocks, each earlier reply ended by its time (#4581): only the last still grows.
+    IReadOnlyList<MdBlock> ReadReplies(IReadOnlyList<(string Text, DateTimeOffset? At)> replies)
+    {
+        if (replies.Count == 1) { earlier.Clear(); return reply.Read(replies[0].Text); }
+        var was = new Dictionary<string, IReadOnlyList<MdBlock>>(earlier);
+        earlier.Clear();
+        var read = new List<IReadOnlyList<MdBlock>>(replies.Count);
+        foreach (var (text, _) in replies.Take(replies.Count - 1))
+        {
+            if (!earlier.TryGetValue(text, out var blocks)) { earlier[text] = blocks = was.TryGetValue(text, out var e) ? e : MarkdownModel.Parse(text); }
+            read.Add(blocks);
+        }
+        read.Add(reply.Read(replies[^1].Text));
+        return ConversationBlocks.Replies(read, [.. replies.Select(r => r.At)], MessageClock.Local);
+    }
 
     void ShowResponse(bool reset)
     {
         var card = Card;
-        var from = card is { HasVoice: true } ? card.Response : null;
+        var replies = card is { HasVoice: true } ? card.Replies : null;
+        // The replies' times and where each ends are part of what is drawn: a time the stored history brings
+        // later, or a boundary moving within the same words, redraws the ends it marks.
+        var from = replies is null ? null : $"{replies.Count}\n{string.Join(",", replies.Select(r => $"{r.At?.UtcTicks}:{r.Text.Length}"))}\n{card!.Response}";
         if (!reset && card == blocksOf && from == blocksFrom) { return; }
+        var sameCard = card == blocksOf;
         blocksOf = card;
         blocksFrom = from;
-        IReadOnlyList<MdBlock> next = from is null ? [] : reply.Read(from);
+        IReadOnlyList<MdBlock> next = replies is null ? [] : ReadReplies(replies);
         var atEnd = !reset && HistoryAtEnd();
         var offset = ConversationScroll?.VerticalOffset ?? 0;
         var reading = reset || atEnd ? null : ReadingHistory();
         var leading = blocks.FirstOrDefault();
         if (atEnd) { SetEndPin(true); }
+        // The reply's start in view under a followed end, before it grows: following must not push it above the view (#7937).
+        var startShown = (atEnd || pinEnd) && ReplyStartShown();
         var retained = false;
         if (reset)
         {
@@ -89,10 +115,19 @@ public sealed partial class SessionView
         if (!reset && retained && !ReferenceEquals(leading, blocks.FirstOrDefault()) && !atEnd && !pinEnd && reading is null) { responseAnchors++; }
         anchor = null;
         DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, TakeAnchor);
+        // A new reply, not the one shown growing or redrawn: only by its turn. With no turn to go by nothing is an arrival
+        // and the end is followed as before: "kept nothing of the last reply" is also what the same reply looks like when
+        // its text is replaced by the stored copy as history loads, and taking that for an arrival let go of the end while
+        // a session was still opening (hosted scroll-preserve, the first app-ring run of this change).
+        var turn = card?.Session.Activity.ResponseTurn ?? card?.Session.Activity.Turn;
+        var arrived = !reset && sameCard && atEnd && next.Count > 0 && turn is not null && turn != replyTurn;
+        // The turn of the reply last shown: none once another session is shown, until a reply of it is drawn.
+        if (reset) { replyTurn = null; }
+        if (next.Count > 0 && turn is not null) { replyTurn = turn; }
         // A reply arriving or growing under a view still at the end (#1646); a view a key or focus moved away is left.
         // Retained blocks keep the list's own item anchoring when no stored turn is in view: restoring the
         // pre-trim offset would move the reader on in the response, even if queued before this update (#3576).
-        if (!reset && (atEnd || pinEnd || reading is not null || !retained)) { KeepPlace(atEnd, offset, reading); }
+        if (!reset && (atEnd || pinEnd || reading is not null || !retained)) { KeepPlace(atEnd, offset, reading, arrived: arrived || startShown); }
         else if (pinEnd && follow.AtEnd) { KeepPlace(true, 0); }
         // The response's empty view held 8 under its label, as its first block does.
         FooterLead.Height = card is { HasVoice: true } && blocks.Count == 0 ? 8 : 0;

@@ -213,7 +213,7 @@ public sealed class MainSpillTests
         Assert.Equal("${{ steps.main-spill.outputs.main-spill }}", ((YamlMappingNode)plan["outputs"])["main-spill"].ToString());
         var step = ((YamlSequenceNode)plan["steps"]).Children.Cast<YamlMappingNode>()
             .Single(s => s.Children.TryGetValue("id", out var id) && id.ToString() == "main-spill");
-        Assert.Equal("github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_SPILL_AHEAD != ''", step["if"].ToString());
+        Assert.Equal("github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_SPILL_AHEAD != '' && vars.AB_CI_MAIN_LANES != '2' && vars.AB_CI_MAIN_LANES != '3'", step["if"].ToString());
         Assert.Equal("true", step["continue-on-error"].ToString());
         // A later run's main-spill reads the decision from this step's conclusion.
         var marker = ((YamlSequenceNode)plan["steps"]).Children.Cast<YamlMappingNode>()
@@ -223,7 +223,7 @@ public sealed class MainSpillTests
             .Single(s => s.Children.TryGetValue("name", out var name) && name.ToString() == MainSpill.ReleaseMarker);
         // Exactly when product-complete's runs-on picks ab-ci-release on a push (RunnerRouting.CompletePools).
         Assert.Equal("github.event_name == 'push' && steps.release-in-flight.outputs.release == 'false'", releaseMarker["if"].ToString());
-        Assert.StartsWith("(needs.plan.outputs.main-spill != 'true' && (", RunnerRouting.ProductCapacity, StringComparison.Ordinal);
+        Assert.StartsWith("(needs.runner-pool.result == 'success' && contains(fromJSON(needs.runner-pool.outputs.borrow || '[]'), matrix.shard) || needs.plan.outputs.main-spill != 'true' && (", RunnerRouting.ProductCapacity, StringComparison.Ordinal);
     }
 
     static Func<string, string?> Env(string ahead, string outputFile) => name => name switch

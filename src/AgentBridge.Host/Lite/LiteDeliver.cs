@@ -1,7 +1,6 @@
 using System.Globalization;
 using System.Text;
 using AgentBridge.AgentEnvelope;
-using AgentBridge.HomeAssistant;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.AgentReplies;
@@ -22,7 +21,7 @@ public sealed class LiteDeliver(
     Action<string> log,
     TimeProvider? clock = null,
     Func<string, Func<bool>>? targetFence = null,
-    Func<string?>? account = null) : ILiteDeliver, ILiteReplayQuery, ILiteAttention
+    Func<string?>? account = null) : ILiteDeliver, ILiteReplayQuery, ILiteAttention, ILiteReceiptRecord
 {
     public const int MaxChars = 4096;
     public const int MaxPerMinute = TargetTypingRate.MaxPerMinute;
@@ -30,9 +29,38 @@ public sealed class LiteDeliver(
 
     // Audit item 5: the receipt says when this host has stopped lane delivery; typed outcomes and codes are unchanged.
     string? ILiteAttention.Attention => Composition?.DeliveryStopped is { } stop ? LaneDeliveryStop.Text(stop.Reason, stop.Since) : null;
+    // #8536: the doorbell-off code for the session a send is routed to, read as it is routed (#8562 review); null when it rings or is unknown.
+    internal Func<string, string?>? DoorbellFor { get; init; }
+    string? DoorbellOff(string session) { try { return DoorbellFor is { } bell ? bell(session) : Composition?.DoorbellOff(session); } catch (Exception e) when (e is not OutOfMemoryException) { return null; } }
 
     readonly TimeProvider time = clock ?? TimeProvider.System;
+    static readonly TimeSpan SettleMargin = TimeSpan.FromMilliseconds(100);
     readonly TargetTypingRate typingRate = new(clock ?? TimeProvider.System);
+    // #8437: request ids a direct (files) send holds, each with its own token: the lane admits and types none of them meanwhile.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, object> directs = new();
+    // #8710: request ids a lane send holds from its directs check until its Offer returns (bound by then, BoundTarget protects them).
+    // One lock decides between a direct and a lane send of one request, and the side refused never marks itself: a lane inside Offer
+    // reads directs in its Current fence, so a direct it already holds off must never show there (both would refuse, the request lost).
+    readonly Dictionary<Guid, int> laning = [];
+    void Laning(Guid request, int by) { lock (laning) { var n = laning.GetValueOrDefault(request) + by; if (n > 0) { laning[request] = n; } else { laning.Remove(request); } } }
+    internal bool ClaimDirect(Guid request, object token) { lock (laning) { return !laning.ContainsKey(request) && directs.TryAdd(request, token); } }
+    internal bool ClaimLane(Guid request) { lock (laning) { if (directs.ContainsKey(request)) { return false; } Laning(request, 1); return true; } }
+    internal bool DirectHeld(Guid request) => directs.ContainsKey(request);
+    // #8562 review: the doorbell reason read as each lane request was routed. A same-ID replay routes nothing, so it reports this one, not
+    // the reader's proof now. In memory and bounded: after a restart or an eviction a replay reports none, never a reason that did not apply.
+    internal const int RoutedDoorbellsMax = 1024;
+    readonly Dictionary<(Guid, DeliverySender), string?> routedDoorbells = [];
+    readonly Queue<(Guid, DeliverySender)> routedOrder = new();
+    void RoutedDoorbell(Guid request, DeliverySender sender, string? doorbell)
+    {
+        lock (routedDoorbells)
+        {
+            if (!routedDoorbells.TryAdd((request, sender), doorbell)) { return; }
+            routedOrder.Enqueue((request, sender));
+            while (routedOrder.Count > RoutedDoorbellsMax) { routedDoorbells.Remove(routedOrder.Dequeue()); }
+        }
+    }
+    string? RoutedDoorbellOf(Guid request, DeliverySender sender) { lock (routedDoorbells) { return routedDoorbells.GetValueOrDefault((request, sender)); } }
     internal DeliveryLaneScheduler? Lane { get; init; }
     internal AgentBridge.Host.Fleet.Grants.GrantAudience? Receiver { get; init; }
     // Unset or off, delivery keeps the legacy path.
@@ -53,6 +81,8 @@ public sealed class LiteDeliver(
     internal LaneNoticeSink? Notices { get; init; }
     // #5865: the lane's mailbox reads (LocalApi inbox.read); null without a lane.
     internal InboxReadOps? Inbox { get; init; }
+    // Design Q1: files the host's own system notice for one session in its mailbox; null without a lane.
+    internal SystemNotices? SystemNotices { get; init; }
     // The host's record of who drives each session; unset, a relayed prompt is not marked as the agent's.
     public SessionDrivers? Drivers { get; init; }
     // r-l staging (console-input-retirement.md): the shared sessions.inputOwner gate and where an inbox-owned session's mail goes
@@ -69,16 +99,34 @@ public sealed class LiteDeliver(
         var target = body.Target.Session ?? "";
         var sender = body.Principal.Kind == "script" ? Clean(body.Principal.SenderId) : $"{Clean(body.Principal.Machine)}/{Clean(body.Principal.Session)}";
         LiteDelivery outcome;
+        var token = new object();
         // Every delivery writes its row, also when deciding it fails (a journal write at Offer): the exception still goes to the caller.
-        try { outcome = await DecideAsync(envelope, text, files, target, ct); }
+        try { outcome = await DecideAsync(envelope, text, files, target, ct, token: token); }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             log($"lite deliver: from {sender} to {Clean(target)} request {Clean(body.Request)}: failed ({e.GetType().Name})");
             throw;
         }
+        finally { if (Guid.TryParseExact(body.Request, "D", out var held)) { directs.TryRemove(KeyValuePair.Create(held, token)); } }
         log($"lite deliver: from {sender} to {Clean(target)} request {Clean(body.Request)}: {(outcome.Typed ? "typed" : outcome.Code ?? outcome.Outcome?.ToString().ToLowerInvariant())}");
         return outcome;
     }
+
+    // A receipt probe: the lane's durable history (journal or mailbox row) for this sender's request to this target. Never initializes a
+    // lane, never offers; a request the lane does not hold for this sender is null (unknown), and a refusal or drop is not said here.
+    LiteDelivery? ILiteReceiptRecord.Recorded(VerifiedEnvelope envelope)
+    {
+        var body = envelope.Body;
+        if ((Lane ?? Composition?.Built) is not { } lane || !Guid.TryParseExact(body.Request, "D", out var request)) { return null; }
+        var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId : $"{body.Principal.Machine}/{body.Principal.SenderId}");
+        var target = body.Target.Session ?? "";
+        var bound = lane.BoundTarget(request, sender);
+        var status = lane.Query(request, bound is not null && (bound == target || NamesNode(bound, target)) ? bound : target, sender);
+        return status.State is DeliveryOfferState.Refused or DeliveryOfferState.Dropped ? null : FromLane(status);
+    }
+
+    // A lane binding is history: it still answers for the node id it was addressed by.
+    static bool NamesNode(string bound, string target) => SessionNodeId.For(bound) == target;
 
     Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>
         DecideAsync(envelope, text, [], envelope.Body.Target.Session ?? "", ct, query: true);
@@ -86,7 +134,7 @@ public sealed class LiteDeliver(
     Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, CancellationToken ct) =>
         DecideAsync(envelope, text, files, envelope.Body.Target.Session ?? "", ct, query: true);
 
-    async Task<LiteDelivery> DecideAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, string target, CancellationToken ct, bool query = false)
+    async Task<LiteDelivery> DecideAsync(VerifiedEnvelope envelope, string text, IReadOnlyList<LiteFile> files, string target, CancellationToken ct, bool query = false, object? token = null)
     {
         ct.ThrowIfCancellationRequested();
         var body = envelope.Body;
@@ -100,8 +148,9 @@ public sealed class LiteDeliver(
         string? preview = null;
         if (string.IsNullOrEmpty(text) || text.Length > MaxChars || !body.BindsData(LiteAttachments.Bind(text, files)) || target.Length == 0 || !Guid.TryParseExact(body.Request, "D", out _)) { return Refused(LiteCodes.NotReplyTarget); }
         if (inboxTarget is not null) { return await InboxAsync(envelope, text, files, target, inboxTarget, InputOwnership!, InboxReply!, ct); }
-        // A typed session takes no files yet (slice S3): refused before anything is typed.
-        if (files.Count > 0) { return Refused(LiteAttachments.Unsupported); }
+        // S3: files go to a typed session directly, as a person's attached reply does (OwnerReplyQueue): the lane journals text only, so
+        // they never enter it. The replier claims them under the sender's principal, stages them and mentions each as @path.
+        var direct = files.Count > 0;
         var id = target;
         Session? session = null;
         var byNode = false;
@@ -111,10 +160,10 @@ public sealed class LiteDeliver(
             session = source.GetForDelivery(target);
             if (session is null && FromNodeId(target, out sawHold) is { } resolved) { id = resolved; byNode = true; session = source.GetForDelivery(id); }
         }
-        if (Lane is null) { Resolve(); }
+        if (Lane is null || direct) { Resolve(); }
         // A refused journal fails closed here, never to legacy typing.
-        var lane = Lane;
-        if (lane is null && Composition is { } composition && (session is null || SubmitGuard.Supports(session.Agent)))
+        var lane = direct ? null : Lane;
+        if (lane is null && !direct && Composition is { } composition && (session is null || SubmitGuard.Supports(session.Agent)))
         {
             var resolved = composition.Resolve();
             if (resolved.Status == LaneStatus.Stopped || resolved.Status == LaneStatus.Refused && !composition.Accepting)
@@ -145,14 +194,16 @@ public sealed class LiteDeliver(
             $"{body.Principal.Machine}/{body.Principal.SenderId}");
         var request = Guid.Parse(body.Request);
         // The notice is kept by request id alone, so only a dropped or unconfirmed answer takes it: a refused reuse of the id learns nothing.
-        LiteDelivery Told(DeliveryOfferStatus status)
+        LiteDelivery Told(DeliveryOfferStatus status, string? doorbell)
         {
             if (status.State is DeliveryOfferState.Refused or DeliveryOfferState.Dropped)
             { LiteRefusals.Log(log, target, body.Request, LiteRefusalCause.Lane); }
             // Audit item 6: a host-wide stop outranks the lane's own reason. Read after Query: its stop lock never nests in the lane's.
             if (status.Overdue && Composition?.DeliveryStopped is { } stop) { status = status with { Deferral = new("lane-stopped", stop.Since) }; }
+            // Told answers only Offer outcomes except a refused query: any state but refused or dropped took this body against the journal.
+            var told = FromLane(status) with { LaneBody = status.State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped), Doorbell = doorbell };
             return status.State is DeliveryOfferState.Dropped or DeliveryOfferState.Unconfirmed && Notices?.Describe(request) is { } notice
-                ? FromLane(status) with { Code = notice } : FromLane(status);
+                ? told with { Code = notice } : told;
         }
         // Journal NFKC must not restore an escaped attachment token.
         var laneBody = safe.Replace("\uFF20", "(at)", StringComparison.Ordinal);
@@ -160,14 +211,22 @@ public sealed class LiteDeliver(
         // switch (or no account) while the composer is read or the typing slot is awaited types nothing, here and at both replier fences.
         bool Signed() => account is null || account() == body.Account;
         if (!Signed()) { return Refused(LiteReceiver.NotSameAccount); }
+        // A request the lane already holds stays text: it never becomes an attachment send typed beside it, nor after a restart or with the
+        // lane off, while its journal still names it (Saved fails closed).
+        if (direct && ((Lane ?? Composition?.Built)?.BoundTarget(request, sender) is not null || Composition?.Saved(request) == true))
+        { return Refused(LiteAttachments.Unsupported); }
+        // #8437: held from here, the lane's Current refuses this request; bound since the check above, the direct send yields to it.
+        bool LaneHolds() => (Lane ?? Composition?.Built)?.BoundTarget(request, sender) is not null;
+        if (direct && (token is null || !ClaimDirect(request, token))) { return Refused(LiteCodes.Busy); }
+        if (direct && LaneHolds()) { return Refused(LiteAttachments.Unsupported); }
         if (lane is { } history)
         {
             // A known UUID's authenticated target is history, not renewed node routing.
-            if (history.BoundTarget(request, sender) is { } bound && HaContract.NodeId(bound) == target) { id = bound; }
+            if (history.BoundTarget(request, sender) is { } bound && NamesNode(bound, target)) { id = bound; }
             var prior = history.Query(request, id, sender);
             // A false fence forbids new admission while Offer verifies the existing body's HMAC.
-            if (prior.State != DeliveryOfferState.Refused) { return Told(Offer(request, id, sender, laneBody, () => false)); }
-            if (query) { return Told(prior); }
+            if (prior.State != DeliveryOfferState.Refused) { return Told(Offer(request, id, sender, laneBody, () => false), RoutedDoorbellOf(request, sender)); }
+            if (query) { return Told(prior, RoutedDoorbellOf(request, sender)); }
             if (Composition?.Accepting == false) { return Refused(LiteCodes.LaneStopped, LiteRefusalCause.Lane); }
         }
         if (lane is not null) { Resolve(); }
@@ -176,6 +235,11 @@ public sealed class LiteDeliver(
         bool InboxNow() => InputOwnership is { } gateNow && InboxReply is not null && gateNow.InboxOwns(id);
         if (InboxNow()) { return Refused(LiteCodes.Busy); }
         if (session is null) { return Refused(UnresolvedCode(target, sawHold)); }
+        // Codex takes text only through the lane, and images only: no direct send with files.
+        if (direct && session.Agent == AgentKind.Codex) { return Refused(LiteAttachments.Unsupported); }
+        // #7670 review P1: Copilot's handoff does not take @path mentions, so its files go unfenced; a strict (ask) Copilot target is
+        // promised the guarded handoff (host-replies.md), so it refuses files rather than risk sending a draft typed partway.
+        if (direct && session.Agent == AgentKind.Copilot && EmptyOnly(id)) { return Refused(LiteAttachments.Unsupported); }
         if (priority.Priority == "urgent" && (lane is null || !SubmitGuard.Supports(session.Agent)))
         { return Refused("urgent-unavailable"); }
         var stillAllowed = targetFence?.Invoke(id);
@@ -184,7 +248,7 @@ public sealed class LiteDeliver(
         if (!allowed) { return Refused(LiteCodes.NotReplyTarget); }
         if (InboxNow()) { return Refused(LiteCodes.Busy); } // ownership moved to the inbox during the permission await
         // claudeBusyQueue (#3828): a working Claude is typed once and Claude Code queues it. Read once per send; a pending question still refuses.
-        var busyQueue = lane is null && session.Agent == AgentKind.Claude && BusyQueueOn();
+        var busyQueue = lane is null && !direct && session.Agent == AgentKind.Claude && BusyQueueOn();
         if (!SubmitGuard.Supports(session.Agent) || session.ProcessId is not { } pid ||
             lane is null && session.Agent == AgentKind.Codex)
         { return Refused(LiteCodes.NotReplyTarget); }
@@ -193,12 +257,17 @@ public sealed class LiteDeliver(
             if (FramedBytes(body.Principal, body.Request, laneBody) > Limits.ReplyText)
             { return Refused(LiteCodes.NotReplyTarget); }
             if (stillAllowed is null) { return Refused(LiteCodes.NotReplyTarget); }
+            // #8437: refused before Offer, which would bind the request even as its Current() fails. #8710: marked first, so a direct
+            // send that claims the request during the composer read below sees this one and yields before typing.
+            if (!ClaimLane(request)) { return Refused(LiteCodes.Busy); }
+            try
+            {
             if (session.Question is not null || session.Status is not (SessionStatus.Idle or SessionStatus.Working))
             { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
             var incarnation = source.ProcessOf(id) is { Id: > 0, StartedAt: not null } captured && captured.Id == pid ? captured : null;
             bool Revoked() => account?.Invoke() is { Length: > 0 } signedIn && signedIn != body.Account ||
                 incarnation is not null && source.ProcessOf(id) is { Id: > 0, StartedAt: not null } live && live != incarnation;
-            bool Current() => Signed() && stillAllowed() && (!byNode || FromNodeId(target) == id) && !InboxNow() &&
+            bool Current() => Signed() && stillAllowed() && (!byNode || FromNodeId(target) == id) && !InboxNow() && !directs.ContainsKey(request) &&
                 source.GetForDelivery(id) is { Question: null } live && live.Agent == session.Agent && live.ProcessId == pid &&
                 (incarnation is null || source.ProcessOf(id) == incarnation) &&
                 live.Status is SessionStatus.Idle or SessionStatus.Working;
@@ -209,11 +278,19 @@ public sealed class LiteDeliver(
             // Owner P0, messages never time out: mail the mailbox files skips the read (Offer never sizes filed mail). It waited on the
             // injector's One behind typing and screen reads, gate allowed to queued up to 21 s (Dec 14), past the sender's ack timeout.
             var fit = lane.Files(durable, sender, priority) ? null : await ComposerFitAsync(pid, ct);
-            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, fit));
+            var offered = Offer(request, id, sender, laneBody, Current, Revoked, durable, fit);
+            var bell = DoorbellOff(id);
+            if (offered.State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped)) { RoutedDoorbell(request, sender, bell); }
+            return Told(offered, bell);
+            }
+            finally { Laning(request, -1); }
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
         var strict = EmptyOnly(id);
-        var emptyBox = busyQueue || strict;
+        // #7670 review: files to Claude go through the fenced handoff (its per-chunk read-back, screen checks and separately verified Enter,
+        // around the text and its @path mentions alike), so its box must be positively empty, as a strict target's is.
+        var claudeFiles = direct && session.Agent == AgentKind.Claude;
+        var emptyBox = busyQueue || strict || claudeFiles;
         var composer = await ComposerAsync(session, pid, busyQueue, emptyBox, ct);
         if (composer.Idle != true || composer.Empty != true)
         {
@@ -226,15 +303,19 @@ public sealed class LiteDeliver(
         // makes it ambiguous now, whatever it named a moment ago.
         if (source.GetForDelivery(id) is not { } now || now.ProcessId != pid || (byNode && FromNodeId(target) != id)) { return Refused(byNode && source.Held is not null ? LiteCodes.SessionResolutionIncomplete : LiteCodes.NoSuchSession); }
         if (!Ready(now, busyQueue)) { return Refused(LiteCodes.Busy, now.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
-        var handoff = session.Agent is AgentKind.Claude or AgentKind.Copilot && emptyBox && (!busyQueue || strict);
+        var handoff = (!direct || claudeFiles) && session.Agent is AgentKind.Claude or AgentKind.Copilot && emptyBox && (!busyQueue || strict);
         if (handoff) { safe = Escape(DeliveryEnvelope.NormalizeBody(text)); if (safe.Length == 0) { return Refused(LiteCodes.NotReplyTarget); } }
         // Busy-Claude queue (#3856): one relay message per session at a time. A held slot or a full store refuses before any key, with its own code
         // (never busy, which would allow the one HA fallback and so bypass the cap).
         var store = busyQueue ? BusyStore : null;
         var peer = Principal(body.Principal);
+        // #6061 item 4: a throw after this send claims the slot and before any key goes frees it at once, not after the 150 s record window.
+        // Every other exit has already settled, held or released the record, so only one still in flight with no key is touched.
+        using var unclaim = new Unclaim(store, body.Request, peer);
         if (store is not null)
         {
             var begin = store.TryBegin(body.Request, peer, id);
+            unclaim.Claimed = begin == BusyQueueStore.Begin.Started;
             var process = source.ProcessOf(id)?.StartedAt;
             var transcript = source.Files(id)?.Transcript;
             // A held slot is freed when Claude restarted since (its queue is gone, D2b-2c) or took the prompt after the report (D2b-2b1, #3856).
@@ -244,6 +325,7 @@ public sealed class LiteDeliver(
                 case BusyQueueStore.Begin.Held: return Refused(LiteCodes.QueueHeld);
                 case BusyQueueStore.Begin.Full: return Refused(LiteCodes.StatusFull);
             }
+            unclaim.Claimed = true;
             // The store forgets a host restart; the transcript does not (D2b-2c): a relay prompt enqueued since this Claude process started and not
             // taken still holds the slot. With no known process start, rows count from the last hour.
             if (begin == BusyQueueStore.Begin.Started && transcript is not null && ClaudeQueue.Unconsumed(transcript, process ?? time.GetUtcNow() - TimeSpan.FromHours(1)))
@@ -255,13 +337,16 @@ public sealed class LiteDeliver(
         }
         // The slot is taken before the rate token is spent, so a held or full refusal never burns the window and so never turns into busy (receipt 7110190967 P1-1).
         if (!WithinRate(id)) { store?.Release(body.Request, peer); return Refused(LiteCodes.Busy, LiteRefusalCause.TargetCap); }
+        // The doorbell reason is read as the message is routed to typing, not once the keys have gone (#8562 review).
+        var doorbell = DoorbellOff(id);
         // ReplyService runs StillCurrent again after waiting for the shared typing slot and once more
         // just before the injector starts. The host rechecks kill, remote, current grant, process generation and account at both fences.
         var keysWent = false;
         var reply = new ReplyRequest { Id = id, Request = body.Request, Text = safe, RequireIdle = !busyQueue, RequireEmptyBox = emptyBox, RequireSoftWrap = handoff,
             HandoffText = handoff ? () => safe : null,
-            StillCurrent = handoff || byNode || stillAllowed is not null || account is not null || InputOwnership is not null && InboxReply is not null
-                ? () => Signed() && (!byNode || FromNodeId(target) == id) && (stillAllowed?.Invoke() ?? true) && !InboxNow() : null,
+            Attachments = direct ? [.. files.Select(f => new AttachmentRef { Id = f.Id, Signed = new(f.Name, f.Size, f.Sha256) })] : null,
+            StillCurrent = direct || handoff || byNode || stillAllowed is not null || account is not null || InputOwnership is not null && InboxReply is not null
+                ? () => Signed() && (!byNode || FromNodeId(target) == id) && (stillAllowed?.Invoke() ?? true) && !InboxNow() && !(direct && LaneHolds()) : null,
             KeysGoing = () =>
             {
                 // After arming: a failure above leaves keysWent false, so an exception that follows frees the slot instead of wedging it.
@@ -298,17 +383,22 @@ public sealed class LiteDeliver(
         var delivery = result.Outcome switch
         {
             // With the flag on, a reply only the agent's own queue holds is accepted, not delivered: acked queued, and the arm stays for the prompt it will record.
-            AnswerOutcome.Delivered when busyQueue && result.Stage == ReplyStage.Queued => new LiteDelivery(false, null) { Outcome = LiteKind.Queued },
+            // Only a send the store still holds queued (or has since seen delivered) acks queued. A restart settlement that marked it unconfirmed (its queue is
+            // gone) stands, and so does one a later send's prune already removed: the late result acks unconfirmed (#6061 item 2).
+            AnswerOutcome.Delivered when busyQueue && result.Stage == ReplyStage.Queued => store?.Get(body.Request, peer) is { State: BusyQueueStore.Queued or BusyQueueStore.Delivered }
+                ? new LiteDelivery(false, null) { Outcome = LiteKind.Queued } : new LiteDelivery(false, null) { Outcome = LiteKind.Unconfirmed },
             AnswerOutcome.Delivered => new LiteDelivery(true, null),
             // Keys went but nothing was recorded: the sender is told unconfirmed (never delivered, never resent; docs/message-delivery.md, #3856).
             AnswerOutcome.Unconfirmed => new LiteDelivery(false, null) { Outcome = LiteKind.Unconfirmed },
             AnswerOutcome.Busy => Refused(LiteCodes.Busy, result.Refusal == ReplyRefusal.Asking ? LiteRefusalCause.Question : LiteRefusalCause.State),
+            // A file the replier could not claim, stage or mention (#8437: its typed flag, never its words): refused before any key, and its copy stays for a retry.
+            AnswerOutcome.Refused when direct && result.AttachmentFailed => Refused($"{LiteAttachments.Failed}: {result.Reason}"),
             AnswerOutcome.Stale => Refused(Signed() ? (byNode && source.Held is not null ? LiteCodes.SessionResolutionIncomplete : LiteCodes.NoSuchSession) : LiteReceiver.NotSameAccount),
             _ => Refused(result.Refusal switch { ReplyRefusal.Asking or ReplyRefusal.Busy => LiteCodes.Busy, ReplyRefusal.ComposerUnverified or ReplyRefusal.Occupied => LiteCodes.ComposerNotEmpty, _ => LiteCodes.NotReplyTarget },
                 result.Refusal == ReplyRefusal.Asking ? LiteRefusalCause.Question : null),
         };
         // The wire code stays a refusal, but one the replier does not prove NoKeysSent may have typed, so its receipt must never say refused (#3891).
-        return delivery is { Typed: false, Outcome: null } && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent ? delivery with { MayHaveTyped = true } : delivery;
+        return (delivery is { Typed: false, Outcome: null } && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent ? delivery with { MayHaveTyped = true } : delivery) with { Doorbell = doorbell };
 
         LiteDelivery Refused(string code, LiteRefusalCause? cause = null)
         {
@@ -355,9 +445,20 @@ public sealed class LiteDeliver(
         try
         {
             result = await replier.ReplyAsync(attributed, peer, ct);
-            // Without a lane, try the handoff's one fenced recovery Enter; only a recorded prompt proves delivery.
-            if (resume && result is { Outcome: AnswerOutcome.Unconfirmed, ResumeHandoff: { } again } && await again() == ReplyResult.ResumeDelivered)
-            { result = result with { Outcome = AnswerOutcome.Delivered, Stage = ReplyStage.Recorded, ResumeHandoff = null }; }
+            // Without a lane, try the handoff's one fenced recovery Enter; only a recorded prompt proves delivery. A whole paste whose Enter
+            // was withheld gets that Enter only once the same box shows on two looks a settle window apart (#7261), so this caller makes the
+            // second look itself. Two looks at most: one recovery Enter, never the absorbed clear, whose message no lane would offer again.
+            if (resume && result is { Outcome: AnswerOutcome.Unconfirmed, ResumeHandoff: { } again })
+            {
+                var seen = await again();
+                if (seen == ReplyResult.ResumeSettling)
+                {
+                    await Task.Delay(ReplyService.SettleTime + SettleMargin, time, ct);
+                    seen = await again();
+                }
+                if (seen == ReplyResult.ResumeDelivered)
+                { result = result with { Outcome = AnswerOutcome.Delivered, Stage = ReplyStage.Recorded, ResumeHandoff = null }; }
+            }
         }
         catch
         {
@@ -406,7 +507,7 @@ public sealed class LiteDeliver(
         { return Refused(LiteCodes.NotReplyTarget); }
         // Files go by reference: the inbox claims them from the store under the sender's principal, as it claims an owner's uploads.
         var mail = new ReplyRequest { Id = id, Request = body.Request, Text = Frame(body.Principal, body.Request, text), Sender = sender,
-            Attachments = files.Count == 0 ? null : [.. files.Select(f => new AttachmentRef { Id = f.Id })] };
+            Attachments = files.Count == 0 ? null : [.. files.Select(f => new AttachmentRef { Id = f.Id, Signed = new(f.Name, f.Size, f.Sha256) })] };
         // When the keeper delivers it, the prompt is this agent's (no keys go, so no arm can watch for it). Expected before custody: the inbox
         // wakes the keeper before it answers, so the prompt can show before the inbox call returns. Withdrawn if the inbox takes no custody
         // (unconfirmed is the keeper already taking it), and only by the call that added it: a retry's refusal leaves the first's custody.
@@ -450,19 +551,35 @@ public sealed class LiteDeliver(
         Durable = status.State == DeliveryOfferState.Queued,
     };
 
-    // Any gate allowing is enough; one that throws allows nothing.
+    // Any gate allowing is enough; one that throws allows nothing. #9135: a refusal a later gate overrides (restrictions off) is logged once
+    // per target, gate and reason, not on every send (one VM logged 232); refused by every gate, each refusal is logged.
+    readonly HashSet<string> overridden = [];
     async Task<bool> AllowedAsync(VerifiedEnvelope envelope, string target)
     {
+        List<(string Line, string Once)>? refused = null;
         foreach (var gate in gates)
         {
+            var line = $"lite deliver: to {Clean(target)} request {Clean(envelope.Body.Request)} gate {gate.GetType().Name}: ";
             try
             {
                 var decision = await gate.CheckAsync(envelope, target);
-                log($"lite deliver: to {Clean(target)} request {Clean(envelope.Body.Request)} gate {gate.GetType().Name}: {(decision.Allowed ? "allowed" : "refused")}{(decision.Reason is { } reason ? ": " + Clean(reason) : "")}");
-                if (decision.Allowed) { return true; }
+                var reason = decision.Reason is { } r ? ": " + Clean(r) : "";
+                if (decision.Allowed)
+                {
+                    foreach (var (refusal, once) in refused ?? [])
+                    {
+                        bool first;
+                        lock (overridden) { if (overridden.Count >= 4096) { overridden.Clear(); } first = overridden.Add(once); }
+                        if (first) { log(refusal + " (overridden; logged once for this session)"); }
+                    }
+                    log(line + "allowed" + reason);
+                    return true;
+                }
+                (refused ??= []).Add((line + "refused" + reason, $"{target}\n{gate.GetType().Name}\n{reason}"));
             }
-            catch (Exception e) when (e is not OperationCanceledException) { log($"lite deliver: to {Clean(target)} request {Clean(envelope.Body.Request)} gate {gate.GetType().Name}: failed: {e.GetType().Name}"); }
+            catch (Exception e) when (e is not OperationCanceledException) { (refused ??= []).Add((line + "failed: " + e.GetType().Name, $"{target}\n{gate.GetType().Name}\n{e.GetType().Name}")); }
         }
+        foreach (var (line, _) in refused ?? []) { log(line); }
         return false;
     }
 
@@ -504,7 +621,7 @@ public sealed class LiteDeliver(
         Session? found = null;
         foreach (var s in source.Snapshot())
         {
-            if (!string.Equals(HaContract.NodeId(s.Id), target, StringComparison.Ordinal)) { continue; }
+            if (!string.Equals(SessionNodeId.For(s.Id), target, StringComparison.Ordinal)) { continue; }
             if (found is not null && !string.Equals(found.Id, s.Id, StringComparison.Ordinal)) { return null; }
             found = s;
         }
@@ -535,6 +652,15 @@ public sealed class LiteDeliver(
     static bool Ready(Session s, bool busyQueue) => s.Question is null && (s.Status == SessionStatus.Idle ||
         busyQueue && s.Status == SessionStatus.Working || SubmitGuard.BackgroundWaitCandidate(s));
 
+    sealed class Unclaim(BusyQueueStore? store, string request, string principal) : IDisposable
+    {
+        public bool Claimed;
+        public void Dispose()
+        {
+            if (Claimed) { store?.ReleaseIf(request, r => r.State == BusyQueueStore.InFlight && !r.Held, principal); }
+        }
+    }
+
     bool BusyQueueOn()
     {
         try { return ClaudeBusyQueue?.Invoke() == true; }
@@ -555,7 +681,7 @@ public sealed class LiteDeliver(
             var screen = await injector.ReadScreenAsync(pid, ct);
             if (screen.Rows is not { } rows) { return (null, null); }
             if (session.Agent == AgentKind.Claude)
-            { return (Ready(session, busyQueue), ClaudeComposer.Find(rows) is { } box ? SubmitGuard.ComposerReady(session.Agent, box, strictClaude) : null); }
+            { return (Ready(session, busyQueue), ClaudeComposer.Find(rows, cursor: screen.Cursor) is { } box ? SubmitGuard.ComposerReady(session.Agent, box, strictClaude) : null); }
             var read = SubmitGuard.ReadCopilot(rows);
             return read.Readings(session);
         }

@@ -166,6 +166,8 @@ export class HostClient {
 
   // Requests awaiting their response.
   get pending() { return this.#pending.size; }
+  // The run of the host its list comes from (hello's machine.instance), once subscribed; null from a host that does not say.
+  get instance() { return this.#instance; }
 
   // Every page of sessions.list. Not used by the live view, which subscribes instead (pages
   // can overlap or miss a session if anything changes between them), but kept for one-shot
@@ -198,8 +200,8 @@ export class HostClient {
   // result arrived, or the host sent one this app cannot read. It sends nothing a host would
   // refuse, and does not look at capabilities: the caller asks only a host that offers
   // sessions.history (history-store.js).
-  async history(id, { before, limit } = {}) {
-    const data = { id, ...(before === undefined || before === null ? {} : { before }), ...(limit === undefined || limit === null ? {} : { limit }) };
+  async history(id, { before, limit, replies } = {}) {
+    const data = { id, ...(before === undefined || before === null ? {} : { before }), ...(limit === undefined || limit === null ? {} : { limit }), ...(replies === true ? { replies } : {}) };
     const refused = checkHistoryRequest(data);
     if (refused) { throw new HostError(Ops.sessionHistory, refused); }
     const result = readHistoryResult(await this.request(Ops.sessionHistory, data));

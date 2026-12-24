@@ -21,6 +21,8 @@ static class MergeRuleSweepCommand
         """;
     internal const string Workflow = ".github/workflows/merge-rule.yml";
     internal static readonly Regex Judge = new(@"^merge-rule-(scoped|sweep)-v\d+$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    // The carry job after it waits in the global writer's own group, so one queued for a runner holds every sweep up.
+    internal const string MergeJob = "merge-step-v1", CarryJob = "merge-carry-v1";
     const RegexOptions Ci = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
     const int NewestWaitingMax = 120, NewestRunningMax = 45, MaxReads = 20, IgnoreOlderThanDays = 7, MinRate = 150;
     static readonly string[] Unfinished = ["queued", "in_progress", "waiting", "pending", "requested"];
@@ -143,6 +145,7 @@ static class MergeRuleSweepCommand
         // the sweep is the script's.
         var locks = holderFile.Length > 0;
         var listed = new HashSet<long>();
+        var partial = false;
         var all = new List<Entry>();
         foreach (var status in Unfinished)
         {
@@ -172,7 +175,7 @@ static class MergeRuleSweepCommand
                     }
                 }
                 using var page = JsonDocument.Parse(body);
-                // A missing field is not an empty listing, and a short page under total_count is a truncated one.
+                // A missing field is not an empty listing.
                 if (Field(page.RootElement, "workflow_runs") is not { ValueKind: JsonValueKind.Array } list ||
                     Field(page.RootElement, "total_count") is not { ValueKind: JsonValueKind.Number } count || !count.TryGetInt32(out var total))
                     throw new InvalidOperationException($"the {status} Merge rule listing has no workflow_runs or total_count; nothing was cancelled");
@@ -195,10 +198,20 @@ static class MergeRuleSweepCommand
                     all.Add(new() { Id = id, Since = since, Attempt = attempt, Key = pr > 0 ? $"pr:{pr}" : $"head:{head}", Status = status, Head = head,
                         Branch = Text(Field(run, "head_branch")) });
                 }
+                // A partial listing is swept as listed: a run is "not newest" only beside a newer listed run, so a missing run
+                // can only make one look newest (kept). It never prunes the ghost or holder files.
                 if (runs.Count < 100 && seen < total)
-                    throw new InvalidOperationException($"the {status} Merge rule listing stopped short of its total_count; nothing was cancelled");
+                {
+                    partial = true;
+                    lines.Add($"warning: the {status} Merge rule listing stopped short of its total_count ({seen} of {total}); swept the runs it listed");
+                }
                 if (runs.Count < 100 || seen >= total) break;
-                if (pageNo >= maxPages) throw new InvalidOperationException($"more than {maxPages * 100} {status} Merge rule runs; the listing is truncated, so nothing was cancelled");
+                if (pageNo >= maxPages)
+                {
+                    partial = true;
+                    lines.Add($"warning: more than {maxPages * 100} {status} Merge rule runs ({total}); swept the first {seen}");
+                    break;
+                }
             }
         }
         var newest = all.GroupBy(e => e.Key).ToDictionary(g => g.Key, g => g.OrderBy(e => e.Since).ThenBy(e => e.Id).Last().Id);
@@ -289,6 +302,24 @@ static class MergeRuleSweepCommand
             var judges = jobs?.Where(x => Judge.IsMatch(Text(Field(x, "name")))).ToList() ?? [];
             var state = judges.Count == 1 ? Text(Field(judges[0], "status")) : "";
             var started = state == "in_progress" ? Time(Field(judges[0], "started_at")) : null;
+            // The merge job (merge-rule.yml's merge-step-v1, after a finished judge) queued for a runner holds the one merge-step
+            // group, and its 5-minute timeout starts only on a runner: seen so on sweeps holderMax apart, its run is
+            // force-cancelled, as a judge's is. Safe: GitHub's merge is atomic and the next merge job reads everything again.
+            // One waiting in the group, or merging, is left alone.
+            if (locks && state is ("completed" or "") && jobs?.FirstOrDefault(x => Text(Field(x, "name")) is MergeJob or CarryJob && Text(Field(x, "status")) != "completed") is { ValueKind: JsonValueKind.Object } merger)
+            {
+                if (status == "queued" && Text(Field(merger, "status")) == "queued" && Field(merger, "id") is { } mergerId)
+                {
+                    var job = Number(mergerId);
+                    seenJudges.Add(job);
+                    var first = holders.TryGetValue(job, out var seenAt) ? seenAt.Seen : now;
+                    stillHeld[job] = (first, entry.Id);
+                    var holdWhat = $"run {entry.Id} ({status}, {(Text(Field(merger, "name")) == CarryJob ? "carry job" : "merge job")} {job} holding the {(Text(Field(merger, "name")) == CarryJob ? "merge-rule" : "merge-step")} group queued for a runner since at least {first:yyyy-MM-dd'T'HH:mm'Z'})";
+                    if ((now - first).TotalMinutes >= holderMax && dryRun) lines.Add($"would force-cancel {holdWhat}");
+                    else if ((now - first).TotalMinutes >= holderMax) Post(entry.Id, "force-cancel", holdWhat);
+                }
+                continue;
+            }
             var unstarted = jobs is { Count: 0 } && status is "queued" or "waiting" or "pending";
             if (jobs is null || Field(parsed, "total_count") is not { ValueKind: JsonValueKind.Number } c || !c.TryGetInt32(out var jobCount) ||
                 jobCount != jobs.Count || !(unstarted || state is "queued" or "waiting" or "pending" || started is not null))
@@ -328,7 +359,7 @@ static class MergeRuleSweepCommand
         if (ghostFile.Length > 0 && !dryRun)
             try
             {
-                File.WriteAllLines(ghostFile, ghosts.Where(listed.Contains).Concat(newGhosts).Distinct().Order()
+                File.WriteAllLines(ghostFile, ghosts.Where(g => partial || listed.Contains(g)).Concat(newGhosts).Distinct().Order()
                     .Select(g => g.ToString(CultureInfo.InvariantCulture)), new UTF8Encoding(false));
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failed++; lines.Add($"FAILED to save the ghost file: {Diagnostic(e.Message)}"); }
@@ -336,7 +367,7 @@ static class MergeRuleSweepCommand
             try
             {
                 foreach (var (job, held) in holders)
-                    if (!seenJudges.Contains(job) && held.Run != 0 && listed.Contains(held.Run)) stillHeld.TryAdd(job, held);
+                    if (!seenJudges.Contains(job) && held.Run != 0 && (partial || listed.Contains(held.Run))) stillHeld.TryAdd(job, held);
                 File.WriteAllLines(holderFile, stillHeld.OrderBy(h => h.Key).Select(h =>
                     $"{h.Key.ToString(CultureInfo.InvariantCulture)} {h.Value.Seen.UtcDateTime:yyyy-MM-dd'T'HH:mm:ss'Z'} {h.Value.Run.ToString(CultureInfo.InvariantCulture)}"),
                     new UTF8Encoding(false));

@@ -26,6 +26,7 @@ export function readSessionLoad(raw) {
   if (typeof handleKind === 'string' && wellFormed(handleKind) === handleKind) {
     read.handleKind = enumOf(handleKind, ['handles', 'fds'], 'other');
   }
+  if (field(data, 'pausable') === true) { read.pausable = true; }
   return read;
 }
 

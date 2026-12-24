@@ -41,4 +41,17 @@ public sealed class ConversationKeepTests
         Assert.Equal(firstTarget + secondGrowth, kept);
         Assert.True(stale < firstTarget, "the old target was below the one already in flight, so the 'only move forward' test did nothing and the second height was lost");
     }
+    // #1756 (owner, Dec 16): a new reply taller than the view was followed to its end, past where it starts.
+    [Theory]
+    [InlineData(48000, 560, 49500, 600, 48560.0)] // 1,540 from its start to the end: shown from its start
+    [InlineData(48000, 560, 48200, 600, null)]    // 240: it fits, the end is followed
+    [InlineData(48000, 0.4, 48000.4, 600, null)]  // exactly a viewport, within rounding: it fits
+    [InlineData(100, -300, 900, 600, 0.0)]        // never above the top of the conversation
+    [InlineData(48000, double.NaN, 49500, 600, null)]
+    [InlineData(48000, 560, 49500, 0, null)]
+    public void A_new_reply_that_does_not_fit_from_its_start_to_the_end_is_shown_from_its_start_and_one_that_fits_is_not(
+        double offset, double top, double scrollable, double viewport, double? start)
+    {
+        Assert.Equal(start, ConversationKeep.ArrivalStart(offset, top, scrollable, viewport));
+    }
 }

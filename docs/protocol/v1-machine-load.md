@@ -104,10 +104,11 @@ bounded work; this producer extension does not change existing client rendering 
 | `handles` | number? | Windows handles, or open descriptors on macOS and Linux |
 | `handleKind` | `"handles"` \| `"fds"`? | Says which `handles` is. Present with `handles` |
 | `state` | `"fresh"` \| `"partial"` \| `"unavailable"` | `partial`: a process of the tree exited or could not be read mid-sample |
+| `pausable` | boolean? | `true` when the host offers `session.pause` for it now (see [v1-sessions.md](v1-sessions.md)): a resumable agent session whose process it can end. Absent otherwise; never `false` |
 
 Not in v1: `SessionLoad.processNames`, `MachineLoad.topProcesses`, and `SessionLoad.cliVersion`.
 Adding names later requires a separate owner decision. The only string fields are `session`,
-`agent`, `state`, `handleKind`, and `sampledAt` (an ISO 8601 UTC timestamp).
+`agent`, `state`, `handleKind`, and `sampledAt` (an ISO 8601 UTC timestamp); `pausable` is the only boolean.
 Missing numerical fields, including fields within `cpu` or `memory`, remain absent, never zero.
 An unknown state reads as `unavailable`; an unknown agent or handle kind reads as `other`.
 

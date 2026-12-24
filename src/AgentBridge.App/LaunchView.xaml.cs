@@ -102,6 +102,16 @@ public sealed partial class LaunchView : UserControl
     void OnResend(object sender, RoutedEventArgs e) => viewModel?.Resend();
     void OnOpen(object sender, RoutedEventArgs e) => viewModel?.OpenSession();
     void OnReload(object sender, RoutedEventArgs e) => _ = viewModel?.RefreshAsync();
+    // After the disclosure has opened and drawn its controls: Resume can take focus only once it is shown.
+    void OnResumeLink(object sender, RoutedEventArgs e)
+    {
+        viewModel?.ResumeASession();
+        DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            ResumeBox.Focus(FocusState.Keyboard);
+            ResumeBox.StartBringIntoView();
+        });
+    }
 
     static TrustCard? CardOf(object sender) => (sender as FrameworkElement)?.DataContext as TrustCard;
     void OnTrust(object sender, RoutedEventArgs e) => CardOf(sender)?.Trust();
