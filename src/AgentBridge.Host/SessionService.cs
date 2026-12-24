@@ -439,6 +439,7 @@ public sealed class SessionService
                 return new PushListResult([]);
             case LaunchProtocol.Options when launcher is not null:
                 var options = await launcher.OptionsAsync();
+                options = options with { Bypass = BypassOffered(channel) ? true : null };
                 return options.Trust is null ? options : options with { Trust = [.. options.Trust.Select(q => ForPeer(channel, q))] };
             case LaunchProtocol.Launch when launcher is not null:
                 return await LaunchAsync(channel, data, actionAudit, launchIngress);
@@ -1096,6 +1097,11 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
     // #9086 review: each launch a Bypass yes was taken for, by its request UUID: the device that sent it and the request word for word
     // (LaunchService.RequestBinding). Kept while the launcher remembers the launch, so only that device's exact resend is answered.
     readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (string Peer, string Binding)> bypassAdmitted = new();
+
+    // #1008: whether this caller's yes to Claude's Bypass Permissions warning would be taken now, by FolderTrustAnswers.BypassRefusal's
+    // own conditions short of the command itself, so a device offers the warning only where its yes would not refuse the launch.
+    bool BypassOffered(IProtocolChannel channel) => channel is SecureChannel secure && TrustAnswers is { } answers && launcher is { RemoteFolderTrust: true }
+        && launcher.TrustDevices.Contains(secure.PeerId) && answers.NotAPerson(secure.PeerId) is null;
 
     // A folder-trust question as this caller may answer it: the machine says whether it can be
     // answered at all, and this says whether by this device. Only a device a person approved at
