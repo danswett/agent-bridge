@@ -220,6 +220,17 @@ public sealed record AgentPolicy
                         else if (roles is not null) { problems.Add("agents.resume.roles: a role is letters, digits and hyphens, up to 64"); }
                     }
                     break;
+                case "reviewClaims":
+                    if (!Object(p.Value, "agents.reviewClaims", problems, out var reviewClaims)) { return Denied(problems); }
+                    foreach (var r in reviewClaims.EnumerateObject())
+                    {
+                        if (r.Name == "timeoutMinutes") { policy = policy with { ReviewClaimMinutes = Int(r.Value, "agents.reviewClaims.timeoutMinutes", 5, 1440, ReviewClaimSweeper.DefaultMinutes, problems) }; }
+                        else if (r.Name == "verdictFolder" && r.Value.ValueKind == JsonValueKind.String && Path.IsPathFullyQualified(r.Value.GetString()!))
+                        { policy = policy with { ReviewVerdictFolder = r.Value.GetString() }; }
+                        else if (r.Name == "verdictFolder") { problems.Add("agents.reviewClaims.verdictFolder is not a full folder path; no review claim is released"); }
+                        else { Unknown($"agents.reviewClaims.{r.Name}", problems); }
+                    }
+                    break;
                 case "chiefRole":
                     if (p.Value.ValueKind == JsonValueKind.String && LaunchProtocol.IsRole(p.Value.GetString())) { policy = policy with { ChiefRole = p.Value.GetString() }; }
                     else { problems.Add("agents.chiefRole is one coordinator role name (letters, digits and hyphens, up to 64); nobody is the Chief"); }
