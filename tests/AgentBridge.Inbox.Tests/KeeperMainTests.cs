@@ -69,6 +69,11 @@ public sealed class KeeperMainTests
         Assert.Equal(noModel, KeeperArguments.Parse(noModel.ToArguments()));
         var resume = launch with { Resume = Guid.NewGuid().ToString("D") };
         Assert.Equal(resume, KeeperArguments.Parse(resume.ToArguments()));
+        var options = launch with { Effort = "high", Mode = "plan", Context = "long_context" };
+        Assert.Equal(options, KeeperArguments.Parse(options.ToArguments()));
+        // On a Copilot keeper --mode is its ACP mode, never Codex's Plan.
+        Assert.False(options.Plan);
+        Assert.Equal(options, KeeperArguments.Parse([.. options.ToArguments(), "--agent", "copilot"]));
     }
 
     public static TheoryData<string[]> NotALaunch => new()
@@ -81,6 +86,9 @@ public sealed class KeeperMainTests
         new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--permissions", "allowAll" },
         new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--allow-all" },
         new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--model" },
+        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--effort", " " },
+        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--mode", "" },
+        new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--context", "default", "--context", "default" },
         new[] { "--request", Request.ToString(), "--nonce", Nonce.ToString(), "--cwd", Cwd, "--permissions", "ask", "--resume", "sess_1" },
     };
 
@@ -106,6 +114,13 @@ public sealed class KeeperMainTests
         Assert.Equal(copilot, KeeperArguments.Parse([.. copilot.ToArguments(), "--agent", "copilot"]));
     }
 
+    [Fact] // #8308 review: Effort, Mode and Context come after Agent and Plan, so a positional caller still picks the same agent
+    public void A_positional_agent_and_plan_keep_their_meaning()
+    {
+        var codex = new KeeperArguments(Request, Nonce, Cwd, AcpPermissions.AllowAll, null, null, KeeperArguments.Codex);
+        Assert.Equal((KeeperArguments.Codex, (string?)null), (codex.Agent, codex.Effort));
+    }
+
     static string[] Codex(string permissions, params string[] more) =>
         ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", permissions, "--agent", "codex", .. more];
 
@@ -119,9 +134,6 @@ public sealed class KeeperMainTests
         { "keeper:bad-arguments", Codex("allowAll", "--mode", "plan", "--mode", "plan") },
         { "keeper:bad-arguments", Codex("allowAll", "--agent", "codex") },
         { "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--agent", "claude"] },
-        // Plan mode is Codex's alone.
-        { "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--mode", "plan"] },
-        { "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--agent", "copilot", "--mode", "plan"] },
     };
 
     [Theory, MemberData(nameof(NotACodexLaunch))]

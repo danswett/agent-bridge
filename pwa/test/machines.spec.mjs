@@ -162,15 +162,11 @@ test.describe('Fleet running sessions', () => {
     expect(await page.evaluate((id) => window.agentBridgeDemo.hosts.link(id), LAPTOP)).toBeNull();
   });
 
-  // Health is the roster's band and its age, never a figure; an age-only redraw keeps the card, and a
-  // changed word is spoken.
+  // Health is the roster's band and its age, never a figure; an age-only redraw keeps the card.
   test('a Fleet card reads its roster health band and moves its age on in place', async ({ page }) => {
     await openDemo(page);
     await go(page, 'machines');
     const laptop = page.locator(`#machine-list [data-device-id="${LAPTOP}"]`);
-    // The live region is in place, empty, before any change, so the first change is heard.
-    await expect(page.locator('.machine-health-announce')).toHaveCount(1);
-    await expect(page.locator('.machine-health-announce')).toHaveText('');
     await page.evaluate((id) => {
       const host = window.agentBridgeDemo.machines[id];
       host.load = { value: 'tight', state: 'fresh', measuredAt: new Date(Date.now() - 5000).toISOString() };
@@ -178,7 +174,6 @@ test.describe('Fleet running sessions', () => {
     }, LAPTOP);
     await expect(laptop.locator('.tile-health-word')).toHaveText('Tight');
     await expect(laptop.getByText(/^Updated \d+ s ago$/)).toBeVisible();
-    await expect(page.locator('.machine-health-announce')).toHaveText(/: Health is Tight$/);
     await expect(laptop.getByRole('meter')).toHaveCount(0);
     const held = await laptop.locator('.tile-health').elementHandle();
     await page.evaluate(() => window.agentBridgeDemo.page.drawMachines());
@@ -295,6 +290,238 @@ const launchHere = async (page) => {
   expect((await machine(page, LAPTOP, 'launchLog')).length).toBe(1);
   expect(await machine(page, 'demo', 'launchLog')).toEqual([]);
 };
+
+// #8903: CPU and Memory come back from the bridge's own load feed, beside the roster Health line.
+test.describe('live load wiring', () => {
+  const sample = { state: 'fresh', ageMs: 2000, staleAfterMs: 15000,
+    cpu: { percent: 37.5 }, memory: { totalBytes: 16000, availableBytes: 10000 } };
+  const tile = (page, id = LAPTOP) => page.locator(`#machine-list [data-device-id="${id}"]`);
+  const ops = (page) => page.evaluate(() => window.loadOps);
+  const attach = (page, refuse = null, hold = null) => page.evaluate(async ({ sample, refuse, hold, id }) => {
+    const { hosts, machines } = window.agentBridgeDemo, host = machines[id];
+    const receive = host.receive.bind(host);
+    window.loadOps = [];
+    window.loadRecord = sample;
+    host.receive = (t, m) => {
+      if (!m.op.startsWith('load.')) { return receive(t, m); }
+      window.loadOps.push(m.op);
+      if (m.op === hold) { window.heldLoad = () => t.deliver({ re: m.id, ok: true, result: window.loadRecord }); return undefined; }
+      if (m.op === refuse) {
+        const no = () => t.deliver({ re: m.id, ok: false, error: 'unknown op' });
+        if (hold) { window.refuseLoad = no; return undefined; }
+        return no();
+      }
+      if (m.op === 'load.subscribe') { t.loadSubscribed = true; }
+      if (m.op === 'load.unsubscribe') { t.loadSubscribed = false; }
+      t.deliver({ re: m.id, ok: true, result: window.loadRecord });
+    };
+    host.capabilities.push('load');
+    await hosts.refresh(id);
+  }, { sample, refuse, hold, id: LAPTOP });
+
+  test('hello attaches one feed and host-declared stale updates remove exact figures', async ({ page }) => {
+    await openDemo(page);
+    await go(page, 'machines');
+    await attach(page);
+    await expect.poll(() => ops(page)).toEqual(['load.get', 'load.subscribe']);
+    await expect(tile(page).getByRole('meter', { name: 'CPU' })).toHaveAttribute('aria-valuenow', '37.5');
+    await expect(tile(page).getByRole('meter', { name: 'Memory' })).toHaveAttribute('aria-valuenow', '37.5');
+    await expect(tile(page, SHADOW).locator('.machine-load')).toHaveCount(0);
+    await page.evaluate(({ sample, id }) => {
+      for (const t of window.agentBridgeDemo.machines[id].transports) {
+        if (t.loadSubscribed) { t.deliver({ ev: 'load.update', seq: ++t.seq, data: { ...sample, ageMs: 15001 } }); }
+      }
+    }, { sample, id: LAPTOP });
+    await expect(tile(page).getByRole('meter')).toHaveCount(0);
+    await expect(tile(page).locator('.machine-load-value')).toHaveText(['No figure', 'No figure']);
+    await page.evaluate(() => window.agentBridgeDemo.page.refresh());
+    expect(await ops(page)).toEqual(['load.get', 'load.subscribe']);
+  });
+
+  test('disconnect clears figures, reconnect resubscribes and page cleanup unsubscribes', async ({ page }) => {
+    await openDemo(page);
+    await go(page, 'machines');
+    await attach(page);
+    await expect(tile(page).getByRole('meter')).toHaveCount(2);
+    await page.evaluate((id) => {
+      const { hosts, machines } = window.agentBridgeDemo;
+      hosts.reopenMs = 100;
+      hosts.retryMs = 100;
+      machines[id].failOpen = true;
+      machines[id].disconnect();
+    }, LAPTOP);
+    await expect(tile(page).getByRole('meter')).toHaveCount(0);
+    await page.evaluate((id) => { window.agentBridgeDemo.machines[id].failOpen = false; }, LAPTOP);
+    await expect.poll(() => ops(page)).toEqual(['load.get', 'load.subscribe', 'load.get', 'load.subscribe']);
+    await expect(tile(page).getByRole('meter')).toHaveCount(2);
+    await page.evaluate(async (id) => {
+      const { hosts, machines } = window.agentBridgeDemo;
+      machines[id].capabilities = machines[id].capabilities.filter((c) => c !== 'load');
+      await hosts.refresh(id);
+    }, LAPTOP);
+    await expect.poll(() => ops(page)).toEqual(['load.get', 'load.subscribe', 'load.get', 'load.subscribe', 'load.unsubscribe']);
+    await expect(tile(page).getByRole('meter')).toHaveCount(0);
+    await page.evaluate(async (id) => {
+      const { hosts, machines } = window.agentBridgeDemo;
+      machines[id].capabilities.push('load');
+      await hosts.refresh(id);
+    }, LAPTOP);
+    await expect(tile(page).getByRole('meter')).toHaveCount(2);
+    await page.evaluate(() => window.agentBridgeDemo.page.clear());
+    await expect.poll(async () => (await ops(page)).filter((op) => op === 'load.unsubscribe').length).toBe(2);
+    await page.evaluate(() => window.agentBridgeDemo.page.refresh());
+    expect((await ops(page)).filter((op) => op === 'load.subscribe')).toHaveLength(3);
+  });
+
+  test('a channel event gap recovers load figures with the confirmed session snapshot', async ({ page }) => {
+    await openDemo(page);
+    await go(page, 'machines');
+    await attach(page);
+    await expect(tile(page).getByRole('meter')).toHaveCount(2);
+    await expect.poll(() => ops(page)).toEqual(['load.get', 'load.subscribe']);
+    await page.evaluate((id) => {
+      window.loadRecord = { ...window.loadRecord, cpu: { percent: 81 } };
+      for (const t of window.agentBridgeDemo.machines[id].transports) {
+        if (t.loadSubscribed) { t.deliver({ ev: 'load.update', seq: t.seq += 2, data: window.loadRecord }); }
+      }
+    }, LAPTOP);
+    await expect.poll(() => ops(page)).toEqual(['load.get', 'load.subscribe', 'load.unsubscribe', 'load.get', 'load.subscribe']);
+    await expect(tile(page).getByRole('meter', { name: 'CPU' })).toHaveAttribute('aria-valuenow', '81');
+  });
+
+  for (const target of [LAPTOP, SHADOW]) {
+    test(`a press on ${target} survives another load reading before pointer release`, async ({ page }) => {
+      await page.setViewportSize({ width: 1440, height: 1000 });
+      await openDemo(page);
+      await go(page, 'machines');
+      await attach(page);
+      await expect(tile(page).getByRole('meter', { includeHidden: true })).toHaveCount(2);
+      const action = tile(page, target).locator('.machine-view');
+      await action.scrollIntoViewIfNeeded();
+      const held = await action.elementHandle(), box = await action.boundingBox();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.evaluate((id) => {
+        for (const t of window.agentBridgeDemo.machines[id].transports) {
+          if (t.loadSubscribed) { t.deliver({ ev: 'load.update', seq: ++t.seq, data: { ...window.loadRecord, cpu: { percent: 81 } } }); }
+        }
+      }, LAPTOP);
+      await expect(tile(page).getByRole('meter', { name: 'CPU', includeHidden: true })).toHaveAttribute('aria-valuenow', '81');
+      expect(await held.evaluate((el) => el.isConnected)).toBe(true);
+      await page.mouse.up();
+      await expect(page).toHaveURL(/#\/sessions$/);
+      expect(await page.evaluate(() => window.agentBridgeDemo.hosts.selection)).toBe(target);
+    });
+  }
+
+  // The bars' space is kept whether they are drawn or not: a record arriving or going mid-press
+  // must not move the button under the pointer, or the release lands elsewhere.
+  test('a press released with the first load record drawn lands on its button, which did not move', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await openDemo(page);
+    await go(page, 'machines');
+    await attach(page, 'load.subscribe', 'load.get');
+    await expect.poll(() => ops(page)).toEqual(['load.get']);
+    const action = tile(page).locator('.machine-view');
+    await action.scrollIntoViewIfNeeded();
+    const held = await action.elementHandle(), box = await action.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.evaluate(() => window.heldLoad());
+    await expect(tile(page).getByRole('meter', { includeHidden: true })).toHaveCount(2);
+    expect(await held.evaluate((el) => el.isConnected)).toBe(true);
+    expect(await action.boundingBox()).toEqual(box);
+    await page.mouse.up();
+    await expect(page).toHaveURL(/#\/sessions$/);
+  });
+
+  test('a press survives the load record going on a refused subscription, its button not moved', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await openDemo(page);
+    await go(page, 'machines');
+    await attach(page, 'load.subscribe', 'load.get');
+    await expect.poll(() => ops(page)).toEqual(['load.get']);
+    await page.evaluate(() => window.heldLoad());
+    await expect(tile(page).getByRole('meter', { includeHidden: true })).toHaveCount(2);
+    await expect.poll(() => ops(page)).toEqual(['load.get', 'load.subscribe']);
+    const action = tile(page).locator('.machine-view');
+    await action.scrollIntoViewIfNeeded();
+    const held = await action.elementHandle(), box = await action.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.evaluate(() => window.refuseLoad());
+    await expect(tile(page).locator('.machine-load')).toHaveCount(0);
+    expect(await held.evaluate((el) => el.isConnected)).toBe(true);
+    expect(await action.boundingBox()).toEqual(box);
+    await page.mouse.up();
+    await expect(page).toHaveURL(/#\/sessions$/);
+  });
+
+  for (const refuse of ['load.get', 'load.subscribe']) {
+    test(`a host answering unknown op to ${refuse} draws no bars without retrying or breaking sessions`, async ({ page }) => {
+      const errors = [];
+      page.on('console', (m) => { if (m.type() === 'error') { errors.push(m.text()); } });
+      await openDemo(page);
+      await go(page, 'machines');
+      await attach(page, refuse);
+      await expect.poll(() => errors.some((e) => e.includes('unknown op'))).toBe(true);
+      await expect(tile(page).locator('.machine-load')).toHaveCount(0);
+      await page.evaluate(() => window.agentBridgeDemo.page.refresh());
+      expect(await ops(page)).toEqual(refuse === 'load.get' ? ['load.get'] : ['load.get', 'load.subscribe']);
+      await go(page, 'sessions');
+      await expect(card(page, LAPTOP, 'laptop-ask-1')).toBeVisible();
+    });
+  }
+});
+
+test.describe('roster health band', () => {
+  test('a band change during a press updates the word in place and keeps the press', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await openDemo(page);
+    await go(page, 'machines');
+    const band = (value) => page.evaluate(({ value, id }) => {
+      const { connection, page: p } = window.agentBridgeDemo;
+      const at = new Date().toISOString();
+      connection.registry = { snapshot: () => [{ id, live: true, record: { machine: id, health: { load: { value, state: 'fresh', measuredAt: at } } } }], nextExpiry: () => Infinity };
+      p.drawMachines();
+    }, { value, id: LAPTOP });
+    const tile = page.locator(`#machine-list [data-device-id="${LAPTOP}"]`);
+    await band('healthy');
+    await expect(tile.locator('.tile-health-word')).toHaveText('Healthy');
+    const action = page.locator(`#machine-list [data-device-id="${SHADOW}"] .machine-view`);
+    await action.scrollIntoViewIfNeeded();
+    const held = await action.elementHandle(), box = await action.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await band('tight');
+    await expect(tile.locator('.tile-health-word')).toHaveText('Tight');
+    expect(await held.evaluate((el) => el.isConnected)).toBe(true);
+    await page.mouse.up();
+    await expect(page).toHaveURL(/#\/sessions$/);
+    expect(await page.evaluate(() => window.agentBridgeDemo.hosts.selection)).toBe(SHADOW);
+  });
+
+  test('a band change is said once, politely, with its machine, and a refresh is not', async ({ page }) => {
+    await openDemo(page);
+    await go(page, 'machines');
+    const band = (value) => page.evaluate(({ value, id }) => {
+      const { connection, page: p } = window.agentBridgeDemo;
+      const at = new Date().toISOString();
+      connection.registry = { snapshot: () => [{ id, live: true, record: { machine: id, health: { load: { value, state: 'fresh', measuredAt: at } } } }], nextExpiry: () => Infinity };
+      p.drawMachines();
+    }, { value, id: LAPTOP });
+    const region = page.locator('#machine-list ~ .machine-health-announce');
+    // Present and empty from the first draw, before its first words (#8925 review), so the first change is heard.
+    await expect(region).toHaveAttribute('aria-live', 'polite');
+    await expect(region).toHaveText('');
+    await band('healthy');
+    await band('full');
+    await expect(region).toHaveText(/^.+: Health Full$/);
+    await region.evaluate((el) => { el.textContent = ''; });
+    await band('full');
+    await expect(region).toHaveText('');
+  });
+});
 
 test.describe('held update clocks', () => {
   test.use({ timezoneId: 'Asia/Tokyo' });
