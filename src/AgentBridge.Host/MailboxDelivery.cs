@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Collections.Immutable;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
@@ -18,47 +17,10 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // Each message filed this run keeps its offer's authority.
     readonly ConcurrentDictionary<Guid, (Func<bool> Current, Func<bool> Revoked)> authority = new();
     internal event Action<string>? ReaderChanged { add => readers.Changed += value; remove => readers.Changed -= value; }
-    // #8824 Q17: the offer's own sender trust without its incarnation (the exact key a relay envelope verified, a live credential).
-    readonly ConcurrentDictionary<Guid, Func<bool>> trust = new();
-    internal void Remember(Guid id, Func<bool> current, Func<bool> revoked, Func<bool>? sender = null)
-    {
-        if (sender is null) { trust.TryRemove(id, out _); } else { trust[id] = sender; }
-        authority[id] = (current, revoked);
-    }
-    // #8824 Q17: an inherited message's revocation, once seen, stays (Inherit rebuilds its authority on every judgement), but only
-    // for the incarnation that saw it (#8824 review): a later relaunch is judged anew on its own rebuilt fence.
-    // Every incarnation that saw it is kept (Q19): a late probe of an older one never replaces a newer one's.
-    readonly ConcurrentDictionary<Guid, ImmutableList<DoorbellTarget?>> inheritedRevoked = new();
-    internal void Forget(Guid id) { authority.TryRemove(id, out _); trust.TryRemove(id, out _); inheritedRevoked.TryRemove(id, out _); }
+    internal void Remember(Guid id, Func<bool> current, Func<bool> revoked) => authority[id] = (current, revoked);
+    internal void Forget(Guid id) => authority.TryRemove(id, out _);
     // #6192: a read consults the retained offer fence, not a reconstruction; `unknown` judges mail with none (a restart's recovery).
     internal bool Readable(Guid id, Func<bool> unknown) => authority.TryGetValue(id, out var a) ? !a.Revoked() && a.Current() : unknown(); // revocation first: it latches
-    // #6760: the same, but a reliable message a newer incarnation of its session inherits is judged on that incarnation (Inherited),
-    // and held while its authority cannot be rebuilt (#8824 review), never judged on the filing fence.
-    internal bool Readable(DeliveryQueueItem item, Func<bool> unknown) => journal.MailboxOf(item.Request) is { } e && e.Accepted.Session == item.Target
-        ? Inherited(e) is { } a ? !a.Revoked() && a.Current() : !Inheritable(e) && Readable(item.Request, unknown)
-        : Readable(item.Request, unknown);
-    // #6760 (QL R11b): every offer's and restart's fence pins the incarnation that filed the message, so a resume revoked its unread
-    // reliable mail. Inherit is its authority rebuilt on the session's live, newer incarnation (null when there is none); mail with a TTL keeps its own.
-    // Its flag: the offer left an incarnation-free trust this run (Remember's sender).
-    internal Func<MailboxEntry, bool, (Func<bool> Current, Func<bool> Revoked)?>? Inherit { get; init; }
-    // #8824 Q17: recovery pins only the sender's host, so mail filed this run is inherited only while its offer's own sender trust holds too.
-    (Func<bool> Current, Func<bool> Revoked)? Inherited(MailboxEntry e) => Inherited(e, Current?.Invoke(e.Accepted.Session));
-    // `live` is sampled before the rebuild and must still be live after it (#8824 review): a relaunch racing it is held, never latched.
-    (Func<bool> Current, Func<bool> Revoked)? Inherited(MailboxEntry e, DoorbellTarget? live)
-    {
-        if (MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is not null) { return null; }
-        return Inherit?.Invoke(e, trust.TryGetValue(e.Id, out var held)) is not { } r ? null
-            : Current is not null && (live is null || Current(e.Accepted.Session) != live) ? Held // #8824 review: not yet advertised, or replaced
-            : (held is not null ? () => held() && r.Current() : r.Current, () => Latched(e.Id, live, r.Revoked));
-    }
-    bool Latched(Guid id, DoorbellTarget? live, Func<bool> revoked)
-    {
-        bool Seen() => inheritedRevoked.TryGetValue(id, out var seen) && seen.Contains(live);
-        if (Seen()) { return true; }
-        if (!revoked()) { return Seen(); } // another read may have latched it since (RevocationLatch.Probe)
-        inheritedRevoked.AddOrUpdate(id, _ => [live], (_, seen) => seen.Contains(live) ? seen : seen.Add(live));
-        return true;
-    }
 
     internal readonly record struct Choice(MessageRoute Route, DoorbellTarget Incarnation, string? Code = null); // Code: the shared store's typed refusal (#5865 section 5)
 
@@ -245,18 +207,18 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     }
 
     internal MessageRoute Route(DeliveryQueueItem item, Choice choice, DeliveryClass sender, string priority, Func<bool> current, Func<bool> revoked, out string? code,
-        Func<bool>? admissionCurrent = null, Func<bool>? trusted = null)
+        Func<bool>? admissionCurrent = null)
     {
         code = null;
         if (choice.Route == MessageRoute.Refused) { code = "mailboxUnavailable"; return MessageRoute.Refused; }
         if (choice.Route == MessageRoute.Typed) { return MessageRoute.Typed; }
-        Remember(item.Request, current, revoked, trusted); // before filing, so live mail never looks recovered
+        Remember(item.Request, current, revoked); // before filing, so live mail never looks recovered
         try { code = store.Accept(item, MailboxSenderClass.Name(sender), priority, () => !revoked() && (admissionCurrent ?? current)()) switch
             { MailboxAdmission.StoreFull => "storeFull", MailboxAdmission.LowDisk => "lowDisk", MailboxAdmission.AuthorityChanged => "authorityChanged", _ => null }; }
         catch when (!journal.Uncertain && !journal.MailboxOwns(item.Request))
-        { Forget(item.Request); throw; }
+        { authority.TryRemove(item.Request, out _); throw; }
         if (code is null) { return MessageRoute.Mailbox; }
-        Forget(item.Request);
+        authority.TryRemove(item.Request, out _);
         return MessageRoute.Refused;
     }
 
@@ -269,7 +231,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     {
         var mail = journal.Mailbox(session);
         // #6192: a committed ("read") page stays replayable, so its fence stays until the entry leaves that state or its payload is trimmed (a failed trim keeps it); the session lock waits out an in-flight replay, as Commit's does.
-        lock (store.SessionLock(session)) { foreach (var e in mail.Where(e => e.State is not ("mailboxed" or "read") || store.Trimmed(e.Id))) { Forget(e.Id); } }
+        lock (store.SessionLock(session)) { foreach (var e in mail.Where(e => e.State is not ("mailboxed" or "read") || store.Trimmed(e.Id))) { authority.TryRemove(e.Id, out _); } }
         var unread = mail.Where(e => e.State == "mailboxed").Select(e => (e.Id, A: Known(e))).ToArray();
         var revoked = unread.Where(u => u.A?.Revoked() == true && !served(session).Contains(u.Id)).Select(u => new MailboxChange(u.Id, "dropped", "revoked")).ToArray();
         if (revoked.Length == 0) { return Eligible(unread.Select(u => u.A)); }
@@ -305,29 +267,16 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         return known.All(a => !a.Revoked()) && known.Any(a => a.Current());
     }
 
-    (Func<bool> Current, Func<bool> Revoked)? Known(MailboxEntry e) => Inherited(e) is { } inherited ? inherited : Inheritable(e) ? Held : authority.TryGetValue(e.Id, out var a) ? a
+    (Func<bool> Current, Func<bool> Revoked)? Known(MailboxEntry e) => authority.TryGetValue(e.Id, out var a) ? a
         : recover(e) is { } r ? authority[e.Id] = r : null;
-    // #8824 review: reliable mail a newer live incarnation inherits, whose authority could not be rebuilt (its payload briefly unreadable,
-    // a sharing lock), is held until it can be, never judged on the replaced incarnation's retained fence and dropped as revoked.
-    bool Inheritable(MailboxEntry e) => Inherit is not null && MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is null && Successor(e) is not null;
-    // The session's live incarnation when it is not the one that filed the message and did not start before it (Inherit's rule:
-    // a PID change is a resume; the same pid is the same process within StartSlack, else possibly a reused one, held, #8927).
-    DoorbellTarget? Successor(MailboxEntry e) => Successor(e, Current?.Invoke(e.Accepted.Session));
-    static DoorbellTarget? Successor(MailboxEntry e, DoorbellTarget? now) => e.Accepted.Mailbox is { Pid: { } pid, StartedAt: { } start } && now is not null
-        && now.Pid != pid && now.StartedAt >= start ? now : null;
-    static readonly (Func<bool> Current, Func<bool> Revoked) Held = (() => false, () => false);
     // #6813: what the reader would show by this message's own authority (Readable's rule); the doorbell counts only these.
     bool Countable(MailboxEntry e) => Known(e) is { } a && !a.Revoked() && a.Current();
 
     // The incarnation owed a doorbell, from the newest unread record (so it survives a restart): still proven, no ring pending
     // or parked (but `rung` allows the caller's own pending ring, for the fence at paste and Enter).
-    // #8824 Q17 P2: mail a newer incarnation inherits is owed to that one, not to the incarnation that filed it; and to
-    // neither while its inherited authority cannot be rebuilt (#8824 review: Known holds it meanwhile).
     internal DoorbellTarget? Owed(string session, bool rung = false) =>
-        journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed") is { Accepted.Mailbox: { Pid: { } pid, StartedAt: { } start } } last
-            // #8824 review: the successor and its authority from one sample of the live incarnation (Inherited re-verifies it).
-            && (Successor(last, Current?.Invoke(session)) is { } now ? Inherited(last, now) is null || Current!(session) != now ? (DoorbellTarget?)null : now : Bound(new DoorbellTarget(session, pid, start))) is { } target
-            && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
+        journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed")?.Accepted.Mailbox is { Pid: { } pid, StartedAt: { } start } m && Bound(new DoorbellTarget(session, pid,
+            start)) is var target && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
     // #8927 review: a record names the start its host estimated then; a restarted host's live bound incarnation within StartSlack is that
     // same process, so the proof, the ring and its key fences are judged against the live one.
     DoorbellTarget Bound(DoorbellTarget recorded) => Current?.Invoke(recorded.Session) is { } live && recorded.Same(live) ? live : recorded;
