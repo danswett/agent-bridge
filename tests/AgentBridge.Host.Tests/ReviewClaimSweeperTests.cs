@@ -117,8 +117,10 @@ public sealed class ReviewClaimSweeperTests : IDisposable
     [Fact]
     public void The_timeout_and_verdict_folder_are_agent_settings()
     {
-        var s = HostSettings.Parse("""{ "agents": { "reviewClaims": { "timeoutMinutes": 60, "verdictFolder": "C:\\v" } } }""", "config.json").Settings;
-        Assert.Equal((60, @"C:\v"), (s.Agents.ReviewClaimMinutes, s.Agents.ReviewVerdictFolder));
+        var folder = Path.Combine(Path.GetTempPath(), "verdicts");
+        var json = $$"""{ "agents": { "reviewClaims": { "timeoutMinutes": 60, "verdictFolder": {{System.Text.Json.JsonSerializer.Serialize(folder)}} } } }""";
+        var s = HostSettings.Parse(json, "config.json").Settings;
+        Assert.Equal((60, folder), (s.Agents.ReviewClaimMinutes, s.Agents.ReviewVerdictFolder));
         Assert.Empty(s.AgentsProblems);
         var unset = HostSettings.Parse("""{ "agents": { } }""", "config.json").Settings.Agents;
         Assert.Equal((ReviewClaimSweeper.DefaultMinutes, null), (unset.ReviewClaimMinutes, unset.ReviewVerdictFolder));
