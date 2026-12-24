@@ -25,6 +25,9 @@ public sealed class AcpClient(IAcpLines lines)
     // An agent-to-client request: its id (as sent, number or string), method and params. Answer it with RespondAsync.
     public event Action<JsonElement, string, JsonElement>? Requested;
     public event Action? Closed;
+    // Raised on the reading thread as a response is read, before its call completes, so it is ordered with Notified as the lines arrived;
+    // the call's own continuation runs later, on another thread.
+    public event Action? Answered;
     // A response this client could not decode, not an error the agent sent.
     public const string MalformedResponse = "acp:malformed-response";
     // Each frame's shape, both ways (AcpTrace): never its params or text.
@@ -53,6 +56,7 @@ public sealed class AcpClient(IAcpLines lines)
                 }
                 else if (hasId && id.ValueKind == JsonValueKind.Number && pending.TryRemove(id.GetInt64(), out var call))
                 {
+                    Answered?.Invoke();
                     // Removed from pending, so any decoding failure must fault the call rather than strand it.
                     try
                     {
@@ -114,15 +118,22 @@ public sealed class AcpClient(IAcpLines lines)
         : p.TryGetProperty("update", out var u) && u.ValueKind == JsonValueKind.Object && u.TryGetProperty("sessionUpdate", out var k) ? " " + Label(k, Kinds)
         : p.TryGetProperty("type", out var t) ? " " + Label(t, Kinds) : "";
     // Completes once the request is written; the returned task completes with its response.
-    public async Task<Task<JsonElement>> SendRequestAsync<T>(string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct)
+    public async Task<Task<JsonElement>> SendRequestAsync<T>(string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct) =>
+        (await SendAsync(method, parameters, info, ct)).Response;
+    async Task<(long Id, Task<JsonElement> Response)> SendAsync<T>(string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct)
     {
         var id = Interlocked.Increment(ref nextId);
         var call = pending[id] = new(TaskCreationOptions.RunContinuationsAsynchronously);
         try { await WriteAsync(id, method, parameters, info, ct); }
         catch { pending.TryRemove(id, out _); throw; }
-        return call.Task;
+        return (id, call.Task);
     }
-    public async Task<JsonElement> RequestAsync<T>(string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct) => await await SendRequestAsync(method, parameters, info, ct);
+    // ct also abandons the wait for the answer: the call leaves pending, so a late answer is dropped.
+    public async Task<JsonElement> RequestAsync<T>(string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct)
+    {
+        var (id, response) = await SendAsync(method, parameters, info, ct);
+        using (ct.Register(() => { if (pending.TryRemove(id, out var call)) { call.TrySetCanceled(ct); } })) { return await response; }
+    }
     public Task NotifyAsync<T>(string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct) => WriteAsync(null, method, parameters, info, ct);
     // Answers an agent-to-client request; result is source-generated JSON for its result shape.
     public Task RespondAsync<T>(JsonElement id, T result, JsonTypeInfo<T> info, CancellationToken ct) =>
@@ -165,6 +176,8 @@ public sealed record AcpFs(bool ReadTextFile, bool WriteTextFile);
 public sealed record AcpImplementation(string Name, string Version);
 public sealed record AcpNewSession(string Cwd, IReadOnlyList<JsonElement> McpServers);
 public sealed record AcpLoadSession(string SessionId, string Cwd, IReadOnlyList<JsonElement> McpServers);
+// https://agentclientprotocol.com/protocol/v1/session-config-options: one select option set to one of its advertised values.
+public sealed record AcpSetConfigOption(string SessionId, string ConfigId, string Value);
 // A prompt ContentBlock (https://agentclientprotocol.com/protocol/v1/content): text and resource_link are baseline; image only when the agent
 // declared promptCapabilities.image. Fields a type does not use are left out.
 public sealed record AcpContent(string Type,
@@ -185,7 +198,7 @@ public sealed record AcpPermissionOutcome(string Outcome, [property: JsonIgnore(
 public sealed record AcpPermissionResult(AcpPermissionOutcome Outcome);
 // The client's answer to elicitation/create: "accept" with the form's content (field name to value), or "decline" or "cancel" without it.
 public sealed record AcpElicitationResult(string Action, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] JsonElement? Content = null);
-[JsonSerializable(typeof(AcpInitialize)), JsonSerializable(typeof(AcpNewSession)), JsonSerializable(typeof(AcpLoadSession)), JsonSerializable(typeof(AcpPrompt)), JsonSerializable(typeof(AcpCancel)), JsonSerializable(typeof(AcpSteering)),
+[JsonSerializable(typeof(AcpInitialize)), JsonSerializable(typeof(AcpNewSession)), JsonSerializable(typeof(AcpLoadSession)), JsonSerializable(typeof(AcpSetConfigOption)), JsonSerializable(typeof(AcpPrompt)), JsonSerializable(typeof(AcpCancel)), JsonSerializable(typeof(AcpSteering)),
  JsonSerializable(typeof(AcpPermissionResult)), JsonSerializable(typeof(AcpElicitationResult))]
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 public sealed partial class AcpJson : JsonSerializerContext;
