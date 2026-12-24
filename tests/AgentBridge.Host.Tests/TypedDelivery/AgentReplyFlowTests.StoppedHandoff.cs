@@ -38,6 +38,26 @@ public sealed partial class AgentReplyFlowTests
         Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
     }
 
+    // #8624: the transcript moves while the take-back press's worker attaches, after its Proceed and before its keys. The
+    // press's own fence stops the keys, and the handoff is settled as met by a moved transcript: no take-back is offered again.
+    [Fact]
+    public async Task A_stopped_lane_handoff_whose_transcript_moves_while_its_press_attaches_is_not_offered_again()
+    {
+        var frame = await IdleClaudeLaneAsync();
+        var typed = "";
+        console.OnInject = plan =>
+        {
+            if (Typed(plan) == "\u0005\u0015") { typed = ""; console.Rows = ClaudeIdle(); return; }
+            typed += Typed(plan);
+            console.Rows = ClaudeIdle(typed[..^10]);
+            console.Attached = () => { console.Attached = null; Fixture.Append(claude, ClaudePrompt("something else")); };
+        };
+        var result = await HandOffAsync(Replier(), ClaudeId, frame);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Null(result.ResumeHandoff);
+        Assert.Contains(logged, l => l.Contains("withdraw transcript-advanced", StringComparison.Ordinal));
+    }
+
     // #8504 (c), CCR r4987534367: Codex shows a pasted burst only after buffering it, two to four seconds on (docs/host-replies.md),
     // so its box reading empty just after the stop is not yet proof: the paste that then shows stays marked, and no reply joins it.
     [Fact]
