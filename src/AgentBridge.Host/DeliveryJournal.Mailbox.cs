@@ -215,6 +215,17 @@ public sealed partial class DeliveryJournal
     internal string PageHash(string text) { lock (gate) { return Convert.ToHexStringLower(hmac.ComputeHash(
         StrictUtf8.GetBytes(JsonSerializer.Serialize(new[] { "mailbox-page", text }))))[..16]; } }
 
+    // A host system notice's UUID, keyed and domain-separated as PageHash is: stable for this host, unguessable to an agent,
+    // so no agent offer can take a notice's UUID first and block it.
+    internal Guid NoticeId(string session, string key)
+    {
+        byte[] bytes;
+        lock (gate) { bytes = hmac.ComputeHash(StrictUtf8.GetBytes(JsonSerializer.Serialize(new[] { "system-notice-v1", session, key })))[..16]; }
+        bytes[6] = (byte)(bytes[6] & 0x0F | 0x80);
+        bytes[8] = (byte)(bytes[8] & 0x3F | 0x80);
+        return new Guid(bytes, bigEndian: true);
+    }
+
     bool Mailed(string id, string session, bool owner) => Refused(id, session, owner) || mailbox.ContainsKey(Canon(id));
 
     bool Refused(string id, string session, bool owner) => !owner && Damaged(session) || held.Contains(Canon(id));
@@ -259,14 +270,14 @@ public sealed partial class DeliveryJournal
         // Read and dropped are terminal; parts is not, and is fixed once: ascending positive UTF-16 ends. Each read-part
         // names the next part, never the last, and its end; read comes only with the last part. Owner words never take
         // the TTL drop, and a message mid-parts is dropped only when its sender's authority is revoked. A changed binding drops
-        // with account-changed or target-ended.
+        // with account-changed or target-ended; an adopted session's whole message drops with inbox once the inbox holds it (InboxAdoption).
         return mailbox.TryGetValue(r.Header.Id, out var e) && e.Accepted.Session == r.Session && e.State == "mailboxed" &&
             (r.State == "read" && r.Reason is null && (e.Ends is null || e.ReadParts == e.Ends.Length - 1) ||
                 r.State == "parts" && r.Reason is null && !e.Parts && r.Mailbox?.Ends is [> 0, ..] ends &&
                     ends.Zip(ends.Skip(1)).All(p => p.First < p.Second) ||
                 r.State == "read-part" && r.Reason is null && e.Ends is { } have && e.ReadParts + 1 < have.Length &&
                     r.Mailbox?.Part == e.ReadParts + 1 && r.Mailbox.End == have[e.ReadParts] ||
-                r.State == "dropped" && (r.Reason == "revoked" || !e.Parts && (r.Reason is "purged" or "account-changed" or "target-ended" ||
+                r.State == "dropped" && (r.Reason == "revoked" || !e.Parts && (r.Reason is "purged" or "account-changed" or "target-ended" or "inbox" ||
                     r.Reason is "ttl" && e.Class != "owner")));
     }
 

@@ -67,31 +67,47 @@ public sealed class InboxOwnedConsoleFenceTests : IDisposable
         Assert.Equal(["inject 20", "inject 20", "inject 20"], inner.Calls);
     }
 
-    // #7788: the signed-in account's store that cannot open (here a schema it refuses) still answers ownership read-only, while inbox
-    // delivery to its sessions stays unavailable and the fault is host attention.
+    // #7788: the signed-in account's store that cannot open (here a body key DPAPI cannot unwrap) still answers ownership read-only, while
+    // inbox delivery to its sessions stays unavailable and the fault is host attention; one with a schema the host does not know fails closed.
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task The_signed_in_store_that_cannot_open_still_fences_its_sessions_and_delivery_stays_unavailable()
     {
         using (var first = new HostInbox(root, () => account, () => DateTimeOffset.UtcNow))
         { Assert.Null(first.OrCreate()!.SetOwner("owned", InputOwner.Legacy, InputOwner.Inbox)); }
-        using (var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={InboxStore.FileOf(root, "acct")};Pooling=False"))
-        {
-            db.Open();
-            using var command = db.CreateCommand();
-            command.CommandText = "PRAGMA user_version=99";
-            command.ExecuteNonQuery();
-        }
+        Sql("UPDATE meta SET value = x'00' WHERE name = 'body-key'");
         List<string> raised = [];
+        var changes = 0;
         using var inbox = new HostInbox(root, () => account, () => DateTimeOffset.UtcNow, raised.Add);
+        inbox.Changed += () => changes++;
         var fence = Fence(inbox, new() { [10] = ["owned"], [20] = ["legacy"] });
 
         Assert.Equal(InjectionStatus.NothingTyped, (await fence.InjectAsync(10, Keys())).Status);
         Assert.Equal(InjectionStatus.Typed, (await fence.InjectAsync(20, Keys())).Status);
         Assert.StartsWith("Inbox store for the signed-in account cannot open", inbox.Attention);
         Assert.Single(raised); // raised once, not per read
+        // Each raise and clear tells host.status; a fault alternating with a clear (signed out, the store is read by path) logs once.
+        account = null;
+        Assert.Equal(InjectionStatus.NothingTyped, (await fence.InjectAsync(10, Keys())).Status);
+        Assert.Null(inbox.Attention);
+        account = "acct";
+        Assert.Equal(InjectionStatus.NothingTyped, (await fence.InjectAsync(10, Keys())).Status);
+        Assert.Equal((1, 3), (raised.Count, changes));
         var delivery = new HostInboxDelivery(inbox, () => account, () => null, (_, _) => Task.FromResult(true), () => DateTimeOffset.UtcNow, logged.Add);
         var reply = await delivery.ReplyAsync(new() { Id = "owned", Request = Guid.NewGuid().ToString(), Text = "next" }, "phone", default);
         Assert.Equal((AnswerOutcome.Busy, "inbox:unavailable"), (reply.Outcome, reply.Reason));
+
+        Sql("PRAGMA user_version=99");
+        Assert.Equal(InjectionStatus.NothingTyped, (await fence.InjectAsync(20, Keys())).Status);
+        Assert.StartsWith("Inbox store unreadable", inbox.Attention);
+    }
+
+    void Sql(string text)
+    {
+        using var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={InboxStore.FileOf(root, "acct")};Pooling=False");
+        db.Open();
+        using var command = db.CreateCommand();
+        command.CommandText = text;
+        command.ExecuteNonQuery();
     }
 
     // The production layout once a keeper has drained: KeeperCommand's drain-locks folder sits beside the stores. It is not another

@@ -63,4 +63,6 @@ public sealed record SessionLoad
     public int? Handles { get; init; }
     public LoadHandleKind? HandleKind { get; init; }
     public SessionLoadState State { get; init; }
+    // True when this host would take session.pause for the session (Pauses); absent when it would not.
+    public bool? Pausable { get; init; }
 }

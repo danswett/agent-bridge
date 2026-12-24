@@ -126,6 +126,15 @@ public static partial class FeedbackRedactor
 
     public const string EscapedMark = "[redacted: escaped secret]";
 
+    // A name already held to an identifier grammar (a crash report's Frames): a credential-shaped value is refused, but a
+    // word such as Token or Password in it is part of the name and not a field (#5847). Fails closed like ContainsSecret.
+    internal static bool NameHoldsSecret(string name)
+    {
+        try { return HasSecretIn(name) || HiddenSecret(name); }
+        catch (RegexMatchTimeoutException) { return true; }
+        catch (ArgumentException) { return true; }
+    }
+
     static bool HasSecretIn(string text) => !string.Equals(Pass(text), text, StringComparison.Ordinal);
 
     // Test seam: lets a test force the timeout path, which real patterns only reach on hostile text.

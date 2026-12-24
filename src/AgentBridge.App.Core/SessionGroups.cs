@@ -85,7 +85,12 @@ public sealed class SessionGroups
     public IReadOnlyList<SessionGroup> Items => groups.Where(p => !p.Value.Tombstone && !string.IsNullOrWhiteSpace(p.Value.Value))
         .Select(p => new SessionGroup(p.Key, p.Value.Value!)).ToList();
 
-    public string? GroupOf(string key) => membership.TryGetValue(key, out var r) && !r.Tombstone
+    // A row's key as kept (SessionOrder: its role's, if its session holds one); every public method takes a row's own key.
+    internal Func<string, string> Map { get; set; } = k => k;
+
+    public string? GroupOf(string key) => Raw(Map(key));
+
+    string? Raw(string key) => membership.TryGetValue(key, out var r) && !r.Tombstone
         && r.Value is { } id && groups.TryGetValue(id, out var g) && !g.Tombstone && !string.IsNullOrWhiteSpace(g.Value) ? id : null;
 
     public IReadOnlyDictionary<string, int> Counts() => Items.ToDictionary(g => g.Id, g => unpinned().Count(k => GroupOf(k) == g.Id));
@@ -134,7 +139,8 @@ public sealed class SessionGroups
     {
         ArgumentException.ThrowIfNullOrEmpty(key);
         if (id is not null) { Require(id); }
-        if (GroupOf(key) == id) { return; }
+        key = Map(key);
+        if (Raw(key) == id) { return; }
         Write(membership, key, id);
         if (id is null) { listed.Remove(key); } else { listed[key] = time.GetUtcNow(); }
         prepend(key);
@@ -144,7 +150,7 @@ public sealed class SessionGroups
     public void Delete(string id)
     {
         Require(id);
-        var members = membership.Keys.Where(k => GroupOf(k) == id).ToArray();
+        var members = membership.Keys.Where(k => Raw(k) == id).ToArray();
         lift(members);  // its unpinned members return together to the top of Sessions, in their order (the PWA does the same)
         foreach (var key in members)
         {
@@ -155,17 +161,31 @@ public sealed class SessionGroups
         save();
     }
 
+    // A session seen holding a role (SessionOrder.Adopt): its group becomes the role's if the role had no row; its own goes.
+    internal bool Adopt(string own, string role, bool had)
+    {
+        if (Raw(own) is not { } group) { return false; }
+        if (!had && Raw(role) is null)
+        {
+            Write(membership, role, group);
+            listed[role] = listed.TryGetValue(own, out var at) ? at : time.GetUtcNow();
+        }
+        Write(membership, own, null);
+        listed.Remove(own);
+        return true;
+    }
+
     internal void Saved() { ListingDirty = false; listingSavedAt = time.GetUtcNow(); }
 
     // Keep exact listing times in memory; batch automatic saves, never the retention clock.
     internal bool Remember(IReadOnlyList<OrderEntry> entries, Func<string, bool>? settled)
     {
-        var live = entries.Select(e => e.Key).ToHashSet(StringComparer.Ordinal);
+        var live = entries.Select(e => Map(e.Key)).ToHashSet(StringComparer.Ordinal);
         var now = time.GetUtcNow();
         var changed = false;
         foreach (var key in membership.Keys.ToArray())
         {
-            if (GroupOf(key) is null) { continue; }
+            if (Raw(key) is null) { continue; }
             var stamped = listed.TryGetValue(key, out var last);
             if (live.Contains(key) || !stamped)
             {

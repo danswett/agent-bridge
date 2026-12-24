@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.App.Core.Feedback;
 using AgentBridge.Local;
@@ -12,6 +12,18 @@ namespace AgentBridge.App;
 public partial class App : Application
 {
     public static int ExitCode { get; private set; }
+    // The app Main starts once this one has closed and let go of its lock: an app that did not confirm the handover (one from before #8955), or null.
+    public static string? RestartWith { get; private set; }
+    // Slots off (#8860, #8945 d): the app from current is started while this one can still say why it did not; it waits for this one's lock.
+    string? MoveOnto(string exe, DispatcherQueue queue)
+    {
+        if (quitting) { return "it is already closing"; }
+        bool CloseThen(string? restart) => queue.TryEnqueueGuarded(() => { RestartWith = restart; AppLog.Write($"slots off: restart{(restart is null ? "ed" : "ing")} from {exe}"); Quit(); });
+        var why = AppHandover.Start(exe, options.Profile, s => AppHandover.StartConfirmed(s, options.Profile),
+            () => CloseThen(null), () => CloseThen(exe));
+        if (why is not null) { AppLog.Write($"slots off: {exe} not restarted: {why}"); }
+        return why;
+    }
 
     readonly AppOptions options;
     // The UI thread's watchdog (#2869, a hang takes one minidump): the real app only, never the self-test or the demo.
@@ -22,7 +34,6 @@ public partial class App : Application
     MainWindow? window;
     TrayIcon? tray;
     DispatcherTimer? timer;
-    DispatcherTimer? updateTimer;
     AutoUpdater? autoUpdater;
     UpdateReporter? updateReporter;
     HostConnection? connection;
@@ -36,6 +47,9 @@ public partial class App : Application
     EventWaitHandle? updateQuit;
     LaunchViewModel? launch;
     RegisteredWaitHandle? updateQuitWait;
+    EventWaitHandle? takeOverReady;
+    RegisteredWaitHandle? takeOverWait;
+    bool tookOver = true;
     bool quitting;
     readonly UiExceptionGuard uiGuard = new(TimeProvider.System);
     readonly HttpClient feedbackHttp = BlobHttp.CreateClient();
@@ -45,6 +59,7 @@ public partial class App : Application
         this.options = options;
         this.single = single;
         this.installed = installed;
+        SentThumbnails.Start();
         UnhandledException += (_, e) =>
         {
             CrashLog.Write(e.Exception);
@@ -142,14 +157,20 @@ public partial class App : Application
         // does is what the account's other devices are told (#51).
         var updater = new ObservedUpdater(new VelopackUpdater(() => prefs.Prereleases, ui, options.Profile, manager.Layout.ProfileFolder, AppLog.Write));
         IAppAtSignIn atSignIn = installed ? new RunKey(Paths.Exe) : new NoRunKey();
-        var settings = new SettingsViewModel(connection, manager, updater, atSignIn, Prefs, SavePrefs, version, HostDefaults.Relay, relayEditable: !installed) { LogTo = AppLog.Write, OpenGuideAtFirstLaunch = installed && !options.Demo && options.SelfTest is null && !options.Background && !options.ToastActivated };
+        var settings = new SettingsViewModel(connection, manager, updater, atSignIn, Prefs, SavePrefs, version, HostDefaults.Relay, relayEditable: !installed) { LogTo = AppLog.Write, MoveApp = installed ? exe => MoveOnto(exe, queue) : null, OpenGuideAtFirstLaunch = installed && !options.Demo && options.SelfTest is null && !options.Background && !options.ToastActivated };
 
+        Action? setUp = null;
         if (installed)
         {
-            FirstRun(Prefs, SavePrefs, atSignIn);
-            // After a first commit, sign-in starts go through the root aliases (U3); before it, nothing changes.
-            try { StableEntryRoutes.Route(manager!, atSignIn, AppLog.Write); }
-            catch (Exception e) when (e is not OutOfMemoryException) { AppLog.Write($"stable-entry routes not changed: {e.Message}"); }
+            // Task Scheduler COM and slot reads, run off the UI thread once the window is under way (StartupChores).
+            var setUpBefore = prefs.SetUp;
+            setUp = () =>
+            {
+                FirstRun(setUpBefore, atSignIn, () => ui.Post(() => SavePrefs(prefs with { SetUp = true })));
+                // After a first commit, sign-in starts go through the root aliases (U3); before it, nothing changes.
+                try { StableEntryRoutes.Route(manager!, atSignIn, AppLog.Write); }
+                catch (Exception e) when (e is not OutOfMemoryException) { AppLog.Write($"stable-entry routes not changed: {e.Message}"); }
+            };
             try { ToastActivator.Register(Paths.Exe, Path.Combine(AppContext.BaseDirectory, AppAssets.Logo)); }
             catch (Exception e) when (e is UnauthorizedAccessException or IOException or System.Security.SecurityException) { AppLog.Write($"toasts not registered: {e.Message}"); }
         }
@@ -180,6 +201,7 @@ public partial class App : Application
                 Shrinker = shrinker,
                 Blobs = blobs,
                 BlobsFor = blobs is null ? null : key,
+                MachineKey = key,
                 FetchDetail = async id =>
                 {
                     try { return await conn.ReadAsync<Session>(Ops.SessionGet, new { id }, TimeSpan.FromSeconds(15)); }
@@ -209,7 +231,7 @@ public partial class App : Application
         main = self = new MainViewModel(localMachine, new UsageViewModel(cache: new UsageCache(Path.Combine(appData, $"{options.Profile}-usage.json"))), settings, new SessionOrder(Path.Combine(appData, $"{options.Profile}-order.json")),
             recovery: options.SelfTest is null ? new SessionRecovery(Path.Combine(appData, $"{options.Profile}-reading.json"), AppLog.Write) : null);
         settings.PreferencesChanged += () => { foreach (var c in main.AllCards) { c.CapabilitiesChanged(); } };
-        settings.FleetFlags.Hosts = () => main.AllMachines.Select(m => (m.Name, m.Host.Hello?.Machine, !m.Offline && m.Host.State == LinkState.Connected));
+        settings.FleetFlags.Follow(main);
         settings.AgentSwitches.Hosts = () => main.AllMachines.Select(m => (m.Name, m.Key, m.IsLocal, m.Host, !m.Offline && m.Host.State == LinkState.Connected));
         settings.AgentSwitches.Sign = (key, machine, args, request) => main.SignAgents(key, machine, args, request);
         responder = new ToastResponder(key => main.MachineOf(key)?.Deliveries, sink, (machine, id) => ShowWindow(machine, id))
@@ -233,10 +255,14 @@ public partial class App : Application
             fleet.Start();
         }
         else { _ = StartFleetAsync(connection, ui, Remote, l => link = l); }
-        var launch = this.launch = new LaunchViewModel(main, ui);
+        var launch = this.launch = new LaunchViewModel(main, ui) { Prefs = Prefs, SavePrefs = SavePrefs };
         // Where the window was left, kept beside the settings (#180).
         window = new MainWindow(main, launch, options.SelfTest is not null, Path.Combine(appData, $"{options.Profile}-window.json"));
-        if (options.SelfTest is null) { UiCallbacks.LayoutCycled = () => window?.LayoutCycled(); }
+        if (options.SelfTest is null)
+        {
+            UiCallbacks.LayoutCycled = () => window?.LayoutCycled();
+            LayoutCycleTrace.CorrectionCycled = LayoutCycleCapture.Cycled;
+        }
         var feedbackMain = main;
         var feedbackFactory = new FeedbackSenderFactory(Prefs, () => (link as RelayFleetLink)?.Relay, feedbackHttp);
         // #742: marks the host crash offered once its dialog has opened (whether or not it can send), never while its
@@ -269,9 +295,12 @@ public partial class App : Application
                     feedbackMain.AllMachines.Select(m => m.Host.Hello?.Machine.HostVersion).OfType<string>().ToArray()),
                 appData, prefsFile, _ => Task.FromResult(connection.Status?.Agents),
                 (id, limit, ct) => sessionHost is null ? Task.FromResult<HistoryResult?>(null)
-                    : ReadFeedbackHistoryAsync(sessionHost, id, limit, ct)) { Diagnostics = () => CrashLog.Journal.Value };
+                    : ReadFeedbackHistoryAsync(sessionHost, id, limit, ct)) { Diagnostics = () => CrashLog.Journal.Value, WerFolders = WerFolders(), EventLog = WindowsEventLog.Read };
             return new FeedbackDialog(new FeedbackBundleSource(sources), sender, selected?.Id, selected?.Title, PickFeedbackScreenshotAsync, recovery);
         }
+        // Where Windows Error Reporting keeps reports: the person's, then the machine's.
+        static string[] WerFolders() => [.. new[] { System.Environment.SpecialFolder.LocalApplicationData, System.Environment.SpecialFolder.CommonApplicationData }
+            .SelectMany(f => new[] { "ReportArchive", "ReportQueue" }.Select(k => Path.Combine(System.Environment.GetFolderPath(f), "Microsoft", "Windows", "WER", k)))];
         window.CreateFeedbackDialog = () => CreateFeedbackDialog();
         if (options.SelfTest is null && !options.Demo)
         {
@@ -320,6 +349,7 @@ public partial class App : Application
 
         if (options.SelfTest is not null)
         {
+            _ = StartupChores.RunAsync(setUp, null, AppLog.Write);
             window.Activate();
             Action<int> finished = code => { ExitCode = code; Quit(); };
             if (options.BadSelfTestShard is { } bad)
@@ -343,6 +373,8 @@ public partial class App : Application
         tray = new TrayIcon(window.Handle, Path.Combine(AppContext.BaseDirectory, AppAssets.Icon), () => ShowWindow(null, null), window.FeedbackFromTray, Quit,
             () => main.AllCards.Select(c => c.Window).OfType<SessionWindowViewModel>().ToArray(),
             async session => tray?.ShowInfo(await session.PressAsync()));
+        tray.SetTip(MainViewModel.TrayTip(main.Waiting));
+        main.TrayTipChanged += tip => tray?.SetTip(tip);
         timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += UiCallbacks.TimerTicks((_, _) =>
         {
@@ -352,13 +384,11 @@ public partial class App : Application
             {
                 _ = relay.ReportTimingsAsync(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray());
             }
-            tray?.SetTip(MainViewModel.TrayTip(main.Waiting));
         });
         timer.Start();
 
         // A toast click: open its session, or answer it without opening anything.
         ToastActivator.Attach((arguments, inputs) => queue.TryEnqueueGuarded(() => _ = responder.HandleAsync(arguments, inputs)));
-        showWait = ThreadPool.RegisterWaitForSingleObject(single.Show, (_, _) => queue.TryEnqueueGuarded(() => ShowWindow(null, null)), null, Timeout.Infinite, executeOnlyOnce: false);
         // Another same-account profile's update asks this app to quit (#7004): answered on the UI thread.
         if (manager.ProfileApps is not null)
         {
@@ -367,8 +397,17 @@ public partial class App : Application
             updateQuitWait = ThreadPool.RegisterWaitForSingleObject(updateQuit, (_, _) => queue.TryEnqueue(AnswerUpdateQuit), null, Timeout.Infinite, executeOnlyOnce: false);
         }
 
-        if (!options.Background && !options.ToastActivated) { window.Activate(); }
-        if (!options.Demo) { _ = StartHostAsync(); }
+        if (options.TakeOver)
+        {
+            if (!TakeOver(appData)) { return; }
+        }
+        else if (!options.Background && !options.ToastActivated) { window.Activate(); }
+        // Only once this app owns the window: a take-over still waiting must leave .show to the old app, which may yet keep it.
+        showWait = ThreadPool.RegisterWaitForSingleObject(single.Show, (_, _) => queue.TryEnqueueGuarded(() => ShowWindow(null, null)), null, Timeout.Infinite, executeOnlyOnce: false);
+        ListenForTakeOver(appData);
+        // Asked for now, though it runs after the setup: a Stop pressed meanwhile cancels it (StartAsync(stopsSeen)).
+        var stopsSeen = manager.Stops;
+        _ = StartupChores.RunAsync(setUp, options.Demo ? null : () => StartHostAsync(stopsSeen), AppLog.Write);
 
         // How a sign-in ended, in the journal a feedback report carries (#7608); not the demo's pretend host.
         if (!options.Demo && options.SelfTest is null)
@@ -397,8 +436,22 @@ public partial class App : Application
             };
             _ = autoUpdater.WatchHostAsync();
             // The banner's Restart to update, and Settings' (#516): the updater's changes come on
-            // whichever thread made them.
-            var appUpdate = AppUpdateViewModel.For(autoUpdater);
+            // whichever thread made them. #7990: an installation running from a slot whose startup files predate the
+            // updater is looked at once in the background, and again after the person's Update startup files.
+            SlotMigration? startup = null;
+            string? slotRoot = null;
+            try { if (SlotInstall.RunsFromSlot(Environment.ProcessPath) && SlotEntry.RootForPayload(AppContext.BaseDirectory) is { } r) { slotRoot = r; startup = new(r, CoordinatorHandoff.RuntimeTarget); } }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { AppLog.Write($"startup files not looked at: {e.Message}"); }
+            var installedHostw = Path.Combine(AppContext.BaseDirectory, "agent-bridge-hostw.exe");
+            var olderBootstrap = false;
+            var appUpdate = AppUpdateViewModel.For(autoUpdater, () => olderBootstrap, startup is null ? null : async () =>
+            {
+                var why = await Task.Run(() => startup.Rebootstrap(() => PackageProcesses.StateHolder(slotRoot!)));
+                olderBootstrap = await Task.Run(() => startup.Older(installedHostw));
+                AppLog.Write(why is null ? "startup files updated from the active slot" : $"startup files not updated: {why}");
+                return why;
+            });
+            if (startup is not null) { _ = Task.Run(() => { olderBootstrap = startup.Older(installedHostw); ui.Post(appUpdate.Changed); }); }
             autoUpdater.StateChanged += () => ui.Post(appUpdate.Changed);
             updater.Changed += () => ui.Post(settings.UpdatesChanged);
             main.AppUpdate = appUpdate;
@@ -414,9 +467,7 @@ public partial class App : Application
             // When an update is ready, changed in Settings, is acted on and said to the devices at once.
             var updates = autoUpdater;
             settings.PreferencesChanged += () => _ = updates.TickAsync();
-            updateTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
-            updateTimer.Tick += UiCallbacks.TimerTicks((_, _) => _ = autoUpdater.TickAsync());
-            updateTimer.Start();
+            autoUpdater.StartClock();
             _ = autoUpdater.TickAsync();
         }
         // What this machine's updater is doing, for the account's other devices to see, and their
@@ -436,10 +487,10 @@ public partial class App : Application
     // The app starts the host when it is not running: at first run, after an update, or after
     // someone stopped it and opened the app again. Also while agent-ha-bridge runs: the host
     // then only watches, and says why.
-    async Task StartHostAsync()
+    async Task StartHostAsync(int stopsSeen)
     {
         if (manager is null || !manager.HostInstalled) { return; }
-        try { await manager.StartAsync(); }
+        try { await manager.StartAsync(stopsSeen); }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             AppLog.Write($"the host did not start: {e.Message}");
@@ -464,17 +515,18 @@ public partial class App : Application
 
     // The installed app's first run: start at sign-in, both the host and the app, which is what
     // makes it a background service at all. Once; turning either off afterwards sticks.
-    void FirstRun(Func<AppPreferences> prefs, Action<AppPreferences> save, IAppAtSignIn atSignIn)
+    // Off the UI thread: saved is posted back to it.
+    void FirstRun(bool setUp, IAppAtSignIn atSignIn, Action saved)
     {
-        if (prefs().SetUp) { return; }
+        if (setUp) { return; }
         try
         {
             if (manager!.HostInstalled && !manager.StartsAtSignIn) { manager.SetStartAtSignIn(true); }
             atSignIn.Set(true);
-            save(prefs() with { SetUp = true });
+            saved();
         }
-        // Any failure: COM maps HRESULTs onto many exception types, and this runs during launch,
-        // where an escape ends the app before its window opens.
+        // Any failure: COM maps HRESULTs onto many exception types, and an escape would skip the
+        // stable-entry routes after it.
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             AppLog.Write($"first run: start at sign-in not set up: {e.Message}");
@@ -599,15 +651,61 @@ public partial class App : Application
         if (why is null) { Program.EndingForUpdate(); Quit(); }
     }
 
+    // #8404: started to replace this profile's window, this one loads hidden beside it and shows once it lets go,
+    // as it left it (placement, shown or in the tray). Any other outcome leaves the old window up and this app quits.
+    bool TakeOver(string appData)
+    {
+        using var signals = new NamedHandoverSignals(single.Name, single.Main);
+        var outcome = WindowHandover.TakeOver(signals, () => window is not null, () =>
+        {
+            window!.Place();
+            if (WindowView.Take(ViewFile(appData))?.Shown != false) { window.Activate(); }
+        }, AppLog.Write);
+        if (outcome == HandoverOutcome.Shown) { return true; }
+        tookOver = false;
+        Quit();
+        return false;
+    }
+
+    // The old window's side: once a take-over says it is ready, the window keeps its place and lets go, then quits.
+    // Heard each time until this window quits; it acts only on an offer it accepts, so a take-over that gave up
+    // meanwhile leaves this window as it is, and one that accepted cannot give up.
+    void ListenForTakeOver(string appData)
+    {
+        takeOverReady = new EventWaitHandle(false, EventResetMode.AutoReset, NamedHandoverSignals.ReadyName(single.Name));
+        var queue = window!.DispatcherQueue;
+        // Unguarded on purpose, as the update quit: a hand-over that fails midway must end this process, never strand two.
+        takeOverWait = ThreadPool.RegisterWaitForSingleObject(takeOverReady,
+            (_, _) => queue.TryEnqueue(() => AnswerTakeOver(appData)), null, Timeout.Infinite, executeOnlyOnce: false);
+    }
+
+    void AnswerTakeOver(string appData)
+    {
+        if (quitting || !NamedHandoverSignals.Accept(single.Name)) { return; }
+        AppLog.Write("window hand-over: a take-over is ready; letting go");
+        WindowHandover.HandOver(() =>
+        {
+            window?.SavePlacement();
+            new WindowView(window?.IsShown == true).Save(ViewFile(appData));
+        }, single.ReleaseMain, Quit, AppLog.Write);
+    }
+
+    string ViewFile(string appData)
+    {
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        return WindowView.PathFor(appData, options.Profile, self.SessionId);
+    }
+
     void Quit()
     {
         if (quitting) { return; }
         quitting = true;
         timer?.Stop();
-        updateTimer?.Stop();
+        autoUpdater?.StopClock();
         // What was seen since the last tick's flush (SessionOrder.MarkSeen).
         main?.Order.Flush();
-        window?.SavePlacement();
+        // A take-over that never showed keeps the old window's place, not its own hidden one's.
+        if (tookOver) { window?.SavePlacement(); }
         // Quit while an update stops the host, or before it is applied: the host comes back now, not
         // at the next sign-in, and no update stops it from here on. (Killed instead, the app's next
         // start does it.)
@@ -615,6 +713,8 @@ public partial class App : Application
         showWait?.Unregister(null);
         updateQuitWait?.Unregister(null);
         updateQuit?.Dispose();
+        takeOverWait?.Unregister(null);
+        takeOverReady?.Dispose();
         tray?.Dispose();
         tray = null;
         var c = connection;
