@@ -148,11 +148,13 @@ public static class KeeperServe
                     "fault:prompt-failed" => "acp-prompt-failed: prompts keep failing",
                     "fault:prompt-stalled" => "acp-prompt-stalled: a prompt has shown no progress",
                     "recovered" => "acp-recovered",
+                    "fault:turn-silent" => "acp-turn-silent: the turn has shown no runtime activity",
+                    "turn-heard" => "acp-turn-heard: the turn shows runtime activity again",
                     _ => null,
                 };
                 if (code is null) { continue; }
                 log($"keeper: {code} ({e.TurnId ?? "-"})");
-                if (e.Kind == "recovered" || trace is null) { continue; }
+                if (e.Kind is "recovered" or "turn-heard" || trace is null) { continue; }
                 foreach (var (seq, line) in trace(dumped)) { log($"keeper: acp-trace: {line}"); dumped = seq; }
             }
         }
@@ -161,15 +163,27 @@ public static class KeeperServe
     }
 
     // keeper.attention (#7646 PR 2): the adapter's fault raised to the host as the session's Error attention (acp-prompt-failed or
-    // acp-prompt-stalled), and cleared (null) once it recovers.
+    // acp-prompt-stalled), and cleared (null) once it recovers. #8493: a silent turn (TurnSettle) is raised as acp-turn-silent, below a prompt
+    // fault in the one slot, and cleared by the turn's next activity or its end; it is sent only when what the slot shows changes.
     public static async Task RaiseFaultsAsync(IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> events, Func<string?, CancellationToken, Task> raise, CancellationToken ct)
     {
+        string? prompt = null, sent = null;
+        var silent = false;
+        string? Shown() => prompt ?? (silent ? "acp-turn-silent" : null);
         try
         {
             await foreach (var e in events.WithCancellation(ct))
             {
-                if (e.Kind is "fault:prompt-failed" or "fault:prompt-stalled") { await raise("acp-" + e.Kind["fault:".Length..], ct); }
-                else if (e.Kind == "recovered") { await raise(null, ct); }
+                bool always;
+                if (e.Kind is "fault:prompt-failed" or "fault:prompt-stalled") { prompt = "acp-" + e.Kind["fault:".Length..]; always = true; }
+                else if (e.Kind == "recovered") { prompt = null; always = true; }
+                else if (e.Kind == "fault:turn-silent") { silent = true; always = false; }
+                else if (e.Kind is "turn-heard" or "prompt-error" || e.Kind.StartsWith("turn-end:", StringComparison.Ordinal)) { silent = false; always = false; }
+                else { continue; }
+                var shown = Shown();
+                if (!always && shown == sent) { continue; }
+                sent = shown;
+                await raise(shown, ct);
             }
         }
         catch (Exception) when (!ct.IsCancellationRequested) { }

@@ -952,7 +952,8 @@ completes again:
 { "id": 4, "op": "keeper.attention", "data": { "request": "<launch request id>", "code": "acp-prompt-failed" } }
 ```
 
-`code` is `acp-prompt-failed` or `acp-prompt-stalled`; leaving it out clears the attention. The host takes it only from the keeper that named
+`code` is `acp-prompt-failed`, `acp-prompt-stalled` or `acp-turn-silent` (#8493: a turn whose runtime has shown no activity for a while,
+cleared by its next activity or its end; a prompt fault outranks it); leaving it out clears the attention. The host takes it only from the keeper that named
 the launch's session (identified by the pipe as for `keeper.register`). It shows the session with an Error attention, code `keeper:<code>`,
 in fixed host-written text (never the agent's), so the session reads as needing you. Attention the transcript itself names wins. The reply is
 `{ "result": "recorded" }` or `{ "result": "refused", "reason", "message" }`. Reasons: `unavailable`, `bad-argument`, `keeper-not-spawned`,
