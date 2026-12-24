@@ -46,6 +46,10 @@ public sealed class SessionReaperService : IAsyncDisposable
     internal Func<IReadOnlyList<string>?>? ReadStopIntents { get; set; }
     internal IDisposable? Subscription { get; set; }
     internal SessionEvidenceSnapshot HealthSnapshot => health.Current;
+    internal SupervisorActionAdapter? Actions { get; set; }
+    // Episodes already told this host run; the notice journal keeps the same answer across restarts.
+    readonly HashSet<Guid> noticed = [];
+    int filed;
 
     // A session changed: the next pass runs at the floor rather than waiting for a deadline.
     public void Nudge() => Volatile.Read(ref changed).TrySetResult();
@@ -122,7 +126,7 @@ public sealed class SessionReaperService : IAsyncDisposable
                         .Select(row => row.Eligible ? row with { Eligible = false, Reason = "dry-run: eligible" } : row).ToArray(),
                 };
                 due = SessionReaperPolicy.NextDue(snapshot, clock.GetUtcNow());
-                if (config.StalePolicy) { receipt = await PlanStaleAsync(receipt, evidence.Health, token); }
+                if (config.StalePolicy) { receipt = await PlanStaleAsync(receipt, evidence.Health, config.SupervisorActions, token); }
                 else { health.Invalidate(); }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested || stop.IsCancellationRequested) { throw; }
@@ -145,7 +149,8 @@ public sealed class SessionReaperService : IAsyncDisposable
                 or NotSupportedException or System.Security.SecurityException)
             { log($"session reaper receipt unavailable ({e.GetType().Name}); no ending permitted"); throw; }
             log($"session reaper dry-run: ended=0 kept={receipt.Kept.Count}; receipt={receipt.Id}.json");
-            if (receipt.Stale is { } stale) { log($"session reaper stale dry-run: intents={stale.Count}; no effects"); }
+            if (receipt.Stale is { } stale)
+                log(filed > 0 ? $"session reaper stale: intents={stale.Count}; notices filed={filed}" : $"session reaper stale dry-run: intents={stale.Count}; no effects");
             foreach (Action<SessionReaperReceipt> subscriber in Completed?.GetInvocationList() ?? [])
             {
                 try { subscriber(receipt); }
@@ -159,10 +164,12 @@ public sealed class SessionReaperService : IAsyncDisposable
         finally { gate.Release(); }
     }
 
-    // Proposals only: the shared planner's intents are recorded, never probed, marked, sent or ended.
+    // Proposals only, except that with supervisor actions on a notify-session intent files one system notice per episode.
+    // Nothing is probed, marked or ended.
     async Task<SessionReaperReceipt> PlanStaleAsync(SessionReaperReceipt receipt,
-        IReadOnlyList<SessionReaperHealthFact>? evidence, CancellationToken token)
+        IReadOnlyList<SessionReaperHealthFact>? evidence, bool act, CancellationToken token)
     {
+        filed = 0;
         if (evidence is null || evidence.Select(fact =>
                 Guid.TryParseExact(fact.Identity.Session, "D", out var id) || Guid.TryParseExact(fact.Identity.Session, "N", out id)
                     ? id.ToString("N") : fact.Identity.Session).Distinct(StringComparer.OrdinalIgnoreCase).Count() != evidence.Count)
@@ -180,17 +187,44 @@ public sealed class SessionReaperService : IAsyncDisposable
         string? problem = null;
         foreach (var fact in evidence)
         {
-            var plan = stalePlanner.Plan(snapshot.Sessions[fact.Identity]);
+            var state = snapshot.Sessions[fact.Identity];
+            var plan = stalePlanner.Plan(state);
             if (plan.Decision is { } projection)
                 rows.Add(new(fact.Identity.Session, projection.Health.Kind?.ToString(), projection.Health.Evidence.ToString(),
                     projection.Health.Age is null ? null : projection.Health.EnteredAt,
                     projection.Health.Age?.TotalSeconds, projection.NextAction));
             if (plan.Decision?.BlockedReason is not null)
                 problem = "health evidence unavailable for some sessions; their stale intents omitted";
-            intents.AddRange(plan.Intents.Select(intent => new SessionReaperStaleIntent(fact.Identity.Session,
-                intent.State.ToString(), intent.Revision, intent.EnteredAt, intent.Operation, intent.Reason)));
+            foreach (var intent in plan.Intents)
+            {
+                var reason = intent.Reason;
+                if (intent.Operation == "notify-session" && act && Actions is { } actions && Episode(state) is { } episode)
+                {
+                    if (noticed.Contains(episode)) { reason = "notice already filed"; }
+                    else
+                    {
+                        var result = await actions.ExecuteAsync(new(episode, fact.Identity, SupervisorActionKind.NotifySession), token);
+                        if (result is { Outcome: SupervisorActionOutcome.Requested, ReceiptWritten: true })
+                        { noticed.Add(episode); filed++; reason = "notice filed"; }
+                        else { reason = $"notice {result.Outcome.ToString().ToLowerInvariant()} ({result.Reason})"; }
+                    }
+                }
+                intents.Add(new(fact.Identity.Session, intent.State.ToString(), intent.Revision, intent.EnteredAt, intent.Operation, reason));
+            }
         }
         return receipt with { Stale = intents, Health = rows, StaleProblem = problem };
+    }
+
+    // An episode is named by what outlives a host restart: the session's own state start and its exact process.
+    // The host run and the host-computed entry time are excluded, since both are new after a restart.
+    // Without a native start there is no stable name, so nothing is sent.
+    static Guid? Episode(SessionHealthState state)
+    {
+        if (state is not { Kind: { } kind, NativeSince: { } since, Identity: { Process.StartedAt: { } started } id }
+            || !Guid.TryParse(id.Session, out var session)) return null;
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(string.Join('|', id.Profile,
+            session.ToString("N"), id.Launch.ToString("N"), id.Process.Id, started.UtcTicks, kind, since.UtcTicks)));
+        return new Guid(hash.AsSpan(0, 16));
     }
 
     async Task LoopAsync()

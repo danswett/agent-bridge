@@ -2356,7 +2356,10 @@ tested and it knows the tree main must have after each merge), requires `landing
 member as the merge step judges its one merge (arm-check's yes at that head, not armed, `CLEAN` or `UNSTABLE`, all on the
 candidate's main and one generation), and runs the merge step's own last check of main (`MergeStepCommand.MainStill`: the
 commit, the checkpoint and its poster, the recomputed generation). So a batch lands only where the merge step would have
-merged its first member. After each merge main must be exactly the commit that merge made, with the candidate's tree at
+merged its first member. A member after the first is judged again just before its own merge, on its unchanged head: by then main has moved inside the batch
+and the commit a squash made has no checkpoint yet, so arm-check's two objections that say only that are passed, and so is
+`UNKNOWN` (GitHub still computing); any other objection, a moved head, an armed pull request or another merge state stops
+the landing there (#9748). After each merge main must be exactly the commit that merge made, with the candidate's tree at
 that step; at the first miss, or a refused merge, it stops and merges nothing more, and says how many landed. The merge
 commit itself is judged first, whatever main is now, and three misses are said apart: made on another parent with another
 tree is the race O6 counts (`raced:`); another tree on the expected parent is GitHub's squash differing from the candidate's;
