@@ -1033,7 +1033,7 @@ async Task<int> ServeAsync(HostHandover handover)
         return new(band, state, state == "unavailable" ? null : record.SampledAt, now);
     }
     var fleetPublication = new AgentBridge.Host.Fleet.FleetPublication(source, machine.Id, share: settings.FleetShare,
-        name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf, replaces: launcher.ReplacesOf, doorbell: (id, _) => { try { return laneComposition?.DoorbellOff(id); } catch (Exception) { return null; } },
+        name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf, replaces: launcher.ReplacesOf, replacesChain: launcher.ReplacesChainOf, doorbell: (id, _) => { try { return laneComposition?.DoorbellOff(id); } catch (Exception) { return null; } },
         // Audit item 5: a lane that stopped delivering rides the signed health until it resumes (published at the next 20 s heartbeat).
         health: now => updates.RosterHealth(now) with
         {
@@ -1490,6 +1490,8 @@ async Task<int> ServeAsync(HostHandover handover)
         Peers = new AgentBridge.Host.Lite.OwnLitePeers(new OwnPeers(identity.Folder, () => liteMode.On, () => identity.Account?.AccountId)) });
     var liteSender = AgentBridge.Host.Lite.RelayMessageComposition.LiteSender(relayMessages, identity.Folder, liteMode, liteLink, agentCredentials, identity.Key.Public, senderOutbox,
         files: () => attachments, blobs: relayBlobs);
+    // Slice D: a launch replacing a session records that session's own trusted chain, read the way fleet.find reads.
+    launcher.ReplacesLineage = new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster).LineageAsync;
     // #6952: held cross-machine sends proven never to have left go again, same request id, once their host is back.
     if (senderOutbox is not null) { _ = new AgentBridge.Host.Lite.LiteSenderResend(liteSender, senderOutbox.Resendable, Log).RunAsync(TimeSpan.FromSeconds(5), hostMeter.Time.For("LiteSenderResend"), stop.Token); }
     try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), hostMeter.Counted(LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, liteSender, new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster) { Stats = rosterStats, LaunchReadReady = target => target != machine.Id || launcher.RegistryLaunchReady, LookupChanged = () => liteRegistry.Changed, Seats = roleSeats,
@@ -1707,6 +1709,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsTurn: relay.Capabilities.Contains(RosterTurn.RelayCapability),
                 relaySupportsTurnHold: relay.Capabilities.Contains(RosterTurnHold.RelayCapability),
                 relaySupportsReplaces: relay.Capabilities.Contains(RosterReplaces.RelayCapability),
+                relaySupportsReplacesChain: relay.Capabilities.Contains(RosterReplaces.ChainCapability),
                 // Dark (roster cut 16a, #5743): the same reader floor as cut 7 (shard rows are checked against the catalog), then
                 // relay.Capabilities.Contains(RosterStopIntent.RelayCapability).
                 relaySupportsStopIntent: false,

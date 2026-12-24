@@ -39,6 +39,7 @@ public static class RosterFieldCatalog
     public static readonly RosterFieldGroup Turn = new("turn", RosterTurn.RelayCapability);
     public static readonly RosterFieldGroup TurnHold = new("turnHold", RosterTurnHold.RelayCapability);
     public static readonly RosterFieldGroup Replaces = new("replaces", RosterReplaces.RelayCapability);
+    public static readonly RosterFieldGroup ReplacesChain = new("replacesChain", RosterReplaces.ChainCapability);
     public static readonly RosterFieldGroup StopIntent = new("stopIntent", RosterStopIntent.RelayCapability);
     public static readonly RosterFieldGroup ActivityTimes = new("activityTimes", RosterActivityTimes.RelayCapability);
     public static readonly RosterFieldGroup Doorbell = new("doorbell", RosterDoorbell.RelayCapability);
@@ -71,6 +72,7 @@ public static class RosterFieldCatalog
         new(RosterTurn.Member, Turn, 'S', Host, Guard(RosterTurn.ValidRow)),
         new(RosterTurnHold.Member, TurnHold, 'S', Host, Guard(RosterTurnHold.ValidRow)),
         new(RosterReplaces.Member, Replaces, 'V', Host, Guard(RosterReplaces.ValidRow)),
+        new(RosterReplaces.ChainMember, ReplacesChain, 'V', Host, Guard(RosterReplaces.ValidChainRow)),
         .. RosterActivityTimes.Members.Select(m => new RosterField(m, ActivityTimes, 'E', Host, ActivityTimesValid)),
         new(RosterDoorbell.Member, Doorbell, 'S', Host, Guard(RosterDoorbell.ValidRow)),
         new("model", ModelContext, 'E', Host, ModelContextValid),

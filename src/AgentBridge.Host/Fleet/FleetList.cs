@@ -65,6 +65,9 @@ public sealed record FleetSession(string Node, string? Name, string State, DateT
     [JsonIgnore] public FleetTurnHold? TurnHold { get; init; }
     // The exact session its launch replaced (rosterReplacesV1).
     [JsonIgnore] public string? Replaces { get; init; }
+    // That id, then every older one its launch knew of (rosterReplacesChainV1, slice D).
+    [JsonIgnore] public IReadOnlyList<string>? ReplacesChain { get; init; }
+    internal IReadOnlyList<string> Lineage => ReplacesChain ?? (Replaces is { } id ? [id] : []);
     // When it last did its own work, and its agent last made progress (rosterActivityTimesV1, roster cut 14).
     [JsonIgnore] public DateTimeOffset? LastActivityAt { get; init; }
     [JsonIgnore] public DateTimeOffset? LastProgressAt { get; init; }
@@ -343,7 +346,9 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             LastTool = RosterLastTool.Read(s) is { } tool ? new FleetLastTool(tool.Kind, tool.State, tool.StartedAt, tool.EndedAt) : null,
             Turn = RosterTurn.Read(s) is { } turn ? new FleetTurn(turn.Id, turn.StartedAt, turn.Running) : null,
             TurnHold = RosterTurnHold.Read(s) is { } turnHold ? new FleetTurnHold(turnHold.Since, turnHold.Held, turnHold.Urgent) : null,
-            Replaces = RosterReplaces.Read(s), AgentKind = RosterExecutionIdentity.ReadKind(s), Doorbell = RosterDoorbell.Read(s),
+            // An invalid chain voids the row's whole lineage, as the relay's catalog refuses the row, so replaces alone never stands in.
+            Replaces = RosterReplaces.ValidChainRow(s) ? RosterReplaces.Read(s) : null, ReplacesChain = RosterReplaces.ReadChain(s),
+            AgentKind = RosterExecutionIdentity.ReadKind(s), Doorbell = RosterDoorbell.Read(s),
             LastActivityAt = RosterActivityTimes.Read(s)?.Activity, LastProgressAt = RosterActivityTimes.Read(s)?.Progress };
     }
 
@@ -436,6 +441,7 @@ public sealed record FleetListSession(string Machine, string Node, string State,
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public FleetTurn? Turn { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public FleetTurnHold? TurnHold { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Replaces { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public IReadOnlyList<string>? ReplacesChain { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public DateTimeOffset? LastActivityAt { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public DateTimeOffset? LastProgressAt { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? AgentKind { get; init; }
@@ -978,7 +984,9 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
 
     // followSuccessor (owner S54): an exact full id proven ended or absent is answered by the one session that declares it replaced
     // it (roster replaces), hop by hop through ended successors. Only rows from covering machines count, never a name or short id;
-    // two successors of one id are ambiguous, and a cycle or a chain past the hop cap keeps the original notFound.
+    // two successors of one id are ambiguous, and a cycle (through any live row a candidate's lineage names) or a chain past the
+    // hop cap keeps the original notFound. Slice D: a row succeeds every id in its replacesChain, and only the nearest count, so a
+    // live Y still answers before the Z that replaced it.
     static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine, DateTimeOffset now, out string outcome, out FindSession? row, bool followSuccessor)
     {
         var answer = FindExact(snapshot, sessionId, machine, now, out outcome, out row);
@@ -986,10 +994,14 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         var covering = snapshot.Machines.Where(x => (machine is null || x.Id == machine) && FleetLookupOutcome.Covers(x)).ToList();
         var visited = new HashSet<string>(StringComparer.Ordinal) { sessionId };
         var from = sessionId;
-        for (var hop = 0; hop < MaxSuccessorHops; hop++)
+        // A compressed chain is charged the distance it represents, so the cap counts replacements, not lookups.
+        for (var hops = 0; hops < MaxSuccessorHops;)
         {
-            var next = covering.SelectMany(x => x.Sessions.Where(s => s.Replaces == from && !FleetSessionMatch.IsStale(s))
+            var all = covering.SelectMany(x => x.Sessions.Where(s => s.Lineage.Contains(from) && !FleetSessionMatch.IsStale(s))
                 .Select(s => (Machine: x, Session: s, Id: FleetSessionId.ForNode(s.SessionId, s.Node)))).Where(r => r.Id is not null).ToList();
+            var ids = all.Select(r => r.Id!).ToHashSet(StringComparer.Ordinal);
+            if (LineagesCycle(LineageClosure(covering, all.Select(r => (r.Id!, r.Session.Lineage))), null)) { return answer; }
+            var next = all.Where(r => !r.Session.Lineage.Any(o => o != r.Id && ids.Contains(o))).ToList();
             if (next.Count == 0) { return answer; }
             if (next.Select(r => r.Id).Distinct(StringComparer.Ordinal).Count() >= 2)
             {
@@ -997,7 +1009,26 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 return new { result = "ambiguous", fleetScope = snapshot.FleetScope, candidates = next.Select(r => Candidate(r.Machine, r.Session)).ToList() };
             }
             var id = next[0].Id!;
-            if (!visited.Add(id)) { return answer; }
+            var lineage = next[0].Session.Lineage;
+            var distance = lineage.ToList().IndexOf(from);
+            var skipped = lineage.Take(distance).ToHashSet(StringComparer.Ordinal);
+            // A compressed chain must not hide a fork at an id it skips: a row on another line that succeeds one of them
+            // (an older host's single replaces, or a failed lineage read) competes with this row, as it would hop by hop.
+            var rivals = covering.SelectMany(x => x.Sessions.Where(s => !FleetSessionMatch.IsStale(s) && s.Lineage.Any(skipped.Contains))
+                .Select(s => (Machine: x, Session: s, Id: FleetSessionId.ForNode(s.SessionId, s.Node))))
+                .Where(r => r.Id is not null && r.Id != id && !lineage.Contains(r.Id) && !r.Session.Lineage.Contains(id)).ToList();
+            if (rivals.Count > 0)
+            {
+                outcome = "ambiguous";
+                return new { result = "ambiguous", fleetScope = snapshot.FleetScope, candidates = next.Concat(rivals).Select(r => Candidate(r.Machine, r.Session)).ToList() };
+            }
+            // An id the chain skips that still has a covering row (an older host published it with replaces only) is the nearer
+            // session, as it would be hop by hop: stop there, charged only the hops to it.
+            var nearer = Enumerable.Range(0, distance).Reverse().FirstOrDefault(k => covering.Any(x => x.Sessions.Any(s =>
+                !FleetSessionMatch.IsStale(s) && FleetSessionId.ForNode(s.SessionId, s.Node) == lineage[k])), -1);
+            if (nearer >= 0) { id = lineage[nearer]; hops += distance - nearer; }
+            else { hops += distance + 1; }
+            if (hops > MaxSuccessorHops || !visited.Add(id)) { return answer; }
             // A redirect answers with the successor's row, never this id's: row stays null, so the history for this id is untouched.
             var hit = FindExact(snapshot, id, machine, now, out var reached, out _);
             if (reached == "notFound") { from = id; continue; }
@@ -1008,6 +1039,95 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         }
         outcome = "notFound";
         return answer;
+    }
+
+    // The candidates plus every live covering row their lineages name, transitively: a cycle through a row that does not itself
+    // name `from` (Z replaces Y and X, Y replaces Z) is still a cycle. Each row is added once.
+    static List<(string Id, IReadOnlyList<string> Lineage)> LineageClosure(List<FleetMachine> covering, IEnumerable<(string Id, IReadOnlyList<string> Lineage)> start)
+    {
+        var byId = covering.SelectMany(x => x.Sessions).Where(s => !FleetSessionMatch.IsStale(s))
+            .Select(s => (Id: FleetSessionId.ForNode(s.SessionId, s.Node), s.Lineage)).Where(r => r.Id is not null)
+            .ToLookup(r => r.Id!, r => r.Lineage, StringComparer.Ordinal);
+        var rows = start.ToList();
+        var seen = rows.Select(r => r.Id).ToHashSet(StringComparer.Ordinal);
+        for (var i = 0; i < rows.Count; i++)
+        {
+            foreach (var named in rows[i].Lineage)
+            {
+                if (!seen.Add(named)) { continue; }
+                foreach (var lineage in byId[named]) { rows.Add((named, lineage)); }
+            }
+        }
+        // A chain's order is a link too, even for an id with no row: [Z, Y, X] says Z replaced Y and X, and Y replaced X.
+        var count = rows.Count;
+        for (var i = 0; i < count; i++)
+        {
+            var lineage = rows[i].Lineage;
+            for (var k = 0; k < lineage.Count - 1; k++) { rows.Add((lineage[k], lineage.Skip(k + 1).ToList())); }
+        }
+        return rows;
+    }
+
+    // True when the rows' lineages, restricted to `ids` (default: the rows themselves), contain a cycle (including a row naming itself).
+    // Kahn's traversal from the queue of rows naming no other row: each row and lineage edge is visited once.
+    internal static bool LineagesCycle(IEnumerable<(string Id, IReadOnlyList<string> Lineage)> rows, HashSet<string>? ids)
+    {
+        var list = rows as IReadOnlyCollection<(string Id, IReadOnlyList<string> Lineage)> ?? rows.ToList();
+        ids ??= list.Select(r => r.Id).ToHashSet(StringComparer.Ordinal);
+        var edges = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var (id, lineage) in list)
+        {
+            if (!edges.TryGetValue(id, out var set)) { edges[id] = set = new(StringComparer.Ordinal); }
+            set.UnionWith(lineage.Where(ids.Contains));
+        }
+        var waiting = new Dictionary<string, int>(StringComparer.Ordinal);
+        var named = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        foreach (var (id, older) in edges)
+        {
+            var count = 0;
+            foreach (var o in older.Where(edges.ContainsKey))
+            {
+                count++;
+                if (!named.TryGetValue(o, out var by)) { named[o] = by = []; }
+                by.Add(id);
+            }
+            waiting[id] = count;
+        }
+        var ready = new Queue<string>(waiting.Where(w => w.Value == 0).Select(w => w.Key));
+        var done = 0;
+        while (ready.TryDequeue(out var leaf))
+        {
+            done++;
+            if (!named.TryGetValue(leaf, out var by)) { continue; }
+            foreach (var newer in by) { if (--waiting[newer] == 0) { ready.Enqueue(newer); } }
+        }
+        return done < edges.Count;
+    }
+
+    // Slice D: the lineage one trusted live row shows for this exact id, which a launch replacing it records after it; empty when unsure.
+    internal static IReadOnlyList<string> LineageOf(FleetRosterSnapshot snapshot, string id)
+    {
+        var rows = snapshot.Machines.Where(FleetLookupOutcome.Covers).SelectMany(x => x.Sessions)
+            .Where(s => !FleetSessionMatch.IsStale(s) && FleetSessionId.ForNode(s.SessionId, s.Node) == id).ToList();
+        return rows is [var row] ? row.Lineage : [];
+    }
+
+    // Fail-open: no account-scoped registry, or any failed read, is no lineage.
+    public async Task<IReadOnlyList<string>> LineageAsync(string id, CancellationToken ct)
+    {
+        if (RoutingRoster is not IScopedFleetRoster scoped || !FleetSessionId.IsCanonical(id)) { return []; }
+        try
+        {
+            using var pin = RegistryReads.PinAccount();
+            using var fresh = RegistryReads.Scope(true);
+            var snapshot = await scoped.ReadForIdAsync(id, null, ct);
+            return (IReadOnlyList<string>)snapshot.CompleteRead(() => LineageOf(snapshot, id));
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            LogLookup("fleet.lineage outcome=failed:" + e.GetType().Name);
+            return [];
+        }
     }
 
     static FindSession Candidate(FleetMachine m, FleetSession s) => new(s.Id ?? s.Node, s.Node, m.Id, s.State, s.Since, m.Online, m.Name, s.Model,
@@ -1139,7 +1259,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             Model = RosterModelContext.ValidModel(s.Model) ? s.Model : null, Compactions = s.HealthData?.Compactions,
             TranscriptBytes = s.HealthData?.TranscriptBytes, TranscriptBytesUnavailable = s.HealthData?.TranscriptBytesUnavailable,
             Effort = s.HealthData?.Effort, ContextTier = s.HealthData?.ContextTier,
-            SessionId = FleetSessionId.ForNode(s.SessionId, s.Node), ContextUse = s.ContextUse is { Valid: true } use ? use : null, Wait = s.Wait, LaneHold = s.LaneHold, LastTool = s.LastTool, Turn = s.Turn, Replaces = s.Replaces,
+            SessionId = FleetSessionId.ForNode(s.SessionId, s.Node), ContextUse = s.ContextUse is { Valid: true } use ? use : null, Wait = s.Wait, LaneHold = s.LaneHold, LastTool = s.LastTool, Turn = s.Turn, Replaces = s.Replaces, ReplacesChain = s.ReplacesChain,
             // Mail held now: a cached count from a machine that stopped reporting says nothing about now.
             TurnHold = m.Online ? s.TurnHold : null,
             LastActivityAt = s.LastActivityAt, LastProgressAt = s.LastProgressAt,
