@@ -24,6 +24,14 @@ person-launched lead session on its own live credential. A session cannot cancel
 turn this way, and workers, scripts and the command line are refused. Built in #8108; the
 contract is [inbox-contract.md](protocol/inbox-contract.md) (`turn.cancel`).
 
+## Dec 19, 2026
+
+**15:58 PT (relayed by Chief S55): CPU and Memory bars return to the PWA Fleet cards.**
+The PWA card again draws CPU and Memory bars from each online host's own live load
+feed (`load.get` and `load.subscribe`), beside the roster Health word. This overrides
+the Dec 15 roster-only rule (#7658) for those figures only; they never come from the
+roster or from Home Assistant. Applied in #8903.
+
 ## Dec 18, 2026
 
 **D1 on [#8397](https://github.com/danswett/agent-bridge/issues/8397): "Yes, one layout".**
