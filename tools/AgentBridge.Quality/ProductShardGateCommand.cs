@@ -40,6 +40,13 @@ internal static class ProductShardGateCommand
                 output.WriteLine("No product work was selected.");
                 return 0;
             }
+            // A release whose plan left every x64 shard to R0's evidence (release-evidence, design 3.10 E2) and planned no leg at all.
+            if (env("PRODUCT_EVIDENCED") == "true" && env("PRODUCT_OS") == "[]")
+            {
+                Require(files.Length == 0 && env("PRODUCT_RESULT") == "skipped", "Product work ran that the plan left to R0's evidence.");
+                output.WriteLine("No product leg was planned: R0 ran every x64 shard green at this commit.");
+                return 0;
+            }
             using var plan = JsonDocument.Parse(env("PRODUCT_OS") ?? "null");
             var oses = plan.RootElement.ValueKind == JsonValueKind.Array ? plan.RootElement.EnumerateArray().ToArray() :
                 plan.RootElement.ValueKind == JsonValueKind.Null ? [] : new[] { plan.RootElement };

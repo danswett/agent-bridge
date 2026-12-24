@@ -143,9 +143,13 @@ jobs:
       light-pwa: ${{ steps.select.outputs.light-pwa }}
       suites: ${{ steps.select.outputs.suites }}
       test-projects: ${{ steps.select.outputs.test-projects }}
-      # The whole ring is the whole solution, without asking the selector; only the schedule and a run by hand add windows-11-arm (#6331 R2).
+      # The whole ring is the whole solution, without asking the selector; only the schedule and a run by hand add windows-11-arm (#6331 R2), and not the release train: the leg is waived, and a train waited on it (Dec 23).
       whole-solution: ${{ steps.whole-ring.outputs.whole-ring == 'true' && 'true' || steps.select.outputs.whole-solution }}
-      product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
+      # On a release dispatch with AB_CI_RELEASE_SKIP true, the x64 shards R0 ran whole and green at this commit (release-skip's product-x64,
+      # design 3.10 E2) are left to that run: a train then runs no product leg ('[]', and product is skipped), a dev release the Arm64 leg alone.
+      product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && (contains(fromJSON(vars.AB_CI_RELEASE_SKIP == 'true' && steps.release-evidence.outputs.release-skip || '[]'), 'product-x64') && (inputs.release == 'train' && '[]' || '["windows-11-arm"]') || (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.release == 'train') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
+      # The x64 job families a release dispatch leaves to R0's evidence (release-evidence); '[]' unless AB_CI_RELEASE_SKIP is true, and on every other run.
+      release-skip: ${{ vars.AB_CI_RELEASE_SKIP == 'true' && steps.release-evidence.outputs.release-skip || '[]' }}
       test-filter: ${{ steps.select.outputs.test-filter }}
       product-ref: ${{ steps.reuse-head.outputs.ref }}
       # Main's trusted open flaky issues, compacted (KnownFlakes); empty elsewhere or when the read failed.
@@ -685,8 +689,8 @@ jobs:
           timeout 60 git fetch --no-tags --depth=1000 origin "$(git rev-parse HEAD^1)" || echo "::notice title=silent-revert::history fetch skipped: older lines are not checked"
           dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll silent-revert --base HEAD^1 --head HEAD --pr "$PR" --summary "$GITHUB_STEP_SUMMARY" --max-seconds 90 --max-lines 20000
       # The release ring's x64 evidence (validation-rings design §3.10 E, Quality's strict rule): which x64 job families this
-      # commit's R0 ran whole and green. For now the summary only lists them; nothing is skipped until a later slice reads
-      # release-skip. Never for a critical release, which keeps the whole ring. A failure here gives no evidence, never a red plan.
+      # commit's R0 ran whole and green. The summary lists them; with AB_CI_RELEASE_SKIP true the plan's product-os and release-skip
+      # outputs leave product-x64 to it (the other families still run). Never for a critical release, which keeps the whole ring. A failure here gives no evidence, never a red plan.
       - name: Release evidence from R0
         id: release-evidence
         if: github.event_name == 'workflow_dispatch' && !inputs.critical-release && (inputs.release == 'dev' || inputs.release == 'train')
@@ -1009,7 +1013,7 @@ jobs:
     # A main push with static lists also runs after a failed runner-pool (AB_CI_MAIN_BORROW_PR, SRE read of #8456): there it only
     # decides borrowing, so a lost or timed-out hosted job borrows nothing ('[]') and every shard takes its static main runner.
     needs: [plan, runner-pool]
-    if: "!cancelled() && needs.plan.result == 'success' && (needs.runner-pool.result == 'success' || needs.runner-pool.result == 'skipped' || needs.runner-pool.result == 'failure' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '') && (needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.product == 'true')"
+    if: "!cancelled() && needs.plan.result == 'success' && (needs.runner-pool.result == 'success' || needs.runner-pool.result == 'skipped' || needs.runner-pool.result == 'failure' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '') && ((needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.product == 'true') && needs.plan.outputs.product-os != '[]')"
     strategy:
       fail-fast: false
       # Leave hosted capacity for main and app jobs; every selected shard still runs. AB_CI_PR_MAX_PARALLEL (1-13, unset 7)
@@ -1534,6 +1538,8 @@ jobs:
       PRODUCT_SELECTED: ${{ needs.plan.outputs.product }}
       PRODUCT_OS: ${{ needs.plan.outputs.product-os }}
       WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
+      # 'true' when the plan left the x64 shards to R0's evidence: only then may a whole ring have no product leg at all.
+      PRODUCT_EVIDENCED: ${{ contains(fromJSON(needs.plan.outputs.release-skip || '[]'), 'product-x64') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -3177,11 +3183,13 @@ jobs:
           # Each selected job must have succeeded; a skipped one was meant to run and didn't.
           # Except runner-pool: it has no needs, so only its own if skips it (static main-push admission), whole ring or not.
           $all = $plan['whole-ring'] -ceq 'true'
+          # A release whose plan left the x64 shards to R0's evidence (release-skip) and planned no product leg: product is skipped, by plan.
+          $left = @(if ($plan['product-os'] -ceq '[]' -and @($plan['release-skip'] | ConvertFrom-Json) -ccontains 'product-x64') { 'product' })
           $off = @("$env:PR_OFF".Split(' ') | Where-Object { $_ })
           $missing = @($needs.GetEnumerator() | Where-Object {
               ($_.Key -cin 'plan', 'runner-pool', 'product-complete' -or ($all -and $_.Key -cnotin 'app-pack', 'app', 'app-installer') -or $plan[$_.Key] -ceq 'true') -and
                 -not ($_.Key -ceq 'runner-pool' -and $_.Value.result -ceq 'skipped') -and
-                $_.Key -cnotin $off -and $_.Value.result -cne 'success'
+                $_.Key -cnotin $off -and -not ($_.Key -cin $left -and $_.Value.result -ceq 'skipped') -and $_.Value.result -cne 'success'
             } | ForEach-Object { "$($_.Key) ($($_.Value.result ?? 'null'))" }) -join ', '
           if ($missing) {
             "::error title=quality-gate::selected but did not succeed: $missing"

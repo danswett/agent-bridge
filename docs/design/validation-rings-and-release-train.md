@@ -413,12 +413,21 @@ timing for now, not its design. With the variable unset, nothing changes.
   ha-integration) has evidence only when the commit's newest R0 run is green, every job in it is on this commit, its plan
   ran the whole ring, and every job of the family is there once and succeeded; anything else, or a failed read, gives
   none, and the release runs that family. The summary lists each family's verdict with the R0 run. Slice E1 only
-  reports; E2 skips the evidenced families (job conditions, `product-os`, quality-gate and the catalog check).
+  reports. Slice E2 (Dec 23), behind the repository variable `AB_CI_RELEASE_SKIP` (`true`; unset, nothing is left out),
+  leaves the `product-x64` family to that evidence: the plan's `product-os` drops the two x64 systems, so a train runs
+  no product leg (`product` is skipped, `product-complete` accepts no result only when the plan says so, and
+  quality-gate takes that one skip) and a `dev` release runs the Arm64 leg alone. The four other families still run:
+  each takes about four minutes beside the packaging jobs, which take longer, so leaving them out would save no time.
+  Measured Dec 22-23: product shards were the train's longest jobs (median 7.6 minutes, p90 20.9, before queueing), and
+  the one train that failed on tests failed on four Ubuntu shards R0 had passed at that commit.
 - **A waived leg doesn't paint a shipped release red** (Dec 16: the train's run 49833308434 published v0.1.14443 and is
   red on `product (windows-11-arm)` alone). On a dispatch only, that leg is `continue-on-error`: its job stays red and
   writes a `waived leg failed` warning and a summary line, and the run's conclusion follows everything else. The gates
   are unchanged; `product-complete`'s shard gate takes the leg's uploaded result either way GitHub reports the job.
   The daily ring's leg, and `app (win-arm64)` and `app-installer (win-arm64)` everywhere, still fail their run.
+  Since Dec 23 the train (`release=train`) does not run that leg at all: its plan's whole ring is the two x64 systems, as a
+  push's is. Over Dec 22-23 the leg failed its first attempt in 6 of 9 dispatched and daily runs, and one train was still
+  open after 100 minutes with it failed. A `dev` dispatch, a `Ring` run and the daily ring still run it.
 - **Flip order.** The variable stays unset until the release dispatch has shipped and Quality or the Chief has read
   one dispatched release end to end, and until ACP #7218's dev pre-release has shipped through today's per-push path.
 
