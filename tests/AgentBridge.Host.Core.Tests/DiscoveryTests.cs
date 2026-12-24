@@ -131,6 +131,34 @@ public class DiscoveryTests
         Assert.Equal(42120, source.ProcessOf(A)?.Id);
     }
 
+    // #919: a /restart child that once held the wrapper's session (a historical lock there) but now resolves to another (its lock and
+    // newer transcript): the wrapper is not the child's session, so it stays listed (or is held), never dropped unheld.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_restart_child_that_moved_to_another_session_never_hides_the_wrappers(bool wrapperFirst)
+    {
+        using var f = new Fixture();
+        var born = Fixture.T0.AddHours(-2);
+        f.CopilotSession(A, lockPid: 7100, lockWrite: born.AddMinutes(1));
+        var old = Path.Combine(f.CopilotHome, "session-state", A, "inuse.42120.lock");
+        File.WriteAllText(old, "42120");
+        File.SetLastWriteTimeUtc(old, born.AddMinutes(31).UtcDateTime);
+        var b = f.CopilotSession(B, lockPid: 42120, lockWrite: born.AddMinutes(40));
+        Fixture.Append(b, Copilot.User("moved", 1));
+        File.SetLastWriteTimeUtc(b, Fixture.T0.UtcDateTime);
+        void Wrapper() => f.Processes.Run(AgentKind.Copilot, 7100, "copilot --log-dir D", born);
+        void Child() => f.Processes.Run(AgentKind.Copilot, 42120, "copilot --log-dir D --yolo", born.AddMinutes(30));
+        if (wrapperFirst) { Wrapper(); Child(); } else { Child(); Wrapper(); }
+        f.Processes.Restarts[42120] = 7100;
+        await using var source = f.Source();
+
+        await source.RefreshAsync();
+
+        Assert.Equal(42120, source.ProcessOf(B)?.Id);
+        Assert.True(source.ProcessOf(A)?.Id == 7100 || source.Held is not null, "A is absent and unheld");
+    }
+
     [Fact]
     public async Task A_Copilot_named_on_a_command_line_has_no_claimable_startedAt()
     {

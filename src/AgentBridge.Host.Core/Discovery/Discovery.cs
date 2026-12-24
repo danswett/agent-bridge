@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Host.Core.Processes;
@@ -191,6 +191,14 @@ internal static class CopilotDiscovery
         var childOf = (relaunchOf ?? new Dictionary<int, int>()).Where(r => byPid.ContainsKey(r.Key) && byPid.ContainsKey(r.Value))
             .GroupBy(r => r.Value).ToDictionary(g => g.Key, g => g.First().Key);
         var wrappers = childOf.Keys.ToHashSet();
+        var wrapperChild = new Dictionary<int, string?>();
+        string? EffectiveId(int pid)
+        {
+            var named = CommandLine.CopilotSessionId(byPid[pid].CommandLine);
+            if (named is null) { return candidates.Where(c => c.Pid == pid).OrderByDescending(c => c.TranscriptWrite).FirstOrDefault()?.Id; }
+            var own = candidates.FirstOrDefault(c => c.Pid == pid && string.Equals(c.Id, named, StringComparison.OrdinalIgnoreCase));
+            return own is null ? named : ResolveResume(own, candidates, byPid[pid].StartedAt?.UtcDateTime).Id;
+        }
         foreach (var process in processes)
         {
             var named = CommandLine.CopilotSessionId(process.CommandLine)
@@ -199,9 +207,11 @@ internal static class CopilotDiscovery
             // lock in a folder its child neither holds nor names.
             if (named is null && wrappers.Contains(process.Id))
             {
-                var child = childOf[process.Id];
-                var childIds = candidates.Where(c => c.Pid == child).Select(c => c.Id).Append(CommandLine.CopilotSessionId(byPid[child].CommandLine)).OfType<string>().ToList();
-                if (candidates.Where(c => c.Pid == process.Id).All(c => childIds.Contains(c.Id, StringComparer.OrdinalIgnoreCase)))
+                // Only the session the child resolves to counts: a lock the child left behind in a folder it has since moved off is history,
+                // and settling on it hid the wrapper still live in that folder.
+                var childId = EffectiveId(childOf[process.Id]);
+                wrapperChild[process.Id] = childId;
+                if (candidates.Where(c => c.Pid == process.Id).All(c => string.Equals(c.Id, childId, StringComparison.OrdinalIgnoreCase)))
                 {
                     settled.Add(process.Id);
                     partOf?.Add(process.Id);
@@ -235,7 +245,8 @@ internal static class CopilotDiscovery
         // One CLI owns one live session. A process that resumed a different session leaves
         // its old lock behind, so the same pid can hold locks in several folders; showing
         // all of them made phantom sessions. The most recently written transcript wins.
-        foreach (var group in candidates.Where(c => !settled.Contains(c.Pid)).GroupBy(c => c.Pid))
+        foreach (var group in candidates.Where(c => !settled.Contains(c.Pid)
+            && !(wrapperChild.TryGetValue(c.Pid, out var childId) && string.Equals(c.Id, childId, StringComparison.OrdinalIgnoreCase))).GroupBy(c => c.Pid))
         {
             var winner = group.OrderByDescending(c => c.TranscriptWrite).First();
             live.TryAdd(winner.Id, winner.ToSession(byPid[winner.Pid].StartedAt));
