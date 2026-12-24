@@ -769,7 +769,7 @@ on it; if it cannot be read, approvals are refused and nothing is typed.
 ## Claude permission prompts (#1003)
 
 Off by default. With `permissions.claudeApproval` on in [config.json](host-config.md) (Windows,
-not on a read-only host), `agent-bridge-host setup` registers Claude's `PermissionRequest` hook;
+not on a read-only host), `agent-bridge-host hooks install claude` registers Claude's `PermissionRequest` hook;
 run setup again after changing the setting, and it removes the hook once the setting is off. The
 hook proves the pipe it reaches is this host, then waits on it (`approval.wait`) for up to 100 s,
 and the prompt is listed as the session's approval: Approve or Deny in the apps, and pushed as
