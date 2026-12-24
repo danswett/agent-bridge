@@ -63,6 +63,12 @@ static class LandingTrainCommand
         string[] files = [.. new[] { "--summary", "--output" }.Where(options.ContainsKey).SelectMany(o => new[] { o, options[o] })];
         string[] summary = options.TryGetValue("--summary", out var file) ? ["--summary", file] : [];
         string? Read(string path, string jq) => gh(["api", api + path, "--jq", jq]) is { Exit: 0 } read ? read.Out.Trim() : null;
+        // A candidate stays open after this step: the workflow's merge step stands down for this run (train_active), since
+        // one ordinary merge moves main and voids the candidate before it can land.
+        void Active()
+        {
+            if (options.TryGetValue("--output", out var outputs) && outputs.Length > 0) File.AppendAllText(outputs, "train_active=true\n");
+        }
         int Fail(string what)
         {
             output.WriteLine($"::error::landing-train: {what}; nothing more was done");
@@ -120,12 +126,21 @@ static class LandingTrainCommand
         if (mode == "on" && open.Count > 0)
         {
             var c = open.MinBy(c => int.Parse(c[0], CultureInfo.InvariantCulture))!;
-            if (Walk(c[2]) is not { } built) return Fail($"candidate #{c[0]}'s commits could not be read");
+            if (Walk(c[2]) is not { } built)
+            {
+                Active();
+                return Fail($"candidate #{c[0]}'s commits could not be read");
+            }
             if (built.Members.Count == 0) return Close(c, "its head is not a commit the train built");
             // The verdict is on the head read here, and landing-land is given the same head: what lands is what was judged.
             var verdict = Do("landing: verdict ", "landing-verdict", "--repository", repository, "--pr", c[0], "--main", built.Main, "--tip", c[2], "--tree", built.Tree);
-            if (verdict.Exit != 0 || Regex.Match(verdict.Line, @"\Alanding: verdict (green|red|pending|void) ") is not { Success: true } said) return Fail($"candidate #{c[0]}'s verdict could not be read");
-            if (said.Groups[1].Value == "pending") return 0;
+            var said = Regex.Match(verdict.Line, @"\Alanding: verdict (green|red|pending|void) ");
+            var read = verdict.Exit == 0 && said.Success;
+            if (!read || said.Groups[1].Value == "pending")
+            {
+                Active();
+                return read ? 0 : Fail($"candidate #{c[0]}'s verdict could not be read");
+            }
             if (said.Groups[1].Value != "green") return Close(c, verdict.Line);
 
             var land = Do("landing: ", "landing-land", ["--repository", repository, "--repo", dir, "--pr", c[0], "--main", built.Main, "--tip", c[2], "--members", string.Join(',', built.Members), .. files]);
@@ -203,6 +218,7 @@ static class LandingTrainCommand
             gh(["api", "-X", "DELETE", api + "git/refs/heads/landing/" + name]);
             return Fail($"the pull request for landing/{name} could not be opened");
         }
+        Active();
         output.WriteLine($"landing: opened candidate #{opened.Out.Trim()} (landing/{name}) for {string.Join(", ", members.Select(m => "#" + m.Split('@')[0]))}");
         return plan.Exit;
     }
