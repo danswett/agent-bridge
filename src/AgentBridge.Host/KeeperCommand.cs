@@ -126,6 +126,11 @@ public static class KeeperCommand
                         // #9148: the Copilot adapter ends between turns on request (ends: if-between in each report above), decided under its prompt gate.
                         c => KeeperEndIfBetween.AnswerAsync(launch.RequestId, () => (adapter.TryCloseBetweenTurns(out var open), open),
                             async (data, c2) => Refusal(await link.Current.CallAsync(KeeperEndIfBetween.Op, data, ct: c2), "taken"), error.WriteLine, c));
+                    if (code == KeeperServe.NoSession && adapter.ModeRefusal is { } mode)
+                    {
+                        error.WriteLine($"{KeeperServe.ModeRefusedCode} keeper: launch ended before its first prompt: {Plain(mode)}");
+                        return KeeperServe.ModeRefused;
+                    }
                     if (code != KeeperServe.NoSession || adapter.ResumeFailure is not { } why) { return code; }
                     return NotLoaded(why);
                     int NotLoaded(string reason)
