@@ -65,8 +65,21 @@ public sealed class MergeJobWorkflowTests
         var mint = Assert.Single(steps, s => Uses(s).StartsWith("actions/create-github-app-token@", StringComparison.Ordinal));
         Assert.Equal(["app-id: 6005029", "permission-contents: write", "permission-pull-requests: write", "private-key: ${{ secrets." + Key + " }}"],
             ((YamlMappingNode)mint["with"]).Children.Select(p => $"{p.Key}: {p.Value}").Order(StringComparer.Ordinal));
-        Assert.Equal(steps.Count - 2, steps.IndexOf(mint));
-        Assert.Single(Regex.Matches(Text(merge), @"steps\.app\.outputs\.token"));
+        Assert.Equal(steps.Count - 3, steps.IndexOf(mint));
+        // Two steps are given the token, in this order: the landing train's one step, then the merge step.
+        Assert.Equal(2, Regex.Matches(Text(merge), @"steps\.app\.outputs\.token").Count);
+        var train = steps[^2];
+        Assert.Equal(("One step of the landing train", "(vars.LANDING_TRAIN == 'shadow' || vars.LANDING_TRAIN == 'on') && vars.AB_LANDING_TRAIN_LOGIN != ''", "true"),
+            (Scalar(train, "name"), Scalar(train, "if"), Scalar(train, "continue-on-error")));
+        // The merge step's own environment but its refresh switches (the train never refreshes a branch), and three of the
+        // train's: the bot login ci.yml knows a candidate by, the mode
+        // (anything but on is shadow, which merges nothing) and the batch size. It writes no output: no checkpoint is carried for it.
+        Assert.Equal(((YamlMappingNode)steps[^1]["env"]).Children.Select(p => $"{p.Key}: {p.Value}").Where(e => !e.StartsWith("FRESHNESS_REFRESH", StringComparison.Ordinal))
+                .Concat(["TRAIN_LOGIN: ${{ vars.AB_LANDING_TRAIN_LOGIN }}", "TRAIN_MODE: ${{ vars.LANDING_TRAIN == 'on' && 'on' || 'shadow' }}", "TRAIN_MAX: ${{ vars.LANDING_TRAIN_MAX || '8' }}"]).Order(StringComparer.Ordinal),
+            ((YamlMappingNode)train["env"]).Children.Select(p => $"{p.Key}: {p.Value}").Order(StringComparer.Ordinal));
+        Assert.Matches(@"^""\$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality"" landing-train --repository ""\$GITHUB_REPOSITORY"" --repo \. --login ""\$TRAIN_LOGIN"" --mode ""\$TRAIN_MODE"" --max ""\$TRAIN_MAX"" --summary ""\$GITHUB_STEP_SUMMARY""$",
+            Regex.Replace(Scalar(train, "run").Trim(), @"\s+", " "));
+        Assert.False(train.Children.ContainsKey("id"));
         Assert.Equal("${{ steps.app.outputs.token }}", Scalar(steps[^1]["env"], "GH_TOKEN"));
         // The recompute reads with the job's GITHUB_TOKEN, never the App's, under evaluate's switches, so it hashes main's evidence as evaluate does.
         var judge = Step(evaluate, "Judge and post merge-rule");

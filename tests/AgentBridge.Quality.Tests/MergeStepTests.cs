@@ -162,6 +162,9 @@ public sealed class MergeStepTests : IDisposable
         Assert.Contains(" --paginate ", made[1], StringComparison.Ordinal);
         Assert.Contains("""pullRequests(states: OPEN, baseRefName: "main", first: 50, after: $endCursor,""", made[1], StringComparison.Ordinal);
         Assert.Contains("select(.isCrossRepository | not)", made[1], StringComparison.Ordinal);
+        // A landing train's candidate is tested, never merged: its branch is no candidate of the merge step or of landing-plan.
+        Assert.Contains(" headRefName ", made[1], StringComparison.Ordinal);
+        Assert.Contains("| select(.headRefName | startswith(\"landing/\") | not) |", made[1], StringComparison.Ordinal);
     }
 
     // A green pull request GitHub won't merge is named in the job summary each run, a conflict or a refusal as a warning; the
