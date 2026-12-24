@@ -905,12 +905,13 @@ instead. `inbox.unread` takes only `session` and binds it to the caller's ancest
 
 It replies `{ text }`: the exact line a doorbell would type for the session's unread messages, with `r=0` because no ring is
 recorded (`[ab:inbox r=0 n=<n> seq=m<first>-m<last> run: agent-bridge-host inbox read --session-id <short id> --through m<last>]`),
-or `""` when nothing is unread. It counts every unread message, including held ones the next read only tallies. It reads,
-expires, commits and proves nothing, so it is not reader proof. Refusals are those of `inbox.read`; `page` or `through` is
-refused `request`.
+or `""` when nothing is unread. Like the doorbell (docs/design/doorbell-mailbox-delivery.md), `n` and the `seq` range count
+only the unread messages the next read would show: held ones, which that read only tallies, are left out, so held mail
+alone gives `""`. It reads, expires, commits and proves nothing, so it is not reader proof. Refusals are those of
+`inbox.read`; `page` or `through` is refused `request`.
 
 `agent-bridge-host inbox wait --session-id <id> [--timeout <seconds>] [--profile <name>]` sends `hello`, then asks
-`inbox.unread` every 2 seconds. Once mail is unread it prints that line to stdout and exits 0; the agent then runs the
+`inbox.unread` every 2 seconds. Once readable mail is unread it prints that line to stdout and exits 0; the agent then runs the
 `inbox read` the line names. The timeout defaults to 600 seconds (1 to 86400) and bounds each request too: a reply after it is not acted on. Exit codes are those of `inbox read`
 (2 usage, 20–29 refusals, 31 print failed), plus:
 

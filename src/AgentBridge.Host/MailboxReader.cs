@@ -72,10 +72,13 @@ internal sealed class MailboxReader
 
     // #9085 S3: the line a doorbell would type for this binding's unread mail (r=0: no ring is recorded), or "" when there is none.
     // Nothing is read, expired, acked or proven, so an elevated session can wait on its mailbox with no key typed into it.
-    internal InboxReply Unread(string? session, ProcessAncestry caller) => Locked(session, caller, (bound, _) =>
+    // Like the doorbell it counts only what a read would show: held mail, and overdue mail a read expires first, ring nothing.
+    internal InboxReply Unread(string? session, ProcessAncestry caller) => Locked(session, caller, (bound, alive) =>
     {
         if (journal.Uncertain) { return Refuse("uncertain", $"session={bound.Id}"); }
-        var unread = journal.Mailbox(bound.Id).Where(e => e.State == "mailboxed").ToArray();
+        var flight = InFlight(bound.Id);
+        var unread = journal.Mailbox(bound.Id).Where(e => e.State == "mailboxed" &&
+            (e.Parts || flight.Contains(e.Id) || store.Held(bound.Id, e.Id) || !store.Overdue(e)) && Hold(e, bound, out _) < 0).ToArray();
         if (unread.Length == 0) { return new(Text: ""); }
         var line = Doorbell.Format(new(0, Math.Min(unread.Length, 999), unread.Min(e => e.M), unread.Max(e => e.M), bound.Id));
         return line is null ? Refuse("request", $"session={bound.Id}") : new(Text: line);
@@ -290,18 +293,23 @@ internal sealed class MailboxReader
         refused = Refuse(reason, $"session={named} ancestry={string.Join(',', matches.Select(m => m.Id))}");
         return null;
     }
+    // Why a read would hold this message (a HeldReasons index), or -1 when it would show it; reads and writes nothing.
+    int Hold(MailboxEntry e, InboxSession bound, out DeliveryQueueItem? item)
+    {
+        item = load(e.Id);
+        // SameOffer binds the blob's target, class, sender, account, process and body to the record; the record to the caller.
+        // SameOffer does not see the blob's owner flag, so Accept's own rule binds it to the journal class before `authorized`.
+        // `authorized`: the sender's delivery authority is current, as the lane scheduler fences it; revoked or unverifiable is held.
+        return item is null || item.Request != e.Id ? 0
+            : journal.SameOffer(item, e.Class) != true || !MailboxStore.OwnerMatches(e.Class, item.Sender) ? 1
+            : !Owns(bound, e.Accepted.Mailbox!) ? 2 : !authorized(item) ? 3 : -1;
+    }
+
     // Checked from the journal (never the index); anything unverifiable is held, logged by id, counted in `tally` by its
     // HeldReasons index, and not shown. Head is the frame up to its closing bracket, so a part can add its `|part=k/n` field.
     (string Head, string Body)? Fenced(MailboxEntry e, InboxSession bound, int[]? tally = null)
     {
-        var f = e.Accepted.Mailbox!;
-        var item = load(e.Id);
-        // SameOffer binds the blob's target, class, sender, account, process and body to the record; the record to the caller.
-        // SameOffer does not see the blob's owner flag, so Accept's own rule binds it to the journal class before `authorized`.
-        // `authorized`: the sender's delivery authority is current, as the lane scheduler fences it; revoked or unverifiable is held.
-        var reason = item is null || item.Request != e.Id ? 0
-            : journal.SameOffer(item, e.Class) != true || !MailboxStore.OwnerMatches(e.Class, item.Sender) ? 1
-            : !Owns(bound, f) ? 2 : !authorized(item) ? 3 : -1;
+        var reason = Hold(e, bound, out var item);
         if (item is null || reason >= 0)
         {
             log($"inbox message held: session={bound.Id} seq=m{e.M} id={e.Id:D}");
