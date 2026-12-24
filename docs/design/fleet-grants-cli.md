@@ -130,6 +130,11 @@ error too, so an ordinary end never terminates a parked lane.
 `fleet launch` takes flags, or `--json <path|->` with the same fields. Unknown
 fields, enum values and versions exit 2. An empty or syntactically invalid `--json` path also
 emits a structured `bad-argument` refusal (exit 2) without contacting the host.
+A `--json` launch takes the same defaults as flags: no `version` is 1 and no `grant` is the
+all-zero (grantless) grant. A `bad-argument` refusal names its first offending JSON field or
+flag when one is known, as `"field"` in the object and a `fleet launch: bad field <name>` line on
+stderr; a field that breaks a `resume` or `headless` rule is reported as `resume` or `headless`.
+A serializer's own message is never shown.
 
 With flags, `--prompt-file <path|->` supplies the opening prompt instead of
 `--prompt`; `-` reads stdin. It cannot be combined with `--prompt` or `--json`.
@@ -152,12 +157,14 @@ also exits 2.
 
 Headless is the default (owner, Dec 15): a grantless launch that names neither `--headless` nor `--typed` is
 started headless by the host whenever it can take it (Copilot, a new session in a plain workspace, no worker role,
-agent scope, attachments, asked-for effort or context, or launch profile, permissions `allowAll` (#8539: a headless session cannot answer a permission prompt yet, so an `ask` launch runs typed), the headless path composed,
+agent scope, attachments, or launch profile, permissions `allowAll` (#8539: a headless session cannot answer a permission prompt yet, so an `ask` launch runs typed), the headless path composed,
 `agents.headless.copilot` on, the host signed in and its headless launch store with room), and typed otherwise, with the
 reason in the host's log. All of it is checked before anything is persisted or started, so it is not refused for being
-headless (only a store filled by another launch in between still refuses). An effort or context only the host's own
-defaults for the agent give is not applied (the headless runtime applies only the model), said in one log line (owner,
-Dec 15). The headless launch store holds 128 launch rows; at the cap it prunes its oldest finished one (a session ended or
+headless (only a store filled by another launch in between still refuses). The keeper sets the launch's model, effort and
+context through ACP `session/set_config_option` once its session starts (one Copilot
+does not offer is logged and left at Copilot's default), and keeps them for a resume after an app update (#8288). Effort and
+context are set only as asked for (the host's defaults for them are not forwarded); an omitted `--model` is not left to
+Copilot: as for a typed launch, it is the host's configured default model, when one is set. The headless launch store holds 128 launch rows; at the cap it prunes its oldest finished one (a session ended or
 moved back to the console, or a start given up) to make room, so only a host with 128 live headless launches starts these launches typed. `--typed` (`"headless": false` in `--json`) starts a typed session, on any route. An older host refuses `--typed`
 `bad-argument`; it launches typed anyway, so leave the flag off there.
 `--headless` (`"headless": true` in `--json`) takes no value and asks for a headless
@@ -172,9 +179,7 @@ signed slot proof once before anything is prepared or started, as a console laun
 and asks it again just before the keeper is spawned: refused or stale, nothing starts.
 The first prompt of an agent's headless launch keeps the launching agent's origin. `--role` picks
 model, effort, context and brief from the
-role catalog, but the keeper's ACP runtime applies only the model: an effort or
-context, given or from the role's entry, refuses (exit 2 from the CLI, `bad-argument`
-from the host), never silently dropped. Without the flag nothing
+role catalog, and the keeper's ACP runtime applies all three. Without the flag nothing
 changes: the field is omitted and the request binds as before.
 
 ```json
@@ -352,7 +357,7 @@ Refusals exit 5 unless noted. Each is a stable lowercase kebab-case string.
 | `kill-switch` | Account-wide kill switch, `launch.enabled` off or equivalent off state |
 | `diskLow` | Under 1 GiB free on the profile's disk; nothing was started (free space that cannot be read does not refuse). Written camelCase as agent-launch-scope.md names it; a CLI older than this change rejects an unknown reason as an invalid receipt |
 | `peer-not-trusted` | The target is not a trusted own peer (same-account relay presence bound to the device key), for a launch or a remote `fleet end`; the sender refuses before anything is sent |
-| `target-not-found`, `target-ambiguous`, `target-stale`, `roster-incomplete` | Local `fleet end` only (#9129): the fleet roster has no live row for the session, more than one, a stale one (still stale, not ended, or cached from an offline machine after `fleet.find`'s retries), or was cut short; nothing was sent. These used to be `scope`. On stderr, and in the MCP `end_agent_session` answer's `next` field, a line says what to check; a batch, which exits 0 once completed, prints one such line per refused session, prefixed with that session. A `scope` a target sends stays `scope` on the wire; its host log names the check that refused it (`no-process`, `process-changed`, `discovery-held`, `self`, `not-local`) |
+| `target-not-found`, `target-ambiguous`, `target-stale`, `roster-incomplete` | Local `fleet end` only (#9129): the fleet roster has no live row for the session, more than one, a stale one (still stale, not ended, or cached from an offline machine after `fleet.find`'s retries), or was cut short; nothing was sent. These used to be `scope`. On stderr, and in the MCP `end_agent_session` answer's `next` field, a line says what to check; a batch, which exits 0 once completed, prints one such line per refused session, prefixed with that session. A `scope` a target sends stays `scope` on the wire; its host log names the check that refused it (`no-process`, `process-changed`, `discovery-held`, `self`, `not-local`). A discovery hold (an unrecognised agent process) refuses only a target the host cannot place; a session whose process the host already knows still ends, a hung or errored one recovered as without a hold |
 | `person-required` | The existing stopper needs person confirmation; the agent never obtains `--confirm` |
 | `standing` | No longer sent (owner, Dec 15); an older host's `fleet end` of a worker not launched with `--end-when-idle` |
 | `working` | `fleet end` by the host's record (all-zero grant) of a working (mid-turn) session without `--force`; nothing was sent to it |

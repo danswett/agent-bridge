@@ -136,15 +136,15 @@ namespace AgentBridge.App.Core
     {
         public ObservableCollection<FleetCardViewModel> FleetCards { get; } = [];
         public string FleetPageSummary { get; private set; } = "";
-        // The cards show once a roster has been read; until then the page keeps its machine rows. fleet.list admits only connections
-        // that passed agent.hello, which this app's does not yet (#7737 review), so a refusal must not empty the page.
-        public bool FleetCardsShown => fleetRoster is not null;
 
-        // The last roster read whole, and whether the latest read was. A failed read keeps the machines, every figure unconfirmed.
+        // The last roster read whole, and whether the latest read was. A failed read keeps the last roster read whole, every figure
+        // unconfirmed; before any roster has been read, the page stays empty.
         FleetRoster? fleetRoster;
         IReadOnlyDictionary<string, FleetCanRun>? fleetCanRun;
         bool rosterCurrent;
         Task? rosterReading;
+        // The account (Fleet.Account) fleetRoster was asked for: its names are that account's only.
+        int? rosterAccount;
         readonly Lock rosterLock = new();
         bool fleetShown;
 
@@ -174,6 +174,7 @@ namespace AgentBridge.App.Core
         async Task ReadRosterOnceAsync(CancellationToken ct)
         {
             FleetRoster? read = null;
+            var account = Fleet?.Account;
             try
             {
                 var pages = new List<JsonElement>();
@@ -190,12 +191,21 @@ namespace AgentBridge.App.Core
                 fleetCanRun = await ReadCanRunAsync(ct) ?? fleetCanRun;
             }
             catch (Exception e) when (e is HostErrorException or IOException or TimeoutException or InvalidOperationException or JsonException or OperationCanceledException) { }
-            var shown = FleetCardsShown;
-            if (read is not null) { fleetRoster = read; }
+            if (read is not null) { fleetRoster = read; rosterAccount = account; }
             rosterCurrent = read is not null;
             SyncFleetCards();
-            if (shown != FleetCardsShown) { Raise(nameof(FleetCardsShown)); }
+            RosterRead?.Invoke();
         }
+
+        // After each roster read, on whatever thread read it.
+        internal event Action? RosterRead;
+
+        // The fleet names live sessions hold, as the roster last read says (#7713): no read of its own, so none before the Fleet page has
+        // been shown, and none from a roster asked for before an account switch. A stale copy is no session. Matched as the host matches them
+        // (FleetNameIndex: ordinal).
+        internal IReadOnlySet<string> LiveFleetNames() =>
+            (rosterAccount == Fleet?.Account ? fleetRoster : null)?.Sessions.Where(s => !s.Stale && !string.IsNullOrWhiteSpace(s.Name)).Select(s => s.Name!.Trim()).ToHashSet(StringComparer.Ordinal)
+            ?? new HashSet<string>(StringComparer.Ordinal);
 
         // fleet.list canRun, every page (#7654). Null when it fails: a host from before it refuses the request.
         async Task<IReadOnlyDictionary<string, FleetCanRun>?> ReadCanRunAsync(CancellationToken ct)
@@ -243,8 +253,7 @@ namespace AgentBridge.App.Core
                 if (at < 0) { FleetCards.Insert(i, want[i]); }
                 else if (at != i) { FleetCards.Move(at, i); }
             }
-            var summary = FleetCardsShown ? page.Summary : FleetSummary;
-            if (FleetPageSummary != summary) { FleetPageSummary = summary; Raise(nameof(FleetPageSummary)); }
+            if (FleetPageSummary != page.Summary) { FleetPageSummary = page.Summary; Raise(nameof(FleetPageSummary)); }
             SyncFleetLoads();
         }
     }

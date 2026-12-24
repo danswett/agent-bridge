@@ -285,4 +285,91 @@ public sealed class ProductTestShardsTests : IDisposable
         Assert.Contains("More than 5 known flaky tests failed in this shard; not retried.", output.ToString());
         Assert.Contains("3 known flaky test(s) passed on retry", output.ToString());
     }
+
+    const string GuardPlan = """{"shards":3,"projects":{"App.Tests":{"1":["AgentBridge.App.Tests.QuarantineTests"],"2":["AgentBridge.App.Tests.Other"]},"Host.Tests":{"1":["HostCase"]}}}""";
+    static readonly string[] Guards = ["QuarantineTests", "InjectorArchitectureTests"];
+
+    static IReadOnlyList<string> GuardScan(string assembly, string project) => assembly == "App.Tests"
+        ? ["AgentBridge.App.Tests.QuarantineTests.Holds", "AgentBridge.App.Tests.Other.Works", "AgentBridge.App.Tests.Rest.Works"]
+        : ["HostCase.Works", "InjectorArchitectureTests.Layers", "Ns.Outer+InjectorArchitectureTests.Nested"];
+
+    [Theory]
+    [InlineData(1, "Cat", "App.Tests=(Cat)&(FullyQualifiedName~AgentBridge.App.Tests.QuarantineTests.)&(FullyQualifiedName~AgentBridge.App.Tests.QuarantineTests.)",
+        "(Cat)&FullyQualifiedName!~AgentBridge.App.Tests.QuarantineTests.")]
+    [InlineData(1, "", "App.Tests=(FullyQualifiedName~AgentBridge.App.Tests.QuarantineTests.)&(FullyQualifiedName~AgentBridge.App.Tests.QuarantineTests.)",
+        "FullyQualifiedName!~AgentBridge.App.Tests.QuarantineTests.")]
+    [InlineData(2, "Cat", "", "Cat")]
+    [InlineData(3, "Cat", "Host.Tests=(Cat)&(FullyQualifiedName!~HostCase.)&(FullyQualifiedName~InjectorArchitectureTests.|FullyQualifiedName~Ns.Outer+InjectorArchitectureTests.)",
+        "(Cat)&FullyQualifiedName!~InjectorArchitectureTests.&FullyQualifiedName!~Ns.Outer+InjectorArchitectureTests.")]
+    public void First_classes_run_where_the_plan_routes_them_and_leave_the_rest_of_the_shard_excluding_them(int shard, string filter, string guards, string rest)
+    {
+        var projects = new Dictionary<string, string> { ["App.Tests"] = "app.csproj", ["Host.Tests"] = "host.csproj" };
+        var (found, after) = ProductTestShards.FirstClasses(ShardPlanFile.Parse(GuardPlan), shard, projects, filter, Guards, GuardScan);
+        Assert.Equal(guards, string.Join(";", found.Select(g => $"{g.Key}={g.Value}")));
+        Assert.Equal(rest, after);
+    }
+
+    [Fact]
+    public void A_first_class_in_two_projects_runs_in_each_with_its_own_term()
+    {
+        var plan = ShardPlanFile.Parse("""{"shards":2,"projects":{}}""");
+        var projects = new Dictionary<string, string> { ["A.Tests"] = "a.csproj", ["B.Tests"] = "b.csproj", ["C.Tests"] = "c.csproj" };
+        var (found, rest) = ProductTestShards.FirstClasses(plan, 2, projects, "", Guards, (assembly, _) => assembly == "C.Tests" ? ["C.Case.Works"] : [$"{assembly[0]}.QuarantineTests.Holds"]);
+        Assert.Equal(["A.Tests", "B.Tests"], found.Keys.Order());
+        Assert.Equal("(FullyQualifiedName~A.QuarantineTests.)", found["A.Tests"]);
+        Assert.Equal("(FullyQualifiedName~B.QuarantineTests.)", found["B.Tests"]);
+        Assert.Equal("FullyQualifiedName!~A.QuarantineTests.&FullyQualifiedName!~B.QuarantineTests.", rest);
+        Assert.Empty(ProductTestShards.FirstClasses(plan, 1, projects, "", Guards, (_, _) => ["A.QuarantineTests.Holds"]).Guards);
+    }
+
+    [Fact]
+    public void First_classes_refuse_an_exclusion_over_the_filter_budget()
+    {
+        var names = Enumerable.Range(0, 60).Select(i => $"Guard{i}Tests").ToArray();
+        var tests = names.Select(n => $"Some.Long.Namespace.For.{n}.Holds").ToArray();
+        var error = Assert.Throws<InvalidDataException>(() => ProductTestShards.FirstClasses(ShardPlanFile.Parse("""{"shards":2,"projects":{}}"""), 2,
+            new Dictionary<string, string> { ["A.Tests"] = "a.csproj" }, "", names, (_, _) => tests));
+        Assert.Contains($"over the {ProductTestShards.MostFirstCharacters} budget", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void First_classes_run_once_into_their_own_results_then_the_main_run_merges_their_coverage()
+    {
+        foreach (var name in new[] { "Example.Tests", "Other.Tests" })
+            File.WriteAllText(Path.Combine(root, name + ".csproj"), "<Project><ItemGroup><PackageReference Include=\"Microsoft.NET.Test.Sdk\" /></ItemGroup></Project>");
+        var solution = Path.Combine(root, "all.slnx");
+        new XElement("Solution", new XElement("Project", new XAttribute("Path", "Example.Tests.csproj")), new XElement("Project", new XAttribute("Path", "Other.Tests.csproj"))).Save(solution);
+        var plan = Path.Combine(root, "plan.json");
+        File.WriteAllText(plan, """{"shards":2,"projects":{"Example.Tests":{"1":["Ns.QuarantineTests"]}},"whole":{"1":["Other.Tests"]}}""");
+        var outputs = Path.Combine(root, "outputs.txt");
+        string? Env(string name) => name == "GITHUB_OUTPUT" ? outputs : null;
+        (int, string) Execute(ProcessStartInfo start, bool fail)
+        {
+            calls.Add(start);
+            var args = start.ArgumentList.ToList();
+            if (args.Contains("merge")) { File.WriteAllText(args[args.IndexOf("-o") + 1], "<coverage />"); return (0, ""); }
+            var command = Regex.Matches(args[^1], "\"([^\"]*)\"").Select(m => m.Groups[1].Value).ToArray();
+            var directory = command[Array.IndexOf(command, "--results-directory") + 1];
+            using var selection = JsonDocument.Parse(File.ReadAllText(command[1]));
+            var assembly = Path.GetFileNameWithoutExtension(selection.RootElement.GetProperty("solution").GetProperty("projects")[0].GetString()!);
+            Trx(directory, assembly, fail ? "retry" : "");
+            File.WriteAllText(Path.Combine(directory, "coverage.cobertura.xml"), "<coverage />");
+            return (fail ? 1 : 0, "");
+        }
+        var first = Path.Combine(Results, ProductTestShards.FirstDir);
+        List<string> common = ["--target", solution, "--plan", plan, "--shard", "1", "--of", "2", "--filter", "Cat"];
+        Assert.Equal(1, ProductTestShards.Run([.. common, "--results", first, "--first-classes", "QuarantineTests"], output, Env, start => Execute(start, true), true, () => 32,
+            scan: (assembly, _) => assembly == "Example.Tests" ? ["Ns.QuarantineTests.Holds", "Ns.Other.Works"] : ["Other.Works"]));
+        Assert.Equal("test-filter=(Cat)&FullyQualifiedName!~Ns.QuarantineTests.\n", File.ReadAllText(outputs));
+        var guard = Assert.Single(calls, c => c.ArgumentList.Contains("collect"));
+        Assert.Contains("\"(Cat)&(FullyQualifiedName~Ns.QuarantineTests.)&(FullyQualifiedName~Ns.QuarantineTests.)\"", guard.ArgumentList[^1], StringComparison.Ordinal);
+        Assert.DoesNotContain(calls, c => c.ArgumentList[0] == "test");
+        Assert.True(File.Exists(Path.Combine(first, "coverage.cobertura.xml")));
+        calls.Clear();
+        Assert.Equal(0, ProductTestShards.Run([.. common, "--results", Results], output, Env, start => Execute(start, false), true, () => 32));
+        Assert.Equal(2, calls.Count(c => c.ArgumentList.Contains("collect")));
+        Assert.Contains(Path.Combine(first, "coverage.cobertura.xml"), Assert.Single(calls, c => c.ArgumentList.Contains("merge")).ArgumentList);
+        Assert.Equal(1, ProductTestShards.Run([.. common, "--results", first, "--first-classes", "QuarantineTests"], output, Env, start => Execute(start, false), true, () => 32,
+            scan: (_, _) => []));
+    }
 }
