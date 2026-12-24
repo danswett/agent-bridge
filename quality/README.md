@@ -2391,8 +2391,10 @@ be what a run that died before opening its pull request left. A landing that sto
 leaves the rest to the merge step's one merge a run (`LandingTrainTests`). merge-rule.yml's merge job runs it as its step
 before the merge step, in that job's group (so one run acts at a time) and with that job's token, only while the repository
 variable `LANDING_TRAIN` is `shadow` or `on` and `AB_LANDING_TRAIN_LOGIN` names the train's bot. Its failure is an error on the
-run and never stops the merge step. While the train (on) holds a candidate open it sets the step output `train_active` and
-the merge step is skipped for that run: one ordinary merge would move main and void the candidate. A candidate's branch is no candidate of the merge step or of `landing-plan`: their
+run and never stops the merge step. With the train `on` the merge step merges
+nothing (`MERGE_STEP_HOLD`, set from the two variables and not from the train's step): the train lands pull requests,
+and one ordinary merge would move main under an open candidate or land a head a candidate run rejected. It still
+disarms and refreshes. A candidate's branch is no candidate of the merge step or of `landing-plan`: their
 list leaves out `landing/` heads (`MergeJobWorkflowTests`, `MergeStepTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request

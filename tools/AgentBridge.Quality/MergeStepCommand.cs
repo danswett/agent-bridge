@@ -183,6 +183,8 @@ static class MergeStepCommand
         var limitText = variable("FRESHNESS_REFRESH_MAX");
         var limit = string.IsNullOrWhiteSpace(limitText) ? 2 : int.TryParse(limitText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var k) ? k : 0;
         var refreshed = 0;
+        // Why this run merges nothing (merge-rule.yml sets it while the landing train is on), or empty; it still disarms and refreshes.
+        var hold = variable("MERGE_STEP_HOLD")?.Trim() ?? "";
         var stuck = false;
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i + 1 < args.Count && args[i] is "--repository" or "--repo" or "--summary" or "--output"; i += 2)
@@ -371,6 +373,11 @@ static class MergeStepCommand
             {
                 output.WriteLine($"::warning::#{pr} not merged at {head}: the snapshot names no main commit or generation");
                 return false;
+            }
+            if (hold.Length > 0)
+            {
+                output.WriteLine($"#{pr} not merged at {head}: {hold}");
+                return true;
             }
             // One merge a run: after it, main is a commit no checkpoint names yet, so nothing more is merged here, whatever is
             // read; the candidates after it are still read, disarmed and named as before.

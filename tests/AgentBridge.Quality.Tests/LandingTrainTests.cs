@@ -17,8 +17,6 @@ public sealed class LandingTrainTests
     // Branches a dead run left: any other landing branch the train deletes before it builds does not exist.
     readonly HashSet<string> left = [];
     int made;
-    // What the last run wrote to its --output file (the workflow step's outputs), besides what landing-land writes there.
-    string outputs = "";
 
     // A candidate on main: one single-parent commit a member, messages as landing-candidate writes them. Returns its tip.
     string Chain(params string[] members)
@@ -35,7 +33,6 @@ public sealed class LandingTrainTests
 
     (int Exit, string Log) Run(string mode = "on", string verdict = "pending", string plan = "", string failing = "", string land = "landing: complete main=x tree=y", string max = "8")
     {
-        var file = Path.Combine(Path.GetTempPath(), "landing-train-" + Guid.NewGuid().ToString("N"));
         (int, string, string) Gh(IReadOnlyList<string> a)
         {
             var path = a.First(x => x.StartsWith("repos/o/r/", StringComparison.Ordinal))["repos/o/r/".Length..];
@@ -66,7 +63,7 @@ public sealed class LandingTrainTests
         }
         int Step(string command, IReadOnlyList<string> a, TextWriter o)
         {
-            steps.Add(command + " " + string.Join(' ', a.Select(x => x == file ? "OUT" : x)));
+            steps.Add(command + " " + string.Join(' ', a));
             if (failing.Split(' ').Contains(command)) return 1;
             if (command == "landing-candidate") left.Add("landing/" + a[a.ToList().IndexOf("--name") + 1]);
             o.WriteLine(command switch
@@ -79,9 +76,7 @@ public sealed class LandingTrainTests
             return 0;
         }
         using var log = new StringWriter();
-        var exit = LandingTrainCommand.Run(["--repository", "o/r", "--repo", "DIR", "--login", Bot, "--mode", mode, "--max", max, "--output", file], log, Gh, Step);
-        outputs = File.Exists(file) ? File.ReadAllText(file) : "";
-        File.Delete(file);
+        var exit = LandingTrainCommand.Run(["--repository", "o/r", "--repo", "DIR", "--login", Bot, "--mode", mode, "--max", max, "--output", "OUT"], log, Gh, Step);
         return (exit, log.ToString().ReplaceLineEndings("\n"));
     }
 
@@ -92,8 +87,6 @@ public sealed class LandingTrainTests
 
         Assert.Equal((0, $"landing-plan --repository o/r --repo DIR --max 8|landing-candidate --repository o/r --main {Main} --members 7@{H7},8@{H8} --name abcdefab-1 --publish on"), (run.Exit, string.Join('|', steps)));
         Assert.Equal(["pull head=landing/abcdefab-1"], writes);
-        // The candidate is open now, so the workflow's merge step stands down for this run.
-        Assert.Equal("train_active=true\n", outputs);
         Assert.EndsWith("landing: opened candidate #40 (landing/abcdefab-1) for #7, #8\n", run.Log, StringComparison.Ordinal);
     }
 
@@ -108,9 +101,7 @@ public sealed class LandingTrainTests
     {
         open.Add($"30 landing/abcdefab-1 {Chain("7@" + H7)}");
 
-        Assert.Equal((0, 1, 0, "train_active=true\n"), (Run().Exit, steps.Count, writes.Count, outputs));
-        // A verdict that can't be read leaves the candidate open too: nothing may move main under it.
-        Assert.Equal((1, "train_active=true\n"), (Run(failing: "landing-verdict").Exit, outputs));
+        Assert.Equal((0, 1, 0), (Run().Exit, steps.Count, writes.Count));
     }
 
     // What lands is what was judged: the head the verdict was read on, with the members and main its own commits name.
@@ -137,7 +128,7 @@ public sealed class LandingTrainTests
 
         var run = Run(mode, verdict);
 
-        Assert.Equal((0, 1, 3, ""), (run.Exit, steps.Count, writes.Count, outputs));
+        Assert.Equal((0, 1, 3), (run.Exit, steps.Count, writes.Count));
         Assert.Contains("landing: closing candidate #30 (landing/abcdefab-1): " + why, run.Log, StringComparison.Ordinal);
     }
 
@@ -154,7 +145,6 @@ public sealed class LandingTrainTests
 
         Assert.Equal((0, "landing-plan --repository o/r --repo DIR --max 8"), (run.Exit, string.Join('|', steps)));
         Assert.Empty(writes);
-        Assert.Equal("", outputs);
         Assert.StartsWith("landing: shadow: candidate #30, #31 is open and is left alone\n", run.Log, StringComparison.Ordinal);
         Assert.EndsWith($"landing: shadow: would build candidate abcdefab-1 on {Main} for #7 at {H7}, #8 at {H8}\n", run.Log, StringComparison.Ordinal);
     }

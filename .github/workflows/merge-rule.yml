@@ -460,9 +460,8 @@ jobs:
       # comments on and merges nothing. on opens a candidate, and lands a green one (landing-land). A step that
       # fails is an error on the run and does not stop the merge step below, which is what lands pull requests when the
       # train does not. After a landing main has no checkpoint yet, so that merge step merges nothing in the same run.
-      # While a candidate is open the train says train_active and the merge step below stands down.
+      # With the train on, the merge step below merges nothing (MERGE_STEP_HOLD), whatever the train's step did.
       - name: One step of the landing train
-        id: train
         if: (vars.LANDING_TRAIN == 'shadow' || vars.LANDING_TRAIN == 'on') && vars.AB_LANDING_TRAIN_LOGIN != ''
         continue-on-error: true
         env:
@@ -479,14 +478,10 @@ jobs:
         run: >-
           "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" landing-train --repository "$GITHUB_REPOSITORY" --repo .
           --login "$TRAIN_LOGIN" --mode "$TRAIN_MODE" --max "$TRAIN_MAX" --summary "$GITHUB_STEP_SUMMARY"
-          --output "$GITHUB_OUTPUT"
       # Its merged output (pr, head, main, generation, commit per merge) is what carrying the generation checkpoint to the
       # merge commit will read, in a step after this one with the merge-rule App's statuses token (not in this slice).
-      # Not while the train holds a candidate open (its train_active output, on only): one ordinary merge would move main
-      # and void the candidate before it could land. A train step that failed before saying so leaves this step to run.
       - name: Merge what the rule passes
         id: merge
-        if: steps.train.outputs.train_active != 'true'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           MERGE_STEP_READ_TOKEN: ${{ github.token }}
@@ -500,6 +495,10 @@ jobs:
           # main; FRESHNESS_REFRESH=on acts, otherwise it only logs; at most FRESHNESS_REFRESH_MAX (default 2) a run.
           FRESHNESS_REFRESH: ${{ vars.FRESHNESS_REFRESH }}
           FRESHNESS_REFRESH_MAX: ${{ vars.FRESHNESS_REFRESH_MAX }}
+          # With the landing train on, the train lands pull requests and this step merges none; it still disarms and refreshes.
+          # One ordinary merge would move main under an open candidate, or land a head the train's candidate run rejected.
+          # From the variables, not the train's step, so a train step that fails cannot let a merge through.
+          MERGE_STEP_HOLD: ${{ vars.LANDING_TRAIN == 'on' && vars.AB_LANDING_TRAIN_LOGIN != '' && 'the landing train is on and lands pull requests into main' || '' }}
         run: >-
           exec "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" merge-step --repository "$GITHUB_REPOSITORY" --repo .
           --summary "$GITHUB_STEP_SUMMARY" --output "$GITHUB_OUTPUT"

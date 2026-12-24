@@ -81,6 +81,22 @@ public sealed class MergeStepTests : IDisposable
         Assert.Contains("]\npr=7\n", File.ReadAllText(outputs), StringComparison.Ordinal);
     }
 
+    // With the landing train on (MERGE_STEP_HOLD), a pull request the rule passes is not merged, and main is not even read
+    // for it; an armed one is still disarmed, and nothing is handed on as merged.
+    [Theory]
+    [InlineData(false, "")]
+    [InlineData(true, "disable disable")]
+    public void While_it_is_held_it_merges_nothing_and_still_disarms(bool armed, string calls)
+    {
+        var run = Run(pr => pr["autoMergeRequest"] = armed ? new JsonObject() : null, list: "7\n8\n",
+            vars: new Dictionary<string, string> { ["MERGE_STEP_HOLD"] = " the landing train is on " });
+
+        Assert.Equal((0, calls), (run.Exit, run.Calls));
+        foreach (var pr in new[] { 7, 8 }) Assert.Contains($"#{pr} not merged at {Head}: the landing train is on\n", run.Log, StringComparison.Ordinal);
+        Assert.Equal((armed ? 2 : 0, 0), (System.Text.RegularExpressions.Regex.Matches(run.Log, "#[0-9]+ disarmed at ").Count, System.Text.RegularExpressions.Regex.Matches(run.Log, "#[0-9]+ merged at ").Count));
+        Assert.StartsWith("merged=[]\n", File.ReadAllText(outputs), StringComparison.Ordinal);
+    }
+
     static void Hold(JsonNode pr) => pr["labels"] = JsonNode.Parse("""{"totalCount":1,"nodes":[{"name":"hold"}]}""");
 
     // auto-arm.yml's theory for the step, on the port: it merges only on arm-check's yes, a CLEAN or UNSTABLE state and main
