@@ -42,7 +42,7 @@ internal sealed class FleetEndBatch(string folder, AgentAuditLog audit,
             using (await FleetEndGates.EnterAsync(folder, "end-batch-binding"))
             using (AgentAuditLog.Lock(Path.Combine(folder, "fleet-end-batch")))
             {
-                var (rows, complete) = GateAuditProjection.Load(folder);
+                var (rows, complete) = GateAuditProjection.Load(folder, lockTiming: audit.LockTiming);
                 if (!complete) { return Refused("audit-unavailable"); }
                 var recorded = rows.Where(r => r.Action == Op && r.Request == input.Request.ToString()).ToArray();
                 if (recorded.Length > 0)

@@ -88,4 +88,28 @@ public sealed class McpReaderRegistrationTests
         clock.Advance(300);
         Assert.Equal(8, host.Calls);
     }
+
+    // #7699: against a host that signals, one registration per connection and then one more only when the host asks.
+    [Fact]
+    public async Task With_the_hosts_signal_it_never_renews_on_a_timer_and_registers_again_only_when_asked()
+    {
+        var host = new Host { Reply = """{"registered":true}""" };
+        var clock = new Clock();
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var signals = Channel.CreateUnbounded<AgentBridge.Transport.ChannelEvent>();
+        var registration = new McpReaderRegistration(host, "s", closed.Task, registered: true, clock, signals.Reader);
+        clock.Advance(600);
+        Assert.Equal(0, host.Calls);
+        signals.Writer.TryWrite(new("hello.changed", 1, default));
+        signals.Writer.TryWrite(new(AgentBridge.Host.InboxReadOps.Register, 2, default));
+        Assert.True(SpinWait.SpinUntil(() => host.Calls == 1, TimeSpan.FromSeconds(5)));
+        clock.Advance(600);
+        await Task.Delay(100);
+        Assert.Equal(1, host.Calls);
+        closed.SetResult();
+        await registration.DisposeAsync();
+        signals.Writer.TryWrite(new(AgentBridge.Host.InboxReadOps.Register, 3, default));
+        await Task.Delay(100);
+        Assert.Equal(1, host.Calls);
+    }
 }
