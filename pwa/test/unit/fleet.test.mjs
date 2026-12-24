@@ -4,7 +4,7 @@ import { FleetStatus, PROBE_EVERY_MS } from '../../js/fleet.js';
 import { UsageBook } from '../../js/usage.js';
 import { SessionsStore } from '../../js/sessions-store.js';
 import { readUpdateState } from '../../js/update.js';
-import { HostClient } from '../../js/host-client.js';
+import { HostClient, HostError } from '../../js/host-client.js';
 
 const flush = async () => { for (let i = 0; i < 10; i++) { await new Promise((r) => setImmediate(r)); } };
 const usage = (percent) => ({ agents: [{ agent: 'copilot', label: 'GitHub Copilot', account: 'octo', source: 'api', measuredAt: '2026-10-28T20:00:00.000Z', windows: [{ key: 'plan', label: 'Plan', percent }] }] });
@@ -379,6 +379,26 @@ test('a machine whose update is under way is looked at every few seconds, and ev
   assert.equal(fleet.update('a').last.outcome, 'updated');
 });
 
+// #9105 review: a load.get that gets no answer must not keep an update under way from being looked at every few seconds.
+test('a machine whose update is under way is looked at every few seconds even when its load read gets no answer', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let now = 0;
+  const connection = fakeConnection({ a: { machine: { hostVersion: '0.4.0' }, capabilities: ['update', 'load'], update: { ...found, phase: 'downloading', progress: 10 },
+    answer: (op) => { if (op === 'load.get') { throw new HostError('load.get', 'timed out'); } return null; } } });
+  const doc = { visibilityState: 'visible', addEventListener() {} };
+  const fleet = new FleetStatus({ connection, hosts: fakeHosts(), book: new UsageBook(), me: 'me', now: () => now, doc, probeEveryMs: 60000, makeClient: fakeClient(connection) });
+  fleet.start();
+  fleet.probe();
+  await fleet.idle();
+  assert.deepEqual(connection.opened, ['a']);
+
+  now = 10000;
+  t.mock.timers.tick(10000);
+  await fleet.idle();
+  assert.deepEqual(connection.opened, ['a', 'a']);
+  fleet.clear();
+});
+
 test("a machine shown is followed on its own channel, and a press goes on that channel; another machine's on a short one", async () => {
   const { connection, hosts, fleet } = fleetWith({ b: { machine: {}, capabilities: ['update'], update: found, answer: () => ({ outcome: 'accepted' }) } });
   let onUpdate = null;
@@ -652,3 +672,107 @@ test('who can sign Copilot in is read from each machine that offers it, and drop
   fleet.clear();
   assert.equal(fleet.signIns('b'), null);
 });
+// #8940: a machine not shown has no load channel, so its five-minute look reads load.get once; the
+// reading keeps the time it was read, to be drawn by its age, never as a live figure.
+test('a machine not shown has its load read once with the look, kept with when it was read, and dropped when it stops offering it', async () => {
+  let now = 1000;
+  const record = { state: 'fresh', ageMs: 2000, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 } };
+  const { connection, fleet } = fleetWith({
+    a: { machine: {}, capabilities: ['sessions.read', 'load'], answer: (op) => (op === 'load.get' ? record : null) },
+    b: { machine: {}, capabilities: ['sessions.read'] },
+  }, { now: () => now });
+  fleet.probe();
+  await fleet.idle();
+
+  assert.deepEqual(connection.hosts.a.requests.map((r) => r.op), ['load.get']);
+  assert.deepEqual(fleet.probedLoad('a'), { state: 'fresh', ageMs: 2000, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 }, readAt: 1000 });
+  assert.equal(fleet.probedLoad('b'), null);
+  assert.equal(connection.hosts.b.requests, undefined);
+
+  connection.hosts.a.capabilities = ['sessions.read'];
+  now += 60000;
+  fleet.probe();
+  await fleet.idle();
+  assert.equal(fleet.probedLoad('a'), null);
+
+  connection.hosts.a.capabilities = ['sessions.read', 'load'];
+  now += 60000;
+  fleet.probe();
+  await fleet.idle();
+  assert.notEqual(fleet.probedLoad('a'), null);
+  fleet.forget('a');
+  assert.equal(fleet.probedLoad('a'), null);
+});
+// #9105 review: a machine that refuses load.get loses its bars; one that cannot be reached keeps them.
+test('a machine not shown that refuses load.get has its probed load dropped, but one whose load.get gets no answer keeps it', async () => {
+  let now = 1000;
+  let answer = () => ({ state: 'fresh', ageMs: 0, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 } });
+  const { fleet } = fleetWith({ a: { machine: {}, capabilities: ['sessions.read', 'load'], answer: (op) => (op === 'load.get' ? answer() : null) } }, { now: () => now });
+  fleet.probe();
+  await fleet.idle();
+  assert.notEqual(fleet.probedLoad('a'), null);
+
+  answer = () => { throw new HostError('load.get', 'timed out'); };
+  now += 60000;
+  fleet.probe();
+  await fleet.idle();
+  assert.notEqual(fleet.probedLoad('a'), null);
+
+  answer = () => { throw new HostError('load.get', 'not available', { fromHost: true }); };
+  now += 60000;
+  fleet.probe();
+  await fleet.idle();
+  assert.equal(fleet.probedLoad('a'), null);
+});
+test('a machine shown whose hello no longer offers load has its probed load dropped', async () => {
+  const { hosts, fleet } = fleetWith({ a: { machine: {}, capabilities: ['sessions.read', 'load'], answer: (op) => (op === 'load.get' ? { state: 'fresh', ageMs: 0, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 } } : null) } });
+  fleet.probe();
+  await fleet.idle();
+  assert.notEqual(fleet.probedLoad('a'), null);
+
+  hosts.view({ id: 'a', client: { synced: true, on() {} }, machine: {}, capabilities: ['sessions.read'] });
+  assert.equal(fleet.probedLoad('a'), null);
+  fleet.clear();
+});
+test('a machine shown that still offers load has its probed load dropped: its own feed is the only figure', async () => {
+  const { hosts, fleet } = fleetWith({ a: { machine: {}, capabilities: ['sessions.read', 'load'], answer: (op) => (op === 'load.get' ? { state: 'fresh', ageMs: 0, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 } } : null) } });
+  fleet.probe();
+  await fleet.idle();
+  assert.notEqual(fleet.probedLoad('a'), null);
+
+  hosts.view({ id: 'a', client: { synced: true, on() {} }, machine: {}, capabilities: ['sessions.read', 'load'] });
+  assert.equal(fleet.probedLoad('a'), null);
+  fleet.clear();
+});
+test('a refused or failed sign-in devices read does not keep a machine not shown from having its load read', async () => {
+  const { connection, fleet } = fleetWith({ a: { machine: {}, capabilities: ['sessions.read', 'signin.devices', 'load'], answer: (op) => {
+    if (op === 'signin.devices') { throw new HostError('signin.devices', 'not available', { fromHost: true }); }
+    return op === 'load.get' ? { state: 'fresh', ageMs: 0, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 } } : null;
+  } } });
+  fleet.probe();
+  await fleet.idle();
+  assert.deepEqual(connection.hosts.a.requests.map((r) => r.op), ['signin.devices', 'load.get']);
+  assert.notEqual(fleet.probedLoad('a'), null);
+});
+// #9105 review HmN6q: a failed usage or update-state read must not keep the load from being read, nor
+// keep a machine that stopped offering load from losing its bars.
+for (const failing of ['usage', 'update']) {
+  test(`a failed ${failing} read does not keep a machine not shown from having its load read, or dropped once not offered`, async () => {
+    let now = 1000;
+    const { connection, fleet } = fleetWith({ a: { machine: {}, capabilities: ['sessions.read', 'usage', 'update', 'load'], usage: usage(40), update: null,
+      answer: (op) => (op === 'load.get' ? { state: 'fresh', ageMs: 0, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 } } : null) } },
+    { now: () => now });
+    const makeClient = fleet.makeClient;
+    fleet.makeClient = (ch) => ({ ...makeClient(ch), [failing === 'usage' ? 'usage' : 'updateState']: async () => { throw new HostError(failing, 'not available', { fromHost: true }); } });
+    fleet.probe();
+    await fleet.idle();
+    assert.ok(connection.hosts.a.requests.some((r) => r.op === 'load.get'));
+    assert.notEqual(fleet.probedLoad('a'), null);
+
+    connection.hosts.a.capabilities = ['sessions.read', 'usage', 'update'];
+    now += 60000;
+    fleet.probe();
+    await fleet.idle();
+    assert.equal(fleet.probedLoad('a'), null);
+  });
+}

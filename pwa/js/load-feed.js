@@ -56,7 +56,7 @@ export function readMachineLoad(raw) {
 
 const nonnegative = (n) => Number.isFinite(n) && n >= 0;
 const numbers = (raw, keys) => Object.fromEntries(keys.filter((k) => nonnegative(raw?.[k])).map((k) => [k, raw[k]]));
-function readLoad(raw) {
+export function readLoad(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)
     || !['fresh', 'partial', 'stale', 'unavailable'].includes(raw.state)
     || !nonnegative(raw.ageMs) || !nonnegative(raw.staleAfterMs) || hostJsonBytes(raw) > 65536) {

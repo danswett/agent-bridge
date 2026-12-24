@@ -547,6 +547,7 @@ async function startDemo() {
     forget: demoForget,
     updates: demoUpdates,
     signInDevices: (id) => fleet.signIns(id),
+    probedLoad: (id) => fleet.probedLoad(id),
     diagnose: demoDiagnose,
     storage: demoStorage,
     onRendered: () => focusLinked(),
@@ -928,6 +929,7 @@ function begin(account) {
     forget: forgets,
     updates,
     signInDevices: (id) => fleet.signIns(id),
+    probedLoad: (id) => fleet.probedLoad(id),
     diagnose,
     onRendered: () => focusLinked(),
   });
@@ -1053,7 +1055,7 @@ function begin(account) {
   // "last seen 5m ago" moves on with nothing else to redraw the list: every machine may be offline.
   // So does "checked 5m ago" under a machine's updates.
   whileVisible(() => {
-    if (connection.known?.length || connection.registry?.snapshot().length || connection.presence.some((d) => fleet.update(d.id))) { page.drawMachines(); }
+    if (connection.known?.length || connection.registry?.snapshot().length || connection.presence.some((d) => fleet.update(d.id) || fleet.probedLoad(d.id))) { page.drawMachines(); }
   }, 30000);
 
   connection.on('presence', () => {
