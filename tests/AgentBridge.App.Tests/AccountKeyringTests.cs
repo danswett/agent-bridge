@@ -244,4 +244,19 @@ public sealed class AccountKeyringTests
         Assert.Equal(AccountKeyringState.Waiting, (await b.Ring.PullAsync()).State);
         Assert.Equal([b.Id], ManifestOf(records).Pending.Select(p => p.Id));
     }
+
+    // A pending entry with an escaped lone surrogate is dropped, as the web app drops it, rather than
+    // making the whole manifest unreadable.
+    [Fact]
+    public void A_pending_entry_with_a_lone_surrogate_is_dropped_not_the_manifest()
+    {
+        var m = AccountKeyring.ReadManifest(FromPwa("served", 2).Item1.Rows["manifest/p1"].Body, Account)!;
+        var bad = AccountKeyring.EncodeManifest(m with { Pending = [new(new string('a', 32), "\ud800")] });
+        Assert.Contains("\\ud800", Encoding.UTF8.GetString(bad));
+
+        var read = AccountKeyring.ReadManifest(bad, Account);
+        Assert.NotNull(read);
+        Assert.Empty(read!.Pending);
+        Assert.Equal(1, read.Dropped);
+    }
 }
