@@ -480,13 +480,9 @@ export class BridgeConnection {
       this.#emit('signed-out', e);
       return;
     }
-    if (e.code === CLOSE_CODES.removed) {
-      // The roster holds a removal of this device's key: the device is signed out, in fixed words. Nothing the relay sent is shown.
-      this.#setState('signed-out', EnrollmentTexts.REMOVED);
-      this.#emit('removed', e);
-      this.#emit('signed-out', e);
-      return;
-    }
+    // The relay's removed close is advisory (device-approval.md 6.5): the relay is untrusted and this device holds no verified removal of
+    // itself, so nothing is signed out or cleared. It says so in fixed words below and keeps trying; nothing the relay sent is shown.
+    if (e.code === CLOSE_CODES.removed) { this.#emit('removed', e); }
     if (e.code === CLOSE_CODES.replaced) {
       this.#replaced();
       return;
@@ -496,7 +492,8 @@ export class BridgeConnection {
     this.retryAt = Date.now() + delay;
     // The relay's own words are never shown: fixed wording, with at most a valid numeric close code.
     const code = Number.isInteger(e.code) && e.code >= 1000 && e.code <= 4999 ? ` (${e.code})` : '';
-    this.#setState('reconnecting', e.code === CLOSE_CODES.tooManyDevices ? EnrollmentTexts.TOO_MANY_DEVICES : `The connection closed${code}. Reconnecting.`);
+    const fixed = { [CLOSE_CODES.tooManyDevices]: EnrollmentTexts.TOO_MANY_DEVICES, [CLOSE_CODES.removed]: EnrollmentTexts.REMOVED }[e.code];
+    this.#setState('reconnecting', fixed ?? `The connection closed${code}. Reconnecting.`);
     this.#retryTimer = setTimeout(() => this.#connect(), delay);
   }
 

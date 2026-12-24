@@ -10,21 +10,23 @@ export const rosterModeVisible = (mode) => mode === 'observe' || mode === 'enfor
 // The mode source over a connection (connection.js): its roster mode, which is null until the relay has said one, so the gate is shut.
 export const rosterModeSource = (connection) => ({ get mode() { return connection.rosterMode; } });
 
-// What the sign-in screen says after the connection signed out (a close code from the relay): why, in fixed words, for a removed device, and
-// what it always said for the rest. Nothing the relay sent is shown.
-export const signedOutText = (closed) => (closed?.code === 4030 ? EnrollmentTexts.REMOVED : 'The relay no longer accepts this sign-in. Sign in again.');
+// What the sign-in screen says after the connection signed out. A removed close (4030) never signs out: it is advisory (connection.js).
+export const signedOutText = () => 'The relay no longer accepts this sign-in. Sign in again.';
 
-// The connection pill while it reconnects: the device-limit refusal (close 4029) in its fixed words, so a refused device is not left
-// reading a bare reconnect; anything else, including any other detail, is the plain word. Only the exact fixed text is matched, so nothing
-// the relay sent can reach the pill.
-export const reconnectingPillText = (detail) => (detail === EnrollmentTexts.TOO_MANY_DEVICES ? EnrollmentTexts.TOO_MANY_DEVICES : 'Reconnecting…');
+// A refusal the connection keeps retrying through, in its fixed words: the device limit (4029) or an unconfirmed removal (4030).
+const isRetryingText = (detail) => detail === EnrollmentTexts.TOO_MANY_DEVICES || detail === EnrollmentTexts.REMOVED;
 
-// The sessions page's connection strip, or '' for none. Away from a return's grace and not connected: a device-limit refusal shows always,
+// The connection pill while it reconnects: a retried refusal in its fixed words, so a refused device is not left reading a bare reconnect;
+// anything else, including any other detail, is the plain word. Only the exact fixed texts are matched, so nothing the relay sent can
+// reach the pill.
+export const reconnectingPillText = (detail) => (isRetryingText(detail) ? detail : 'Reconnecting…');
+
+// The sessions page's connection strip, or '' for none. Away from a return's grace and not connected: a retried refusal shows always,
 // even before the first connection or with no machine chosen, since it is why nothing ever loads; a plain reconnect shows only once this
 // page has been connected and a machine is chosen, as before.
 export const connectionStripText = ({ away, ready, wasReady, selected, detail }) => {
   if (!away || ready) { return ''; }
-  if (detail === EnrollmentTexts.TOO_MANY_DEVICES) { return EnrollmentTexts.TOO_MANY_DEVICES; }
+  if (isRetryingText(detail)) { return detail; }
   return wasReady && selected ? 'Reconnecting to the relay…' : '';
 };
 
@@ -44,8 +46,9 @@ export const EnrollmentTexts = {
   LOCKED: 'Joining is locked for 15 minutes.',
   GENERIC: 'This device could not be added.',
   TOO_MANY_DEVICES: 'This account has too many devices connected or waiting. It will try again.',
-  // A removed device (close 4030). Signing in again keeps this device's key, which stays removed, so these words promise no way back.
-  REMOVED: 'This device was removed from this account, so the relay no longer accepts it.',
+  // The relay says this device was removed (close 4030). Only a verified removal of itself is acted on (device-approval.md 6.5), and the
+  // PWA verifies none yet, so this is advisory: keys and roster are kept and it keeps trying. No new key or way back is promised.
+  REMOVED: 'The relay says this device was removed; not confirmed. It will try again.',
 
   // A closed code to its words, from the one module that lists them (roster/enrollment-refusal.js, the library's codes and words); anything
   // else, or nothing, is the generic line, so a code this build does not have degrades safely. Only a string is looked up: Object.hasOwn
