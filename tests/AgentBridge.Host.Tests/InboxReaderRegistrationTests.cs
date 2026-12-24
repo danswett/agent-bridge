@@ -36,10 +36,10 @@ public sealed class InboxReaderRegistrationTests : IDisposable
 
     ProcessAncestry Under(int pid) => new([new(900, started, "pwsh.exe"), new PeerProcess(pid, started, "node.exe")], true);
 
-    internal static LocalChannel Pipe(ProcessAncestry ancestry)
+    internal static LocalChannel Pipe(ProcessAncestry ancestry, Stream? wire = null)
     {
         var constructor = typeof(LocalChannel).GetConstructors(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Single();
-        var local = (LocalChannel)constructor.Invoke([Stream.Null, "fixture", "fixture", "local", null, ProtocolJson.Options, 8]);
+        var local = (LocalChannel)constructor.Invoke([wire ?? Stream.Null, "fixture", "fixture", "local", null, ProtocolJson.Options, 8]);
         typeof(LocalChannel).GetProperty(nameof(LocalChannel.Peer))!.SetValue(local, new PipePeer(int.MaxValue, "fixture", false, "agent") { Ancestry = ancestry });
         return local;
     }
@@ -181,5 +181,21 @@ public sealed class InboxReaderRegistrationTests : IDisposable
         Assert.False(SpinWait.SpinUntil(() => Route() == MessageRoute.Typed, TimeSpan.FromMilliseconds(300)));
         await second.DisposeAsync();
         Assert.True(TypedSoon());
+    }
+}
+
+// What the host wrote to a fixture pipe: how many events of a name it sent (#7699).
+internal sealed class EventWire : MemoryStream
+{
+    readonly object gate = new();
+    public override void Write(byte[] buffer, int offset, int count) { lock (gate) { base.Write(buffer, offset, count); } }
+    public override void Write(ReadOnlySpan<byte> buffer) { lock (gate) { base.Write(buffer); } }
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) { Write(buffer, offset, count); return Task.CompletedTask; }
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) { Write(buffer.Span); return ValueTask.CompletedTask; }
+    internal int Events(string name)
+    {
+        string text;
+        lock (gate) { text = System.Text.Encoding.UTF8.GetString(ToArray()); }
+        return text.Split($"\"ev\":\"{name}\"").Length - 1;
     }
 }
