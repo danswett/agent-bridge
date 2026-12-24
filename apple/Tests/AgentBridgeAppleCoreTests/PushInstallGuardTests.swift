@@ -22,6 +22,7 @@ private final class LoggingStore: PushKeyStore, @unchecked Sendable {
         if failRemove { throw PushKeyCustodyError.store }
         try inner.remove(name)
     }
+
     func names(prefix: String) throws -> [String] { log.append("names"); return try inner.names(prefix: prefix) }
 }
 

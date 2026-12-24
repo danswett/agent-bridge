@@ -76,6 +76,10 @@ public enum PushInstallGuard {
     /// earlier install left behind, before any custody read. If the wipe fails it throws and leaves
     /// the marker unset, so no custody opens and the next launch retries.
     public static func open(store: any PushKeyStore, marker: any PushInstallMarker) throws -> NativePushKeyCustody {
+        if !marker.isPresent() {
+            for name in try store.names(prefix: "") { try store.remove(name) }
+            marker.record()
+        }
         return NativePushKeyCustody(store: store)
     }
 }
