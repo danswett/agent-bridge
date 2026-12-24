@@ -10,7 +10,7 @@
 //   * a machine that can't be reached says so in a line of its own, and the others go on;
 //   * the launch panel asks which machine to launch on, starting from the one last used.
 import { h } from './dom.js';
-import { SessionListView, renderMachines, renderMachineTabs } from './views.js';
+import { SessionListView, forgetMachineHealth, renderMachines, renderMachineTabs } from './views.js';
 import { LaunchPanel } from './launch-view.js';
 import { AnswerService } from '../answer-service.js';
 import { keepAnswers } from '../answer-state.js';
@@ -247,6 +247,7 @@ export class SessionsPage {
       waiting: (on) => this.shell?.setAttention('launch', on),
       sessions: (hostId) => hosts.sessions.list().filter((e) => e.hostId === hostId).map((e) => e.session.id),
       session: (hostId, id) => hosts.sessions.get(hostId, id),
+      titles: () => hosts.sessions.list().map((e) => e.session.title).filter(Boolean),
     });
     this.launchOptions.watch((hostId) => this.launchPanel.cacheChanged(hostId));
     this.order = new SessionOrder({ storage });
@@ -341,6 +342,7 @@ export class SessionsPage {
       // A session registered may be the one a launch's machine was busy with, or the one a launch
       // reported unconfirmed started (#896).
       if (c?.type === 'upsert') { this.launchPanel.sessionSeen(c.hostId, hosts.sessions.get(c.hostId, c.id)); }
+      this.launchPanel.rosterChanged?.();
       if (c?.type === 'upsert') { this.replies.sessionSeen?.(c.hostId, hosts.sessions.get(c.hostId, c.id)); }
       // A question that came or went in the session shown is said again (sessions.focus).
       if (c?.type === 'upsert') { this.#reportOpen(); }
@@ -603,8 +605,11 @@ export class SessionsPage {
   showSession(id, hostId = null) {
     const card = this.view.card(hostId, id);
     if (!card) { return false; }
-    // A launch whose session search would hide: the search goes, and the session shows.
-    if (this.view.hidden(card)) { this.shell?.closeSearch(); }
+    // Explicit navigation (including a finished-watch link) wins over filters hiding its row.
+    if (this.view.hidden(card)) {
+      this.shell?.closeSearch();
+      if (this.view.needsOnly) { this.view.setNeedsOnly(false); }
+    }
     // Its question, or what it was opened for, is in the conversation, which a tab may hide.
     card.setTab('conversation');
     this.#choose(card);
@@ -881,6 +886,7 @@ export class SessionsPage {
       for (const id of this.#loadClients.keys()) { void loads.detach(id).catch((e) => console.error(e)); }
       this.#loadClients.clear();
     }
+    forgetMachineHealth(this.$('machine-list'));
     this.#sortPopup.close(false);
     this.#sortEvents?.abort();
     this.view.stopRecent();
@@ -1255,7 +1261,7 @@ export class SessionsPage {
       facts: this.facts,
       sessions: (id) => cards.get(id)?.sessions ?? [],
       health: (id) => cards.get(id)?.health ?? null,
-      roster: (id) => { const c = cards.get(id); return c ? { complete: c.complete, total: c.total } : null; },
+      roster: (id) => { const c = cards.get(id); return c ? { complete: c.complete, total: c.total, verified: c.verified } : null; },
       load: (id) => this.#loads?.load(id) ?? null,
       known: connection.known ?? null,
       forget: this.forget,
