@@ -36,8 +36,8 @@ public sealed partial class SettingsViewModel
         var result = Received.Read<LaunchResult>(await host.CallAsync(HostOps.LaunchFolder,
             new { path = consent.Path, baseline = consent.Baseline, confirmed = true, request = Guid.NewGuid().ToString("D") },
             TimeSpan.FromSeconds(120), knownHost: true, onlyTo: consent.Host, out _));
-        if (result.Outcome is not (LaunchOutcome.Started or LaunchOutcome.Unconfirmed))
-        { throw new InvalidOperationException($"Launch-folder settings may have been saved, but Copilot did not open: {result.Reason}"); }
+        if (result.Outcome != LaunchOutcome.Started && (result.Outcome != LaunchOutcome.Unconfirmed || result.Trust is null))
+        { throw new InvalidOperationException($"Launch-folder settings may have been saved. Copilot launch was not confirmed: {result.Reason}"); }
         LaunchFolderOpened?.Invoke();
     });
 }
