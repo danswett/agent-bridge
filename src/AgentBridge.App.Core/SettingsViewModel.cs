@@ -165,7 +165,8 @@ public sealed partial class SettingsViewModel : Observable
         LinkState.Connected => $"Running (pid {Status?.ProcessId}, since {Status?.StartedAt.ToLocalTime():g})"
             + (Status?.PathWarning is { } warning ? $" - {warning}" : "")
             + (Status?.SenderCustody is { } custody ? $" - {custody}" : "")
-            + (Status?.InboxStore is { } inbox ? $" - {inbox}" : ""),
+            + (Status?.InboxStore is { } inbox ? $" - {inbox}" : "")
+            + (Status?.AgentsConfig is { } agents ? $" - {agents}" : ""),
         LinkState.Refused => $"The host refused this app: {host.StateDetail}",
         LinkState.NotRunning => manager.HostInstalled ? "Not running" : "Not installed beside the app",
         _ => host.StateDetail is { } d ? $"Connecting… ({d})" : "Connecting…",
