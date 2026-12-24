@@ -53,12 +53,14 @@ public struct KeychainPushKeyStore: PushKeyStore {
     func query(account: String?) -> [CFString: Any] {
         var query: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: Self.service,
                                       kSecUseDataProtectionKeychain: true, kSecAttrSynchronizable: false]
+        if let accessGroup { query[kSecAttrAccessGroup] = accessGroup }
         if let account { query[kSecAttrAccount] = account }
         return query
     }
 
+    /// Readable after first unlock so the A9 extension can decrypt while the device is locked; never migrates off-device.
     static func saveAttributes(_ data: Data) -> [CFString: Any] {
-        [kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        [kSecValueData: data, kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
     }
 }
 
