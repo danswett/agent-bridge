@@ -747,6 +747,47 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Empty(busy.Channel.Sent);
     }
 
+    // #9148: a keeper that said it can be asked is asked to end only between turns, never sent keeper.end. One that finds a turn open (a
+    // turn that began after the rows were read) refuses the stop busy and keeps its session as it was; the rest, already ending, stay
+    // suspended and are resumed once their keepers exit. Once every keeper answers ending, the stop goes on.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task An_update_never_ends_a_keeper_that_finds_a_turn_open()
+    {
+        var headless = Open();
+        var (idle, busy) = (await Named(headless), await Named(headless));
+        foreach (var k in new[] { idle, busy })
+        {
+            var ends = System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends));
+            Assert.NotNull(headless.Channels.Report(k.Channel, ends, DateTimeOffset.UtcNow));
+        }
+        void Answer((Guid Key, string Session, KeeperChannelsTests.Chan Channel) k, bool ending, string? turn = null) => Assert.NotNull(headless.Channels.EndResult(k.Channel,
+            System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(k.Key, ending, turn))));
+        IReadOnlyList<KeeperProcess>? resumed = null;
+        headless.LinkLost = ended => resumed = ended;
+        string[] asked = [AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Event];
+
+        var stop = headless.SuspendForUpdateAsync();
+        await Until(() => idle.Channel.Sent.Count == 1 && busy.Channel.Sent.Count == 1);
+        Answer(idle, true);
+        Answer(busy, false, "t9");
+        var refused = await Assert.ThrowsAsync<TurnsBusyException>(() => stop);
+        Assert.Contains($"headless session {busy.Session[..8]} found turn t9 open", refused.Message);
+        Assert.Equal(asked, idle.Channel.Sent);
+        Assert.Equal(asked, busy.Channel.Sent);
+        Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Registered));
+        Assert.Equal([Keeper], resumed);
+
+        busy.Channel.Sent.Clear();
+        stop = headless.SuspendForUpdateAsync();
+        await Until(() => busy.Channel.Sent.Count == 1);
+        Answer(busy, true);
+        var suspension = (await stop)!;
+        Assert.Equal([Keeper], suspension.Ended);
+        Assert.True(suspension.Complete);
+        Assert.Equal(asked, busy.Channel.Sent);
+        Assert.True(Store()!.Launch(busy.Key)!.Suspended);
+    }
+
     // #8864 with the real fence (Q6): a turn still running at a person's press gets the reply it needs delivered while turns are waited for,
     // commits, and the update then fences and suspends every session.
     [Fact]

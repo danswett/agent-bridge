@@ -569,7 +569,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             if (held is null && Interlocked.Exchange(ref carried, null) is { } carry) { GiveBack(carry.Store, carry.Holds); }
             if (Existing() is not { } current) { return new([], true); }
             var keepers = Connected(current);
-            IReadOnlyList<Guid> suspended;
+            IReadOnlyList<KeeperHold> suspended;
             if (held is null)
             {
                 if (keepers.Count == 0) { return new([], true); }
@@ -596,17 +596,27 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     throw new TurnsBusyException(busy.Count,
                         $"{busy.Count} headless session{(busy.Count == 1 ? "" : "s")} began a turn while the update waited", resumed: true);
                 }
-                foreach (var h in holds) { keepers[h.Request] = h.Keeper; }
-                suspended = [.. holds.Select(h => h.Request)];
+                suspended = [.. holds];
                 foreach (var h in holds) { holding.TryRemove(h.Request, out _); }
                 holds = [];
                 if (suspended.Count == 0) { return new([], true); }
             }
             using var bound = new CancellationTokenSource(EndSend);
-            var sent = await Task.WhenAll(suspended.Select(request => Channels.EndAsync(request, bound.Token)
-                .ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default)));
-            var missed = sent.Count(s => !s);
-            var ended = suspended.Select(request => Process(keepers[request])).OfType<KeeperProcess>().ToList();
+            var sent = await Task.WhenAll(suspended.Select(h => EndForUpdateAsync(h.Request, bound.Token, ct)));
+            if (suspended.Zip(sent).Where(s => s.Second.Open).ToList() is { Count: > 0 } open)
+            {
+                // #9148: a turn began after the rows were read. Its session is given back as it was; the rest, ending or unreached, stay
+                // suspended and are resumed once their keepers exit, as after an abandoned stop. The update waits and tries again.
+                GiveBack(current, [.. open.Select(o => o.First)]);
+                LinkLost?.Invoke([.. suspended.Except(open.Select(o => o.First)).Select(h => Process(h.Keeper)).OfType<KeeperProcess>()]);
+                var (first, answer) = open[0];
+                var why = $"headless session {first.Session[..Math.Min(8, first.Session.Length)]} found turn {answer.Turn ?? "?"} open"
+                    + (open.Count > 1 ? $" (and {open.Count - 1} more)" : "");
+                log($"not stopping for the update yet: {why}");
+                throw new TurnsBusyException(open.Count, why, resumed: true);
+            }
+            var missed = sent.Count(s => !s.Sent);
+            var ended = suspended.Select(h => Process(h.Keeper)).OfType<KeeperProcess>().ToList();
             log(missed == 0 ? $"suspended {ended.Count} headless keeper(s) for the update; the new host resumes their sessions"
                 : $"not stopping for the update yet: {missed} suspended headless keeper(s) could not be asked to end; all are resumed once they have exited");
             return new(ended, missed == 0);
@@ -618,6 +628,20 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             return null;
         }
         finally { suspending.Release(); }
+    }
+
+    // #9148: a keeper that said it can be asked is asked to end only between turns (KeeperChannels.EndIfBetweenAsync); any other is sent
+    // keeper.end. Sent: it is ending. Open: it found a turn open, did not answer in time, or the wait was cancelled; it is not ending.
+    async Task<(bool Sent, bool Open, string? Turn)> EndForUpdateAsync(Guid request, CancellationToken bound, CancellationToken ct)
+    {
+        var asks = Channels.EndsBetween(request);
+        try
+        {
+            if (!asks) { return (await Channels.EndAsync(request, bound), false, null); }
+            return await Channels.EndIfBetweenAsync(request, ct) switch { null => (false, false, null), { Ending: true } => (true, false, null), var a => (false, true, a.Turn) };
+        }
+        catch (OperationCanceledException) when (asks) { return (false, true, null); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return (false, false, null); }
     }
 
     // #8439 part 2: taken by an update's suspension and by a refresh, so one keeper at most is refreshed at a time and never beside an update.

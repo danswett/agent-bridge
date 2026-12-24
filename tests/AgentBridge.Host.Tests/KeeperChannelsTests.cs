@@ -249,4 +249,49 @@ public sealed class KeeperChannelsTests
             Assert.Equal("1.0.1", channels.ReleaseOf(key));
         }
     }
+
+    static JsonElement Ends(Guid request) => JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null, KeeperEndIfBetween.Ends));
+    static JsonElement Answer(Guid request, bool ending, string? turn = null) => JsonSerializer.SerializeToElement(KeeperEndIfBetween.Payload(request, ending, turn));
+
+    // #9148: end-if-between is asked only of a keeper whose last report on this connection said it can be, and is answered only by that
+    // keeper while asked. No answer in time, or a connection that closes first, is turn-open; the host never infers ending.
+    [Fact]
+    public async Task End_if_between_is_asked_only_of_a_keeper_that_said_it_can_and_no_answer_is_a_turn_open()
+    {
+        var channels = new KeeperChannels(s => s == Session ? request : null) { EndAnswer = TimeSpan.FromMilliseconds(200) };
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        Assert.NotNull(channels.Report(keeper, Turn(request, null), DateTimeOffset.UtcNow));
+        Assert.False(channels.EndsBetween(request));
+        Assert.Equal("reported", Result(channels.Report(keeper, Ends(request), DateTimeOffset.UtcNow)));
+        Assert.True(channels.EndsBetween(request));
+        Assert.Equal("unexpected", Reason(channels.EndResult(keeper, Answer(request, true))));
+
+        var asked = channels.EndIfBetweenAsync(request, default);
+        Assert.Equal([KeeperEndIfBetween.Event], keeper.Sent);
+        Assert.Equal("not-registered", Reason(channels.EndResult(new Chan(), Answer(request, true))));
+        Assert.Equal("bad-argument", Reason(channels.EndResult(keeper, JsonSerializer.SerializeToElement(new { request = request.ToString("D"), result = "maybe" }))));
+        Assert.Equal("taken", Result(channels.EndResult(keeper, Answer(request, false, "t2"))));
+        Assert.Equal(new KeeperEndAnswer(false, "t2"), await asked);
+        Assert.True(channels.Live(request));
+
+        Assert.Equal(new KeeperEndAnswer(false, null), await channels.EndIfBetweenAsync(request, default));
+        Assert.Equal("unexpected", Reason(channels.EndResult(keeper, Answer(request, true))));
+        asked = channels.EndIfBetweenAsync(request, default);
+        Assert.Equal("taken", Result(channels.EndResult(keeper, Answer(request, true))));
+        Assert.Equal(new KeeperEndAnswer(true, null), await asked);
+        Assert.False(channels.Live(request));
+
+        // A report without it (a reconnect's first, or an older keeper) is not asked; a connection that closes while asked is turn-open.
+        Assert.NotNull(channels.Report(keeper, Turn(request, null), DateTimeOffset.UtcNow));
+        Assert.False(channels.EndsBetween(request));
+        var fresh = new Chan();
+        channels.Registered(request, fresh);
+        Assert.False(channels.EndsBetween(request));
+        Assert.NotNull(channels.Report(fresh, Ends(request), DateTimeOffset.UtcNow));
+        asked = channels.EndIfBetweenAsync(request, default);
+        fresh.Closing.SetResult();
+        Assert.Equal(new KeeperEndAnswer(false, null), await asked);
+        Assert.Null(await channels.EndIfBetweenAsync(request, default));
+    }
 }

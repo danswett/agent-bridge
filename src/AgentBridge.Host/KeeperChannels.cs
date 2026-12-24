@@ -21,6 +21,11 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     readonly ConcurrentDictionary<Guid, string?> releases = new();
     // Q2 (#8622): each connection already sent keeper.end, forgotten when it closes; a reconnect is not ending.
     readonly ConcurrentDictionary<Guid, IProtocolChannel> ending = new();
+    // #9148: each connection whose last keeper.turn said it ends between turns on request, and the end-if-between asked on each, awaiting
+    // its answer; both forgotten when it closes.
+    readonly ConcurrentDictionary<Guid, IProtocolChannel> between = new();
+    readonly ConcurrentDictionary<Guid, (IProtocolChannel Channel, TaskCompletionSource<KeeperEndAnswer> Answer)> asked = new();
+    public TimeSpan EndAnswer { get; init; } = TimeSpan.FromSeconds(5);
     readonly Lock gate = new();
 
     public void Registered(Guid request, IProtocolChannel channel) => Register(request, channel, null);
@@ -46,6 +51,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
             {
                 if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); releases.TryRemove(request, out var _); }
                 ending.TryRemove(new(request, channel));
+                between.TryRemove(new(request, channel));
             }
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
@@ -83,6 +89,12 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         }
         if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
         { return Refused("not-registered", "no keeper is registered for that request on this connection"); }
+        lock (gate)
+        {
+            if (data.TryGetProperty("ends", out var ends) && ends.ValueKind == JsonValueKind.String && ends.GetString() == KeeperEndIfBetween.Ends
+                && channels.TryGetValue(request, out var still) && ReferenceEquals(still, channel)) { between[request] = channel; }
+            else { between.TryRemove(new(request, channel)); }
+        }
         turns.TryGetValue(request, out var was);
         if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
         {
@@ -146,6 +158,55 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
 
     public Task<bool> EndAsync(Guid request, CancellationToken ct) => SendAsync(request, KeeperServe.End, ct);
 
+    // #9148: the launch's keeper said, on its connection now, that it can be asked to end only between turns.
+    public bool EndsBetween(Guid request)
+    {
+        lock (gate) { return channels.TryGetValue(request, out var channel) && channel.IsOpen && between.TryGetValue(request, out var said) && ReferenceEquals(channel, said); }
+    }
+
+    // #9148: asks the keeper to end only if its session is between turns, and waits up to EndAnswer for its keeper.end-result. Null when no
+    // keeper was reached (as EndAsync's false); no answer in time, or the connection closing first, is turn-open: ending is never inferred.
+    public async Task<KeeperEndAnswer?> EndIfBetweenAsync(Guid request, CancellationToken ct)
+    {
+        if (!channels.TryGetValue(request, out var channel) || !channel.IsOpen) { return null; }
+        var answer = new TaskCompletionSource<KeeperEndAnswer>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!asked.TryAdd(request, (channel, answer))) { return new(false, null); }
+        try
+        {
+            try { await channel.SendEventAsync(KeeperEndIfBetween.Event, null, ct); }
+            catch (Exception e) when (e is IOException or ObjectDisposedException) { return null; }
+            using var within = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            within.CancelAfter(EndAnswer);
+            try { await Task.WhenAny(answer.Task, channel.Closed).WaitAsync(within.Token); } catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+            if (!answer.Task.IsCompletedSuccessfully) { return new(false, null); }
+            if (answer.Task.Result.Ending)
+            {
+                lock (gate) { if (channels.TryGetValue(request, out var now) && ReferenceEquals(now, channel)) { ending[request] = channel; } }
+            }
+            return answer.Task.Result;
+        }
+        finally { asked.TryRemove(new(request, (channel, answer))); }
+    }
+
+    // #9148: the keeper's keeper.end-result, taken only over its own registered connection while an end-if-between is asked there.
+    public object EndResult(IProtocolChannel channel, JsonElement data)
+    {
+        JsonElement t = default;
+        if (data.ValueKind != JsonValueKind.Object
+            || !data.TryGetProperty("request", out var r) || r.ValueKind != JsonValueKind.String || !Guid.TryParseExact(r.GetString(), "D", out var request)
+            || !data.TryGetProperty("result", out var v) || v.ValueKind != JsonValueKind.String || v.GetString() is not (KeeperEndIfBetween.Ending or KeeperEndIfBetween.TurnOpen)
+            || data.TryGetProperty("turn", out t) && (t.ValueKind != JsonValueKind.String || t.GetString() is { Length: 0 or > 64 } || v.GetString() == KeeperEndIfBetween.Ending))
+        {
+            return Refused("bad-argument", "keeper.end-result needs a request, a result (ending or turn-open) and, with turn-open, an optional turn");
+        }
+        if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
+        { return Refused("not-registered", "no keeper is registered for that request on this connection"); }
+        if (!asked.TryGetValue(request, out var waiting) || !ReferenceEquals(waiting.Channel, channel)
+            || !waiting.Answer.TrySetResult(new(v.GetString() == KeeperEndIfBetween.Ending, t.ValueKind == JsonValueKind.String ? t.GetString() : null)))
+        { return Refused("unexpected", "no end-if-between is waiting for an answer on this connection"); }
+        return new { result = "taken" };
+    }
+
     // Q2 (#8622): the launch's keeper is still connected and was never asked to end (by a person's end or a refresh), so a refresh may end and
     // resume it. One that closed since, which forgets its ending mark, or that was asked to end, is not.
     public bool Live(Guid request)
@@ -169,3 +230,6 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         return true;
     }
 }
+
+// #9148: a keeper's answer to keeper.end-if-between: ending, or not, with the open turn it named.
+public sealed record KeeperEndAnswer(bool Ending, string? Turn);
