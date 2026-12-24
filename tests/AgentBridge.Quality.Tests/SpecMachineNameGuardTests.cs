@@ -26,12 +26,13 @@ public class SpecMachineNameGuardTests
         "pwa/test/scroll-hang.spec.mjs",
     ];
 
-    static readonly Regex MachineName = new(@"VM[1-9]|DSWETT-|dswett-arm|ARM8|dswett_dev_vm", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    static readonly Regex MachineName = new(@"VM[1-9]|DSWET[T]-|AR[M]8|dswett_dev_v[m]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     [Fact]
     public void Tests_and_specs_name_no_real_machine()
     {
-        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var root = AppContext.BaseDirectory;
+        while (!File.Exists(Path.Combine(root, "AgentBridge.slnx"))) { root = Path.GetDirectoryName(root) ?? throw new InvalidOperationException("No AgentBridge.slnx above the test's output."); }
         var hits = Files.SelectMany(file => File.ReadAllLines(Path.Combine(root, file))
                 .Select((line, i) => (file, line: i + 1, text: line))
                 .Where(l => MachineName.IsMatch(l.text)))
