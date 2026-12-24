@@ -1,5 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using AgentBridge.Host.Fleet;
+using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
@@ -8,6 +10,11 @@ internal sealed class ReviewClaimHostActions(HttpClient http, Func<AgentCredenti
     Func<AgentCredential, JsonElement, Task<LaunchResult>> launch, string folder) : IReviewClaimActions
 {
     public const string Principal = "review-sweeper";
+    public IRoleSeatClient? Seats { get; set; }
+    public IScopedFleetRoster? Roster { get; set; }
+    // Built after the sweeper starts (the lite sender comes later in host startup), so set once it exists.
+    public ILiteSender? Sender { get; set; }
+    public Action<string>? Log { get; set; }
 
     public bool RelaunchOff => HostSettings.Load(folder) is not ({ Agents.ReviewRelaunchWorkspace: not null }, null);
 

@@ -2,6 +2,8 @@ using System.Net;
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Launch;
+using AgentBridge.Host.Fleet;
+using AgentBridge.Host.Lite;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
@@ -169,5 +171,83 @@ public sealed class ReviewClaimRelaunchTests : IDisposable
         Assert.Equal(!config.Contains("relaunchWorkspace"), host.RelaunchOff);
         Assert.Null(await host.RelaunchAsync(ReviewClaimSweeper.Parse(Key)!, "Review it.", CancellationToken.None));
         Assert.Empty(sent);
+    }
+
+    const string Holder = "6ad257a4-ad2b-418d-9e4f-768c03114e23";
+    const string HolderNode = "agent_bridge_6ad257a4ad2b418d";
+
+    sealed class Seats(SeatHolder holder) : IRoleSeatClient
+    {
+        public readonly List<string> Read = [];
+        public Task<SeatHolder> ReadAsync(string roleName, CancellationToken ct = default) { Read.Add(roleName); return Task.FromResult(holder); }
+        public Task<SeatList> ReadAllAsync(CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<string?> EndAsync(string roleName, string sessionId, CancellationToken ct = default) => throw new NotSupportedException();
+    }
+
+    sealed class Roster(params FleetMachine[] machines) : IScopedFleetRoster
+    {
+        public Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<FleetMachine>>(machines);
+        public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct) => Task.FromResult(new FleetRosterSnapshot("account-a", machines));
+    }
+
+    sealed class Sender(LiteKind kind) : ILiteSender
+    {
+        public bool Throws;
+        public readonly List<(AgentCredential Caller, LiteSendInput Input)> Sent = [];
+        public Task<LiteOutcome> SendAsync(AgentCredential caller, LiteSendInput input, CancellationToken ct)
+        {
+            Sent.Add((caller, input));
+            return Throws ? throw new IOException("relay gone") : Task.FromResult(new LiteOutcome(kind, null, "r"));
+        }
+    }
+
+    static FleetMachine Machine(string node) =>
+        new("dev-quality", true, [new FleetSession(node, "Quality", "idle", DateTimeOffset.UnixEpoch, SessionId: Holder)]);
+
+    // P2c: a claim that died twice is escalated with one send to the holder of agents.reviewClaims.escalateRole's seat, found in the
+    // roster by its full session id and sent to its node with that seat, as the host's review-sweeper caller.
+    [Fact]
+    public async Task The_escalation_is_one_seat_fenced_send_to_the_escalate_role_holder_as_the_host_caller()
+    {
+        var (host, _, caller) = HostActions("""{"agents":{"reviewClaims":{"escalateRole":"quality"}}}""");
+        var seats = new Seats(new(null, RoleSeatId.For("quality"), Holder, 4));
+        var sender = new Sender(LiteKind.Queued);
+        (host.Seats, host.Roster, host.Sender, host.Log) = (seats, new Roster(Machine(HolderNode)), sender, lines.Add);
+
+        Assert.True(await host.EscalateAsync(ReviewClaimSweeper.Parse(Key)!, "A reader is needed.", CancellationToken.None));
+
+        Assert.Equal(["quality"], seats.Read);
+        var (who, input) = Assert.Single(sender.Sent);
+        Assert.Same(caller, who);
+        Assert.Equal(("dev-quality", HolderNode, "A reader is needed.", new RoleSeatPut(RoleSeatId.For("quality"), 4, Holder)),
+            (input.Machine, input.Session, input.Text, input.Seat));
+        Assert.Empty(lines);
+    }
+
+    // P2c: no role set, an unread seat, no holder, no roster row, or a send that is refused or throws: one log line, no retry, false.
+    [Theory]
+    [InlineData("no-role", 0, 0)]
+    [InlineData("seat-error", 1, 0)]
+    [InlineData("no-holder", 1, 0)]
+    [InlineData("no-row", 1, 0)]
+    [InlineData("send-refused", 1, 1)]
+    [InlineData("send-error", 1, 1)]
+    public async Task A_failed_escalation_logs_its_reason_once_and_is_never_retried(string reason, int seatReads, int sends)
+    {
+        var (host, _, _) = HostActions(reason == "no-role" ? "{}" : """{"agents":{"reviewClaims":{"escalateRole":"quality"}}}""");
+        var seats = new Seats(reason switch
+        {
+            "seat-error" => new("unavailable", RoleSeatId.For("quality"), null, 0),
+            "no-holder" => new(null, RoleSeatId.For("quality"), null, 0),
+            _ => new(null, RoleSeatId.For("quality"), Holder, 4),
+        });
+        var sender = new Sender(reason == "send-refused" ? LiteKind.Refused : LiteKind.Delivered) { Throws = reason == "send-error" };
+        (host.Seats, host.Roster, host.Sender, host.Log) = (seats, new Roster(Machine(reason == "no-row" ? "agent_bridge_0000000000000000" : HolderNode)), sender, lines.Add);
+
+        Assert.False(await host.EscalateAsync(ReviewClaimSweeper.Parse(Key)!, "A reader is needed.", CancellationToken.None));
+
+        Assert.Equal((seatReads, sends), (seats.Read.Count, sender.Sent.Count));
+        Assert.Equal($"review-claim escalation not sent claim={Key} reason={reason}", Assert.Single(lines));
     }
 }
