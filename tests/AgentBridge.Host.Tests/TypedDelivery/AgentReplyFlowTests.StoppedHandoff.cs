@@ -435,6 +435,8 @@ public sealed partial class AgentReplyFlowTests
         var service = Replier();
         service.UseMarks(marks);
         console.Rows = CodexIdle();
+        // The agent records the reply, so the fenced send leaves no mark of its own (main's #8812 MarkLeft); only the old mark is judged.
+        console.OnInject = plan => Fixture.Append(rollout, CodexPrompt(Typed(plan)));
         var seen = clock.GetTimestamp();
 
         var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message",
