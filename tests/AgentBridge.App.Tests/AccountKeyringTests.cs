@@ -250,7 +250,7 @@ public sealed class AccountKeyringTests
     [Fact]
     public void A_pending_entry_with_a_lone_surrogate_is_dropped_not_the_manifest()
     {
-        var m = AccountKeyring.ReadManifest(PwaManifest(), Account)!;
+        var m = AccountKeyring.ReadManifest(FromPwa("served", 2).Item1.Rows["manifest/p1"].Body, Account)!;
         var bad = AccountKeyring.EncodeManifest(m with { Pending = [new(new string('a', 32), "\ud800")] });
         Assert.Contains("\\ud800", Encoding.UTF8.GetString(bad));
 
