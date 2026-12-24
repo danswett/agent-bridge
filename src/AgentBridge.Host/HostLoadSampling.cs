@@ -13,8 +13,8 @@ public static class HostLoadSampling
         return sampler;
     }
 
-    // Five-second samples while something reads them: relay load sharing, Home Assistant, or the R5 host health watch (#6579), whose
+    // Five-second samples while something reads them: relay load sharing, the dashboard connector, or the R5 host health watch (#6579), whose
     // samples go stale after 30 seconds and would never see sustained high CPU at the idle minute cadence.
-    public static bool Demand(HostSettings settings, bool relay, bool homeAssistant, bool watch) =>
-        (relay && settings.LoadEnabled) || homeAssistant || watch;
+    public static bool Demand(HostSettings settings, bool relay, bool dashboard, bool watch) =>
+        (relay && settings.LoadEnabled) || dashboard || watch;
 }
