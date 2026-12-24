@@ -158,10 +158,14 @@ it refuses and reads nothing, and it never falls through to another session's in
   has. It is the same boundary as an id-named read today. **New:** the immediate peer's integrity
   level must equal the host's (`TargetGuard.IntegrityLevel`). An unreadable level refuses with
   `ancestry-unreadable`.
-- **PID reuse.** Each step of the walk must have started no later than its child (one second of
-  slack), and a session matches only on its process id and its start time within one second.
-  A reused id ends the walk or fails to match. A missing start time refuses with
-  `ancestry-unreadable`. Unchanged.
+- **PID reuse.** A session matches only on its process id and its start time within one second,
+  and the walk ends at a parent that started more than one second after its child, so a reused id
+  ends the walk or fails to match. Today that ordering check runs only when both start times can be
+  read (`ProcessChain.Walk`), and `MailboxReader.Bind` refuses a missing start time with
+  `ancestry-unreadable` only for a process that is a live session's. An intermediate step whose
+  start time cannot be read therefore passes. **New:** every step from the peer up to the matched
+  session must have a readable start time, or the read refuses with `ancestry-unreadable`. A fake
+  process-table test covers an intermediate step with no start time.
 - **A different user or integrity level in the chain.** **New:** every process from the peer up
   to the matched session must run as the host's user at the host's integrity level. A step whose
   owner or level cannot be read refuses with `ancestry-unreadable`, and any other user or level
