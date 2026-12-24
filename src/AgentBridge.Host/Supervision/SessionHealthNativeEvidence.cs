@@ -7,14 +7,24 @@ namespace AgentBridge.Host.Supervision;
 internal sealed class SessionHealthNativeEvidence(string profile, AgentCredentials? credentials)
 {
     readonly Guid run = Guid.NewGuid();
+    // Quiet working turns seen last pass; the next pass must find the same process and transcript before marking.
+    Dictionary<string, Stall> stalls = [];
+    // Covers the reaper's 15-minute safety pass when no session event nudges it sooner.
+    static readonly TimeSpan Reconfirm = TimeSpan.FromMinutes(20);
+    sealed record Stall(SessionProcess Process, DateTimeOffset? Answered, DateTimeOffset? Activity, DateTimeOffset At);
 
-    public Func<SessionStopSafety, long, DateTimeOffset, SessionReaperHealthFact> Capture()
+    public Func<SessionStopSafety, long, DateTimeOffset, SessionReaperHealthFact> Capture(SessionReaperSettings? config = null)
     {
         var live = credentials?.ObserveLiveLaunches();
-        return (row, revision, at) => Read(row, revision, at, live);
+        var prior = stalls;
+        var next = stalls = [];
+        TimeSpan? quiet = config is { StalePolicy: true, UnresponsiveEvidence: true }
+            ? TimeSpan.FromMinutes(config.UnresponsiveQuietMinutes) : null;
+        return (row, revision, at) => Read(row, revision, at, live, quiet, prior, next);
     }
 
-    SessionReaperHealthFact Read(SessionStopSafety row, long revision, DateTimeOffset at, IReadOnlySet<AgentCredential>? live)
+    SessionReaperHealthFact Read(SessionStopSafety row, long revision, DateTimeOffset at, IReadOnlySet<AgentCredential>? live,
+        TimeSpan? quiet, Dictionary<string, Stall> prior, Dictionary<string, Stall> next)
     {
         var process = row.Process ?? new(0, null);
         var launch = live is null ? null : credentials?.ObserveLaunch(row.Session.Id, process, at, live);
@@ -27,11 +37,28 @@ internal sealed class SessionHealthNativeEvidence(string profile, AgentCredentia
         var busy = SessionReaperNativeEvidence.Busy(session);
         var error = session.Attention is { Kind: AttentionKind.Error, Failure: { } failure } attention
             && attention.Since >= process.StartedAt && attention.Since <= at ? failure : null;
+        // No progress and no transcript record for the quiet period, seen twice on the same process: a notice, never a kill.
+        DateTimeOffset? stalled = null;
+        var exhausted = false;
+        if (quiet is { } wait && session is { Status: SessionStatus.Working, AnsweredAt: { } answered, LastActivityAt: { } activity }
+            && !question && !busy && error is null)
+        {
+            var last = answered > activity ? answered : activity;
+            if (last >= process.StartedAt && at - last >= wait)
+            {
+                stalled = last;
+                var seen = new Stall(process, answered, activity, at);
+                exhausted = prior.TryGetValue(session.Id, out var before) && before with { At = at } == seen
+                    && at > before.At && at - before.At <= Reconfirm;
+                next[session.Id] = seen;
+            }
+        }
         return new(identity, new(identity, run, revision, revision, at, at.AddMinutes(2))
         {
-            Complete = true, Working = session.Status == SessionStatus.Working, BackgroundWork = busy,
-            Question = question, Error = error,
-            Since = session.Attention?.Since is { } since && since > session.StatusSince ? since : session.StatusSince,
+            Complete = true, Working = session.Status == SessionStatus.Working && !exhausted, BackgroundWork = busy,
+            Question = question, Error = error, BoundedProbeExhausted = exhausted,
+            Since = exhausted ? stalled
+                : session.Attention?.Since is { } since && since > session.StatusSince ? since : session.StatusSince,
             VerifiedIdle = session.Status == SessionStatus.Idle && !question && !busy && session.Attention is null
                 && session.StatusSince >= process.StartedAt,
         });

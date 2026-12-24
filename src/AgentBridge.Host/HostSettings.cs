@@ -121,11 +121,21 @@ public sealed record HostSettings(bool RemoteApproval)
 
     // The AP5-lite settings as config.json says now, for a caller that must not need a restart:
     // read afresh on each call, and off for anything that cannot be read with confidence.
+    // Restrictions read as an agent launch reads them (#6840): a typo never turns the Phase-2 gates back on.
     public static AgentMessagingSettings CurrentAgentMessaging(string folder)
     {
         var (settings, problem) = Load(folder);
-        return settings.AgentMessaging with { RestrictionsOff = problem is null && settings.AgentsProblems.Count == 0 && !settings.Agents.Restrictions };
+        return settings.AgentMessaging with { RestrictionsOff = ReadRestrictionsOff(folder, settings, problem) };
     }
+
+    // #6840 done-when 2: an unreadable file or a fatal agents problem keeps the last valid restrictions setting read for this folder, and
+    // with none yet the Phase-1 default "off": a parse problem never flips to restricted. The kill switches fail closed on their own.
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> LastRestrictionsOff = new(StringComparer.OrdinalIgnoreCase);
+
+    static bool ReadRestrictionsOff(string folder, HostSettings settings, string? problem) =>
+        problem is not null || settings.AgentsProblems.Any(AgentPolicy.Fatal)
+            ? LastRestrictionsOff.GetValueOrDefault(Path.GetFullPath(folder), true)
+            : !settings.Agents.Restrictions;
 
     // What agents may do on this machine (#1295, design/agent-principals.md 5.1): off unless
     // turned on here, and off whenever the section or the file cannot be read, for what reads it: a broken section stops
@@ -142,8 +152,33 @@ public sealed record HostSettings(bool RemoteApproval)
         return (settings.Agents, problem ?? (settings.AgentsProblems.Count == 0 ? null : string.Join("; ", settings.AgentsProblems)));
     }
 
-    // Phase 1 (#6382): true only when the agents section reads cleanly and agents.restrictions is not "on". Any problem keeps them on.
+    // The agents policy as an agent launch reads it (#9067): CurrentAgents, but with restrictions off only a problem that turns agents or
+    // agent launch off (AgentPolicy.Fatal) refuses; an unknown key or a value read the narrower way is said in config show and launches.
+    public static (AgentPolicy Policy, string? Problem) CurrentLaunchAgents(string folder)
+    {
+        var (settings, problem) = Load(folder);
+        var blocking = Blocking(settings);
+        return (settings.Agents, problem ?? (blocking.Count == 0 ? null : string.Join("; ", blocking)));
+    }
+
+    // Phase 1 (#6382, #6840): true unless agents.restrictions is "on". An unknown key, a value read the narrower way or a bad restrictions
+    // value is said, and leaves them off; an unreadable file or a fatal agents problem keeps the last valid setting.
     public static bool RestrictionsOff(string folder) => CurrentAgentMessaging(folder).RestrictionsOff;
+
+    // #9075: restrictions off as an agent launch reads them; since #6840 the same read as RestrictionsOff. A launch an unreadable or fatal
+    // agents section refuses is still refused "settings" (CurrentLaunchAgents).
+    public static bool LaunchRestrictionsOff(string folder) => RestrictionsOff(folder);
+
+    // The problems that refuse an agent launch (#9067, owner u74): with restrictions on, every section's; with them off, only one that turns
+    // agents, agent launch or the launch section off, or (#9075 review) drops a workspace entry while an exclusion is set, since a path left
+    // out of launch.workspaces can't be matched to the excluded label. The refusal's code is "settings", never "policy".
+    public IEnumerable<string> LaunchProblemsBlocking => Agents.Restrictions ? SectionProblems
+        : Blocking(this).Concat(LaunchProblems.Where(p => p.EndsWith(LaunchConfig.SectionOff, StringComparison.Ordinal)
+            || Agents.ExcludedWorkspaces.Count > 0 && p.StartsWith("launch.workspaces", StringComparison.Ordinal)));
+
+    // A fatal problem carries every other agents problem with it, so the refusal still names the key that turned the policy off.
+    static IReadOnlyList<string> Blocking(HostSettings s) =>
+        s.Agents.Restrictions || s.AgentsProblems.Any(AgentPolicy.Fatal) ? s.AgentsProblems : [];
 
     // Every problem a section reported, for the log, config show, and config set's check.
     public IEnumerable<string> SectionProblems => LaunchProblems.Concat(HomeAssistantProblems).Concat(UsageProblems).Concat(DevBoxProblems).Concat(AgentMessagingProblems).Concat(AgentsProblems).Concat(PermissionProblems).Concat(SecurityProblems).Concat(MessageDeliveryProblems);
@@ -200,7 +235,25 @@ public sealed record HostSettings(bool RemoteApproval)
         AgentMessaging = AgentMessagingSettings.Closed, MessageDelivery = MessageDeliverySettings.Closed,
     };
 
+    // Test only: runs after a folder's file is read and before what it says is recorded, with the folder's full path.
+    internal static Action<string>? AfterReadForTest;
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, object> ReadLocks = new(StringComparer.OrdinalIgnoreCase);
+
+    // Every successful read of the folder's file is recorded as its last valid restrictions setting, whichever reader made it (#9679 review).
+    // The read and its record are one step per folder, so two readers never record in the reverse of the order they read in.
     public static (HostSettings Settings, string? Problem) Load(string folder)
+    {
+        var key = Path.GetFullPath(folder);
+        lock (ReadLocks.GetOrAdd(key, _ => new object()))
+        {
+            var read = ReadFile(folder);
+            AfterReadForTest?.Invoke(key);
+            if (read.Problem is null && !read.Settings.AgentsProblems.Any(AgentPolicy.Fatal)) { LastRestrictionsOff[key] = !read.Settings.Agents.Restrictions; }
+            return read;
+        }
+    }
+
+    static (HostSettings Settings, string? Problem) ReadFile(string folder)
     {
         var path = Path.Combine(folder, FileName);
         string text;

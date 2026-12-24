@@ -126,7 +126,7 @@ public sealed partial class SessionCardViewModel
         // A mailbox hold past its stuck time (v1-sessions.md mailboxStuck): agent and system mail held, never typed.
         if (Line.Rule != StatusRules.Away && session.MailboxStuck is { Held: > 0 } stuck)
         {
-            var why = stuck.Reason switch { "reader-unproven" => " (inbox not read)", "probe-unfit" => " (inbox prompt doesn't fit)", "mailbox-unfiled" => " (mailbox full)", _ => "" };
+            var why = stuck.Reason switch { "reader-unproven" => " (inbox not read)", "probe-unfit" => " (inbox prompt doesn't fit)", "mailbox-unfiled" => " (mail could not be filed)", _ => "" };
             rows.Add(new("Mail stuck", $"{stuck.Held} held since {AuthState.Clock(stuck.Since)}{why}"));
         }
         if (Driven) { rows.Add(new("Driven by", DriverPrincipal ?? "an agent")); }
