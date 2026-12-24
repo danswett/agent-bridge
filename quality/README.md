@@ -2301,13 +2301,15 @@ any version and separator, then `CLEAN FULL`, with any sha it names (`@sha` or `
 head, and no `NOT CLEAN`, Opus, DELTA, REMERGE, CARRY, PARTIAL or other qualifier in any case; Copilot never counts.
 A DELTA read of the head in that same form, `CLEAN DELTA` or `DELTA CLEAN` (#9875, owner A: the review tiers' "a
 re-push after a CLEAN review is a Delta", applied here), is clean too, but only when it is backed by the pull
-request's own complete commit list (the snapshot's `history`) in the same context, from an allowed poster. A DELTA
-that names its range (one `OLD..HEAD`, HEAD a prefix of the head) needs OLD to be one commit on that list that is
-itself clean in that context: a `CLEAN FULL` read of it, or a DELTA read of it backed the same way, so the chain
-back to a FULL read is checked. A DELTA that names no range needs a clean `CLEAN FULL` receipt on any earlier
-commit, any sha it names a prefix of that commit, and trusts the reader to have covered the commits since. A DELTA
-with no such read, a base clean in the other context only, a base or FULL on a commit outside the list (a
-force-pushed head), two ranges, or a history that is missing, cut short or not ending at the head never counts,
+request's own complete commit list (the snapshot's `history`) in the same context, from an allowed poster, on a CLEAN
+FULL pair: one earlier commit where both contexts have a clean `CLEAN FULL` receipt, any sha each names a prefix of
+that commit. A DELTA that names its range (one `OLD..HEAD`, HEAD a prefix of the head) needs OLD to match exactly one
+commit on that list, receipts or not, and that commit to be itself clean in that context: a `CLEAN FULL` read on a
+paired commit, or a DELTA read of it backed the same way, so the chain back to the pair is checked. A DELTA that
+names no range needs any earlier paired commit, and trusts the reader to have covered the commits since. A DELTA
+with no such pair (each family's FULL on a different commit included), a base clean in the other context only, an
+ambiguous base, a base or FULL on a commit outside the list (a force-pushed head), two ranges, or a history that is
+missing, cut short or not ending at the head never counts,
 and any qualifier beside DELTA still fails it. The list is every commit on the pull request, so a stacked pull
 request's list includes its parent's commits, and a FULL read of the parent's head backs a DELTA on the child. One helper (`AutoArmConfig.Clean`) decides
 this for arm-check and everything that judges through it (landing-plan, merge-step); merge-rule's own verdict

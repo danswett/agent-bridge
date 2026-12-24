@@ -49,24 +49,30 @@ sealed class AutoArmConfig
     /// The one clean match for arm-check and everything that judges through it (landing-plan, merge-step): a CLEAN FULL read
     /// of the head, or a DELTA read of it ("CLEAN DELTA" or "DELTA CLEAN") backed by <paramref name="earlier"/> (this pull
     /// request's own earlier commits, oldest first, each with its allowed posters' receipts) in the same context (#9875, owner
-    /// A: README's "a re-push after a CLEAN review is a Delta", applied to merge readiness). A DELTA naming its range OLD..HEAD
-    /// needs OLD to be one commit on that list that is itself clean in the context, by a FULL read or by this same rule; one
-    /// naming no range needs a CLEAN FULL read on any earlier commit, and trusts the reader to have covered the commits since.
+    /// A: README's "a re-push after a CLEAN review is a Delta", applied to merge readiness). Its foundation is a CLEAN FULL
+    /// pair: one earlier commit where every receipt context has a CLEAN FULL read. A DELTA naming its range OLD..HEAD needs
+    /// OLD to be exactly one of <paramref name="commits"/> (the whole list, receipts or not; <paramref name="earlier"/>'s by
+    /// default) and itself clean in the context: a FULL read on a paired commit, or a DELTA by this same rule. One naming no
+    /// range needs any earlier paired commit, and trusts the reader to have covered the commits since.
     /// </summary>
-    public bool Clean(StatusFact? receipt, string head, IReadOnlyList<(string Oid, StatusFact Receipt)> earlier)
+    public bool Clean(StatusFact? receipt, string head, IReadOnlyList<(string Oid, StatusFact Receipt)> earlier, IReadOnlyList<string>? commits = null)
     {
-        if (Clean(receipt, head))
-            return true;
-        if (!Read(receipt, head, "DELTA", out var from))
-            return false;
-        var same = earlier.Where(e => e.Receipt.Context == receipt!.Context);
-        if (from is null)
-            return same.Any(e => Clean(e.Receipt, e.Oid));
-        var bases = earlier.Select(e => e.Oid).Distinct().Where(o => o.StartsWith(from, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (bases.Count != 1)
-            return false;
-        var before = earlier.TakeWhile(e => e.Oid != bases[0]).ToList();
-        return same.Any(e => e.Oid == bases[0] && Clean(e.Receipt, e.Oid, before));
+        bool Paired(string oid) => ReceiptPrefixes.Keys.All(c => earlier.Any(e => e.Oid == oid && e.Receipt.Context == c && Clean(e.Receipt, oid)));
+        var oids = commits ?? [.. earlier.Select(e => e.Oid).Distinct()];
+        bool Delta(StatusFact? delta, string at, List<(string Oid, StatusFact Receipt)> before)
+        {
+            if (!Read(delta, at, "DELTA", out var from))
+                return false;
+            if (from is null)
+                return before.Any(e => Paired(e.Oid));
+            var bases = oids.Where(o => o.StartsWith(from, StringComparison.OrdinalIgnoreCase)).Distinct().ToList();
+            if (bases.Count != 1)
+                return false;
+            var prior = before.TakeWhile(e => e.Oid != bases[0]).ToList();
+            return before.Any(e => e.Oid == bases[0] && e.Receipt.Context == delta!.Context
+                && (Clean(e.Receipt, e.Oid) ? Paired(e.Oid) : Delta(e.Receipt, e.Oid, prior)));
+        }
+        return Clean(receipt, head) || Delta(receipt, head, [.. earlier]);
     }
 
     bool Read(StatusFact? receipt, string sha, string tier) => Read(receipt, sha, tier, out _);
@@ -325,8 +331,8 @@ static class ArmCheckCommand
         // a failed receipt beneath it (merge-rule reads the REST history then), so it refuses here.
         if (MergeRuleCommand.ReceiptsHidden(config, pr))
             no.Add("incomplete a receipt context's newest status isn't an allowed poster's, so it may hide a failed receipt");
-        var earlier = EarlierReceipts(config, json, head, receiptContexts);
-        foreach (var receipt in receipts.OfType<StatusFact>().Where(r => !config.AutoArm.Clean(r, at, earlier)))
+        var earlier = EarlierReceipts(config, json, head, receiptContexts, out var commitList);
+        foreach (var receipt in receipts.OfType<StatusFact>().Where(r => !config.AutoArm.Clean(r, at, earlier, commitList)))
             no.Add($"receipt-not-clean {receipt.Context} is {receipt.State} on {head}: {receipt.Description}");
         if (threads.GetProperty("nodes").EnumerateArray().Any(t => !t.GetProperty("isResolved").GetBoolean()
             && t.GetProperty("comments").GetProperty("nodes").EnumerateArray().FirstOrDefault() is { ValueKind: JsonValueKind.Object } first
@@ -373,7 +379,7 @@ static class ArmCheckCommand
             warning = $"sensitive WHOLE={whole} is over the soft {soft}";
 
         // Guard 7: a sensitive change needs both receipts clean, each with its context's model prefix.
-        if (sensitive && !receipts.All(r => config.AutoArm.Clean(r, at, earlier)))
+        if (sensitive && !receipts.All(r => config.AutoArm.Clean(r, at, earlier, commitList)))
             no.Add($"families a sensitive change needs both receipts clean on {head}: "
                 + string.Join(", ", config.AutoArm.ReceiptPrefixes.Select(p => $"{p.Key} {p.Value}*")));
         return no;
@@ -381,14 +387,16 @@ static class ArmCheckCommand
 
     // The receipts on this pull request's own earlier commits (its complete `history`, oldest first, ending at the head),
     // each context's newest from an allowed poster. A history that is missing, cut short or not ending at the head gives
-    // none, so a DELTA read never counts on it.
-    static List<(string Oid, StatusFact Receipt)> EarlierReceipts(MergeRuleConfig config, JsonElement json, string head, string[] contexts)
+    // none, so a DELTA read never counts on it. commitList is every commit on it, receipts or not.
+    static List<(string Oid, StatusFact Receipt)> EarlierReceipts(MergeRuleConfig config, JsonElement json, string head, string[] contexts, out List<string> commitList)
     {
+        commitList = [];
         if (!json.TryGetProperty("history", out var history) || !Complete(history))
             return [];
         var commits = history.GetProperty("nodes").EnumerateArray().Select(n => n.GetProperty("commit")).ToList();
         if (commits.Count == 0 || commits[^1].GetProperty("oid").GetString() != head)
             return [];
+        commitList = [.. commits.Select(c => c.GetProperty("oid").GetString() ?? "")];
         return [.. commits.SkipLast(1)
             .Where(c => c.GetProperty("status") is { ValueKind: JsonValueKind.Object })
             .SelectMany(c => c.GetProperty("status").GetProperty("contexts").EnumerateArray().Select(x => (Oid: c.GetProperty("oid").GetString() ?? "", Status: x)))

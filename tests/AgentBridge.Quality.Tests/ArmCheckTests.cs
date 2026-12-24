@@ -506,6 +506,37 @@ public sealed class ArmCheckTests : IDisposable
         Assert.Equal(chain, new AutoArmConfig().Clean(Receipt(context, delta), At, earlier));
     }
 
+    // QL on #9876 (gpt P1): each family read FULL on a different ancestor, so no CLEAN FULL pair ever existed; DELTAs at the head
+    // must root at one commit where both families read FULL. With or without ranges, a split foundation is not clean.
+    [Theory]
+    [InlineData("gpt-6.1-sol CLEAN DELTA exact head", "claude-sonnet-5.5 CLEAN DELTA exact head")]
+    [InlineData("gpt-6.1-sol CLEAN DELTA OLD8..HEAD8", "claude-sonnet-5.5 CLEAN DELTA MID8..HEAD8")]
+    [InlineData("gpt-6.1-sol CLEAN FULL", "claude-sonnet-5.5 CLEAN DELTA MID8..HEAD8")]
+    public void Guard7_deltas_whose_full_reads_sit_on_different_ancestors_are_not_clean(string gpt, string sonnet)
+    {
+        var result = Run(pr =>
+        {
+            SetFile(pr, "AGENTS.md", 10);
+            Chain(pr, (Earlier, "independent-review", FullGpt), (Middle, "independent-review-2", "claude-sonnet-5.5 CLEAN FULL @MID8"));
+            Status(pr, "independent-review")["description"] = Shas(gpt);
+            Status(pr, "independent-review-2")["description"] = Shas(sonnet);
+        });
+        No("families", result);
+    }
+
+    // An abbreviated base matching two commits on the list is ambiguous, even when only one of them has receipts.
+    [Fact]
+    public void Guard7_a_range_base_matching_two_commits_is_not_clean_even_when_one_has_no_receipts()
+    {
+        const string Read = "abcdef12aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Unread = "abcdef12bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        StatusFact Receipt(string c, string d) => new(c, "success", d, "danswett", DateTimeOffset.UnixEpoch);
+        List<(string, StatusFact)> earlier = [(Read, Receipt("independent-review", "gpt-6.1-sol CLEAN FULL")),
+            (Read, Receipt("independent-review-2", "claude-sonnet-5.5 CLEAN FULL"))];
+        var delta = Receipt("independent-review", "gpt-6.1-sol CLEAN DELTA abcdef12..11111111");
+        Assert.True(new AutoArmConfig().Clean(delta, Head, earlier, [Read, Head]));
+        Assert.False(new AutoArmConfig().Clean(delta, Head, earlier, [Read, Unread, Head]));
+    }
+
     // Hex case never matters: the head sha in any case arms, a different sha in any case doesn't.
     [Theory]
     [InlineData("gpt-6.1-sol CLEAN FULL @abcdef12", true)]
