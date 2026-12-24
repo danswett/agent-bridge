@@ -52,6 +52,7 @@ public static class UpdateProtocol
     {
         Current = Limits.KeepStart(s.Current, Version),
         Available = Limits.KeepStart(s.Available, Version),
+        Skipped = Limits.KeepStart(s.Skipped, Version),
         Notes = Limits.KeepStart(s.Notes, Notes),
         Waiting = Limits.KeepStart(s.Waiting, Reason),
         Unavailable = Limits.KeepStart(s.Unavailable, Reason),
@@ -208,6 +209,8 @@ public sealed record UpdateState
     // A newer release than Current, once a check has found one, with its notes.
     public string? Available { get; init; }
     public string? Notes { get; init; }
+    // A newer pre-release the last check passed over because this machine does not take them (#8409).
+    public string? Skipped { get; init; }
     public DateTimeOffset? CheckedAt { get; init; }
     public string? CheckSource { get; init; }
     public int? GitHubRemaining { get; init; }
