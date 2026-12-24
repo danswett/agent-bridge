@@ -143,6 +143,35 @@ public sealed class FleetLaunchBindingTests : IDisposable
         Assert.Equal(2, calls);
     }
 
+    // #9663 review: a poll that cannot see the still-listed session's process keeps its pending bind; the same process binds after.
+    [Fact]
+    public async Task A_pending_bind_survives_a_poll_that_cannot_see_the_process()
+    {
+        var source = new FleetPublisherTests.Source();
+        var session = FleetPublisherTests.NewSession(1);
+        source.Sessions = [session];
+        var process = StartedAt(-1.5);
+        source.Binding = _ => process;
+        source.TranscriptRead = _ => true;
+        var store = new FleetAssignments(folder, time);
+        var launches = new[] { Launched(state: LaunchRequestState.Launching) };
+        var publisher = new FleetPublisher(source, "machine", time: time,
+            activations: new FleetActivations(folder, time), errors: new DurableSessionErrors(folder, time),
+            activated: (id, p, activation) => FleetLaunchBinding.Settle(store, launches, Own, id, p, activation));
+        JsonElement? row = null;
+        async Task Publish() => Assert.True(await publisher.PublishAsync((r, _) => { row = r.GetProperty("sessions")[0].Clone(); return Task.CompletedTask; },
+            force: true, relaySupportsEvidence: true, relaySupportsLaneErrors: true, relaySupportsDurableErrors: true));
+        await Publish();
+        var activation = row!.Value.GetProperty("activationId").GetString()!;
+        source.Binding = _ => null;
+        await Publish();
+        source.Binding = _ => process;
+        launches[0] = Launched(session: session.Id);
+        await Publish();
+        Assert.Equal(activation, row!.Value.GetProperty("activationId").GetString());
+        Assert.Equal([9062], store.Read(activation)!.Assignment!.WorkItems);
+    }
+
     sealed class AssignmentComparer : IEqualityComparer<FleetAssignment?>
     {
         public bool Equals(FleetAssignment? a, FleetAssignment? b) => a is not null && b is not null && a.Project == b.Project

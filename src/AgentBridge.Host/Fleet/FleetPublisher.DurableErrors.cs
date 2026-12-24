@@ -43,8 +43,9 @@ public sealed partial class FleetPublisher
         }
         foreach (var (s, process) in sessions)
         {
-            if (process is not { Id: > 0 }) { continue; }
+            // A listed session whose process this poll cannot see keeps its pending bind; only a session gone from the rows drops it.
             rows.Add(s.Id);
+            if (process is not { Id: > 0 }) { continue; }
             string activation;
             bool minted;
             try { activation = activations.Get(s.Id, process, errors.Generation, out minted); }
