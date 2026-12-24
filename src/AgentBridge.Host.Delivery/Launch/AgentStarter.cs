@@ -28,8 +28,11 @@ internal sealed class SessionConsoleUnavailableException(Exception inner) : IOEx
     // #6134: what failed and on which file, for a log: each path cut to its leaf, so no folder (a user's name) is said.
     internal static string Detail(Exception e) =>
         e.GetType().Name + ": " + System.Text.RegularExpressions.Regex.Replace(
-            System.Text.RegularExpressions.Regex.Replace(e.Message, @"'([^']*[\\/][^']*)'", m => "'" + Leaf(m.Groups[1].Value) + "'"),
-            @"(?:[A-Za-z]:[\\/]|\\\\|(?<![^\s(])/)(?:[^\s'""\\/]+[\\/])*", "");
+            System.Text.RegularExpressions.Regex.Replace(e.Message, Quoted, m => "'" + Leaf(m.Groups[1].Value) + "'"),
+            @"(?:[A-Za-z]:[\\/]|\\\\|(?<![^\s(])/)(?:[^\s""\\/]+[\\/])*", "");
+
+    // A quoted path ends at a quote followed by a delimiter, so an apostrophe inside it (O'Brien) does not end it.
+    const string Quoted = @"(?<![^\s(])'((?:(?!'(?:[\s.,;:)\]]|$))[^\r\n])*?[\\/](?:(?!'(?:[\s.,;:)\]]|$))[^\\/\r\n])*)'(?=[\s.,;:)\]]|$)";
 
     static string Leaf(string path)
     {

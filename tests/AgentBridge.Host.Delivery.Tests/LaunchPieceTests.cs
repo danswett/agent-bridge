@@ -772,6 +772,14 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.DoesNotContain(Path.DirectorySeparatorChar.ToString(), e.Message);
     }
 
+    // #9780's review: a folder with an apostrophe in it (a user's name) is still cut to the file's leaf.
+    [Theory]
+    [InlineData(@"Could not find file 'C:\Users\O'Brien\current\obsolete.dll'.", "FileNotFoundException: Could not find file 'obsolete.dll'.")]
+    [InlineData(@"Access to the path 'C:\Users\O'Brien\cache\it's.dll' is denied.", "FileNotFoundException: Access to the path 'it's.dll' is denied.")]
+    [InlineData(@"Could not find a part of the path C:\Users\O'Brien\current.", "FileNotFoundException: Could not find a part of the path current.")]
+    public void A_runtime_failure_names_no_folder_with_an_apostrophe(string message, string expected) =>
+        Assert.Equal(expected, SessionConsoleUnavailableException.Detail(new FileNotFoundException(message)));
+
     [Fact]
     public void A_keeper_starts_from_the_copy_while_its_lease_is_held()
     {
