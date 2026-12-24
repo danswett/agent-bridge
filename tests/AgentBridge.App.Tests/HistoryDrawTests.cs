@@ -27,6 +27,16 @@ public sealed class HistoryDrawTests
         Assert.Single(rows[0].Blocks);
     }
 
+    // #8288 row 16: a headless session's running turn says more may follow, in the PWA's words; cut short still wins.
+    [Fact]
+    public void A_running_turn_says_more_may_follow_and_cut_short_still_wins()
+    {
+        var rows = HistoryDraw.Rows([Turn(1, "one") with { Running = true }, Turn(2, "two", truncated: true) with { Running = true }, Turn(3, "three")], null);
+
+        Assert.Equal([HistoryDraw.Running, HistoryDraw.CutShort, null], rows.Select(r => r.Note));
+        Assert.Equal("Still running · more may follow", HistoryDraw.Running);
+    }
+
     [Fact]
     public void The_latest_exchange_is_not_drawn_twice()
     {
