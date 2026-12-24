@@ -458,6 +458,13 @@
                                                         TextWrapping="Wrap"
                                                         Text="{x:Bind Actions.Offline.Error, Mode=OneWay}"
                                                         Visibility="{x:Bind local:Ui.Some(Actions.Offline.Error), Mode=OneWay, FallbackValue=Collapsed}" />
+                                                    <TextBlock
+                                                        Style="{StaticResource AbTypeMeta}"
+                                                        Foreground="{ThemeResource AbText2}"
+                                                        TextWrapping="Wrap"
+                                                        AutomationProperties.AutomationId="MachineFirstToken"
+                                                        Text="{x:Bind Actions.FirstTokenText, Mode=OneWay}"
+                                                        Visibility="{x:Bind local:Ui.Show(Actions.HasFirstToken), Mode=OneWay, FallbackValue=Collapsed}" />
                                                     <!-- Diagnose (#802): read here, copied only once the person says they reviewed it. -->
                                                     <StackPanel Spacing="8" Margin="0,8,0,0" Tag="{x:Bind Actions, Mode=OneWay}" AutomationProperties.AutomationId="MachineDiagnosis" Visibility="{x:Bind local:Ui.Show(Actions.HasDiagnosis), Mode=OneWay, FallbackValue=Collapsed}" KeyDown="OnMachineDiagnosisKeyDown">
                                                         <TextBlock
