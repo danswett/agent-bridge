@@ -192,6 +192,14 @@ R3a may first use the existing host-local name store to repair initial-name
 publication; that interim capture is not roaming or beta durability completion.
 R3b moves same-session metadata to the shared service once Beta P0 lane B2's
 durable CAS primitive exists; R4's committed assignments also depend on B2.
+Until then each owning host keeps its committed assignments as local execution
+evidence in `fleet-assignments.json` (#9062), keyed by activation: ids only
+(project, owner/name repository, at most four work item and PR numbers), bound
+once from the committed launch claim and changed only by an explicit claim or
+release from the same activation or a person. No record, or an unusable file
+(never overwritten), means unknown, never unassigned. It is capped, oldest
+dropped and counted, publishes and enforces nothing, and is not the shared
+service record.
 If that host leaves, retain truthful offline/stale projection, do not invent a
 successor or relocate its queue. Another job owner resumes reconciled durable
 work; unavailable service means HOLD for dependent changes/effects.
