@@ -214,6 +214,11 @@ public sealed class SessionService
         finally { if (slot is { } registered) { launcher.ForgetSlotProof(registered); } }
     }
 
+    // #9431: a restarted request's audited start read back, with nothing dispatched or launched.
+    internal Task<LaunchResult> RecoverAgentLaunchAsync(LaunchRequest request, string principal, AgentAuditLog audit, string? grant) =>
+        launcher is null ? Task.FromResult(new LaunchResult(LaunchOutcome.Unconfirmed))
+            : GateLaunchAudit.LaunchAsync(launcher, request, principal, audit, new("local", "agent", principal, null, grant), recoverOnly: true);
+
     // hello's machine.restore (#780): what went with the machine or the host when it last stopped, or
     // null. Set, it offers sessions.restore.
     public Func<RestoreNotice?>? Restore { get; init; }
