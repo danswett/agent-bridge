@@ -195,8 +195,8 @@ public class WatchOwnersTests
         rig.Now = T.AddMinutes(1);
         rig.Pass(loop);
         Assert.Equal(["1 session needs you|1 missing: aaaaaaaa"], rig.Sent);
-        // The stop closes only the incarnation it named; the watch explains nothing.
-        Assert.Equal([("aaaaaaaa-1", Launched.AddSeconds(laterSeconds), T)], rig.Noted);
+        // The stop closes only the incarnation it named, never the bound one by its start alone; the watch explains nothing.
+        Assert.Equal(pid == 40 ? [("aaaaaaaa-1", Launched.AddSeconds(laterSeconds), T)] : [], rig.Noted);
     }
 
     [Fact]

@@ -934,7 +934,7 @@ public sealed class SessionService
         if (source.ServesHistory && source.ServesReplies) { offered.Add(HistoryProtocol.RepliesCapability); }
         if (source.ServesHistory && Thumbnails is not null) { offered.Add(ThumbnailProtocol.Capability); }
         if (answers?.Available == true) { offered.Add(Capabilities.SessionsAnswer); }
-        if (answers?.ApprovesPermissions == true) { offered.Add(Capabilities.SessionsApprove); }
+        if (answers?.ApprovesPermissions == true) { offered.Add(Capabilities.SessionsApprove); offered.Add(QuestionInputs.Capability); }
         if (replies?.Available == true) { offered.Add(Capabilities.SessionsReply); }
         if (offered.Contains(Capabilities.SessionsAnswer) || offered.Contains(Capabilities.SessionsReply)) { offered.Add(Capabilities.SessionsProgress); }
         if (attachments is not null && replies?.TakesAttachments == true) { offered.Add(Capabilities.SessionsAttach); }
