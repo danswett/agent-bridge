@@ -661,7 +661,8 @@ words never wait, and a granted urgent agent item, which stays typed even for a 
 not wait either. Probe state is in memory, so a restarted host may probe a session once more. No
 `--profile` is named: only the `default` profile activates the mailbox.
 
-**The stuck flag across hosts (HOLD plan B1; design only, nothing ships with this text).** Chief S53
+**The stuck flag across hosts (HOLD plan B1; B1a, the receiver, is built dark, nothing constructs it,
+so the op stays unknown until B1b wires it; the rest is design only).** Chief S53
 ruled (Dec 14, 2026, 04:34 PT) that B2, the card field above, goes first, and B1 after production role
 seats. B1 lets the host holding a stuck box reach the Chief wherever the Chief runs. It reuses what
 exists: the role seat store (`roleSeatsV1`, `IRoleSeatClient`), the registry lookup `fleet.find role`
@@ -703,7 +704,7 @@ principal, so it has no chain or provenance to carry, and the op carries no text
   `not-chief`; (5) the registry lists `session` on the sending machine, else `not-yours`, so a host
   flags only its own sessions (one it does not publish is logged only); (6) a fresh seat read shows
   `chief` holding at `epoch`, and `chief` is live here, else `not-holder` (the sender resolves afresh
-  next time). The caps are the receiver's own and come before the registry and seat reads, so a faulty
+  next time); a seat or registry read that fails, or an offer that throws, is `unavailable`. The caps are the receiver's own and come before the registry and seat reads, so a faulty
   sender can flood neither the Chief nor the seat client, whose reads share slots with seat renewals.
   The caps bound the rate, not a burst, so flags also have their own concurrency: at most one flag's
   registry and seat reads are in flight on the receiver at a time, across all senders, and a flag that
