@@ -45,7 +45,7 @@ public abstract partial class AnswerFlowTests
         public async Task A_held_Claude_approval_is_refused_on_a_read_only_host_and_keeps_waiting()
         {
             const string ReadOnly = "this machine is read-only (delivery.readOnly)";
-            await RefusedWhileGated(new AnswerService(source, f.Processes, new ReadOnlyGate(probe, ReadOnly), new NoGuard(), injector, new AnswerOptions { CopilotHome = f.CopilotHome }), ReadOnly);
+            await RefusedWhileGated(new AnswerService(source, f.Processes, new ReadOnlyGate(probe, ReadOnly), new NoGuard(), injector, new AnswerOptions { CopilotHome = f.CopilotHome, PlatformSupported = true }), ReadOnly);
         }
 
         async Task RefusedWhileGated(AnswerService answerer, string why)
