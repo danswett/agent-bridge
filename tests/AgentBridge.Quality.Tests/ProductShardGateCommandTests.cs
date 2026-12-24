@@ -279,6 +279,31 @@ public sealed class ProductShardGateCommandTests
         finally { Fixture.Delete(folder); }
     }
 
+    // A release whose plan left every x64 shard to R0's evidence plans no leg: product is skipped and no result exists. Nothing
+    // else may have an empty plan, and evidenced work that ran anyway, or a plan with a leg, is judged as before.
+    [Theory]
+    [InlineData("true", "[]", "skipped", false, 0, "No product leg was planned: R0 ran every x64 shard green at this commit.")]
+    [InlineData("true", "[]", "success", false, 1, "Product work ran that the plan left to R0's evidence.")]
+    [InlineData("true", "[]", "skipped", true, 1, "Product work ran that the plan left to R0's evidence.")]
+    [InlineData("false", "[]", "skipped", false, 1, "Missing or duplicate product OS plan.")]
+    [InlineData(null, "[]", "skipped", false, 1, "Missing or duplicate product OS plan.")]
+    [InlineData("true", "[\"windows-11-arm\"]", "skipped", false, 1, "Missing or extra product shard evidence.")]
+    public void A_release_that_left_its_x64_shards_to_R0_may_plan_no_product_leg(string? evidenced, string plan, string result, bool ran, int exit, string text)
+    {
+        var env = EnvironmentValues();
+        env["WHOLE_RING"] = "true"; env["PRODUCT_OS"] = plan; env["PRODUCT_RESULT"] = result; env["PRODUCT_EVIDENCED"] = evidenced;
+        var folder = Fixture.ScratchFolder();
+        try
+        {
+            if (ran) File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(folder, "0")).FullName, "result.json"), "{}");
+            // The CI command alone: the offline twin takes its eight fields and knows no release.
+            using var output = new StringWriter { NewLine = "\n" };
+            Assert.Equal(exit, ProductShardGateCommand.Run(["--results", folder], output, key => env.GetValueOrDefault(key)));
+            Assert.Equal(text + "\n", output.ToString());
+        }
+        finally { Fixture.Delete(folder); }
+    }
+
     static Dictionary<string, string?> EnvironmentValues() => new()
     {
         ["PLAN_RESULT"] = "success",

@@ -49,8 +49,11 @@ static partial class CiPlan
     static readonly string[] ProductRunners = ["ubuntu-latest", "windows-latest", "windows-11-arm"];
     // A pull request's, a main push's or the release train's whole ring leaves windows-11-arm to the schedule (#1249, #6331 R2).
     static string RunnerList(IEnumerable<string> runners) => $"'[{string.Join(",", runners.Select(r => $"\"{r}\""))}]'";
+    // The x64 families a release dispatch leaves to R0's evidence (ReleaseEvidence, design 3.10 E2): none unless AB_CI_RELEASE_SKIP is true.
+    const string ReleaseSkip = "vars.AB_CI_RELEASE_SKIP == 'true' && steps.release-evidence.outputs.release-skip || '[]'";
+    // With product-x64 among them a train plans no product leg and a dev release the Arm64 leg alone.
     static readonly string ProductOsBinding =
-        $"${{{{ steps.{WholeRing}.outputs.{WholeRing} == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.release == 'train') && {RunnerList(ProductRunners.Where(r => r != "windows-11-arm"))} || {RunnerList(ProductRunners)}) || steps.select.outputs.product-os }}}}";
+        $"${{{{ steps.{WholeRing}.outputs.{WholeRing} == 'true' && (contains(fromJSON({ReleaseSkip}), 'product-x64') && (inputs.release == 'train' && '[]' || {RunnerList(["windows-11-arm"])}) || (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.release == 'train') && {RunnerList(ProductRunners.Where(r => r != "windows-11-arm"))} || {RunnerList(ProductRunners)}) || steps.select.outputs.product-os }}}}";
     const string ProductMatrix = "${{ fromJSON(needs.plan.outputs.product-os) }}";
     // Windows x64 runs quality/test-shards-windows.json's nine shards; Linux runs quality/test-shards.json's four.
     internal static int ProductShards(string os) => os == "windows-latest" ? 9 : 4;
@@ -111,6 +114,8 @@ static partial class CiPlan
     {
         var selected = id is "app-pack" or "app" or "app-installer"
             ? $"needs.plan.outputs.{id} == 'true'"
+            // product has no leg to run when a release left its x64 shards to R0's evidence (an empty matrix is an error, so it is skipped).
+            : id == "product" ? "(needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.product == 'true') && needs.plan.outputs.product-os != '[]'"
             : $"needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.{id} == 'true'";
         // Consumers fail on unavailable input rather than inheriting the producer's implicit skip.
         var guards = (id == "app-installer" || id == "app" && usesPack ? "!cancelled() && " : "") + (postMerge ? NotPullRequest + " && " : "")
@@ -249,7 +254,8 @@ static partial class CiPlan
         var planOutputs = Child(plan, "outputs") as YamlMappingNode;
         var bindings = gated.Select(id => (Output: id, Binding: $"${{{{ steps.select.outputs.{id} }}}}"))
             .Append(("suites", "${{ steps.select.outputs.suites }}"))
-            .Append((WholeRing, $"${{{{ steps.{WholeRing}.outputs.{WholeRing} }}}}"));
+            .Append((WholeRing, $"${{{{ steps.{WholeRing}.outputs.{WholeRing} }}}}"))
+            .Append(("release-skip", $"${{{{ {ReleaseSkip} }}}}"));
         foreach (var (output, binding) in bindings)
         {
             var actual = planOutputs is null ? null : Scalar(planOutputs, output);
@@ -296,7 +302,8 @@ static partial class CiPlan
                     foreach (var (key, binding) in new[] {
                         ("PLAN_RESULT", "${{ needs.plan.result }}"), ("PRODUCT_RESULT", "${{ needs.product.result }}"),
                         ("PRODUCT_SELECTED", "${{ needs.plan.outputs.product }}"), ("PRODUCT_OS", "${{ needs.plan.outputs.product-os }}"),
-                        ("WHOLE_RING", "${{ needs.plan.outputs.whole-ring }}") })
+                        ("WHOLE_RING", "${{ needs.plan.outputs.whole-ring }}"),
+                        ("PRODUCT_EVIDENCED", "${{ contains(fromJSON(needs.plan.outputs.release-skip || '[]'), 'product-x64') }}") })
                         if (Normalize((Child(complete, "env") is YamlMappingNode proofEnv ? Scalar(proofEnv, key) : null) ?? "") != binding)
                             Add($"ci.yml product-complete env {key} must be {binding}");
             }

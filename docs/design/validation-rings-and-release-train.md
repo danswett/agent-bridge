@@ -413,7 +413,13 @@ timing for now, not its design. With the variable unset, nothing changes.
   ha-integration) has evidence only when the commit's newest R0 run is green, every job in it is on this commit, its plan
   ran the whole ring, and every job of the family is there once and succeeded; anything else, or a failed read, gives
   none, and the release runs that family. The summary lists each family's verdict with the R0 run. Slice E1 only
-  reports; E2 skips the evidenced families (job conditions, `product-os`, quality-gate and the catalog check).
+  reports. Slice E2 (Dec 23), behind the repository variable `AB_CI_RELEASE_SKIP` (`true`; unset, nothing is left out),
+  leaves the `product-x64` family to that evidence: the plan's `product-os` drops the two x64 systems, so a train runs
+  no product leg (`product` is skipped, `product-complete` accepts no result only when the plan says so, and
+  quality-gate takes that one skip) and a `dev` release runs the Arm64 leg alone. The four other families still run:
+  each takes about four minutes beside the packaging jobs, which take longer, so leaving them out would save no time.
+  Measured Dec 22-23: product shards were the train's longest jobs (median 7.6 minutes, p90 20.9, before queueing), and
+  the one train that failed on tests failed on four Ubuntu shards R0 had passed at that commit.
 - **A waived leg doesn't paint a shipped release red** (Dec 16: the train's run 49833308434 published v0.1.14443 and is
   red on `product (windows-11-arm)` alone). On a dispatch only, that leg is `continue-on-error`: its job stays red and
   writes a `waived leg failed` warning and a summary line, and the run's conclusion follows everything else. The gates

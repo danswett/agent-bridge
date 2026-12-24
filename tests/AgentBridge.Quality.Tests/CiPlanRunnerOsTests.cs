@@ -13,8 +13,9 @@ public sealed class CiPlanRunnerOsTests
           plan:
             outputs:
               whole-ring: ${{ steps.whole-ring.outputs.whole-ring }}
+              release-skip: ${{ vars.AB_CI_RELEASE_SKIP == 'true' && steps.release-evidence.outputs.release-skip || '[]' }}
               suites: ${{ steps.select.outputs.suites }}
-              product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.release == 'train') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
+              product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && (contains(fromJSON(vars.AB_CI_RELEASE_SKIP == 'true' && steps.release-evidence.outputs.release-skip || '[]'), 'product-x64') && (inputs.release == 'train' && '[]' || '["windows-11-arm"]') || (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.release == 'train') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
               product: ${{ steps.select.outputs.product }}
               app: ${{ steps.select.outputs.app }}
             steps:
@@ -24,7 +25,7 @@ public sealed class CiPlanRunnerOsTests
                   JOBS: product app
           product:
             needs: plan
-            if: needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.product == 'true'
+            if: (needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.product == 'true') && needs.plan.outputs.product-os != '[]'
             strategy:
               matrix:
                 os: ${{ fromJSON(needs.plan.outputs.product-os) }}
