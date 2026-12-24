@@ -26,7 +26,9 @@ public static class FleetLaunchCommands
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PlacementReason = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? State = null,
         // #7524: "pending" on a started launch whose audit proof the target could not read; the launch is not refused or uncertain.
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Audit = null)
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Audit = null,
+        // #9088: a refusal's validated cause (Detail), beside its fixed reason code.
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Detail = null)
     {
         public int Version => 1;
         public string Action => "launch";
@@ -37,6 +39,12 @@ public static class FleetLaunchCommands
         "person-required", "audit-unavailable", "policy", "settings", "account", "bad-argument", "unavailable", "diskLow", "warming-up", "queue-full", "queue-timeout",
         "caller-ended", "workspace", LaunchService.WorkspaceUnknownCode, "roster-unavailable", LaunchService.NotReadyCode, LaunchService.NotRegisteredCode, "unconfirmed", LaunchService.StartingCode,
         LaunchService.BusyCode, LaunchService.StartFailedCode, LaunchService.CredentialCode, LaunchService.CopilotAccountCode];
+
+    // #9088: a Copilot account refusal's cause, shown beside its code: the target's account check text naming the credential, the
+    // machine and GitHub's answer. Kept only when short, on one line and with nothing shaped like a token; otherwise there is none.
+    internal static string? Detail(string? code, string? text) =>
+        code == LaunchService.CopilotAccountCode && text is { Length: > 0 and <= 300 } && !text.Any(char.IsControl) && !TokenShaped.IsMatch(text) ? text : null;
+    static readonly System.Text.RegularExpressions.Regex TokenShaped = new(@"gh[pousr]_|github_pat_|[A-Za-z0-9_-]{30,}");
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
         RunAsync(args, root, output, error, Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN"), null, Console.In,
@@ -379,7 +387,7 @@ public static class FleetLaunchCommands
             input.Target == "auto" ? receipt.Target ?? "auto" : input.Target ?? "local",
             outcome, session is null ? null : Guid.Parse(session).ToString("N")[..16], session, receipt.Permissions,
             confirmed, confirmed ? null : receipt.Reason ?? (uncertain ? "unconfirmed" : "policy"), uncertain, remaining, receipt.PlacementReason,
-            Audit: confirmed && receipt.Reason == FleetGrantLaunch.AuditPending ? "pending" : null),
+            Audit: confirmed && receipt.Reason == FleetGrantLaunch.AuditPending ? "pending" : null, Detail: confirmed ? null : Detail(receipt.Reason, receipt.Result.Reason)),
             confirmed ? 0 : uncertain ? 7 : receipt.Reason is "audit-unavailable" or "unavailable" or "roster-unavailable" ? 6 : receipt.Reason == "bad-argument" ? 2 : 5);
     }
 

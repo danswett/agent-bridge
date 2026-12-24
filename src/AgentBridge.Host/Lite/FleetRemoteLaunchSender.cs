@@ -309,7 +309,7 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         return (reply, flight.IsCancellationRequested || !Holds());
     }
 
-    static FleetLaunchReceipt? Normalize(FleetLaunchReceipt? r, FleetLaunchInput input)
+    internal static FleetLaunchReceipt? Normalize(FleetLaunchReceipt? r, FleetLaunchInput input)
     {
         if (r is null || r.Request != input.Request || r.Grant != input.Grant || r.Result is null || !Enum.IsDefined(r.Result.Outcome) || r.Generation < 0
             || r.Permissions is not (null or "ask" or "allowAll")) { return null; }
@@ -323,10 +323,11 @@ public sealed class FleetRemoteLaunchSender(IFleetLaunchLink link, AgentCredenti
         var caps = r.Caps is { } c && c.Hourly is > 0 and <= 1000 && c.Daily is > 0 and <= 5000 && c.Live is > 0 and <= 100 ? c : null;
         var usage = r.Usage is { } u && u.Hourly >= 0 && u.Daily >= 0 && u.Live >= 0 ? u : null;
         // A reason outside the fixed codes is never shown: an unknown one becomes the generic code, "unconfirmed" for an
-        // unconfirmed result and "policy" for any other.
+        // unconfirmed result and "policy" for any other. The result's text is dropped, but a Copilot account refusal's validated cause (#9088).
         var code = r.Reason is null ? null : FleetLaunchCommands.Reasons.Contains(r.Reason, StringComparer.Ordinal) ? r.Reason
             : r.Result.Outcome == LaunchOutcome.Unconfirmed ? "unconfirmed" : "policy";
-        return new(input.Request, input.Grant, r.Generation, new(r.Result.Outcome) { Session = session }, r.Permissions, r.Registered, usage, caps, code);
+        return new(input.Request, input.Grant, r.Generation, new(r.Result.Outcome, FleetLaunchCommands.Detail(code, r.Result.Reason)) { Session = session },
+            r.Permissions, r.Registered, usage, caps, code);
     }
 
     // A 32-hex device id, or the 29-character node id (agent_bridge_ + first 16 hex) resolved against present hosts only.
