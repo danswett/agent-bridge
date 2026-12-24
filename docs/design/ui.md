@@ -2452,7 +2452,8 @@ machine, online ones first, then the account's offline machines (#213):
        legacy companion or a discovery hold, roster.md Dual view) says so: "64 idle · partial, 64 of
        100" and "Show 64 of 100", or "partial" and "Show 64 listed" with no `total`; with no rows,
        "100 sessions · none listed" or "Partial · none listed". **View sessions** and **Show sessions**
-       keep the existing machine callback. Can run stays absent when unreported.
+       keep the existing machine callback. Can run stays absent when unreported. A card drawn from an
+       unsigned record (every record until hostSign, #1776) reads "Unverified" above Running (#9465).
     6. **Launch here.** In Actions when the machine is Online and not View only. Opens the New
        session flow (§6.15) with this machine chosen. Offline, View only and "Discovery held" hide it, and a
        line says why in text, not only a tooltip.
