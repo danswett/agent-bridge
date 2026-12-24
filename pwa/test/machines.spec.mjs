@@ -256,6 +256,12 @@ test.describe('Fleet running sessions', () => {
     }, LAPTOP);
     await expect(rows.locator('.tile-running-title').filter({ hasText: 'Renamed' })).toBeVisible();
     await expect(laptop.locator('.tile-running-list > li:visible')).toHaveCount(7);
+    await expect(rows.nth(5)).toBeFocused();
+    await page.evaluate((id) => {
+      window.agentBridgeDemo.machines[id].remove(document.activeElement.dataset.sessionId);
+    }, LAPTOP);
+    await expect(laptop.locator('.tile-running-list > li:visible')).toHaveCount(6);
+    await expect(laptop).toBeFocused();
   });
 
   test('a Fleet card with no sessions renders no invented running list', async ({ page }) => {
