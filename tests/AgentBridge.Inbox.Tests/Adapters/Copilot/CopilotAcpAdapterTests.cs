@@ -275,6 +275,39 @@ public sealed class CopilotAcpAdapterTests
         Assert.True(await agent.Silent());
     }
 
+    // #9783 P1: an Ask launch is named only if its latest allow_all, read when the session is published, is off: a set answer that still says on,
+    // a later set's answer that says on, or a config_option_update after the last answer that restores on, fails the launch, new or loaded.
+    [Theory]
+    [InlineData("answer")]
+    [InlineData("load")]
+    [InlineData("model")]
+    [InlineData("update")]
+    public async Task An_ask_launch_whose_allow_all_is_on_when_published_fails_before_any_prompt(string how)
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", resume: how == "load" ? "sess_1" : null) { AllowAll = false, Options = how is "model" or "update" ? new(Model: "opus") : null };
+        var held = new HeldContext();
+        var negotiate = HeldNegotiation(held);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+        var options = Configs(Option("model", "sonnet", "sonnet", "opus"), Option("allow_all", "on", "off", "on"));
+        agent.Reply(await agent.Next(), how == "load" ? options : """{"sessionId":"sess_1",""" + options[1..]);
+        var stillOn = how is "answer" or "load";
+        agent.Reply(await Set("allow_all", "off"), Configs(Option("model", "sonnet", "sonnet", "opus"), Option("allow_all", stillOn ? "on" : "off", "off", "on")));
+        if (how == "model") { agent.Reply(await Set("model", "opus"), Configs(Option("model", "opus", "sonnet", "opus"), Option("allow_all", "on", "off", "on"))); }
+        if (how == "update")
+        {
+            var set = await Set("model", "opus");
+            held.Open.Reset();
+            agent.Reply(set, Configs(Option("model", "opus", "sonnet", "opus"), Option("allow_all", "off", "off", "on")));
+            agent.Say(ConfigUpdate(Option("model", "opus", "sonnet", "opus") + "," + Option("allow_all", "on", "off", "on")));
+            await Handled();
+            held.Open.Set();
+        }
+        var failed = await Assert.ThrowsAnyAsync<Exception>(() => negotiate.WaitAsync(HangGuard));
+        Assert.StartsWith("acp:permissions-", failed.Message, StringComparison.Ordinal);
+        Assert.Null(adapter.SessionId);
+        Assert.True(await agent.Silent());
+    }
+
     // A runtime that does not advertise allow_all keeps the spawn flag alone (AcpPermissions: an Ask spawn carries no allow flag, and one that
     // would is refused before it starts), so approvals stay as the spawn set them; that is logged, and the launch goes on (Eng m912).
     [Theory]
