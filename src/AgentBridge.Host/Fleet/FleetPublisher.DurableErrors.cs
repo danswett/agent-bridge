@@ -42,10 +42,12 @@ public sealed partial class FleetPublisher
         {
             if (process is not { Id: > 0 }) { continue; }
             string activation;
-            try { activation = activations.Get(s.Id, process, errors.Generation); }
+            bool minted;
+            try { activation = activations.Get(s.Id, process, errors.Generation, out minted); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failed = true; continue; }
-            // #9062 B2c: binding a launch's assignment never changes the row; a store that fails leaves it unknown.
-            try { activated?.Invoke(s.Id, process, activation); }
+            // #9062 B2c: binding a launch's assignment never changes the row; a store that fails leaves it unknown. Only a freshly
+            // saved activation binds: the saved activation is the fence, so a lost assignment file never replays an old launch.
+            try { if (minted) { activated?.Invoke(s.Id, process, activation); } }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log?.Invoke("fleet assignments: bind failed, assignment unknown"); }
             if (process.StartedAt is not { } started) { result[s.Id] = (activation, "unknown", null); continue; }
             try

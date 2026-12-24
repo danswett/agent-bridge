@@ -25,6 +25,26 @@ public sealed class LaunchRequestStoreTests : IDisposable
         return store!;
     }
 
+    // #9062 B2c review: a launch is owned by the first process that claims it, by pid and exact start, across a restart;
+    // a later process of the same session (a resume) never takes it over.
+    [Fact]
+    public void A_launched_request_is_owned_by_one_process_across_a_restart()
+    {
+        var store = Open();
+        store.Enqueue("req-1", "prompt");
+        var started = _time.GetUtcNow().AddSeconds(-5);
+        Assert.False(store.OwnProcess("req-1", 10, started));
+        store.Begin("req-1");
+        Assert.False(store.OwnProcess("req-1", 10, started));
+        store.Launched("req-1", "session-a");
+        Assert.True(store.OwnProcess("req-1", 10, started));
+        Assert.True(store.OwnProcess("req-1", 10, started));
+        var reopened = Open();
+        Assert.True(reopened.OwnProcess("req-1", 10, started));
+        Assert.False(reopened.OwnProcess("req-1", 11, started.AddMinutes(1)));
+        Assert.False(reopened.OwnProcess("req-1", 10, started.AddSeconds(1)));
+        Assert.False(reopened.OwnProcess("missing", 10, started));
+    }
     [Fact]
     public async Task A_watch_ignores_unrelated_changes_and_cancellation_does_not_change_the_record()
     {

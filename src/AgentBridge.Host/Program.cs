@@ -1061,7 +1061,7 @@ async Task<int> ServeAsync(HostHandover handover)
         // #9062 B2c: bound when the activation is minted, so only with rosterDurableErrorV1 (off today); read by nothing yet.
         activated: (id, process, activation) =>
         {
-            if (fleetLaunches is { } launches) { AgentBridge.Host.Fleet.FleetLaunchBinding.Bind(fleetAssignments, launches.All(), id, process, activation); }
+            if (fleetLaunches is { } launches) { AgentBridge.Host.Fleet.FleetLaunchBinding.Bind(fleetAssignments, launches.All(), launches.OwnProcess, id, process, activation); }
         });
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetPublication.Published = rosterStats.Published;
