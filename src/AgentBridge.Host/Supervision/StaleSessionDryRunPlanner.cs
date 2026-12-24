@@ -13,10 +13,15 @@ internal sealed class StaleSessionDryRunPlanner(TimeSpan after, TimeProvider clo
 
     public StaleSessionDryRunPlan Plan(SessionHealthIdentity identity, SessionHealthState? previous,
         SessionHealthObservation? observation, bool enabled = false)
+        => enabled ? Project(policy.Evaluate(identity, previous, observation)) : new(null, []);
+
+    // The shared evidence gatherer has already reduced this state.
+    public StaleSessionDryRunPlan Plan(SessionHealthState health) => Project(policy.Decide(health));
+
+    static StaleSessionDryRunPlan Project(StaleSessionDecision decision)
     {
-        if (!enabled) return new(null, []);
-        var decision = policy.Evaluate(identity, previous, observation);
         var health = decision.Health;
+        var identity = health.Identity;
         if (health.Evidence != SessionHealthEvidence.Current || health.Age is null || health.Kind is not { } kind
             || health.SourceRun is not { } source || health.EnteredAt is not { } entered)
             return new(decision, []);

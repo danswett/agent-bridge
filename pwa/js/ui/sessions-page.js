@@ -10,7 +10,7 @@
 //   * a machine that can't be reached says so in a line of its own, and the others go on;
 //   * the launch panel asks which machine to launch on, starting from the one last used.
 import { h } from './dom.js';
-import { SessionListView, renderMachines, renderMachineTabs } from './views.js';
+import { SessionListView, forgetMachineHealth, renderMachines, renderMachineTabs } from './views.js';
 import { LaunchPanel } from './launch-view.js';
 import { AnswerService } from '../answer-service.js';
 import { keepAnswers } from '../answer-state.js';
@@ -43,6 +43,7 @@ import { UPDATING } from './hold.js';
 import { HistoryStore } from '../history-store.js';
 import { RowMenu } from './row-menu.js';
 import { phoneMedia } from '../phone-viewport.js';
+import { LoadFeed } from '../load-feed.js';
 import { rosterCard } from '../fleet-card.js';
 import { INBOX } from '../inbox.js';
 import { glyph } from './glyph.js';
@@ -186,6 +187,8 @@ export class SessionsPage {
   #unwatchTimings = null;
   #sortEvents = null;
   #sortPopup = new RowMenu();
+  #loads = null;
+  #loadClients = new Map();
 
   // $: getElementById. hosts: a HostSession. connection: presence, known and ready.
   // blobs(): the relay's blob store, or null; relayMax(): the largest blob it takes.
@@ -198,6 +201,7 @@ export class SessionsPage {
   // machines online and a waiting folder-trust question are said.
   constructor({ $, hosts, connection, me = null, shell = null, blobs = () => null, relayMax = () => 0, retryMs = 0, transfers = () => null, trust = () => null, confirm = () => null, status = () => '', facts = null, forget = null, updates = null, signInDevices = null, diagnose = null, storage = globalThis.localStorage, badge = new AppBadge(), onRendered = () => {}, opened = () => {} }) {
     Object.assign(this, { $, hosts, connection, me, shell, relayMax, transfers, trust, confirm, status, facts, forget, updates, signInDevices, diagnose, storage, onRendered, opened });
+    this.#loads = new LoadFeed({ onChange: () => this.drawMachines() });
     const current = (hostId) => hosts.route(hostId);
     const timing = retryMs ? { retryMs } : {};
     // One gate for every send (#269): nothing new is given for a machine with no route now (its
@@ -599,8 +603,11 @@ export class SessionsPage {
   showSession(id, hostId = null) {
     const card = this.view.card(hostId, id);
     if (!card) { return false; }
-    // A launch whose session search would hide: the search goes, and the session shows.
-    if (this.view.hidden(card)) { this.shell?.closeSearch(); }
+    // Explicit navigation (including a finished-watch link) wins over filters hiding its row.
+    if (this.view.hidden(card)) {
+      this.shell?.closeSearch();
+      if (this.view.needsOnly) { this.view.setNeedsOnly(false); }
+    }
     // Its question, or what it was opened for, is in the conversation, which a tab may hide.
     card.setTab('conversation');
     this.#choose(card);
@@ -868,6 +875,16 @@ export class SessionsPage {
     this.notice?.remove();
     for (const m of [this.wide, this.phone]) { m.removeEventListener?.('change', this.#onResize); }
     this.phone.destroy?.();
+    clearTimeout(this.bandTimer);
+    this.bandTimer = null;
+    const loads = this.#loads;
+    this.#loads = null;
+    if (loads) {
+      loads.onChange = () => {};
+      for (const id of this.#loadClients.keys()) { void loads.detach(id).catch((e) => console.error(e)); }
+      this.#loadClients.clear();
+    }
+    forgetMachineHealth(this.$('machine-list'));
     this.#sortPopup.close(false);
     this.#sortEvents?.abort();
     this.view.stopRecent();
@@ -942,6 +959,7 @@ export class SessionsPage {
   refresh() {
     const { hosts } = this;
     const links = hosts.links();
+    this.#syncLoads(links);
     for (const id of [...this.#shownCaps.keys()]) { if (!hosts.link(id)) { this.#shownCaps.delete(id); } }
     for (const link of links) {
       const caps = `${link.capabilities.join(' ')}:${link.machine?.readOnly ?? ''}:${hosts.staleOf(link.id)?.reason ?? ''}`;
@@ -1198,11 +1216,34 @@ export class SessionsPage {
     };
   }
 
+  // One load feed per open host that offers it (#8903): the card's CPU and Memory, no HA.
+  #syncLoads(links) {
+    if (!this.#loads) { return; }
+    const current = new Map(links.filter((l) => l.phase === 'open' && !l.stale && l.client && !l.client.closed
+      && l.client.capabilities.includes('load')).map((l) => [l.id, l.client]));
+    for (const id of this.#loadClients.keys()) {
+      if (!current.has(id)) {
+        this.#loadClients.delete(id);
+        void this.#loads.detach(id).catch((e) => console.error(e));
+      }
+    }
+    for (const [id, client] of current) {
+      if (this.#loadClients.get(id) === client) { continue; }
+      // Remember failed attempts too: an older host may advertise load but answer unknown op.
+      this.#loadClients.set(id, client);
+      void this.#loads.attach(id, client).catch((e) => console.error(e));
+    }
+  }
+
   drawMachines() {
     const { hosts, connection, $ } = this;
     const presence = connection.presence;
     // A card's Running rows and Health come from the roster only (#7658): no session store or load feed.
     const cards = new Map((connection.registry?.snapshot() ?? []).map((e) => [e.id, rosterCard(e)]));
+    // A record leaves its live window with no frame to say so: drawn again when it would read differently.
+    if (this.bandTimer) { clearTimeout(this.bandTimer); }
+    const expiry = connection.registry?.nextExpiry?.() ?? Infinity;
+    this.bandTimer = Number.isFinite(expiry) ? setTimeout(() => this.drawMachines(), Math.max(0, expiry)) : null;
     // A machine picked on the Machines page shows its sessions.
     const n = renderMachines($('machine-list'), {
       presence, me: this.me, current: hosts.selection,
@@ -1219,6 +1260,7 @@ export class SessionsPage {
       sessions: (id) => cards.get(id)?.sessions ?? [],
       health: (id) => cards.get(id)?.health ?? null,
       roster: (id) => { const c = cards.get(id); return c ? { complete: c.complete, total: c.total } : null; },
+      load: (id) => this.#loads?.load(id) ?? null,
       known: connection.known ?? null,
       forget: this.forget,
       updates: this.updates,
