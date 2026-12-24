@@ -4,11 +4,12 @@ namespace AgentBridge.Host.Lite;
 // have left this host (LiteSenderOutbox.Resendable), under the same request id, once their host is present again; the receiver dedups
 // by request id and CustodialLiteLink settles or keeps the item exactly as for a first send. One item at a time; an item whose attempt
 // may have left is never resent here (it keeps today's unconfirmed rule).
-public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<LiteCustodyItem>> resendable, Action<string>? log = null)
+public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<LiteCustodyItem>> resendable, Action<string>? log = null, Action? reap = null)
 {
     public async Task<int> RunOnceAsync(CancellationToken ct)
     {
         sender.Observe();
+        reap?.Invoke(); // #9847: archive aged items first, once the outbox nears full
         var sent = 0;
         foreach (var item in resendable())
         {

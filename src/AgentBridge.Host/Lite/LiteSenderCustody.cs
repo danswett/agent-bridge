@@ -28,7 +28,7 @@ public sealed record LiteCustodyItem(Guid Request, string Peer, string Account, 
 public interface ILiteSenderCustody
 {
     // Throws LiteCustodyException when the item cannot be held; holding the same operation again is a no-op that returns false.
-    // Only explicit release removes custody; an attempt's age never does.
+    // Only explicit release removes custody, or archiving an aged item once the outbox nears full (#9847).
     bool Hold(LiteCustodyItem item);
     void Release(Guid request);
     // Before an attempt can leave: the request is no longer resendable (durably), so a crash mid-attempt never looks unsent.
@@ -39,6 +39,8 @@ public interface ILiteSenderCustody
     bool IsIdle(Guid request) => false;
     // Held at all, idle or not.
     bool Holds(Guid request) => false;
+    // #9847: the periodic pass that archives aged items once the outbox nears full.
+    void Reap() { }
 }
 
 // F02 slice 1 (#6399): the sender host's durable outbox, one DPAPI-protected file per request id in a private folder,
@@ -63,11 +65,24 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
     string? folder, ancestor;
     // StatusLine's last unreadable count, keyed on the cheap listing (count, bytes, names), so any change on disk recounts it.
     ((int Count, long Bytes, int Names) Key, int Unreadable)? counted;
+    readonly TimeProvider time;
+    int archived, abandoned;
+    bool nearly;
 
-    // Keep the clock argument for existing callers; retention no longer depends on a clock.
+    // #9847: from 75% full, aged items move to lite-outbox-archive (never deleted): a kept item after a day (its fate is unknown, so it
+    // is never resent anyway), an idle one after a week (abandoned: its sender is told). An item with an attempt in flight never moves.
+    public static readonly TimeSpan KeptFor = TimeSpan.FromDays(1), IdleFor = TimeSpan.FromDays(7);
+    public Action<string>? Log { get; set; }
+    // An idle item archived unsent: its sender session learns the message id (Program wires a system notice).
+    public Action<LiteCustodyItem>? Archived { get; set; }
+    public Func<Guid, bool>? InFlight { get; set; }
+    // CustodialLiteLink's flight lock, always taken before the gate, so the tick's Reap orders its locks as every attempt does.
+    internal object? FlightLock { get; set; }
+
     public LiteSenderOutbox(string profileFolder, TimeProvider? time = null, int maxItems = MaxItems, Action<string>? sync = null, long maxBytes = MaxBytes)
     {
         this.profileFolder = profileFolder;
+        this.time = time ?? TimeProvider.System;
         this.maxItems = maxItems;
         this.maxBytes = maxBytes;
         this.sync = sync ?? AgentBridge.Host.Delivery.Control.ControlJournal.SyncDirectory;
@@ -151,6 +166,7 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
                     sync(Folder); return false;
                 }
                 var usage = ReadUsage();
+                if ((usage.Count >= maxItems || usage.Bytes >= maxBytes) && ReapLocked() > 0) { usage = ReadUsage(); }
                 if (usage.Count >= maxItems) { throw new LiteCustodyException(Full); }
                 var plain = JsonSerializer.SerializeToUtf8Bytes(item, Json);
                 try
@@ -166,6 +182,7 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
                         sync(Folder);
                     }
                     finally { if (File.Exists(temp)) { File.Delete(temp); } }
+                    Watermark((usage.Count + 1, usage.Bytes + protectedBytes.LongLength));
                 }
                 finally { CryptographicOperations.ZeroMemory(plain); }
                 return true;
@@ -183,6 +200,65 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
             try { File.Delete(IdleOf(request)); File.Delete(FileOf(request)); }
             catch (Exception e) when (Unavailable(e)) { }
         }
+    }
+
+    bool High((int Count, long Bytes) u) => u.Count * 4L >= maxItems * 3L || u.Bytes * 4 >= maxBytes * 3;
+
+    // One warning per crossing of 75%; it re-arms once the outbox drops below.
+    void Watermark((int Count, long Bytes) u)
+    {
+        var high = High(u);
+        if (high && !nearly) { Log?.Invoke($"Sender outbox: nearly full ({u.Count}/{maxItems} items, {u.Bytes / 1048576} MiB); cross-machine sends are refused when full"); }
+        nearly = high;
+    }
+
+    // The tick's pass (LiteSenderResend): archives only from 75%, so a quiet outbox keeps even old items.
+    public void Reap()
+    {
+        lock (FlightLock ?? gate)
+        {
+            lock (gate)
+            {
+                try { if (High(ReadUsage()) && ReapLocked() > 0) { Watermark(ReadUsage()); } }
+                catch (Exception e) when (Unavailable(e)) { }
+            }
+        }
+    }
+
+    // Under the gate. Moves each aged item (never one in flight) to the archive; returns how many moved.
+    int ReapLocked()
+    {
+        var now = time.GetUtcNow().UtcDateTime;
+        string? archive = null;
+        var moved = 0;
+        foreach (var path in Directory.GetFiles(Folder, "*.bin"))
+        {
+            if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id) || InFlight?.Invoke(id) == true) { continue; }
+            var idle = File.Exists(IdleOf(id));
+            var age = now - File.GetLastWriteTimeUtc(path);
+            if (age < (idle ? IdleFor : KeptFor)) { continue; }
+            LiteCustodyItem? item = null;
+            try { item = Read(path); } catch (Exception e) when (Unavailable(e)) { }
+            try
+            {
+                archive ??= PrivateFolder.Ensure(Path.GetFullPath(Path.Combine(profileFolder, "lite-outbox-archive")), "the sender custody archive", "aged items stay held");
+                if (idle) { File.Delete(IdleOf(id)); }
+                var to = Path.Combine(archive, Path.GetFileName(path));
+                File.Move(path, File.Exists(to) ? Path.ChangeExtension(to, now.Ticks + ".bin") : to); // a reused id archived again
+            }
+            catch (Exception e) when (Unavailable(e)) { Log?.Invoke($"Sender outbox: cannot archive {id:D}: {e.Message}"); return moved; }
+            moved++; archived++;
+            var what = item is null ? "unreadable" : $"to {item.Session} on {item.Peer}";
+            if (idle)
+            {
+                abandoned++;
+                Log?.Invoke($"Sender outbox: archived {id:D} ({what}), unsettled and unsent for {age.TotalDays:0} days; its sender is told");
+                if (item is not null) { try { Archived?.Invoke(item); } catch (Exception e) { Log?.Invoke($"Sender outbox: cannot tell the sender of {id:D}: {e.Message}"); } }
+            }
+            else { Log?.Invoke($"Sender outbox: archived {id:D} ({what}), its fate unknown for {age.TotalHours:0} hours"); }
+        }
+        if (moved > 0) { sync(Folder); sync(archive!); }
+        return moved;
     }
 
     // For a person (host status, Settings): what the outbox holds, including unreadable debt nothing releases. Null when empty.
@@ -206,7 +282,8 @@ public sealed class LiteSenderOutbox : ILiteSenderCustody
         static bool Readable(string path) { try { Read(path); return true; } catch (Exception e) when (Unavailable(e)) { return false; } }
         string? Line((int Count, long Bytes, int) k, int bad) => k.Count == 0 ? null
             : $"Sender outbox: {k.Count} held ({(k.Bytes / 1048576.0).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)} MB), {bad} unreadable"
-                + (k.Count >= maxItems || k.Bytes >= maxBytes ? "; full, cross-machine sends are refused" : "");
+                + (k.Count >= maxItems || k.Bytes >= maxBytes ? "; full, cross-machine sends are refused" : High((k.Count, k.Bytes)) ? $"; nearly full ({k.Count}/{maxItems})" : "")
+                + (archived > 0 ? $"; {archived} archived ({abandoned} abandoned)" : "");
     }
 
     // Every retained file counts, including unreadable or oversized debt. Recheck disk rather than caching readable items.
@@ -284,7 +361,19 @@ public sealed class CustodialLiteLink(ILiteLink inner, ILiteSenderCustody custod
     // attempt may have left (fresh, or marked idle); only a clean flight whose every attempt was proven offline marks the item idle.
     sealed class Flight { public int Out; public bool Fresh, Left, Settled, Other, Clean; }
     public const string Stale = "resendStale";
-    readonly Dictionary<Guid, Flight> flights = [];
+    // #9847: the outbox never archives an item with an attempt in flight, and takes this lock before its own, as every attempt does.
+    readonly Dictionary<Guid, Flight> flights = Wire(custody);
+
+    static Dictionary<Guid, Flight> Wire(ILiteSenderCustody custody)
+    {
+        Dictionary<Guid, Flight> flights = [];
+        if (custody is LiteSenderOutbox outbox)
+        {
+            outbox.FlightLock = flights;
+            outbox.InFlight = id => { lock (flights) { return flights.ContainsKey(id); } };
+        }
+        return flights;
+    }
 
     public string Self => inner.Self;
     public string Account => inner.Account;
