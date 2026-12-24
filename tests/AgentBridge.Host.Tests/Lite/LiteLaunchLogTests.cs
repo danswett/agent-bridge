@@ -95,10 +95,11 @@ public sealed class LiteLaunchLogTests : IDisposable
         using var current = System.Diagnostics.Process.GetCurrentProcess();
         var bound = new SessionProcess(current.Id, new DateTimeOffset(current.StartTime.ToUniversalTime()));
         Assert.False(LiteComposition.ProcessEnded(bound));
-        // #8939: a restarted host's re-estimate of the same start is within SessionProcess.StartSlack; reuse is outside it.
+        // #8939: only a verified exit or an absent pid has ended. A start mismatch alone, inside the slack or outside it, keeps the
+        // record (the design note): Capture refuses the mismatch, so it is held, never pruned.
         Assert.False(LiteComposition.ProcessEnded(bound with { StartedAt = bound.StartedAt!.Value.AddMilliseconds(400) }));
         Assert.False(LiteComposition.ProcessEnded(bound with { StartedAt = bound.StartedAt!.Value.AddMilliseconds(-400) }));
-        Assert.True(LiteComposition.ProcessEnded(bound with { StartedAt = bound.StartedAt!.Value.AddMilliseconds(1500) }));
+        Assert.False(LiteComposition.ProcessEnded(bound with { StartedAt = bound.StartedAt!.Value.AddMilliseconds(1500) }));
         Assert.True(LiteComposition.ProcessEnded(bound with { Id = int.MaxValue }));
     }
 

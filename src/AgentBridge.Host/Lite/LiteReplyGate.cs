@@ -236,7 +236,8 @@ public static class LiteComposition
         ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account, Func<DeliveryQueueItem, bool>? relayTrusted = null, bool admission = false) => saved =>
     {
         bool Revoked() => account() is { Length: > 0 } signedIn && signedIn != saved.Account ||
-            source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && !Same(process);
+            source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && process.Id != saved.Process.Id;
+        // #8939 design note: the same pid with a start outside StartSlack is held (Current refuses it), not revoked.
         // #8927: the saved process is the live one within SessionProcess.StartSlack, so a restarted host's re-estimated start keeps it.
         bool Same(SessionProcess? now) => now is not null && now.Is(saved.Process.Id, saved.Process.StartedAt?.UtcTicks);
         // #5672: a relay item needs the kill and messaging trust switches, not launch records, and stays Copilot-only until the
@@ -273,8 +274,8 @@ public static class LiteComposition
         try
         {
             using var process = Process.GetProcessById(bound.Id);
-            // #8939: a restart's re-estimated start within StartSlack is the same process; outside it the pid is reused.
-            return process.HasExited || !bound.Is(bound.Id, new DateTimeOffset(process.StartTime.ToUniversalTime()).UtcTicks);
+            // #8939 design note: only a verified exit (or an absent pid, below) ends the record; a start mismatch is held, not pruned.
+            return process.HasExited;
         }
         catch (ArgumentException) { return true; }
         catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return false; }

@@ -62,7 +62,11 @@ public sealed class RelayMessageRecoveryFenceTests
         source.Process = new(42, DateTimeOffset.UnixEpoch.AddMilliseconds(400)); // #8927: a restart's re-estimate keeps it
         Assert.True(current());
         Assert.False(revoked());
+        // #8939 design note: the same pid with a start outside the slack is held (not current), never revoked; only another pid revokes.
         source.Process = new(42, DateTimeOffset.UnixEpoch.AddSeconds(2));
+        Assert.False(current());
+        Assert.False(revoked());
+        source.Process = new(43, DateTimeOffset.UnixEpoch);
         Assert.False(current());
         Assert.True(revoked());
     }
