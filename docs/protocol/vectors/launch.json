@@ -82,6 +82,47 @@
         }
       ]
     },
+    "LaunchAssignment": {
+      "direction": "client",
+      "valid": [
+        {
+          "name": "ids-only",
+          "json": {
+            "project": "slipgates",
+            "repository": "danswett/agent-bridge",
+            "workItems": [
+              9062
+            ],
+            "prs": [
+              9659
+            ]
+          }
+        },
+        {
+          "name": "a-project-and-repository",
+          "json": {
+            "project": "slipgates",
+            "repository": "danswett/agent-bridge"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-project",
+          "json": {
+            "project": 42,
+            "repository": "danswett/agent-bridge",
+            "workItems": [
+              9062
+            ],
+            "prs": [
+              9659
+            ]
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
     "LaunchRequest": {
       "direction": "client",
       "check": "LaunchProtocol.Check",
@@ -164,9 +205,96 @@
             "workspace": "agent-bridge",
             "model": "gpt-5.6[1m]:latest"
           }
+        },
+        {
+          "name": "a-claimed-assignment",
+          "json": {
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "agent": "copilot",
+            "workspace": "agent-bridge",
+            "displayRole": "builder",
+            "claim": "#9062",
+            "assignment": {
+              "project": "slipgates",
+              "repository": "danswett/agent-bridge",
+              "workItems": [
+                9062
+              ],
+              "prs": [
+                9659
+              ]
+            }
+          }
         }
       ],
       "refused": [
+        {
+          "name": "an-assignment-without-a-claim",
+          "json": {
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "agent": "copilot",
+            "workspace": "agent-bridge",
+            "assignment": {
+              "project": "slipgates",
+              "repository": "danswett/agent-bridge",
+              "workItems": [
+                9062
+              ],
+              "prs": [
+                9659
+              ]
+            }
+          },
+          "refusedBy": "LaunchProtocol.Check",
+          "reason": "assignment requires claim"
+        },
+        {
+          "name": "an-assignment-with-a-title",
+          "json": {
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "agent": "copilot",
+            "workspace": "agent-bridge",
+            "displayRole": "builder",
+            "claim": "#9062",
+            "assignment": {
+              "project": "Fix the roster",
+              "repository": "danswett/agent-bridge",
+              "workItems": [
+                9062
+              ],
+              "prs": [
+                9659
+              ]
+            }
+          },
+          "refusedBy": "LaunchProtocol.Check",
+          "reason": "assignment holds ids only: a project, an owner/name repository and at most 4 distinct positive work item and PR numbers"
+        },
+        {
+          "name": "an-assignment-over-four-references",
+          "json": {
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "agent": "copilot",
+            "workspace": "agent-bridge",
+            "displayRole": "builder",
+            "claim": "#9062",
+            "assignment": {
+              "project": "slipgates",
+              "repository": "danswett/agent-bridge",
+              "workItems": [
+                9062
+              ],
+              "prs": [
+                1,
+                2,
+                3,
+                4
+              ]
+            }
+          },
+          "refusedBy": "LaunchProtocol.Check",
+          "reason": "assignment holds ids only: a project, an owner/name repository and at most 4 distinct positive work item and PR numbers"
+        },
         {
           "name": "a-prompt-led-by-a-byte-order-mark",
           "json": {
@@ -2231,6 +2359,14 @@
       "step": "read",
       "csharp": "reads it, the field its type's default",
       "pwa": "reads it, the field absent or filled in from another"
+    },
+    {
+      "vector": "LaunchRequest/a-claimed-assignment",
+      "issue": 9062,
+      "differs": "pwa",
+      "step": "build",
+      "csharp": "a fleet launcher sends a claim, display role and assignment",
+      "pwa": "the launch view sends none of them: a person's launch claims no work"
     }
   ]
 }

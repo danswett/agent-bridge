@@ -2251,6 +2251,7 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   status and equal count-column widths for 1 and 8, and reuses a counted row for sign-in. Other
   metadata and the changing age remain tabular; the bundled font and shared type ramp are unchanged.
   Its progress gallery (#600, ui.md §6.5) puts a reply and an answer through each receipt state against the demo host, which holds a request or picks its outcome for the gallery's sessions (`DemoHost.Script`): Send's ring in the quiet window, Still sending…, Send's check, a failed reply with Send again, a tapped option's ring, unconfirmed and stale (the tapped option pressed, and heard as pressed through its Toggle pattern, the rest disabled), busy and refused (every option again), and You answered for a tap, free text and a form. It checks each and saves `result.progress.<state>.<pass>.png` in light, dark, at the narrowest window and in high contrast. A reply's receipt line on screen as high contrast turns on must turn to the window's text without being bound again: receipt lines and Send's held ring repaint on a theme or system colour change.
+  Its Launch gallery (#7717, ui.md §6.15) draws the Launch page's approved states on the second demo machine in Light and Dark: More options closed with a choice that differs from the default named beside it (`.launch-more-closed`), open at Resume with that line gone (`.launch-more-open`), and a launch refused, busy and unconfirmed (`.launch-refused`, `.launch-busy`, `.launch-unconfirmed`), each from a real request whose outcome the demo host scripts (`DemoHost.NextLaunch`, used once). It checks each line is drawn before it saves `result.launch-<state>.<theme>.png`. Started is `.launched.png`. An offline machine's disabled entry is checked in the list but not drawn: it is in the machine list's popup, which the window's capture leaves out.
   Last, it measures a live resize (#765): it resizes the window a step a frame, 8 px at a time, from 1560 px to
   400 and back, and keeps every interval between the UI thread's frames (`CompositionTarget.Rendering`) by the window's width
   class, once with the demo's own sessions and once with a window as heavy as a real one (16 more sessions, a conversation of
@@ -2311,9 +2312,12 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   in the job by `build/app-notices.ps1`; a mismatch still fails the job. The local
   `installed/distribution-evidence.json` records the installer and archive SHA-256 values,
   exact archive file lists, installed file hashes and source identity, but is no longer published.
-  The hosted `app-installer-self-test-<runtime>` artifact contains only `attempt-1.json`,
+  The hosted `app-installer-self-test-<runtime>` artifact contains `attempt-1.json`,
   reconstructed by native `stage-ci-diagnostics` with typed `failed`, `exitCode`,
   `failedCheckCount` and `resultPresent` fields, not the raw self-test or distribution evidence.
+  When the self-test drew the Launch page gallery (#7717), `gallery-1/` also carries those demo-host
+  pictures: only the ten allowlisted `result.launch-<state>.<light|dark>.png` names, each a plain
+  file with a PNG signature and at most 8 MiB, copied byte-for-byte; anything else is refused.
   The native Quality tool's `app-ci-sbom`
   command scans the existing publish folder with Trivy (no PowerShell child), validates its
   notice manifest, paths and SHA-256 inventory, then adds package-declared
