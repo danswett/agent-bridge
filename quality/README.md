@@ -2803,7 +2803,8 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   merge rule and in `main_green` alike. The Arm64 jobs still run and stay red. On a release dispatch only, `product (windows-11-arm)`
   is also `continue-on-error`, so a release that shipped isn't a red run for the one leg both gates waive: the job stays red, a
   `waived leg failed` warning and summary line name it, and `product-shard-gate` (told by `PRODUCT_ARM_NONFATAL`) accepts that
-  failed leg whether GitHub then calls `product` a failure or a success, and nothing else. The daily ring's leg and both Arm64
+  failed leg whether GitHub then calls `product` a failure or a success, and nothing else. The release train (`release=train`)
+  does not run that leg: its whole ring is the two x64 systems, as a push's is (`CiPlanTests`). The daily ring's leg and both Arm64
   app legs still turn their run red. Since `full.yml` (R1) runs beside each main push rather than after its FAST run, a waived Arm64 flake never holds R1. This change does not touch
   release inputs: `publish-gate` requires the waiver-adjusted `app-gate` output, both gates'
   successes, both architectures' package artifacts and the Arm64 SBOM. A waived red Arm64 leg

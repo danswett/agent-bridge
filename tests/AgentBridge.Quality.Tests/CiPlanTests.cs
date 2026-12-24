@@ -12,7 +12,7 @@ public class CiPlanTests
             outputs:
               whole-ring: ${{ steps.whole-ring.outputs.whole-ring }}
               suites: ${{ steps.select.outputs.suites }}
-              product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
+              product-os: ${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.release == 'train') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","windows-latest","windows-11-arm"]') || steps.select.outputs.product-os }}
               product: ${{ steps.select.outputs.product }}
               ha-integration: ${{ steps.select.outputs.ha-integration }}
               app: ${{ steps.select.outputs.app }}
@@ -386,11 +386,11 @@ public class CiPlanTests
     [Fact]
     public void Products_runners_are_pinned_so_only_the_schedule_and_a_run_by_hand_get_every_os()
     {
-        const string Expected = "${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push') && '[\"ubuntu-latest\",\"windows-latest\"]' || '[\"ubuntu-latest\",\"windows-latest\",\"windows-11-arm\"]') || steps.select.outputs.product-os }}";
+        const string Expected = "${{ steps.whole-ring.outputs.whole-ring == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.release == 'train') && '[\"ubuntu-latest\",\"windows-latest\"]' || '[\"ubuntu-latest\",\"windows-latest\",\"windows-11-arm\"]') || steps.select.outputs.product-os }}";
         Assert.Equal([$"ci.yml plan's output product-os isn't {Expected}"],
             Check(Wired.Replace("|| '[\"ubuntu-latest\",\"windows-latest\",\"windows-11-arm\"]')", "|| '[\"ubuntu-latest\"]')")));
-        // A pull request's and a main push's whole ring leave windows-11-arm to the schedule (#6331 R2).
-        foreach (var keep in new[] { " || github.event_name == 'push'", "github.event_name == 'pull_request' || " })
+        // A pull request's, a main push's and the release train's whole ring leave windows-11-arm to the schedule (#6331 R2).
+        foreach (var keep in new[] { " || github.event_name == 'push'", "github.event_name == 'pull_request' || ", " || github.event_name == 'workflow_dispatch' && inputs.release == 'train'" })
             Assert.Equal([$"ci.yml plan's output product-os isn't {Expected}"], Check(Wired.Replace(keep, "")));
         // And with Linux alone, the Windows step could never run.
         Assert.Equal(["ci.yml job product's strategy.matrix.os isn't ${{ fromJSON(needs.plan.outputs.product-os) }}", StepProblem],

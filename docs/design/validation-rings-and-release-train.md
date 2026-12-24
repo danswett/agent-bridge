@@ -419,6 +419,9 @@ timing for now, not its design. With the variable unset, nothing changes.
   writes a `waived leg failed` warning and a summary line, and the run's conclusion follows everything else. The gates
   are unchanged; `product-complete`'s shard gate takes the leg's uploaded result either way GitHub reports the job.
   The daily ring's leg, and `app (win-arm64)` and `app-installer (win-arm64)` everywhere, still fail their run.
+  Since Dec 23 the train (`release=train`) does not run that leg at all: its plan's whole ring is the two x64 systems, as a
+  push's is. Over Dec 22-23 the leg failed its first attempt in 6 of 9 dispatched and daily runs, and one train was still
+  open after 100 minutes with it failed. A `dev` dispatch, a `Ring` run and the daily ring still run it.
 - **Flip order.** The variable stays unset until the release dispatch has shipped and Quality or the Chief has read
   one dispatched release end to end, and until ACP #7218's dev pre-release has shipped through today's per-push path.
 
