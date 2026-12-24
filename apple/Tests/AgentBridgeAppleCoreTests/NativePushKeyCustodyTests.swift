@@ -13,17 +13,19 @@ private final class FaultyStore: PushKeyStore, @unchecked Sendable {
         if let failSave, name.hasPrefix(failSave) { throw PushKeyCustodyError.store }
         try inner.save(data, name: name)
     }
+
     func remove(_ name: String) throws {
         if let failRemove, name.hasPrefix(failRemove) { throw PushKeyCustodyError.store }
         try inner.remove(name)
     }
+
     func names(prefix: String) throws -> [String] { try inner.names(prefix: prefix) }
 }
 
 private final class KeyIds: @unchecked Sendable {
     var queue: [Data]
     init(_ queue: [Data]) { self.queue = queue }
-    func next() -> Data { queue.isEmpty ? Data((0..<16).map { _ in UInt8.random(in: 0...255) }) : queue.removeFirst() }
+    func next() -> Data { queue.isEmpty ? Data((0 ..< 16).map { _ in UInt8.random(in: 0 ... 255) }) : queue.removeFirst() }
 }
 
 private let hostA = "https://a.example"
