@@ -112,10 +112,17 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     public (KeeperTurn Turn, DateTimeOffset At)? TurnOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report : null;
 
-    // N10b: a session's context use from its keeper's fresh usage report; null when unknown, with no keeper connected or once stale.
-    public AgentBridge.Protocol.ContextWindowUse? ContextOf(string session, DateTimeOffset now) =>
-        launchOf(session) is { } request && usages.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale
+    // N10b: a session's context use from its keeper's fresh usage report; null when unknown, with no keeper connected or once stale. Optional on a
+    // roster row, so it never costs the roster (#9772 CCR): with no usage cached the inbox is not asked, and a lookup that fails is unknown.
+    public AgentBridge.Protocol.ContextWindowUse? ContextOf(string session, DateTimeOffset now)
+    {
+        if (usages.IsEmpty) { return null; }
+        Guid? launch;
+        try { launch = launchOf(session); }
+        catch (Exception e) when (e is not OperationCanceledException) { return null; }
+        return launch is { } request && usages.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale
             ? new(report.Usage.Size, report.Usage.Used, 100.0 * report.Usage.Used / report.Usage.Size, "complete") : null;
+    }
 
     // Other members, which a newer keeper may add (lastCall, §11.4), are ignored.
     static KeeperUsage? Usage(JsonElement data) =>
