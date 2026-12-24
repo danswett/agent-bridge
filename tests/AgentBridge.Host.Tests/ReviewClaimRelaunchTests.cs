@@ -67,6 +67,27 @@ public sealed class ReviewClaimRelaunchTests : IDisposable
         Assert.Single(actions.Sends);
     }
 
+    // The in-memory released set starts empty after a restart, so the same dead launch is released again; the durable ledger alone
+    // must then escalate it rather than relaunch it a second time.
+    [Fact]
+    public async Task After_a_restart_the_same_dead_claim_is_escalated_by_the_ledger_and_never_relaunched_again()
+    {
+        Launch("r1");
+        time.Advance(TimeSpan.FromMinutes(46));
+        await Pass(Sweeper());
+        Assert.Single(actions.Relaunches);
+
+        time.Advance(TimeSpan.FromMinutes(5));
+        await Pass(Sweeper());
+        Assert.Single(actions.Relaunches);
+        Assert.Contains(Key, Assert.Single(actions.Sends));
+        Assert.Equal(2, lines.Count(l => l.StartsWith($"review-claim released claim={Key} ", StringComparison.Ordinal)));
+
+        await Pass(Sweeper());
+        Assert.Single(actions.Relaunches);
+        Assert.Single(actions.Sends);
+    }
+
     [Theory]
     [InlineData("fedcba9876543210fedcba9876543210fedcba98", "moved")]
     [InlineData(null, "head-unread")]
