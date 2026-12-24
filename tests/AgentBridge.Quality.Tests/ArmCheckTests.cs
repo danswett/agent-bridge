@@ -537,21 +537,37 @@ public sealed class ArmCheckTests : IDisposable
         Assert.False(new AutoArmConfig().Clean(delta, Head, earlier, [Read, Unread, Head]));
     }
 
-    // QL on #9876 (CCR r5045350555): a range that isn't two 7-40 hex shas joined by exactly two dots must never read as range-less.
+    // QL on #9876 (CCR r5045350555, Q24 issuecomment-8032275102): any ".." in a DELTA receipt must be the one strict OLD..HEAD
+    // range or the receipt fails; it never reads as range-less. A 7- or 40-hex range still counts, as does a trailing cut sha.
     [Theory]
-    [InlineData("gpt-6.1-sol CLEAN DELTA 333333..11111111")]
-    [InlineData("gpt-6.1-sol CLEAN DELTA 22222222..111111")]
-    [InlineData("gpt-6.1-sol CLEAN DELTA 333333...11111111")]
-    [InlineData("gpt-6.1-sol CLEAN DELTA 22222222...11111111")]
-    [InlineData("gpt-6.1-sol CLEAN DELTA 22222222..HEAD")]
-    [InlineData("gpt-6.1-sol CLEAN DELTA 22222222222222222222222222222222222222222..11111111")]
-    public void Guard7_a_malformed_delta_range_is_not_clean_even_after_a_full_pair(string delta)
+    [InlineData("gpt-6.1-sol CLEAN DELTA 333333..11111111", false)]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 22222222..111111", false)]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 333333...11111111", false)]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 22222222...11111111", false)]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 22222222..HEAD", false)]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 22222222222222222222222222222222222222222..11111111", false)]
+    [InlineData("gpt-6.1-sol CLEAN DELTA ..11111111", false)]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 11111111..", false)]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 333333 .. 11111111", false)]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 22222222 .. 11111111", false)]
+    [InlineData("gpt-6.1-sol CLEAN DELTA exact head 11111111; see notes.. ok", false)]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 22222222..11111111 ..", false)]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 22222222..11111111..33333333", false)]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 2222222..1111111", true)]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 2222222222222222222222222222222222222222..1111111111111111111111111111111111111111", true)]
+    [InlineData("gpt-6.1-sol CLEAN DELTA 22222222..11111111 exact head 111111111111...", true)]
+    public void Guard7_any_dots_in_a_delta_receipt_must_be_one_strict_range(string delta, bool clean)
     {
-        StatusFact Receipt(string c, string d) => new(c, "success", d, "danswett", DateTimeOffset.UnixEpoch);
-        List<(string, StatusFact)> earlier = [(Earlier, Receipt("independent-review", "gpt-6.1-sol CLEAN FULL")),
-            (Earlier, Receipt("independent-review-2", "claude-sonnet-5.5 CLEAN FULL"))];
-        Assert.True(new AutoArmConfig().Clean(Receipt("independent-review", "gpt-6.1-sol CLEAN DELTA 22222222..11111111"), Head, earlier));
-        Assert.False(new AutoArmConfig().Clean(Receipt("independent-review", delta), Head, earlier));
+        var result = Run(pr =>
+        {
+            SetFile(pr, "AGENTS.md", 10);
+            Chain(pr, (Earlier, "independent-review", FullGpt), (Earlier, "independent-review-2", FullSonnet));
+            Status(pr, "independent-review")["description"] = delta;
+        });
+        if (clean)
+            Clear(result);
+        else
+            No("receipt-not-clean", result);
     }
 
     // Hex case never matters: the head sha in any case arms, a different sha in any case doesn't.
