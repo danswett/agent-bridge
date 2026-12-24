@@ -228,7 +228,7 @@ public sealed record AgentPolicy
                     if (!Object(p.Value, "agents.reviewClaims", problems, out var reviewClaims)) { return Denied(problems); }
                     foreach (var r in reviewClaims.EnumerateObject())
                     {
-                        if (r.Name == "timeoutMinutes") { policy = policy with { ReviewClaimMinutes = Int(r.Value, "agents.reviewClaims.timeoutMinutes", 5, 1440, ReviewClaimSweeper.DefaultMinutes, problems) }; }
+                        if (r.Name == "timeoutMinutes") { policy = policy with { ReviewClaimMinutes = Int(r.Value, "agents.reviewClaims.timeoutMinutes", 5, ReviewClaimSweeper.MaxMinutes, ReviewClaimSweeper.DefaultMinutes, problems) }; }
                         else if (r.Name == "verdictFolder" && r.Value.ValueKind == JsonValueKind.String && Path.IsPathFullyQualified(r.Value.GetString()!))
                         { policy = policy with { ReviewVerdictFolder = r.Value.GetString() }; }
                         else if (r.Name == "verdictFolder") { problems.Add("agents.reviewClaims.verdictFolder is not a full folder path; no review claim is released"); }

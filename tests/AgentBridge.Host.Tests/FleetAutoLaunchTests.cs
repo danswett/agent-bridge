@@ -290,7 +290,7 @@ public sealed class FleetAutoLaunchTests
         var requests = LaunchRequestStore.Open(f.Root, f.Time).Store!;
         var targets = new List<string>();
         var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto")
-            { Claim = "review:danswett/agent-bridge#9810@0123456789abcdef0123456789abcdef01234567/gpt" };
+            { Claim = "review:danswett/agent-bridge#9810@0123456789abcdef0123456789abcdef01234567/gpt", DisplayRole = "reviewer" };
         await using var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root), requests,
             (_, _) => Task.FromResult(PlacementEvidence(Candidate(Self, 2), "known", now)),
             (_, sent) =>

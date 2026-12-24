@@ -108,7 +108,7 @@ public sealed class ReviewClaimRelaunchTests : IDisposable
         Assert.Equal(2, actions.Sends.Count);
     }
 
-    // The in-memory released set starts empty after a restart, so the same dead launch is released again; the durable ledger alone
+    // The in-memory released set starts empty after a restart, so the same dead launch is followed again (#9810: logged once); the ledger alone
     // must then escalate it rather than relaunch it a second time.
     [Fact]
     public async Task After_a_restart_the_same_dead_claim_is_escalated_by_the_ledger_and_never_relaunched_again()
@@ -122,7 +122,7 @@ public sealed class ReviewClaimRelaunchTests : IDisposable
         await Pass(Sweeper());
         Assert.Single(actions.Relaunches);
         Assert.Contains(Key, Assert.Single(actions.Sends));
-        Assert.Equal(2, lines.Count(l => l.StartsWith($"review-claim released claim={Key} ", StringComparison.Ordinal)));
+        Assert.Single(lines, l => l.StartsWith($"review-claim released claim={Key} ", StringComparison.Ordinal));
 
         await Pass(Sweeper());
         Assert.Single(actions.Relaunches);
@@ -140,7 +140,7 @@ public sealed class ReviewClaimRelaunchTests : IDisposable
         await Pass(Sweeper());
         Assert.Empty(actions.Relaunches);
         Assert.Contains(lines, l => l == $"review-claim not relaunched claim={Key} reason={reason}");
-        Assert.False(File.Exists(LedgerPath));
+        Assert.Null(new ReviewRelaunchLedger(LedgerPath, time).Get(Key).Entry);
     }
 
     // P2b ships dark: with relaunch off (no agents.reviewClaims.relaunchWorkspace) a release reads no PR head, writes no ledger entry
@@ -154,7 +154,7 @@ public sealed class ReviewClaimRelaunchTests : IDisposable
         await Pass(Sweeper());
         Assert.Equal(0, actions.HeadReads);
         Assert.Empty(actions.Relaunches);
-        Assert.False(File.Exists(LedgerPath));
+        Assert.Null(new ReviewRelaunchLedger(LedgerPath, time).Get(Key).Entry);
         Assert.Contains(lines, l => l == $"review-claim not relaunched claim={Key} reason=off");
     }
 

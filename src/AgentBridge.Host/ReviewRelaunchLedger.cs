@@ -24,25 +24,35 @@ internal sealed class ReviewRelaunchLedger(string path, TimeProvider time)
     // Read false when the file exists but cannot be read or parsed: the caller then relaunches and escalates nothing.
     public (bool Read, ReviewRelaunch? Entry) Get(string key)
     {
-        lock (gate) { return Load() is { } all ? (true, all.GetValueOrDefault(key)) : (false, null); }
+        lock (gate) { return Load() is { } all ? (true, all.Claims!.GetValueOrDefault(key)) : (false, null); }
     }
 
-    // Written before the relaunch is attempted, so a crash can cost a relaunch but never double one.
-    public bool Relaunched(string key) => Change(all => all[key] = new(time.GetUtcNow(), null));
-    public bool Escalated(string key) => Change(all => all[key] = (all.GetValueOrDefault(key) ?? new(time.GetUtcNow(), null)) with { EscalatedAt = time.GetUtcNow() });
+    // #9810: whether this launch record's release was logged before, so a restart does not log it again; false when unreadable.
+    public bool WasReleased(string id)
+    {
+        lock (gate) { return Load()?.Released?.ContainsKey(id) == true; }
+    }
 
-    bool Change(Action<Dictionary<string, ReviewRelaunch>> change)
+    public bool Released(string id) => Change(all => all.Released![id] = time.GetUtcNow());
+
+    // Written before the relaunch is attempted, so a crash can cost a relaunch but never double one.
+    public bool Relaunched(string key) => Change(all => all.Claims![key] = new(time.GetUtcNow(), null));
+    public bool Escalated(string key) => Change(all => all.Claims![key] = (all.Claims.GetValueOrDefault(key) ?? new(time.GetUtcNow(), null)) with { EscalatedAt = time.GetUtcNow() });
+
+    bool Change(Action<Document> change)
     {
         lock (gate)
         {
             if (Load() is not { } all) { return false; }
             change(all);
             var cutoff = time.GetUtcNow() - Kept;
-            foreach (var old in all.Where(p => p.Value.RelaunchedAt < cutoff).Select(p => p.Key).ToList()) { all.Remove(old); }
+            var (kept, released) = (all.Claims!, all.Released!);
+            foreach (var old in kept.Where(p => p.Value.RelaunchedAt < cutoff).Select(p => p.Key).ToList()) { kept.Remove(old); }
+            foreach (var old in released.Where(p => p.Value < cutoff).Select(p => p.Key).ToList()) { released.Remove(old); }
             try
             {
                 var temp = path + ".tmp";
-                File.WriteAllText(temp, JsonSerializer.Serialize(new Document(1, all), Json));
+                File.WriteAllText(temp, JsonSerializer.Serialize(all, Json));
                 File.Move(temp, path, true);
                 return true;
             }
@@ -50,16 +60,18 @@ internal sealed class ReviewRelaunchLedger(string path, TimeProvider time)
         }
     }
 
-    Dictionary<string, ReviewRelaunch>? Load()
+    Document? Load()
     {
         try
         {
-            if (!File.Exists(path)) { return new(StringComparer.Ordinal); }
+            if (!File.Exists(path)) { return new(1, new(StringComparer.Ordinal), new(StringComparer.Ordinal)); }
             var doc = JsonSerializer.Deserialize<Document>(File.ReadAllText(path), Json);
-            return doc is { Version: 1, Claims: { } claims } ? new(claims, StringComparer.Ordinal) : null;
+            return doc is { Version: 1, Claims: { } claims }
+                ? new(1, new(claims, StringComparer.Ordinal), new(doc.Released ?? new Dictionary<string, DateTimeOffset>(), StringComparer.Ordinal)) : null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }
 
-    sealed record Document(int Version, Dictionary<string, ReviewRelaunch>? Claims);
+    // Released (#9810): the launch records whose release was logged; a file without it has none.
+    sealed record Document(int Version, Dictionary<string, ReviewRelaunch>? Claims, Dictionary<string, DateTimeOffset>? Released = null);
 }
