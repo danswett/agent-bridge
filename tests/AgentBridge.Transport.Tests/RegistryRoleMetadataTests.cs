@@ -49,7 +49,7 @@ public sealed class RegistryRoleMetadataTests
     public void Name_and_lifecycle_metadata_is_retained_losslessly(string metadata)
     {
         using var doc = JsonDocument.Parse(metadata);
-        Assert.Equal(metadata, RosterRoleMetadata.Read(doc.RootElement, named: true, RosterRoleMetadata.Groups).GetRawText());
+        Assert.Equal(metadata, RosterRoleMetadata.Read(doc.RootElement, named: true, RosterRoleMetadata.Groups)?.GetRawText());
     }
 
     [Theory]
@@ -92,7 +92,7 @@ public sealed class RegistryRoleMetadataTests
     public void Launch_and_assignment_metadata_is_retained_losslessly(string metadata)
     {
         using var doc = JsonDocument.Parse(metadata);
-        Assert.Equal(metadata, RosterRoleMetadata.Read(doc.RootElement, named: false, RosterRoleMetadata.Groups).GetRawText());
+        Assert.Equal(metadata, RosterRoleMetadata.Read(doc.RootElement, named: false, RosterRoleMetadata.Groups)?.GetRawText());
     }
 
     [Theory]
@@ -143,7 +143,7 @@ public sealed class RegistryRoleMetadataTests
     public void Queue_and_usage_metadata_is_retained_losslessly(string metadata)
     {
         using var doc = JsonDocument.Parse(metadata);
-        Assert.Equal(metadata, RosterRoleMetadata.Read(doc.RootElement, named: false, RosterRoleMetadata.Groups).GetRawText());
+        Assert.Equal(metadata, RosterRoleMetadata.Read(doc.RootElement, named: false, RosterRoleMetadata.Groups)?.GetRawText());
     }
 
     [Theory]

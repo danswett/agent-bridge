@@ -1,4 +1,6 @@
 using System.Security.Cryptography;
+using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Host.Fleet;
@@ -53,6 +55,46 @@ public sealed class FleetMetadataStreamTests
             change(forged);
             Assert.False(FleetRecordSigning.Verify(JsonSerializer.SerializeToElement(forged), point));
         }
+    }
+
+    // #9117 review: the cache re-encodes each record (`+` becomes \u002B), so a value that fit its budget on the wire must
+    // still read after a baseline or a delta, never refusing the machine's publication.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Escape_heavy_metadata_that_fits_on_the_wire_still_reads_after_the_cache_re_encodes_it(bool delta)
+    {
+        var relaxed = new JsonSerializerOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+        var version = "1" + new string('+', 50);
+        JsonObject Heavy(long seq)
+        {
+            var record = RegistryMetadataStreamTests.Full(seq);
+            record["machineMetadata"]!["identity"]![1]!["hostVersion"] = version;
+            return record;
+        }
+        var wire = Heavy(1)["machineMetadata"]!.ToJsonString(relaxed);
+        Assert.True(Encoding.UTF8.GetByteCount(wire) + 1 + "\"machineMetadata\":".Length <= 512);
+        RosterMachineMetadata.Read(JsonDocument.Parse(wire).RootElement);
+        // One byte past the budget on the wire stays refused however it was re-encoded.
+        var room = 512 - (Encoding.UTF8.GetByteCount(wire) + 1 + "\"machineMetadata\":".Length);
+        var over = JsonSerializer.SerializeToElement(JsonDocument.Parse(wire.Replace(version, version + new string('+', room + 1))).RootElement);
+        Assert.Throws<InvalidDataException>(() => RosterMachineMetadata.Read(over, reencoded: true));
+        JsonElement Frame(string type, long revision, JsonObject record, bool part = false)
+        {
+            var frame = new JsonObject { ["t"] = type, ["generation"] = Generation, ["revision"] = revision, ["machine"] = "M", ["online"] = true, ["record"] = record };
+            if (part) { frame["part"] = 1; frame["of"] = 1; }
+            return JsonDocument.Parse(frame.ToJsonString(relaxed)).RootElement.Clone();
+        }
+
+        var cache = new RelayRegistryCache();
+        Assert.True(cache.CompleteBaseline(cache.BeginBaseline(), [Frame("registry", 1, delta ? RegistryMetadataStreamTests.Full(1) : Heavy(1), part: true),
+            JsonSerializer.SerializeToElement(new { t = "registry", generation = Generation, revision = 1, known = Array.Empty<object>() })]));
+        if (delta) { cache.ApplyChanged(Frame("registry-changed", 2, Heavy(2))); }
+        var reader = new RelayFleetRoster(time: new FakeTimeProvider(DateTimeOffset.Parse("2026-12-01T20:00:30Z")), currentAccount: () => "account");
+        reader.AttachRegistry(new LocalFleetRegistryTests.Connection { RegistrySnapshot = cache.Snapshot });
+        var machine = Assert.Single(await reader.ReadAsync(default));
+        Assert.Equal(version, machine.MachineMetadata!.Value.GetProperty("identity")[1].GetProperty("hostVersion").GetString());
+        Assert.All(machine.Sessions, s => Assert.NotNull(s.Metadata));
     }
 
     [Fact]
