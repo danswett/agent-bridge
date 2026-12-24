@@ -69,6 +69,22 @@ for sign-in", `logon` is "Logon only: starts when you sign in", and absent is "O
 Windows app, the PWA and the alert text use the same words. `start` is not a promise that the
 machine will come back, and says nothing about the machine's load, which goes stale as before.
 
+## `presence`: `caps`
+
+A host may list in `hello` what it answers: `"caps": ["receipt"]` (#9133). The relay keeps, for a
+`host` socket only, the known names among the first 8 entries (today only `receipt`: it answers an
+agent-lite receipt probe, [agent-lite.md](agent-lite.md#receipt-lookup-for-an-unconfirmed-send-slices-1-to-3));
+anything else is dropped, and another kind's list is ignored. It repeats them on that host's
+`devices` entry, `"caps": ["receipt"]`, and leaves the field out when none is left, but only in
+the presence sent to a `host` socket whose own `hello` carried a `caps` array: every other reader
+(an app, or a host that sent none) gets the frame exactly as before, with no `caps` member on any
+entry. A reader keeps only the names it knows too. Absent means the host answers none: an older
+host or relay sends no `caps`, so a sender asks it nothing. A host leaves `caps` out of `hello`
+when it lists none, and a relay ignores `hello` members it does not know (`start` and `registry`
+reached older relays the same way), so a relay from before `caps` admits the hello and lists
+nothing. Once #9133's host slice lands, the host lists `receipt` only on its serving connection, whose receiver answers a probe
+(refused while the mode is off) rather than dropping the link.
+
 Proposed, not implemented: #805's draft ([#815](https://github.com/danswett/agent-bridge/pull/815))
 adds an optional `offline` object saying how and why the machine went, and #970 adds `gone`
 inside it once the relay judges that the machine's host has stopped ([host-gone.md](host-gone.md)).
@@ -325,6 +341,17 @@ out), which readers treat as unknown; a malformed time rejects the record. They 
 `laneHold` they are never stamped in `fieldObservedAt`. `fleet list --json` carries them on the row. Host readers other than
 the dark shard reader ignore members they lack, so they publish live; the shard flip's reader floor must include them.
 
+### Doorbell off
+
+Relays advertise `rosterDoorbellV1`. Only on that connection does a host add optional session
+`doorbell: "doorbellOff:readerUnproven"` (#8544) while mail to the session would ring no doorbell because its reader is not
+proven (the code a send receipt already gives, #8536). It is absent when the reader is proven, when mailbox delivery is off or
+does not cover the session, and when the host cannot tell. That one value is the only one; anything else rejects the record.
+A Codex session never carries it (mailbox delivery never covers Codex); a reader says it has no doorbell at all from
+`agentKind`, which stays behind `rosterExecutionIdentityV1` and so appears only after that flip. It is display only, never grants
+or refuses delivery, and is never stamped in `fieldObservedAt`. `fleet list --json` carries it on a live row only (not an
+offline machine's or a `stale` row); the shard flip's reader floor must include this member.
+
 ### Screen and composer proof
 
 Relays advertise `rosterScreenProofV1`. Only on that connection does a host add
@@ -515,7 +542,8 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   `lifecycle` needs a launcher claim and a known
   `{class,policyRef,protected,keepAlive,endWhenIdle}`; `launch` needs a launcher claim or
   host observation and lowercase UUIDs, with each session/activation pair whole and no launcher
-  pair for a person; `assignment` needs any of the three claims, ids, a sha `head` (on a ref, only
+  pair for a person; `assignment` needs any of the three claims, ids (the repository may be an
+  `owner/name` label), a sha `head` (on a ref, only
   a PR's), at most 4 refs and a branch label that is never a path; `queue` and `usage` are host
   observations only: `queue` is `{depth,oldestAt}` with `oldestAt` null exactly when depth is 0 and
   otherwise no later than the observation; `usage` is `{buckets,coverage}` with at most 4 buckets of

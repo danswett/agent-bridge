@@ -125,9 +125,9 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
         if (input.Replaces is not null && (!FleetSessionId.IsCanonical(input.Replaces) || input.Resume is not null)) { return "replaces"; }
         if (input.DisplayRole is not null && DisplayRoles.Known(input.DisplayRole) is null) { return "displayRole"; }
         if (input.SeatRole is not null && (!LaunchProtocol.IsRole(input.SeatRole) || input.DisplayRole is null)) { return "seatRole"; }
-        // true asks for headless (unset: the host decides, headless by default for this route); false is typed (--typed).
-        if (input.Headless == true && (input.Grant != Guid.Empty || input.Agent != "copilot" || input.Isolated
-            || input.Effort is not null || input.Context is not null)) { return "headless"; }
+        // true asks for headless (unset: the host decides, headless by default for this route); false is typed (--typed). An effort or
+        // context goes with either (#8288 headless parity: the keeper's runtime applies them).
+        if (input.Headless == true && (input.Grant != Guid.Empty || input.Agent != "copilot" || input.Isolated)) { return "headless"; }
         if (LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"), Claim = input.Claim, DisplayRole = input.DisplayRole }) is not null)
         { return "claim"; }
         return LaunchProtocol.CheckEndWhenIdle(new LaunchRequest { Request = input.Request.ToString("D"),

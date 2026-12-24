@@ -1,10 +1,11 @@
 // A Fleet card's Running rows and Health, from its roster record only (#7658, owner Dec 15): no
 // session snapshot or load.subscribe. A machine with no live record reads "not reported".
 
-// The Running counts' states (ui.md §6.6.1 rule 5): a wait on a person, or an error, needs you.
+// The Running counts' states (ui.md §6.6.1 rule 5): only a wait on a person needs you, as in the
+// list's Needs you; an error counts on its own.
 function running(state) {
-  if (['waiting', 'awaitingAnswer', 'errored'].includes(state)) { return 'needs'; }
-  return state === 'working' || state === 'ending' ? state : 'idle';
+  if (['waiting', 'awaitingAnswer'].includes(state)) { return 'needs'; }
+  return ['working', 'ending', 'errored'].includes(state) ? state : 'idle';
 }
 
 const text = (v) => (typeof v === 'string' && v ? v : null);
