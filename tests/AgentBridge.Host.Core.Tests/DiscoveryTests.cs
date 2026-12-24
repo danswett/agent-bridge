@@ -1207,6 +1207,9 @@ public class DiscoveryTests
         var (observation, _) = SystemProcessInspector.Classify(AgentKind.Copilot, "copilot", listing, listed: true, windows: true, _ => false);
 
         Assert.Equal([100, 200, 201, 300, 301, 400, 401, 500, 501, 510, 511, 600, 601], observation.Processes.Select(p => p.Id));
+        // #919: a CLI with no --session-id waiting on one younger child under the same --log-dir is the /restart shape, so 500/501
+        // and 600/601 are each read as one relaunched session; both stay counted.
+        Assert.Equal(new Dictionary<int, int> { [501] = 500, [601] = 600 }, observation.CopilotRelaunchOf);
 
         var codex = new SystemProcessInspector.ListedProcess[]
         {
