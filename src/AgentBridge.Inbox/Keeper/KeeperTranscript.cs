@@ -55,6 +55,13 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         if (running is null) { return; }
         Add(running, update, replay: false);
         if (session is null || clock() - shown < TimeSpan.FromSeconds(1)) { return; }
+        Serve(session);
+    }
+    // Serves the running turn now, whatever the throttle: before a wait (a permission request) its last chunks are never held back for the
+    // whole wait (#9828). Flush writes it.
+    public void Serve(string session)
+    {
+        if (running is null) { return; }
         Own(session);
         shown = clock();
         // The snapshot keeps the newest Kept turns too, running one included, so a page never serves one outside them (#8316 review).
@@ -132,15 +139,20 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         if (replayed is null) { return; }
         if (replaying is not null) { Keep(replayed, Finish(replaying, replayed.Count)); }
         Own(session);
-        var lowest = Math.Max(0, kept.Count - replayed.Count);
+        // Admitted steering is the keeper's own turn: the runtime never replays one, so the overlap is matched on the other turns, and each kept
+        // steer stays where it was among them (#9828). A runtime notification (a system notice) has a response, so it is replayed and matched.
+        var real = Enumerable.Range(0, kept.Count).Where(i => !Steer(kept[i])).ToList();
+        var lowest = Math.Max(0, real.Count - replayed.Count);
         // A turn matches only by its prompt and its response together, and the overlap only where exactly one offset matches: a newer turn
         // with the same prompt, or an ambiguous replay, never overwrites a saved turn (#8316 review). With none the replay follows every saved turn.
-        var offsets = Enumerable.Range(lowest, kept.Count - lowest).Where(i => kept.Skip(i).Zip(replayed).All(z => Same(z.First, z.Second))).Take(2).ToList();
-        var at = offsets.Count == 1 ? offsets[0] : kept.Count;
+        var offsets = Enumerable.Range(lowest, real.Count - lowest).Where(i => real.Skip(i).Zip(replayed).All(z => Same(kept[z.First], z.Second))).Take(2).ToList();
+        var at = offsets.Count == 1 ? real[offsets[0]] : kept.Count;
         var merged = kept[..at];
         foreach (var turn in replayed)
         {
-            var same = merged.Count < kept.Count && Same(kept[merged.Count], turn) ? kept[merged.Count] : null;
+            for (; at < kept.Count && Steer(kept[at]); at++) { merged.Add(kept[at]); }
+            var same = at < kept.Count && Same(kept[at], turn) ? kept[at] : null;
+            if (same is not null) { at++; }
             // A replay carries no sender: a matching saved turn keeps its prompt's provenance (none for the person's own); one never saved
             // (a crash before its turn was written) is unknown, so it is never shown as the person's words.
             var prompt = turn.Prompt is not { } words ? null
@@ -148,6 +160,7 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
             // A matching turn keeps its id: Finish hashed its prompt before the byte budget could shorten it (#8316 review).
             merged.Add(turn with { Id = same?.Id ?? IdOf(first + merged.Count, turn.Prompt?.Text), Kind = same?.Kind ?? turn.Kind, At = same?.At ?? turn.At, Prompt = prompt });
         }
+        for (; at < kept.Count && Steer(kept[at]); at++) { merged.Add(kept[at]); }
         var over = Math.Max(0, merged.Count - HistoryLimits.Kept);
         merged.RemoveRange(0, over);
         (kept, first, limited, replayed, replaying, running, replayLimited) = (merged, first + over, limited || replayLimited || over > 0, null, null, null, false);
@@ -157,6 +170,8 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
     // may differ: a turn saved while running holds the start of both, and a turn that lost parts or a cut response holds less, in order
     // (#8316 review). A cut reasoning part changes neither, so it still needs the same response. So an answer merely containing the saved
     // one ("NOT OK" holding "OK"), or a tool-only turn calling other tools, is never taken for it.
+    // A steer: the keeper's notification turn, which never holds a response of its own.
+    static bool Steer(HistoryTurn turn) => turn.Kind == TurnKind.Notification && turn.Parts.Count == 0;
     static bool Same(HistoryTurn saved, HistoryTurn replay)
     {
         if (saved.Prompt?.Text != replay.Prompt?.Text) { return false; }
