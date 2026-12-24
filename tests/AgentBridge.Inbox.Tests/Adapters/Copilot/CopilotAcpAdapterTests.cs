@@ -337,6 +337,34 @@ public sealed class CopilotAcpAdapterTests
         Assert.True(await agent.Silent());
     }
 
+    // #9783 CCR: allow_all absent when configured, advertised on, then withdrawn before the session is named: it was once on and nothing
+    // says it is off now, so an Ask launch fails too, new or loaded. Only an allow_all never advertised keeps the spawn flag alone.
+    [Theory]
+    [InlineData(false, "answer")]
+    [InlineData(false, "update")]
+    [InlineData(true, "answer")]
+    [InlineData(true, "update")]
+    public async Task An_ask_launch_whose_allow_all_was_advertised_on_and_then_withdrawn_fails_before_any_prompt(bool load, string how)
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", resume: load ? "sess_1" : null) { AllowAll = false, Options = new(Model: "opus") };
+        var held = new HeldContext();
+        var negotiate = HeldNegotiation(held);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+        var options = Configs(Option("model", "sonnet", "sonnet", "opus"));
+        agent.Reply(await agent.Next(), load ? options : """{"sessionId":"sess_1",""" + options[1..]);
+        var set = await Set("model", "opus");
+        held.Open.Reset();
+        var answer = Option("model", "opus", "sonnet", "opus");
+        agent.Reply(set, Configs(how == "answer" ? [answer, Option("allow_all", "on", "off", "on")] : [answer]));
+        if (how == "update") { agent.Say(ConfigUpdate(answer + "," + Option("allow_all", "on", "off", "on"))); }
+        agent.Say(ConfigUpdate(answer)); // withdrawn
+        await Handled();
+        held.Open.Set();
+        var failed = await Assert.ThrowsAnyAsync<Exception>(() => negotiate.WaitAsync(HangGuard));
+        Assert.StartsWith("acp:permissions-", failed.Message, StringComparison.Ordinal);
+        Assert.Null(adapter.SessionId);
+        Assert.True(await agent.Silent());
+    }
     // A runtime that does not advertise allow_all keeps the spawn flag alone (AcpPermissions: an Ask spawn carries no allow flag, and one that
     // would is refused before it starts), so approvals stay as the spawn set them; that is logged, and the launch goes on (Eng m912).
     [Theory]
