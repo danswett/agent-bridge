@@ -149,16 +149,23 @@ internal static class UpdateLabProbe
             // The pipe's answer can take a second, so the processes and window are read after it and the
             // reading is stamped once all three are in; the next one is scheduled from this one's start.
             var started = clock.ElapsedMilliseconds;
-            var answered = pipe.Ask(out var version);
-            var image = Images("agent-bridge-host", root).FirstOrDefault();
+            var answered = pipe.Ask(out var version, out var server);
+            List<int> ids = [];
+            var images = Images("agent-bridge-host", root, ids);
+            var image = ServingHost(server, ids.Zip(images));
             var window = Window(root);
             var (t, utc) = (clock.ElapsedMilliseconds, DateTimeOffset.UtcNow);
-            writer.WriteLine(Line(new(t, utc, image is not null, answered, window, image is null ? null : Relative(root, image), version)));
+            writer.WriteLine(Line(new(t, utc, images.Count > 0, answered, window, image is null ? null : Relative(root, image), version)));
             var wait = started + intervalMs - clock.ElapsedMilliseconds;
             if (wait > 0) Thread.Sleep((int)wait);
         }
         return 0;
     }
+
+    // Keepers, consoles and CLI clients run the same image, so the host is named only by the process
+    // that answered the pipe; when nothing answered, no image is the host's.
+    public static string? ServingHost(int? server, IEnumerable<(int Id, string Image)> running) =>
+        server is { } id ? running.Where(p => p.Id == id).Select(p => p.Image).FirstOrDefault() : null;
 
     // The images of the running processes of that name that belong to the installation.
     static List<string> Images(string name, string root, List<int>? ids = null)
@@ -211,9 +218,11 @@ internal static class UpdateLabProbe
         NamedPipeClientStream? stream;
         long id;
 
-        public bool Ask(out string? version)
+        int? server;
+
+        public bool Ask(out string? version, out int? serverId)
         {
-            version = null;
+            (version, serverId) = (null, null);
             try
             {
                 if (stream is null)
@@ -221,13 +230,14 @@ internal static class UpdateLabProbe
                     // CurrentUserOnly, as the app connects: another user's pipe of this name is never talked to.
                     stream = new(".", name, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                     stream.Connect(0);
+                    server = GetNamedPipeServerProcessId(stream.SafePipeHandle, out var pid) ? (int)pid : null;
                 }
                 using var limit = new CancellationTokenSource(AnswerWithinMs);
                 var request = ++id;
                 stream.WriteAsync(Frame(Hello(request)), limit.Token).AsTask().GetAwaiter().GetResult();
                 while (Read(4, limit.Token) is { } header && BinaryPrimitives.ReadUInt32LittleEndian(header) is <= MaxFrameBytes and var length
                     && Read((int)length, limit.Token) is { } body)
-                    if (Answer(body, request, out version) is { } ok) { if (ok) return true; break; }
+                    if (Answer(body, request, out version) is { } ok) { if (ok) { serverId = server; return true; } break; }
             }
             catch (Exception e) when (e is TimeoutException or IOException or UnauthorizedAccessException or OperationCanceledException or JsonException or ObjectDisposedException) { }
             Dispose();
@@ -246,6 +256,9 @@ internal static class UpdateLabProbe
             return buffer;
         }
 
-        public void Dispose() { stream?.Dispose(); stream = null; }
+        public void Dispose() { stream?.Dispose(); (stream, server) = (null, null); }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint serverProcessId);
     }
 }
