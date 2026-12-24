@@ -146,7 +146,7 @@ public struct NativePushKeyCustody: Sendable {
     }
 
     private func freshKeyId() throws -> Data {
-        for _ in 0..<4 {
+        for _ in 0 ..< 4 {
             let id = newKeyId()
             guard id.count == 16 else { continue }
             let existing: Data?
@@ -165,7 +165,7 @@ public struct NativePushKeyCustody: Sendable {
             try? store.remove(name)
             return nil
         }
-        return Index(keyId: Data(bytes[1..<17]), generation: Self.readUInt64(bytes[17..<25]), consent: bytes[25] == 1)
+        return Index(keyId: Data(bytes[1 ..< 17]), generation: Self.readUInt64(bytes[17 ..< 25]), consent: bytes[25] == 1)
     }
 
     private func writeIndex(_ name: String, keyId: Data, generation: UInt64, consent: Bool) throws {
@@ -177,7 +177,7 @@ public struct NativePushKeyCustody: Sendable {
         do { try body() } catch { throw PushKeyCustodyError.store }
     }
 
-    // Key record: version, keyId(16), generation(8), authSecret(16), private key(32), owner index name.
+    /// Key record: version, keyId(16), generation(8), authSecret(16), private key(32), owner index name.
     private static func encodeKey(_ binding: PushKeyBinding, owner: String) -> Data {
         Data([version]) + binding.keyId + uint64Bytes(binding.generation) + binding.authSecret
             + binding.privateKey.rawRepresentation + Data(owner.utf8)
@@ -186,10 +186,10 @@ public struct NativePushKeyCustody: Sendable {
     private static func decodeKey(_ data: Data) -> (binding: PushKeyBinding, owner: String)? {
         let bytes = [UInt8](data)
         guard bytes.count > 73, bytes[0] == version,
-              let key = try? P256.KeyAgreement.PrivateKey(rawRepresentation: Data(bytes[41..<73])),
+              let key = try? P256.KeyAgreement.PrivateKey(rawRepresentation: Data(bytes[41 ..< 73])),
               let owner = String(bytes: bytes[73...], encoding: .utf8), owner.hasPrefix(indexPrefix) else { return nil }
-        let binding = PushKeyBinding(keyId: Data(bytes[1..<17]), generation: readUInt64(bytes[17..<25]),
-                                     authSecret: Data(bytes[25..<41]), privateKey: key)
+        let binding = PushKeyBinding(keyId: Data(bytes[1 ..< 17]), generation: readUInt64(bytes[17 ..< 25]),
+                                     authSecret: Data(bytes[25 ..< 41]), privateKey: key)
         return (binding, owner)
     }
 
@@ -199,6 +199,6 @@ public struct NativePushKeyCustody: Sendable {
 
     public static func randomBytes(_ count: Int) -> Data {
         var generator = SystemRandomNumberGenerator()
-        return Data((0..<count).map { _ in UInt8.random(in: 0...255, using: &generator) })
+        return Data((0 ..< count).map { _ in UInt8.random(in: 0 ... 255, using: &generator) })
     }
 }
