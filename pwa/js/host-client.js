@@ -200,8 +200,8 @@ export class HostClient {
   // result arrived, or the host sent one this app cannot read. It sends nothing a host would
   // refuse, and does not look at capabilities: the caller asks only a host that offers
   // sessions.history (history-store.js).
-  async history(id, { before, limit } = {}) {
-    const data = { id, ...(before === undefined || before === null ? {} : { before }), ...(limit === undefined || limit === null ? {} : { limit }) };
+  async history(id, { before, limit, replies } = {}) {
+    const data = { id, ...(before === undefined || before === null ? {} : { before }), ...(limit === undefined || limit === null ? {} : { limit }), ...(replies === true ? { replies } : {}) };
     const refused = checkHistoryRequest(data);
     if (refused) { throw new HostError(Ops.sessionHistory, refused); }
     const result = readHistoryResult(await this.request(Ops.sessionHistory, data));

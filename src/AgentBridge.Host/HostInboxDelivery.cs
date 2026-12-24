@@ -50,7 +50,26 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     readonly Dictionary<Guid, Task> retries = [];
     readonly CancellationTokenSource stopping = new();
 
-    public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct) => AppendAsync(account(), request, peer, ct, first: false);
+    // How long the session's current turn has run, or null when none is open; a queued reply then tells its sender it is held behind that
+    // turn (an ACP session takes one prompt per turn, so mail waits for the turn to end), not merely queued.
+    internal Func<string, TimeSpan?>? TurnAge { get; set; }
+
+    public async Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct)
+    {
+        var result = await AppendAsync(account(), request, peer, ct, first: false);
+        // Only mail still queued waits for the turn: an admitted one (an injected steer), one being cancelled, or one the dispatcher holds
+        // for good (revision-limit, no-effect retries spent: it does not run when the turn ends) is not held behind it.
+        return result is { Outcome: AnswerOutcome.Queued, Reason: { } reason } && reason.StartsWith(ReplyResult.InboxQueued, StringComparison.Ordinal) &&
+            reason is not (ReplyResult.InboxQueued + "provider-admitted" or ReplyResult.InboxQueued + "cancel-requested") &&
+            !reason.StartsWith(ReplyResult.InboxQueued + InboxHost.Held, StringComparison.Ordinal) &&
+            Held(request.Id) is { } age ? result with { Reason = $"{reason}; held behind a turn running {(int)age.TotalMinutes} min" } : result;
+    }
+
+    TimeSpan? Held(string session)
+    {
+        try { return TurnAge?.Invoke(session); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
 
     // Headless ask_user Q3: the open form a session's keeper reported (keeper.question), by session and bridge question id; null: not reported.
     internal Func<string, Guid, KeeperQuestions.Asked?>? OpenQuestion { get; set; }
@@ -141,6 +160,24 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         }
     }
 
+    // A retry of a turn cancel first admitted under this request key, by the same caller for the same session (TurnCancelOp): it reports that
+    // first cancel's retained outcome even after its turn ended, and with no read-only gate or wake, since it admits nothing new. Null when the
+    // key is not such a cancel (or its row is gone), so the caller fences a new one on the current turn; busy when the store cannot be read, as
+    // no custody is known. The envelope and receipt come from one read, so a sweep between them cannot send a retry through Cancel (#8174 review).
+    public ReplyResult? CancelRetry(Guid key, string session, Origin origin)
+    {
+        try
+        {
+            if (inbox.OrCreate() is not { } store) { return new(AnswerOutcome.Busy, Unavailable); }
+            return InboxReplies.Replay(store, key, session, origin);
+        }
+        catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
+        {
+            log($"inbox: a turn cancel retry for {session} did not complete ({e.GetType().Name})");
+            return new(AnswerOutcome.Busy, Unavailable);
+        }
+    }
+
     // A reply with attachments: its files staged and named in the append, or why not. One at a time, so a retry racing its first try never
     // claims the same attachments twice.
     async Task<ReplyResult> AttachedAsync(InboxReplies replies, ReplyRequest request, string? peer, CancellationToken ct)
@@ -150,7 +187,9 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         if (request.Clear is not null || !Guid.TryParseExact(request.Request, "D", out var key)) { return await replies.ReplyAsync(request, peer, ct); }
         if (Attachments is not { } files) { return new(AnswerOutcome.Refused, "this host does not take attachments; send the reply without them"); }
         var from = peer ?? "";
-        var ids = string.Join(",", request.Attachments!.Select(a => a.Id.ToLowerInvariant()));
+        // A signed send's file facts are part of what it is: different facts under the same ids claim afresh, so the store checks them.
+        var ids = string.Join("\n", request.Attachments!.Select(a => a.Signed is { } s
+            ? $"{a.Id.ToLowerInvariant()}\0{s.Size}\0{s.Sha256}\0{s.Name}" : a.Id.ToLowerInvariant()));
         await staging.WaitAsync(ct);
         try
         {

@@ -18,6 +18,10 @@ public interface IProcessInspector
 {
     IReadOnlyList<AgentProcess> GetAgentProcesses(AgentKind agent);
 
+    // Whether this one process, by pid and start time, still runs as this agent's: what a fence asks before each send it types,
+    // without listing every other process (#8812 review). By default from the full list.
+    bool IsRunning(AgentKind agent, int pid, DateTimeOffset startedAt) => GetAgentProcesses(agent).Any(p => p.Id == pid && p.StartedAt == startedAt);
+
     // The processes that have a file open, where the OS can say (Windows' Restart Manager);
     // empty elsewhere or when it cannot be read. Only ever asked, never acted on.
     IReadOnlyList<int> FileHolders(string path) => [];
@@ -56,6 +60,9 @@ public sealed record AgentProcessObservation(IReadOnlyList<AgentProcess> Process
     // Of Claude's Processes, those Classify takes for a listed parent's searches: discovery holds
     // nothing for them. Still in Processes, so worktree reclaim counts them as before.
     public IReadOnlySet<int> SearchHelpers { get; init; } = new HashSet<int>();
+    // #9142: of Claude's Processes, one of the agent's image -> its direct parent, listed for Claude and started no later. Discovery
+    // holds nothing for one whose parent is a session's own process. Still in Processes, so worktree reclaim counts them as before.
+    public IReadOnlyDictionary<int, int> ClaudeChildOf { get; init; } = new Dictionary<int, int>();
     // The exact shim generation behind a single real Copilot child, even though the shim is filtered out.
     public IReadOnlyDictionary<int, AgentProcess> CopilotLauncherOf { get; init; } = new Dictionary<int, AgentProcess>();
     // The same for an npm loader left out for its single Copilot child, kept apart: convert to headless counts it as the console it
@@ -84,6 +91,24 @@ public sealed partial class SystemProcessInspector : IProcessInspector
     public IReadOnlyList<AgentProcess> GetAgentProcesses(AgentKind agent) => Scan(agent).Processes;
 
     public AgentProcessObservation Observe(AgentKind agent) => Scan(agent);
+
+    // The one pid, not every process: still started at startedAt, under one of the agent's images, and for a runtime (node, bun)
+    // running the agent's own script. Anything that cannot be read is not that process.
+    public bool IsRunning(AgentKind agent, int pid, DateTimeOffset startedAt)
+    {
+        var name = ImageName(agent);
+        if (name is null) { return false; }
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            var started = new DateTimeOffset(process.StartTime.ToUniversalTime(), TimeSpan.Zero);
+            var image = process.ProcessName;
+            if (started != startedAt || !IsCandidateImage(agent, name, image)) { return false; }
+            return !(image.Equals("node", StringComparison.OrdinalIgnoreCase) || image.Equals("bun", StringComparison.OrdinalIgnoreCase))
+                || IsAgentScript(agent, name, CommandLineOf((pid, started.UtcTicks)));
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or Win32Exception or NotSupportedException) { return false; }
+    }
 
     // Codex's own helper programs, which are named codex-* but are not the codex executable the host lists.
     internal static bool IsCodexHelper(string? processName) =>
@@ -128,15 +153,18 @@ public sealed partial class SystemProcessInspector : IProcessInspector
         return parent == host || parentOf(parent) == host;
     }
 
+    // The agent's own executable's name, without its extension.
+    static string? ImageName(AgentKind agent) => agent switch
+    {
+        AgentKind.Copilot => "copilot",
+        AgentKind.Claude => "claude",
+        AgentKind.Codex => "codex",
+        _ => null,
+    };
+
     AgentProcessObservation Scan(AgentKind agent)
     {
-        var name = agent switch
-        {
-            AgentKind.Copilot => "copilot",
-            AgentKind.Claude => "claude",
-            AgentKind.Codex => "codex",
-            _ => null,
-        };
+        var name = ImageName(agent);
         if (name is null) { return new([], true); }
 
         var listing = new List<ListedProcess>();
@@ -394,7 +422,16 @@ public sealed partial class SystemProcessInspector : IProcessInspector
             if (found.Any(p => p.Id == child.Parent && !string.IsNullOrWhiteSpace(p.CommandLine) && !CommandLine.IsClaudeSearchHelper(p.CommandLine)
                 && p.StartedAt <= child.StartedAt)) { searches.Add(child.Id); }
         }
-        return (new(found, known) { Listed = listed, Unidentified = unidentified, Launchers = launchers, SearchHelpers = searches, CopilotLauncherOf = copilotLaunchers, CopilotLoaderOf = copilotLoaders, CopilotRelaunchOf = relaunches }, kept);
+        // #9142 (Chief's ruling, Dec 21): Claude Code also starts its own executable as other helpers (`rg --ant-search-server`), each
+        // held for the grace. Any process of the agent's image whose DIRECT parent is listed for Claude, both command lines read and
+        // both start times known, the parent's no later. Only candidates: discovery accounts one only when its parent is a session's own.
+        var helpers = new Dictionary<int, int>();
+        foreach (var child in kept.Where(p => agent == AgentKind.Claude && p.Candidate == name && !string.IsNullOrWhiteSpace(p.CommandLine)))
+        {
+            if (found.Any(p => p.Id == child.Parent && p.Id != child.Id && !string.IsNullOrWhiteSpace(p.CommandLine) && p.StartedAt <= child.StartedAt))
+            { helpers[child.Id] = child.Parent!.Value; }
+        }
+        return (new(found, known) { Listed = listed, Unidentified = unidentified, Launchers = launchers, SearchHelpers = searches, ClaudeChildOf = helpers, CopilotLauncherOf = copilotLaunchers, CopilotLoaderOf = copilotLoaders, CopilotRelaunchOf = relaunches }, kept);
     }
 
     // A command line's arguments without its program, which differs between a launcher and
@@ -536,13 +573,52 @@ public sealed partial class SystemProcessInspector : IProcessInspector
         return string.IsNullOrWhiteSpace(text) ? null : text.Trim();
     }
 
+    // What the update needs of a process: its image, start and command line; null once it has gone. On Windows all three are
+    // read through one query-limited handle, which pins this generation and which an elevated process of the same user grants
+    // (#9013: full access and VM_READ are refused there, which left it unidentified and the update waiting on it). A part
+    // that cannot be read stays null.
+    public readonly record struct Identity(string? Image, DateTimeOffset? StartedAt, string? CommandLine);
+
+    public static Identity? Identify(Process process)
+    {
+        if (OperatingSystem.IsWindows()) { return WindowsIdentity(process.Id); }
+        DateTimeOffset? started = null;
+        string? image;
+        try
+        {
+            started = new DateTimeOffset(process.StartTime.ToUniversalTime(), TimeSpan.Zero);
+            image = process.MainModule?.FileName;
+        }
+        catch (InvalidOperationException) { return null; }
+        catch (Exception e) when (e is Win32Exception or NotSupportedException) { image = null; }
+        return new(image, started, ReadCommandLine(process.Id));
+    }
+
+    [SupportedOSPlatform("windows")]
+    static Identity? WindowsIdentity(int pid)
+    {
+        using var handle = OpenProcess(ProcessQueryLimitedInformation, false, pid);
+        if (handle.IsInvalid) { return Marshal.GetLastWin32Error() == ErrorInvalidParameter ? null : new Identity(null, null, null); }
+        if (GetExitCodeProcess(handle, out var code) && code != StillActive) { return null; }
+        var image = new char[32768];
+        var length = image.Length;
+        DateTimeOffset? started = GetProcessTimes(handle, out var created, out _, out _, out _)
+            ? new DateTimeOffset(DateTime.FromFileTimeUtc(created), TimeSpan.Zero) : null;
+        return new(QueryFullProcessImageName(handle, 0, image, ref length) ? new string(image, 0, length) : null, started, WindowsCommandLine(handle));
+    }
+
     // NtQueryInformationProcess(ProcessCommandLineInformation) with a query-limited
     // handle: no WMI (about 77 ms a process) and no access beyond reading.
     [SupportedOSPlatform("windows")]
     static string? WindowsCommandLine(int pid)
     {
         using var handle = OpenProcess(ProcessQueryLimitedInformation, false, pid);
-        if (handle.IsInvalid) { return null; }
+        return handle.IsInvalid ? null : WindowsCommandLine(handle);
+    }
+
+    [SupportedOSPlatform("windows")]
+    static string? WindowsCommandLine(SafeProcessHandle handle)
+    {
         NtQueryInformationProcess(handle, ProcessCommandLineInformation, IntPtr.Zero, 0, out var needed);
         if (needed <= 0 || needed > 1 << 20) { return null; }
         var buffer = Marshal.AllocHGlobal(needed);
@@ -560,6 +636,20 @@ public sealed partial class SystemProcessInspector : IProcessInspector
 
     const int ProcessQueryLimitedInformation = 0x1000;
     const int ProcessCommandLineInformation = 60;
+    const int ErrorInvalidParameter = 87;
+    const uint StillActive = 259;
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "QueryFullProcessImageNameW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool QueryFullProcessImageName(SafeProcessHandle process, int flags, char[] name, ref int size);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetProcessTimes(SafeProcessHandle process, out long created, out long exited, out long kernel, out long user);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetExitCodeProcess(SafeProcessHandle process, out uint code);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern SafeProcessHandle OpenProcess(int access, bool inherit, int pid);
