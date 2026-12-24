@@ -236,14 +236,17 @@ public static class LiteComposition
         ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account, Func<DeliveryQueueItem, bool>? relayTrusted = null, bool admission = false) => saved =>
     {
         bool Revoked() => account() is { Length: > 0 } signedIn && signedIn != saved.Account ||
-            source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && process != saved.Process;
+            source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && process.Id != saved.Process.Id;
+        // #8939 design note: the same pid with a start outside StartSlack is held (Current refuses it), not revoked.
+        // #8927: the saved process is the live one within SessionProcess.StartSlack, so a restarted host's re-estimated start keeps it.
+        bool Same(SessionProcess? now) => now is not null && now.Is(saved.Process.Id, saved.Process.StartedAt?.UtcTicks);
         // #5672: a relay item needs the kill and messaging trust switches, not launch records, and stays Copilot-only until the
         // Claude/Codex adapter owners land; without relayTrusted it never types. Its admission takes a question (and the Waiting
         // status a question sets), which defers typing.
         var asking = admission && saved.Relay == true;
         bool Trusted() => saved.Relay == true ? relayTrusted?.Invoke(saved) == true : targetFence(saved.Target)();
         bool Current() => account() == saved.Account && Trusted() &&
-            source.ProcessOf(saved.Target) == saved.Process &&
+            Same(source.ProcessOf(saved.Target)) &&
             source.GetForDelivery(saved.Target) is { } live && (asking || live.Question is null) &&
             SubmitGuard.Supports(live.Agent) && (saved.Relay != true || live.Agent == AgentKind.Copilot) && live.ProcessId == saved.Process.Id &&
             (live.Status is SessionStatus.Idle or SessionStatus.Working || asking && live.Status == SessionStatus.Waiting) &&
@@ -271,7 +274,8 @@ public static class LiteComposition
         try
         {
             using var process = Process.GetProcessById(bound.Id);
-            return process.HasExited || new DateTimeOffset(process.StartTime.ToUniversalTime()) != bound.StartedAt;
+            // #8939 design note: only a verified exit (or an absent pid, below) ends the record; a start mismatch is held, not pruned.
+            return process.HasExited;
         }
         catch (ArgumentException) { return true; }
         catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return false; }
