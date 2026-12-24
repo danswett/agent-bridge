@@ -132,14 +132,16 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     bool stirred, closing;
     // #9148 (inbox-contract §6 keeper.end-if-between): decided under the gate that sends prompts. False, with the open turn's id when there is
     // one, while any turn is open or starting: our prompt writing or running, a runtime turn, a response that must reach the agent, a prompt
-    // held to go next, a user.message not yet followed by session.idle, or background work. Otherwise true, and from then on (idempotent) no
-    // prompt is sent or steered. A turn the runtime starts on its own after this is not refused; the keeper ends the runtime next.
+    // held to go next, a user.message or turn start not yet followed by session.idle, or background work. Also false while turn state is
+    // unknown: no session yet (lifecycle events are still held) or the transport lost (a runtime turn's end can no longer be seen). Otherwise
+    // true, and from then on (idempotent) no prompt is sent or steered. A turn the runtime starts on its own after this is not refused; the keeper ends the runtime next.
     public bool TryCloseBetweenTurns(out string? open)
     {
         lock (gate)
         {
             open = Live;
             if (closing) { return true; }
+            if (sessionId is null || lost) { return false; }
             if (open is not null || steering || holdPrompts > 0 || held.Count > 0 || stirred || Background > 0) { return false; }
             closing = true;
             return true;
@@ -1084,7 +1086,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 case "subagent.completed" or "subagent.failed" when Text(data, "toolCallId") is { } call: agents.Remove(call); break;
                 case "assistant.idle" when !sub: settling = true; break;
                 case "session.idle" when !sub: settling = stirred = false; agents.Clear(); break;
-                case "user.message" when !sub: stirred = true; break;
+                // A turn start is a stir too: closure is refused from here, before the section below records the runtime turn.
+                case "user.message" or "assistant.turn_start" when !sub: stirred = true; break;
             }
             if (Background != before) { Emit("background", null, null); }
         }
