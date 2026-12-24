@@ -361,6 +361,9 @@ public static class ProtocolVectors
             .Valid("zero", new(0, 0, null, "medium", "long"))
             .Valid("maximum-counters", new(int.MaxValue, long.MaxValue, null, null, null))
             .Valid("unavailable", new(1, null, "not-found", null, null));
+        f.Record<RosterStopIntentValue>(HostToHost)
+            .Valid("none", RosterStopIntent.None)
+            .Valid("attempted", new("attempted", Request, 7));
         f.Record<PendingMessage>(Host)
             .Valid("pending", new PendingMessage(Request, "agent:node/session", T0, 3, "normal", 7, "preview"));
         f.Record<SessionQueue>(Host).Valid("unavailable", SessionQueue.Unavailable);
@@ -950,6 +953,8 @@ public static class ProtocolVectors
         f.Record<FleetLaunchAgent>(HostToHost).Valid("installed-native-agent", new FleetLaunchAgent("copilot", ["gpt-6.1-sol"], [], []));
         f.Record<FleetLaunchWorkspace>(HostToHost).Valid("isolated-label-only", new FleetLaunchWorkspace("repo"));
         LaunchRequest New() => new() { Request = Request, Agent = "copilot", Workspace = "agent-bridge" };
+        var assigned = new LaunchAssignment { Project = "slipgates", Repository = "danswett/agent-bridge", WorkItems = [9062], Prs = [9659] };
+        f.Record<LaunchAssignment>(Client).Valid("ids-only", assigned).Valid("a-project-and-repository", new LaunchAssignment { Project = "slipgates", Repository = "danswett/agent-bridge" });
         var eleven = Enumerable.Range(0, 11).Select(i => new AttachmentRef { Id = $"00000000-0000-4000-8000-{i:000000000000}" }).ToList();
         f.Record<LaunchRequest>(Client, VectorChecks.Launch)
             .Valid("the-machines-defaults", new LaunchRequest { Request = Request })
@@ -959,6 +964,10 @@ public static class ProtocolVectors
             .Valid("a-transfer", New() with { Transfer = Bring })
             .Valid("a-prompt-at-its-16-KiB-limit", New() with { Prompt = Repeat('a', LaunchProtocol.MaxPrompt) })
             .Valid("a-model-with-brackets-and-colons", New() with { Model = "gpt-5.6[1m]:latest" })
+            .Valid("a-claimed-assignment", New() with { Claim = "#9062", DisplayRole = "builder", Assignment = assigned })
+            .Refused("an-assignment-without-a-claim", New() with { Assignment = assigned })
+            .Refused("an-assignment-with-a-title", New() with { Claim = "#9062", DisplayRole = "builder", Assignment = assigned with { Project = "Fix the roster" } })
+            .Refused("an-assignment-over-four-references", New() with { Claim = "#9062", DisplayRole = "builder", Assignment = assigned with { Prs = [1, 2, 3, 4] } })
             .Refused("a-prompt-led-by-a-byte-order-mark", New() with { Prompt = "\uFEFF/clear" })
             .Refused("a-prompt-led-by-a-hangul-filler", New() with { Prompt = "\u3164/clear" })
             .Refused("a-shell-command-led-by-a-variation-selector", New() with { Prompt = "\uFE0F!dir" })

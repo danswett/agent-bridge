@@ -16,6 +16,14 @@ public sealed class QuestionInputFeedTests
         Question = FleetPublisherTests.Ask(QuestionKind.Approval) with { Input = $"git push https://{Secret}@example.test" },
     };
 
+    [Fact]
+    public void Offline_watch_json_strips_input()
+    {
+        var line = SessionCommands.OfflineWatchJson(new SessionEvent(Events.SessionUpsert, Waiting()));
+        Assert.Contains("\"question\"", line);
+        Assert.DoesNotContain(Secret, line);
+    }
+
     sealed class Capture : IProtocolChannel
     {
         public readonly List<string> Sent = [];

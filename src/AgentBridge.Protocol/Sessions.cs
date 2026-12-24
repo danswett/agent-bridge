@@ -905,6 +905,9 @@ public sealed record AnswerRequest
     // was cut to fit: the host then checks the answer against that whole question (#1010). Sent only
     // to a host offering sessions.question.
     public string? Whole { get; init; }
+    // With Approve on a question that has Input: QuestionInputs.Shown of the Input the client showed the person. Without it, or for
+    // other text, the host refuses Approve (P6a): a client that does not render Input must not approve what the person never saw.
+    public string? InputShown { get; init; }
 }
 
 public sealed record AnswerResult(AnswerOutcome Outcome, string? Reason = null, AnswerStage? Stage = null)
