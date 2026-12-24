@@ -703,10 +703,16 @@ public sealed class SessionService
         {
             return new AnswerResult(AnswerOutcome.Refused, blocked) { Code = AnswerReasons.Code(blocked) };
         }
+        // Before anything is resolved, so an arm that comes in meanwhile is the later input (Driver, v1-sessions.md); the same for a held approval.
+        var takeBack = BeginTakeBack(request.Id, request.Request);
         if (ClaudeApprovals?.Answer(ClaudeApprovalQuestions.PrincipalOf(channel, person?.Invoke() == true), request,
             channel is SecureChannel held && EscapedApprovals is { } escapes ? escapes.For(held.PeerId, request) : null) is { } claude)
         {
-            if (claude.Outcome == AnswerOutcome.Delivered) { push?.Answered(channel.PeerId, request.Id, request.Question); }
+            if (claude.Outcome == AnswerOutcome.Delivered)
+            {
+                push?.Answered(channel.PeerId, request.Id, request.Question);
+                TakeBack(takeBack, answer: true);
+            }
             return claude;
         }
         Action<AnswerOutcome>? Prepare(Guid operation, Session session, Question question)
@@ -722,7 +728,6 @@ public sealed class SessionService
             return outcome => writer.Append(intent with { Outcome = outcome == AnswerOutcome.Delivered ? "delivered" : "refused",
                 Gate = gate with { Phase = "terminal", ReasonCode = outcome == AnswerOutcome.Delivered ? "none" : "refused" } });
         }
-        var takeBack = BeginTakeBack(request.Id, request.Request);
         // A confirmation is checked as coming from the device on the other end of a channel through
         // the relay, and from nowhere else: on this machine's pipe it is none, and refused as such.
         var confirmed = channel is SecureChannel secure && EscapedApprovals is { } escaped ? escaped.For(secure.PeerId, request) : null;
