@@ -680,10 +680,10 @@ public static class ProtocolVectors
         f.Record<QuestionRequest>(Client)
             .Valid("the-whole-of-a-cut-question", new QuestionRequest { Id = SessionId, Question = Form.Id });
         f.Record<QuestionResult>(Host)
-            .Valid("the-whole-question", new QuestionResult { Question = Form, Digest = QuestionProtocol.Digest(Form) })
             .Valid("not-asking", new QuestionResult { Outcome = QuestionProtocol.NotAsking })
             .Valid("cut-at-the-machine", new QuestionResult { Outcome = QuestionProtocol.Cut })
-            .Valid("too-large", new QuestionResult { Outcome = QuestionProtocol.TooLarge, Bytes = QuestionProtocol.MaxBytes + 1, MaxBytes = QuestionProtocol.MaxBytes });
+            .Valid("too-large", new QuestionResult { Outcome = QuestionProtocol.TooLarge, Bytes = QuestionProtocol.MaxBytes + 1, MaxBytes = QuestionProtocol.MaxBytes })
+            .Valid("the-whole-question", new QuestionResult { Question = Form, Digest = QuestionProtocol.Digest(Form) });
 
         ReplyRequest Reply(string? text, params string[] attachments) => new()
         {
