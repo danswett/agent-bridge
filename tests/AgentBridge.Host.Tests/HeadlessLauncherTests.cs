@@ -732,7 +732,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         var resuming = headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None);
         var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
         Assert.Null(await headless.Registration()!.RegisterAsync(key, nonce, Keeper));
-        Assert.True(Store()!.Launch(key)!.Registered);
+        Assert.True(Store()!.Launch(key)!.Loading);
         Volatile.Write(ref registered, true);
 
         Assert.Equal(HeadlessStart.RetryPrefix + "its keeper ended without loading the session", await resuming);
