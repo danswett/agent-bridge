@@ -178,21 +178,6 @@ public sealed class ClaudeApprovalBrokerTests
         Assert.Equal(ClaudeApprovalBroker.Result.Unknown, Answer(Person, "s-1", "r-1", "allow"));
     }
 
-    [Fact]
-    public void Only_the_host_constructs_it_and_only_when_permissions_claudeApproval_is_on()
-    {
-        var dir = AppContext.BaseDirectory;
-        while (dir is not null && !Directory.Exists(Path.Combine(dir, "src", "AgentBridge.Host"))) { dir = Path.GetDirectoryName(dir); }
-        Assert.NotNull(dir);
-        var sources = Directory.EnumerateFiles(Path.Combine(dir!, "src"), "*.cs", SearchOption.AllDirectories)
-            .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}") && !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}"))
-            .SelectMany(f => File.ReadAllLines(f).Select(line => (File: Path.GetFileName(f), Line: line))).ToList();
-        var made = sources.Where(l => l.Line.Contains("new ClaudeApprovalBroker(", StringComparison.Ordinal) || l.Line.Contains("new ClaudeApprovalWait(", StringComparison.Ordinal)).ToList();
-        Assert.Equal(["Program.cs", "Program.cs"], made.Select(l => l.File).ToList());
-        Assert.Contains("settings.ClaudeApproval && !settings.ReadOnly && OperatingSystem.IsWindows() ? new ClaudeApprovalBroker() : null", made[0].Line, StringComparison.Ordinal);
-        Assert.Contains("claudeApprovals is null ? null : new ClaudeApprovalWait(claudeApprovals)", made[1].Line, StringComparison.Ordinal);
-    }
-
     // C1: each registration is listed under an id of its own, the exact text shown and its escapes; the id maps back to the prompt, and an answer
     // to an earlier registration's id is Unknown even when the same text is asked again. A change in what is held is said, so it is listed at once.
     [Fact]

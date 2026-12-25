@@ -749,8 +749,10 @@ public sealed class SessionService
             if ((ReadOnlyNow ?? ReadOnly)?.Invoke() is { } readOnly) { return new AnswerResult(AnswerOutcome.Refused, readOnly); }
             var asked = source.Get(request.Id);
             Action<AnswerOutcome>? terminal = null;
-            if (audit is not null && asked?.Question is { } listedQuestion && listedQuestion.Id == listed.Listing.Id)
+            if (audit is not null)
             {
+                // Audited, an answer is admitted only for the prompt listed at this first read; one the session did not list yet is stale, never settled unrecorded.
+                if (asked?.Question is not { } listedQuestion || listedQuestion.Id != listed.Listing.Id) { return new AnswerResult(AnswerOutcome.Stale, "the session is no longer asking that question"); }
                 if (!Guid.TryParseExact(request.Request, "D", out var operation)) { return new AnswerResult(AnswerOutcome.Refused, "request must be a UUID"); }
                 terminal = Prepare(operation, asked, listedQuestion);
                 if (terminal is null) { return new AnswerResult(AnswerOutcome.Refused, "auditUnwritable: the approval audit could not be written; nothing was sent"); }
