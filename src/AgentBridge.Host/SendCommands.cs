@@ -15,6 +15,9 @@ public static class SendCommands
 {
     public const string Usage = "agent-bridge-host send ((--session-id <id> | --role <catalog role> | --role-id <seat ID> | --role-class <class> --subject <subject>) [--machine <device-id>] [--expects-reply] | --machine <device-id> --session <node>) (--text <text> | --text-file <path|->) [--reply-to <correlation>] [--request-id <id>] [(--urgent | --priority urgent) --reason <text> | --priority normal] [--topic <word>] [--attach <path>]... [--profile <name>]";
 
+    // A send with files to another machine waits while they are sealed into the relay's blob store and the target host fetches them
+    // (AgentLiteSender.StageFor, 20 minutes), then for the usual acknowledgement.
+    internal static readonly TimeSpan AttachTimeout = TimeSpan.FromMinutes(22);
     static readonly TimeSpan[] BusyRetryDelays = [TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(90), TimeSpan.FromSeconds(180)];
 
     public static Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error) =>
@@ -123,6 +126,8 @@ public static class SendCommands
                 _ => throw new JsonException(),
             };
             output.WriteLine(JsonSerializer.Serialize(reply with { Outcome = outcome }, ProtocolJson.Options));
+            // #8536: the receiver typed or held it because the target has no proven inbox reader; the exit code is unchanged.
+            if (reply.Doorbell == LiteDoorbell.Unproven) { error.WriteLine("send: doorbell off: the target session has no proven inbox reader (it never read its inbox, or its reader disconnected), so this went typed (or is held for a probe)"); }
             return exit;
         }
     }
@@ -152,6 +157,7 @@ public static class SendCommands
         var seated = role is not null || roleId is not null || roleClass is not null;
         var byId = sessionId is not null || seated;
         var sent = false;
+        string? redirectedTo = null;
         var busyExhausted = false;
         try
         {
@@ -171,6 +177,10 @@ public static class SendCommands
                 "refused" or "off" or "undeliverable" => 1, _ => throw new JsonException(),
             };
             if (reply.Outcome == "discarded") { reply = reply with { Code = null }; }
+            // Only this send's own lookup says where it went, and only once the text went there; a refusal names no successor.
+            var went = reply.Outcome is "delivered" or "pending" or "queued" or "unconfirmed";
+            reply = reply with { RedirectedTo = went ? redirectedTo : null };
+            if (went && redirectedTo is not null) { error.WriteLine($"send: redirected to {redirectedTo}"); }
             return (reply, exit);
 
             async Task<LiteSendReply> SendAsync()
@@ -178,7 +188,8 @@ public static class SendCommands
                 await using var channel = exchange is null ? await LocalClient.ConnectAsync(LocalEndpoint.For(Path.Combine(root, profile))) : null;
                 exchange ??= async (op, data) => op == Ops.Hello
                     ? JsonSerializer.SerializeToElement(await channel!.HelloAsync(), ProtocolJson.Options)
-                    : await channel!.CallAsync(op, data, timeout: op == FleetList.FindOp ? FleetList.ClientFindReplyTimeout : null);
+                    : await channel!.CallAsync(op, data, timeout: op == FleetList.FindOp ? FleetList.ClientFindReplyTimeout
+                        : op == LiteAgentSend.Op && attachments is not null ? AttachTimeout : null);
                 // This host's own device id, from hello: a long send goes only to a session on this machine.
                 string? self = null;
                 if (token is not null)
@@ -197,8 +208,12 @@ public static class SendCommands
                 if (byId)
                 {
                     var pin = machine;
+                    // The id the caller named: after a redirect every look still asks for it (#8236 read), so a second
+                    // successor declaring the same ended id makes the fresh re-check ambiguous instead of silently passing.
+                    var asked = sessionId;
                     // Hosts before #6328 refuse an absent, stale or offline ID with this one wording; changed wording deliberately fails closed.
-                    var unavailable = $"refused: fleet.find sessionId {JsonSerializer.Serialize(sessionId)} is unknown, stale or offline";
+                    string Unknown() => $"refused: fleet.find sessionId {JsonSerializer.Serialize(Looked())} is unknown, stale or offline";
+                    string? Looked() => redirectedTo is null ? sessionId : asked;
                     JsonElement found;
                     try { found = await FindAsync(); }
                     catch (HostErrorException e) when (NoHolder(e))
@@ -209,7 +224,7 @@ public static class SendCommands
                         return new("refused", code, "");
                     }
                     var result = SessionsFindCommands.Text(found, "result");
-                    if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified")
+                    if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified" or "stale")
                     {
                         error.WriteLine($"send: refused; fleet.find {result}");
                         return new("refused", result, AgentLiteSender.ValidRequest(requestId) ? requestId! : "");
@@ -233,6 +248,18 @@ public static class SendCommands
                             error.WriteLine("send: refused; noRoleHolder: fleet.find answered no holding of that seat; nothing was sent");
                             return new("refused", "noRoleHolder", "");
                         }
+                    }
+                    // An ended full id answered by its declared successor (owner S54): from here on the send names the successor,
+                    // so the fresh re-check and the reply marker check that exact execution.
+                    else if (found.TryGetProperty("redirectedFrom", out var from))
+                    {
+                        var successor = found.GetProperty("session").TryGetProperty("sessionId", out var next) && next.ValueKind == JsonValueKind.String ? next.GetString() : null;
+                        if (from.ValueKind != JsonValueKind.String || from.GetString() != sessionId || !FleetSessionId.IsCanonical(successor))
+                        {
+                            error.WriteLine("send: refused; badSessionId: fleet.find redirected without a full successor session id; nothing was sent");
+                            return new("refused", "badSessionId", "");
+                        }
+                        sessionId = redirectedTo = successor;
                     }
                     var target = Target(found);
                     // A registry read that misses during publication answers from remembered activity (RecentFleetActivity): a session
@@ -276,7 +303,7 @@ public static class SendCommands
                             catch (HostErrorException e) when (Unavailable(e) || NoHolder(e)) { again = null; }
                             // A fresh read that could not check the row says nothing about the target: refuse with its own reason, not as a change.
                             if (again is { ValueKind: JsonValueKind.Object } unsure && unsure.TryGetProperty("result", out var code)
-                                && code.ValueKind == JsonValueKind.String && code.GetString() is { } reason && reason is "offline" or "incomplete" or "unverified")
+                                && code.ValueKind == JsonValueKind.String && code.GetString() is { } reason && reason is "offline" or "incomplete" or "unverified" or "stale")
                             {
                                 error.WriteLine($"send: refused; fleet.find {reason} on the fresh re-check");
                                 return new("refused", reason, "");
@@ -319,7 +346,7 @@ public static class SendCommands
                     bool Same(JsonElement reply)
                     {
                         // By role the seat must also be the same one: a new epoch is a new holding, even of the same session.
-                        try { return SessionsFindCommands.Text(reply, "result") == "found" && Target(reply) == target && (!seated || Seat(reply) == (seatId, seatEpoch)); }
+                        try { return SessionsFindCommands.Text(reply, "result") == "found" && Redirect(reply) && Target(reply) == target && (!seated || Seat(reply) == (seatId, seatEpoch)); }
                         catch (Exception e) when (e is InvalidDataException or HostErrorException or KeyNotFoundException or InvalidOperationException)
                         { return false; }
                     }
@@ -329,13 +356,19 @@ public static class SendCommands
                     {
                         try
                         {
-                            return SessionsFindCommands.Text(reply, "result") == "found" && Target(reply) is var t
+                            return SessionsFindCommands.Text(reply, "result") == "found" && Redirect(reply) && Target(reply) is var t
                                 && (t.Scope, t.Machine, t.Node, t.SessionId) == (target.Scope, target.Machine, target.Node, target.SessionId)
                                 && (!seated || Seat(reply) == (seatId, seatEpoch));
                         }
                         catch (Exception e) when (e is InvalidDataException or HostErrorException or KeyNotFoundException or InvalidOperationException)
                         { return false; }
                     }
+
+                    // A redirected send is still the same target only while the asked id still redirects (Target then checks it is to the
+                    // same successor execution); an unredirected one only while no redirect answers it.
+                    bool Redirect(JsonElement reply) => reply.TryGetProperty("redirectedFrom", out var f)
+                        ? redirectedTo is not null && f.ValueKind == JsonValueKind.String && f.GetString() == asked
+                        : redirectedTo is null;
 
                     // By role, every look names the role, never the holder it last named, so each one asks the seat again.
                     // The first look rides out a host restart or relay blip like `sessions find` (#6877); the fresh re-check reads once.
@@ -345,14 +378,14 @@ public static class SendCommands
                         _ when roleClass is not null => fresh
                             ? (object)new { roleClass, subject = SessionsFindCommands.Subject(subject!), machine = pin, fresh = true }
                             : new { roleClass, subject = SessionsFindCommands.Subject(subject!), machine = pin, waitMs = FleetList.ClientFindWaitMs },
-                        (null, false) => new { sessionId, machine = pin, waitMs = FleetList.ClientFindWaitMs },
-                        (null, true) => new { sessionId, machine = pin, fresh = true },
+                        (null, false) => new { sessionId = Looked(), machine = pin, waitMs = FleetList.ClientFindWaitMs, followSuccessor = true },
+                        (null, true) => new { sessionId = Looked(), machine = pin, fresh = true, followSuccessor = true },
                         (_, false) => new { role, machine = pin, waitMs = FleetList.ClientFindWaitMs },
                         _ => new { role, machine = pin, fresh = true },
                     };
 
                     // By role the holder's ID is not known up front, so any ID in the host's one wording counts.
-                    bool Unavailable(HostErrorException e) => !seated ? e.Message == unavailable
+                    bool Unavailable(HostErrorException e) => !seated ? e.Message == Unknown()
                         : e.Message.StartsWith("refused: fleet.find sessionId \"", StringComparison.Ordinal) && e.Message.EndsWith("\" is unknown, stale or offline", StringComparison.Ordinal);
 
                     bool NoHolder(HostErrorException e) => seated && e.Message.StartsWith("refused: fleet.find role", StringComparison.Ordinal);
@@ -437,16 +470,24 @@ public static class SendCommands
         { error.WriteLine("send: refused; invalidArgument"); return (new("refused", "invalidArgument", ""), byId ? 1 : 2); }
         catch (Exception e) when (SessionsFindCommands.Failure(e) || e is UnauthorizedAccessException or ArgumentException or McpToolException)
         {
-            var detail = e is HostErrorException or McpToolException ? McpHost.Scrub(e.Message, token) : e.GetType().Name;
+            var detail = e switch
+            {
+                HostErrorException or McpToolException => McpHost.Scrub(e.Message, token),
+                // #9085: a typed pipe refusal names why (elevation-mismatch, pipe-owner, ...), not only its type.
+                LocalRefusedException { Code: { } refusal } => $"refused {refusal}: {e.Message}",
+                _ => e.GetType().Name,
+            };
             var code = sent && Regex.Match(detail, @"\Arefused: ([A-Za-z]+):", RegexOptions.CultureInvariant) is { Success: true } match ? match.Groups[1].Value : null;
             if (!sent && e is HostErrorException or McpToolException && FleetLookupOutcome.Code(detail) is { } lookup)
             { code = lookup; }
             // Exception wording is not a structured nothingSent receipt, including terminal audit failures.
             var refused = !sent;
             error.WriteLine($"send: {(refused ? "not sent" : "unconfirmed; do not resend")}; {detail}");
+            // Text that may have left went to the successor: say so, as a settled send does (#8236 read); a send that never left names none.
+            if (sent && redirectedTo is not null) { error.WriteLine($"send: redirected to {redirectedTo}"); }
             // A caller-supplied request id is still the lookup key for what may have been sent (#6399); never answer it with "".
             return (new(refused ? "refused" : "unconfirmed", code ?? (sent ? "unconfirmed" : "notSent"),
-                AgentLiteSender.ValidRequest(requestId) ? requestId! : "", NothingSent: refused ? true : null), refused ? 1 : 2);
+                AgentLiteSender.ValidRequest(requestId) ? requestId! : "", NothingSent: refused ? true : null, RedirectedTo: sent ? redirectedTo : null), refused ? 1 : 2);
         }
     }
 

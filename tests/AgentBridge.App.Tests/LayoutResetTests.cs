@@ -51,10 +51,12 @@ public sealed class LayoutResetTests : IDisposable
         Assert.False(File.Exists(window));
     }
 
+    // #8724, #8779: a survived cycle then a clean quit sets aside only the window's place, which may be what cycled; the
+    // reading and pane widths stay. A crash in teardown after it is a run a cycle ended, so all of it goes as before.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void A_survived_cycle_keeps_healthy_layout_after_quit_unless_teardown_crashes(bool teardownCrash)
+    public void A_survived_cycle_resets_only_the_place_after_a_clean_quit_and_all_layout_if_teardown_crashes(bool teardownCrash)
     {
         var files = Layout.Select(Saved).ToArray();
         using var marker = RunMarker.Start(Path.Combine(folder, "runs"), "test");
@@ -68,8 +70,37 @@ public sealed class LayoutResetTests : IDisposable
 
         var moved = LayoutReset.Apply(previous, folder, "default", log.Add);
 
-        Assert.Equal(teardownCrash ? Layout.Length : 0, moved.Count);
-        Assert.All(files, file => Assert.Equal(!teardownCrash, File.Exists(file)));
+        Assert.Equal(teardownCrash ? Layout.Select(name => $"default-{name}.json") : ["default-window.json"], moved);
+        Assert.False(File.Exists(files[0]));
+        Assert.True(File.Exists(files[0] + ".layout-reset"));
+        Assert.All(files.Skip(1), file => Assert.Equal(!teardownCrash, File.Exists(file)));
+        Assert.Contains(log, line => line.Contains("layout reset", StringComparison.Ordinal));
+    }
+
+    // Once only: the start that resets consumes the run's record, so the start after it (a run with no cycle) keeps the
+    // place the person chose since; a survived error that wasn't a cycle never resets it.
+    [Fact]
+    public void The_place_is_reset_at_one_start_only_and_never_after_a_run_with_no_cycle()
+    {
+        var runs = Path.Combine(folder, "runs");
+        var window = Saved("window");
+        using (var cycled = RunMarker.Start(runs, "test"))
+        {
+            cycled.RecordCrash(new COMException("private", Cycle));
+            cycled.Complete();
+        }
+        using (var reset = RunMarker.Start(runs, "test"))
+        {
+            Assert.Equal(["default-window.json"], LayoutReset.Apply(reset.Previous, folder, "default", log.Add));
+            Saved("window");
+            reset.RecordCrash(new InvalidOperationException("private"));
+            reset.Complete();
+        }
+        using var next = RunMarker.Start(runs, "test");
+
+        Assert.False(next.Previous.LayoutCycle);
+        Assert.Empty(LayoutReset.Apply(next.Previous, folder, "default", log.Add));
+        Assert.True(File.Exists(window));
     }
 
     [Theory]
