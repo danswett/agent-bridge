@@ -237,6 +237,39 @@ public class TranscriptFileSizeTests
         Assert.Equal(bytes[^tracker.TranscriptAnchor!.Length..], tracker.TranscriptAnchor);
     }
 
+    // #8458 Q24 P1 at 372d9f8e: a read that parsed and then lost its anchor forces a replay next pass; one that resets the parser and
+    // then fails must not publish the reset default Idle (the live stuck-turn cancel reads the snapshot), and the replay is tried again.
+    [Fact]
+    public void A_forced_replay_that_fails_keeps_the_running_turn_and_is_tried_again()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var f = new Fixture();
+        const string id = "6a6a6a6a-6a6a-46a6-86a6-6a6a6a6a6a6a";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        tracker.Update(discovered);
+        File.WriteAllText(path, "");
+        Fixture.Append(path, Copilot.User("again", 7), Copilot.TurnStart(8));
+        tracker.Tail!.AfterParse = () => throw new IOException("anchor read failed");
+        Assert.Equal(SessionStatus.Working, tracker.Update(discovered).Status);
+        tracker.Tail.AfterParse = null;
+        var length = new FileInfo(path).Length;
+        using (var held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+        {
+            // The replay forced by the missing anchor resets the parser, then cannot read the transcript.
+            held.Lock(0, length);
+            f.Time.Advance(TimeSpan.FromSeconds(1));
+            Assert.Equal(SessionStatus.Working, tracker.Update(discovered).Status);
+            Assert.Equal(SessionStatus.Working, tracker.Update(discovered).Status);
+            held.Unlock(0, length);
+        }
+        Assert.Equal(SessionStatus.Working, tracker.Update(discovered).Status);
+        var bytes = File.ReadAllBytes(path);
+        Assert.Equal(bytes[^tracker.TranscriptAnchor!.Length..], tracker.TranscriptAnchor);
+    }
+
     // #8458 Hp5Kx: a malformed line after a dated Idle may have been a turn start, a tool or a question: no consumed length (no recovery
     // reading), even once a later event dates the status (Hsma8 below).
     [Fact]
