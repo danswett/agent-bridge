@@ -33,6 +33,9 @@ public static class KeeperTurnReport
     // said (none); null (left out) is unknown. A host takes 0..MaxBackgroundWork.
     public const int MaxBackgroundWork = 10_000;
 
+    // N6b (#8288 row 6): the form the session has open (§11.4 openQuestion, CopilotAcpAdapter.OpenForm): its bridge question id; Guid.Empty is
+    // said (none open, sent as null); null (left out) is unknown.
+
     public static JsonObject Payload(Guid request, KeeperTurn? t, KeeperUsage? usage = null, string? ends = null, IReadOnlyList<string>? commands = null,
         int? backgroundWork = null, Guid? openQuestion = null)
     {
@@ -48,6 +51,7 @@ public static class KeeperTurnReport
         // N2b: the commands ride here too, left out when unknown, so an older host (which ignores fields it does not know) still takes the turn.
         if (commands is { Count: > 0 }) { data["commands"] = new JsonArray([.. commands.Select(c => (JsonNode?)JsonValue.Create(c))]); }
         if (backgroundWork is { } b) { data["backgroundWork"] = Math.Clamp(b, 0, MaxBackgroundWork); }
+        if (openQuestion is { } q) { data["openQuestion"] = q == Guid.Empty ? null : q.ToString("D"); }
         return data;
     }
 
@@ -77,6 +81,11 @@ public static class KeeperTurnReport
         (KeeperTurn? Turn, KeeperUsage? Usage, IReadOnlyList<string>? Commands, int? Background, object? Channel, DateTimeOffset At)? last, DateTimeOffset at) =>
         last is not { } l || l.Background != background || Due(now, usage, commands, channel, (l.Turn, l.Usage, l.Commands, l.Channel, l.At), at);
 
+    // N6b: and a change in the session's open form.
+    public static bool Due(KeeperTurn? now, KeeperUsage? usage, IReadOnlyList<string>? commands, int? background, Guid? question, object? channel,
+        (KeeperTurn? Turn, KeeperUsage? Usage, IReadOnlyList<string>? Commands, int? Background, Guid? Question, object? Channel, DateTimeOffset At)? last, DateTimeOffset at) =>
+        last is not { } l || l.Question != question || Due(now, usage, commands, background, channel, (l.Turn, l.Usage, l.Commands, l.Background, l.Channel, l.At), at);
+
     public static Task RunAsync(Func<KeeperTurn?> turn, Func<object?> channel, Func<KeeperTurn?, CancellationToken, Task<string?>> send,
         Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct) =>
         RunAsync(turn, () => null, channel, (t, _, c) => send(t, c), clock, log, every, ct);
@@ -90,28 +99,28 @@ public static class KeeperTurnReport
         RunAsync(turn, usage, commands, () => null, channel, (t, u, l, _, c) => send(t, u, l, c), clock, log, every, ct);
 
     public static Task RunAsync(Func<KeeperTurn?> turn, Func<KeeperUsage?> usage, Func<IReadOnlyList<string>?> commands, Func<int?> background,
-        Func<Guid?> question, Func<object?> channel, Func<KeeperTurn?, KeeperUsage?, IReadOnlyList<string>?, int?, Guid?, CancellationToken, Task<string?>> send,
-        Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct) =>
-        RunAsync(turn, usage, commands, background, channel, (t, u, l, b, c) => send(t, u, l, b, null, c), clock, log, every, ct);
-
-    // The usage, commands and background work sent are the ones read for the decision, so a change is never lost between them.
-    public static async Task RunAsync(Func<KeeperTurn?> turn, Func<KeeperUsage?> usage, Func<IReadOnlyList<string>?> commands, Func<int?> background,
         Func<object?> channel, Func<KeeperTurn?, KeeperUsage?, IReadOnlyList<string>?, int?, CancellationToken, Task<string?>> send, Func<DateTimeOffset> clock,
-        Action<string> log, TimeSpan every, CancellationToken ct)
+        Action<string> log, TimeSpan every, CancellationToken ct) =>
+        RunAsync(turn, usage, commands, background, () => null, channel, (t, u, l, b, _, c) => send(t, u, l, b, c), clock, log, every, ct);
+
+    // The usage, commands, background work and open form sent are the ones read for the decision, so a change is never lost between them.
+    public static async Task RunAsync(Func<KeeperTurn?> turn, Func<KeeperUsage?> usage, Func<IReadOnlyList<string>?> commands, Func<int?> background,
+        Func<Guid?> question, Func<object?> channel, Func<KeeperTurn?, KeeperUsage?, IReadOnlyList<string>?, int?, Guid?, CancellationToken, Task<string?>> send,
+        Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct)
     {
-        (KeeperTurn? Turn, KeeperUsage? Usage, IReadOnlyList<string>? Commands, int? Background, object? Channel, DateTimeOffset At)? last = null;
+        (KeeperTurn? Turn, KeeperUsage? Usage, IReadOnlyList<string>? Commands, int? Background, Guid? Question, object? Channel, DateTimeOffset At)? last = null;
         var failing = false;
         try
         {
             while (true)
             {
-                var (now, over, use, listed, busy, at) = (turn(), channel(), usage(), commands(), background(), clock());
-                if (over is not null && Due(now, use, listed, busy, over, last, at))
+                var (now, over, use, listed, busy, asked, at) = (turn(), channel(), usage(), commands(), background(), question(), clock());
+                if (over is not null && Due(now, use, listed, busy, asked, over, last, at))
                 {
                     string? refused;
-                    try { refused = await send(now, use, listed, busy, ct); }
+                    try { refused = await send(now, use, listed, busy, asked, ct); }
                     catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { refused = e.GetType().Name; }
-                    last = refused is null ? (now, use, listed, busy, over, at) : null;
+                    last = refused is null ? (now, use, listed, busy, asked, over, at) : null;
                     // One line per run of failures, not one a pass: the next change or connection tries again.
                     if (refused is not null && !failing) { log($"keeper: the turn report was not taken ({refused}); retrying"); }
                     failing = refused is not null;
