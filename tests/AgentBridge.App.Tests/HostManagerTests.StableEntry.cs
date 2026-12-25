@@ -106,17 +106,19 @@ public sealed partial class HostManagerTests
         Assert.Equal(unresponsive, ownStayed);
     }
 
-    // #8979 review: a host that does not answer while Task Scheduler cannot be asked is not confirmed gone, so this profile's own
-    // may still run from the slot and the app stays.
-    [Fact]
+    // #8979 review: a host that does not answer while Task Scheduler cannot be asked, or reports its task's state unknown (thread
+    // 5029479891), is not confirmed gone, so this profile's own may still run from the slot and the app stays.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "Network")]
-    public async Task Turning_slots_off_keeps_the_app_when_its_own_host_cannot_be_confirmed_gone()
+    public async Task Turning_slots_off_keeps_the_app_when_its_own_host_cannot_be_confirmed_gone(bool unknownState)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var root = Path.Combine(app, "install");
         var m = ActivatedInstall(root);
         m.SetStartAtSignIn(true);
-        tasks.Unavailable = true;
+        if (unknownState) { tasks.StateUnknown = true; } else { tasks.Unavailable = true; }
 
         var (restarted, notRestarted, ownStayed) = await m.DeactivateSlotsAsync(() => null);
 

@@ -1276,7 +1276,8 @@ public sealed partial class HostManager
     // (its pipe not served), null when any look could not be made (#8979 review).
     async Task<bool?> PresenceAsync()
     {
-        var task = Tries(() => tasks.Exists(TaskName) && tasks.IsRunning(TaskName));
+        // ObserveRunning, not IsRunning: an unknown task state or a failed lookup is a look not made, never a task confirmed ended.
+        var task = Tries(() => tasks.ObserveRunning(TaskName));
         var launcher = Tries(() => CurrentLauncher() is not null);
         if (task == true || launcher == true) { return true; }
         var unknown = task is null || launcher is null;

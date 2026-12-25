@@ -358,6 +358,9 @@ sealed class FakeTasks : ILogonTasks
     public bool IsEnabled(string name) => Exists(name) && !Disabled.Contains(name);
     // Task Scheduler that cannot be reached: asking whether a task runs fails.
     public bool Unavailable;
+    // A task whose state Task Scheduler reports unknown: IsRunning reads it as not running, the diagnostic look throws.
+    public bool StateUnknown;
+    public bool ObserveRunning(string name) => StateUnknown ? throw new InvalidOperationException("task state unknown") : Exists(name) && IsRunning(name);
     public void Register(string name, string xml) => Registered[name] = xml;
     public void Delete(string name) => Registered.Remove(name);
     public void Run(string name)
