@@ -401,9 +401,70 @@ static class MergeStepCommand
                 return true;
             }
             var error = (merge.Out + merge.Err).ReplaceLineEndings("\n").Trim('\n');
+            // GitHub refuses the synchronous merge of a native stack's member and asks for the asynchronous REST API. The
+            // candidate is based on main, so it is the stack's bottom and merge-async merges it alone.
+            if (StackRefusal(error))
+            {
+                var (commit, why) = MergeAsync(gh, repository, pr, head);
+                if (commit is not null)
+                {
+                    output.WriteLine($"#{pr} merged at {head} on main {main} (merge-async: GitHub refused the synchronous merge of a stack member)");
+                    merged.Add(new JsonObject { ["pr"] = int.Parse(pr, CultureInfo.InvariantCulture), ["head"] = head, ["main"] = main, ["generation"] = generation, ["commit"] = commit });
+                    return true;
+                }
+                error = "merge-async after a stack refusal: " + why;
+            }
             output.WriteLine($"::warning::#{pr} not merged at {head}: {error}");
             Unmerged(pr, head, "GitHub refused the merge: " + error.Split('\n')[0]);
             return true;
         }
+    }
+
+    internal const int AsyncPolls = 30;
+    // The wait between polls of a pending merge-async request; tests set it to nothing.
+    internal static Action Pause = () => Thread.Sleep(TimeSpan.FromSeconds(2));
+
+    internal static bool StackRefusal(string error) =>
+        error.Contains("asynchronous merge", StringComparison.OrdinalIgnoreCase) || error.Contains("merge-async", StringComparison.OrdinalIgnoreCase)
+        || error.Contains("part of a stack", StringComparison.OrdinalIgnoreCase);
+
+    // PUT pulls/N/merge-async, a squash pinned to the judged head, then GET its request until it leaves pending, a bounded
+    // number of times. Returns the merge commit, or why there is none.
+    static (string? Commit, string Why) MergeAsync(Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh, string repository, string pr, string head)
+    {
+        var path = $"repos/{repository}/pulls/{pr}/merge-async";
+        var put = gh(["api", "-X", "PUT", path, "-f", "sha=" + head, "-f", "merge_method=squash", "-f", "merge_action=direct_merge"]);
+        var answer = Answer(put.Out);
+        // gh exits non-zero on 409 (a request already pending) and on a refusal, and hands over the body that says which.
+        if (answer is null)
+            return (null, ((put.Out + put.Err).ReplaceLineEndings("\n").Trim('\n') is { Length: > 0 } e ? e.Split('\n')[0] : $"exit {put.Exit}"));
+        for (var poll = 0; answer.Value.Status == "pending" && answer.Value.Uuid.Length > 0 && poll < AsyncPolls; poll++)
+        {
+            if (poll > 0) Pause();
+            var get = gh(["api", path + "/" + answer.Value.Uuid]);
+            if (get.Exit != 0 || Answer(get.Out) is not { } next)
+                return (null, "its request " + answer.Value.Uuid + " could not be read: " + (get.Out + get.Err).ReplaceLineEndings("\n").Trim('\n').Split('\n')[0]);
+            answer = next;
+        }
+        return answer.Value.Status switch
+        {
+            "merged" when answer.Value.Sha.Length > 0 => (answer.Value.Sha, ""),
+            "pending" => (null, $"still pending after {AsyncPolls} polls (request {answer.Value.Uuid})"),
+            var s => (null, s + (answer.Value.Message.Length > 0 ? ": " + answer.Value.Message : "")),
+        };
+    }
+
+    static (string Status, string Uuid, string Sha, string Message)? Answer(string json)
+    {
+        try
+        {
+            var node = JsonNode.Parse(json);
+            if (node?["status"]?.GetValue<string>() is not { } status) return null;
+            var details = node["details"];
+            string Field(string name) => details?[name] is JsonValue v && v.TryGetValue<string>(out var s) ? s : "";
+            return (status, Field("uuid"), Field("sha"), Field("message"));
+        }
+        catch (JsonException) { return null; }
+        catch (InvalidOperationException) { return null; }
     }
 }

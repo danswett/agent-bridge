@@ -15,6 +15,8 @@ public sealed class MergeStepTests : IDisposable
     readonly List<string> made = [];
     int recomputes;
 
+    public MergeStepTests() => MergeStepCommand.Pause = () => { };
+
     public void Dispose() { File.Delete(summary); File.Delete(outputs); }
 
     // GitHub's whole answer to the final read, as gh hands it over unfiltered: main's commit, and its checkpoint's state,
@@ -30,7 +32,7 @@ public sealed class MergeStepTests : IDisposable
     // Calls names what gh was asked after the budget, the list and the snapshot; a kind in failing is refused with error.
     (int Exit, string Calls, string Log, string Summary) Run(Action<JsonNode>? change = null, string mainNow = Judged, string failing = "",
         string error = "GraphQL: refused", string? snapshotMain = Main, int points = 5000, string list = "7\n", string? poster = Poster, string? mainRaw = null,
-        IReadOnlyDictionary<string, string>? vars = null, string stack = "0\n", Func<JsonNode, string>? reread = null, string marks = "", string cancelOn = "", string recomputed = Generation)
+        IReadOnlyDictionary<string, string>? vars = null, string stack = "0\n", Func<JsonNode, string>? reread = null, string marks = "", string cancelOn = "", string recomputed = Generation, string async = "", string polls = "")
     {
         var pr = JsonNode.Parse(File.ReadAllText(Path.Combine(Root, "tests", "AgentBridge.Quality.Tests", "Fixtures", "arm-check-clear.json")))!;
         pr["id"] = "PR_x"; pr["mergeStateStatus"] = "CLEAN"; pr["autoMergeRequest"] = null;
@@ -45,11 +47,14 @@ public sealed class MergeStepTests : IDisposable
             var all = string.Join(' ', args);
             var kind = all.Contains("rate_limit") ? "budget" : all.Contains("baseRefName: $head") ? "stack" : all.Contains("state=closed") ? "close"
                 : all.Contains("state=open") ? "reopen" : all.Contains("--paginate") && all.Contains("/comments") ? "marks" : all.Contains("/comments") ? "comment" : all.Contains("pullRequests(states: OPEN") ? "list" : all.Contains("query=@") ? "snapshot" : all.Contains("/files?") ? "files"
-                : all.Contains("mergePullRequest(") ? "merge" : all.Contains("disablePullRequestAutoMerge") ? "disable" : all.Contains("refs/heads/main") ? "main" : "other";
+                : all.Contains("mergePullRequest(") ? "merge" : all.Contains("disablePullRequestAutoMerge") ? "disable" : all.Contains("refs/heads/main") ? "main" : all.Contains("/merge-async/") ? "asyncpoll" : all.Contains("/merge-async") ? "async" : "other";
             made.Add(kind + " " + all);
             if (kind == cancelOn) cancel = true;
             if (kind == "snapshot" && reread is not null && made.Count(m => m.StartsWith("snapshot ", StringComparison.Ordinal)) > 1) return (0, reread(JsonNode.Parse(snapshot)!), "");
             if (failing.Split(' ').Contains(kind)) return (1, "", error);
+            // async answers "exit|json"; polls is the GET answers in order, the last repeated.
+            if (kind == "async") return (int.Parse(async.Split('|')[0]), async.Split('|')[1], "");
+            if (kind == "asyncpoll") return (0, polls.Split(' ')[Math.Min(made.Count(m => m.StartsWith("asyncpoll ", StringComparison.Ordinal)), polls.Split(' ').Length) - 1], "");
             return (0, kind switch { "budget" => $"{points}\n", "list" => list, "snapshot" => snapshot, "main" => (mainRaw ?? MainNow(mainNow, poster)) + "\n", "merge" => Commit + "\n", "marks" => marks,
                 "stack" => stack.Split('|')[Math.Min(made.Count(m => m.StartsWith("stack ", StringComparison.Ordinal)), stack.Split('|').Length) - 1],
                 "files" => """{"src/AgentBridge.Fleet/Launch.cs":"src/AgentBridge.Fleet/Old.cs"}""" + "\n", _ => "" }, "");
@@ -198,6 +203,49 @@ public sealed class MergeStepTests : IDisposable
         Assert.Equal((0, calls), (run.Exit, run.Calls));
         Assert.Contains(logged, run.Log, StringComparison.Ordinal);
         Assert.Equal(named is null ? "" : Named + named + "\n", run.Summary);
+        Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
+    }
+
+    const string StackRefused = "GraphQL: Pull request #7 is part of a stack and must be merged with the asynchronous merge REST API";
+
+    // GitHub won't merge a native stack's member synchronously: the merge falls back to merge-async, a squash pinned to the same
+    // head, and polls its request until it is merged; its merge commit is handed on as the synchronous merge's is.
+    [Fact]
+    public void A_stack_member_GitHub_refuses_is_merged_through_merge_async()
+    {
+        var run = Run(failing: "merge", error: StackRefused, async: """0|{"status":"pending","details":{"uuid":"u1"}}""",
+            polls: """{"status":"pending","details":{"uuid":"u1"}} {"status":"merged","details":{"sha":"CCC"}}""".Replace("CCC", Commit));
+
+        Assert.Equal((0, "main merge async asyncpoll asyncpoll"), (run.Exit, run.Calls));
+        Assert.EndsWith($"api -X PUT repos/o/r/pulls/7/merge-async -f sha={Head} -f merge_method=squash -f merge_action=direct_merge", made.Single(m => m.StartsWith("async ", StringComparison.Ordinal)), StringComparison.Ordinal);
+        Assert.All(made.Where(m => m.StartsWith("asyncpoll ", StringComparison.Ordinal)), m => Assert.EndsWith("api repos/o/r/pulls/7/merge-async/u1", m, StringComparison.Ordinal));
+        Assert.Contains($"#7 merged at {Head} on main {Main} (merge-async", run.Log, StringComparison.Ordinal);
+        Assert.StartsWith($$"""merged=[{"pr":7,"head":"{{Head}}","main":"{{Main}}","generation":"{{Generation}}","commit":"{{Commit}}"}]""", File.ReadAllText(outputs), StringComparison.Ordinal);
+        Assert.Equal("", run.Summary);
+    }
+
+    // A merge-async GitHub refuses, fails, or leaves pending is named like any refusal: the run passes and nothing is handed on.
+    [Theory]
+    [InlineData("""1|{"status":"failed","details":{"message":"Head sha mismatch"}}""", "", "main merge async", "failed: Head sha mismatch")]
+    [InlineData("""0|{"status":"pending","details":{"uuid":"u1"}}""", """{"status":"failed","details":{"message":"conflict"}}""", "main merge async asyncpoll", "failed: conflict")]
+    [InlineData("""0|{"status":"pending","details":{"uuid":"u1"}}""", """{"status":"enqueued","details":{}}""", "main merge async asyncpoll", "enqueued")]
+    [InlineData("1|", "", "main merge async", "exit 1")]
+    public void A_merge_async_that_does_not_merge_is_named_and_never_fails_the_run(string async, string polls, string calls, string why)
+    {
+        var run = Run(failing: "merge", error: StackRefused, async: async, polls: polls);
+
+        Assert.Equal((0, calls), (run.Exit, run.Calls));
+        Assert.Equal(Named + "GitHub refused the merge: merge-async after a stack refusal: " + why + "\n", run.Summary);
+        Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
+    }
+
+    [Fact]
+    public void A_merge_async_still_pending_after_its_polls_is_named()
+    {
+        var run = Run(failing: "merge", error: StackRefused, async: """0|{"status":"pending","details":{"uuid":"u1"}}""", polls: """{"status":"pending","details":{"uuid":"u1"}}""");
+
+        Assert.Equal(MergeStepCommand.AsyncPolls, made.Count(m => m.StartsWith("asyncpoll ", StringComparison.Ordinal)));
+        Assert.Equal(Named + $"GitHub refused the merge: merge-async after a stack refusal: still pending after {MergeStepCommand.AsyncPolls} polls (request u1)\n", run.Summary);
         Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
     }
 
