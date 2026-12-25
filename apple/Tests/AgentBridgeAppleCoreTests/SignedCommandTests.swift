@@ -10,18 +10,40 @@ private func commandHex(_ string: String) -> Data {
     })
 }
 
-// Public, fixed interoperability fixtures from SignedCommandTests.cs and the PWA.
-private let commandPhoneKey = commandHex("905900d4260fa339e62fdd5e34ca9db632ff099271432b0b957d44c389d4576e")
-private let commandMachineKey = commandHex("5f659de036a5d83c281f6c80a44633fc4cae31a37a140c73c21bff1d917b3597")
-private let commandRequest = UUID(uuidString: "7d0f3a2e-1c4b-4d5e-8f60-112233445566")!
-private let commandNow = Date(timeIntervalSince1970: 1_793_300_000)
+/// docs/protocol/vectors/signed-command.json, read from the file: a key, or a "valid" case by name and field path.
+private func commandVector(_ path: [String]) -> Any? {
+    var url = URL(fileURLWithPath: #filePath)
+    for _ in 0 ..< 4 {
+        url.deleteLastPathComponent()
+    }
+    let data = (try? Data(contentsOf: url.appendingPathComponent("docs/protocol/vectors/signed-command.json"))) ?? Data()
+    var node = try? JSONSerialization.jsonObject(with: data)
+    for step in path {
+        if let rows = node as? [[String: Any]] {
+            node = rows.first { (row: [String: Any]) -> Bool in row["name"] as? String == step }
+        } else {
+            node = (node as? [String: Any])?[step]
+        }
+    }
+    return node
+}
+
+private func commandText(_ path: String...) -> String {
+    commandVector(path) as? String ?? ""
+}
+
+// Public, fixed interoperability fixtures shared with SignedCommandTests.cs and the PWA.
+private let commandPhoneKey = commandHex(commandText("keys", "signer", "d"))
+private let commandMachineKey = commandHex(commandText("keys", "machine", "d"))
+private let commandRequest = UUID(uuidString: commandText("valid", "a-transfer", "body", "request")) ?? UUID()
+private let commandNow = Date(timeIntervalSince1970: (commandVector(["valid", "a-transfer", "body", "issuedAt"]) as? Double) ?? 0)
 
 @Test func signedTransferMatchesTheHostAndPWAByteForByte() throws {
     let machine = try P256.KeyAgreement.PrivateKey(rawRepresentation: commandMachineKey)
     let phone = try P256.KeyAgreement.PrivateKey(rawRepresentation: commandPhoneKey)
     let command = try BridgeSignedCommand.sign(action: .transfer, targetMachinePublicKey: machine.publicKey.x963Representation,
-                                               targetSession: "0f3c4d5e-6a7b-4c8d-9e0f-a1b2c3d4e5f6", to: "00112233445566778899aabbccddeeff", signerPrivateKey: commandPhoneKey, requestID: commandRequest, now: commandNow)
-    #expect(command.mac == "_PJ9LEydaL4_cLc4dUQ-wkKfhFj1DfQi-9K7Bl_0fxs")
+                                               targetSession: commandText("valid", "a-transfer", "body", "target", "session"), to: commandText("valid", "a-transfer", "body", "to"), signerPrivateKey: commandPhoneKey, requestID: commandRequest, now: commandNow)
+    #expect(command.mac == commandText("valid", "a-transfer", "command", "mac"))
     let body = try #require(BridgeBase64URL.decode(command.body))
     let key = try BridgeSignedCommand.deriveKey(privateKey: commandMachineKey, peerPublicKey: phone.publicKey.x963Representation,
                                                 signerID: BridgeSignedCommand.deviceID(phone.publicKey.x963Representation), machineID: BridgeSignedCommand.deviceID(machine.publicKey.x963Representation))
@@ -32,10 +54,10 @@ private let commandNow = Date(timeIntervalSince1970: 1_793_300_000)
 
 @Test func folderTrustSignatureBindsTheChoiceAndDisplayedQuestion() throws {
     let machine = try P256.KeyAgreement.PrivateKey(rawRepresentation: commandMachineKey).publicKey.x963Representation
-    let question = try #require(BridgeTrustQuestion(json: .object(["id": .string("5d0c9f3e-2b1a-4c8d-9e7f-6a5b4c3d2e1f"), "folder": .string("/workspace/bridge"), "warning": .string("Trust this folder?"), "answerable": .bool(true)])))
+    let question = try #require(BridgeTrustQuestion(json: .object(["id": .string(commandText("valid", "a-folder-trust-answer", "body", "target", "session")), "folder": .string("/workspace/bridge"), "warning": .string("Trust this folder?"), "answerable": .bool(true)])))
     let trust = try question.answer(choice: .trust, currentQuestionID: question.id, machinePublicKey: machine, signerPrivateKey: commandPhoneKey,
                                     capabilities: ["launch.trust"], isLocal: false, requestID: commandRequest, now: commandNow)
-    #expect(trust.data["command"]?["mac"]?.string == "OO_ZAWL1C15dpDTn1IcnT-RZXcsEtdN-9poKPLlx5bA")
+    #expect(trust.data["command"]?["mac"]?.string == commandText("valid", "a-folder-trust-answer", "command", "mac"))
     let quit = try question.answer(choice: .quit, currentQuestionID: question.id, machinePublicKey: machine, signerPrivateKey: commandPhoneKey,
                                    capabilities: ["launch.trust"], isLocal: false, requestID: commandRequest, now: commandNow)
     #expect(quit.data["command"]?["mac"] != trust.data["command"]?["mac"])

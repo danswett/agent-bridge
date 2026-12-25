@@ -3,46 +3,22 @@ import CryptoKit
 import Foundation
 import Testing
 
-/// Verbatim from docs/protocol/vectors/order-records.json "sealed" (test key and nonce only), replayed
+/// docs/protocol/vectors/order-records.json "sealed", read from the file (test key and nonce only) and replayed
 /// case for case like tests/AgentBridge.App.Tests/RecordSealTests.cs and pwa/test/unit/record-seal.test.mjs.
 enum SealVector {
-    static let keyHex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-    static let context = RecordSeal.Context(account: "12345", kind: "order", id: "yours")
-    static let epochID = "00112233445566778899aabbccddeeff"
-    static let writer = "0123456789abcdef0123456789abcdef"
-    static let counter: UInt64 = 9_007_199_254_740_993
-    static let predecessor = String(repeating: "0", count: 64)
-    static let nonceHex = "000102030405060708090a0b"
-    static let plaintextHex = """
-    7b2264223a5b223031323334353637383961626364656630313233343536373839616263646566222c22666666666666666666666666\
-    6666666666666666666666666666666666666666225d2c2267223a7b2231313131313131312d313131312d343131312d383131312d31\
-    3131313131313131313131223a5b352c302c22576f726b225d7d2c2268223a5b22616161616161616161616161616161616161616161\
-    6161616161616161616161222c2264656d6f225d2c226d223a7b22305c6e7331223a5b362c302c2231313131313131312d313131312d\
-    343131312d383131312d313131313131313131313131225d2c22315c6e7339223a5b382c312c6e756c6c5d7d2c2272223a7b22305c6e\
-    7331223a5b332c302c226130222c315d2c22305c6e7332223a5b342c312c226230222c305d2c22315c6e7339223a5b322c312c226d22\
-    2c305d7d2c2276223a312c2278223a7b2267223a7b7d2c226d223a7b7d2c2272223a7b22305c6e7333223a5b372c312c32303430305d\
-    7d7d7d
-    """
-    static let headerHex = """
-    41425352010000112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef0020000000000001000000000000000000\
-    0000000000000000000000000000000000000000000000
-    """
-    static let aadHex = """
-    61627231003132333435006f7264657200796f7572730041425352010000112233445566778899aabbccddeeff0123456789abcdef0123\
-    456789abcdef00200000000000010000000000000000000000000000000000000000000000000000000000000000
-    """
-    static let sealedHex = """
-    41425352010000112233445566778899aabbccddeeff0123456789abcdef0123456789abcdef0020000000000001000000000000000000\
-    0000000000000000000000000000000000000000000000000102030405060708090a0b3c20b239ffbee02bbc73a4bf84df4f55bab7e557\
-    941e394c0955d6b1285f378a3871cc9fcba474ba5886198beee14e5e883f06eb3cb0c5bc59f14c7f7e859388965aa01cb5b740077a3288\
-    33c3ad69ca02f1eb5347526259ccccafe149c188bce6cc68d7956cf02baf2d13837944104e8b56539ad2f414b877a462e1b2ca4c59d420\
-    6be4e9aae77160c372fa1fbb2da3579582545470f22bed3e89169bb3888ff2f6ff74889ead1fc602bc9bbea2aa99f9aba74da9f65f9e08\
-    fdfabc53f5eb9d607da8c056ebfaf91b74e2d78b70e8b5d04fd5470c318bdc45a0abf66c70becb720ee59ed71132146376893984205e0c\
-    84b18829f343b0872d305f5fbab02cf478bdafedb1f83a1c4da45037eb43493bf88e91feacbbad8d101f4f7d3ba99669315fb03b88e7f4\
-    4ca6100b7628f790f1b4fa06726ba59379eb083f2ccc0f69d8e5b71208a75025948fc20d0267e23140eb38edffbe73a73232de5444e093\
-    72842403dbaba76e09e910f3ca50a4975873b3d12e55dcc134f1afb849a1a1d3321e76d9007e21bcb3bda9dcdb1d9c
-    """
-    static let sha256Hex = "9f0296baa9c730fd38586e1cb1eb66239f624e8233acc4fe2128067e85b5f5fb"
+    static let keyHex = text(section["keyHex"])
+    static let context = RecordSeal.Context(account: text(contextJSON["account"]), kind: text(contextJSON["kind"]),
+                                            id: text(contextJSON["id"]))
+    static let epochID = text(fieldsJSON["epochId"])
+    static let writer = text(fieldsJSON["writer"])
+    static let counter = number(fieldsJSON["counter"]) ?? 0
+    static let predecessor = text(fieldsJSON["predecessor"])
+    static let nonceHex = text(section["nonceHex"])
+    static let plaintextHex = text(section["plaintextHex"])
+    static let headerHex = text(section["headerHex"])
+    static let aadHex = text(section["aadHex"])
+    static let sealedHex = text(section["sealedHex"])
+    static let sha256Hex = text(section["sha256Hex"])
 
     struct Refused: Sendable, CustomTestStringConvertible {
         var name: String, code: String
@@ -53,38 +29,53 @@ enum SealVector {
         }
     }
 
-    static let refused: [Refused] = [
-        .init(name: "another account", code: "bad-tag", account: "12346"),
-        .init(name: "another record", code: "bad-tag", id: "o-0123456789abcdef"),
-        .init(name: "another kind", code: "bad-tag", kind: "marker"),
-        .init(name: "epoch", code: "bad-tag", xorByte: 6),
-        .init(name: "writer", code: "bad-tag", xorByte: 22),
-        .init(name: "counter", code: "bad-tag", xorByte: 38),
-        .init(name: "predecessor", code: "bad-tag", xorByte: 46),
-        .init(name: "nonce", code: "bad-tag", xorByte: 78),
-        .init(name: "ciphertext", code: "bad-tag", xorByte: 90),
-        .init(name: "tag", code: "bad-tag", xorByte: 486),
-        .init(name: "another key", code: "bad-tag", xorKeyByte: 0),
-        .init(name: "over 65536", code: "too-large", length: 65537),
-        .init(name: "under 106", code: "too-short", length: 105),
-        .init(name: "wrong magic", code: "bad-format", xorByte: 0),
-        .init(name: "another format", code: "bad-format", xorByte: 4),
-        .init(name: "nonzero reserved byte", code: "bad-format", xorByte: 5),
-    ]
+    static let refused: [Refused] = cases("refused").map { (row: [String: Any]) -> Refused in
+        let moved = row["context"] as? [String: Any] ?? [:]
+        return Refused(name: text(row["name"]), code: text(row["code"]), account: moved["account"] as? String,
+                       kind: moved["kind"] as? String, id: moved["id"] as? String, xorByte: row["xorByte"] as? Int,
+                       xorKeyByte: row["xorKeyByte"] as? Int, length: row["length"] as? Int)
+    }
 
     struct Counter: Sendable {
         var name: String, seen: UInt64, counter: UInt64, code: String?, seenWriter: String?
     }
 
-    static let counters: [Counter] = [
-        .init(name: "backward for this writer", seen: 9_007_199_254_740_993, counter: 9_007_199_254_740_992,
-              code: "backward-counter", seenWriter: nil),
-        .init(name: "same counter on reread", seen: 9_007_199_254_740_993, counter: 9_007_199_254_740_993,
-              code: nil, seenWriter: nil),
-        .init(name: "forward", seen: 9_007_199_254_740_993, counter: 9_007_199_254_740_994, code: nil, seenWriter: nil),
-        .init(name: "another writer has its own floor", seen: 9_007_199_254_740_993, counter: 0, code: nil,
-              seenWriter: "ffffffffffffffffffffffffffffffff"),
-    ]
+    static let counters: [Counter] = cases("counters").map { (row: [String: Any]) -> Counter in
+        Counter(name: text(row["name"]), seen: number(row["seen"]) ?? 0, counter: number(row["counter"]) ?? 0,
+                code: row["code"] as? String, seenWriter: row["seenWriter"] as? String)
+    }
+
+    /// A missing file or field reads as empty, so the replay tests fail rather than the test process trapping.
+    private static var section: [String: Any] {
+        var url = URL(fileURLWithPath: #filePath)
+        for _ in 0 ..< 4 {
+            url.deleteLastPathComponent()
+        }
+        let data = (try? Data(contentsOf: url.appendingPathComponent("docs/protocol/vectors/order-records.json"))) ?? Data()
+        let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return root?["sealed"] as? [String: Any] ?? [:]
+    }
+
+    private static var contextJSON: [String: Any] {
+        section["context"] as? [String: Any] ?? [:]
+    }
+
+    private static var fieldsJSON: [String: Any] {
+        section["fields"] as? [String: Any] ?? [:]
+    }
+
+    private static func cases(_ name: String) -> [[String: Any]] {
+        section[name] as? [[String: Any]] ?? []
+    }
+
+    private static func text(_ value: Any?) -> String {
+        value as? String ?? ""
+    }
+
+    /// Counters are decimal uint64 strings, since 9_007_199_254_740_993 is past JSON's exact doubles.
+    private static func number(_ value: Any?) -> UInt64? {
+        (value as? String).flatMap { UInt64($0) }
+    }
 
     static func hex(_ string: String) -> Data {
         // swiftlint:disable:next force_try
@@ -114,10 +105,13 @@ private func refuses(_ code: String, _ body: () throws -> some Any) {
 }
 
 @Test func recordSealReplaysExactSealedBytesAndExposesOnlyAuthenticatedFields() throws {
+    #expect(!SealVector.refused.isEmpty && !SealVector.counters.isEmpty && SealVector.sealedHex.count > 212)
     let sealed = try SealVector.seal()
     #expect(sealed == SealVector.sealed)
     #expect(sealed.prefix(78) == SealVector.hex(SealVector.headerHex))
-    #expect(Data("abr1\012345\0order\0yours\0".utf8) + sealed.prefix(78) == SealVector.hex(SealVector.aadHex))
+    let context = SealVector.context
+    let aad = Data("abr1\0\(context.account)\0\(context.kind)\0\(context.id)\0".utf8)
+    #expect(aad + sealed.prefix(78) == SealVector.hex(SealVector.aadHex))
     let opened = try RecordSeal.open(key: SealVector.key, context: SealVector.context, sealed: sealed)
     #expect(opened.epochID == SealVector.fields.epochID)
     #expect(opened.writer == SealVector.fields.writer)
@@ -176,7 +170,7 @@ func recordSealRefusesEveryMovedCorruptedOrMalformedVectorWhole(_ vector: SealVe
     var sealed = [UInt8](SealVector.sealed)
     let empty = SymmetricKey(data: Data())
     let opener = { (key: SymmetricKey, id: String, bytes: [UInt8]) in
-        try RecordSeal.open(key: key, context: .init(account: "12345", kind: "order", id: id),
+        try RecordSeal.open(key: key, context: .init(account: SealVector.context.account, kind: SealVector.context.kind, id: id),
                             sealed: Data(bytes), counters: counters)
     }
     refuses("backward-counter") { try opener(SealVector.key, "yours", sealed) }
