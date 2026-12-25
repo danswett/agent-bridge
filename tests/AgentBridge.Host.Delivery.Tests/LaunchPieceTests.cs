@@ -1476,6 +1476,139 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal((Id, "Copilot session", @"C:\repos\app"), (found.Id, found.Summary, found.Folder));
     }
 
+    // #7698: each agent's store is read once and kept until its files change, however long that is, and every asker meanwhile shares the one read.
+    static string StoredSession(string copilot, int n, string summary)
+    {
+        var id = $"{n:D8}-0000-4000-8000-000000000000";
+        var d = Directory.CreateDirectory(Path.Combine(copilot, "session-state", id)).FullName;
+        File.WriteAllText(Path.Combine(d, "workspace.yaml"), $"cwd: C:\\repos\\app\nsummary: {summary}\n");
+        return id;
+    }
+
+    // Windows records a write on its folder lazily, the first read after it, and the watcher reports that too; reads until none does.
+    static IReadOnlyList<ResumeEntry> Quiet(ResumableStore store, string agent)
+    {
+        var until = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (true)
+        {
+            store.Read([agent]);
+            Thread.Sleep(300);
+            var scans = store.Scans(agent);
+            var read = store.Read([agent]);
+            if (store.Scans(agent) == scans || DateTime.UtcNow > until) { return read; }
+        }
+    }
+
+    [Fact]
+    public void An_agents_stored_sessions_are_read_once_and_read_again_only_when_its_store_changes()
+    {
+        var copilot = Path.Combine(root, ".copilot");
+        var first = StoredSession(copilot, 1, "First");
+        using var store = new ResumableStore(copilot, Path.Combine(root, ".claude"), Path.Combine(root, ".codex"));
+        Assert.Contains(Quiet(store, "copilot"), e => e.Id == first);
+
+        // Concurrent askers share one read, and then no read until a change.
+        store.Changed("copilot");
+        var scans = store.Scans("copilot");
+        Parallel.For(0, 8, _ => Assert.Contains(store.Read(["copilot"]), e => e.Id == first));
+        Assert.Equal(scans + 1, store.Scans("copilot"));
+
+        var second = StoredSession(copilot, 2, "Second");
+        var kept = Quiet(store, "copilot");
+        Assert.Contains(kept, e => e.Id == second);
+        scans = store.Scans("copilot");
+        Assert.Equal(kept, store.Read(["copilot"]));
+        Assert.Equal(scans, store.Scans("copilot"));
+        using var uncached = new ResumableStore(copilot, root, root);
+        Assert.Equal(kept, uncached.Read(["copilot"]));
+    }
+
+    [Fact]
+    public void A_change_to_one_agents_store_reads_only_that_agents_again()
+    {
+        var copilot = Path.Combine(root, ".copilot");
+        var claude = Path.Combine(root, ".claude");
+        StoredSession(copilot, 1, "First");
+        var project = Directory.CreateDirectory(Path.Combine(claude, "projects", "-repos-app")).FullName;
+        using var store = new ResumableStore(copilot, claude, Path.Combine(root, ".codex"));
+        Quiet(store, "copilot");
+        Quiet(store, "claude");
+        var copilotScans = store.Scans("copilot");
+
+        File.WriteAllText(Path.Combine(project, "00000004-0000-4000-8000-000000000000.jsonl"),
+            """{"type":"user","cwd":"C:\\repos\\app","message":{"content":[{"type":"text","text":"Plan the release"}]}}""" + "\n");
+        Assert.Single(Quiet(store, "claude"));
+        store.Read(["copilot", "claude"]);
+
+        Assert.Equal(copilotScans, store.Scans("copilot"));
+    }
+
+    [Fact]
+    public void A_store_that_lost_its_watch_or_changed_during_a_read_is_read_again()
+    {
+        var copilot = Path.Combine(root, ".copilot");
+        StoredSession(copilot, 1, "First");
+        using var store = new ResumableStore(copilot, root, root);
+        Quiet(store, "copilot");
+        var scans = store.Scans("copilot");
+
+        // A watcher error or overflow: whatever it missed, the list kept is not trusted.
+        store.Lost("copilot");
+        store.Scanned = agent => store.Changed(agent);
+        store.Read(["copilot"]);
+        // And a change reported while the store was being read: that read may have missed it, so it is not kept.
+        store.Scanned = null;
+        store.Read(["copilot"]);
+        store.Read(["copilot"]);
+        Assert.Equal(scans + 2, store.Scans("copilot"));
+    }
+    // #10011: a read that could not open a file is not kept, so the next ask reads it again.
+    [Fact]
+    public void A_read_that_failed_to_open_a_file_is_read_again_on_the_next_ask()
+    {
+        var copilot = Path.Combine(root, ".copilot");
+        var id = StoredSession(copilot, 1, "First");
+        using var store = new ResumableStore(copilot, root, root);
+        Quiet(store, "copilot");
+
+        using (new FileStream(Path.Combine(copilot, "session-state", id, "workspace.yaml"), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            store.Changed("copilot");
+            Assert.DoesNotContain(store.Read(["copilot"]), e => e.Id == id);
+        }
+        Assert.Contains(store.Read(["copilot"]), e => e.Id == id);
+    }
+
+    // #10011: a watch whose watcher errored while it was being set up is not trusted, and the next ask watches again.
+    [Fact]
+    public void A_watch_that_errored_while_it_started_is_set_up_again()
+    {
+        var copilot = Path.Combine(root, ".copilot");
+        StoredSession(copilot, 1, "First");
+        using var store = new ResumableStore(copilot, root, root);
+        store.Watching = (agent, watchers) =>
+        {
+            store.Watching = null;
+            foreach (var w in watchers) { w.Dispose(); }
+            store.Lost(agent);
+        };
+        Quiet(store, "copilot");
+
+        var second = StoredSession(copilot, 2, "Second");
+        Assert.Contains(Quiet(store, "copilot"), e => e.Id == second);
+    }
+
+    [Fact]
+    public void A_store_that_does_not_exist_yet_is_read_on_each_ask_until_it_does()
+    {
+        var copilot = Path.Combine(root, ".copilot");
+        using var store = new ResumableStore(copilot, root, root);
+        Assert.Empty(store.Read(["copilot"]));
+
+        var id = StoredSession(copilot, 1, "First");
+        Assert.Contains(store.Read(["copilot"]), e => e.Id == id);
+    }
+
 
     [Fact]
     public void Agencys_listings_are_read_as_it_prints_them()

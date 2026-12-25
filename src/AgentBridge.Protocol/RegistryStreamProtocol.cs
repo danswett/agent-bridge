@@ -18,16 +18,16 @@ public static class RegistryStreamProtocol
     // companion to readers without registry.shards. A host publishes shards only with it.
     public const string ShardsCapability = "registryShardsV1";
     public const string DisplayRoleCapability = "rosterMetadataDisplayRoleV1";
-    // The name and lifecycle metadata groups (#4969 R2): validated now, advertised and admitted only by the activation slice.
+    // The name and lifecycle metadata groups (#4969 R2), advertised and admitted since R2h like those below. No producer emits them before #8996.
     public const string NameCapability = "rosterMetadataNameV1";
     public const string LifecycleCapability = "rosterMetadataLifecycleV1";
-    // ...and the launch and assignment groups (#4969 R2c), dark likewise.
+    // ...and the launch and assignment groups (#4969 R2c).
     public const string LaunchCapability = "rosterMetadataLaunchV1";
     public const string AssignmentCapability = "rosterMetadataAssignmentV1";
-    // ...and the queue and usage groups (#4969 R2d), dark likewise.
+    // ...and the queue and usage groups (#4969 R2d).
     public const string QueueCapability = "rosterMetadataQueueV1";
     public const string UsageCapability = "rosterMetadataUsageV1";
-    // ...and record-level machineMetadata: identity, load, connectivity and counts (#4969 R2e), dark likewise.
+    // ...and record-level machineMetadata: identity, load, connectivity and counts (#4969 R2e).
     public const string MachineCapability = "rosterMetadataMachineV1";
     public const int LegacyMaxRecordBytes = 16 * 1024;
     public const int MaxRecordBytes = 96 * 1024;
