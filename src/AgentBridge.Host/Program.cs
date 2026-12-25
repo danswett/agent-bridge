@@ -1329,6 +1329,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var control = new HostControl(new HostControlOptions
     {
         RosterStats = () => rosterStatsView(),
+        AcknowledgeAudit = () => new AuditAcknowledgeResult(agentAudit.Acknowledge()),
         Crashes = HostCrashes.Throttled(() => HostCrashes.From(diagnosticsJournal.Read(JournalContract.MaxEntries, JournalContract.MaxTotalBytes).Entries, DateTimeOffset.UtcNow), TimeProvider.System),
         Profile = profile,
         Folder = identity.Folder,

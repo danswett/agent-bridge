@@ -420,7 +420,7 @@ public sealed class FleetEndBatchTests : IDisposable
         }
         File.WriteAllText(Path.Combine(folder, $"agents-{DateTime.UtcNow:yyyy-MM-dd}.jsonl"), text.ToString());
         typeof(AgentAuditLog).GetMethod("WriteHead", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
-            .Invoke(null, [folder, false, null, 0L, "none", false]);
+            .Invoke(null, [folder, false, null, 0L, "none", false, null]);
         AgentAuditLog.Lock(folder).Dispose();
         Assert.Equal("journal-full", (await Open().HandleAsync(caller, Request())).Reason);
         Assert.Empty(calls);
