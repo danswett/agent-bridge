@@ -262,6 +262,38 @@ public partial class AgentLiteSenderTests
         Assert.Empty(custody.Held);
     }
 
+    // #6854 Done-when 3: a held message the host stops resending, refused for good or ended unconfirmed, is told to its sending session
+    // as a host notice (ids and the code, never the text); a notice not filed yet is tried again next round, and once filed never again.
+    [Theory]
+    [InlineData("refused", LiteReceiver.Target, true)]
+    [InlineData("refused", LiteReceiver.Rate, false)]
+    [InlineData("unconfirmed", "deliveryFailed", true)]
+    [InlineData("delivered", null, false)]
+    public async Task A_held_message_the_host_stops_resending_is_told_to_its_sending_session(string status, string? code, bool told)
+    {
+        using var rig = new Rig();
+        var request = Guid.NewGuid();
+        var (custody, _) = await IdleItem(rig, request);
+        var sender = custody.Held[request].Sender;
+        var notices = new List<(string Session, string Key, string Text)>();
+        var filed = false;
+        var resend = new LiteSenderResend(Custodial(rig, custody), () => custody.Held.Values.Where(i => custody.Idled.Contains(i.Request)).ToList(),
+            notify: (s, k, t) => { notices.Add((s, k, t)); return filed; });
+        rig.Link.Reply = (_, _) => Task.FromResult(new LiteAck(status, code, request.ToString("D"), 0));
+        await resend.RunOnceAsync(default);
+        Assert.Equal(told ? 1 : 0, notices.Count);
+        if (!told) { return; }
+        Assert.Equal(sender, notices[0].Session);
+        Assert.Contains(request.ToString("D"), notices[0].Text);
+        Assert.Contains(code!, notices[0].Text);
+        Assert.DoesNotContain("held words", notices[0].Text);
+        filed = true;
+        await resend.RunOnceAsync(default);
+        await resend.RunOnceAsync(default);
+        Assert.Equal(2, notices.Count);
+        Assert.Equal(notices[0], notices[1]);
+    }
+
     // A snapshot that went stale (an agent attempt in flight, or the item since released) is refused under the attempt lock, not sent.
     [Fact]
     public async Task A_stale_resend_neither_joins_an_attempt_in_flight_nor_recreates_released_custody()

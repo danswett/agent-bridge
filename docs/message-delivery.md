@@ -447,7 +447,11 @@ held and idle, so a stale resend is refused (`resendStale`) and never recreates 
 settles or keeps the item as for a first send, except a resend refused before delivery (#6854): `rate` or
 `off` leaves it idle, and that loop tries it again after 3 minutes (past the receiver's rate window and replay
 memory). Any other refusal made before delivery (`lite-target`, `lite-sender`, `lite-add`, `malformed`) releases
-it, and the host log records the refusal and its code, so the item is never stranded. A script's item, or one held before items carried their principal
+it, and the host log records the refusal and its code, so the item is never stranded. When a resend ends the
+host's custody of an item without delivering it (released, or kept unconfirmed and so never resent), the sending
+session gets one `system` notice keyed `lite-resend:<request id>`: the request id, target session, host and code,
+never the message text. A notice the mailbox cannot take yet is tried again next round (at most 64 wait; an older
+one is dropped with a log line). A script's item, or one held before items carried their principal
 (which still accepts its unchanged retry), is never resent.
 
 Hold (#6952 slice 2): an agent's cross-machine send whose host is offline is held, not dropped. If the host was

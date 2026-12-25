@@ -4,18 +4,25 @@ namespace AgentBridge.Host.Lite;
 // have left this host (LiteSenderOutbox.Resendable), under the same request id, once their host is present again; the receiver dedups
 // by request id and CustodialLiteLink settles or keeps the item exactly as for a first send. One item at a time; an item whose attempt
 // may have left is never resent here (it keeps today's unconfirmed rule).
-public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<LiteCustodyItem>> resendable, Action<string>? log = null, TimeProvider? time = null)
+public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<LiteCustodyItem>> resendable, Action<string>? log = null, TimeProvider? time = null,
+    Func<string, string, string, bool>? notify = null)
 {
     // #6854: longer than a receiver's rate window and its replay memory, so the next round is a fresh offer.
     public static readonly TimeSpan RefusedBackOff = TimeSpan.FromMinutes(3);
     readonly TimeProvider clock = time ?? TimeProvider.System;
+    readonly Func<string, string, string, bool>? tell = notify;
     // Items whose last resend was refused for a reason that may pass, and when they may go again. Touched only by the one loop.
     readonly Dictionary<Guid, DateTimeOffset> waiting = [];
+    // #6854: notices for held messages this loop stopped resending, kept until the sending session's mailbox takes them.
+    readonly List<(string Session, string Key, string Text)> untold = [];
+    public const int UntoldCap = 64;
 
     public async Task<int> RunOnceAsync(CancellationToken ct)
     {
         sender.Observe();
+        Tell();
         var sent = 0;
+        var tried = new List<(LiteCustodyItem Item, LiteOutcome Outcome)>();
         var now = clock.GetUtcNow();
         var items = resendable().ToList();
         foreach (var gone in waiting.Keys.Where(k => !items.Any(i => i.Request == k)).ToList()) { waiting.Remove(gone); }
@@ -27,8 +34,39 @@ public sealed class LiteSenderResend(AgentLiteSender sender, Func<IEnumerable<Li
             sent++;
             if (outcome is { Kind: LiteKind.Refused, Code: LiteReceiver.Rate or LiteReceiver.Off }) { waiting[item.Request] = now + RefusedBackOff; }
             log?.Invoke($"lite resend {item.Request:D} to {item.Peer}: {outcome.Kind}{(outcome.Code is { } code ? " (" + code + ")" : "")}");
+            if (tell is not null && outcome.Kind != LiteKind.Delivered) { tried.Add((item, outcome)); }
+        }
+        if (tried.Count > 0)
+        {
+            // Told only when the resend ended the host's custody of the item; one still resendable (rate, off, offline) is not.
+            var still = resendable().Select(i => i.Request).ToHashSet();
+            foreach (var (item, outcome) in tried.Where(t => !still.Contains(t.Item.Request))) { Queue(item.Sender, $"lite-resend:{item.Request:D}", Notice(item, outcome)); }
+            Tell();
         }
         return sent;
+    }
+
+    // Ids and the code only, never the message text.
+    static string Notice(LiteCustodyItem item, LiteOutcome outcome) => outcome.Kind == LiteKind.Unconfirmed
+        ? $"held message {item.Request:D} to {item.Session} on {item.Peer} was resent but not confirmed ({outcome.Code ?? "unconfirmed"}); it may have been delivered and will not be resent"
+        : $"held message {item.Request:D} to {item.Session} on {item.Peer} was not delivered when resent ({outcome.Code ?? outcome.Kind.ToString()}) and will not be resent; send it again if it is still needed";
+
+    void Queue(string session, string key, string text)
+    {
+        if (string.IsNullOrEmpty(session) || untold.Any(n => n.Key == key)) { return; }
+        if (untold.Count >= UntoldCap) { log?.Invoke($"lite resend: notice {untold[0].Key} dropped, {UntoldCap} untold"); untold.RemoveAt(0); }
+        untold.Add((session, key, text));
+    }
+
+    // A notice the mailbox did not take yet (host unavailable) is tried again next round; once taken it is never repeated.
+    void Tell()
+    {
+        if (tell is null) { return; }
+        untold.RemoveAll(n =>
+        {
+            try { return tell(n.Session, n.Key, n.Text); }
+            catch (Exception e) when (e is not OutOfMemoryException) { log?.Invoke($"lite resend: notice {n.Key}: {e.GetType().Name}"); return false; }
+        });
     }
 
     public async Task RunAsync(TimeSpan every, TimeProvider time, CancellationToken ct)
