@@ -78,6 +78,8 @@ public interface ISessionLauncher
     event Action<Guid>? RequestNotStarted { add { } remove { } }
     // Following ended; the session, if observed, may still be live without a ready window.
     event Action<Guid, string?>? RequestFollowingEnded { add { } remove { } }
+    // #7698 S2: what launch.options answers changed, with its version now. Gathered over NoticeDelay, and raised outside any lock.
+    event Action<int>? OptionsChanged { add { } remove { } }
 
     // The agents launches started that still run, registered or not: whatever runs inside one
     // is an agent's, and may not manage the host (§6.3 invariant 13).
@@ -193,6 +195,8 @@ public sealed class LaunchServiceOptions
     // is checked one at a time and a git check can take 30 s, so without it the call outlasted a
     // client's 90 s deadline and the Launch form never loaded. Sessions not checked by then are left out.
     public TimeSpan OptionsBudget { get; init; } = TimeSpan.FromSeconds(60);
+    // #7698 S2: how long changes are gathered into one launch.options.changed notice. Above zero.
+    public TimeSpan NoticeDelay { get; init; } = TimeSpan.FromSeconds(2);
 
     // Test-only: runs before each folder is checked, where a test holds the pass as a stuck git would.
     internal Action<string?, CancellationToken>? BeforeFolderCheck { get; init; }
@@ -358,8 +362,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         trustAnswers = new OutcomeMemory<TrustAnswerResult>(options.Time, options.RememberFor, deliveryGate,
             () => new TrustAnswerResult(TrustAnswerOutcome.Refused, "the host is preparing a departure"));
         remoteFolderTrust = options.Config.RemoteFolderTrust;
-        TrustDevices = options.Config.RemoteFolderTrustDevices;
+        trustDevices = new HashSet<string>(options.Config.RemoteFolderTrustDevices, StringComparer.Ordinal);
         queue = new(options.Time, options.Config.QueueMax, options.Config.QueueWait);
+        if (source is not null)
+        {
+            source.Changed += (_, change) => { if (Moved(change)) { OptionsStale(); } };
+        }
     }
 
     LaunchConfig Config => options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config;
@@ -499,7 +507,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public bool RemoteFolderTrust
     {
         get => Volatile.Read(ref remoteFolderTrust);
-        set => Volatile.Write(ref remoteFolderTrust, value);
+        set
+        {
+            var was = Volatile.Read(ref remoteFolderTrust);
+            Volatile.Write(ref remoteFolderTrust, value);
+            if (was != value) { OptionsStale(); }
+        }
     }
 
     bool remoteFolderTrust;
@@ -511,7 +524,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public IReadOnlyCollection<string> TrustDevices
     {
         get => Volatile.Read(ref trustDevices);
-        set => Volatile.Write(ref trustDevices, new HashSet<string>(value, StringComparer.Ordinal));
+        set
+        {
+            var now = new HashSet<string>(value, StringComparer.Ordinal);
+            if (!Interlocked.Exchange(ref trustDevices, now).ToHashSet(StringComparer.Ordinal).SetEquals(now)) { OptionsStale(); }
+        }
     }
 
     IReadOnlyCollection<string> trustDevices = new HashSet<string>(StringComparer.Ordinal);
@@ -527,7 +544,63 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     internal async Task<Resolved> OptionsResolvedAsync(CancellationToken cancellationToken = default)
     {
         using var budget = new CancellationTokenSource(options.OptionsBudget, options.Time);
-        return await ResolveAsync(cancellationToken, logged: true, budget.Token);
+        int before;
+        lock (versionGate) { before = optionsVersion; }
+        var resolved = await ResolveAsync(cancellationToken, logged: true, budget.Token);
+        var content = System.Text.Json.JsonSerializer.Serialize(resolved.Options, ProtocolJson.Options);
+        int version;
+        lock (versionGate)
+        {
+            // Moved while this was read: stamped as it was asked, so the notice of the move makes a client ask again.
+            if (optionsVersion == before)
+            {
+                if (answered is not null && answered != content) { OptionsStale(); }
+                answered = content;
+                version = optionsVersion;
+            }
+            else { version = before; }
+        }
+        return resolved with { Options = resolved.Options with { Version = version } };
+    }
+
+    // #7698 S2: launch.options' version (docs/protocol/v1-launch.md, Change notice). An evented input bumps it at once; each ask
+    // also compares its answer with the last one and bumps when it differs, which catches an input not evented yet (#7698 S2b).
+    public event Action<int>? OptionsChanged;
+    readonly Lock versionGate = new();
+    int optionsVersion = 1;
+    string? answered;
+    ITimer? notice;
+    readonly Dictionary<string, string?> models = new(StringComparer.Ordinal);
+
+    internal void OptionsStale()
+    {
+        lock (versionGate)
+        {
+            optionsVersion++;
+            answered = null;
+            notice ??= options.Time.CreateTimer(_ => Notify(), null, options.NoticeDelay, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    void Notify()
+    {
+        int version;
+        lock (versionGate) { notice?.Dispose(); notice = null; version = optionsVersion; }
+        try { OptionsChanged?.Invoke(version); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch.options: a change notice failed: {e.GetType().Name}"); }
+    }
+
+    // A session that came, went or changed model: the resumable list and each agent's models follow the live sessions.
+    bool Moved(SessionChange change)
+    {
+        lock (versionGate)
+        {
+            if (change.Kind == SessionChangeKind.Removed) { return models.Remove(change.Id); }
+            var model = change.Session?.Model;
+            if (models.TryGetValue(change.Id, out var was) && was == model) { return false; }
+            models[change.Id] = model;
+            return true;
+        }
     }
 
     // Resumable sessions left out because their folders were not checked in time.
@@ -2723,12 +2796,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         // it names are one value, so nobody ever sees one with the other's words.
                         var was = p.Trust;
                         p.Trust = was is not null && StartupQuestions.SameQuestion(read, was.Screen) ? was with { Screen = read } : new TrustSnapshot(Guid.NewGuid().ToString(), read);
+                        if (p.Trust.Id != was?.Id) { OptionsStale(); }
                     }
                     if (question != p.Question && !p.Closed)
                     {
                         // Before the question is listed: when it first asked is what its one notice is kept by.
                         if (question == StartupQuestion.Trust) { p.TrustAt ??= now; }
                         p.Question = question;
+                        OptionsStale();
                         if (question == StartupQuestion.Trust)
                         {
                             p.TrustAt ??= now;
@@ -2804,6 +2879,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             lock (pendingGate)
             {
                 pending.Remove(p);
+                OptionsStale();
                 if (asking is not null) { leftAsking.Add((p, asking)); full = leftAsking.Count > options.MostLeftListed; }
                 if (unready is not null && alive is not null && !p.RegisteredLate)
                 {
@@ -2971,6 +3047,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 lost = !pending.Remove(p);
                 if (!lost)
                 {
+                    OptionsStale();
                     p.Ready = true;
                     p.RegisteredLate = true;
                     neverReady.Remove(sessionId);
@@ -3496,6 +3573,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 // Quit can come back after this with the question it read, and set it again (#416).
                 p.Closed = true;
                 p.Question = StartupQuestion.None;
+                OptionsStale();
                 return new TrustAnswerResult(TrustAnswerOutcome.Declined, $"{label} was not trusted with {p.Where}, and closed; nothing was launched");
             }
         }
