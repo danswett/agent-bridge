@@ -20,6 +20,9 @@ public sealed partial class LaunchViewModel
     IReadOnlySet<string> TakenFleetNames()
     {
         var taken = new HashSet<string>(main.LiveFleetNames(), StringComparer.Ordinal);
+        // Once the roster lists a sent name it alone says, so the name is free again when that session leaves it. Every roster read calls this, so
+        // the prune happens however the box stands.
+        sentFleetNames.ExceptWith(taken);
         taken.UnionWith(sentFleetNames);
         return taken;
     }

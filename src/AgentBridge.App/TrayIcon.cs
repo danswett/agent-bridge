@@ -12,7 +12,7 @@ sealed unsafe partial class TrayIcon : IDisposable
     const uint CallbackMessage = 0x8000 + 0x41;
     const uint NimAdd = 0, NimModify = 1, NimDelete = 2;
     const uint NifMessage = 1, NifIcon = 2, NifTip = 4;
-    const uint WmLButtonUp = 0x202, WmRButtonUp = 0x205, WmContextMenu = 0x7B;
+    const uint WmLButtonUp = 0x202, WmRButtonUp = 0x205, WmContextMenu = 0x7B, WmTimeChange = 0x1E;
     const uint MfString = 0, MfSeparator = 0x800;
     const uint TpmReturnCmd = 0x100, TpmRightButton = 2;
     internal const int CmdOpen = 1, CmdQuit = 2, CmdFeedback = 3;
@@ -30,6 +30,9 @@ sealed unsafe partial class TrayIcon : IDisposable
     readonly WindowsSessionEnd sessionEnd = new(Program.CompleteRun, AppLog.Write);
     string tip = MainViewModel.TrayTip(0);
     bool added;
+
+    // Windows' wall clock was set (by a person or a time sync): broadcast to top-level windows as WM_TIMECHANGE.
+    public event Action? ClockChanged;
 
     public TrayIcon(nint hwnd, string iconPath, Action open, Action feedback, Action quit,
         Func<IReadOnlyList<SessionWindowViewModel>>? sessions = null, Action<SessionWindowViewModel>? show = null)
@@ -86,6 +89,7 @@ sealed unsafe partial class TrayIcon : IDisposable
                 // Explorer restarted: the icon has to be added again.
                 self.Add();
             }
+            else if (msg == WmTimeChange) { self.ClockChanged?.Invoke(); }
             else { self.sessionEnd.Handle(msg, wParam); }
         }
         return DefSubclassProc(hwnd, msg, wParam, lParam);

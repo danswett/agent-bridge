@@ -93,13 +93,28 @@ public sealed class LaunchScanTests : LaunchFlowFixture
 
         var options = await service.OptionsAsync();
         var listed = Assert.Single(options.Resumable);
+        var handed = await service.TransferableAsync(First);
         var result = await service.LaunchAsync(Resume(First), "phone").WaitAsync(Patience);
 
         Assert.Equal((First, "agency"), (listed.Id, listed.Launcher));
         Assert.Null(options.ResumablePending);
+        Assert.Equal(First, handed.Entry?.Id);
         Assert.Equal((LaunchOutcome.Started, First), (result.Outcome, result.Session));
         Assert.Equal(AgencyExe, Assert.Single(starter.Specs).Executable);
         Assert.Equal(0, agency.Count);
+    }
+
+    // #6719: the session scan is gone, not just unused, so no launch path can start asking Agency for its list again. The launch
+    // tests above prove through the Scans spy that no ask is made; this pins that the removed list API (#7526) stays removed.
+    [Fact]
+    public void Agency_holds_no_session_list_api()
+    {
+        const System.Reflection.BindingFlags Any = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
+            | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly;
+        var methods = typeof(AgencyCatalog).GetMethods(Any);
+        Assert.DoesNotContain(methods, m => m.Name is "SessionsAsync" or "CachedSessions" or "Refresh" or "ScanAsync" or "ParseSessions");
+        // Internal and private helpers count too, so a list cannot come back behind another name.
+        Assert.DoesNotContain(methods, m => m.ReturnType.ToString().Contains(nameof(ResumeEntry), StringComparison.Ordinal));
     }
 
     // Agency lists no session with no conversation, so none is offered under it; Copilot alone keeps offering them.

@@ -162,6 +162,15 @@ test.describe('Fleet running sessions', () => {
     expect(await page.evaluate((id) => window.agentBridgeDemo.hosts.link(id), LAPTOP)).toBeNull();
   });
 
+  // An unsigned roster record is labelled unverified on the card (#9465, fleet-session-registry.md).
+  test('a Fleet card drawn from an unsigned roster record says Unverified', async ({ page }) => {
+    await openDemo(page);
+    await go(page, 'machines');
+    const laptop = page.locator(`#machine-list [data-device-id="${LAPTOP}"]`);
+    await expect(laptop.locator('.tile-running-toggle')).toBeVisible();
+    await expect(laptop.locator('.tile-unverified')).toHaveText('Unverified');
+  });
+
   // Health is the roster's band and its age, never a figure; an age-only redraw keeps the card.
   test('a Fleet card reads its roster health band and moves its age on in place', async ({ page }) => {
     await openDemo(page);
@@ -519,6 +528,26 @@ test.describe('roster health band', () => {
     await expect(region).toHaveText(/^.+: Health Full$/);
     await region.evaluate((el) => { el.textContent = ''; });
     await band('full');
+    await expect(region).toHaveText('');
+  });
+
+  test('a sign-out clears the Health said and remembered for the account (#9823)', async ({ page }) => {
+    await openDemo(page);
+    await go(page, 'machines');
+    const band = (value) => page.evaluate(({ value, id }) => {
+      const { connection, page: p } = window.agentBridgeDemo;
+      const at = new Date().toISOString();
+      connection.registry = { snapshot: () => [{ id, live: true, record: { machine: id, health: { load: { value, state: 'fresh', measuredAt: at } } } }], nextExpiry: () => Infinity };
+      p.drawMachines();
+    }, { value, id: LAPTOP });
+    const region = page.locator('#machine-list ~ .machine-health-announce');
+    await band('healthy');
+    await band('full');
+    await expect(region).toHaveText(/: Health Full$/);
+    await page.evaluate(() => window.agentBridgeDemo.page.clear());
+    await expect(region).toHaveText('');
+    // The next account's first draw is a first draw: nothing is said against the last account's words.
+    await band('tight');
     await expect(region).toHaveText('');
   });
 });
