@@ -86,6 +86,53 @@ public sealed class TokenRenewalTests
         Assert.Null(await Connect(renewed.Value.Token));
     }
 
+    // #7627 review: a fresh relay (restarted, or the account evicted) has not read the account's stored roster when the host's first
+    // reconnect is admitted; a host that roster knows is still renewed then.
+    [Fact]
+    public async Task A_host_its_stored_roster_knows_is_renewed_on_its_first_reconnect_to_a_fresh_relay()
+    {
+        var store = new MemoryRosterStore();
+        var tokenKey = Convert.ToBase64String(new byte[32]);
+        void Configure(RelayOptions o) { o.TokenKey = tokenKey; o.TokenLifetime = TimeSpan.FromDays(5); o.Roster.Store = store; }
+        using var key = P256KeyPair.Generate();
+        string token;
+        await using (var relay = await TestRelay.StartAsync(Configure))
+        {
+            token = (await relay.SignInAsync(new GitHubUser(77, "dana"))).Token;
+            await using (var first = await RelayClient.ConnectAsync(relay.Url, token, key, "vm", "host", CancellationToken.None)) { Assert.Null(first.Renewal); }
+            await relay.App.StopAsync();
+        }
+        await using var again = await TestRelay.StartAsync(Configure);
+        await using var c = await RelayClient.ConnectAsync(again.Url, token, key, "vm", "host", CancellationToken.None);
+        Assert.NotNull(c.Renewal);
+    }
+
+    // #7627 review: a sign-in by another process (the CLI's) that lands after the renewal compared the file waits for the renewal's
+    // write, then replaces it: the newer sign-in is never overwritten by the renewed token of the one before.
+    [Fact]
+    public async Task A_sign_in_during_a_renewal_is_written_after_it_and_kept()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "ab-renew-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var identity = Identity.Load("p", KeyStorage.File, root);
+            identity.Save(new SignInResult("old.token", "4242", "dana"));
+            var other = Identity.Load("p", KeyStorage.File, root);
+            Task? signIn = null;
+            var signedInMeanwhile = true;
+            identity.AfterRenewalCheck = () =>
+            {
+                signIn = Task.Run(() => other.Save(new SignInResult("cli.token", "4242", "dana")));
+                signedInMeanwhile = signIn.Wait(TimeSpan.FromMilliseconds(500));
+            };
+            Assert.True(identity.SaveRenewal("old.token", "new.token"));
+            await signIn!;
+            Assert.False(signedInMeanwhile);
+            Assert.Equal("cli.token", Identity.Load("p", KeyStorage.File, root).Account!.Token);
+        }
+        finally { try { Directory.Delete(root, true); } catch (IOException) { } }
+    }
+
     [Fact]
     public void A_renewal_is_saved_whole_or_not_at_all()
     {

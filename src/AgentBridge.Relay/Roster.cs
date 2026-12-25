@@ -287,11 +287,18 @@ public sealed class MachineRoster
 
     // An admitted device; a host is recorded as itself. Waits (briefly) for the stored roster,
     // so the first presence an account's device sees already lists its offline machines.
-    public async Task ConnectedAsync(string accountId, string device, string name, string kind, string? start = null)
+    // True when the account knew the device before this connection (TokenRenewal). The stored roster is read before the device is
+    // recorded, so a fresh relay (restarted, or the account evicted) answers as one that had it all along (#7627 review); false when
+    // it could not be read.
+    public async Task<bool> ConnectedAsync(string accountId, string device, string name, string kind, string? start = null)
     {
-        if (!Enabled) { return; }
+        if (!Enabled) { return false; }
+        var before = accounts.GetOrAdd(accountId, id => new AccountRoster(NameOf(id)) { RefreshedAt = Now });
+        if (!before.Loaded) { await LoadOnceAsync(before); }
+        var known = false;
         var a = Hold(accountId, r =>
         {
+            known = r.Loaded && r.Machines.ContainsKey(device);
             r.Connections++;
             if (kind != "host") { return; }
             r.Online[device] = r.Online.GetValueOrDefault(device) + 1;
@@ -301,7 +308,12 @@ public sealed class MachineRoster
             r.Dirty = true;
             Cap(r);
         });
-        if (a.Loaded) { return; }
+        if (!a.Loaded) { await LoadOnceAsync(a); }
+        return known;
+    }
+
+    async Task LoadOnceAsync(AccountRoster a)
+    {
         using var cts = new CancellationTokenSource(o.StoreTimeout);
         try
         {

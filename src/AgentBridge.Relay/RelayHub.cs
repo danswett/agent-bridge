@@ -287,10 +287,9 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             return;
         }
         if (replaced != null) { await replaced.CloseAsync(CloseCodes.Replaced, "replaced"); }
-        // Whether the account knew this device before this connection (TokenRenewal).
-        var knownBefore = roster.Known(conn.Account.Id, _ => false)?.Any(m => m.Id == conn.DeviceId) == true;
-        // A host is recorded as itself: the id it proved and the name it gave, nothing a message says.
-        await roster.ConnectedAsync(conn.Account.Id, conn.DeviceId, conn.Name, conn.Kind, conn.Start);
+        // A host is recorded as itself: the id it proved and the name it gave, nothing a message says. And whether the account knew
+        // this device before this connection (TokenRenewal).
+        var knownBefore = await roster.ConnectedAsync(conn.Account.Id, conn.DeviceId, conn.Name, conn.Kind, conn.Start);
 
         metrics.Connected(conn.Kind, conn.Site);
         socketLog.Information("connect {Conn} {Kind}; {Count} online in account", conn.Tag, conn.Kind, devices.Count);
