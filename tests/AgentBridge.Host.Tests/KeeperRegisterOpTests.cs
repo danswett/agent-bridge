@@ -174,6 +174,8 @@ public sealed class KeeperRegisterOpTests : IDisposable
         // #8493: a turn with no runtime activity (TurnSettle), report-only.
         Assert.Equal("recorded", Of(op.Handle(chan, Raised(request, "acp-turn-silent")), "result"));
         Assert.Equal(("keeper:acp-turn-silent", "This session's turn has shown no activity for a while."), (attentions.Get(Session)!.Code, attentions.Get(Session)!.Message));
+        Assert.Equal("recorded", Of(op.Handle(chan, Raised(request, "claude-request-unshown")), "result"));
+        Assert.Equal(("keeper:claude-request-unshown", "This session is waiting on a request that can't be shown here; answer it at the machine or cancel the turn."), (attentions.Get(Session)!.Code, attentions.Get(Session)!.Message));
         Assert.Equal("recorded", Of(op.Handle(chan, Raised(request, null)), "result"));
         Assert.Null(attentions.Get(Session));
         Assert.Equal([Session, Session, Session, Session], changed);
