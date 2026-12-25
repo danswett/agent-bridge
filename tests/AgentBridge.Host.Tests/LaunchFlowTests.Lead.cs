@@ -84,7 +84,7 @@ public sealed partial class LaunchFlowTests
     {
         var program = RepositoryText("src", "AgentBridge.Host", "Program.cs");
         Assert.Contains("LauncherSeat = launcherSeat,", program);
-        Assert.Contains("inputOwnership, headless, roleSeats.HeldBy);", program);
+        Assert.Contains("ownerRecords.Record(session, principal, launchedAt), roleSeats.HeldBy);", program);
         Assert.Contains("reaper.RouteLead = (session, ct) => AgentBridge.Host.Supervision.LeadNoticeRouter.RouteAsync(launcher.LeadOf(session), roleSeats.ReadIdAsync,", program);
     }
 }

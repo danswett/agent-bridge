@@ -734,6 +734,50 @@ public class LiteReceiverTests
         Assert.Equal(1, r.Deliver.Calls);
     }
 
+    // #9133 same-answer rule across hosts: a probe signed by another session for a request this receiver delivered answers exactly as a
+    // probe for a request it never saw, so a cross-host lookup cannot learn whether someone else's request id exists.
+    [Fact]
+    public async Task A_probe_for_another_sessions_request_answers_exactly_as_one_never_sent()
+    {
+        using var sent = new Rig();
+        Assert.Equal("delivered", (await sent.Send(sent.Request())).Status);
+        var notYours = await sent.Send(sent.Probe(session: "agent-a9"));
+        using var never = new Rig();
+        var unknown = await never.Send(never.Probe(session: "agent-a9"));
+
+        Assert.Equal("unknown", unknown.Status);
+        Assert.Equal(unknown, notYours);
+    }
+
+    // The receiver's durable record says the request was delivered; what it attempted here first is given by `first`.
+    sealed class DurablyDelivered(LiteDelivery first) : ILiteDeliver, ILiteReceiptRecord
+    {
+        public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => Task.FromResult(first);
+        public LiteDelivery? Recorded(VerifiedEnvelope envelope) => new(true, null) { Outcome = LiteKind.Delivered };
+    }
+
+    // P1 (#7458): the durable record binds its body only by HMAC, so its answer carries a digest only from an attempt whose body the lane took.
+    // An inbox pending (no lane check), edited text under a reused id that was refused, or a restarted receiver lends none: no proof.
+    [Theory]
+    [InlineData("lane", true)]
+    [InlineData("inbox", false)]
+    [InlineData("refused", false)]
+    [InlineData("restarted", false)]
+    public async Task A_durable_receipt_carries_a_digest_only_from_an_attempt_whose_body_the_lane_took(string first, bool digest)
+    {
+        var attempt = first switch
+        {
+            "lane" => new LiteDelivery(false, null) { Outcome = LiteKind.Pending, LaneBody = true },
+            "inbox" => new LiteDelivery(false, null) { Outcome = LiteKind.Pending },
+            _ => new LiteDelivery(false, "requestReused"),
+        };
+        using var r = new Rig(custom: new DurablyDelivered(attempt));
+        if (first != "restarted") { await r.Send(r.Request(text: "edited")); }
+        var ack = await r.Send(r.Probe());
+        Receipt(ack, "delivered", Id("1"));
+        Assert.Equal(digest ? EnvelopeBody.HashOf("edited"u8) : null, ack.DataSha256);
+    }
+
     // A restart forgets receiver history; a refusal before reading lane history refunds rate, but cannot certify the first attempt.
     [Theory, InlineData("laneStopped"), InlineData("busy")]
     public async Task A_restart_reoffer_refused_before_lane_history_was_read_leaves_the_receipt_unconfirmed(string code)

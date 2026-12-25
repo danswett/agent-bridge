@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Inbox.Keeper;
 using Xunit;
 
 // L3c: the keeper verb reads only a well-formed registration ack, and refuses a bad command line before touching the pipe.
@@ -18,8 +19,19 @@ public sealed class KeeperCommandTests
         Assert.Equal((null, "version"), KeeperCommand.ReadAck(Json(new { result = "refused", reason = "version", message = "x" })));
     }
 
+    // L1 (Eng R5, Dec 18): forms is additive on the ack, with no version bump; an ack from a host before it means forms on.
+    [Fact]
+    public void An_ack_without_forms_means_forms_on_and_a_stated_false_turns_them_off()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Assert.True(KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe" })).Host!.Forms);
+        Assert.True(KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", forms = true })).Host!.Forms);
+        Assert.False(KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", forms = false })).Host!.Forms);
+    }
+
     public static TheoryData<object> BadAcks => new()
     {
+        new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", forms = "false" },
         new { result = "registered" },
         new { result = "registered", account = "acct", store = "relative", copilot = @"C:\tools\copilot.exe" },
         new { result = "registered", account = "", store = @"C:\store", copilot = @"C:\tools\copilot.exe" },
@@ -61,5 +73,28 @@ public sealed class KeeperCommandTests
         var error = new StringWriter();
         Assert.Equal(2, await KeeperCommand.RunAsync(["keeper", .. rest], Path.GetTempPath(), error));
         Assert.StartsWith("keeper:", error.ToString());
+    }
+
+    // #8600: both reports (the watch's line and the host's turn report) count the session's whole backlog, urgent mail with it, only while the
+    // runtime holds a prompt; a drain that is gone or fails leaves the runtime's own counts.
+    [Fact]
+    public void A_turn_holding_mail_reports_the_larger_backlog_with_its_urgent_count_and_an_idle_or_failed_read_keeps_the_runtimes()
+    {
+        var since = DateTimeOffset.UnixEpoch;
+        var reads = 0;
+        (int, int, Guid?, DateTimeOffset?)? Five() { reads++; return (5, 2, Guid.NewGuid(), since); }
+        Assert.Equal((5, 2), KeeperCommand.Behind(new KeeperTurn("t", since, 1, 0), Five) is { } t ? (t.Held, t.Urgent) : default);
+        Assert.Equal(5, KeeperCommand.Behind(("t", since, 1), Five)?.Held);
+        Assert.Equal((7, 3), KeeperCommand.Behind(new KeeperTurn("t", since, 7, 3), Five) is { } k ? (k.Held, k.Urgent) : default);
+        Assert.Equal(3, reads);
+
+        Assert.Null(KeeperCommand.Behind((KeeperTurn?)null, Five));
+        Assert.Equal(0, KeeperCommand.Behind(new KeeperTurn("t", since, 0, 0), Five)?.Held);
+        Assert.Equal(0, KeeperCommand.Behind(("t", since, 0), Five)?.Held);
+        Assert.Equal(3, reads); // idle: the store is not read
+
+        Assert.Null(KeeperCommand.Read(() => null));
+        Assert.Null(KeeperCommand.Read(() => throw new ObjectDisposedException("drain")));
+        Assert.Equal(1, KeeperCommand.Behind(new KeeperTurn("t", since, 1, 1), () => KeeperCommand.Read(() => throw new IOException("locked")))?.Held);
     }
 }

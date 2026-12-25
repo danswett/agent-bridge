@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AnswerService } from '../../js/answer-service.js';
+import { keepAnswers } from '../../js/answer-state.js';
+import { accountStore } from '../../js/signin.js';
 import { HostClient, HostError } from '../../js/host-client.js';
 import { finished, recentTimings, tapped } from '../../js/timing.js';
 import { readAnswerResult } from '../../js/protocol.js';
@@ -472,4 +474,141 @@ test('an answer is on its way while it is sent and while a resend waits, and not
   service.submit({ hostId: 'h1', sessionId: 's1', questionId: 'q2', answer: ANSWER });
   assert.equal(service.get('h1', 's1', 'q2').state, 'waiting');
   assert.equal(service.busy, false);
+});
+// #8467: a headless session's inbox queues an answer, and its host sends no word when the session takes it. Each move of the
+// session (its status, or its question) asks again with the same request, which the host answers from the outcome it kept and
+// never types twice, until it is delivered; for an hour from the first send, as a queued reply is (#8066).
+test('an answer an inbox queued is asked after when its session moves, until it is delivered, and only within the hour', async () => {
+  let now = 1_000_000;
+  const { conn, service, submit } = setup({ now: () => now });
+  submit();
+  conn.client.last().resolve({ outcome: 'queued', reason: 'inbox:queued' });
+  await flush();
+  const seen = (status, question = 'q1') => service.sessionSeen('h1', { id: 's1', status, question: question && { id: question } });
+  seen('waiting');
+  assert.equal(conn.client.calls.length, 2, 'its first update since asks');
+  assert.equal(conn.client.last().data.request, 'r1', 'with the same request');
+  conn.client.last().resolve({ outcome: 'queued', reason: 'inbox:queued' });
+  await flush();
+  seen('waiting');
+  assert.equal(conn.client.calls.length, 2, 'an update that moved nothing asks nothing');
+  seen('working', null);
+  assert.equal(conn.client.calls.length, 3);
+  conn.client.last().resolve({ outcome: 'delivered', reason: null });
+  await flush();
+  assert.equal(service.get('h1', 's1', 'q1').outcome, 'delivered');
+  seen('idle', null);
+  assert.equal(conn.client.calls.length, 3, 'once delivered nothing more is asked');
+
+  const late = setup({ now: () => now });
+  late.submit();
+  late.conn.client.last().resolve({ outcome: 'queued', reason: 'inbox:provider-admitted' });
+  await flush();
+  now += 60 * 60 * 1000 + 1;
+  late.service.sessionSeen('h1', { id: 's1', status: 'working' });
+  assert.equal(late.conn.client.calls.length, 1, 'after the hour it is not asked after');
+});
+
+// #8489: a move while an ask is still out is not lost: once that ask settles still queued, the latest move asks once more.
+test('a session move while a queued answer is being asked after asks again once that ask settles', async () => {
+  const { conn, service, submit } = setup();
+  submit();
+  conn.client.last().resolve({ outcome: 'queued', reason: 'inbox:queued' });
+  await flush();
+  const seen = (status) => service.sessionSeen('h1', { id: 's1', status, question: { id: 'q1' } });
+  seen('waiting');
+  assert.equal(conn.client.calls.length, 2);
+  seen('working');
+  seen('idle');
+  assert.equal(conn.client.calls.length, 2, 'one ask at a time');
+  conn.client.last().resolve({ outcome: 'queued', reason: 'inbox:queued' });
+  await flush();
+  assert.equal(conn.client.calls.length, 3, 'the moves meanwhile ask once more');
+  conn.client.last().resolve({ outcome: 'delivered', reason: null });
+  await flush();
+  assert.equal(service.get('h1', 's1', 'q1').outcome, 'delivered');
+  assert.equal(conn.client.calls.length, 3);
+});
+
+// ---- An answer on its way across a reload (#7843 G20) ----
+
+function kept() {
+  const values = new Map();
+  const storage = {
+    get length() { return values.size; },
+    key: (i) => [...values.keys()][i],
+    getItem: (k) => values.get(k) ?? null,
+    setItem: (k, v) => values.set(k, v),
+    removeItem: (k) => values.delete(k),
+  };
+  let n = 0, time = 1000;
+  const conn = { client: Object.assign(fakeClient(), { instance: 'run-1' }), hostId: 'h1' };
+  const make = () => keepAnswers(new AnswerService({ current: () => conn.client && { client: conn.client, hostId: conn.hostId }, uuid: () => `r${++n}`,
+    retryMs: 5, now: () => time }), { storage, account: 'a' });
+  const submit = (service) => service.submit({ hostId: 'h1', sessionId: 's1', questionId: 'q1', answer: ANSWER });
+  return { conn, make, submit, storage, values, elapse: (ms) => { time += ms; } };
+}
+
+test('an answer on its way when the page closed is asked again with the same request of the same run of the host, and then forgotten', async () => {
+  const k = kept();
+  k.submit(k.make());
+  assert.equal(k.values.size, 1);
+  const reloaded = k.make();
+  assert.equal(reloaded.get('h1', 's1', 'q1').state, 'waiting');
+  k.conn.client = Object.assign(fakeClient(), { instance: 'run-1' });
+  reloaded.ready('h1');
+  assert.deepEqual(k.conn.client.calls.map((c) => c.data), [{ id: 's1', question: 'q1', request: 'r1', fields: { answer: 'a' } }]);
+  k.conn.client.last().resolve({ outcome: 'delivered', reason: null });
+  await flush();
+  assert.equal(reloaded.get('h1', 's1', 'q1').outcome, 'delivered');
+  assert.equal(k.values.size, 0);
+});
+
+test('a kept answer is never sent to another run of the host, or to one that does not say which it is: it reads unconfirmed', async () => {
+  for (const instance of ['run-2', null]) {
+    const k = kept();
+    k.submit(k.make());
+    const reloaded = k.make();
+    k.conn.client = Object.assign(fakeClient(), { instance });
+    reloaded.ready('h1');
+    await flush();
+    assert.equal(k.conn.client.calls.length, 0);
+    assert.equal(reloaded.get('h1', 's1', 'q1').outcome, 'unconfirmed');
+    assert.match(reloaded.get('h1', 's1', 'q1').reason, /restarted before its outcome came back/);
+    assert.equal(k.values.size, 0);
+  }
+});
+
+test('a kept answer past its resend time reads unconfirmed at once and sends nothing', () => {
+  const k = kept();
+  k.submit(k.make());
+  k.elapse(9 * 60000 + 1);
+  const reloaded = k.make();
+  assert.equal(reloaded.get('h1', 's1', 'q1').outcome, 'unconfirmed');
+  assert.match(reloaded.get('h1', 's1', 'q1').reason, /page closed/);
+  assert.equal(k.values.size, 0);
+});
+
+test('a queued answer asked about again is not kept a second time', async () => {
+  const k = kept(), service = k.make();
+  k.submit(service);
+  k.conn.client.last().resolve({ outcome: 'queued', reason: null });
+  await flush();
+  assert.equal(k.values.size, 0);
+  service.ready('h1');
+  assert.equal(k.conn.client.calls.length, 2);
+  assert.equal(k.values.size, 0);
+});
+
+test('a kept answer that cannot be read is dropped, and a change of sign-in clears the account\'s answers', async () => {
+  for (const exit of ['sign-out', 'account switch']) {
+    const k = kept(), answers = () => [...k.values.keys()].filter((key) => key.startsWith('agent-bridge.app.answers:'));
+    await accountStore.save({ accountId: 'a', token: 'fixture-only' }, k.storage);
+    k.submit(k.make());
+    k.storage.setItem('agent-bridge.app.answers:"a":["h1","s2","q2"]', '{bad');
+    k.make();
+    assert.equal(answers().length, 1);
+    await (exit === 'sign-out' ? accountStore.clear(k.storage) : accountStore.save({ accountId: 'b', token: 'fixture-only' }, k.storage));
+    assert.deepEqual(answers(), []);
+  }
 });
