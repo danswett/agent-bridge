@@ -710,4 +710,24 @@ test.describe('normal or urgent', () => {
       await expect(note(page)).toHaveText('Queued for after the current turn');
     });
   }
+
+  // The live row of the sent message carries its mode, not only the note under the box.
+  const mark = (page) => card(page, IDLE).locator('.user-message .user-mode');
+  test('the sent message row is marked urgent or normal', async ({ page }) => {
+    await openDemo(page);
+    await queues(page);
+    await urgent(page).check();
+    await send(page, 'urgent');
+    await expect(card(page, IDLE).locator('.user-message')).toContainText('urgent');
+    await expect(mark(page)).toHaveText('Urgent');
+    await send(page, 'normal');
+    await expect(card(page, IDLE).locator('.user-message')).toContainText('normal');
+    await expect(mark(page)).toHaveText('Normal');
+  });
+
+  test('a machine that cannot queue marks the sent row urgent', async ({ page }) => {
+    await openDemo(page);
+    await send(page, 'normal');
+    await expect(mark(page)).toHaveText('Urgent');
+  });
 });

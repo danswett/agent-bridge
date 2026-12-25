@@ -17,7 +17,7 @@
 import { h, icon } from './dom.js';
 import { designIcon } from './glyph.js';
 import { utf8Bytes } from '../answers.js';
-import { LongReply, ReplyLimits, checkReply, longReply, replyRequest, urgentNote } from '../replies.js';
+import { LongReply, ReplyLimits, checkReply, longReply, replyRequest, sentMark, typedForm, urgentNote } from '../replies.js';
 import { AttachmentLimits, describeSize, prepareAttachment } from '../attachments.js';
 import { CANCELLED } from '../reply-service.js';
 import { replyReturnSends, replyReturnHint } from './reply-return.js';
@@ -158,6 +158,7 @@ export class ReplyBox {
   // Told whenever the box's words or state are drawn again (a phone's compact copy of them).
   #onChange = null;
   #onSend = null;
+  #onMode = null;
   #onReturn = () => {
     this.els.send.title = replyReturnHint();
     this.els.send.setAttribute('aria-description', replyReturnHint());
@@ -166,8 +167,10 @@ export class ReplyBox {
   // replying: { service, hostId, sessionId }. attach: whether the machine takes files.
   // largeMax: the largest it takes through the blob store, 0 for none. onGoToQuestion: the
   // phone notice's link, to the question the reply waits on. onChange: told when the words change.
-  constructor({ machineName, replying, attach = false, largeMax = 0, onGoToQuestion = null, onChange = null, onSend = null, uuid = () => globalThis.crypto.randomUUID() }) {
+  // onMode: told { text, mark } when the host accepts a reply, for the sent row's mark (#6850).
+  constructor({ machineName, replying, attach = false, largeMax = 0, onGoToQuestion = null, onChange = null, onSend = null, onMode = null, uuid = () => globalThis.crypto.randomUUID() }) {
     this.machineName = machineName;
+    this.#onMode = onMode;
     this.#onGoToQuestion = onGoToQuestion;
     this.#onChange = onChange;
     this.#onSend = onSend;
@@ -640,6 +643,7 @@ export class ReplyBox {
       if (accepted) {
         e.urgentNote.textContent = urgentNote(entry.detail, this.#sent.urgent);
         e.urgentNote.hidden = !e.urgentNote.textContent;
+        this.#onMode?.({ text: typedForm(entry.answer.text), mark: sentMark(entry.detail) });
         // Accepted: what went comes out of the box, and only that. Anything typed while it was
         // on its way stays; a box no longer beginning with it has been rewritten, and is kept.
         const value = e.input.value;

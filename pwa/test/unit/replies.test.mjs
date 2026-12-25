@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LongReply, ReplyLimits, checkReply, longReply, longReplyNote, replyRequest, typedForm, urgentNote } from '../../js/replies.js';
+import { LongReply, ReplyLimits, checkReply, longReply, longReplyNote, replyRequest, sentMark, typedForm, urgentNote } from '../../js/replies.js';
 import { ReplyService } from '../../js/reply-service.js';
 import { HostClient, HostError } from '../../js/host-client.js';
 import { readReplyResult } from '../../js/protocol.js';
@@ -300,4 +300,12 @@ test('a reply left in the inbox gets no urgent note: the status already says whe
   assert.equal(urgentNote({ outcome: 'queued' }, true), '');
   assert.equal(urgentNote({ outcome: 'queued' }, false), '');
   assert.equal(urgentNote({ outcome: 'queued', stage: 'queued' }, false), '');
+});
+
+test('the sent row is marked with how the reply went: steer is urgent, anything waiting is normal', () => {
+  assert.equal(sentMark({ outcome: 'delivered', mode: 'steer', stage: 'queued' }), 'Urgent');
+  assert.equal(sentMark({ outcome: 'delivered', mode: 'steer' }), 'Urgent');
+  assert.equal(sentMark({ outcome: 'delivered' }), 'Urgent');
+  assert.equal(sentMark({ outcome: 'delivered', mode: 'queue' }), 'Normal');
+  assert.equal(sentMark({ outcome: 'delivered', stage: 'queued' }), 'Normal');
 });

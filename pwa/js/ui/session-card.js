@@ -669,7 +669,9 @@ export class SessionCard {
     e.userBubble = sentMessage('', 'bubble');
     e.userText = e.userBubble.querySelector('.plain');
     e.userTime = timeRow(null, 'msg-time-owner');
-    e.user = h('div', { class: 'user-message', hidden: true }, h('span', { class: 'sr-only' }, 'Your last message: '), e.userBubble, e.userTime);
+    // How the host took it, Normal or Urgent (#6850): only beside a reply sent from this box.
+    e.userMode = h('span', { class: 'user-mode', hidden: true });
+    e.user = h('div', { class: 'user-message', hidden: true }, h('span', { class: 'sr-only' }, 'Your last message: '), e.userBubble, e.userMode, e.userTime);
     // A prompt the person didn't type (#489, §6.4): never a bubble. At the column's start, a label
     // line in agent colour (a clock for a schedule, the driven diamond for an agent), read before
     // the prompt; then two lines of it, and Show prompt for the rest, inside an agent rule.
@@ -1041,6 +1043,7 @@ export class SessionCard {
     const echoed = this.#changed('userMessage', displayed.activity.userMessage ?? '');
     e.user.hidden = !displayed.activity.userMessage;
     setSentMessage(e.userBubble, displayed.activity.userMessage ?? '');
+    this.#renderMode(displayed);
     this.#renderPrompt(displayed);
     this.#syncStoredLatest();
     this.#renderMessageTimes();
@@ -1880,6 +1883,15 @@ export class SessionCard {
     this.#keepRevealed();
   });
 
+  // The sent row's mark (#6850): shown while the row is the reply this box last sent.
+  #sentMode = null;
+  #renderMode(s) {
+    const m = this.#sentMode;
+    const shown = !!m && s?.activity?.userMessage === m.text;
+    this.els.userMode.hidden = !shown;
+    this.els.userMode.textContent = shown ? m.mark : '';
+  }
+
   // A stored latest turn with questions supplies their order, including after reload. Only words
   // not in that record still need the live exchange below it.
   #syncStoredLatest() {
@@ -1962,7 +1974,7 @@ export class SessionCard {
         this.#reply = null;
       }
       if (hostId) {
-        this.#reply = new ReplyBox({ machineName: this.machineName, replying: { service: ctx.replies, hostId, sessionId: s.id }, attach: ctx.capabilities.includes('sessions.attach'), largeMax: ctx.largeAttachments?.() ?? 0, onGoToQuestion: () => this.#goToQuestion(), onChange: () => this.foot?.changed(), onSend: () => this.#jump('auto') });
+        this.#reply = new ReplyBox({ machineName: this.machineName, replying: { service: ctx.replies, hostId, sessionId: s.id }, attach: ctx.capabilities.includes('sessions.attach'), largeMax: ctx.largeAttachments?.() ?? 0, onGoToQuestion: () => this.#goToQuestion(), onChange: () => this.foot?.changed(), onSend: () => this.#jump('auto'), onMode: (m) => { this.#sentMode = m; this.#renderMode(this.#follow.shown ?? this.#s); } });
         if (this.#replyDraft.hostId === hostId) { this.#reply.els.input.value = this.#replyDraft.text; }
       }
       this.#replyHost = hostId;
