@@ -24,8 +24,8 @@ public sealed class HeadlessLauncherTests : IDisposable
     InboxStore? Store() => account is null ? null : store ??= InboxStore.Open(root, account, () => storeNow ?? DateTimeOffset.UtcNow);
 
     HeadlessLauncher Open(TimeSpan? wait = null, Func<KeeperProcess, bool>? alive = null, Func<int, AgentBridge.Local.ProcessAncestry>? ancestry = null,
-        Func<KeeperProcess>? starts = null, bool composed = true, Func<DateTimeOffset>? clock = null, DeliveryGate? gate = null) => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, clock: clock, alive: alive, ancestry: ancestry, log: logged.Enqueue)
+        Func<KeeperProcess>? starts = null, bool composed = true, Func<DateTimeOffset>? clock = null, DeliveryGate? gate = null, Func<KeeperProcess, bool>? gone = null) => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, clock: clock, alive: alive, ancestry: ancestry, log: logged.Enqueue, gone: gone)
     { CommitWait = wait ?? TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10), Gate = gate }, composed);
 
     readonly System.Collections.Concurrent.ConcurrentQueue<string> logged = new();
@@ -492,6 +492,23 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Null(Store()!.Register(key, n, Keeper.Identity));
 
         await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
+        Assert.True(Store()!.Launch(key)!.Loading);
+    }
+
+    // #9855 review: a keeper this host cannot read (not alive to Open, not proven gone) still holds an update.
+    [Fact]
+    public async Task An_update_waits_for_a_loading_keeper_it_cannot_read()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var readable = true;
+        var headless = Open(alive: _ => readable, gone: _ => false);
+        var (key, _) = await Suspended(headless);
+        var n = Guid.NewGuid();
+        Assert.True(Store()!.Resume(key, n));
+        Assert.Null(Store()!.Register(key, n, Keeper.Identity));
+        readable = false;
+
         await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
         Assert.True(Store()!.Launch(key)!.Loading);
     }

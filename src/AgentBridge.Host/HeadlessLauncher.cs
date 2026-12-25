@@ -29,6 +29,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     readonly Func<string?> copilot;
     readonly Func<HeadlessStart, IReadOnlyList<string>, KeeperProcess> startKeeper;
     readonly Func<KeeperProcess, bool>? alive;
+    // #9855 review: whether a keeper is proven exited; one that cannot be read is not. Null: from alive (a test's exact fake).
+    readonly Func<KeeperProcess, bool>? gone;
     // Ends a keeper given up unnamed (F25 #7807); true when it was ended. Null: a keeper is only ever watched, never ended.
     readonly Func<KeeperProcess, bool>? terminate;
     readonly Func<int, ProcessAncestry> ancestry;
@@ -99,7 +101,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // keeper still runs (null: not known, so a launch that never names a session is not given up); terminate: ends that keeper.
     public HeadlessLauncher(Func<bool> enabled, Func<InboxStore?> store, Func<string?> account, string root, Func<string?> copilot,
         Func<HeadlessStart, IReadOnlyList<string>, KeeperProcess> startKeeper, Func<DateTimeOffset>? clock = null, Action<string>? log = null,
-        Func<KeeperProcess, bool>? alive = null, Func<int, ProcessAncestry>? ancestry = null, Func<KeeperProcess, bool>? terminate = null)
+        Func<KeeperProcess, bool>? alive = null, Func<int, ProcessAncestry>? ancestry = null, Func<KeeperProcess, bool>? terminate = null,
+        Func<KeeperProcess, bool>? gone = null)
     {
         this.enabled = enabled;
         this.store = store;
@@ -108,6 +111,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         this.copilot = copilot;
         this.startKeeper = startKeeper;
         this.alive = alive;
+        this.gone = gone ?? (alive is { } a ? k => !a(k) : null);
         this.terminate = terminate;
         this.ancestry = ancestry ?? ProcessChain.Read;
         this.clock = clock ?? (() => DateTimeOffset.UtcNow);
