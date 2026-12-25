@@ -434,6 +434,24 @@ public sealed class LifecycleCoordinator
         _ = SendCancellation(work.Lease, work.Message!);
     }
 
+    // #970 1a-i: a local Stop tells the relay `stop` before the socket closes. The stop already holds the
+    // delivery fence, so this takes no lease. One bounded try: unsent, refused or unacked, the host still stops.
+    public async Task<bool> AnnounceStopAsync(CancellationToken cancel = default)
+    {
+        try
+        {
+            if (!transport.Negotiated) { return false; }
+            PlannedStateMessage message;
+            var (reason, seconds) = Plan(DeparturePurpose.Stop);
+            lock (state) { message = new PlannedStateMessage(Guid.NewGuid(), ++sequence, "planned", reason, seconds); }
+            using var timeout = new CancellationTokenSource(AnnounceTimeout, time);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, cancel);
+            var token = linked.Token;
+            return await Task.Run(() => transport.SendAsync(message, token)).WaitAsync(AnnounceTimeout, time, token).ConfigureAwait(false);
+        }
+        catch (Exception) { return false; }
+    }
+
     async Task SendCancellation(QuietLease lease, PlannedStateMessage message)
     {
         var outcome = CancellationOutcome.CancelUnsent;
@@ -491,6 +509,7 @@ public sealed class LifecycleCoordinator
         DeparturePurpose.Shutdown => ("shutdown", null),
         DeparturePurpose.Reboot => ("reboot", 300),
         DeparturePurpose.SignOut => ("sign-out", null),
+        DeparturePurpose.Stop => ("stop", null),
         _ => throw new InvalidOperationException("forced recovery requires a journal"),
     };
 }

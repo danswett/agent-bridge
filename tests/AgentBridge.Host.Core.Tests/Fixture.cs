@@ -32,7 +32,7 @@ internal sealed class Fixture : IDisposable
     // dated about T0 while the clock reads an hour later, so each working session would read as
     // stalled.
     public SessionSourceOptions Options(long tailBytes = 4 * 1024 * 1024, bool watch = false, long maxSkim = 512L * 1024 * 1024, bool remoteApproval = true,
-        Action<string>? log = null, Action<string>? afterRegistrationRead = null, string? stateFile = null, IReadOnlyList<string>? codexRoots = null, TimeSpan? stalledAfter = null, IReadOnlyList<string>? probeRoots = null, IReadOnlyCollection<AgentKind>? phoneSignIn = null, Func<bool>? phoneSignInPinned = null) => new()
+        Action<string>? log = null, Action<string>? afterRegistrationRead = null, string? stateFile = null, IReadOnlyList<string>? codexRoots = null, TimeSpan? stalledAfter = null, IReadOnlyList<string>? probeRoots = null, IReadOnlyCollection<AgentKind>? phoneSignIn = null, Func<bool>? phoneSignInPinned = null, Func<string, HeldApproval?>? claudeApprovals = null) => new()
     {
         CopilotHome = CopilotHome,
         ClaudeHome = ClaudeHome,
@@ -52,11 +52,12 @@ internal sealed class Fixture : IDisposable
         UsageProbeRoots = probeRoots ?? [],
         PhoneSignIn = phoneSignIn ?? [],
         PhoneSignInPinned = phoneSignInPinned ?? (() => false),
+        ClaudeApprovals = claudeApprovals,
     };
 
     public SessionSource Source(long tailBytes = 4 * 1024 * 1024, long maxSkim = 512L * 1024 * 1024, bool remoteApproval = true,
-        Action<string>? log = null, Action<string>? afterRegistrationRead = null, SessionDrivers? drivers = null, string? stateFile = null, IReadOnlyList<string>? codexRoots = null, TimeSpan? stalledAfter = null, IReadOnlyList<string>? probeRoots = null, IReadOnlyCollection<AgentKind>? phoneSignIn = null, Func<bool>? phoneSignInPinned = null) =>
-        new(Options(tailBytes, maxSkim: maxSkim, remoteApproval: remoteApproval, log: log, afterRegistrationRead: afterRegistrationRead, stateFile: stateFile, codexRoots: codexRoots, stalledAfter: stalledAfter, probeRoots: probeRoots, phoneSignIn: phoneSignIn, phoneSignInPinned: phoneSignInPinned), Processes, Time, drivers);
+        Action<string>? log = null, Action<string>? afterRegistrationRead = null, SessionDrivers? drivers = null, string? stateFile = null, IReadOnlyList<string>? codexRoots = null, TimeSpan? stalledAfter = null, IReadOnlyList<string>? probeRoots = null, IReadOnlyCollection<AgentKind>? phoneSignIn = null, Func<bool>? phoneSignInPinned = null, Func<string, HeldApproval?>? claudeApprovals = null) =>
+        new(Options(tailBytes, maxSkim: maxSkim, remoteApproval: remoteApproval, log: log, afterRegistrationRead: afterRegistrationRead, stateFile: stateFile, codexRoots: codexRoots, stalledAfter: stalledAfter, probeRoots: probeRoots, phoneSignIn: phoneSignIn, phoneSignInPinned: phoneSignInPinned, claudeApprovals: claudeApprovals), Processes, Time, drivers);
 
     // session-state/<id>/ with workspace.yaml and, optionally, inuse.<pid>.lock. Returns
     // the events.jsonl path (not created).
@@ -291,6 +292,18 @@ internal sealed class FakeProcesses : IProcessInspector
         lock (_gate) { return _live.TryGetValue(agent, out var list) ? [.. list] : []; }
     }
 
+    // How often one process was looked up by pid rather than every one listed.
+    public int Lookups { get; private set; }
+
+    public bool IsRunning(AgentKind agent, int pid, DateTimeOffset startedAt)
+    {
+        lock (_gate)
+        {
+            Lookups++;
+            return _live.TryGetValue(agent, out var list) && list.Any(p => p.Id == pid && p.StartedAt == startedAt);
+        }
+    }
+
     // Who has each file open, by full path, and how often the OS was asked.
     public Dictionary<string, int[]> Holders { get; } = new(StringComparer.OrdinalIgnoreCase);
     public int HolderQueries { get; private set; }
@@ -306,6 +319,9 @@ internal sealed class FakeProcesses : IProcessInspector
         return Holders.TryGetValue(path, out var pids) ? pids : [];
     }
 
+    // On Windows the list stays Known with an unidentified runtime in it (its command line was not read this time).
+    public bool KnownWithUnidentified { get; set; }
+
     // An unidentified runtime makes the observation not Known, as the real one does off Windows.
     public AgentProcessObservation Observe(AgentKind agent)
     {
@@ -316,7 +332,7 @@ internal sealed class FakeProcesses : IProcessInspector
             unidentified = _unidentified.TryGetValue(agent, out var u) ? u.ToList() : [];
             launchers = [.. _launchers];
         }
-        return new(GetAgentProcesses(agent), !_unreadable.Contains(agent) && unidentified.Count == 0)
+        return new(GetAgentProcesses(agent), !_unreadable.Contains(agent) && (KnownWithUnidentified || unidentified.Count == 0))
         {
             Listed = !_unreadable.Contains(agent),
             Unidentified = unidentified,
