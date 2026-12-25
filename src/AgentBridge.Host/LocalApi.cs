@@ -294,7 +294,7 @@ public static class LocalApi
             if (op == AgentBridge.Host.Fleet.FleetList.FindOp) { return await (fleet ?? new AgentBridge.Host.Fleet.FleetList(credentials, null)).FindAsync(channel, data, auditLog: audit, person: PersonRead()); }
             if (op == AgentBridge.Host.Fleet.RoleSeatSelfClaim.Op)
             { return fleet?.SeatClaim is { } seatClaim ? await seatClaim.HandleAsync(channel, data) : throw new InvalidOperationException($"refused: {op} isn't available on this host"); }
-            if (op is InboxReadOps.Read or InboxReadOps.Commit) { return InboxReadOps.Handle(mailbox, channel, op, data, log); }
+            if (op is InboxReadOps.Read or InboxReadOps.Commit or InboxReadOps.Unread) { return InboxReadOps.Handle(mailbox, channel, op, data, log); }
             // Headless launch (L1a-2b): the keeper is identified by the pipe itself, so no credential is asked for here.
             if (op == KeeperRegisterOp.Op)
             {
@@ -320,6 +320,11 @@ public static class LocalApi
             {
                 if (keeperTurns is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: keeper.turn isn't available on this host"); }
                 return keeperTurns.Report(channel, data, DateTimeOffset.UtcNow);
+            }
+            if (op == AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Op)
+            {
+                if (keeperTurns is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: keeper.end-result isn't available on this host"); }
+                return keeperTurns.EndResult(channel, data);
             }
             // The person's app, or a live lead session's own credential; never a worker, a script or the CLI.
             if (op == TurnCancelOp.Op)
@@ -521,9 +526,11 @@ public static class LocalApi
         // A whole past conversation of every session, words the person pasted into other sessions
         // included, is more than an agent reading the latest exchange needs, until agents have a
         // principal of their own (design §5.5, #45; docs/protocol/v1-history.md).
-        if (op is HistoryProtocol.Op or ThumbnailProtocol.Op && callers.Classify(channel) is { Kind: CallerKind.Agent } reader)
+        if (op is HistoryProtocol.Op or ThumbnailProtocol.Op or QuestionProtocol.Op && callers.Classify(channel) is { Kind: CallerKind.Agent } reader)
         {
-            throw Refuse(op, reader, "reading a session's history is for the person, from the app or a phone", log);
+            throw Refuse(op, reader, op == QuestionProtocol.Op
+                ? "reading a session's whole question is for the person, from the app or a phone"
+                : "reading a session's history is for the person, from the app or a phone", log);
         }
         if (op == Ops.SessionGet && data.ValueKind == JsonValueKind.Object
             && data.TryGetProperty("include", out var include) && include.ValueKind == JsonValueKind.String && include.GetString() == "queue"

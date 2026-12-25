@@ -425,6 +425,7 @@ public sealed class TypedDeliveryContractTests
     [InlineData(AgentKind.Copilot, ComposerFault.None, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.ForeignParagraph, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.SameRowEdit, false)]
+    [InlineData(AgentKind.Copilot, ComposerFault.SpaceEdit, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.BlankRow, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.IndentedContinuation, false)]
     [InlineData(AgentKind.Copilot, ComposerFault.EnterSwallowed, false)]
