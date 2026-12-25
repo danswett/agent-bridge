@@ -87,7 +87,7 @@ private final class GroupStore: SessionOrderStorage {
     #expect(again.groupCounts() == [ids[0]: 0, ids[1]: 2, ids[2]: 0])
 }
 
-@Test func rowsMoveAndDropOnlyWithinTheirGroup() throws {
+@Test func rowsMoveWithinTheirGroupAndADropJoinsTheTargetsGroup() throws {
     let order = SessionOrder()
     let list = rows("a", "b", "c", "d", "e")
     _ = order.arrange(list)
@@ -97,9 +97,11 @@ private final class GroupStore: SessionOrderStorage {
     }
     _ = order.arrange(list)
     #expect(order.canMove(gKey("a"), by: 1) && !order.canMove(gKey("a"), by: -1))
-    #expect(!order.place(gKey("c"), near: gKey("a")))
     #expect(order.move(gKey("d"), by: 1))
     #expect(shown(order.arrange(list).sessions) == ["a", "b", "c", "e", "d"])
+    #expect(order.place(gKey("c"), near: gKey("a")))
+    #expect(order.groupOf(gKey("c")) == group)
+    #expect(shown(order.arrange(list).sessions) == ["c", "a", "b", "e", "d"])
     order.setPinned(gKey("a"), true)
     _ = order.arrange(list)
     #expect(order.place(gKey("c"), near: gKey("a")))
