@@ -41,6 +41,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // Where an idle's settle runs (a test holds it to start only after a later model turn's start).
     internal Action<Func<Task>> SettleRuns { get; set; } = run => _ = Task.Run(run);
     internal Func<Task>? Settled { get; set; } // tests: runs once an idle has settled its turn, before the next prompt is pumped
+    internal Action<string?>? Paused { get; set; } // tests: runs between a session event's first gate hold and its next
     readonly TimeProvider clock = time ?? TimeProvider.System;
     // At most one urgent steer a minute per session, as the typed path limits urgent steers: an injected message lands mid-work.
     public static readonly TimeSpan SteerEvery = TimeSpan.FromMinutes(1);
@@ -1153,6 +1154,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         var data = p.TryGetProperty("data", out var d) ? d : default;
         var sub = p.TryGetProperty("agentId", out _);
         var malformed = false;
+        Turn? started = null; // our turn, its model turn's start already applied
         lock (gate)
         {
             // #8308: held before anything reads sessionId, so an event read while configuring is replayed whole once it is set.
@@ -1167,11 +1169,20 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 case "assistant.idle" when !sub: settling = true; break;
                 case "session.idle" when !sub: settling = stirred = false; agents.Clear(); break;
                 // A turn start is a stir too: closure is refused from here, before the section below records the runtime turn.
-                case "user.message" or "assistant.turn_start" when !sub: stirred = true; break;
+                case "user.message" or "assistant.turn_start" when !sub:
+                    stirred = true;
+                    // Q25 #9644: a model turn's start supersedes our turn's idle in this first hold, so no settle can end the turn before the
+                    // hold below reads it.
+                    if (Text(p, "type") == "assistant.turn_start" && current is { } ours) { (ours.Idles, ours.Ending, started) = (ours.Idles + 1, false, ours); }
+                    // CCR #9644: with nothing of ours writing or running, the runtime's turn is reserved in this hold too, so no prompt is taken
+                    // before the hold below reads it.
+                    else if (Text(p, "type") == "assistant.turn_start" && writing is null && current is null && runtime is null) { Run(); }
+                    break;
             }
             if (Background != before) { Emit("background", null, null); }
         }
         if (malformed) { Log?.Invoke(UsageMalformed); }
+        Paused?.Invoke(Text(p, "type"));
         Asked[] orphaned;
         ScheduleNotice? notice;
         lock (gate)
@@ -1197,18 +1208,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 else if (Text(p, "type") == "assistant.idle") { keptIdle = Aborted(data); }
                 return;
             }
-            if (current is { } mine) { Heard(mine); if (!sub) { Settling(mine, Text(p, "type"), data); } return; }
+            if (current is { } mine) { Heard(mine); if (!sub && mine != started) { Settling(mine, Text(p, "type"), data); } return; }
             if (sub) { return; }
             switch (Text(p, "type"))
             {
-                case "assistant.turn_start" when runtime is null:
-                    runtime = new($"acp-run-{++runs}", Clock());
-                    var (kind, from) = RuntimeSender(pendingSource);
-                    Transcript?.Begin(kind, pendingPrompt, from);
-                    (pendingPrompt, pendingSource) = (null, null);
-                    Emit("turn-start", null, null, turnId: runtime.Id);
-                    ArmSteer();
-                    return;
+                case "assistant.turn_start" when runtime is null: Run(); return;
                 case "assistant.idle" when runtime is { } r:
                     foreach (var steered in r.Steered) { steered.Now.Settled = true; }
                     orphaned = EndUnderGate(r.Id);
@@ -1222,6 +1226,16 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         Transcript?.Flush();
         _ = Task.Run(async () => { await CloseOrphansAsync(orphaned); await PumpAsync(); });
+    }
+    // Under gate: the runtime's turn begins, with the prompt its user.message carried.
+    void Run()
+    {
+        runtime = new($"acp-run-{++runs}", Clock());
+        var (kind, from) = RuntimeSender(pendingSource);
+        Transcript?.Begin(kind, pendingPrompt, from);
+        (pendingPrompt, pendingSource) = (null, null);
+        Emit("turn-start", null, null, turnId: runtime.Id);
+        ArmSteer();
     }
     // Under gate, while our own prompt runs (#8353 keeper-turn-never-ends). CLI 1.0.128+ answers session/prompt only at session.idle, which
     // waits for the background work the turn left running (an async shell, a background agent) and has been seen never to come (the CLI's own
