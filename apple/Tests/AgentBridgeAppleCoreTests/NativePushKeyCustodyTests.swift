@@ -8,6 +8,7 @@ private final class FaultyStore: PushKeyStore, @unchecked Sendable {
     var failSave: String?
     var failRemove: String?
     var failLoadOnce: String?
+    var beforeKeySave: (() -> Void)?
 
     func load(_ name: String) throws -> Data? {
         if let failLoadOnce, name.hasPrefix(failLoadOnce) {
@@ -19,6 +20,10 @@ private final class FaultyStore: PushKeyStore, @unchecked Sendable {
 
     func save(_ data: Data, name: String) throws {
         if let failSave, name.hasPrefix(failSave) { throw PushKeyCustodyError.store }
+        if let hook = beforeKeySave, name.hasPrefix("pushkey:") {
+            beforeKeySave = nil
+            hook()
+        }
         try inner.save(data, name: name)
     }
 
@@ -117,6 +122,34 @@ private let hostB = "https://b.example"
     try custody.withdrawConsent(origin: hostA, accountId: "u1")
     #expect(custody.binding(origin: hostA, accountId: "u1") == nil)
     #expect(custody.lookup(keyId: key.keyId) == nil)
+}
+
+@Test func withdrawDuringRotateKeySaveIsNotRevivedAndLeavesNoKey() throws {
+    let store = FaultyStore()
+    let custody = NativePushKeyCustody(store: store)
+    let other = NativePushKeyCustody(store: store)
+    let key = try custody.provision(origin: hostA, accountId: "u1")
+    // A second instance withdraws after rotate's consent check, while rotate is saving its new key.
+    store.beforeKeySave = { #expect((try? other.withdrawConsent(origin: hostA, accountId: "u1")) != nil) }
+    #expect(throws: PushKeyCustodyError.consent) { try custody.rotate(origin: hostA, accountId: "u1") }
+    #expect(custody.binding(origin: hostA, accountId: "u1") == nil)
+    #expect(custody.lookup(keyId: key.keyId) == nil)
+    #expect(try store.names(prefix: "pushkey:").isEmpty)
+}
+
+@Test func concurrentRotateAndWithdrawNeverLeaveAConsentlessKeyUsable() throws {
+    let store = InMemoryPushKeyStore()
+    for _ in 0 ..< 50 {
+        let first = NativePushKeyCustody(store: store), second = NativePushKeyCustody(store: store)
+        _ = try first.provision(origin: hostA, accountId: "u1")
+        DispatchQueue.concurrentPerform(iterations: 2) { index in
+            if index == 0 { _ = try? first.rotate(origin: hostA, accountId: "u1") }
+            else { #expect((try? second.withdrawConsent(origin: hostA, accountId: "u1")) != nil) }
+        }
+        #expect(first.binding(origin: hostA, accountId: "u1") == nil)
+        #expect(try store.names(prefix: "pushkey:").isEmpty)
+        try first.removeAll()
+    }
 }
 
 @Test func malformedRecordsFailClosedAndAreDeleted() throws {
