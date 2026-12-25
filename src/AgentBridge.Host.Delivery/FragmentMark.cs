@@ -7,6 +7,6 @@ public sealed record FragmentMark(string Session, int ProcessId, DateTimeOffset 
 public interface IFragmentMarks
 {
     void Save(FragmentMark mark);
-    void Drop(string session);
+    void Drop(string session, int processId);
     IReadOnlyList<FragmentMark> All();
 }

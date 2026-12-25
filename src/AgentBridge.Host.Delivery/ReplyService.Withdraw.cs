@@ -23,13 +23,14 @@ public sealed partial class ReplyService
     // the host's press emptied it (a queued Enter may have sent the words): nothing more is pressed or offered again.
     internal const string TranscriptAdvanced = "transcript-advanced";
     internal const string ForeignDraft = "foreign-draft";
-    // Sessions whose box may still hold words of a stopped handoff that could not be taken out, with the process they
-    // were typed into (its start when known): every later send to that process is refused as occupied until its box reads empty.
-    readonly ConcurrentDictionary<string, (int Pid, DateTimeOffset? Started, string Words)> fragments = new(StringComparer.Ordinal);
+    // Boxes that may still hold words of a stopped handoff that could not be taken out, by session and the process they were
+    // typed into (its start when known): every later send to that process is refused as occupied until its box reads empty.
+    // Copilot review (#9132): keyed by process too, so a rebind to another process never overwrites or clears this one's mark.
+    readonly ConcurrentDictionary<(string Session, int Pid), (DateTimeOffset? Started, string Words)> fragments = new();
     // #8623: the marks are kept on disk so a host restart does not forget them; one read back is obeyed only for the same
     // process (id and start time) and only to refuse, and is dropped otherwise.
     IFragmentMarks? kept;
-    readonly ConcurrentDictionary<string, FragmentMark> restored = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<(string Session, int Pid), FragmentMark> restored = new();
 
     public void UseMarks(IFragmentMarks marks)
     {
@@ -42,11 +43,11 @@ public sealed partial class ReplyService
             // Copilot review (#9132): marks never expire by age; one whose process is confirmed gone is dropped on read back.
             if (Gone(AgentKind.Claude, mark.ProcessId, mark.ProcessStarted) && Gone(AgentKind.Codex, mark.ProcessId, mark.ProcessStarted))
             {
-                try { marks.Drop(mark.Session); }
+                try { marks.Drop(mark.Session, mark.ProcessId); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"a stopped handoff's mark for {Short(mark.Session)} could not be removed: {e.GetType().Name}"); }
                 continue;
             }
-            restored[mark.Session] = mark;
+            restored[(mark.Session, mark.ProcessId)] = mark;
         }
     }
 
@@ -54,8 +55,8 @@ public sealed partial class ReplyService
     void Mark(string session, int pid, string words, SessionProcess? process)
     {
         var started = process is { StartedAt: { } s } && process.Id == pid ? s : (DateTimeOffset?)null;
-        fragments[session] = (pid, started, words);
-        restored.TryRemove(session, out _);
+        fragments[(session, pid)] = (started, words);
+        restored.TryRemove((session, pid), out _);
         if (kept is null) { return; }
         if (started is null)
         { log($"a stopped handoff's mark for {Short(session)} is kept in memory only: its process start is not known"); return; }
@@ -63,10 +64,11 @@ public sealed partial class ReplyService
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"a stopped handoff's mark for {Short(session)} could not be kept: {e.GetType().Name}"); }
     }
 
-    void Unmark(string session)
+    // Clears only the mark of the process whose box was checked.
+    void Unmark(string session, int pid)
     {
-        if (!(fragments.TryRemove(session, out _) | restored.TryRemove(session, out _)) || kept is null) { return; }
-        try { kept.Drop(session); }
+        if (!(fragments.TryRemove((session, pid), out _) | restored.TryRemove((session, pid), out _)) || kept is null) { return; }
+        try { kept.Drop(session, pid); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"a stopped handoff's mark for {Short(session)} could not be removed: {e.GetType().Name}"); }
     }
 
@@ -80,23 +82,54 @@ public sealed partial class ReplyService
         bool Ended(int recPid, DateTimeOffset? recStart) =>
             snapshot is { Id: var sid, StartedAt: { } at } && sid == recPid && recStart is { } r && at.UtcTicks != r.UtcTicks
             || Gone(agent, recPid, recStart);
-        if (fragments.TryGetValue(session, out var f))
+        // Marks of this session's other processes never refuse this box; each is dropped once its own process is confirmed gone.
+        foreach (var other in fragments.Keys.Where(k => k.Session == session && k.Pid != pid).ToList())
         {
-            if (f.Pid == pid && (f.Started is not { } s || live is not { } n || n.UtcTicks == s.UtcTicks)) { return true; }
-            if (Ended(f.Pid, f.Started)) { Unmark(session); }
+            if (fragments.TryGetValue(other, out var o) && Ended(other.Pid, o.Started)) { Unmark(session, other.Pid); }
+        }
+        foreach (var (other, m) in restored.Where(k => k.Key.Session == session && k.Key.Pid != pid).ToList())
+        {
+            if (Ended(other.Pid, m.ProcessStarted)) { Unmark(session, other.Pid); }
+        }
+        if (fragments.TryGetValue((session, pid), out var f))
+        {
+            if (f.Started is not { } s || live is not { } n || n.UtcTicks == s.UtcTicks) { return true; }
+            if (Ended(pid, f.Started)) { Unmark(session, pid); }
             return false;
         }
-        if (!restored.TryGetValue(session, out var mark)) { return false; }
-        if (mark.ProcessId != pid || live is { } at2 && at2.UtcTicks != mark.ProcessStarted.UtcTicks)
+        if (!restored.TryGetValue((session, pid), out var mark)) { return false; }
+        if (live is { } at2 && at2.UtcTicks != mark.ProcessStarted.UtcTicks)
         {
-            if (Ended(mark.ProcessId, mark.ProcessStarted)) { Unmark(session); }
+            if (Ended(pid, mark.ProcessStarted)) { Unmark(session, pid); }
             return false;
         }
         if (live is null) { return true; }
-        fragments[session] = (pid, mark.ProcessStarted, "");
-        restored.TryRemove(session, out _);
+        fragments[(session, pid)] = (mark.ProcessStarted, "");
+        restored.TryRemove((session, pid), out _);
         log($"a stopped handoff's mark for {Short(session)} was restored after a host restart");
         return true;
+    }
+
+    const string Moved = "moved";
+    // Null once a marked Codex box has read empty on every look through CodexPasteSettle with the session still bound to the same
+    // process; Moved once it is bound otherwise; "shown" once the box shows anything or cannot be read.
+    async Task<string?> CodexSettledAsync(string session, int pid, SessionProcess? bound)
+    {
+        var since = options.Time.GetTimestamp();
+        while (options.Time.GetElapsedTime(since) < CodexPasteSettle)
+        {
+            await Task.Delay(options.PollInterval, options.Time);
+            if (!StillBound()) { return Moved; }
+            ConsoleScreen screen;
+            try { screen = await injector.ReadScreenAsync(pid); }
+            catch (Exception e) { log($"could not read the screen to settle a marked box: {e.GetType().Name}"); return "shown"; }
+            // #9536 review: a rebind during the read makes what it saw stale.
+            if (!StillBound()) { return Moved; }
+            if (screen.Rows is not { } rows || Find(AgentKind.Codex, rows, cursor: screen.Cursor) is not { Empty: true }) { return "shown"; }
+        }
+        return null;
+
+        bool StillBound() => source.ProcessOf(session) is { } now && now.Id == pid && now == bound;
     }
 
     // Whether the process a mark was made for is confirmed no longer running: the agent's processes were listed in full and
@@ -220,7 +253,7 @@ public sealed partial class ReplyService
                     // P1: emptied without a press, its words may have been sent: the lane goes on unconfirmed, nothing offered again.
                     if (left == EmptiedUnpressed)
                     {
-                        Unmark(session.Id);
+                        Unmark(session.Id, taking.Pid);
                         log($"a stopped lane handoff {requestId} left {Short(session.Id)}'s box without the host taking it out; not offered again");
                         return null;
                     }
@@ -232,7 +265,7 @@ public sealed partial class ReplyService
                     }
                     if (left is not null) { return left; }
                     cleared = true;
-                    Unmark(session.Id);
+                    Unmark(session.Id, taking.Pid);
                     log($"took back a stopped lane handoff {requestId} from {Short(session.Id)}");
                     return ReplyResult.ResumeCleared;
                 }

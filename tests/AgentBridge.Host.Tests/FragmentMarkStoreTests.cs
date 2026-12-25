@@ -20,15 +20,43 @@ public sealed class FragmentMarkStoreTests : IDisposable
         var mark = Mark();
         Open().Save(mark);
         Assert.Equal(mark, Assert.Single(Open().All()));
-        Open().Drop("another-session");
+        Open().Drop("another-session", mark.ProcessId);
         Assert.Single(Open().All());
-        Open().Drop(mark.Session);
+        // Copilot review (#9132): another process's mark for the same session sits beside it and is dropped on its own.
+        Open().Save(mark with { ProcessId = 401 });
+        Assert.Equal(2, Open().All().Count);
+        Open().Drop(mark.Session, 401);
+        Assert.Equal(mark, Assert.Single(Open().All()));
+        Open().Drop(mark.Session, mark.ProcessId);
         Assert.Empty(Open().All());
         // #9132 review: a mark saved before the unused time was dropped still reads back.
         Open().Save(mark);
         var file = Assert.Single(Directory.GetFiles(Path.Combine(root, "handoff-marks"), "*.json"));
         File.WriteAllText(file, $$"""{"Session":"{{mark.Session}}","ProcessId":400,"ProcessStarted":{{mark.ProcessStarted.UtcTicks}},"At":{{mark.ProcessStarted.UtcTicks}}}""");
         Assert.Equal(mark, Assert.Single(Open().All()));
+    }
+
+    // Copilot review (#9536): a mark #9132 saved under its session's name alone survives the upgrade, moved to its session-and-process name.
+    [Fact]
+    public void A_mark_saved_under_the_session_only_name_is_kept_and_moved_to_its_process_name()
+    {
+        var mark = Mark();
+        Open().Save(mark);
+        var folder = Path.Combine(root, "handoff-marks");
+        var file = Assert.Single(Directory.GetFiles(folder, "*.json"));
+        var legacy = Path.Combine(folder, Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(mark.Session)))[..32] + ".json");
+        File.Move(file, legacy);
+
+        Assert.Equal(mark, Assert.Single(Open().All()));
+        Assert.Equal([file], Directory.GetFiles(folder, "*.json"));
+        Assert.Equal(mark, Assert.Single(Open().All()));
+
+        // #9536 review: a malformed file already under the process name is rewritten from the legacy mark, never lost with it.
+        File.Move(file, legacy);
+        File.WriteAllText(file, "{");
+        Assert.Equal(mark, Assert.Single(Open().All()));
+        Assert.Equal(mark, Assert.Single(Open().All()));
+        Assert.Equal([file], Directory.GetFiles(folder, "*.json"));
     }
 
     // Copilot review (#9132): age alone never removes a mark (only its process going does, judged by the reply service); one that

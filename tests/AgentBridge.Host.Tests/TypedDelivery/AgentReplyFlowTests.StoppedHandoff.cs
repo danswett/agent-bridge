@@ -181,13 +181,14 @@ public sealed partial class AgentReplyFlowTests
     sealed class Rebound(ISessionSource inner) : ISessionSource
     {
         public Func<string, SessionProcess?>? Process;
+        public int? Pid;
         public SessionProcess? ProcessOf(string id) => Process is { } p ? p(id) : inner.ProcessOf(id);
         public long Revision => inner.Revision;
         public event EventHandler<SessionChange>? Changed { add => inner.Changed += value; remove => inner.Changed -= value; }
         public IReadOnlyList<Session> Snapshot() => inner.Snapshot();
         public SessionList List(string? cursor = null) => inner.List(cursor);
         public Session? Get(string id) => inner.Get(id);
-        public Session? GetForDelivery(string id) => inner.GetForDelivery(id);
+        public Session? GetForDelivery(string id) => inner.GetForDelivery(id) is { } s && Pid is { } p ? s with { ProcessId = p } : inner.GetForDelivery(id);
         public Session? GetForStop(string id) => inner.GetForStop(id);
         public (Session Budgeted, Session Unbudgeted)? GetForms(string id) => inner.GetForms(id);
         public SessionFiles? Files(string id) => inner.Files(id);
@@ -287,19 +288,21 @@ public sealed partial class AgentReplyFlowTests
         await source.RefreshAsync();
         console.Rows = CodexIdle();
         var live = source.ProcessOf(CodexId)!;
-        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Fixture.T0);
         var dir = Path.Combine(Path.GetTempPath(), "marks-" + Guid.NewGuid().ToString("N")[..8]);
         try
         {
             var store = new AgentBridge.Host.FragmentMarkStore(dir, _ => { });
             store.Save(new FragmentMark(CodexId, live.Id, live.StartedAt!.Value));
             store.Save(new FragmentMark("c0de0000-0000-4000-8000-0000000000ff", 402, Fixture.T0.AddHours(-2)));
-            clock.Advance(TimeSpan.FromDays(8));
+            // #9132 review: the store keeps no save time, so the files themselves are made a week and a day old.
+            foreach (var file in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories)) { File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-8)); }
             console.Rows = CodexIdle("journal envelope q1 left");
             var restarted = Replier();
             restarted.UseMarks(new AgentBridge.Host.FragmentMarkStore(dir, _ => { }));
             var next = await restarted.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
             Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+            // The mark's own refusal, not Codex's ordinary one for a box that holds words.
+            Assert.Contains("could not take back out", next.Reason);
             Assert.Equal([CodexId], new AgentBridge.Host.FragmentMarkStore(dir, _ => { }).All().Select(m => m.Session));
         }
         finally { try { Directory.Delete(dir, true); } catch (IOException) { } }
@@ -357,11 +360,151 @@ public sealed partial class AgentReplyFlowTests
         Assert.Single(console.Plans);
     }
 
+    // Copilot review (#9132): a session rebound to another process while the first still runs keeps both processes' marks; the box
+    // of the second reading empty clears only its own, so a reply after discovery switches back is still refused onto the first's words.
+    [Fact]
+    public async Task Clearing_a_rebound_processes_mark_keeps_the_first_processes_mark()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        var fenced = source.ProcessOf(CodexId)!;
+        var newer = fenced with { Id = 401, StartedAt = fenced.StartedAt!.Value.AddHours(1) };
+        f.Processes.Run(AgentKind.Codex, newer.Id, startedAt: newer.StartedAt);
+        var marks = new MemoryMarks();
+        marks.Save(new FragmentMark(CodexId, fenced.Id, fenced.StartedAt!.Value));
+        marks.Save(new FragmentMark(CodexId, newer.Id, newer.StartedAt!.Value));
+        var rebound = new Rebound(source) { Process = _ => newer, Pid = newer.Id };
+        var service = Replier(over: rebound);
+        service.UseMarks(marks);
+        console.Rows = CodexIdle();
+
+        await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Equal(fenced.Id, Assert.Single(marks.Kept.Values).ProcessId);
+
+        (rebound.Process, rebound.Pid) = (null, null);
+        console.Rows = CodexIdle("journal envelope q1 left");
+        var back = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Contains("could not take back out", back.Reason);
+    }
+
+    // Copilot review (#9132): after a restart a marked Codex box that reads empty once may still be buffering the stopped handoff's
+    // paste; the mark holds until the box has stayed empty past Codex's paste settle, so a paste that then shows is never typed after.
+    [Fact]
+    public async Task A_marked_Codex_box_read_empty_once_is_not_cleared_before_its_paste_settles()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        var live = source.ProcessOf(CodexId)!;
+        var marks = new MemoryMarks();
+        marks.Save(new FragmentMark(CodexId, live.Id, live.StartedAt!.Value));
+        var service = Replier();
+        service.UseMarks(marks);
+        console.Rows = CodexIdle();
+        console.AfterRead = _ => { console.AfterRead = null; console.Rows = CodexIdle("journal envelope q1 left"); };
+
+        var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+
+        Assert.Contains("could not take back out", next.Reason);
+        Assert.Empty(console.Plans);
+        Assert.Single(marks.Kept.Values);
+    }
+
+    // Copilot review (#9536): discovery rebinding the session during the settle's last screen read leaves the box read the old
+    // process's: the reply is refused as stale and the mark kept, never cleared and typed into the old process.
+    [Fact]
+    public async Task A_rebind_during_the_last_settle_read_is_stale_and_keeps_the_mark()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        var live = source.ProcessOf(CodexId)!;
+        var newer = live with { Id = 401, StartedAt = live.StartedAt!.Value.AddHours(1) };
+        f.Processes.Run(AgentKind.Codex, newer.Id, startedAt: newer.StartedAt);
+        console.Rows = CodexIdle();
+        var reads = 0;
+        var control = new MemoryMarks();
+        control.Save(new FragmentMark(CodexId, live.Id, live.StartedAt!.Value));
+        // Reads until the mark is cleared: the last one is the settle's last.
+        console.AfterRead = _ => { if (!control.Kept.IsEmpty) { reads++; } };
+        var first = Replier();
+        first.UseMarks(control);
+        await first.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Empty(control.Kept);
+        var settled = reads;
+        var plans = console.Plans.Count;
+
+        var marks = new MemoryMarks();
+        marks.Save(new FragmentMark(CodexId, live.Id, live.StartedAt!.Value));
+        var rebound = new Rebound(source);
+        var service = Replier(over: rebound);
+        service.UseMarks(marks);
+        console.Rows = CodexIdle();
+        reads = 0;
+        console.AfterRead = _ => { if (++reads == settled) { rebound.Process = _ => newer; } };
+
+        var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+
+        Assert.Equal(AnswerOutcome.Stale, next.Outcome);
+        Assert.Equal(plans, console.Plans.Count);
+        Assert.Equal(live.Id, Assert.Single(marks.Kept.Values).ProcessId);
+    }
+
+    // Copilot review (#9536): agent-ha-bridge starting during a marked Codex box's paste settle keeps the reply out (G5, read-only): it is
+    // refused before the mark is cleared or anything is typed.
+    [Fact]
+    public async Task Agent_ha_bridge_starting_during_the_paste_settle_refuses_the_reply_and_keeps_the_mark()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        var live = source.ProcessOf(CodexId)!;
+        var marks = new MemoryMarks();
+        marks.Save(new FragmentMark(CodexId, live.Id, live.StartedAt!.Value));
+        var service = Replier();
+        service.UseMarks(marks);
+        console.Rows = CodexIdle();
+        console.AfterRead = _ => probe.Running = "agent-ha-bridge is running";
+        try
+        {
+            var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+
+            Assert.Equal(AnswerOutcome.Refused, next.Outcome);
+            Assert.Contains("agent-ha-bridge is running", next.Reason);
+            Assert.Empty(console.Plans);
+            Assert.Single(marks.Kept.Values);
+        }
+        finally { probe.Running = null; }
+    }
+
+    // Copilot review (#9536): a lane's screen evidence lasts 3 s and the settle waits longer; the fence is refreshed before it is
+    // checked again, so a box that stayed empty is cleared and the reply typed, not refused stale on every retry.
+    [Fact]
+    public async Task A_lane_fence_expiring_during_the_paste_settle_is_refreshed_before_the_mark_is_cleared()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        var live = source.ProcessOf(CodexId)!;
+        var marks = new MemoryMarks();
+        marks.Save(new FragmentMark(CodexId, live.Id, live.StartedAt!.Value));
+        var service = Replier();
+        service.UseMarks(marks);
+        console.Rows = CodexIdle();
+        // The agent records the reply, so the fenced send leaves no mark of its own (main's #8812 MarkLeft); only the old mark is judged.
+        console.OnInject = plan => Fixture.Append(rollout, CodexPrompt(Typed(plan)));
+        var seen = clock.GetTimestamp();
+
+        var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message",
+            StillCurrent = () => clock.GetElapsedTime(seen) < TimeSpan.FromSeconds(3),
+            RefreshStillCurrent = () => { seen = clock.GetTimestamp(); return Task.CompletedTask; } }, Peer);
+
+        Assert.NotEqual(AnswerOutcome.Stale, next.Outcome);
+        Assert.Empty(marks.Kept);
+        Assert.Single(console.Plans);
+    }
+
     sealed class MemoryMarks : IFragmentMarks
     {
-        public readonly System.Collections.Concurrent.ConcurrentDictionary<string, FragmentMark> Kept = new(StringComparer.Ordinal);
-        public void Save(FragmentMark mark) => Kept[mark.Session] = mark;
-        public void Drop(string session) => Kept.TryRemove(session, out _);
+        public readonly System.Collections.Concurrent.ConcurrentDictionary<(string, int), FragmentMark> Kept = new();
+        public void Save(FragmentMark mark) => Kept[(mark.Session, mark.ProcessId)] = mark;
+        public void Drop(string session, int processId) => Kept.TryRemove((session, processId), out _);
         public IReadOnlyList<FragmentMark> All() => [.. Kept.Values];
     }
 }
