@@ -77,6 +77,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // process may be the session of (#3644). Null where nothing launches (a read-only command).
     public Func<IReadOnlyList<PendingCodexLaunch>>? PendingCodexLaunches { get; set; }
     public Func<IReadOnlyList<PendingCopilotLaunch>>? PendingCopilotLaunches { get; set; }
+    // #9142: the Claude launches this host is still following, whose process (and its direct Claude children) holds nothing until
+    // its session lists or the launch stops being followed.
+    public Func<IReadOnlyList<PendingClaudeLaunch>>? PendingClaudeLaunches { get; set; }
     // #8665: the sessions headless keepers named, by the pid of the `copilot --acp` runtime running under each keeper. ACP session/load (a
     // resume) takes no lock and the runtime's command line names no session, so this is the only link from that runtime to its session.
     public Func<IReadOnlyList<AgentProcess>, IReadOnlyDictionary<int, string>>? HeadlessSessions { get; set; }
