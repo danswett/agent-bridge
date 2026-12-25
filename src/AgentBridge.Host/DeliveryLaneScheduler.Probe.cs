@@ -151,6 +151,12 @@ internal sealed partial class DeliveryLaneScheduler
         lock (sync) { return Head(session) is not null && probed.Keys.Any(k => k.Session == session); }
     }
 
+    // #9085 S3d-2: a head held only because its target refuses input was never probed, so its reader's first proof must wake it too.
+    internal bool HeldByRefusal(string session)
+    {
+        lock (sync) { return Head(session) is not null && refusedSince.ContainsKey(session); }
+    }
+
     // The probe's safe point, under a typed handoff's fences: admitted, no pending ring and an idle prompt of the same live Copilot or Claude Code
     // target (the composer pastes only into an empty box). A fresh probe needs the head to be deliverable as typed now (current,
     // unrevoked authority, no lapsed grant: an untrusted relay sender gets no probe either); recovery of a probe left
