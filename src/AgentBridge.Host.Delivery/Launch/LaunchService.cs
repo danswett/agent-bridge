@@ -1926,9 +1926,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
         if (Unsettled() is { } unsettledNow) { return Refused(unsettledNow); }
         if (ct.IsCancellationRequested) { return Refused(Withdrawn); }
+        // #10078 review: a runtime that holds it is refused before its ended launch is given up, so it stays resumable, and asked again
+        // last thing before the store's resume and at the keeper's spawn.
+        string? Held() => source.Get(id) is not null ? "it is running again" : source.OtherHolder(id, new HashSet<SessionProcess>());
+        if (Held() is { } holder) { log($"launch {Short(key)}: session {Short(id)} not reopened headless, {holder}"); return Refused(HeldPrefix + holder); }
         Action<string>? auditRegistered = null;
         if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
-        // As a console resume keeps them (StartAsync), read before this launch writes its own row.
+        // As a console resume keeps them (StartAsync), read before this launch writes its own row; the depth is kept with its spawn
+        // settings too, so a later resume (an app update's) issues the same.
         var depth = agentPrincipal is not null ? 1 : kept.Depth;
         var (role, sessionRole, displayRole, agentOrigin) = (provenance.RoleKept(id), provenance.SessionRoleKept(id), provenance.DisplayRoleKept(id), provenance.AgentOriginKept(id));
         try
@@ -1937,7 +1942,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 agentOrigin: agentOrigin, headless: true, supersedesFleet: fleet || worker);
         }
         catch (InvalidOperationException e) { log($"launch {Short(key)}: session {Short(id)} not reopened headless ({e.Message})"); return Refused("the launch record could not be written"); }
-        if (headless.Reopen(key, kept) is { } notAdopted)
+        if (headless.Reopen(key, kept with { Depth = depth }) is { } notAdopted)
         {
             provenance.AbandonUnbound(key);
             log($"launch {Short(key)}: session {Short(id)} not reopened headless ({notAdopted})");
@@ -1947,9 +1952,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         string? failed = "its reopen stopped";
         try
         {
-            failed = await ResumeOneAsync(headless, kept with { Key = key, Depth = depth }, "reopened after its keeper ended", ct,
-                () => source.Get(id) is not null ? "it is running again" : source.OtherHolder(id, new HashSet<SessionProcess>()),
-                account, () => Unsettled() ?? proofFresh?.Invoke());
+            failed = await ResumeOneAsync(headless, kept with { Key = key, Depth = depth }, "reopened after its keeper ended", ct, Held,
+                account, () => Unsettled() ?? Held() ?? proofFresh?.Invoke());
         }
         finally
         {

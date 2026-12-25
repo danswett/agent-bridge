@@ -406,11 +406,14 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [InlineData("listed-stale", null)]
     [InlineData("listed-stale-restore", null)]
     [InlineData("no-account", "no account (test)")]
+    [InlineData("held", "held: ")]
     public async Task A_headless_session_whose_keeper_ended_is_reopened_headless(string how, string? expected)
     {
         // S2: discovery still lists it, its keeper proven gone (listed-*) or not (running); listed-stale: its process ended unseen.
         if (how is "running" or "listed-live" or "listed-stale" or "listed-stale-restore") { Live(Session, 7400); await source.RefreshAsync(); }
         if (how.StartsWith("listed-stale", StringComparison.Ordinal)) { f.Processes.Exit(AgentKind.Copilot, 7400); }
+        // #10078 review: a runtime holding it is refused before its ended launch is adopted, so that launch stays resumable.
+        if (how == "held") { f.Processes.Run(AgentKind.Copilot, 7300, $"copilot --session-id {Session}", DateTimeOffset.UtcNow); }
         var ended = Guid.NewGuid();
         var kept = new HeadlessSuspended(ended, Session, how == "unapproved" ? @"C:\elsewhere" : app, "gpt-6.1-sol", how is not ("ask" or "ask-answered"), 2, "xhigh");
         var reopening = new Reopening(kept, f)
@@ -460,7 +463,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             Assert.Equal(expected is null ? [(start.Key, Session)] : [], registered);
             Assert.False(bound.Unfinished(start.Key));
         }
-        else { Assert.True(how is "live" or "off" or "not-adopted" or "ask" or "unapproved" or "running" or "listed-live" or "no-account", how); }
+        else { Assert.True(how is "live" or "off" or "not-adopted" or "ask" or "unapproved" or "running" or "listed-live" or "no-account" or "held", how); }
     }
 
     // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
