@@ -93,6 +93,7 @@ private let hostB = "https://b.example"
     let key = try custody.provision(origin: hostA, accountId: "u1")
     store.failRemove = "pushkey:"
     try custody.withdrawConsent(origin: hostA, accountId: "u1")
+    #expect(throws: PushKeyCustodyError.self) { try custody.rotate(origin: hostA, accountId: "u1") }
     #expect(custody.binding(origin: hostA, accountId: "u1") == nil)
     #expect(custody.lookup(keyId: key.keyId) == nil)
 }
