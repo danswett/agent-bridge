@@ -152,6 +152,24 @@ A replacement activation is not that lead: successor routing must resolve
 `launch.leadRoleId` through the current verified role binding and seat-routing
 rules, without rewriting historical launch attribution or inheriting grants.
 
+Native today (#6866 slice 3, audit R10): the host's committed launch
+provenance records `leadSessionId` for a new launch whose authenticated caller
+is an `agent:` principal (never a script or person), and `leadRoleId` only when
+that session holds exactly one live, canonical role seat on this host at
+launch. A resume keeps the lead it already had. The lead notice resolves
+`leadRoleId` with the same verified-holder rule as `fleet.find {roleId}`
+(no error, a session-ID holder, epoch at least 1, the same roleId). If no
+holder is verified, it falls back to the exact recorded lead session only
+while that session is live here; otherwise the notice is undeliverable. It
+never falls back to a name. Without `leadRoleId` the notice goes to the exact
+lead session, as before. Today the only native consumer is the Reaper's
+stale-policy dry run: each `notify-session` intent in its receipt carries
+`target` or `undeliverable`, plus `targetRoleId` when the seat's holder was
+used or nobody could be reached;
+an undeliverable reason is logged, and nothing is sent. Not yet native:
+publishing `launch` in the roster, `leadActivationId`, liveness of a lead on
+another host, and the fleet stall alarm, live Reaper and auto-end consumers.
+
 ### Health, assignment, model and usage
 
 | Field | Type | Producer / freshness / privacy | Today and source |

@@ -842,8 +842,11 @@ async Task<int> ServeAsync(HostHandover handover)
     AppDomain.CurrentDomain.UnhandledException += (_, e) => HostCrashes.RecordFatal(diagnosticsJournal, e.ExceptionObject, HostVersion());
     // Bound to the readiness scan once that exists: a launch asks the cached scan and never reads an agent's files.
     Func<string, bool> hooksNotSetUp = static _ => false;
+    // #6866 step 4: a session launched into a catalog role claims its seat through this (the launch hook, LANE-NATIVE).
+    // Made before the launcher, which records the seat an agent launcher holds as the launch's leadRoleId (slice 3).
+    using var roleSeats = new AgentBridge.Host.Fleet.RoleSeatClient(log: Log);
     var launcher = Launcher(source, g5, attachments, transfers, deliveryGate, restore, agentCredentials, diagnosticsJournal, machine.Name, agentAudit, id => hooksNotSetUp(id), Fenced, inputOwnership, headless,
-        ownerRecords is null ? null : (session, principal, launchedAt) => ownerRecords.Record(session, principal, launchedAt));
+        ownerRecords is null ? null : (session, principal, launchedAt) => ownerRecords.Record(session, principal, launchedAt), roleSeats.HeldBy);
     // A headless launch a restart left unfinished is bound once its session registers, or given up (its audit's replay never reaches it).
     launcher.RecoverHeadless();
     _ = launcher.RetainResumableAsync(TimeSpan.FromMinutes(10), TimeSpan.FromHours(6), stop.Token);
@@ -938,8 +941,6 @@ async Task<int> ServeAsync(HostHandover handover)
         ? $"an approval with escaped characters is approved from a device by a two-step confirmation, from {(settings.EscapedApprovalDevices is null ? "the folder-trust devices while folder trust is on (launch.remoteFolderTrustDevices)" : $"{settings.EscapedApprovalDevices.Count} device(s) (permissions.escapedApprovalDevices)")}"
         : "an approval with escaped characters is approved only at the machine (permissions.escapedApproval)");
     // Clear and send (#804): the same approved devices, and off unless replies.clearAndSend is confirm.
-    // #6866 step 4: a session launched into a catalog role claims its seat through this (the launch hook, LANE-NATIVE).
-    using var roleSeats = new AgentBridge.Host.Fleet.RoleSeatClient(log: Log);
     var replyClear = new ReplyClearConfirmations(identity.Key, settings.ClearAndSend,
         EscapedApprovals.Devices(settings.EscapedApprovalDevices, () => launcher.RemoteFolderTrust, () => launcher.TrustDevices), Log) { Trust = trustedPeers };
     // Before the connector, which launches from the card through it.
@@ -1582,6 +1583,9 @@ async Task<int> ServeAsync(HostHandover handover)
         reaper.ReadStopIntents = () => AgentBridge.Host.Reaping.SessionReaperStopIntents.Read(agentAudit, Log);
         reaper.Actions = AgentBridge.Host.Reaping.SessionReaperHost.Actions(identity.Folder, agentAudit, Log, liteDeliver.SystemNotices);
         reaper.ReadBacklog = session => liteDeliver.Composition?.Built?.ReadBacklog(session);
+        // #6866 slice 3 (audit R10): a stale notice goes through the launch's leadRoleId to the seat's verified holder now.
+        reaper.RouteLead = (session, ct) => AgentBridge.Host.Supervision.LeadNoticeRouter.RouteAsync(launcher.LeadOf(session), roleSeats.ReadIdAsync,
+            lead => source.ProcessOf(lead) is not null, ct);
         tail.Run("reaper start", reaper.Start);
     }
     await using var rosterSnapshotJob = tail.Make("roster job", () => new AgentBridge.Host.Fleet.RosterSnapshotJob(identity.Folder, fleetRoster, () =>
@@ -1872,7 +1876,7 @@ async Task<int> ServeAsync(HostHandover handover)
 // Launching and resuming sessions from other devices (docs/host-launch.md): only in the folders
 // the profile's config.json approves, and on Windows only for now. The agent starts in a console
 // of its own on this desktop, so the host must run here, as the user, unelevated.
-LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, AttachmentStore? attachments, SessionTransfers transfers, DeliveryGate deliveryGate, IRestorePending restore, ILaunchCredentials? credentials, IDiagnosticsJournal journal, string machineName, AgentAuditLog audit, Func<string, bool> hooksNotSetUp, Func<IConsoleInjector, IConsoleInjector> fenced, IInputOwnership owners, HeadlessLauncher headless, Action<string, string, DateTimeOffset>? recordOwner)
+LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, AttachmentStore? attachments, SessionTransfers transfers, DeliveryGate deliveryGate, IRestorePending restore, ILaunchCredentials? credentials, IDiagnosticsJournal journal, string machineName, AgentAuditLog audit, Func<string, bool> hooksNotSetUp, Func<IConsoleInjector, IConsoleInjector> fenced, IInputOwnership owners, HeadlessLauncher headless, Action<string, string, DateTimeOffset>? recordOwner, Func<string, string?> launcherSeat)
 {
     foreach (var problem in settings.LaunchProblems.Concat(settings.Launch.RetentionWarnings)) { Log($"config.json: {problem}"); }
     IAgentStarter starter = OperatingSystem.IsWindows()
@@ -1901,6 +1905,7 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         CurrentWorkspaces = serveFolder is null ? null : new LiveWorkspaces(serveFolder, settings.Launch.Workspaces).Read,
         // The fleet route's hourly and live caps, read fresh for each launch from the owner's config.json (#2770).
         FleetAdmission = () => serveFolder is null ? null : LimitRaise.Admission(serveFolder, DateTimeOffset.UtcNow, audit),
+        LauncherSeat = launcherSeat,
         // messageDelivery.mailbox, read fresh for each launch (#5942).
         InboxReadAtLaunch = fleet => serveFolder is not null && MailboxRouting.CoversCopilot(HostSettings.Load(serveFolder).Settings.MessageDelivery.Mailbox, fleet),
         // The inbox read that prompt asks for must reach this host, not the default profile's (#5942).

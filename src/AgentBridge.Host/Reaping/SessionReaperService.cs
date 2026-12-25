@@ -12,7 +12,13 @@ public sealed record SessionReaperEvidence(ReaperSnapshot Snapshot, IReadOnlyLis
 }
 internal sealed record SessionReaperHealthFact(SessionHealthIdentity Identity, SessionHealthObservation? Observation);
 public sealed record SessionReaperStaleIntent(string Session, string State, long Revision, DateTimeOffset EnteredAt,
-    string Operation, string Reason);
+    string Operation, string Reason)
+{
+    // notify-session only (#6866 slice 3): the exact lead it would go to, the seat it was resolved through, or why there is none.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Target { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? TargetRoleId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Undeliverable { get; init; }
+}
 public sealed record SessionReaperHealth(string Session, string? State, string Evidence, DateTimeOffset? Since,
     double? SecondsInState, string NextAction);
 public sealed record SessionReaperReceipt(int Schema, string Id, string Machine, DateTimeOffset At, string Mode,
@@ -56,6 +62,8 @@ public sealed class SessionReaperService : IAsyncDisposable
 
     // A session changed: the next pass runs at the floor rather than waiting for a deadline.
     public void Nudge() => Volatile.Read(ref changed).TrySetResult();
+    // Resolves a session's launch lead for its notify-session intent (#6866 slice 3); null: intents name no target.
+    internal Func<string, CancellationToken, Task<LeadNoticeRoute?>>? RouteLead { get; set; }
 
     public SessionReaperService(string folder, string machine, Func<CancellationToken, Task<SessionReaperEvidence>> read,
         Func<SessionReaperSettings> settings, Action<string> log, TimeProvider? time = null, CancellationToken stopping = default)
@@ -130,7 +138,7 @@ public sealed class SessionReaperService : IAsyncDisposable
                         .Select(row => row.Eligible ? row with { Eligible = false, Reason = "dry-run: eligible" } : row).ToArray(),
                 };
                 due = SessionReaperPolicy.NextDue(snapshot, clock.GetUtcNow());
-                if (config.StalePolicy) { receipt = await PlanStaleAsync(receipt, evidence.Health, config.SupervisorActions, token); }
+                if (config.StalePolicy) { receipt = await RouteNoticesAsync(await PlanStaleAsync(receipt, evidence.Health, config.SupervisorActions, token), token); }
                 else { health.Invalidate(); }
                 if (config.StalePolicy && config.SupervisorActions) { await NoticeBacklogAsync(evidence.Health, token); }
             }
@@ -167,6 +175,22 @@ public sealed class SessionReaperService : IAsyncDisposable
         // A cycle that ends without a written receipt leaves a gap; no state age may cross it.
         catch { health.Invalidate(); throw; }
         finally { gate.Release(); }
+    }
+
+    // The lead each notice would reach is recorded in the receipt; routing itself sends nothing.
+    async Task<SessionReaperReceipt> RouteNoticesAsync(SessionReaperReceipt receipt, CancellationToken token)
+    {
+        if (RouteLead is not { } route || receipt.Stale is not { Count: > 0 } stale) { return receipt; }
+        var routed = new List<SessionReaperStaleIntent>(stale.Count);
+        foreach (var intent in stale)
+        {
+            if (intent.Operation != "notify-session") { routed.Add(intent); continue; }
+            // A notice with no recorded lead is undeliverable, said so in the receipt and the log, never left unaddressed (#8256 read).
+            var lead = await route(intent.Session, token) ?? new LeadNoticeRoute(null, Undeliverable: "no recorded lead");
+            routed.Add(intent with { Target = lead.Session, TargetRoleId = lead.RoleId, Undeliverable = lead.Undeliverable });
+            if (lead.Undeliverable is { } why) { log($"session reaper stale dry-run: notice for {intent.Session} undeliverable: {why}"); }
+        }
+        return receipt with { Stale = routed };
     }
 
     // Proposals only, except that with supervisor actions on a notify-session intent files one system notice per episode.
