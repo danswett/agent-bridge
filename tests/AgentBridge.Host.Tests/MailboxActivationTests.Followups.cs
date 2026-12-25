@@ -82,6 +82,24 @@ public sealed partial class MailboxActivationTests
         Assert.Equal(0, wakes);
     }
 
+    // #9085 S3d-2 (Q25 P1): a session refusing input is never probed, so its held mail owes no ring; the first reader proof
+    // (its own `inbox wait`) must still wake the pump to file that backlog, with no new mail and nothing typed.
+    [Fact]
+    public async Task The_first_reader_proof_of_a_target_refusing_input_wakes_its_held_backlog_into_the_mailbox()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        refusal = "the session runs as administrator";
+        var (lane, pump) = Open(reader: false); using var owned = lane; await using var pumping = pump;
+        await Send(lane, pump, "held words");
+        Assert.Empty(journal!.Mailbox(S)); Assert.Empty(console.Sent);
+        var wakes = 0; lane.Offered += _ => wakes++;
+        adverts.Read(First); // what `inbox wait`'s prove=reader does
+        await pump.WhenIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, wakes);
+        Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(S)).State);
+        Assert.Empty(console.Sent); Assert.Empty(journal.Rings(S));
+    }
+
     [Theory, InlineData("off"), InlineData("all"), InlineData("fleet")]
     public async Task Unavailable_launch_provenance_neither_breaks_typed_delivery_nor_stops_the_pump(string setting)
     {
