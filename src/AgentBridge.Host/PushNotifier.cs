@@ -31,11 +31,13 @@ public sealed class RelayPushSender(RelayClient relay) : IPushSender
 public sealed record PushNoticeOutcome(string Device, string Session, string? Question, NoticeKind Kind, string Outcome);
 
 // Who asked to be notified: the channel's peer, the account its relay connection is signed
-// in to, and whether that relay lists the peer among the account's devices.
-public sealed record PushPeer(string Device, string Name, string AccountId, bool InAccount, byte[]? PublicKey = null)
+// in to, whether that relay lists the peer among the account's devices, and whether it lists
+// it under a person's device kind (the same kinds RemoteAuthorization trusts with pins off).
+public sealed record PushPeer(string Device, string Name, string AccountId, bool InAccount, byte[]? PublicKey = null, bool IsPerson = false)
 {
     public static PushPeer Of(SecureChannel ch) =>
-        new(ch.PeerId, ch.PeerName, ch.Relay.AccountId, ch.Relay.Presence.Any(p => p.Id == ch.PeerId), ch.PeerStatic);
+        new(ch.PeerId, ch.PeerName, ch.Relay.AccountId, ch.Relay.Presence.Any(p => p.Id == ch.PeerId), ch.PeerStatic,
+            ch.Relay.Presence.Any(p => p.Id == ch.PeerId && RemoteAuthorization.RelayPersonKinds.Contains(p.Kind)));
 }
 
 public sealed record PushOptions
@@ -174,6 +176,9 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     readonly HashSet<string> groupAlertOwed = new(StringComparer.Ordinal);
     readonly SemaphoreSlim wake = new(0);
     IPushSender? sender;
+    long accountGeneration;
+    // The account the host last signed in as (null until a sign-in while running).
+    string? signedIn;
     // A sender whose connection failed a push: nothing more is tried on it, and the next
     // Attach (a new connection) sends what it could not.
     IPushSender? broken;
@@ -289,9 +294,11 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
 
     public int Subscribers => store.Count;
 
-    bool MayNotify(PushSubscriber subscriber) => trust is not { Enabled: true } ||
-        (subscriber.Grant is { Role: TrustedPeerStore.Person } grant && trust.Store.Current(grant, store.Account)
-            && BlobFormat.FromBase64Url(grant.PublicKey) is { } key && Wire.DeviceId(key) == subscriber.Device);
+    bool CurrentPersonGrant(string device, TrustedPeerLease? grant) => trust is not { Enabled: true } ||
+        (grant is { Role: TrustedPeerStore.Person } && trust.Store.Current(grant, store.Account)
+            && BlobFormat.FromBase64Url(grant.PublicKey) is { } key && Wire.DeviceId(key) == device);
+
+    bool MayNotify(PushSubscriber subscriber) => CurrentPersonGrant(subscriber.Device, subscriber.Grant);
 
     public void RevalidateTrust()
     {
@@ -304,11 +311,35 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 store.RemoveIfEndpoint(subscriber.Device, subscriber.Endpoint);
                 Forget(subscriber.Device);
             }
+            var lapsed = store.AllApns.Where(r => !CurrentPersonGrant(r.Device, r.Grant)).ToList();
+            if (lapsed.Count == 0) { apnsRetryDelay = ApnsRetryFirst; return; }
+            var now = time.GetUtcNow();
+            if (now < apnsRetryAt) { return; }
+            try
+            {
+                store.RemoveApnsMany(lapsed);
+                apnsRetryDelay = ApnsRetryFirst;
+            }
+            catch (InvalidOperationException)
+            {
+                // Restored on disk and in memory; tried again after a growing pause, not on
+                // every trust change, and List and send already leave these out.
+                log($"could not remove {lapsed.Count} native registration(s) after a lost grant; retrying in {apnsRetryDelay}");
+                apnsRetryAt = now + apnsRetryDelay;
+                apnsRetryDelay = TimeSpan.FromTicks(Math.Min(apnsRetryDelay.Ticks * 2, ApnsRetryMost.Ticks));
+            }
         }
     }
 
+    static readonly TimeSpan ApnsRetryFirst = TimeSpan.FromMinutes(1);
+    static readonly TimeSpan ApnsRetryMost = TimeSpan.FromMinutes(5);
+    DateTimeOffset apnsRetryAt;
+    TimeSpan apnsRetryDelay = ApnsRetryFirst;
+
     // Outgoing notices not yet sent; tests read it.
     internal int Pending { get { lock (gate) { return outbox.Count; } } }
+    internal Action? BeforeNativeRequest { get; set; }
+    internal Action? BeforeBrowserRequest { get; set; }
 
     public void Start()
     {
@@ -317,21 +348,61 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         loop = Task.Run(() => RunAsync(stop.Token));
     }
 
+    // The host signed in as this account. Even a return to the same account discards what
+    // was begun under the one in between, so a native request in flight is not saved. A fresh
+    // credential for the account already signed in is no change: what is in flight goes through.
+    public void AccountChanged(string accountId)
+    {
+        lock (gate)
+        {
+            var same = (signedIn ?? store.Account) == accountId;
+            signedIn = accountId;
+            if (!same) { Bind(accountId); }
+        }
+        Signal();
+    }
+
+    // Program's account switch: the push file is kept to the new account even with push off,
+    // so a later start as the old account cannot bring its registrations back.
+    public static void AccountChanged(PushNotifier? push, string path, string accountId, Action<string>? log = null)
+    {
+        if (push is not null) { push.AccountChanged(accountId); }
+        else { _ = PushStore.Load(path, accountId, log); }
+    }
+
+    // Program's start: the push file is kept to the signed-in account; the setting decides only whether a notifier runs.
+    internal static PushNotifier? Open(bool enabled, string path, string? accountId, Func<PushStore, PushNotifier> create, Action<string>? log = null)
+    {
+        var store = PushStore.Load(path, accountId, log);
+        return enabled ? create(store) : null;
+    }
+
+    void Bind(string accountId)
+    {
+        Interlocked.Increment(ref accountGeneration);
+        if (store.Account == accountId) { return; }
+        var dropped = store.Bind(accountId);
+        if (dropped > 0) { log($"signed in to another account: dropped {dropped} push subscription(s)"); }
+        outbox.Clear();
+        shownOn.Clear();
+        // The new account's devices have heard nothing yet.
+        signInSent.Clear();
+    }
+
     // A new relay connection. Subscriptions saved for another account are dropped, and
     // anything the previous connection could not send goes now.
     public void Attach(IPushSender next)
     {
         lock (gate)
         {
-            if (store.Account != next.AccountId)
+            // A connection that began before a sign-in still carries the account before: it
+            // never rebinds to it; the reconnect as the new account follows.
+            if (signedIn is not null && next.AccountId != signedIn)
             {
-                var dropped = store.Bind(next.AccountId);
-                if (dropped > 0) { log($"signed in to another account: dropped {dropped} push subscription(s)"); }
-                outbox.Clear();
-                shownOn.Clear();
-                // The new account's devices have heard nothing yet.
-                signInSent.Clear();
+                log("ignored a relay connection for the account before the sign-in");
+                return;
             }
+            if (store.Account != next.AccountId) { Bind(next.AccountId); }
             sender = next;
             broken = null;
         }
@@ -505,31 +576,48 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         }
     }
 
+    // Whether hello offers push.apns: with pins on, only a channel leased to a person; with pins
+    // off, only a device the relay lists under a person kind may use it, so only one is offered it.
+    public bool OffersApns(SecureChannel channel) => trust?.Enabled == true
+        ? trust.ChannelLease(channel)?.Role == TrustedPeerStore.Person : PushPeer.Of(channel).IsPerson;
+
     // push.subscribe, push.unsubscribe and push.list; null for any other op. Only a channel
     // through the relay can carry them: the account boundary they rely on is the relay's, and
     // an app on this machine needs no Web Push to hear from its own host.
     public Task<object?> HandleAsync(IProtocolChannel channel, string op, JsonElement data) =>
         Task.FromResult(!op.StartsWith("push.", StringComparison.Ordinal) ? null
-            : channel is SecureChannel secure ? Handle(PushPeer.Of(secure), op, data)
+            : channel is SecureChannel secure ? Handle(PushPeer.Of(secure), op, data,
+                op is ApnsPushRequest.Subscribe or ApnsPushRequest.Unsubscribe or ApnsPushRequest.List ? secure : null)
             : throw new InvalidOperationException("notifications are for devices that reach this host through the relay"));
 
-    internal object? Handle(PushPeer peer, string op, JsonElement data)
+    internal object? Handle(PushPeer peer, string op, JsonElement data, SecureChannel? channel = null)
     {
-        if (op is not (Ops.PushSubscribe or Ops.PushUnsubscribe or Ops.PushList)) { return null; }
+        if (op is not (Ops.PushSubscribe or Ops.PushUnsubscribe or Ops.PushList
+            or ApnsPushRequest.Subscribe or ApnsPushRequest.Unsubscribe or ApnsPushRequest.List)) { return null; }
         // Push goes straight to a device, around the relay's account boundary, so the host
         // keeps it itself: only a device of the account this host is signed in to, which that
         // account's relay connection lists, may register, list or remove.
+        var generation = Volatile.Read(ref accountGeneration);
         var account = store.Account;
         if (account is null || peer.AccountId != account || !peer.InAccount)
         {
             throw new InvalidOperationException("notifications are only for devices of this host's own account");
         }
-        var grant = trust?.Enabled == true ? trust.Lease(peer.PublicKey, peer.AccountId) : null;
+        var grant = trust?.Enabled == true
+            ? channel is null ? trust.Lease(peer.PublicKey, peer.AccountId) : trust.ChannelLease(channel)
+            : null;
         if (trust?.Enabled == true && (grant?.Role != TrustedPeerStore.Person
             || peer.PublicKey is null || Wire.DeviceId(peer.PublicKey) != peer.Device))
         {
             throw new InvalidOperationException("notifications require a current full-key person pin");
         }
+        var native = op is ApnsPushRequest.Subscribe or ApnsPushRequest.Unsubscribe or ApnsPushRequest.List;
+        // Native push is for a person's iPhone: with pins off, only a device the relay lists under a person kind.
+        if (native && trust?.Enabled != true && !peer.IsPerson)
+        {
+            throw new InvalidOperationException("native notifications are only for your own phone, browser or app");
+        }
+        if (native) { BeforeNativeRequest?.Invoke(); } else { BeforeBrowserRequest?.Invoke(); }
         switch (op)
         {
             case Ops.PushSubscribe:
@@ -539,6 +627,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                     var name = Clean(request.Device) ?? Clean(peer.Name) ?? "device";
                     lock (gate)
                     {
+                        RequireRegistrationAccount(generation, peer.AccountId);
                         if (trust?.Enabled == true && store.Get(peer.Device)?.Grant != grant) { Forget(peer.Device); }
                         store.Put(new PushSubscriber(peer.Device, name, request.Endpoint, request.Keys.P256dh, request.Keys.Auth, request.App, time.GetUtcNow(), grant, request.Notify));
                     }
@@ -550,14 +639,76 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             case Ops.PushUnsubscribe:
                 {
                     var request = data.ValueKind == JsonValueKind.Object ? Read<PushUnsubscribeRequest>(data, "push.unsubscribe takes an optional endpoint") : new PushUnsubscribeRequest();
-                    var removed = store.Remove(peer.Device, request.Endpoint);
-                    lock (gate) { Forget(peer.Device); }
+                    bool removed;
+                    lock (gate) { RequireRegistrationAccount(generation, peer.AccountId); removed = store.Remove(peer.Device, request.Endpoint); Forget(peer.Device); }
                     if (removed) { log($"push subscription removed by {Clean(peer.Name) ?? peer.Device[..Math.Min(8, peer.Device.Length)]}; {store.Count} left"); }
                     return new PushUnsubscribeResult(removed);
                 }
+            case ApnsPushRequest.Subscribe:
+                {
+                    var request = ReadApns(op, data);
+                    if (request is not { Target: { } target, Token: { } token, KeyId: { } keyId, Keys: { } keys })
+                    {
+                        throw new InvalidOperationException("validated native push request was incomplete");
+                    }
+                    var name = Clean(request.Device) ?? Clean(peer.Name) ?? "device";
+                    int count;
+                    lock (gate)
+                    {
+                        RequireRegistrationAccount(generation, peer.AccountId);
+                        if (!CurrentPersonGrant(peer.Device, grant)) { throw new InvalidOperationException("native push request discarded because the person grant changed"); }
+                        store.PutApns(new ApnsRegistration(peer.Device, name, target, token, keyId, keys.P256dh, keys.Auth, time.GetUtcNow(), grant));
+                        count = store.ApnsCount;
+                    }
+                    log($"APNs registration from {name} ({peer.Device[..Math.Min(8, peer.Device.Length)]}) for {target}; {count} in all");
+                    return new PushSubscribeResult(true, count);
+                }
+            case ApnsPushRequest.Unsubscribe:
+                {
+                    var request = ReadApns(op, data);
+                    if (request.Target is not { } target) { throw new InvalidOperationException("validated native push request had no target"); }
+                    bool removed;
+                    int count;
+                    lock (gate)
+                    {
+                        RequireRegistrationAccount(generation, peer.AccountId);
+                        if (!CurrentPersonGrant(peer.Device, grant)) { throw new InvalidOperationException("native push request discarded because the person grant changed"); }
+                        removed = store.RemoveApns(peer.Device, target);
+                        count = store.ApnsCount;
+                    }
+                    if (removed) { log($"APNs registration removed by {Clean(peer.Name) ?? peer.Device[..Math.Min(8, peer.Device.Length)]} for {target}; {count} left"); }
+                    return new PushUnsubscribeResult(removed);
+                }
+            case ApnsPushRequest.List:
+                ReadApns(op, data);
+                lock (gate)
+                {
+                    RequireRegistrationAccount(generation, peer.AccountId);
+                    if (!CurrentPersonGrant(peer.Device, grant)) { throw new InvalidOperationException("native push request discarded because the person grant changed"); }
+                    return new PushListResult([.. store.AllApns.Where(s => CurrentPersonGrant(s.Device, s.Grant)).Select(s => new PushDevice(s.Device, s.Name, $"apns:{s.Target}", s.Since, s.Device == peer.Device))]);
+                }
             default:
-                return new PushListResult([.. store.All.Select(s => new PushDevice(s.Device, s.Name, ServiceOf(s.Endpoint), s.Since, s.Device == peer.Device))]);
+                lock (gate)
+                {
+                    RequireRegistrationAccount(generation, peer.AccountId);
+                    return new PushListResult([.. store.All.Select(s => new PushDevice(s.Device, s.Name, ServiceOf(s.Endpoint), s.Since, s.Device == peer.Device))]);
+                }
         }
+    }
+
+    // Called under gate: switching away and back still invalidates work from the old binding.
+    void RequireRegistrationAccount(long generation, string account)
+    {
+        if (generation != accountGeneration || account != store.Account)
+        {
+            throw new InvalidOperationException("push registration discarded because the account changed");
+        }
+    }
+
+    static ApnsPushRequest ReadApns(string op, JsonElement data)
+    {
+        try { return ApnsPushRequest.Read(op, data); }
+        catch (JsonException e) { throw new ArgumentException("invalid native push request", e); }
     }
 
     static T Read<T>(JsonElement data, string what)
@@ -783,8 +934,10 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             Outgoing next;
             PushSubscriber sub;
             IPushSender via;
+            long generation;
             lock (gate)
             {
+                generation = accountGeneration;
                 var now = time.GetUtcNow();
                 outbox.RemoveAll(o => o.Created + TimeSpan.FromSeconds(o.Ttl) < now && Dropped(o, "expired", now));
                 var ready = outbox.FirstOrDefault(o => o.NotBefore <= now);
@@ -826,7 +979,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                     while (recent.Count > 0 && now - recent.Peek() >= TimeSpan.FromMinutes(1)) { recent.Dequeue(); }
                     if (recent.Count >= options.MaxPerMinute)
                     {
-                        outbox.Insert(0, next);
+                        if (generation == accountGeneration) { outbox.Insert(0, next); } else { next.Settled?.TrySetResult(); }
                         return NextWake(now);
                     }
                     recent.Enqueue(now);
@@ -838,7 +991,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             {
                 // The relay never said how the push went, but the connection is still up: it may
                 // have gone, so it is tried again later rather than at once.
-                lock (gate) { Sent(next, sub, new PushResult(0, "unreachable")); }
+                lock (gate) { Sent(next, sub, new PushResult(0, "unreachable"), generation); }
                 continue;
             }
             catch (Exception e) when (e is IOException or WebSocketException or ObjectDisposedException or InvalidOperationException or OperationCanceledException)
@@ -848,8 +1001,10 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 lock (gate)
                 {
                     if (sender == via) { broken = via; }
-                    if (MayNotify(sub) && store.Get(sub.Device)?.Grant == sub.Grant
+                    // Not across a sign-in: Bind cleared the outbox of the account it was dequeued under.
+                    if (generation == accountGeneration && MayNotify(sub) && store.Get(sub.Device)?.Grant == sub.Grant
                         && !outbox.Any(o => o.Device == next.Device && o.Session == next.Session)) { outbox.Insert(0, next); }
+                    else if (generation != accountGeneration) { next.Settled?.TrySetResult(); }
                     log($"{Timeline(next)} sent={Ms((next.SentAt ?? time.GetUtcNow()) - QueuedAt(next))} outcome=relay-down");
                     log($"push to {sub.Name} not sent ({e.GetType().Name}); will send after reconnecting");
                     // Still wakes for notices coming due; sending waits for Attach.
@@ -863,14 +1018,15 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 next.Settled?.TrySetResult();
                 continue;
             }
-            lock (gate) { Sent(next, sub, result); }
+            lock (gate) { Sent(next, sub, result, generation); }
         }
     }
 
-    void Sent(Outgoing o, PushSubscriber sub, PushResult r)
+    void Sent(Outgoing o, PushSubscriber sub, PushResult r, long generation)
     {
         var transient = r.Status is 429 or >= 500 || (r.Status == 0 && r.Error is "rate-limited" or "unreachable");
-        var allowed = MayNotify(sub) && store.Get(sub.Device)?.Grant == sub.Grant;
+        // Sent before a sign-in: nothing from the old account is retried or recorded under the new one.
+        var allowed = generation == accountGeneration && MayNotify(sub) && store.Get(sub.Device)?.Grant == sub.Grant;
         var outcome = r.Status is >= 200 and < 300 ? "delivered" : r.Status is 404 or 410 ? "gone" : !allowed ? "not-allowed"
             : transient && o.Attempts + 1 < options.MaxAttempts ? "retrying" : "refused";
         // The push service's status only: its error text stays on the lines below, as before.
@@ -878,8 +1034,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         log($"{Timeline(o)} sent={Ms((o.SentAt ?? answered) - QueuedAt(o))} response={Ms(answered - QueuedAt(o))} status={r.Status} attempt={o.Attempts + 1} outcome={outcome}");
         if (o.Kind == NoticeKind.Question) { NoticeOutcome?.Invoke(new PushNoticeOutcome(o.Device, o.Session, o.Question, o.Kind, outcome)); }
         // Settled unless it is tried again below.
-        if (!transient || o.Attempts + 1 >= options.MaxAttempts || !MayNotify(sub) || store.Get(sub.Device)?.Grant != sub.Grant) { o.Settled?.TrySetResult(); }
-        if (!MayNotify(sub) || store.Get(sub.Device)?.Grant != sub.Grant) { return; }
+        if (!transient || o.Attempts + 1 >= options.MaxAttempts || !allowed) { o.Settled?.TrySetResult(); }
+        if (!allowed) { return; }
         var key = (o.Device, o.Session);
         if (r.Status is >= 200 and < 300)
         {

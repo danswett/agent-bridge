@@ -24,6 +24,7 @@ public sealed class RemoteAuthorization : IDisposable
         HistoryProtocol.Op, ThumbnailProtocol.Op, QuestionProtocol.Op,
         Ops.AttachmentStart, Ops.AttachmentChunk, Ops.AttachmentDiscard,
         Ops.PushSubscribe, Ops.PushUnsubscribe, Ops.PushList,
+        ApnsPushRequest.Subscribe, ApnsPushRequest.Unsubscribe, ApnsPushRequest.List,
         LaunchProtocol.Options, LaunchProtocol.Launch, TrustProtocol.Answer,
         UsageProtocol.Get, UsageProtocol.Subscribe,
         UpdateProtocol.Get, UpdateProtocol.Subscribe, UpdateProtocol.Check, UpdateProtocol.Install,
@@ -67,6 +68,10 @@ public sealed class RemoteAuthorization : IDisposable
 
     public TrustedPeerLease? Lease(byte[]? key, string? account) =>
         key is null ? null : Store.Find(key, account);
+
+    // Dispatched work must retain its channel's authorization, never adopt a reapproved pin.
+    internal TrustedPeerLease? ChannelLease(SecureChannel channel) =>
+        leases.TryGetValue(channel, out var lease) ? lease : null;
 
     public bool Allows(SecureChannel channel)
     {
@@ -113,7 +118,7 @@ public sealed class RemoteAuthorization : IDisposable
 
     bool RestrictionsOff() => restrictionsOff?.Invoke() == true;
 
-    static readonly HashSet<string> RelayPersonKinds = ["app", "pwa", "phone"];
+    internal static readonly IReadOnlySet<string> RelayPersonKinds = new HashSet<string>(["app", "pwa", "phone"]);
 
     public bool PersonKey(string? publicKey) => !Enabled ||
         (publicKey is not null && Store.FindEncoded(publicKey, StoreAccount())?.Role == TrustedPeerStore.Person);
