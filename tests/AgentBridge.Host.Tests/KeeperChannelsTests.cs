@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Inbox.Adapters.Copilot;
 using AgentBridge.Inbox.Keeper;
 using AgentBridge.Transport;
 using Xunit;
@@ -242,6 +243,45 @@ public sealed class KeeperChannelsTests
         Assert.NotNull(channels.ContextOf(Session, now));
         fail = true;
         Assert.Null(channels.ContextOf(Session, now));
+        Assert.Null(channels.UsageOf(Session, now));
+    }
+
+    // #9758 N10c: a newer host reading an older keeper's usage (no lastCall, no total) keeps both unknown, never 0, and its context use stands;
+    // a newer keeper's are taken whole, a malformed one is unknown alone, and a restarted keeper's total (a new since) replaces the old.
+    [Fact]
+    public void The_last_call_and_total_are_unknown_from_an_older_keeper_and_taken_from_a_newer_one()
+    {
+        var channels = Channels();
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        var now = DateTimeOffset.Parse("2026-12-24T09:05:00Z");
+        JsonElement With(object usage)
+        {
+            var data = KeeperTurnReport.Payload(request, null);
+            data["usage"] = System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize(usage));
+            return JsonSerializer.SerializeToElement(data);
+        }
+
+        channels.Report(keeper, With(new { used = 1200, size = 200000 }), now);
+        Assert.Equal(new KeeperUsage(1200, 200000, null, null), channels.UsageOf(Session, now));
+        Assert.Equal(0.6, channels.ContextOf(Session, now)?.Percent);
+
+        var since = now.AddHours(-1);
+        var full = new KeeperUsage(1200, 200000, new AcpCall("m", 10, 2, null, null), new AcpTotal(3, 30, 6, null, null, since));
+        channels.Report(keeper, JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null, full)), now);
+        Assert.Equal(full, channels.UsageOf(Session, now));
+
+        foreach (var (call, total) in new (object, object)[] { (new { inputTokens = -1 }, new { calls = 0, since = since.ToString("O") }),
+            (new { model = 7 }, new { calls = 1 }), (new { outputTokens = 1.5 }, new { calls = 1, since = "yesterday" }), (3, new { calls = 1, since = since.ToString("O"), inputTokens = "9" }) })
+        {
+            channels.Report(keeper, With(new { used = 1200, size = 200000, lastCall = call, total }), now);
+            Assert.Equal(new KeeperUsage(1200, 200000, null, null), channels.UsageOf(Session, now));
+        }
+
+        var restarted = full with { Total = new(1, 5, 1, null, null, now) };
+        channels.Report(keeper, JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null, restarted)), now);
+        Assert.Equal(restarted, channels.UsageOf(Session, now));
+        Assert.Null(channels.UsageOf(Session, now + KeeperTurnReport.Stale));
     }
 
     // A connection that broke between the open check and the send is the same as none: the stop then terminates the keeper.

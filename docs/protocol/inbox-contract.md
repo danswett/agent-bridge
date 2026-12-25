@@ -428,14 +428,15 @@ The runtime runs the schedule; the keeper makes it survive a restart.
 
 On every event that changes it, the keeper publishes one record per session:
 
-`{turn: idle|running(origin), backgroundWork, openQuestion, schedules[], commands[], config{model,mode,effort,contextTier,allowAll}, configOptions[], usage{used,size,lastCall}}`
+`{turn: idle|running(origin), backgroundWork, openQuestion, schedules[], commands[], config{model,mode,effort,contextTier,allowAll}, configOptions[], usage{used,size,lastCall,total}}`
 
 - `configOptions[]` is `{id, current, allowed[]}` per runtime config option. It is re-published on every `config_option_update` and after a model change, because the model changes the effort and context domains.
 - The app and PWA change an option with the host op `session.setConfig {sessionId, option, value}`, advertised by the capability `session.setConfig`. The keeper applies it through `session/set_config_option`. A refusal (unknown option, value outside `allowed`, the runtime refused it, or no answer within the per-call bound) returns `{refused, reason}` with a reason the client can display as is; nothing is retried.
 
 - The host session source feeds the record into `SessionState`/`SessionTracker` and an `IUsageCollector`, so the list, PWA and HA consume it without changes.
 - `backgroundWork` is nonzero between `assistant.idle` and `session.idle`, or while a subagent event with an `agentId` is open.
-- `usage` sums `assistant.usage`. It never depends on `session.usage_checkpoint`, which can be omitted.
+- `usage` `used` and `size` are the context window from the latest `usage_update`; `lastCall` is the latest `assistant.usage` (a subagent's too); `total` sums every `assistant.usage` with `calls` and `since`, counted since the keeper started (a keeper restart starts a new total with a new `since`, never a silent reset). A token count never reported is absent, never 0. None of it depends on `session.usage_checkpoint`, which can be omitted.
+- Until this record lands, `usage` rides `keeper.turn` (§6, #9758), each part left out while unknown: the host shows a fresh one as the headless session's `contextUse`, and a host reading an older keeper's report without `lastCall` or `total` keeps them unknown, never 0. The usage monitor needs nothing from the keeper: a headless Copilot session is in the session source like a typed one, so it paces `IUsageCollector` the same way (arrival, busy pace, the collector's hold released).
 
 ### 11.4a Headless transcript (row 16)
 
@@ -469,7 +470,7 @@ Status: **S** = supported today, **P** = planned slice, **O** = owned elsewhere.
 | 7 | Permissions/folder trust | S/P | Keep the #5144 rule. Send `interactive:false` explicitly and opt in to `approveReadOnlyShellCommands`. Map the launch `--allow-all` to the `allow_all` config option. N7b: after `session/new` or `session/load`, and before any other option or prompt, `allow_all` is set to match the launch (on for allowAll, off for Ask; never widened). A refused or unanswered set fails the launch, and so does an Ask launch whose advertised `allow_all` has no off value. A runtime that does not advertise `allow_all` keeps the spawn flag alone, and this is logged. That is safe for Ask: an Ask spawn carries no allow flag, and `AcpPermissions` refuses a start that would. Values are never mapped by guess, and the ACP `allow_all` shape is unverified. | NATIVE N7 |
 | 8 | Hooks → HA bridge | P | N8 first probes whether `preToolUse`/`agentStop` hooks run under ACP. If they do, nothing is added. If not, the keeper emits the bridge events from `assistant.idle`, elicitation and permission requests, **exactly once** per event, keyed by turn and request. | NATIVE N8 |
 | 9 | Background agents/async shells | P | §11.4 `backgroundWork`; subagent events carry an `agentId`. | NATIVE N9 + SESSIONLIST |
-| 10 | Usage | P | §11.4 `usage` into `IUsageCollector`. | NATIVE N10 + SESSIONLIST |
+| 10 | Usage | S | Context window use, the last call and the total since the keeper started ride `keeper.turn` `usage` (§6, §11.4); the host shows a fresh one as the session's `contextUse`. The account allowance is paced by `IUsageCollector` exactly as for a typed session. | NATIVE N10 (#9758) |
 | 11 | Launch attachments | P | Stop refusing them. Attachments become resource content blocks in the first `session/prompt`, journaled with it so the #7803 hold covers them. A machine that accepts them advertises the launch capability `launch.headlessAttachments`; size, count and type limits are those of a typed launch, enforced by the same check. | NATIVE N11 + APPUI |
 | 12 | Resume/transfer | P | Keeper `session/load` already works. Launch resume follows #7782 option (a) under the #7992 fence, and §11.3 re-arms schedules. | NATIVE (#7782), UPDATES |
 | 13 | First prompt lost | P | #7803 / #7922. | UPDATES |

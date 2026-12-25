@@ -1137,14 +1137,20 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             return (true, FirstMalformed());
         }
     }
-    // Under gate: an assistant.usage (a model call, a subagent's included) is the last call. Its token counts are each optional.
+    // Under gate: an assistant.usage (a model call, a subagent's included) is the last call, and is added to the total. Its token counts are
+    // each optional.
     bool Called(JsonElement data)
     {
         if (data.ValueKind != JsonValueKind.Object || !Tokens(data, "inputTokens", out var input) || !Tokens(data, "outputTokens", out var output)
             || !Tokens(data, "cacheReadTokens", out var read) || !Tokens(data, "cacheWriteTokens", out var write)) { return FirstMalformed(); }
-        usage = (usage ?? new(null, null, null)) with { LastCall = new(Text(data, "model"), input, output, read, write) };
+        var total = usage?.Total is { } t
+            ? new AcpTotal(t.Calls + 1, Sum(t.InputTokens, input), Sum(t.OutputTokens, output), Sum(t.CacheReadTokens, read), Sum(t.CacheWriteTokens, write), t.Since)
+            : new AcpTotal(1, input, output, read, write, Clock());
+        usage = (usage ?? new(null, null, null)) with { LastCall = new(Text(data, "model"), input, output, read, write) }; _ = total;
         return false;
     }
+    // A part no call reported stays unknown (null), never 0.
+    static long? Sum(long? sum, long? n) => n is { } x ? (sum ?? 0) + x : sum;
     bool FirstMalformed() => !usageLogged && (usageLogged = true);
     // A token count: absent (or null) is n = null and fine; present, it must be a whole nonnegative number.
     static bool Tokens(JsonElement e, string name, out long? n)
@@ -1431,8 +1437,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
 
 // #8288 row 10 (N10a): the session's usage as the runtime last reported it. Used and Size (tokens in the context window, and its size) come
 // from usage_update; LastCall from the latest assistant.usage, a subagent's included. A part never reported is null: unknown, never 0.
-public sealed record AcpUsage(long? Used, long? Size, AcpCall? LastCall);
+// Total (#9758 N10c): every assistant.usage this runtime saw summed, since Since (its first). It is counted since this keeper started: a
+// keeper restart (a resumed session too) starts a new total with a new Since, never one that continues or looks like the old.
+public sealed record AcpUsage(long? Used, long? Size, AcpCall? LastCall, AcpTotal? Total = null);
 public sealed record AcpCall(string? Model, long? InputTokens, long? OutputTokens, long? CacheReadTokens, long? CacheWriteTokens);
+public sealed record AcpTotal(long Calls, long? InputTokens, long? OutputTokens, long? CacheReadTokens, long? CacheWriteTokens, DateTimeOffset Since);
 
 // An open permission question as a person sees it: what the tool call would do, and the options the agent offered (allow once, always
 // allow, deny, ...). Answering means choosing one optionId.

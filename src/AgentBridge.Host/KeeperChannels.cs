@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
+using AgentBridge.Inbox.Adapters.Copilot;
 using AgentBridge.Inbox.Keeper;
 using AgentBridge.Transport;
 
@@ -114,22 +115,52 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
 
     // N10b: a session's context use from its keeper's fresh usage report; null when unknown, with no keeper connected or once stale. Optional on a
     // roster row, so it never costs the roster (#9772 CCR): with no usage cached the inbox is not asked, and a lookup that fails is unknown.
-    public AgentBridge.Protocol.ContextWindowUse? ContextOf(string session, DateTimeOffset now)
-    {
-        if (usages.IsEmpty) { return null; }
-        Guid? launch;
-        try { launch = launchOf(session); }
-        catch (Exception e) when (e is not OperationCanceledException) { return null; }
-        return launch is { } request && usages.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale
-            ? new(report.Usage.Size, report.Usage.Used, 100.0 * report.Usage.Used / report.Usage.Size, "complete") : null;
-    }
+    public AgentBridge.Protocol.ContextWindowUse? ContextOf(string session, DateTimeOffset now) =>
+        UsageOf(session, now) is { } u ? new(u.Size, u.Used, 100.0 * u.Used / u.Size, "complete") : null;
 
-    // Other members, which a newer keeper may add (lastCall, §11.4), are ignored.
+    // N10c: its last call and its total since the keeper started, each null when absent (an older keeper) or malformed: unknown, never 0.
+    // Other members a newer keeper may add are ignored.
     static KeeperUsage? Usage(JsonElement data) =>
         data.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object
         && u.TryGetProperty("used", out var a) && a.ValueKind == JsonValueKind.Number && a.TryGetInt64(out var used)
         && u.TryGetProperty("size", out var b) && b.ValueKind == JsonValueKind.Number && b.TryGetInt64(out var size)
         && used >= 0 && size > 0 && used <= size ? new(used, size) : null;
+
+    static AcpCall? LastCall(JsonElement u) =>
+        u.TryGetProperty("lastCall", out var c) && c.ValueKind == JsonValueKind.Object && Tokens(c) is { } n
+        && (!c.TryGetProperty("model", out var m) || m.ValueKind == JsonValueKind.String)
+            ? new(c.TryGetProperty("model", out m) ? m.GetString() : null, n[0], n[1], n[2], n[3]) : null;
+
+    static AcpTotal? Total(JsonElement u) =>
+        u.TryGetProperty("total", out var t) && t.ValueKind == JsonValueKind.Object && Tokens(t) is { } n
+        && t.TryGetProperty("calls", out var k) && k.ValueKind == JsonValueKind.Number && k.TryGetInt64(out var calls) && calls > 0
+        && t.TryGetProperty("since", out var s) && s.ValueKind == JsonValueKind.String
+        && DateTimeOffset.TryParseExact(s.GetString(), "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out var since)
+            ? new(calls, n[0], n[1], n[2], n[3], since) : null;
+
+    // Each token count: absent is unknown (null); present, a whole nonnegative number, or the whole object is refused.
+    static long?[]? Tokens(JsonElement o)
+    {
+        var n = new long?[KeeperTurnReport.TokenNames.Length];
+        for (var i = 0; i < n.Length; i++)
+        {
+            if (!o.TryGetProperty(KeeperTurnReport.TokenNames[i], out var v)) { continue; }
+            if (v.ValueKind != JsonValueKind.Number || !v.TryGetInt64(out var x) || x < 0) { return null; }
+            n[i] = x;
+        }
+        return n;
+    }
+
+    // N10c: a session's usage from its keeper's fresh report (its context use, last call and total since the keeper started); null when
+    // unknown, with no keeper connected or once stale. Never costs its caller: with none cached the inbox is not asked, and a failed lookup is unknown.
+    public KeeperUsage? UsageOf(string session, DateTimeOffset now)
+    {
+        if (usages.IsEmpty) { return null; }
+        Guid? launch;
+        try { launch = launchOf(session); }
+        catch (Exception e) when (e is not OperationCanceledException) { return null; }
+        return launch is { } request && usages.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Usage : null;
+    }
 
     // The open turn last reported, however old: what the log names as holding an update.
     public (KeeperTurn Turn, DateTimeOffset At)? ReportedTurnOf(string session) =>
