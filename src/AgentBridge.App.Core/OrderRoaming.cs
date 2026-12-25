@@ -165,7 +165,7 @@ public enum OrderRoamState { Off, Waiting, Synced, NotFullySynced, Unavailable }
 
 // Your order roams on Windows (#759 W4), rule for rule pwa/js/order-roam-wire.js: on and connected, the
 // keyring, then a pull now and every PullEvery, an own edit pushed PushDelay after the last, and what
-// arrives drawn only while the list is quiet. Off or signed out forgets the key and the floors. Each account roams
+// arrives drawn only while the list is quiet. Off or signed out forgets the floors, and the key once its own wrap backs it. Each account roams
 // its own order, only once that account chose it, and off draws this device's own again (SessionOrder.UseAccount, #759 W7). Timers
 // fire off the UI thread, so their work goes through post. The relay sends no record-change push yet,
 // so OnChanged is not wired: the periodic pull stands in for it.
@@ -318,7 +318,12 @@ public sealed class OrderRoaming
             var (relay, account) = connection();
             Saw(state(), relay, account, () => (records(relay), identity()));
         }
-        changed(() => post(Update));
+        // Each change is read when it happens, so a sign-out queued behind a reconnect is still seen as one.
+        changed(() =>
+        {
+            var (s, (relay, account)) = (state(), connection());
+            post(() => Saw(s, relay, account, () => (records(relay), identity())));
+        });
         post(Update);
     }
 
@@ -362,6 +367,8 @@ public sealed class OrderRoaming
             Report(got.State == AccountKeyringState.Waiting ? OrderRoamState.Waiting : OrderRoamState.Unavailable);
             return;
         }
+        await Backed(guarded, identity, account, mine);
+        if (mine != run) { return; }
         if (floors?.Epoch != epochKey.Epoch) { floors = new(epochKey.Epoch); }
         var sealer = new OrderSealer(epochKey, account, identity.DeviceId, floors, time);
         sync = new(new CommitTransport(new OrderTransport(guarded), sealer), sealer, guarded, time);
@@ -376,10 +383,23 @@ public sealed class OrderRoaming
         try
         {
             var guarded = new Guarded(this, mine, records);
-            await new AccountKeyring(guarded, identity, account, guarded).PullAsync();
+            if ((await new AccountKeyring(guarded, identity, account, guarded).PullAsync()).State == AccountKeyringState.Ready)
+            {
+                await Backed(guarded, identity, account, mine);
+            }
         }
         catch (Exception e) when (e is not OutOfMemoryException) { }
         finally { serving = false; }
+    }
+
+    // The account whose key this device's own wrap is known to back on the relay (account-key.md §4). Until a pass sees
+    // that wrap, the kept key may be the only copy (a staged create, or a self-wrap that failed), so Stop keeps it.
+    string? backed;
+
+    async Task Backed(Guarded guarded, AccountKeyringIdentity identity, string account, int mine)
+    {
+        var wrap = await guarded.GetAsync(AccountKeyring.KeywrapKind, identity.DeviceId);
+        if (mine == run && wrap.Error is null) { backed = account; }
     }
 
     sealed class CommitTransport(IOrderTransport inner, OrderSealer sealer) : IOrderTransport
@@ -418,6 +438,8 @@ public sealed class OrderRoaming
         public Task<byte[]?> GetAsync(string key) => owner.kept.GetAsync(key);
         public Task PutAsync(string key, byte[] value) => Live ? owner.kept.PutAsync(key, value) : Task.CompletedTask;
         public Task DeleteAsync(string key) => owner.kept.DeleteAsync(key);
+        // Passes over the same kept store share one gate, whichever adapter reached it.
+        public object Scope => owner.kept.Scope;
 
         public string Read() => store.Read();
         public bool Staged => store.Staged;
@@ -477,7 +499,9 @@ public sealed class OrderRoaming
     async Task Stop()
     {
         floors = null;
-        if (last is { } account) { await kept.DeleteAsync(AccountKeyring.StoreKey(account)); }
+        var proven = backed == last;
+        backed = null;
+        if (last is { } account && proven) { await kept.DeleteAsync(AccountKeyring.StoreKey(account)); }
     }
 
     void Timers()

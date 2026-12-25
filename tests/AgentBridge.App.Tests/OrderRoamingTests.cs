@@ -16,7 +16,7 @@ public sealed class OrderRoamingTests
     sealed class Records : IAccountRecords
     {
         public readonly Dictionary<string, (long Version, byte[] Body)> Rows = [];
-        public int Calls, OrderPuts, FailOrderPuts;
+        public int Calls, OrderPuts, FailOrderPuts, FailWrapPuts;
         public Func<RecordResult>? Answer;
         public TaskCompletionSource? Hold;
         public async Task<RecordResult> GetAsync(string kind, string id)
@@ -30,6 +30,7 @@ public sealed class OrderRoamingTests
             Calls++;
             if (Answer is not null) { return Task.FromResult(Answer()); }
             if (kind == "order" && FailOrderPuts > 0) { FailOrderPuts--; return Task.FromResult(new RecordResult("transport", 0, null)); }
+            if (kind == AccountKeyring.KeywrapKind && FailWrapPuts > 0) { FailWrapPuts--; return Task.FromResult(new RecordResult("transport", 0, null)); }
             if (kind == "order") { OrderPuts++; }
             var version = Rows.TryGetValue($"{kind}/{id}", out var r) ? r.Version : 0;
             if (version != expected) { return Task.FromResult(new RecordResult("conflict", version, null)); }
@@ -47,14 +48,14 @@ public sealed class OrderRoamingTests
         public bool Quiet = true;
         public int Redraws, Asked;
 
-        public Device(TimeProvider time, string? bound = Account)
+        public Device(TimeProvider time, string? bound = Account, Action<Action>? post = null)
         {
             var key = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
             var p = key.ExportParameters(false);
             Identity = new(Codec.Hex(SHA256.HashData([4, .. p.Q.X!, .. p.Q.Y!]).AsSpan(0, 16)), key);
             Order.UseAccount(bound);
             Order.Arrange(List);
-            Roaming = new(Order, time, () => { Asked++; return Quiet; }, () => Redraws++, kept: Kept);
+            Roaming = new(Order, time, () => { Asked++; return Quiet; }, () => Redraws++, post, Kept);
         }
 
         public Task<AccountKeyringPull> Keyring(Records records) => new AccountKeyring(records, Identity, Account, Kept).PullAsync();
@@ -401,6 +402,68 @@ public sealed class OrderRoamingTests
         Saw(FleetState.SignedOut);
         await Until(() => !a.HoldsKey);
         Assert.Equal(((string?)null, false, OrderRoamState.Off, Account, false), (a.Roaming.Account, a.Roaming.Enabled, a.Roaming.State, a.Order.Account, a.Roaming.Running));
+    }
+
+    // #9985 item 1: each link change is read when it happens, so a sign-out and a reconnect queued together still forget the key.
+    [Fact]
+    public async Task A_sign_out_and_a_reconnect_queued_together_still_forget_the_key()
+    {
+        var queue = new Queue<Action>();
+        void Drain() { while (queue.TryDequeue(out var next)) { next(); } }
+        var a = new Device(time, post: queue.Enqueue);
+        a.Roaming.SetOptedIn([Account]);
+        var (state, relay, account) = (FleetState.Connected, (object?)new object(), (string?)Account);
+        Action? changed = null;
+        a.Roaming.Follow(() => state, () => (relay, account), _ => records, () => a.Identity, h => changed = h);
+        Drain();
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        (state, relay, account) = (FleetState.SignedOut, null, null);
+        changed!();
+        (state, relay, account) = (FleetState.Connected, new object(), "67890");
+        changed();
+        Drain();
+        await Until(() => !a.HoldsKey);
+    }
+
+    // #9985 item 2: the roaming's keyring passes take the kept store's gate, the one any other pass over it takes.
+    [Fact]
+    public async Task A_roaming_keyring_pass_holds_the_kept_stores_gate()
+    {
+        var a = new Device(time);
+        a.Roaming.SetOptedIn([Account]);
+        var hold = records.Hold = new();
+        a.Connect(records);
+        Assert.Equal(1, AccountKeyring.GatesHeld(a.Kept));
+        records.Hold = null;
+        hold.SetResult();
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        Assert.Equal(0, AccountKeyring.GatesHeld(a.Kept));
+    }
+
+    // #9985 item 8: a key only this device may hold (a staged create, or one whose own wrap never landed) survives sign-out.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Signing_out_keeps_a_key_no_wrap_yet_backs(bool staged)
+    {
+        var a = new Device(time);
+        a.Roaming.SetOptedIn([Account]);
+        if (staged)
+        {
+            await a.Kept.PutAsync(AccountKeyring.StoreKey(Account), [.. new byte[48], 1]);
+            records.Hold = new();
+            a.Connect(records);
+        }
+        else
+        {
+            records.FailWrapPuts = 1;
+            a.Connect(records);
+            await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        }
+        a.Roaming.SignedOut();
+        await Task.Delay(50);
+        Assert.True(a.HoldsKey);
+        records.Hold?.TrySetResult();
     }
 
     [Fact]
