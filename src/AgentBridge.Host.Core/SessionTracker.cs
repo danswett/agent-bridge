@@ -209,6 +209,9 @@ internal sealed class SessionTracker
                 : outcome == TailOutcome.Unchanged && _anchor is { } kept ? kept : _anchor = _tail.Anchor;
             _undated |= _tail.Epoch != _epoch;
             _epoch = _tail.Epoch;
+            // A replay that reset the parser and then failed: its default Idle is no evidence, and a running turn shown idle can be
+            // cancelled (StuckTurnCancelService reads the snapshot). The last build stands until a replay parses through.
+            if (_tail.Replaying && _built is { } before) { FinishMainText(); return before; }
             changed |= outcome is TailOutcome.Appended or TailOutcome.Restarted or TailOutcome.Unreadable;
             // A nested Claude delegate's start and parent are written only beside the session's
             // transcript; one can exist only once a delegate of the session's does.
