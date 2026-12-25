@@ -3904,10 +3904,10 @@ only, the same fields and rules; the native form is that track's decision.
    - **Not remembered:** First message, attachments, the Resume or transfer pick and Fleet name
      (rule 5 suggests a fresh one). Headless and May start agents follow their own rules below,
      not this memory.
-   - **Today** both clients remember all of these. Account is remembered as today's Profile,
-     its offered id only, and carries over when #7720 makes Profile the Account picker. The
-     Windows app offers rule 7's Approve a folder; the phone shows the CLI approval hint until
-     its #7711 slice lands.
+   - **Today** both clients remember all of these but Account, which waits for #7720. Until then
+     they remember the Profile pick (its offered id only), and #7720 drops that memory when it
+     removes Profile: it never carries into Account. The Windows app offers rule 7's Approve a
+     folder; the phone shows the CLI approval hint until its #7711 slice lands.
    - **Permissions defaults to Allow all** (Q5, Phase 1 grantless) when nothing is remembered,
      in the Windows app now and on the phone with its #7711 slice, and the host's
      `launch.permissions` default becomes `allowAll` with #7711
