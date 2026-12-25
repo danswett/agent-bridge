@@ -587,6 +587,23 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"launch.options: a change notice failed: {e.GetType().Name}"); }
     }
 
+    // #7698 S2b: a change no event marks, at the time it is due (a trust question stops making the machine busy after TrustBusyFor).
+    readonly List<ITimer> due = [];
+
+    void StaleAt(DateTimeOffset at)
+    {
+        lock (versionGate)
+        {
+            ITimer? timer = null;
+            timer = options.Time.CreateTimer(_ =>
+            {
+                lock (versionGate) { if (timer is not null && due.Remove(timer)) { timer.Dispose(); } }
+                OptionsStale();
+            }, null, (at - options.Time.GetUtcNow()).Add(TimeSpan.FromMilliseconds(1)) is { Ticks: > 0 } wait ? wait : TimeSpan.FromMilliseconds(1), Timeout.InfiniteTimeSpan);
+            due.Add(timer);
+        }
+    }
+
     // A session that came, went or changed model: the resumable list and each agent's models follow the live sessions.
     bool Moved(SessionChange change)
     {
@@ -2801,6 +2818,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         if (question == StartupQuestion.Trust) { p.TrustAt ??= now; }
                         p.Question = question;
                         OptionsStale();
+                        if (p.TrustAt is { } asked) { StaleAt(asked + options.TrustBusyFor); }
                         if (question == StartupQuestion.Trust)
                         {
                             p.TrustAt ??= now;
