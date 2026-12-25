@@ -757,7 +757,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         var (idle, busy) = (await Named(headless), await Named(headless));
         foreach (var k in new[] { idle, busy })
         {
-            var ends = System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends));
+            var ends = System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends));
             Assert.NotNull(headless.Channels.Report(k.Channel, ends, DateTimeOffset.UtcNow));
         }
         void Answer((Guid Key, string Session, KeeperChannelsTests.Chan Channel) k, bool ending, string? turn = null) => Assert.NotNull(headless.Channels.EndResult(k.Channel,
@@ -798,7 +798,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         foreach (var k in new[] { ending, open, silent })
         {
             Assert.NotNull(headless.Channels.Report(k.Channel, System.Text.Json.JsonSerializer.SerializeToElement(
-                AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
+                AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
         }
         void Answer((Guid Key, string Session, KeeperChannelsTests.Chan Channel) k, bool yes, string? turn = null) => Assert.NotNull(headless.Channels.EndResult(k.Channel,
             System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(k.Key, yes, turn))));
@@ -822,7 +822,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         foreach (var k in new[] { later, gone })
         {
             Assert.NotNull(headless.Channels.Report(k.Channel, System.Text.Json.JsonSerializer.SerializeToElement(
-                AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
+                AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
         }
         stop = headless.SuspendForUpdateAsync();
         await Until(() => later.Channel.Sent.Count == 1 && gone.Channel.Sent.Count == 1);
@@ -845,7 +845,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         foreach (var k in new[] { ending, busy })
         {
             Assert.NotNull(headless.Channels.Report(k.Channel, System.Text.Json.JsonSerializer.SerializeToElement(
-                AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
+                AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
         }
         void Answer((Guid Key, string Session, KeeperChannelsTests.Chan Channel) k, bool yes, string? turn = null) => Assert.NotNull(headless.Channels.EndResult(k.Channel,
             System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(k.Key, yes, turn))));
@@ -879,7 +879,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         var headless = Open(alive: _ => Volatile.Read(ref running));
         var silent = await Named(headless);
         Assert.NotNull(headless.Channels.Report(silent.Channel, System.Text.Json.JsonSerializer.SerializeToElement(
-            AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(silent.Key, null, AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
+            AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(silent.Key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
 
         using var cancel = new CancellationTokenSource();
         var stop = headless.SuspendForUpdateAsync(ct: cancel.Token);
@@ -904,7 +904,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         var spawning = first;
         var headless = Open(alive: k => k != first || !Volatile.Read(ref exited), starts: () => spawning);
         void Ends((Guid Key, string Session, KeeperChannelsTests.Chan Channel) k) => Assert.NotNull(headless.Channels.Report(k.Channel,
-            System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
+            System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
         var silent = await Named(headless, first);
         Ends(silent);
         using var cancel = new CancellationTokenSource();

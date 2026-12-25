@@ -180,6 +180,73 @@ public sealed class KeeperChannelsTests
         Assert.Null(channels.TurnOf(Session, now)?.Turn.Oldest);
     }
 
+    // N10b (#9758, Eng m906): the keeper's usage rides keeper.turn, in a turn or between turns, and becomes the session's context use. A report
+    // without it leaves the use unknown (null, never 0); a malformed one is unknown too, never a refused turn; a stale report or a closed
+    // connection forgets it. The report built by the keeper is taken whole, so a host that knows no usage still takes its turn.
+    [Fact]
+    public void A_keepers_usage_becomes_the_sessions_context_use_and_its_absence_is_unknown()
+    {
+        var channels = Channels();
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        JsonElement With(string? turn, object? usage)
+        {
+            var data = KeeperTurnReport.Payload(request, turn is null ? null : new KeeperTurn(turn, now, 0, 0));
+            if (usage is not null) { data["usage"] = System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize(usage)); }
+            return JsonSerializer.SerializeToElement(data);
+        }
+
+        Assert.Equal("reported", Result(channels.Report(keeper, JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request,
+            new KeeperTurn("acp-turn-1", now, 0, 0), new KeeperUsage(1200, 200000))), now)));
+        Assert.Equal("acp-turn-1", channels.TurnOf(Session, now)?.Turn.Turn);
+        Assert.Equal(new AgentBridge.Protocol.ContextWindowUse(200000, 1200, 0.6, "complete"), channels.ContextOf(Session, now));
+        Assert.Null(channels.ContextOf(Session, now + KeeperTurnReport.Stale));
+        Assert.Null(channels.ContextOf("0e7a2b1c-3d4f-4a5b-8c6d-7e8f9a0b1c2d", now));
+
+        Assert.Equal("reported", Result(channels.Report(keeper, With(null, new { used = 50000, size = 200000, lastCall = new { model = "m" } }), now)));
+        Assert.Null(channels.TurnOf(Session, now));
+        Assert.Equal(25, channels.ContextOf(Session, now)?.Percent);
+
+        Assert.Equal("reported", Result(channels.Report(keeper, With(null, null), now)));
+        Assert.Null(channels.ContextOf(Session, now));
+
+        foreach (var bad in new object[] { new { used = 3, size = 2 }, new { used = 0, size = 0 }, new { used = -1, size = 2 }, new { used = 1.5, size = 2 },
+            new { used = "1", size = 2 }, new { size = 2 }, 7, new object[0] })
+        {
+            channels.Report(keeper, With(null, new { used = 1, size = 2 }), now);
+            Assert.Equal("reported", Result(channels.Report(keeper, With("acp-turn-2", bad), now)));
+            Assert.Equal("acp-turn-2", channels.TurnOf(Session, now)?.Turn.Turn);
+            Assert.Null(channels.ContextOf(Session, now));
+        }
+
+        channels.Report(keeper, With(null, new { used = 1, size = 2 }), now);
+        Assert.NotNull(channels.ContextOf(Session, now));
+        keeper.Closing.SetResult();
+        Assert.Null(channels.ContextOf(Session, now));
+    }
+
+    // #9772 CCR: context use is optional on a roster row, so publishing it never depends on the inbox: with no usage cached the session is not
+    // looked up at all, and a lookup that fails is unknown, not a failed roster.
+    [Fact]
+    public void Context_use_never_looks_up_a_session_without_usage_and_a_failed_lookup_is_unknown()
+    {
+        var lookups = 0;
+        var fail = false;
+        var channels = new KeeperChannels(s => { lookups++; if (fail) { throw new IOException("inbox locked"); } return s == Session ? request : null; });
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+
+        Assert.Null(channels.ContextOf(Session, now));
+        Assert.Equal(0, lookups);
+
+        channels.Report(keeper, JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null, new KeeperUsage(1200, 200000))), now);
+        Assert.NotNull(channels.ContextOf(Session, now));
+        fail = true;
+        Assert.Null(channels.ContextOf(Session, now));
+    }
+
     // A connection that broke between the open check and the send is the same as none: the stop then terminates the keeper.
     [Fact]
     public async Task A_send_on_a_broken_connection_is_answered_false()
@@ -253,7 +320,7 @@ public sealed class KeeperChannelsTests
         }
     }
 
-    static JsonElement Ends(Guid request) => JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null, KeeperEndIfBetween.Ends));
+    static JsonElement Ends(Guid request) => JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null, ends: KeeperEndIfBetween.Ends));
     static JsonElement Answer(Guid request, bool ending, string? turn = null) => JsonSerializer.SerializeToElement(KeeperEndIfBetween.Payload(request, ending, turn));
 
     // #9148: end-if-between is asked only of a keeper whose last report on this connection said it can be, and is answered only by that
