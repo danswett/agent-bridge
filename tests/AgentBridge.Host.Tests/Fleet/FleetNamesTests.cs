@@ -127,6 +127,24 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
         Assert.Equal((SessionStatus.Waiting, "q1"), (source.Get(Id)!.Status, source.Get(Id)!.Question?.Id));
     }
 
+    // #10017 CCR: a form its keeper reports closed sets only that form aside; a delegate's approval still pending is listed, and needs a person.
+    [Fact]
+    public async Task A_headless_form_its_keeper_reports_closed_leaves_a_delegates_pending_approval_listed()
+    {
+        var events = Path.Combine(fixture.CopilotHome, "session-state", Id, "events.jsonl");
+        Fixture.Append(events, Copilot.User("delegate it", 1), Copilot.TurnStart(1), Copilot.Assistant("", 1, tools: ["t1"]),
+            Copilot.ToolStart("t1", "task", new { name = "helper", description = "Help out", mode = "background", prompt = "Do the thing" }, 1),
+            Copilot.SubagentStarted("t1", "a1", 1), Copilot.ToolDone("t1", 1), Copilot.User("Do the thing", 1, "a1"), Copilot.TurnStart(1, "a1"),
+            Copilot.Assistant("Started it.", 2), Copilot.TurnEnd(2),
+            Copilot.User("ask me", 10), Copilot.ToolStart("own", "ask_user", new { message = "Which?" }, 10),
+            Copilot.ToolStart("c9", "powershell", new { command = "gh pr checks" }, 11, "a1"), Copilot.Permission("r1", "c9", Copilot.Prompts["commands"], 11));
+        source.KeeperFormOpen = (_, question) => question == "own" ? (false, DateTimeOffset.UtcNow.AddYears(1)) : null;
+        await source.RefreshAsync();
+        var s = source.Get(Id)!;
+        Assert.Equal((SessionStatus.Waiting, "a1", "a1"), (s.Status, s.Question?.Agent, s.WaitingOn));
+        Assert.Equal(NotificationClass.NeedsYou, s.Class);
+    }
+
     [Fact]
     public async Task A_session_its_Copilot_named_keeps_that_name_as_its_title()
     {

@@ -701,8 +701,8 @@ async Task<int> ServeAsync(HostHandover handover)
     headless.Recover();
     // N8 (#8288 row 8): a headless form its keeper reports not open leaves the list (and so the phones' notice is resolved); with no fresh
     // report it is unknown, and the event log's question stands. A change in the report makes the list again.
-    source.KeeperFormOpen = (id, toolCall) => Owned(id) && headless.Channels.OpenQuestionReportOf(id, DateTimeOffset.UtcNow) is { } report
-        ? (report.Question == AgentBridge.Inbox.Adapters.Copilot.CopilotAcpAdapter.FormQuestionId(id, toolCall), report.At) : null;
+    source.KeeperFormOpen = (id, toolCall) => Owned(id)
+        ? headless.Channels.FormOpenOf(id, AgentBridge.Inbox.Adapters.Copilot.CopilotAcpAdapter.FormQuestionId(id, toolCall), DateTimeOffset.UtcNow) : null;
     headless.Channels.OpenQuestionChanged = request =>
     {
         if (headless.SessionOf(request) is { } id) { _ = source.KeeperQuestionChangedAsync(id).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted); }

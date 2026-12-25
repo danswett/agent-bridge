@@ -1572,7 +1572,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var fleetTitle = full.NamedTitle is null ? FleetTitle?.Invoke(full.Id) : null;
         var formClosed = full.Question is { Kind: QuestionKind.Form } form && KeeperFormOpen?.Invoke(full.Id, form.Id) is { Open: false } report
             && report.At > form.AskedAt;
-        var turnStatus = formClosed ? entry.Tracker.TurnStatus : full.Status;
+        var beside = formClosed ? entry.Tracker.BesideForm : null;
+        var turnStatus = formClosed && beside is null ? entry.Tracker.TurnStatus : full.Status;
         var heldOpen = HeldOpen(formClosed ? full with { Status = turnStatus } : full);
         var keeperAttention = KeeperAttention?.Invoke(full.Id);
         var inputs = (entry.Touched, endingSince, driver.Kind, driver.Principal, agentsPrompt, agentLabel, restored, boundary, prompted, turn, phoneSignIn, attempted);
@@ -1592,7 +1593,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var shown = entry.Touched is { } touched && touched > full.UpdatedAt ? full with { UpdatedAt = touched } : full;
         shown = shown with { StartedAt = null };
         if (fleetTitle is not null) { shown = shown with { Title = fleetTitle }; }
-        if (formClosed)
+        if (formClosed && beside is not null) { shown = shown with { Question = beside, WaitingOn = beside.Agent }; }
+        else if (formClosed)
         {
             shown = shown with { Question = null, WaitingOn = null, Status = turnStatus,
                 StatusSince = turnStatus == SessionStatus.Working ? shown.TurnStartedAt ?? shown.StatusSince : shown.StatusSince };

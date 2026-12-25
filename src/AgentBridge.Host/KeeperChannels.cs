@@ -155,8 +155,20 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     public Guid? OpenQuestionOf(string session, DateTimeOffset now) => OpenQuestionReportOf(session, now)?.Question;
 
     // N8: and when that report came.
-    public (Guid Question, DateTimeOffset At)? OpenQuestionReportOf(string session, DateTimeOffset now) =>
-        launchOf(session) is { } request && openQuestions.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report : null;
+    // Asked inside SessionSource.Commit, so optional like ContextOf (#10017 CCR): with none cached the inbox is not asked, and a lookup that fails is unknown.
+    public (Guid Question, DateTimeOffset At)? OpenQuestionReportOf(string session, DateTimeOffset now)
+    {
+        if (openQuestions.IsEmpty) { return null; }
+        Guid? launch;
+        try { launch = launchOf(session); }
+        catch (Exception e) when (e is not OperationCanceledException) { return null; }
+        return launch is { } request && openQuestions.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report : null;
+    }
+
+    // N8: whether this form is open, from that report. Its own id is open and none is closed; another id is unknown (#10017 CCR): the keeper
+    // names only one of the forms open (the lowest id, CopilotAcpAdapter.OpenForm), so it proves nothing of the rest.
+    public (bool Open, DateTimeOffset At)? FormOpenOf(string session, Guid form, DateTimeOffset now) => OpenQuestionReportOf(session, now) is { } report
+        ? report.Question == form ? (true, report.At) : report.Question == Guid.Empty ? (false, report.At) : null : null;
 
     public IReadOnlyList<string>? CommandsOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && commands.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Commands : null;
