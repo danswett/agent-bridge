@@ -41,7 +41,7 @@ static partial class CiPlan
         [PublishGate] = [Gate],
         ["sign"] = [PublishGate],
         ["publish"] = [PublishGate, "sign"],
-        ["attest"] = ["publish"],
+        ["attest"] = [PublishGate, "publish"],
         ["relay-image-sarif"] = ["product"],
         ["ring-drift"] = [Gate, AppGate],
     };
