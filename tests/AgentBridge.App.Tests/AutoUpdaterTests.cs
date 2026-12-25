@@ -33,6 +33,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     // probe's, #238) advances this clock itself.
     readonly FakeTimeProvider held = new(Make.T0);
     readonly List<string> log = [];
+    // The connection's own log, said when a wait for it runs out (#8319).
+    readonly System.Collections.Concurrent.ConcurrentQueue<string> linkLog = new();
     readonly string app = Path.Combine(Path.GetTempPath(), "abu-" + Guid.NewGuid().ToString("N")[..8]);
     // The app's folder when it is a slot of an installation built under `app`.
     string? appFolder;
@@ -99,6 +101,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         public DateTimeOffset? DiscoveredAt { get; set; }
         public string? CheckSource { get; set; }
         public int? GitHubRemaining { get; set; }
+        public string? SkippedPrerelease { get; set; }
         public DateTimeOffset? GitHubQuotaAt { get; set; }
         public string? PendingNotes => Found is null ? null : $"What {Found} changes";
         public int Probes;
@@ -821,7 +824,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         host.Start();
         connection = linkConnect is { } connect
             ? new HostConnection(connect, linkUi ?? new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) }
-            : host.Connect(new LockedDispatcher(), start: false);
+            : host.Connect(new LockedDispatcher(), start: false, log: l => linkLog.Enqueue($"{DateTime.UtcNow:HH:mm:ss.fff} {l}"));
         connection.Start();
         manager = new HostManager(new InstallLayout(appFolder ?? app, host.Folder, "test"), tasks, processes,
             ct => managerConnect?.Invoke(ct) ?? LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct), userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
@@ -2991,7 +2994,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     {
         connection = new(_ => throw new InvalidOperationException("no host connection expected"), new LockedDispatcher());
         manager = new(new InstallLayout(app, host.Folder, "test"), tasks, processes,
-            _ => Task.FromException<LocalChannel>(new IOException("fake absent host")));
+            _ => Task.FromException<LocalChannel>(new IOException("fake absent host")))
+        { StartTimeout = TimeSpan.FromMilliseconds(200), Poll = TimeSpan.FromMilliseconds(10) };
         auto = new(shared ?? new ObservedUpdater(updater, time), connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time);
     }
 
@@ -3343,6 +3347,28 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Null(state.CheckSource);
         Assert.Null(state.GitHubRemaining);
         Assert.Null(state.GitHubQuotaAt);
+    }
+
+    [Fact]
+    public void A_skipped_pre_release_is_kept_to_a_version_s_length()
+    {
+        Assert.Equal("0.6.0", UpdateProtocol.Fit(new UpdateState { Skipped = "0.6.0" }).Skipped);
+        Assert.True(UpdateProtocol.Fit(new UpdateState { Skipped = new string('9', 500) }).Skipped!.Length <= 64);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_check_that_skipped_a_newer_pre_release_reports_it_with_nothing_available()
+    {
+        prefs = prefs with { AutoUpdate = false };
+        updater.Found = null;
+        updater.SkippedPrerelease = "0.3.0";
+        await StartAsync();
+
+        await AskedAsync(UpdateAskKind.Check);
+        await TwoIdleTicksAsync();
+
+        Assert.Equal(((string?)null, "0.3.0"), (auto.State.Available, auto.State.Skipped));
     }
 
     [Fact]
@@ -4023,6 +4049,29 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(AutoUpdater.HostStartsAtMost, processes.Started.Count);
         Assert.Empty(tasks.Ran);
         Assert.Contains(log, l => l.Contains("does not answer on its pipe", StringComparison.Ordinal) && l.Contains("it stays down", StringComparison.Ordinal));
+    }
+
+    // #8992 (one VM, Dec 19): the host gone with no stop marker and every start failing must not hold updates silently.
+    // Within a bound the release installs without it ("a host not running holds nothing to lose"), or Needs you is told.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_host_down_for_good_still_lets_the_update_install_or_says_Needs_you_within_an_hour()
+    {
+        InstallBetweenTurns();
+        // The settle timer's ticks are recorded, not run: every tick here is DownTickAsync's, its host start run out on held.
+        updaterUi = new Recording([]);
+        await StartAsync();
+        await host.StopAsync();
+        await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the host gone", TimeSpan.FromSeconds(30));
+
+        for (var i = 0; i < 60 && !updater.Applied && auto.State.Waiting?.StartsWith("Needs you", StringComparison.Ordinal) != true; i++)
+        {
+            await DownTickAsync();
+            time.Advance(TimeSpan.FromMinutes(1));
+        }
+
+        Assert.True(updater.Applied || auto.State.Waiting?.StartsWith("Needs you", StringComparison.Ordinal) == true,
+            $"neither installed nor Needs you after an hour; waiting: {auto.State.Waiting ?? "(none)"}");
     }
 
     // node-b's case (#800): the host alive, the app's link to it stuck in an attempt that never ends.

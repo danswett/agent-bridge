@@ -515,6 +515,23 @@ public sealed partial class ReleaseDiscovery : IDisposable
         return newest;
     }
 
+    // The pre-release a check with pre-releases off passed over (#8409): the newest this channel
+    // would be offered with them on, when that is not what it is offered without them and is newer
+    // than what is installed. Null when nothing was skipped or the list can't be read.
+    public static string? SkippedPrerelease(string body, string channel, string? installed)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array) { return null; }
+            var all = Selected(doc.RootElement, channel, true);
+            return all is not null && all != Selected(doc.RootElement, channel, false)
+                && (installed is null || !Version.TryParse(installed, out var have) || all > have)
+                ? all.ToString() : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
     // What GitHub's own list gives each channel, with and without pre-releases: the floor a
     // relay's list for that channel may not fall below.
     static Dictionary<string, string>? ChannelNewest(string? body)

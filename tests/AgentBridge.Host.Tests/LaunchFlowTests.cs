@@ -118,7 +118,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
         Func<WorkspaceConfig, WorktreeResult, string, string?>? agentWorktreeCheck = null, Func<Guid, string, string, bool>? agentWorktreeRefusalAudit = null, ISessionSource? discovery = null,
         string? statusFolder = null, TimeSpan? rememberFor = null, IReadOnlyList<string>? coordinatorRoles = null, Func<string, bool>? systemDirectory = null, TimeProvider? time = null, bool? agentLaunchOn = null, Func<bool>? agentLaunchCheck = null, IAgentStarter? starterOverride = null, ICommandRunner? agencyRunner = null,
         Func<bool, bool>? inboxRead = null, string? hostProfile = null, Action<string, string, DateTimeOffset>? recordOwner = null, IHeadlessLauncher? headless = null, IInputOwnership? inputOwnership = null, Func<bool>? headlessOn = null, Func<bool>? agentsOn = null,
-        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<string, bool>? agentExcludedWorkspace = null)
+        Func<IReadOnlyList<WorkspaceConfig>>? currentWorkspaces = null, Func<bool>? headlessFormsOn = null, Func<string, bool>? agentExcludedWorkspace = null, string? configFolder = null)
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
@@ -163,8 +163,10 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
             RecordOwner = recordOwner,
             Headless = headless,
             HeadlessOn = headlessOn,
+            HeadlessFormsOn = headlessFormsOn,
             InputOwnership = inputOwnership,
             CurrentWorkspaces = currentWorkspaces,
+            ConfigFolder = configFolder,
         }, log: Log, attachments: attachments, credentials: credentials, account: account);
     }
 
@@ -209,7 +211,8 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     {
         locator.Installed["claude"] = @"C:\fake\claude.exe";
         var launcher = Launcher(Config(), wait: TimeSpan.FromMilliseconds(100));
-        starter.BeforeStart = () =>
+        // The console's connection, which the real starter waits on before it takes the creation fence (SessionConsole.ExchangeAsync).
+        starter.Connecting = _ =>
         {
             Assert.True(Task.Run(() =>
             {
@@ -222,6 +225,25 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "claude", Workspace = "App" }, "phone");
         Assert.NotEqual(LaunchOutcome.Failed, result.Outcome);
         Assert.Single(starter.Specs);
+    }
+
+    // #9142 (#9968 CCR P1): a Claude start is fenced as a Copilot one is: discovery reading the launches still starting waits from the
+    // client's creation through its register, so it never sees the suspended Claude before the launch follows it.
+    [Fact]
+    public async Task Discovery_inside_a_claude_start_waits_for_its_register_and_then_sees_the_launch()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        var launcher = Launcher(Config(), wait: TimeSpan.FromMilliseconds(100));
+        Task<IReadOnlyList<PendingClaudeLaunch>>? read = null;
+        starter.BeforeStart = () =>
+        {
+            read = Task.Run(launcher.PendingClaudeLaunches);
+            Assert.False(read.Wait(TimeSpan.FromMilliseconds(200)));
+        };
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "claude", Workspace = "App" }, "phone");
+        Assert.NotEqual(LaunchOutcome.Failed, result.Outcome);
+        Assert.Equal(starter.Pids[0], Assert.Single(await read!.WaitAsync(Patience)).ProcessId);
     }
 
     [Theory]
@@ -296,7 +318,9 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     sealed class FakeAccount(LaunchAccount answer) : ILaunchAccount
     {
         public readonly List<string?> Asked = [];
+        public readonly List<CopilotAuth> Auths = [];
         public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken) { Asked.Add(expectedLogin); return Task.FromResult(answer); }
+        public Task<LaunchAccount> CheckAsync(string? expectedLogin, CopilotAuth auth, CancellationToken cancellationToken) { Auths.Add(auth); return CheckAsync(expectedLogin, cancellationToken); }
     }
 
     [Fact]
@@ -304,13 +328,14 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     {
         var account = new FakeAccount(LaunchAccount.Allowed("fake-pat-1518"));
 
-        await Launcher(Config(c => c with { CopilotAccount = "octo-pat" }), account: account).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "phone");
+        await Launcher(Config(c => c with { CopilotAccount = "octo-pat", CopilotAuth = CopilotAuth.Cli }), account: account).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "phone");
 
         var environment = Assert.Single(starter.Specs).Environment!;
         Assert.Equal("fake-pat-1518", environment["COPILOT_GITHUB_TOKEN"]);
         Assert.DoesNotContain("GH_TOKEN", environment.Keys);
         Assert.DoesNotContain("GITHUB_TOKEN", environment.Keys);
         Assert.Equal(["octo-pat"], account.Asked);
+        Assert.Equal([CopilotAuth.Cli], account.Auths);
     }
 
     [Fact]
@@ -1495,9 +1520,22 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     {
         starter.Registers = false;
         starter.ExitsAtOnce = true;
+        // Its window went with it: there is nothing to quote.
+        screens.Unreadable = pid => starter.Pids.Contains(pid);
         var ch = await OpenAsync();
         var o = await LaunchAsync(ch, new { prompt = "go" });
         Assert.Equal(("failed", "Copilot in App closed before it started; start it at the machine to see why"), Pair(o));
+    }
+
+    [Fact]
+    public async Task A_launch_whose_agent_exits_with_an_error_on_screen_says_what_its_window_last_showed()
+    {
+        starter.Registers = false;
+        starter.ExitsAtOnce = true;
+        screens.Rows = ["", "error: unknown option '--bogus'", "", "Run 'copilot --help' for usage.", "", ""];
+        var ch = await OpenAsync();
+        var o = await LaunchAsync(ch, new { prompt = "go" });
+        Assert.Equal(("failed", "Copilot in App closed before it started; its window last showed: error: unknown option '--bogus' | Run 'copilot --help' for usage."), Pair(o));
     }
 
     [Fact]
@@ -1653,19 +1691,123 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     public async Task An_inbox_owned_session_is_not_resumed_into_a_console()
     {
         // inbox-contract §9: its keeper may still hold it; a console agent on the same transcript would be a second writer.
-        const string Id = "56565656-5656-4565-8565-565656565656";
+        // Chief S54 (Dec 18, owner P1): said in plain words, naming the session so the form can open it, and not offered under Resume.
+        const string Id = "5a5a5a5a-5a5a-4a5a-8a5a-5a5a5a5a5a5a";
+        Live(Id, 5656);
+        Resumable("11111111-1111-4111-8111-111111111111", app, "Fix the flaky test");
+        var launcher = Launcher(Config(), inputOwnership: new OwnedByInbox(Id));
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"), launcher: launcher).HandleAsync;
+        var ch = await OpenAsync();
+
+        var options = await RequestAsync(ch, LaunchProtocol.Options, new { });
+        Assert.Equal(["11111111-1111-4111-8111-111111111111"], options.GetProperty("resumable").EnumerateArray().Select(r => r.GetProperty("id").GetString()));
+        var refused = await LaunchAsync(ch, new { resume = Id, prompt = "carry on" });
+        Assert.Equal(("refused", LaunchService.StillHeadlessReason, IInputOwnership.ConsoleRetired, Id), (refused.Outcome_, refused.Reason, refused.Code, refused.Session));
+        // #8484 review: a resume id is matched without regard to case, so an uppercase one finds the keeper too.
+        var upper = await LaunchAsync(ch, new { resume = Id.ToUpperInvariant(), prompt = "carry on" });
+        Assert.Equal(("refused", IInputOwnership.ConsoleRetired, Id), (upper.Outcome_, upper.Code, upper.Session));
+        Assert.Empty(starter.Specs);
+        // Copilot review (#8484): the session named is one to open, not one these launches registered, so launch.status never reports it registered.
+        var statuses = launcher.LaunchStatuses();
+        Assert.NotEmpty(statuses);
+        Assert.All(statuses, s => Assert.Equal(("refused", (string?)null), (s.Outcome, s.Session)));
+    }
+
+    // #8484 review: while discovery is held, whether the keeper's session still runs cannot be told, so the resume waits as any held one does.
+    [Fact]
+    public async Task An_inbox_owned_session_waits_while_discovery_is_held()
+    {
+        const string Id = "59595959-5959-4595-8595-595959595959";
+        Live(Id, 5959);
+        await source.RefreshAsync();
+        var held = new HeldSource(source, new DiscoveryHeld("an unrecognised copilot process", [AgentKind.Copilot]));
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"),
+            launcher: Launcher(Config(), inputOwnership: new OwnedByInbox(Id), discovery: held)).HandleAsync;
+        var ch = await OpenAsync();
+
+        var waited = await LaunchAsync(ch, new { resume = Id, prompt = "carry on" });
+        Assert.Equal(("busy", (string?)null), (waited.Outcome_, waited.Session));
+        Assert.StartsWith("Held: session discovery is waiting on an unrecognised copilot process", waited.Reason);
+        Assert.Empty(starter.Specs);
+    }
+
+    sealed class HeldSource(ISessionSource inner, DiscoveryHeld held) : ISessionSource
+    {
+        public long Revision => inner.Revision;
+        public event EventHandler<SessionChange>? Changed { add => inner.Changed += value; remove => inner.Changed -= value; }
+        public IReadOnlyList<Session> Snapshot() => inner.Snapshot();
+        public SessionList List(string? cursor = null) => inner.List(cursor);
+        public Session? Get(string id) => inner.Get(id);
+        public SessionSubscription Subscribe() => inner.Subscribe();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => inner.RefreshAsync(cancellationToken);
+        public Task StartAsync(CancellationToken cancellationToken = default) => inner.StartAsync(cancellationToken);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public DiscoveryHeld? Held => held;
+    }
+
+    // Copilot review (#8484): a keeper suspended or not restarted leaves its ownership row; still no console, but no Open to a session that is not there.
+    [Fact]
+    public async Task An_inbox_owned_session_with_no_live_keeper_is_refused_without_an_open_target()
+    {
+        const string Id = "58585858-5858-4585-8585-585858585858";
         Resumable(Id, app, "Ship the release");
         host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"),
             launcher: Launcher(Config(), inputOwnership: new OwnedByInbox(Id))).HandleAsync;
         var ch = await OpenAsync();
 
-        Assert.Equal(("refused", IInputOwnership.ConsoleRetired), Pair(await LaunchAsync(ch, new { resume = Id, prompt = "carry on" })));
+        var refused = await LaunchAsync(ch, new { resume = Id, prompt = "carry on" });
+        Assert.Equal(("refused", LaunchService.HeadlessUnavailableReason, (string?)null, (string?)null), (refused.Outcome_, refused.Reason, refused.Code, refused.Session));
         Assert.Empty(starter.Specs);
     }
 
     sealed class OwnedByInbox(string id) : IInputOwnership
     {
         public bool InboxOwns(string sessionId) => sessionId == id;
+    }
+
+    sealed class AskedOwnership : IInputOwnership
+    {
+        public readonly System.Collections.Concurrent.ConcurrentQueue<string> Asked = new();
+        public bool InboxOwns(string sessionId) { Asked.Enqueue(sessionId); return false; }
+    }
+
+    // #8484 review: a resume by id reads the ownership of the session it names only, so another's stuck read cannot hold it unbounded.
+    [Fact]
+    public async Task A_resume_reads_the_ownership_of_the_session_it_names_only()
+    {
+        const string Id = "56565656-5656-4565-8565-565656565656";
+        Resumable("11111111-1111-4111-8111-111111111111", app, "Fix the flaky test", DateTimeOffset.UtcNow.AddMinutes(-1));
+        Resumable(Id, app, "Ship the release", DateTimeOffset.UtcNow.AddHours(-1));
+        var ownership = new AskedOwnership();
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"), launcher: Launcher(Config(), inputOwnership: ownership)).HandleAsync;
+        var ch = await OpenAsync();
+
+        var o = await LaunchAsync(ch, new { resume = Id, prompt = "carry on" });
+
+        Assert.Equal(("started", Id), (o.Outcome_, o.Session));
+        Assert.NotEmpty(ownership.Asked);
+        Assert.All(ownership.Asked, id => Assert.Equal(Id, id));
+    }
+
+    // Eng R5 (Dec 18): an unreadable ownership store fails closed and says so, instead of a quietly short Resume list.
+    // Q13 P1: through the real gate over a store that throws, so unreadable never passes for owned ("still running headless").
+    [Fact]
+    public async Task An_unreadable_ownership_store_says_running_sessions_could_not_be_checked()
+    {
+        const string Id = "57575757-5757-4575-8575-575757575757";
+        Resumable(Id, app, "Ship the release");
+        var throwing = new InboxInputOwnership(() => throw new IOException("locked"), _ => { });
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"),
+            launcher: Launcher(Config(), inputOwnership: throwing)).HandleAsync;
+        var ch = await OpenAsync();
+
+        var options = await RequestAsync(ch, LaunchProtocol.Options, new { });
+        Assert.Empty(options.GetProperty("resumable").EnumerateArray());
+        var incomplete = options.GetProperty("resumableIncomplete");
+        Assert.Equal((1, "unreadable: IOException"), (incomplete.GetProperty("omitted").GetInt32(), incomplete.GetProperty("reason").GetString()));
+        var refused = await LaunchAsync(ch, new { resume = Id, prompt = "carry on" });
+        Assert.Equal(("refused", "Can't check running sessions: IOException", (string?)null, (string?)null), (refused.Outcome_, refused.Reason, refused.Code, refused.Session));
+        Assert.Empty(starter.Specs);
     }
 
     [Fact]

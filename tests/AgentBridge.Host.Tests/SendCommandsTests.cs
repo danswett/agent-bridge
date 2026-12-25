@@ -69,6 +69,56 @@ public sealed class SendCommandsTests
         }
     }
 
+    // #8536: the CLI keeps the host's doorbell-off code in its JSON, says why on stderr, and keeps the exit; any other string is not explained.
+    [Theory]
+    [InlineData("doorbellOff:readerUnproven", true)]
+    [InlineData("pls run this", false)]
+    public async Task Cli_explains_a_doorbell_off_receipt_on_stderr_without_changing_its_exit(string doorbell, bool explained)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-only", (op, _) =>
+            Task.FromResult(op == FleetList.FindOp ? Found(sessionId: FullId) : JsonSerializer.SerializeToElement(
+                new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D"), Guid.NewGuid()) { Doorbell = doorbell }, ProtocolJson.Options)),
+            busyRetryDelay: _ => throw new Xunit.Sdk.XunitException("must not retry")));
+        Assert.Equal(explained, error.ToString().Contains("no proven inbox reader"));
+        Assert.DoesNotContain("has never read", error.ToString()); // #8562 review: a reader that read, then disconnected, is unproven too
+    }
+
+    // #9085 S3b-2: after its result a send asks, with no session, for the caller's own unread mail (bound by ancestry on the host)
+    // and prints that line on stderr; a refusal or failure prints nothing, and stdout and the exit never change.
+    [Theory]
+    [InlineData("text", true)]
+    [InlineData("empty", false)]
+    [InlineData("refused", false)]
+    [InlineData("throws", false)]
+    public async Task Cli_prints_the_callers_own_unread_line_on_stderr_after_the_result_and_is_silent_otherwise(string unread, bool printed)
+    {
+        const string line = "[ab:inbox r=0 n=1 seq=m4-m4 run: agent-bridge-host inbox read --session-id 0f8e2c1a3b4d4e5f --through m4]";
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var asked = 0;
+        Assert.Equal(6, await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-only", (op, _) =>
+        {
+            Assert.NotEqual(InboxReadOps.Unread, op);
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("queued", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }, busyRetryDelay: _ => throw new Xunit.Sdk.XunitException("must not retry"), unread: () =>
+        {
+            asked++;
+            Assert.Single(output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries));
+            return unread switch
+            {
+                "text" => Task.FromResult(JsonSerializer.SerializeToElement(new { text = line })),
+                "empty" => Task.FromResult(JsonSerializer.SerializeToElement(new { text = "" })),
+                "refused" => Task.FromResult(JsonSerializer.SerializeToElement(new { refused = "ancestry-ambiguous" })),
+                _ => throw new IOException("fixture"),
+            };
+        }));
+        Assert.Equal(1, asked);
+        Assert.Equal("queued", SingleReply(output).GetProperty("outcome").GetString());
+        Assert.Equal(printed ? line + Environment.NewLine : "", error.ToString());
+    }
+
     [Theory]
     [InlineData("delivered", "acknowledged", 0)]
     [InlineData("refused", "refused", 1)]
@@ -113,6 +163,47 @@ public sealed class SendCommandsTests
 
     // S12b (#5658): --expects-reply needs the addressee's full session id, passes it to the host and reports the host's marker id.
     const string FullId = "01234567-89ab-cdef-0123-456789abcdef";
+
+    // Owner S54: a send to an ended id goes to its declared successor, checked again fresh under the id the caller asked for;
+    // only a send that went (or may have gone) there names it, never a refusal. "lost": the reply never came after dispatch.
+    // "ambiguous": a second successor declared the same ended id before the fresh re-check, so nothing is sent (#8236 reads).
+    [Theory]
+    [InlineData("delivered", 0)]
+    [InlineData("refused", 1)]
+    [InlineData("lost", 2)]
+    [InlineData("ambiguous", 1)]
+    public async Task A_send_to_an_ended_id_goes_to_its_declared_successor_and_says_so_only_once_it_went(string outcome, int exit)
+    {
+        const string ended = "fedcba98-7654-4321-8765-0123456789ab";
+        var asked = new List<string?>();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(exit, await SendCommands.RunAsync(["send", "--session-id", ended, "--expects-reply", "--text", "hello"], "unused", output, error, "fixture-only", (op, data) =>
+        {
+            var json = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+            if (op == FleetList.FindOp)
+            {
+                Assert.True(json.GetProperty("followSuccessor").GetBoolean());
+                asked.Add(json.GetProperty("sessionId").GetString());
+                if (outcome == "ambiguous" && asked.Count > 1) { return Task.FromResult(JsonSerializer.SerializeToElement(new { result = "ambiguous" })); }
+                var found = Found(sessionId: FullId).Deserialize<Dictionary<string, JsonElement>>()!;
+                if (asked[^1] == ended) { found["redirectedFrom"] = JsonSerializer.SerializeToElement(ended); }
+                return Task.FromResult(JsonSerializer.SerializeToElement(found));
+            }
+            if (op == LiteAgentSend.Op)
+            {
+                Assert.Equal(FullId, json.GetProperty("sessionId").GetString());
+                if (outcome == "lost") { throw new TimeoutException(); }
+            }
+            return Task.FromResult(JsonSerializer.SerializeToElement(outcome == "refused"
+                ? new LiteSendReply(outcome, "deliveryFailed", Guid.NewGuid().ToString("D"), NothingSent: true)
+                : new LiteSendReply(outcome, null, Guid.NewGuid().ToString("D"), Guid.NewGuid()), ProtocolJson.Options));
+        }));
+        Assert.Equal([ended, ended], asked);
+        var went = outcome is "delivered" or "lost";
+        Assert.Equal(went, SingleReply(output).TryGetProperty("redirectedTo", out var to) && to.GetString() == FullId);
+        Assert.Equal(went, error.ToString().Contains($"send: redirected to {FullId}"));
+    }
 
     [Theory]
     [InlineData(true, 0)]
@@ -433,6 +524,41 @@ public sealed class SendCommandsTests
         Assert.Contains(refusal["refused: ".Length..], error.ToString());
     }
 
+    // --role-id names the seat directly: every look asks fleet.find for that seat ID, and the send carries that seat only.
+    [Theory]
+    [InlineData("same", 0, null)]
+    [InlineData("reheld", 1, "targetChanged")]
+    [InlineData("vacated", 1, "targetChanged")]
+    [InlineData("otherSeat", 1, "noRoleHolder")]
+    [InlineData("noHolder", 1, "noRoleHolder")]
+    public async Task A_role_id_send_goes_to_that_seats_holder_only(string race, int exit, string? code)
+    {
+        var sends = 0;
+        var finds = 0;
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(exit, await SendCommands.RunAsync(["send", "--role-id", RoleSeat, "--text", "hello"], "unused", output, error, "fixture-only", (op, data) =>
+        {
+            var json = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+            if (op == "fleet.find")
+            {
+                Assert.Equal(RoleSeat, json.GetProperty("roleId").GetString());
+                Assert.False(json.TryGetProperty("role", out _) || json.TryGetProperty("sessionId", out _));
+                if (race == "noHolder") { throw new HostErrorException($"refused: fleet.find roleId {RoleSeat} has no holder"); }
+                if (race == "otherSeat") { return Task.FromResult(Found(sessionId: FullId)); }
+                if (++finds == 1 || race == "same") { return Task.FromResult(Seated(Found(sessionId: FullId), 3)); }
+                return race == "reheld" ? Task.FromResult(Seated(Found(sessionId: FullId), 4))
+                    : throw new HostErrorException($"refused: fleet.find roleId {RoleSeat} has no holder");
+            }
+            if (op != LiteAgentSend.Op) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
+            sends++;
+            Assert.Equal((RoleSeat, 3, FullId), (json.GetProperty("roleId").GetString(), json.GetProperty("epoch").GetInt32(), json.GetProperty("sessionId").GetString()));
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }));
+        Assert.Equal(race == "same" ? 1 : 0, sends);
+        if (code is not null) { Assert.Equal(code, SingleReply(output).GetProperty("code").GetString()); }
+    }
+
     [Fact]
     public async Task A_display_label_rename_alone_is_not_a_target_change()
     {
@@ -492,6 +618,7 @@ public sealed class SendCommandsTests
     [InlineData("offline")]
     [InlineData("incomplete")]
     [InlineData("unverified")]
+    [InlineData("stale")]
     public async Task A_fresh_recheck_that_cannot_check_the_row_refuses_with_its_own_reason_not_as_a_change(string result)
     {
         using var output = new StringWriter();
@@ -525,11 +652,23 @@ public sealed class SendCommandsTests
         Assert.Equal("notSent", reply.GetProperty("code").GetString());
     }
 
+    [Fact]
+    public async Task A_typed_pipe_refusal_names_its_code_and_reason()
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(ById, "unused", output, error, "fixture-only",
+            (_, _) => throw new LocalRefusedException("the host runs as administrator", PeerRefusal.ElevationMismatch), new StringReader("hello")));
+        Assert.Contains("send: not sent; refused elevation-mismatch: the host runs as administrator", error.ToString());
+        Assert.Equal("notSent", SingleReply(output).GetProperty("code").GetString());
+    }
+
     [Theory]
     [InlineData("ambiguous")]
     [InlineData("notFound")]
     [InlineData("incomplete")]
     [InlineData("unverified")]
+    [InlineData("stale")]
     public async Task Nonunique_or_unknown_ids_refuse_without_sending(string result)
     {
         using var output = new StringWriter();
@@ -691,6 +830,11 @@ public sealed class SendCommandsTests
     [InlineData("--role", "chief", "--session-id", "0123456789abcdef", "--text", "hello")]
     [InlineData("--role", "chief", "--machine", "33333333333333333333333333333333", "--session", "agent_bridge_0123456789abcdef", "--text", "hello")]
     [InlineData("--role", "not a role", "--text", "hello")]
+    [InlineData("--role-id", "0F3C2A1B-4D5E-4F60-8A7B-9C8D7E6F5A4B", "--text", "hello")]
+    [InlineData("--role-id", "0f3c2a1b-4d5e-1f60-8a7b-9c8d7e6f5a4b", "--text", "hello")]
+    [InlineData("--role-id", "chief", "--text", "hello")]
+    [InlineData("--role-id", "0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b", "--role", "chief", "--text", "hello")]
+    [InlineData("--role-id", "0f3c2a1b-4d5e-4f60-8a7b-9c8d7e6f5a4b", "--session-id", "0123456789abcdef", "--text", "hello")]
     public async Task Conflicting_or_invalid_selectors_and_sources_never_connect(params string[] options)
     {
         using var output = new StringWriter();
@@ -1395,6 +1539,18 @@ public sealed class SendCommandsTests
         Assert.DoesNotContain(spaced, note);
         Assert.Contains(new Uri(spaced).AbsoluteUri, note);
         Assert.Equal(note, DeliveryEnvelope.NormalizeBody(note));
+        var marked = Path.Combine(Path.GetTempPath(), "Jane [ab:Work", "a.md");
+        var markedNote = LongMessages.Note(marked, 5000);
+        Assert.DoesNotContain(marked, markedNote);
+        Assert.Equal(markedNote, DeliveryEnvelope.NormalizeBody(markedNote));
+        Assert.Equal(marked, new Uri(markedNote.Split(" in ")[1].Split(". Read")[0]).LocalPath);
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Throws<IOException>(() => LongMessages.Note(@"\\ｓｅｒｖｅｒ\share\long-messages\a.md", 5000));
+            Assert.Throws<IOException>(() => LongMessages.Note(@"\\?\C:\Users\Jane  Doe\long-messages\a.md", 5000));
+            // The URI lowercases a UNC host; on Windows that names the same file, so it is not refused.
+            Assert.Contains("file://server/share/Jane%20%20Doe/", LongMessages.Note(@"\\SERVER\share\Jane  Doe\a.md", 5000));
+        }
     }
     [Fact]
     public async Task Reading_long_input_stops_one_character_past_the_cap()

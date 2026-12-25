@@ -41,6 +41,20 @@ public sealed class InstallProcessesTests
 
     static string Exe(string name) => name + (OperatingSystem.IsWindows() ? ".exe" : "");
 
+    // The pair is told from the hosts alone: a launcher that cannot be read (another installation's, a shadow run) is no
+    // doubt for it, though In and the root alias still count it.
+    [Fact]
+    public void A_launcher_that_cannot_be_read_does_not_hide_the_pair()
+    {
+        Pair(300, 301, Slot);
+        chains[500] = [P(500, "agent-bridge-hostw")];
+        var install = new InstallProcesses(Root, () => [300], pid => chains.GetValueOrDefault(pid) ?? [], () => [500]);
+
+        Assert.Equal(new UpdateTransaction.Pair(300, T.AddMinutes(2).UtcTicks, 301, T.AddMinutes(1).UtcTicks), install.PairIn(Slot));
+        Assert.Null(install.In(Slot));
+        Assert.True(install.RootAliasMayRun());
+    }
+
     [Theory]
     [InlineData("other-launcher")]
     [InlineData("two-pairs")]
@@ -98,6 +112,22 @@ public sealed class InstallProcessesTests
         };
 
         Assert.Equal(passes, Install.LauncherPassesSwitch(pair));
+    }
+
+    // #9650 IFRH6: a walk stopped at a parent it could not read (Linux hidepid) leaves only the launcher, read in part: who
+    // started it is unknown, never a known absence of the root alias; nor is a host read so a helper.
+    [Fact]
+    public void A_chain_read_in_part_tells_no_root_alias_and_no_helper()
+    {
+        var launcher = P(301, In(Slot, "agent-bridge-hostw"), 1);
+        var host = P(400, In(Slot, "agent-bridge-host"), 3);
+        var read = new Dictionary<int, ProcessAncestry> { [301] = new([launcher], false), [400] = new([host], false) };
+        var install = new InstallProcesses(Root, () => [400], pid => InstallProcesses.Chain(read[pid]), () => [301]);
+
+        Assert.Equal((false, (PeerProcess?)null), install.RootAliasAbove(launcher));
+        Assert.Null(install.In(Slot));
+        Assert.Null(install.PairIn(Slot));
+        Assert.Equal((true, (PeerProcess?)null), new InstallProcesses(Root, () => [], pid => InstallProcesses.Chain(new([launcher], true))).RootAliasAbove(launcher));
     }
 }
 
