@@ -37,6 +37,9 @@ public sealed record AgentPolicy
     // Copilot launches and adoptions on this host. On unless stated false (owner, Dec 15: headless is the default); turning it
     // off never strands an inbox-owned or adopting session.
     public bool HeadlessCopilot { get; init; }
+    // agents.headless.forms (L1, Eng R5 Dec 18): the person's switch for the forms a headless session's agent may open. On unless
+    // stated false; set at the machine only (config set), never by manage.agents.set; read at each keeper registration.
+    public bool HeadlessForms { get; init; } = true;
     // agents.roster.shareMetadata (#4972 R4a-0; docs/protocol/fleet-registry-extension.md, consent): the person's consent to publish
     // session metadata groups. Off unless stated true, whatever agents.restrictions says; read fresh for each publish.
     public bool RosterShareMetadata { get; init; }
@@ -118,6 +121,7 @@ public sealed record AgentPolicy
                     foreach (var h in headless.EnumerateObject())
                     {
                         if (h.Name == "copilot") { policy = policy with { HeadlessCopilot = Bool(h.Value, "agents.headless.copilot", problems) }; headlessStated = true; }
+                        else if (h.Name == "forms") { policy = policy with { HeadlessForms = Bool(h.Value, "agents.headless.forms", problems) }; }
                         else if (h.Name == "cancelStuckTurns") { policy = policy with { CancelStuckTurns = Bool(h.Value, "agents.headless.cancelStuckTurns", problems) }; }
                         else { Unknown($"agents.headless.{h.Name}", problems); }
                     }

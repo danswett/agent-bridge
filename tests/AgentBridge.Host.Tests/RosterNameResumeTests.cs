@@ -23,7 +23,7 @@ public sealed class RosterNameResumeTests : LaunchFlowFixture
             var process = source.ProcessOf(id)!;
             Assert.True(launcher.RegisteredLaunch(request, id, process));
             Assert.False(launcher.RegisteredLaunch(Guid.NewGuid(), id, process));
-            Assert.False(launcher.RegisteredLaunch(request, id, process with { StartedAt = process.StartedAt!.Value.AddSeconds(1) }));
+            Assert.False(launcher.RegisteredLaunch(request, id, process with { StartedAt = process.StartedAt!.Value.AddSeconds(2) }));
         };
         launcher.NamedLaunch = new FleetLaunchNames(launcher, source, names, new RelayFleetRoster(), f.Root, logged.Enqueue).RunAsync;
         var result = await launcher.LaunchAsync(new LaunchRequest

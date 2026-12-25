@@ -160,8 +160,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         var setting = mode(); var kind = agent(session);
         if (Current?.Invoke(session) is not { } target ||
             !MailboxRouting.MayMigrate(setting, kind, Fleet(session, setting, kind), Health, readers, target)) { return false; }
-        lane.MigrateToMailbox(session, store, id => load(id) is { } item && item.Process.Id == target.Pid &&
-            item.Process.StartedAt?.UtcTicks == target.StartedAt && Current(session) == target ? item : null, out var deferred);
+        lane.MigrateToMailbox(session, store, id => load(id) is { } item && item.Process.Is(target.Pid, target.StartedAt) && Current(session) == target ? item : null, out var deferred);
         return deferred;
     }
 
@@ -175,7 +174,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         var rung = new DoorbellTarget(session, ring.Pid, ring.StartedAt);
         var current = Current is null ? rung : Current(session);
         // A replacement incarnation is positive evidence the rung one ended: retire it without keys or its evidence.
-        if (current is not null && current != rung)
+        if (current is not null && !rung.Same(current))
         { clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _); return ringer.Check(rung, new(true, idle, empty, null, Time.GetUtcNow())); }
         // #6191: unknown breaks the window. Chief S54: but it holds the ring no longer than the park bound.
         if (current is null && !ended)
@@ -195,7 +194,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         var clear = !ended && idle == true && empty == true && unconsumed == true;
         var since = clear ? clearSince.AddOrUpdate(session, (ring.Id, now), (_, o) => o.Ring == ring.Id ? o : (ring.Id, now)).Since : now;
         if (!clear) { clearSince.TryRemove(session, out _); }
-        var result = ringer.Check(target, new(ended, idle, empty, unconsumed, since), () => (enter?.Invoke() ?? true) && (Current is null || Current(session) == target)
+        var result = ringer.Check(target, new(ended, idle, empty, unconsumed, since), () => (enter?.Invoke() ?? true) && (Current is null || target.Same(Current(session)))
             && (Seen is null || Seen(target) is { Text: { } fresh } again && fresh != rang && Owned(again))); // #6191: and its transcript, read again, shows it not taken
         if (result == "doorbell-parked")
         {
@@ -276,8 +275,11 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // The incarnation owed a doorbell, from the newest unread record (so it survives a restart): still proven, no ring pending
     // or parked (but `rung` allows the caller's own pending ring, for the fence at paste and Enter).
     internal DoorbellTarget? Owed(string session, bool rung = false) =>
-        journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed")?.Accepted.Mailbox is { Pid: { } pid, StartedAt: { } start } m && new DoorbellTarget(session, pid,
-            start) is var target && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
+        journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed")?.Accepted.Mailbox is { Pid: { } pid, StartedAt: { } start } m && Bound(new DoorbellTarget(session, pid,
+            start)) is var target && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
+    // #8927 review: a record names the start its host estimated then; a restarted host's live bound incarnation within StartSlack is that
+    // same process, so the proof, the ring and its key fences are judged against the live one.
+    DoorbellTarget Bound(DoorbellTarget recorded) => Current?.Invoke(recorded.Session) is { } live && recorded.Same(live) ? live : recorded;
     internal IEnumerable<string> Owing() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Owed(s) is not null).ToArray();
     // #5984: sessions with a due look (a proof window or reminder), so a replaced pump re-arms it.
     internal IEnumerable<string> Waking() =>
