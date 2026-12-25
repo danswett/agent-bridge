@@ -49,7 +49,7 @@ public sealed class AutomaticTurnPresentationTests
         Assert.Equal(label, disclosure.Origin.Label);
         Assert.Equal($"{label}, Show prompt", disclosure.ToggleName);
         Assert.Equal(Prompt, disclosure.Origin.Text);
-        Assert.Equal(["First automatic reply", "Second automatic reply"], rows[1].Blocks.Select(b => b.Text));
+        Assert.Equal(["First automatic reply", "Second automatic reply"], rows[1].Blocks.Where(b => !b.IsEnd).Select(b => b.Text));
         Assert.Equal("Later notification reply", Assert.Single(rows[2].Blocks).Text);
 
         disclosure.Open = true;
@@ -58,9 +58,9 @@ public sealed class AutomaticTurnPresentationTests
         Assert.True(disclosure.Open);
         Assert.Equal($"{label}, Hide prompt", disclosure.ToggleName);
         Assert.Equal(answer, Assert.Single(rows[0].Blocks).Text);
-        Assert.Equal(["First automatic reply", "Second automatic reply"], rows[1].Blocks.Select(b => b.Text));
+        Assert.Equal(["First automatic reply", "Second automatic reply"], rows[1].Blocks.Where(b => !b.IsEnd).Select(b => b.Text));
         disclosure.Open = false;
-        Assert.Equal(["First automatic reply", "Second automatic reply"], rows[1].Blocks.Select(b => b.Text));
+        Assert.Equal(["First automatic reply", "Second automatic reply"], rows[1].Blocks.Where(b => !b.IsEnd).Select(b => b.Text));
     }
 
     [Theory]

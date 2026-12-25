@@ -298,6 +298,54 @@ public sealed class ArmCheckTests : IDisposable
             Status(pr, context)["description"] = description;
         }));
 
+    // Real receipt lines (open PRs, Dec 17), with their sha set to this snapshot's head where they named one.
+    [Theory]
+    [InlineData("independent-review", "gpt-6.1-sol CLEAN FULL exact head HEAD40")]
+    [InlineData("independent-review", "gpt-6.1-sol CLEAN FULL @HEAD8")]
+    [InlineData("independent-review", "gpt-6.1-sol CLEAN FULL; P3 flag casing nonblocking")]
+    [InlineData("independent-review", "gpt-6.1-sol, CLEAN FULL at HEAD40")]
+    [InlineData("independent-review-2", "claude-sonnet-5.5: CLEAN FULL, no P1")]
+    [InlineData("independent-review-2", "claude-sonnet-5.5: CLEAN FULL exact head HEAD8")]
+    [InlineData("independent-review-2", "claude-sonnet-5.5: CLEAN, FULL, no P1")]
+    [InlineData("independent-review-2", "claude-sonnet-5.5 CLEAN FULL exact head (carried from bbbbbbbb)")]
+    [InlineData("independent-review-2", "claude-sonnet-5.5 CLEAN FULL exact head (carried from BBBBBBBB)")]
+    public void Guard2_a_clean_full_read_arms_in_any_receipt_form_reviewers_post(string context, string description) =>
+        Clear(Run(pr => Status(pr, context)["description"] = description
+            .Replace("HEAD40", Head, StringComparison.Ordinal).Replace("HEAD8", Head[..8], StringComparison.Ordinal)));
+
+    // A named sha must be the head; a DELTA, carry, remerge or qualified read isn't a FULL read of it.
+    [Theory]
+    [InlineData("independent-review", "gpt-6.1-sol CLEAN FULL exact head b886e37f384edb51c5f63dec8770bc81aae2d81d")]
+    [InlineData("independent-review", "gpt-6.1-sol CLEAN FULL @0483de72")]
+    [InlineData("independent-review", "gpt-6.1-sol CLEAN DELTA exact head HEAD40; no introduced P1; carried P2/P3")]
+    [InlineData("independent-review", "gpt-6.1-sol CLEAN FULL source; subject-doc coverage UNKNOWN")]
+    [InlineData("independent-review", "gpt-6.1-sol CLEAN FULL own-layer; no P1")]
+    [InlineData("independent-review", "gpt-6.1-sol: qualified CLEAN FULL a0482130; no P1")]
+    [InlineData("independent-review", "gpt-6.1-sol CLEAN FULL permitted own source; short-root normal form")]
+    [InlineData("independent-review", "gpt-6.1-sol CLEAN FULL; excluded doc disclosed per owner ruling")]
+    [InlineData("independent-review", "gpt-6.1-sol CLEAN: no P1; revocation P2 follow-up")]
+    [InlineData("independent-review-2", "claude-sonnet-5.5: CLEAN DELTA, no P1")]
+    [InlineData("independent-review-2", "claude-sonnet-5.5 CLEAN FULL DELTA exact head HEAD40")]
+    [InlineData("independent-review-2", "claude-sonnet-5.5: CLEAN CARRY, no P1")]
+    [InlineData("independent-review-2", "claude-sonnet-5.5 CLEAN REMERGE-DIFF exact head HEAD40")]
+    [InlineData("independent-review-2", "claude-sonnet-5.5: FULL CLEAN, no P1")]
+    [InlineData("independent-review", "gpt-6.1-sol CLEAN FULL @DEADBEEF")]
+    [InlineData("independent-review", "gpt-6.1-sol CLEAN FULL exact head B886e37F384EDB51c5f63dec8770bc81aae2d81d")]
+    [InlineData("independent-review-2", "claude-sonnet-5.5 CLEAN FULL at 0483DE72 (carried from bbbbbbbb)")]
+    public void Guard2_a_wrong_sha_or_a_partial_read_is_not_clean(string context, string description) =>
+        No("receipt-not-clean", Run(pr => Status(pr, context)["description"] = description.Replace("HEAD40", Head, StringComparison.Ordinal)));
+
+    // Hex case never matters: the head sha in any case arms, a different sha in any case doesn't.
+    [Theory]
+    [InlineData("gpt-6.1-sol CLEAN FULL @abcdef12", true)]
+    [InlineData("gpt-6.1-sol CLEAN FULL @ABCDEF12", true)]
+    [InlineData("gpt-6.1-sol CLEAN FULL exact head AbCdEf1234567890abcdef1234567890ABCDEF12", true)]
+    [InlineData("gpt-6.1-sol CLEAN FULL @ABCDEF13", false)]
+    [InlineData("gpt-6.1-sol CLEAN FULL @DEADBEEF", false)]
+    public void Guard2_a_named_sha_is_compared_to_the_head_in_any_case(string description, bool clean) =>
+        Assert.Equal(clean, new AutoArmConfig().Clean(new StatusFact("independent-review", "success", description, "danswett", DateTimeOffset.UnixEpoch),
+            "abcdef1234567890abcdef1234567890abcdef12"));
+
     [Theory]
     [InlineData("independent-review")]
     [InlineData("independent-review-2")]

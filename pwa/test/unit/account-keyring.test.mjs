@@ -205,6 +205,18 @@ test('a refused relay read leaves the keyring unavailable without drawing a key'
   assert.equal(await a.store.get(), null);
 });
 
+test('a listed device whose wrap the relay refused to read reports why, not that it waits', async () => {
+  const records = relayRecords();
+  const a = await device(records), b = await device(records);
+  await a.ring.pull(); await b.ring.pull(); await a.ring.pull();
+  const get = records.get;
+  records.get = async (kind, id) => (kind === 'keywrap' && id === b.deviceId
+    ? { error: 'transport', version: 0, body: null } : get(kind, id));
+  assert.deepEqual(await b.ring.pull(), { state: 'unavailable', reason: 'transport' });
+  records.get = get;
+  assert.equal((await b.ring.pull()).state, 'ready');
+});
+
 test('a record result decodes its base64 body and keeps the relay outcome', () => {
   assert.deepEqual(recordResult({ t: 'records.get-result', error: null, version: 3, body: base64(Uint8Array.of(1, 2, 255)) }),
     { error: null, version: 3, body: Uint8Array.of(1, 2, 255) });
