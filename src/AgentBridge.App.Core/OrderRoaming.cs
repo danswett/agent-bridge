@@ -356,6 +356,8 @@ public sealed class OrderRoaming
         // Only the account's own order roams under it: never one kept for another account, nor this device's own (#759 W7).
         Draw(order.UseAccount(account));
         var mine = ++run;
+        // Each pass proves its own wrap afresh: one proved by an earlier connection or pass may not back what this one keeps.
+        backed = null;
         starting = true;
         var guarded = new Guarded(this, mine, records);
         AccountKeyringPull got;
@@ -382,6 +384,7 @@ public sealed class OrderRoaming
     {
         if (serving || where is not { Account: { } account, Identity: { } identity, Records: var records }) { return; }
         serving = true;
+        backed = null;
         try
         {
             var guarded = new Guarded(this, mine, records);
@@ -394,7 +397,7 @@ public sealed class OrderRoaming
 
     // The account whose key this device's own wrap is known to back on the relay (account-key.md §4). Until a pass proves
     // that wrap opens to the current epoch's key, the kept key may be the only copy (a staged create, a self-wrap that
-    // failed, or a stale or malformed wrap left in its place), so Stop keeps it.
+    // failed, or a stale or malformed wrap left in its place), so Stop keeps it. Only the last pass's proof counts: each pass clears it first.
     string? backed;
     Task? polling;
 

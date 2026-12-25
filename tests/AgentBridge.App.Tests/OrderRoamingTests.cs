@@ -489,6 +489,28 @@ public sealed class OrderRoamingTests
         records.Hold?.TrySetResult();
     }
 
+    // Q24 P1 (#8242): a wrap proved by one connection's or pass's keyring is not inherited by the next. A reconnect on the same
+    // account, or a later pass, that finds its own wrap gone and fails to put it back keeps the key at sign-out.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_wrap_proved_earlier_does_not_let_a_later_pass_that_failed_to_wrap_forget_the_key(bool reconnect)
+    {
+        var a = new Device(time);
+        a.Roaming.SetOptedIn([Account]);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        Assert.True(records.Rows.Remove($"{AccountKeyring.KeywrapKind}/{a.Identity.DeviceId}"));
+        records.FailWrapPuts = 1;
+        if (reconnect) { a.Connect(records); }
+        else { time.Advance(OrderRoaming.PullEvery); }
+        await Until(() => records.FailWrapPuts == 0);
+        await Task.Delay(100);
+        a.Roaming.SignedOut();
+        await Task.Delay(50);
+        Assert.True(a.HoldsKey);
+    }
+
     [Fact]
     public async Task What_arrived_before_a_reconnect_is_still_drawn_at_release()
     {
