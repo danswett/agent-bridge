@@ -138,6 +138,112 @@ public sealed class KeeperChannelsTests
         Assert.Equal(("acp-turn-1", 2), channels.TurnOf(Session, now) is { } t ? (t.Turn.Turn, t.Turn.Held) : default);
     }
 
+    // #8600 PR3: the oldest op waiting behind the turn, when the keeper names it, is kept with the turn and said in the host's log; a malformed
+    // one is refused like any other known field.
+    [Fact]
+    public void A_turn_report_naming_its_oldest_waiting_op_keeps_it()
+    {
+        var log = new List<string>();
+        var channels = new KeeperChannels(s => s == Session ? request : null) { Log = log.Add };
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        var (now, op) = (DateTimeOffset.Parse("2026-12-16T18:05:00Z"), Guid.NewGuid());
+        JsonElement With(object oldest) => JsonSerializer.SerializeToElement(new
+        {
+            request = request.ToString("D"), turn = "acp-turn-1", since = "2026-12-16T18:00:00.0000000+00:00", held = 2, urgent = 0, oldest,
+        });
+
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, With(new { op = "op-1", since = "2026-12-16T17:00:00.0000000+00:00" }), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, With(new { op = op.ToString("D"), since = "an hour ago" }), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, With(7), now)));
+        // #9334: the empty GUID names no op, as for epoch, and the writer leaves oldest out when there is none, so a null oldest is malformed.
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, With(new { op = Guid.Empty.ToString("D"), since = "2026-12-16T17:00:00.0000000+00:00" }), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, With(null!), now)));
+        // The writer names an oldest op only behind an open turn holding mail, so one between turns or with nothing held is malformed.
+        var waiting = new { op = op.ToString("D"), since = "2026-12-16T17:00:00.0000000+00:00" };
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, JsonSerializer.SerializeToElement(new
+        {
+            request = request.ToString("D"), turn = (string?)null, since = (string?)null, held = 0, urgent = 0, oldest = waiting,
+        }), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, JsonSerializer.SerializeToElement(new
+        {
+            request = request.ToString("D"), turn = "acp-turn-1", since = "2026-12-16T18:00:00.0000000+00:00", held = 0, urgent = 0, oldest = waiting,
+        }), now)));
+        Assert.Null(channels.TurnOf(Session, now));
+        Assert.Equal("reported", Result(channels.Report(keeper, With(new { op = op.ToString("D"), since = "2026-12-16T17:00:00.0000000+00:00" }), now)));
+        Assert.Equal((op, DateTimeOffset.Parse("2026-12-16T17:00:00Z")), channels.TurnOf(Session, now)?.Turn.Oldest);
+        Assert.Equal([$"[keeper-turn] launch {request:D} turn acp-turn-1 opened 18:00:00Z, 2 held (0 urgent), the oldest op {op:D} queued 17:00:00Z"], log);
+        Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1", held: 2), now)));
+        Assert.Null(channels.TurnOf(Session, now)?.Turn.Oldest);
+    }
+
+    // N10b (#9758, Eng m906): the keeper's usage rides keeper.turn, in a turn or between turns, and becomes the session's context use. A report
+    // without it leaves the use unknown (null, never 0); a malformed one is unknown too, never a refused turn; a stale report or a closed
+    // connection forgets it. The report built by the keeper is taken whole, so a host that knows no usage still takes its turn.
+    [Fact]
+    public void A_keepers_usage_becomes_the_sessions_context_use_and_its_absence_is_unknown()
+    {
+        var channels = Channels();
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        JsonElement With(string? turn, object? usage)
+        {
+            var data = KeeperTurnReport.Payload(request, turn is null ? null : new KeeperTurn(turn, now, 0, 0));
+            if (usage is not null) { data["usage"] = System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize(usage)); }
+            return JsonSerializer.SerializeToElement(data);
+        }
+
+        Assert.Equal("reported", Result(channels.Report(keeper, JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request,
+            new KeeperTurn("acp-turn-1", now, 0, 0), new KeeperUsage(1200, 200000))), now)));
+        Assert.Equal("acp-turn-1", channels.TurnOf(Session, now)?.Turn.Turn);
+        Assert.Equal(new AgentBridge.Protocol.ContextWindowUse(200000, 1200, 0.6, "complete"), channels.ContextOf(Session, now));
+        Assert.Null(channels.ContextOf(Session, now + KeeperTurnReport.Stale));
+        Assert.Null(channels.ContextOf("0e7a2b1c-3d4f-4a5b-8c6d-7e8f9a0b1c2d", now));
+
+        Assert.Equal("reported", Result(channels.Report(keeper, With(null, new { used = 50000, size = 200000, lastCall = new { model = "m" } }), now)));
+        Assert.Null(channels.TurnOf(Session, now));
+        Assert.Equal(25, channels.ContextOf(Session, now)?.Percent);
+
+        Assert.Equal("reported", Result(channels.Report(keeper, With(null, null), now)));
+        Assert.Null(channels.ContextOf(Session, now));
+
+        foreach (var bad in new object[] { new { used = 3, size = 2 }, new { used = 0, size = 0 }, new { used = -1, size = 2 }, new { used = 1.5, size = 2 },
+            new { used = "1", size = 2 }, new { size = 2 }, 7, new object[0] })
+        {
+            channels.Report(keeper, With(null, new { used = 1, size = 2 }), now);
+            Assert.Equal("reported", Result(channels.Report(keeper, With("acp-turn-2", bad), now)));
+            Assert.Equal("acp-turn-2", channels.TurnOf(Session, now)?.Turn.Turn);
+            Assert.Null(channels.ContextOf(Session, now));
+        }
+
+        channels.Report(keeper, With(null, new { used = 1, size = 2 }), now);
+        Assert.NotNull(channels.ContextOf(Session, now));
+        keeper.Closing.SetResult();
+        Assert.Null(channels.ContextOf(Session, now));
+    }
+
+    // #9772 CCR: context use is optional on a roster row, so publishing it never depends on the inbox: with no usage cached the session is not
+    // looked up at all, and a lookup that fails is unknown, not a failed roster.
+    [Fact]
+    public void Context_use_never_looks_up_a_session_without_usage_and_a_failed_lookup_is_unknown()
+    {
+        var lookups = 0;
+        var fail = false;
+        var channels = new KeeperChannels(s => { lookups++; if (fail) { throw new IOException("inbox locked"); } return s == Session ? request : null; });
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+
+        Assert.Null(channels.ContextOf(Session, now));
+        Assert.Equal(0, lookups);
+
+        channels.Report(keeper, JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null, new KeeperUsage(1200, 200000))), now);
+        Assert.NotNull(channels.ContextOf(Session, now));
+        fail = true;
+        Assert.Null(channels.ContextOf(Session, now));
+    }
+
     // A connection that broke between the open check and the send is the same as none: the stop then terminates the keeper.
     [Fact]
     public async Task A_send_on_a_broken_connection_is_answered_false()
@@ -174,5 +280,40 @@ public sealed class KeeperChannelsTests
         Assert.Empty(older);
         Assert.Equal(1, unknown);
         Assert.Null(channels.ReleaseOf(old));
+    }
+
+    // #8649 (Q17 on #8618): build metadata is not a prerelease. A host built as 1.5.0+git-hash is the stable 1.5.0, so a keeper on 1.5.0-beta.2
+    // is older; a keeper's own metadata, hyphen or not, leaves it the same release as the host.
+    [Fact]
+    public void Build_metadata_with_a_hyphen_is_not_read_as_a_prerelease()
+    {
+        var channels = new KeeperChannels(_ => null);
+        var (beta, built) = (Guid.NewGuid(), Guid.NewGuid());
+        channels.Registered(beta, new Chan(), "1.5.0-beta.2");
+        channels.Registered(built, new Chan(), "1.5.0+ci-7");
+
+        Assert.Equal([beta], channels.Releases("1.5.0+git-hash").Older);
+        Assert.Equal([beta], channels.Releases("1.5.0").Older);
+    }
+
+    // #8649 (Q17 on #8618): an old connection closing while its keeper reconnects never takes the new connection's release with it.
+    [Fact]
+    public void A_close_racing_a_reconnect_never_erases_the_new_connections_release()
+    {
+        for (var i = 0; i < 2000; i++)
+        {
+            var channels = new KeeperChannels(_ => null);
+            var key = Guid.NewGuid();
+            var old = new Chan();
+            channels.Registered(key, old, "1.0.0");
+            using var go = new Barrier(2);
+            var closing = new Thread(() => { go.SignalAndWait(); old.Closing.SetResult(); });
+            closing.Start();
+            go.SignalAndWait();
+            var fresh = new Chan();
+            channels.Registered(key, fresh, "1.0.1");
+            closing.Join();
+            Assert.Equal("1.0.1", channels.ReleaseOf(key));
+        }
     }
 }

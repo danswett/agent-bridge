@@ -70,6 +70,20 @@ internal sealed class MailboxReader
         var reply = Serve(bound, limit); if (reply.Refused is null) { served?.Invoke(bound); } return reply; // #6191: under the read's locks
     });
 
+    // #9085 S3: the line a doorbell would type for this binding's unread mail (r=0: no ring is recorded), or "" when there is none.
+    // Nothing is read, expired, acked or proven, so an elevated session can wait on its mailbox with no key typed into it.
+    // Like the doorbell it counts only what a read would show: held mail, and overdue mail a read expires first, ring nothing.
+    internal InboxReply Unread(string? session, ProcessAncestry caller) => Locked(session, caller, (bound, alive) =>
+    {
+        if (journal.Uncertain) { return Refuse("uncertain", $"session={bound.Id}"); }
+        var flight = InFlight(bound.Id);
+        var unread = journal.Mailbox(bound.Id).Where(e => e.State == "mailboxed" &&
+            (e.Parts || flight.Contains(e.Id) || store.Held(bound.Id, e.Id) || !store.Overdue(e)) && Hold(e, bound, out _) < 0).ToArray();
+        if (unread.Length == 0) { return new(Text: ""); }
+        var line = Doorbell.Format(new(0, Math.Min(unread.Length, 999), unread.Min(e => e.M), unread.Max(e => e.M), bound.Id));
+        return line is null ? Refuse("request", $"session={bound.Id}") : new(Text: line);
+    });
+
     // Lock order: the store's session lock, then this gate. Under both the caller binds again on a fresh roster, so a
     // session that ended or changed account or incarnation while this waited is never served nor acknowledged.
     // A refused bind still ages the grace (gate only, as InFlight takes it), so an omitted session's own calls prune its pages.
@@ -102,9 +116,11 @@ internal sealed class MailboxReader
         var entries = journal.Mailbox(bound.Id);
         // A changed binding's message no page holds, whose incarnation is known and not newer than the reader's, is dropped once
         // and never shown to the new one: account-changed, else target-ended. An unknown pid or start stays held; nothing to drop writes nothing.
+        // The same pid and account on a start mismatch alone (any size, #8927) is held, never dropped: held mail is durable, a drop is permanent.
         var flight = InFlight(bound.Id);
         var moved = entries.Where(e => e.State == "mailboxed" && !e.Parts && !Owns(bound, e.Accepted.Mailbox!) && !flight.Contains(e.Id) &&
-                !store.Held(bound.Id, e.Id) && e.Accepted.Mailbox!.Pid is not null && e.Accepted.Mailbox.StartedAt <= bound.Process.StartedAt?.UtcTicks)
+                !store.Held(bound.Id, e.Id) && e.Accepted.Mailbox!.Pid is not null && e.Accepted.Mailbox.StartedAt <= bound.Process.StartedAt?.UtcTicks &&
+                !(e.Accepted.Mailbox.Pid == bound.Process.Id && e.Accepted.Mailbox.Account == bound.Account))
             .Select(e => (Entry: e, Reason: e.Accepted.Mailbox!.Account != bound.Account ? "account-changed" : "target-ended")).ToArray();
         if (moved.Length > 0)
         {
@@ -259,8 +275,10 @@ internal sealed class MailboxReader
     // The named session and the caller's process ancestry must resolve to the same one live session. Start
     // times match within a second, as AgentAncestry does, since sessions and process chains read them apart.
     internal InboxSession? Resolve(string? session, ProcessAncestry caller, out InboxReply refused) => Bind(session, caller, out refused);
+    // #7699: whether a registration would bind now, without logging a refusal (asked on every session change).
+    internal bool Binds(string session, ProcessAncestry caller) => Bind(session, caller, out _, quiet: true) is not null;
 
-    InboxSession? Bind(string? session, ProcessAncestry caller, out InboxReply refused, IReadOnlyList<InboxSession>? sessions = null)
+    InboxSession? Bind(string? session, ProcessAncestry caller, out InboxReply refused, IReadOnlyList<InboxSession>? sessions = null, bool quiet = false)
     {
         sessions ??= live();
         var matches = sessions.Where(s => s.Process.StartedAt is { } x && caller.Processes.Any(p => p.Id == s.Process.Id &&
@@ -271,23 +289,29 @@ internal sealed class MailboxReader
             : matches.Length > 1 ? "ancestry-ambiguous"
             : matches.Length == 0 || !FleetSessionId.Names(session, matches[0].Id) ? "session-mismatch" : null;
         if (reason is null) { refused = new(); return matches[0]; }
+        if (quiet) { refused = new(Refused: reason); return null; }
         // A named id is logged only when it is a live session's, never as the caller typed it.
         var named = sessions.FirstOrDefault(s => FleetSessionId.Names(session, s.Id))?.Id ?? "unknown";
         refused = Refuse(reason, $"session={named} ancestry={string.Join(',', matches.Select(m => m.Id))}");
         return null;
     }
+    // Why a read would hold this message (a HeldReasons index), or -1 when it would show it; reads and writes nothing.
+    int Hold(MailboxEntry e, InboxSession bound, out DeliveryQueueItem? item)
+    {
+        item = load(e.Id);
+        // SameOffer binds the blob's target, class, sender, account, process and body to the record; the record to the caller.
+        // SameOffer does not see the blob's owner flag, so Accept's own rule binds it to the journal class before `authorized`.
+        // `authorized`: the sender's delivery authority is current, as the lane scheduler fences it; revoked or unverifiable is held.
+        return item is null || item.Request != e.Id ? 0
+            : journal.SameOffer(item, e.Class) != true || !MailboxStore.OwnerMatches(e.Class, item.Sender) ? 1
+            : !Owns(bound, e.Accepted.Mailbox!) ? 2 : !authorized(item) ? 3 : -1;
+    }
+
     // Checked from the journal (never the index); anything unverifiable is held, logged by id, counted in `tally` by its
     // HeldReasons index, and not shown. Head is the frame up to its closing bracket, so a part can add its `|part=k/n` field.
     (string Head, string Body)? Fenced(MailboxEntry e, InboxSession bound, int[]? tally = null)
     {
-        var f = e.Accepted.Mailbox!;
-        var item = load(e.Id);
-        // SameOffer binds the blob's target, class, sender, account, process and body to the record; the record to the caller.
-        // SameOffer does not see the blob's owner flag, so Accept's own rule binds it to the journal class before `authorized`.
-        // `authorized`: the sender's delivery authority is current, as the lane scheduler fences it; revoked or unverifiable is held.
-        var reason = item is null || item.Request != e.Id ? 0
-            : journal.SameOffer(item, e.Class) != true || !MailboxStore.OwnerMatches(e.Class, item.Sender) ? 1
-            : !Owns(bound, f) ? 2 : !authorized(item) ? 3 : -1;
+        var reason = Hold(e, bound, out var item);
         if (item is null || reason >= 0)
         {
             log($"inbox message held: session={bound.Id} seq=m{e.M} id={e.Id:D}");
@@ -332,8 +356,9 @@ internal sealed class MailboxReader
         return [.. ends];
     }
 
-    // The journal record's authenticated account, pid and exact start: a message or expiry is only its own binding's.
-    static bool Owns(InboxSession b, MailboxFields f) => f.Account == b.Account && f.Pid == b.Process.Id && f.StartedAt == b.Process.StartedAt?.UtcTicks;
+    // The journal record's authenticated account, pid and start (within SessionProcess.StartSlack, #8927): a message or expiry is only its own
+    // binding's. A restart's re-estimated start is the same binding, so a start mismatch inside the slack never drops mail as target-ended.
+    static bool Owns(InboxSession b, MailboxFields f) => f.Account == b.Account && b.Process.Is(f.Pid, f.StartedAt);
     // Counted per class and complete sender id (clipped only as a label), largest first; reported once, on commit.
     static string Summary(MailboxEntry[] expired)
     {

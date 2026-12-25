@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -21,6 +22,9 @@ static class MergeStepCommand
               pr, head, main, generation, commit> and those five of its one merge. It merges one pull request a run:
               the new main has no checkpoint until it is recorded. Exit 1 if a pull request couldn't be read or disarmed,
               or main's generation couldn't be recomputed.
+              One arm-check refuses only as stale (FRESHNESS_RULE=on) is closed and reopened so CI retests it on
+              today's main, with one comment saying why, when FRESHNESS_REFRESH=on (else the log says it would):
+              never a draft, a stack base or one whose CI is running; at most FRESHNESS_REFRESH_MAX (default 2) a run.
         """;
     internal const string Merge = "mutation($id: ID!, $head: GitObjectID!) { mergePullRequest(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { pullRequest { mergeCommit { oid } } } }";
     const string Disable = "mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }";
@@ -29,17 +33,29 @@ static class MergeStepCommand
     internal const string Open = """
         query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) {
           pullRequests(states: OPEN, baseRefName: "main", first: 50, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) { pageInfo { hasNextPage endCursor } nodes {
-            number isDraft isCrossRepository autoMergeRequest { enabledAt }
-            commits(last: 1) { nodes { commit { status { context(name: "merge-rule") { state } } } } } } } } }
+            number isDraft isCrossRepository headRefName autoMergeRequest { enabledAt }
+            commits(last: 1) { nodes { commit { status { context(name: "merge-rule") { state description } } } } } } } } }
         """;
-    internal const string OpenJq = """.data.repository.pullRequests.nodes[] | select(.isCrossRepository | not) | select(.autoMergeRequest != null or ((.isDraft | not) and .commits.nodes[0].commit.status.context.state == "SUCCESS")) | .number""";
+    internal const string OpenJq = """.data.repository.pullRequests.nodes[] | select(.isCrossRepository | not) | select(.headRefName | startswith("landing/") | not) | select(.autoMergeRequest != null or ((.isDraft | not) and ((.commits.nodes[0].commit.status.context // {}) as $v | $v.state == "SUCCESS" or ($v.state == "FAILURE" and ($v.description // "" | test("^Stale: tested base [0-9]+\\.[0-9] h old \\(max [0-9]+(\\.[0-9]+)? h\\)$")))))) | .number""";
     // A run reads about 1 GraphQL point a page of 50 open pull requests and about 2 a candidate (its snapshot). Below this
     // many points left this hour it reads nothing, as merge-rule-sweep's floor does, so a busy hour can't spend the budget.
     internal const int MinRate = 500;
 
     [QualityCommand("merge-step", Usage)]
-    static int Dispatch(IReadOnlyList<string> args, TextWriter output) =>
-        Run(args, output, a => GhCli.RunProcess(a, null), (dir, repository) => Recompute(dir, repository, output, Environment.GetEnvironmentVariable, GhCli.RunProcess));
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output)
+    {
+        // Review, Dec 19: the runner cancels a step with SIGINT, then SIGTERM (merge-rule.yml execs this, so they reach it).
+        // Either one is caught: no further pull request is judged and no close is started, and one begun is reopened.
+        using var stop = new CancellationTokenSource();
+        List<PosixSignalRegistration> caught = [];
+        foreach (var signal in new[] { PosixSignal.SIGINT, PosixSignal.SIGTERM })
+            try { caught.Add(PosixSignalRegistration.Create(signal, context => { context.Cancel = true; stop.Cancel(); })); }
+            catch (PlatformNotSupportedException) { }
+        try { return Run(args, output, a => GhCli.RunProcess(a, null),
+            (dir, repository) => Recompute(dir, repository, output, Environment.GetEnvironmentVariable, GhCli.RunProcess),
+            cancelled: () => stop.IsCancellationRequested); }
+        finally { caught.ForEach(c => c.Dispose()); }
+    }
 
     // Late carry (Fable's handover, "Recomputation"): main's generation recomputed from its CI evidence just before a merge,
     // read with the merge job's own GITHUB_TOKEN (MERGE_STEP_READ_TOKEN; actions, checks and statuses: read), never GH_TOKEN,
@@ -64,15 +80,22 @@ static class MergeStepCommand
         }
     }
 
+    // D6 (Fable; Engineering R3, Dec 18): a pull request refused only for a stale tested base, its newest CI run done and older
+    // than the bound, is closed and reopened, so its CI runs again on today's main. Never a draft, a stack base or another
+    // repository's; at most FRESHNESS_REFRESH_MAX (default 2) a run, oldest first; anything unreadable is no refresh.
+    // FRESHNESS_REFRESH=on acts; otherwise it only says what it would refresh.
+    internal const string StackBase = "query($owner: String!, $name: String!, $head: String!) { repository(owner: $owner, name: $name) { pullRequests(states: OPEN, baseRefName: $head, first: 1) { totalCount } } }";
+
     static string Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : "";
 
     // What one snapshot says: the pull request's id, whether it is armed, GitHub's merge state, arm-check's exit code and
     // lines, its head, and main's commit and checkpoint generation as that snapshot read them.
-    internal sealed record Judged(string Id, bool Armed, string State, int Rc, string Said, string Oid, string Main, string Generation);
+    internal sealed record Judged(string Id, bool Armed, string State, int Rc, string Said, string Oid, string Main, string Generation, JsonNode? Pull = null);
 
     // One pull request's snapshot (a rename's previous path from REST) and main's arm-check on it, printed as "#pr verdict".
     // Null when it can't be read. It changes nothing on GitHub; landing-plan reads its candidates through it too.
-    internal static Judged? Judge(Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh, string repository, string dir, string pr, TextWriter output)
+    internal static Judged? Judge(Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh, string repository, string dir, string pr, TextWriter output,
+        Func<string, string?>? variable = null)
     {
         string[] repo = ["-F", "owner=" + repository.Split('/')[0], "-F", "name=" + repository.Split('/')[1]];
         var read = gh(["api", "graphql", .. repo, "-F", "number=" + pr, "-F", "query=@" + Path.Combine(dir, "quality", "auto-arm-snapshot.graphql")]);
@@ -99,18 +122,70 @@ static class MergeStepCommand
         try
         {
             File.WriteAllText(snap, snapshot!.ToJsonString());
-            rc = ArmCheckCommand.Run(["--pr-json", snap, "--repo", dir], verdict);
+            rc = ArmCheckCommand.Run(["--pr-json", snap, "--repo", dir], verdict, variable);
         }
         finally { File.Delete(snap); }
         var said = verdict.ToString().ReplaceLineEndings("\n").TrimEnd('\n');
         output.WriteLine($"#{pr} {said}");
         var target = repositoryNode?["main"]?["target"];
         return new(id, pull!["autoMergeRequest"] is not null, Text(pull["mergeStateStatus"]), rc, said, Text(pull["headRefOid"]),
-            Text(target?["oid"]), Text(target?["status"]?["context"]?["description"]));
+            Text(target?["oid"]), Text(target?["status"]?["context"]?["description"]), pull);
     }
-    internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh,
+    // Why nothing may merge on main now, or null when main is still the commit and generation a snapshot judged. Warn and
+    // Read are how merge-step reports it (a warning; whether the pull request counts as read); Unmerged is its summary line.
+    internal sealed record NotNow(string Text, bool Warn, bool Read, string? Unmerged = null);
+
+    internal static NotNow? MainStill(Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh, string repository, string dir, string main, string generation,
         Func<string, string, string?> recompute)
     {
+        // One read: main's head now, and its merge-rule-generation checkpoint (the generation arm-check matched) with its
+        // poster. Review, Dec 17: this read took any writer's checkpoint, so after the evaluator recorded a new generation
+        // another status writer could post the old one back and the step merged on it. The poster is now judged by the
+        // code that judged the snapshot (ArmCheckCommand.CurrentGeneration, against DIR's status_poster).
+        var fresh = gh(["api", "graphql", "-F", "owner=" + repository.Split('/')[0], "-F", "name=" + repository.Split('/')[1], "-f", "query=" + Fresh]);
+        string now;
+        bool posters;
+        try
+        {
+            if (fresh.Exit != 0) throw new JsonException();
+            using var read = JsonDocument.Parse(fresh.Out);
+            var repositoryNow = read.RootElement.GetProperty("data").GetProperty("repository");
+            var target = repositoryNow.GetProperty("main").GetProperty("target");
+            var checkpoint = target.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.Object
+                && status.TryGetProperty("context", out var context) && context.ValueKind == JsonValueKind.Object ? context : default;
+            string Field(string name) => checkpoint.ValueKind == JsonValueKind.Object && checkpoint.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString()! : "";
+            now = $"{target.GetProperty("oid").GetString()} {Field("state")} {Field("description")}";
+            posters = ArmCheckCommand.CurrentGeneration(MergeRuleConfig.Load(Path.Combine(dir, "quality", "merge-rule.yml")), repositoryNow) == generation[..16];
+        }
+        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or IOException or UnauthorizedAccessException
+            or ArgumentException or FormatException or YamlDotNet.Core.YamlException)
+        {
+            return new("main unreadable", true, false);
+        }
+        if (now != $"{main} PENDING {generation}" && now != $"{main} SUCCESS {generation}")
+            return new($"main or its generation moved since the verdict was read ({main} {generation}, now {now})", false, true);
+        if (!posters)
+            return new("main's checkpoint was not posted by the merge rule's status poster", true, true, "main's merge-rule-generation checkpoint was not posted by the merge rule's status poster");
+        // Late carry: a checkpoint can name a generation main has left (a late G1 posted over G2). Merge only when main's
+        // evidence, recomputed now, still hashes to it; otherwise the sweep restores the recomputed one.
+        var recomputed = recompute(dir, repository);
+        if (recomputed is null) return new("main's generation could not be recomputed", true, false);
+        return recomputed == generation ? null
+            : new($"superseded: main's evidence now hashes to generation {MergeRule.Printable(recomputed[..Math.Min(16, recomputed.Length)])}, not the checkpoint's {generation[..16]}", false, true);
+    }
+    internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh,
+        Func<string, string, string?> recompute, Func<string, string?>? variable = null, Func<bool>? cancelled = null)
+    {
+        variable ??= Environment.GetEnvironmentVariable;
+        cancelled ??= () => false;
+        var maxAge = MergeRuleCommand.FreshnessMaxAge(variable("FRESHNESS_MAX_AGE_HOURS"));
+        var refreshOn = variable("FRESHNESS_REFRESH")?.Trim().ToLowerInvariant() == "on";
+        var limitText = variable("FRESHNESS_REFRESH_MAX");
+        var limit = string.IsNullOrWhiteSpace(limitText) ? 2 : int.TryParse(limitText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var k) ? k : 0;
+        var refreshed = 0;
+        // Why this run merges nothing (merge-rule.yml sets it while the landing train is on), or empty; it still disarms and refreshes.
+        var hold = variable("MERGE_STEP_HOLD")?.Trim() ?? "";
+        var stuck = false;
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i + 1 < args.Count && args[i] is "--repository" or "--repo" or "--summary" or "--output"; i += 2)
             options.TryAdd(args[i], args[i + 1]);
@@ -122,11 +197,12 @@ static class MergeStepCommand
         }
         string[] repo = ["-F", "owner=" + repository.Split('/')[0], "-F", "name=" + repository.Split('/')[1]];
         (int Exit, string Out, string Err) Gh(params string[] a) => gh(a);
-        void Unmerged(string pr, string head, string reason)
+        void Summary(string line)
         {
             if (options.TryGetValue("--summary", out var summary) && summary.Length > 0)
-                File.AppendAllText(summary, $"- #{pr} is green by the merge rule but was not merged at {head}: {reason}\n");
+                File.AppendAllText(summary, line);
         }
+        void Unmerged(string pr, string head, string reason) => Summary($"- #{pr} is green by the merge rule but was not merged at {head}: {reason}\n");
 
         var rate = Gh("api", "rate_limit", "--jq", ".resources.graphql.remaining");
         if (rate.Exit != 0 || !int.TryParse(rate.Out.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var left))
@@ -150,6 +226,11 @@ static class MergeStepCommand
                 output.WriteLine($"::error::not a pull request number: {pr}");
                 return 1;
             }
+            if (cancelled())
+            {
+                output.WriteLine($"::warning::merge-step: the run was cancelled; #{pr} and any after it were not judged");
+                break;
+            }
             if (!One(pr)) failed = 1;
         }
         // Its one merge, for the job that carries the checkpoint to the merge commit (which validates each as untrusted text).
@@ -157,9 +238,117 @@ static class MergeStepCommand
             File.AppendAllText(outputs, $"merged={merged.ToJsonString()}\n" + string.Concat((merged.Count == 1 ? merged[0]!.AsObject() : []).Select(fact => $"{fact.Key}={fact.Value}\n")));
         return failed;
 
-        // One pull request: its snapshot and main's arm-check on it (Judge), then the act.
-        bool One(string pr) => Judge(gh, repository, dir, pr, output) is { } j
-            && Act(pr, j.Id, j.Armed, j.State, j.Rc, j.Said, j.Oid, j.Main, j.Generation);
+        // One pull request: its snapshot and main's arm-check on it (Judge), then the act and the D6 refresh.
+        bool One(string pr) => Judge(gh, repository, dir, pr, output, variable) is { } j
+            && Act(pr, j.Id, j.Armed, j.State, j.Rc, j.Said, j.Oid, j.Main, j.Generation) && Refresh(pr, j.Pull!, j.Said);
+
+        // Only on arm-check's stale-only line. Failing to close is a failed run; closed and not reopened is an error naming it.
+        static Match StaleOnly(string said) => Regex.Match(said, @"^arm: no reason=stale head=([0-9a-f]{40}) base=\S+ age-hours=([0-9]+\.[0-9]) run=[0-9]+$", RegexOptions.Multiline);
+
+        bool Refresh(string pr, JsonNode pull, string said)
+        {
+            var stale = StaleOnly(said);
+            if (!stale.Success) return true;
+            var head = stale.Groups[1].Value;
+            var why = Unsafe(pull, head) ?? (refreshed >= limit ? $"this run has refreshed its limit of {limit}" : null)
+                ?? (stuck ? "this run closed a pull request it could not reopen" : null) ?? Stacked(pull) ?? Recent(pr, head);
+            if (why is not null)
+            {
+                output.WriteLine($"#{pr} not refreshed at {head}: {why}");
+                return true;
+            }
+            refreshed++;
+            var reason = string.Create(CultureInfo.InvariantCulture, $"tested base {stale.Groups[2].Value} h old (over {maxAge:0.#} h)");
+            if (!refreshOn)
+            {
+                output.WriteLine($"#{pr} would refresh at {head}: {reason} (FRESHNESS_REFRESH is off)");
+                return true;
+            }
+            // Review, Dec 18 (Q2 P2, Q2 R4b P2): the guards above judged the snapshot read before arm-check. A push, a CI run,
+            // a hold or a failed receipt since then must not be closed, so the pull request is read and judged again just
+            // before the close: arm-check must still refuse it only as stale at the judged head, and the guards and the
+            // stack-base read must still pass. Residual: GitHub's close takes no expected head, so a change between this read
+            // and the close is still closed.
+            var again = Judge(gh, repository, dir, pr, TextWriter.Null, variable);
+            var now = again?.Pull;
+            var moved = now is null ? "it could not be read again" : Text(now["state"]) != "OPEN" ? "it is no longer open"
+                : Unsafe(now, head) ?? (StaleOnly(again!.Said) is { Success: true } still && still.Groups[1].Value == head ? null
+                    : $"arm-check no longer refuses it only as stale ({again.Said.Split('\n').LastOrDefault(l => l.StartsWith("arm: ", StringComparison.Ordinal)) ?? again.Said.Split('\n')[^1]})") ?? Stacked(now);
+            if (moved is not null || cancelled())
+            {
+                output.WriteLine($"#{pr} not refreshed at {head}: {moved ?? "the run was cancelled"} (read again just before closing)");
+                return true;
+            }
+            // Review, Dec 19: the reopen follows the close at once, and a run whose reopen fails closes nothing more. The comment,
+            // with the head marker Recent reads, is posted after the reopen. Residual: a runner lost between the two calls.
+            // Review, Dec 21: a close gh reports failed may still have been applied (the answer lost, or gh killed by the
+            // run's cancellation), so the reopen is sent either way; it changes nothing on a pull request still open.
+            var endpoint = $"repos/{repository}/pulls/{pr}";
+            var was = Gh("api", "-X", "PATCH", endpoint, "-f", "state=closed").Exit == 0 ? "was closed" : "may have been closed";
+            if (Gh("api", "-X", "PATCH", endpoint, "-f", "state=open").Exit != 0)
+            {
+                stuck = true;
+                output.WriteLine($"::error::#{pr} {was} to refresh its CI and could not be reopened: reopen it by hand");
+                Summary($"- #{pr} {was} to refresh its CI at {head} and could NOT be reopened: reopen it by hand\n");
+                return false;
+            }
+            if (was != "was closed")
+            {
+                output.WriteLine($"::warning::#{pr} not refreshed at {head}: GitHub did not confirm the close, so it was reopened in case");
+                return false;
+            }
+            if (Gh("api", $"repos/{repository}/issues/{pr}/comments", "-f", $"body=Closed and reopened by the merge step so CI runs again on today's main: {reason}. Nothing is needed from you. {Marker(head)}").Exit != 0)
+                output.WriteLine($"::warning::#{pr} refreshed, but its comment could not be posted");
+            output.WriteLine($"#{pr} refreshed at {head}: {reason}");
+            Summary($"- #{pr} refreshed at {head}: {reason}\n");
+            return true;
+        }
+
+        static string Marker(string head) => $"<!-- merge-step-refresh head={head} -->";
+
+        // Review, Dec 19 (thread on e6ff20ca): a reopen that starts no CI run leaves the old suites stale, so every run would
+        // close and reopen it again. D6 is once a head a freshness window: a bot's marker for this head younger than the bound
+        // is no refresh. Only a bot (an App) posts as one, and a forged marker could only prevent a refresh.
+        string? Recent(string pr, string head)
+        {
+            var marks = Gh("api", "--paginate", $"repos/{repository}/issues/{pr}/comments?per_page=100", "--jq",
+                $".[] | select(.user.type == \"Bot\" and (.body | contains(\"{Marker(head)}\"))) | .created_at");
+            var ages = marks.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(t => DateTimeOffset.TryParse(t, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at) ? (DateTimeOffset.UtcNow - at).TotalHours : (double?)null).ToList();
+            return marks.Exit != 0 || ages.Any(a => a is null) ? "whether it was refreshed at this head is unreadable"
+                : ages.Count > 0 && ages.Min() < maxAge ? string.Create(CultureInfo.InvariantCulture, $"it was refreshed at this head {ages.Min():0.0} h ago (once a head every {maxAge:0.#} h)")
+                : null;
+        }
+
+        // Why the pull request as read may be a stack base, or null when no open pull request is based on its branch.
+        string? Stacked(JsonNode pull)
+        {
+            var branch = Text(pull["headRefName"]);
+            var stack = branch.Length == 0 ? (Exit: 1, Out: "", Err: "") : Gh(["api", "graphql", .. repo, "-f", "head=" + branch, "-f", "query=" + StackBase, "--jq", ".data.repository.pullRequests.totalCount"]);
+            return stack.Exit != 0 || !int.TryParse(stack.Out.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var above) ? "whether it is a stack base is unreadable"
+                : above > 0 ? "it is the base of another open pull request" : null;
+        }
+
+        // Why the pull request as read is no refresh at the judged head, or null: the guards, judged on a snapshot.
+        string? Unsafe(JsonNode pull, string head)
+        {
+            static bool Is(JsonNode? node, bool want) => node is JsonValue v && v.TryGetValue<bool>(out var b) && b == want;
+            var suites = pull["commits"]?["nodes"]?[0]?["commit"]?["checkSuites"];
+            var nodes = suites?["nodes"] as JsonArray ?? [];
+            var ci = nodes.Where(s => Text(s?["workflowRun"]?["event"]) == "pull_request" && Text(s?["workflowRun"]?["workflow"]?["name"]) == "CI").ToList();
+            var created = ci.Select(s => DateTimeOffset.TryParse(Text(s?["workflowRun"]?["createdAt"]), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at) ? at : (DateTimeOffset?)null).ToList();
+            var hours = created.Count > 0 && created.All(a => a is not null) ? (DateTimeOffset.UtcNow - created.Max()!.Value).TotalHours : (double?)null;
+            return !Is(pull["isDraft"], false) ? "it is a draft"
+                : !Is(pull["isCrossRepository"], false) ? "it is from another repository"
+                : Text(pull["baseRefName"]) != "main" ? "its base is not main"
+                : Text(pull["headRefOid"]) != head ? "its head is not the one judged"
+                : Text(pull["mergeStateStatus"]) == "DIRTY" ? "it conflicts with main (DIRTY)"
+                : suites?["totalCount"] is not JsonValue total || !total.TryGetValue<int>(out var count) || count != nodes.Count ? "its CI runs could not all be read"
+                : ci.Any(s => Text(s?["status"]) != "COMPLETED") ? "its CI is queued or running"
+                : hours is not { } h ? "the age of its newest CI run is unreadable"
+                : !(h > maxAge) ? string.Create(CultureInfo.InvariantCulture, $"its newest CI run is {h:0.0} h old (max {maxAge:0.#} h)")
+                : null;
+        }
 
         // Barrier slice 4 (Engineering, Dec 14): this step merges and GitHub's auto-merge never does, since it would merge on a
         // success main has since left. Residuals as auto-arm.yml states them: a merge outside this step between the read of
@@ -185,6 +374,11 @@ static class MergeStepCommand
                 output.WriteLine($"::warning::#{pr} not merged at {head}: the snapshot names no main commit or generation");
                 return false;
             }
+            if (hold.Length > 0)
+            {
+                output.WriteLine($"#{pr} not merged at {head}: {hold}");
+                return true;
+            }
             // One merge a run: after it, main is a commit no checkpoint names yet, so nothing more is merged here, whatever is
             // read; the candidates after it are still read, disarmed and named as before.
             if (merged.Count > 0)
@@ -192,54 +386,11 @@ static class MergeStepCommand
                 output.WriteLine($"#{pr} not merged at {head} in this run: it already merged #{merged[0]!["pr"]}, and the new main is not recorded yet");
                 return true;
             }
-            // One read: main's head now, and its merge-rule-generation checkpoint (the generation arm-check matched) with its
-            // poster. Review, Dec 17: this read took any writer's checkpoint, so after the evaluator recorded a new generation
-            // another status writer could post the old one back and the step merged on it. The poster is now judged by the
-            // code that judged the snapshot (ArmCheckCommand.CurrentGeneration, against DIR's status_poster).
-            var fresh = Gh(["api", "graphql", .. repo, "-f", "query=" + Fresh]);
-            string now;
-            bool posters;
-            try
+            if (MainStill(gh, repository, dir, main, generation, recompute) is { } no)
             {
-                if (fresh.Exit != 0) throw new JsonException();
-                using var read = JsonDocument.Parse(fresh.Out);
-                var repositoryNow = read.RootElement.GetProperty("data").GetProperty("repository");
-                var target = repositoryNow.GetProperty("main").GetProperty("target");
-                var checkpoint = target.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.Object
-                    && status.TryGetProperty("context", out var context) && context.ValueKind == JsonValueKind.Object ? context : default;
-                string Field(string name) => checkpoint.ValueKind == JsonValueKind.Object && checkpoint.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString()! : "";
-                now = $"{target.GetProperty("oid").GetString()} {Field("state")} {Field("description")}";
-                posters = ArmCheckCommand.CurrentGeneration(MergeRuleConfig.Load(Path.Combine(dir, "quality", "merge-rule.yml")), repositoryNow) == generation[..16];
-            }
-            catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or IOException or UnauthorizedAccessException
-                or ArgumentException or FormatException or YamlDotNet.Core.YamlException)
-            {
-                output.WriteLine($"::warning::#{pr} not merged at {head}: main unreadable");
-                return false;
-            }
-            if (now != $"{main} PENDING {generation}" && now != $"{main} SUCCESS {generation}")
-            {
-                output.WriteLine($"#{pr} not merged at {head}: main or its generation moved since the verdict was read ({main} {generation}, now {now})");
-                return true;
-            }
-            if (!posters)
-            {
-                output.WriteLine($"::warning::#{pr} not merged at {head}: main's checkpoint was not posted by the merge rule's status poster");
-                Unmerged(pr, head, "main's merge-rule-generation checkpoint was not posted by the merge rule's status poster");
-                return true;
-            }
-            // Late carry: a checkpoint can name a generation main has left (a late G1 posted over G2). Merge only when main's
-            // evidence, recomputed now, still hashes to it; otherwise the sweep restores the recomputed one.
-            var recomputed = recompute(dir, repository);
-            if (recomputed is null)
-            {
-                output.WriteLine($"::warning::#{pr} not merged at {head}: main's generation could not be recomputed");
-                return false;
-            }
-            if (recomputed != generation)
-            {
-                output.WriteLine($"#{pr} not merged at {head}: superseded: main's evidence now hashes to generation {MergeRule.Printable(recomputed[..Math.Min(16, recomputed.Length)])}, not the checkpoint's {generation[..16]}");
-                return true;
+                output.WriteLine($"{(no.Warn ? "::warning::" : "")}#{pr} not merged at {head}: {no.Text}");
+                if (no.Unmerged is { } why) Unmerged(pr, head, why);
+                return no.Read;
             }
             var merge = Gh("api", "graphql", "-f", "id=" + id, "-f", "head=" + head, "-f", "query=" + Merge, "--jq", ".data.mergePullRequest.pullRequest.mergeCommit.oid // \"\"");
             if (merge.Exit == 0)

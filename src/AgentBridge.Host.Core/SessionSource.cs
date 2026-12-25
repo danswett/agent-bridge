@@ -81,6 +81,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // resume) takes no lock and the runtime's command line names no session, so this is the only link from that runtime to its session.
     public Func<IReadOnlyList<AgentProcess>, IReadOnlyDictionary<int, string>>? HeadlessSessions { get; set; }
     public Func<string, QueueDeferral?>? QueueDeferral { get; set; }
+    // The lane's stuck mailbox hold (session.mailboxStuck), read as it is on each commit, like QueueDeferral.
+    public Func<string, MailboxStuck?>? MailboxStuck { get; set; }
     public Func<string, (string? Text, DateTimeOffset At)?>? DisplayTitle { get; set; }
     // The host's fleet name for a session: its title while the agent itself names it nothing (a headless
     // session's ACP Copilot takes no --name), so it reads as its fleet name and not its first prompt.
@@ -126,6 +128,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public Session Full = null!;
         public bool TranscriptRead;
         public bool TranscriptComplete;
+        public DateTimeOffset? LastEventAt;
         // When the ending override last changed, which a client sees, so UpdatedAt never
         // goes back behind it.
         public DateTimeOffset? Touched;
@@ -143,6 +146,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // What the last commit was made from: Commit made again from the same is the same.
         public Session? CommittedFull;
         public QueueDeferral? CommittedDeferral;
+        public MailboxStuck? CommittedStuck;
         public (string? Text, DateTimeOffset At)? CommittedTitle;
         public string? CommittedFleetTitle;
         public bool CommittedHeldOpen;
@@ -252,7 +256,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             if (!_stopSafetyReady || _stopSafetyGeneration % 2 != 0) { return null; }
             return new(_stopSafetyGeneration, _held, [.. Sorted().Select(e =>
                 new SessionStopSafety(e.Full, e.Tracker.Discovered is { ProcessId: { } pid } d
-                    ? new SessionProcess(pid, d.ProcessStartedAt) : null, e.TranscriptRead, e.TranscriptComplete))]);
+                    ? new SessionProcess(pid, d.ProcessStartedAt) : null, e.TranscriptRead, e.TranscriptComplete, e.LastEventAt))]);
         }
     }
 
@@ -276,6 +280,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     }
 
     public event EventHandler<string>? UnbudgetedChanged;
+    // A member only the fleet roster publishes moved with nothing a client sees (lastActivityAt, a person's NamedTitle): no upsert
+    // and no revision, so the roster's publisher is told here, or it waits for its heartbeat.
+    public event Action? RosterOnlyChanged;
 
     // Tests: how many times a session was fitted and serialised (Commit), and built (its tracker).
     internal int Commits { get; private set; }
@@ -354,6 +361,18 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var reader = HistoryReader();
         await _historyReads.WaitAsync(cancellationToken).ConfigureAwait(false);
         try { return await Task.Run(() => reader.Read(id, agent, transcript, before, limit, seed, _options.CopilotRemoteApproval, cancellationToken), cancellationToken).ConfigureAwait(false); }
+        finally { _historyReads.Release(); }
+    }
+
+    // Through the same membership check and the same two-read gate as HistoryAsync (#8316 review).
+    public async Task<HistoryResult?> KeptHistoryAsync(string id, Func<HistoryResult?> kept, CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            if (!_entries.ContainsKey(id)) { return HistoryResult.Gone; }
+        }
+        await _historyReads.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try { return await Task.Run(kept, cancellationToken).ConfigureAwait(false); }
         finally { _historyReads.Release(); }
     }
 
@@ -659,6 +678,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             entry ??= new Entry(tracker);
             entry.TranscriptRead = tracker.TranscriptRead;
             entry.TranscriptComplete = tracker.TranscriptComplete;
+            entry.LastEventAt = tracker.LastEventAt;
             Commit(entry, full, readPrompts: true);
         }
         if (unread.Count > 0) { (held, release) = (WithUnread(held, unread), true); }
@@ -1547,6 +1567,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             && _options.PhoneSignIn.Contains(failing.Agent ?? full.Agent) && PhoneSignInPinned();
         var attempted = _answerAttempted?.Invoke(full) == true;
         var deferral = QueueDeferral?.Invoke(full.Id);
+        var stuck = MailboxStuck?.Invoke(full.Id);
         var title = DisplayTitle?.Invoke(full.Id);
         var fleetTitle = full.NamedTitle is null ? FleetTitle?.Invoke(full.Id) : null;
         var heldOpen = HeldOpen(full);
@@ -1558,7 +1579,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // Pending), and the clearing of one gone stale, is decided below and nowhere else, often
         // with the same session and the same time (#634 review, H2). It is held only while a
         // sign-in is under way.
-        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle && heldOpen == entry.CommittedHeldOpen && keeperAttention == entry.CommittedKeeperAttention)
+        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && stuck == entry.CommittedStuck && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle && heldOpen == entry.CommittedHeldOpen && keeperAttention == entry.CommittedKeeperAttention)
         {
             lock (_gate)
             {
@@ -1628,6 +1649,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         Commits++;
         entry.CommittedFull = full;
         entry.CommittedDeferral = deferral;
+        entry.CommittedStuck = stuck;
         entry.CommittedWith = inputs;
         // Last, from the session as clients are shown it, the ending override included (#913).
         // classSince carries over from what was last sent while the tier is unchanged (an episode).
@@ -1635,7 +1657,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         var guardForm = SessionBudget.Fit(shown);
         // A parked lane is delivery evidence, not proof that the session failed (#6566).
-        shown = shown with { QueueDeferral = deferral };
+        shown = shown with { QueueDeferral = deferral, MailboxStuck = stuck };
         tier = NotificationClasses.Of(shown, crashed);
         shown = shown with { Class = tier, ClassSince = NotificationClasses.Since(shown, tier, entry.Unbudgeted, crashed) };
         if (attempted && shown.Question is { } question)
@@ -1647,6 +1669,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var json = JsonSerializer.Serialize(getForm, ProtocolJson.Options);
         // Only a session Fit trimmed has another form to tell apart.
         var unbudgetedJson = ReferenceEquals(getForm, shown) ? null : JsonSerializer.Serialize(shown, ProtocolJson.Options);
+        bool rosterMoved = false, unbudgetedMoved = false;
         lock (_gate)
         {
             entry.GuardForm = guardForm;
@@ -1654,19 +1677,30 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             {
                 // A host-only member (never sent) can change with nothing a client sees: the model answering in a tool-only
                 // message moves AnsweredAt, the durable-error recovery observation (#6398). Kept current, with no revision.
-                // So can the title a person gave it (NamedTitle, which the fleet roster publishes) when the shown title does not move.
-                if (entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.NamedTitle != shown.NamedTitle)
+                // So can the title a person gave it (NamedTitle, which the fleet roster publishes) when the shown title does not move,
+                // and the roster's lastActivityAt (#5728): a tool result whose call the tracker does not hold moves it alone.
+                // TurnStartedAt (the roster's turn.startedAt) and AnsweredAt (its lastProgressAt) are checked too: a client's own JSON
+                // cannot tell a time that moved alone, and the publisher must still be woken for it (#7589 review).
+                // BackgroundUnaged too: the last aged-out shell ending moves it alone, and the stuck-turn quiet timer reads it (#8174 review).
+                if (entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.NamedTitle != shown.NamedTitle
+                    || entry.ListForm?.LastActivityAt != shown.LastActivityAt || entry.ListForm?.TurnStartedAt != shown.TurnStartedAt
+                    || entry.Unbudgeted?.BackgroundUnaged != shown.BackgroundUnaged)
                 {
+                    rosterMoved = entry.ListForm?.NamedTitle != shown.NamedTitle || entry.ListForm?.LastActivityAt != shown.LastActivityAt
+                        || entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.TurnStartedAt != shown.TurnStartedAt;
                     entry.GetForm = getForm;
                     entry.ListForm = listForm;
                     entry.Unbudgeted = shown;
                 }
-                if (unbudgetedJson == entry.UnbudgetedJson) { return; }
                 // Only what Fit trimmed changed: no client is sent anything new, so no revision and
                 // no upsert (each up to 40 KiB, a byte-identical repeat; found in review). Kept for
                 // GetUnbudgeted, and said to its readers below.
-                entry.Unbudgeted = shown;
-                entry.UnbudgetedJson = unbudgetedJson;
+                if (unbudgetedJson != entry.UnbudgetedJson)
+                {
+                    entry.Unbudgeted = shown;
+                    entry.UnbudgetedJson = unbudgetedJson;
+                    unbudgetedMoved = true;
+                }
             }
             else
             {
@@ -1684,7 +1718,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 return;
             }
         }
-        if (UnbudgetedChanged is not { } handlers) { return; }
+        if (rosterMoved) { try { RosterOnlyChanged?.Invoke(); } catch (Exception) { } }
+        if (!unbudgetedMoved || UnbudgetedChanged is not { } handlers) { return; }
         // Each on its own, as Changed's are: one that throws must not keep the rest from hearing.
         foreach (var handler in handlers.GetInvocationList().Cast<EventHandler<string>>())
         {

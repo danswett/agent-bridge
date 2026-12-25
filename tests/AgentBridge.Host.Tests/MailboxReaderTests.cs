@@ -409,12 +409,12 @@ public sealed class MailboxReaderTests : IDisposable
     [Fact]
     public void Expiries_are_summarized_and_acknowledged_only_by_the_account_and_incarnation_they_were_sent_to()
     {
-        Offer("agent", "x", sender: "a"); Offer("agent", "x", sender: "b", account: "other"); Offer("agent", "x", sender: "c", at: started.AddTicks(1));
+        Offer("agent", "x", sender: "a"); Offer("agent", "x", sender: "b", account: "other"); Offer("agent", "x", sender: "c", at: started.AddSeconds(2));
         var mine = live[0]; store.Commit("s1", journal.Mailbox("s1").Select(e => new MailboxChange(e.Id, "dropped", "ttl")).ToArray());
-        string Expired(InboxSession bound) { live[0] = bound; var page = reader.Read("s1", InS1); Assert.Null(reader.Commit("s1", InS1, page.Page!).Refused);
+        string Expired(InboxSession bound) { live[0] = bound; var at = Caller(new PeerProcess(42, bound.Process.StartedAt, "node.exe")); var page = reader.Read("s1", at); Assert.Null(reader.Commit("s1", at, page.Page!).Refused);
             return string.Concat(Regex.Matches(page.Text!, "expired from=(.)").Select(m => m.Groups[1].Value)); }
         // Committing the other account's and incarnation's pages leaves this binding's own expiry unreported.
-        Assert.Equal(("b", "c"), (Expired(mine with { Account = "other" }), Expired(mine with { Process = new(42, started.AddTicks(1)) })));
+        Assert.Equal(("b", "c"), (Expired(mine with { Account = "other" }), Expired(mine with { Process = new(42, started.AddSeconds(2)) })));
         Assert.Equal(("a", ""), (Expired(mine), Expired(mine)));
     }
 
@@ -447,10 +447,12 @@ public sealed class MailboxReaderTests : IDisposable
         var missing = Offer("agent", "missing words"); blobs.Remove(missing.Request);
         var authority = Offer("agent", "revoked words", sender: "gone"); revoked.Add("gone");
         // Blob-only mutations: the journal record still names the bound process and sender.
-        DeliveryQueueItem[] blobs3 = [Offer("agent", "w"), Offer("agent", "w"), Offer("agent", "w")];
+        DeliveryQueueItem[] blobs3 = [Offer("agent", "w"), Offer("agent", "w"), Offer("agent", "w"), Offer("agent", "w")];
         blobs[blobs3[0].Request] = blobs3[0] with { Process = new(41, started) };
-        blobs[blobs3[1].Request] = blobs3[1] with { Process = new(42, started.AddTicks(1)) };
+        blobs[blobs3[1].Request] = blobs3[1] with { Process = new(42, started.AddSeconds(2)) };
         blobs[blobs3[2].Request] = blobs3[2] with { Sender = new("forged") };
+        // #9648 review: StartSlack is for a live retry only; a stored blob binds its record's start exactly, so +400 ms is held.
+        blobs[blobs3[3].Request] = blobs3[3] with { Process = new(42, started.AddMilliseconds(400)) };
         var count = lines.Count;
         var reply = reader.Read("s1", InS1);
         Assert.Contains("good words", reply.Text);
@@ -462,7 +464,7 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Equal(new[] { good.Request }, reader.InFlight("s1"));
         Assert.Null(reader.Commit("s1", InS1, reply.Page!).Refused);
         Assert.Equal(count + 3, lines.Count);
-        Assert.Equal(["read", .. Enumerable.Repeat("mailboxed", 6)], States());
+        Assert.Equal(["read", .. Enumerable.Repeat("mailboxed", 7)], States());
         var purged = Offer("agent", "purged words"); torn = true;
         Assert.Throws<IOException>(() => store.Commit("s1", [new(purged.Request, "dropped", "purged")]));
         Assert.Equal(new InboxReply(Refused: "uncertain"), reader.Read("s1", InS1)); Assert.Equal("page", reader.Replay("s1", InS1, reply.Page!).Refused);
@@ -494,12 +496,12 @@ public sealed class MailboxReaderTests : IDisposable
     public void A_changed_binding_drops_its_unread_messages_once_with_a_closed_reason_after_its_pages_grace_and_a_retry_writes_nothing()
     {
         var good = Offer("agent", "good words"); var account = Offer("owner", "account words", account: "other");
-        var incarnation = Offer("system", "incarnation words", at: started.AddTicks(-1)); var pid = Offer("agent", "pid words", pid: 41);
-        var newer = Offer("agent", "newer words", at: started.AddTicks(5));
-        var newerOther = Offer("agent", "newer other words", account: "other", at: started.AddTicks(5));
+        var incarnation = Offer("system", "incarnation words", at: started.AddSeconds(-2)); var pid = Offer("agent", "pid words", pid: 41);
+        var newer = Offer("agent", "newer words", at: started.AddSeconds(4));
+        var newerOther = Offer("agent", "newer other words", account: "other", at: started.AddSeconds(4));
         var reply = reader.Read("s1", InS1);
         Assert.Contains("good words", reply.Text); Assert.DoesNotContain("newer words", reply.Text);
-        foreach (var (item, reason) in new[] { (account, "account-changed"), (incarnation, "target-ended"), (pid, "target-ended") })
+        foreach (var (item, reason) in new[] { (account, "account-changed"), (pid, "target-ended") })
         {
             var e = journal.Mailbox("s1").Single(x => x.Id == item.Request);
             Assert.Equal(("dropped", reason), (e.State, e.Reason));
@@ -511,15 +513,50 @@ public sealed class MailboxReaderTests : IDisposable
         var count = lines.Count;
         reader.Read("s1", InS1);
         Assert.Equal((count, false), (lines.Count, journal.Uncertain));
+        // The same pid on a start mismatch alone is held, never dropped (#8927): no second signal says the process ended.
+        Assert.Equal("mailboxed", journal.Mailbox("s1").Single(e => e.Id == incarnation.Request).State);
         // A new incarnation: the old one's served page keeps its message in flight until that binding's grace ends.
-        live[0] = live[0] with { Process = new(42, started.AddTicks(1)) };
-        Assert.DoesNotContain("good words", reader.Read("s1", InS1).Text);
+        live[0] = live[0] with { Process = new(42, started.AddSeconds(2)) }; var later = Caller(new PeerProcess(42, started.AddSeconds(2), "node.exe"));
+        Assert.DoesNotContain("good words", reader.Read("s1", later).Text);
         Assert.Equal([good.Request], reader.InFlight("s1"));
         Assert.Equal(count, lines.Count);
-        time.Advance(TimeSpan.FromSeconds(31)); reader.Read("s1", InS1);
-        Assert.Equal(("dropped", "target-ended"), journal.Mailbox("s1").Where(e => e.Id == good.Request).Select(e => (e.State, e.Reason)).Single());
+        time.Advance(TimeSpan.FromSeconds(31)); reader.Read("s1", later);
+        Assert.Equal("mailboxed", journal.Mailbox("s1").Single(e => e.Id == good.Request).State);
+        Assert.DoesNotContain("good words", reader.Read("s1", later).Text);
         // A message bound to an incarnation newer than the reader's is held, never dropped, whatever its account.
         Assert.All([newer, newerOther], i => Assert.Equal("mailboxed", journal.Mailbox("s1").Single(e => e.Id == i.Request).State));
+    }
+
+    // #8927 repro: on Linux a restarted host re-estimates the same live process's start from its own boot-time
+    // reading, up to about a second off. The mailbox binds a message to the exact UTC ticks, so the same process
+    // loses its unread mail: a later estimate drops it as target-ended, an earlier one holds it as a newer incarnation.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(400)]
+    [InlineData(-400)]
+    public void A_host_restart_that_re_estimates_the_same_process_start_within_a_second_still_serves_its_mail(int offsetMs)
+    {
+        var item = Offer("agent", "same process words");
+        var again = started.AddMilliseconds(offsetMs);
+        live[0] = live[0] with { Process = new(42, again) };
+        var reply = Restart().Read("s1", Caller(new PeerProcess(42, again, "node.exe")));
+        Assert.Equal("mailboxed", restarted[^1].Mailbox("s1").Single(e => e.Id == item.Request).State);
+        Assert.Contains("same process words", reply.Text);
+    }
+
+    // #8927: outside StartSlack the same pid may be another process (pid reuse), so the old binding's mail is never served;
+    // on a start mismatch alone it is held, never dropped, in either direction: a drop is permanent loss.
+    [Theory]
+    [InlineData(1500, "mailboxed")]
+    [InlineData(-1500, "mailboxed")]
+    public void A_reused_pid_whose_start_is_outside_the_slack_is_never_served_the_old_process_s_mail(int offsetMs, string state)
+    {
+        var item = Offer("agent", "old process words");
+        var again = started.AddMilliseconds(offsetMs);
+        live[0] = live[0] with { Process = new(42, again) };
+        var reply = Restart().Read("s1", Caller(new PeerProcess(42, again, "node.exe")));
+        Assert.Equal(state, restarted[^1].Mailbox("s1").Single(e => e.Id == item.Request).State);
+        Assert.DoesNotContain("old process words", reply.Text ?? "");
     }
 
     [Fact]
