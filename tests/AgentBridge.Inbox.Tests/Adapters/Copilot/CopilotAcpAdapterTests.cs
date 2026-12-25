@@ -1365,12 +1365,51 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((q, answer.Fields.OperationId), (resolved.QuestionId!.Value, resolved.OperationId!.Value));
     }
 
+    // N6 (#8288 row 6, Eng m1040): an answer is checked against the form's restricted schema before it is written: every required field, each
+    // value of its field's type, and a choice only among the offered values. Anything else is refused with no effect, so the agent is never
+    // sent content its own schema rejects.
+    [Fact]
+    public async Task A_forms_answer_must_fit_its_schema()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", forms: true);
+        await Working();
+        AskForm("9", """
+            ,"mode":"form","toolCallId":"toolu_9","message":"Set up?","requestedSchema":{"type":"object","properties":{
+            "name":{"type":"string"},"port":{"type":"integer"},"ratio":{"type":"number"},"log":{"type":"boolean"},
+            "drink":{"type":"string","oneOf":[{"const":"tea","title":"Tea"},{"const":"coffee","title":"Coffee"}]},
+            "tags":{"type":"array","items":{"anyOf":[{"const":"a","title":"A"},{"const":"b","title":"B"}]}},
+            "colors":{"type":"array","items":{"type":"string","enum":["red","blue"]}},"when":{"type":"string","format":"_epoch"}},"required":["name"]}
+            """.ReplaceLineEndings(""));
+        var q = await Asked();
+        foreach (var wrong in new[] { """{"port":1}""", """{"name":1}""", """{"name":"x","port":"1"}""", """{"name":"x","port":1.5}""",
+            """{"name":"x","ratio":"2"}""", """{"name":"x","log":"yes"}""", """{"name":"x","drink":"milk"}""", """{"name":"x","tags":"a"}""",
+            """{"name":"x","tags":["c"]}""", """{"name":"x","colors":["red",1]}""", """{"name":null}""" })
+        {
+            var no = await adapter.AnswerAsync(q, Answer(q, wrong), default);
+            Assert.Equal((Outcome.Refused, true), (no.Outcome, no.ProvenNoEffect));
+        }
+        Assert.True(await agent.Silent());
+        var fits = """{"name":"x","port":8080,"ratio":0.5,"log":true,"drink":"tea","tags":["a","b"],"colors":[],"when":"now"}""";
+        Assert.Equal(Outcome.Answered, (await adapter.AnswerAsync(q, Answer(q, fits), default)).Outcome);
+        var content = (await agent.Next()).GetProperty("result").GetProperty("content");
+        Assert.Equal((8080, "tea"), (content.GetProperty("port").GetInt32(), content.GetProperty("drink").GetString()));
+    }
+
     // No form is ever left unanswered: one the host could not name or show is cancelled, a mode not offered is invalid, and one its turn
     // outlived is cancelled when the turn ends.
     [Theory]
     [InlineData("no-tool-call", ""","mode":"form","message":"Tea?","requestedSchema":{"type":"object","properties":{"drink":{"type":"string"}}}""")]
     [InlineData("no-fields", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{}}""")]
     [InlineData("no-message", ""","mode":"form","toolCallId":"toolu_9","requestedSchema":{"type":"object","properties":{"drink":{"type":"string"}}}""")]
+    // N6 (#8288 row 6): a schema outside the RFD's restricted subset is never shown as a form.
+    [InlineData("schema-not-object", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"array","properties":{"drink":{"type":"string"}}}""")]
+    [InlineData("schema-untyped", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"properties":{"drink":{"type":"string"}}}""")]
+    [InlineData("field-nested", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{"drink":{"type":"object","properties":{}}}}""")]
+    [InlineData("field-unknown-type", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{"drink":{"type":"_cup"}}}""")]
+    [InlineData("field-untyped", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{"drink":{}}}""")]
+    [InlineData("enum-not-strings", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{"drink":{"type":"string","enum":[1,2]}}}""")]
+    [InlineData("array-free-items", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{"drink":{"type":"array","items":{"type":"string"}}}}""")]
+    [InlineData("required-unknown", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{"drink":{"type":"string"}},"required":["food"]}""")]
     [InlineData("url", ""","mode":"url","elicitationId":"e1","url":"https://example.invalid/","message":"Sign in","n":1""")]
     [InlineData("turn-end", null)]
     [InlineData("request-scoped", null)]
