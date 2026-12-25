@@ -17,6 +17,7 @@ struct AgentBridgeApp: App {
         #endif
         .onChange(of: scenePhase) { _, phase in
             store.notifications.setForeground(phase == .active)
+            store.roamShown(phase != .background)
             #if os(iOS)
                 store.mobilePhaseChanged(phase)
             #endif

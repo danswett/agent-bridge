@@ -81,6 +81,10 @@ final class BridgeStore {
     /// The scope's order roaming (#759 Phase 1), once the relay identity is known; rebuilt with the order.
     @ObservationIgnored private var roaming: OrderRoaming?
     @ObservationIgnored private var roamTask: Task<Void, Never>?
+    @ObservationIgnored private var roamTicker: Task<Void, Never>?
+    @ObservationIgnored private var appShown = true
+    /// What holds the list still: the pointer over it, a touch scrolling it. Empty is the PWA's quiet list.
+    @ObservationIgnored private var listHolds: Set<String> = []
     private var roamRevision = 0
     /// The "Sync session order" switch's second line.
     private(set) var roamStatus = ""
@@ -848,16 +852,38 @@ final class BridgeStore {
         made.redraw = { [weak self] in
             self?.orderRevision += 1
         }
+        made.quiet = { [weak self] in
+            self?.listHolds.isEmpty ?? true
+        }
         roaming = made
         roamRevision += 1
     }
 
-    /// Connected: pull now, then every OrderRoaming.pullEvery. An off switch makes no traffic.
+    /// Connected: pull now, then every OrderRoaming.pullEvery while shown. An off switch makes no traffic.
     private func startRoaming(records: RelayBridge, relayAccount: String) {
         stopRoaming()
         guard let roaming else { return }
         roamTask = Task {
             await roaming.connected(records: records, relayAccount: relayAccount)
+        }
+        tickRoaming(now: false)
+    }
+
+    /// The PWA's whileVisible: shown again, it pulls at once and then every pullEvery; hidden, it pulls
+    /// nothing. Hidden is the scene in the background (the page's visibilityState), not merely inactive.
+    func roamShown(_ shown: Bool) {
+        guard shown != appShown else { return }
+        appShown = shown
+        tickRoaming(now: true)
+    }
+
+    private func tickRoaming(now: Bool) {
+        roamTicker?.cancel()
+        roamTicker = nil
+        guard appShown, let roaming, let connecting = roamTask else { return }
+        roamTicker = Task {
+            await connecting.value
+            if now, !Task.isCancelled { await roaming.tick() }
             while !Task.isCancelled {
                 try? await Task.sleep(for: OrderRoaming.pullEvery)
                 if Task.isCancelled { return }
@@ -866,9 +892,18 @@ final class BridgeStore {
         }
     }
 
+    /// A hold on the list taken or let go. The last let go draws a roamed order waiting for it (onQuiet).
+    func holdList(_ reason: String, _ held: Bool) {
+        let had = listHolds.contains(reason)
+        if held { listHolds.insert(reason) } else { listHolds.remove(reason) }
+        if had, !held, listHolds.isEmpty { roaming?.release() }
+    }
+
     private func stopRoaming() {
         roamTask?.cancel()
         roamTask = nil
+        roamTicker?.cancel()
+        roamTicker = nil
         roaming?.disconnected()
     }
 }
