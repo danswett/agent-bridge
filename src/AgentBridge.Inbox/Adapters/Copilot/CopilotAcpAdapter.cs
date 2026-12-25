@@ -1146,7 +1146,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         var total = usage?.Total is { } t
             ? new AcpTotal(t.Calls + 1, Sum(t.InputTokens, input), Sum(t.OutputTokens, output), Sum(t.CacheReadTokens, read), Sum(t.CacheWriteTokens, write), t.Since)
             : new AcpTotal(1, input, output, read, write, Clock());
-        usage = (usage ?? new(null, null, null)) with { LastCall = new(Text(data, "model"), input, output, read, write) }; _ = total;
+        usage = (usage ?? new(null, null, null)) with { LastCall = new(Text(data, "model"), input, output, read, write), Total = total };
         return false;
     }
     // A part no call reported stays unknown (null), never 0.

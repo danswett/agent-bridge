@@ -124,7 +124,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         data.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object
         && u.TryGetProperty("used", out var a) && a.ValueKind == JsonValueKind.Number && a.TryGetInt64(out var used)
         && u.TryGetProperty("size", out var b) && b.ValueKind == JsonValueKind.Number && b.TryGetInt64(out var size)
-        && used >= 0 && size > 0 && used <= size ? new(used, size) : null;
+        && used >= 0 && size > 0 && used <= size ? new(used, size, LastCall(u), Total(u)) : null;
 
     static AcpCall? LastCall(JsonElement u) =>
         u.TryGetProperty("lastCall", out var c) && c.ValueKind == JsonValueKind.Object && Tokens(c) is { } n

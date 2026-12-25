@@ -37,8 +37,8 @@ public static class KeeperTurnReport
         if (usage is { } u)
         {
             var use = new JsonObject { ["used"] = u.Used, ["size"] = u.Size };
-            if (false && u.LastCall is { } c) { use["lastCall"] = Known(c.Model is { } m ? new() { ["model"] = m } : new(), c.InputTokens, c.OutputTokens, c.CacheReadTokens, c.CacheWriteTokens); }
-            if (false && u.Total is { } sum)
+            if (u.LastCall is { } c) { use["lastCall"] = Known(c.Model is { } m ? new() { ["model"] = m } : new(), c.InputTokens, c.OutputTokens, c.CacheReadTokens, c.CacheWriteTokens); }
+            if (u.Total is { } sum)
             {
                 use["total"] = Known(new() { ["calls"] = sum.Calls, ["since"] = sum.Since.ToString("O", CultureInfo.InvariantCulture) },
                     sum.InputTokens, sum.OutputTokens, sum.CacheReadTokens, sum.CacheWriteTokens);
