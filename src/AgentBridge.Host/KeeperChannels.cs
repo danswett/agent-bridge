@@ -139,6 +139,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     public int? BackgroundOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && backgrounds.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Count : null;
 
+    public Guid? OpenQuestionOf(string session, DateTimeOffset now) => null;
+
     public IReadOnlyList<string>? CommandsOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && commands.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Commands : null;
 

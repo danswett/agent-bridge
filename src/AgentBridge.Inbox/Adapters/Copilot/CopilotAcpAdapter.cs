@@ -131,6 +131,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // How much background work is running: nonzero from the loop's idle until the session's, or while a subagent runs. A "background" event
     // says each change.
     public int BackgroundWork { get { lock (gate) { return Background; } } }
+    public Guid? OpenForm => null;
     // #9148: `stirred`: the runtime took a user.message (a schedule firing, or one typed into the runtime) and the session has not been idle
     // since, so a turn may be about to start. `closing`: the keeper agreed to end between turns; no prompt goes or is steered after it.
     bool stirred, closing;

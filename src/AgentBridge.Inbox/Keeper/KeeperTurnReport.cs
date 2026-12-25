@@ -34,7 +34,7 @@ public static class KeeperTurnReport
     public const int MaxBackgroundWork = 10_000;
 
     public static JsonObject Payload(Guid request, KeeperTurn? t, KeeperUsage? usage = null, string? ends = null, IReadOnlyList<string>? commands = null,
-        int? backgroundWork = null)
+        int? backgroundWork = null, Guid? openQuestion = null)
     {
         var data = new JsonObject
         {
@@ -88,6 +88,11 @@ public static class KeeperTurnReport
     public static Task RunAsync(Func<KeeperTurn?> turn, Func<KeeperUsage?> usage, Func<IReadOnlyList<string>?> commands, Func<object?> channel,
         Func<KeeperTurn?, KeeperUsage?, IReadOnlyList<string>?, CancellationToken, Task<string?>> send, Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct) =>
         RunAsync(turn, usage, commands, () => null, channel, (t, u, l, _, c) => send(t, u, l, c), clock, log, every, ct);
+
+    public static Task RunAsync(Func<KeeperTurn?> turn, Func<KeeperUsage?> usage, Func<IReadOnlyList<string>?> commands, Func<int?> background,
+        Func<Guid?> question, Func<object?> channel, Func<KeeperTurn?, KeeperUsage?, IReadOnlyList<string>?, int?, Guid?, CancellationToken, Task<string?>> send,
+        Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct) =>
+        RunAsync(turn, usage, commands, background, channel, (t, u, l, b, c) => send(t, u, l, b, null, c), clock, log, every, ct);
 
     // The usage, commands and background work sent are the ones read for the decision, so a change is never lost between them.
     public static async Task RunAsync(Func<KeeperTurn?> turn, Func<KeeperUsage?> usage, Func<IReadOnlyList<string>?> commands, Func<int?> background,
