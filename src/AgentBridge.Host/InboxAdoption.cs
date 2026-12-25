@@ -67,6 +67,7 @@ internal static class InboxAdoption
                 if (load(entry.Id) is not { } item || journal.SameOffer(item, current.Class) != true) { left.Add((entry.Id, "payload-unavailable")); continue; }
                 if (Admit(session, account, inbox, item, current.Class == "owner", now) is { } refused) { left.Add((entry.Id, refused)); continue; }
                 mailbox.Commit(session, [new MailboxChange(entry.Id, "dropped", "inbox")]);
+                mailbox.HandedOver(entry.Id);
                 moved++;
             }
         }

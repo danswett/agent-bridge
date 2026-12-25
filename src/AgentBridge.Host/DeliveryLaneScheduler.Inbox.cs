@@ -39,6 +39,8 @@ internal sealed partial class DeliveryLaneScheduler
                 RemoveItem(session, queued.Header.Id);
                 fences.Remove((session, queued.Header.Id));
                 recoverable.Remove(id);
+                // #6697: the inbox holds it now and the journal says so, so its transport payload goes at once (a crash first: the rerun does it).
+                if (!journal.Uncertain) { RemovePayload(id); }
                 moved++;
             }
         }
