@@ -550,8 +550,15 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 }
                 resumed = headless.Resume(start.Key, nonce);
             }
-            if (!resumed) { AfterResumeRefused?.Invoke(); }
-            started = resumed && await headless.SpawnResumedAsync(start.Key, nonce, ct);
+            // A refused claim means another state owns the row now (registered again, or since suspended by a newer hold): refused, not
+            // given up, so the row and its spawn settings are left to that owner.
+            if (!resumed)
+            {
+                AfterResumeRefused?.Invoke();
+                pending.TryRemove(new(start.Key, waiting));
+                return "its session is no longer suspended";
+            }
+            started = await headless.SpawnResumedAsync(start.Key, nonce, ct);
         }
         catch
         {
