@@ -8,6 +8,8 @@ private final class FaultyStore: PushKeyStore, @unchecked Sendable {
     var failSave: String?
     var failRemove: String?
     var failLoadOnce: String?
+    /// Runs once, inside the custody call, just before the first save whose name has this prefix.
+    var beforeSave: (prefix: String, hook: () -> Void)?
 
     func load(_ name: String) throws -> Data? {
         if let failLoadOnce, name.hasPrefix(failLoadOnce) {
@@ -19,6 +21,10 @@ private final class FaultyStore: PushKeyStore, @unchecked Sendable {
 
     func save(_ data: Data, name: String) throws {
         if let failSave, name.hasPrefix(failSave) { throw PushKeyCustodyError.store }
+        if let pending = beforeSave, name.hasPrefix(pending.prefix) {
+            beforeSave = nil
+            pending.hook()
+        }
         try inner.save(data, name: name)
     }
 
@@ -117,6 +123,47 @@ private let hostB = "https://b.example"
     try custody.withdrawConsent(origin: hostA, accountId: "u1")
     #expect(custody.binding(origin: hostA, accountId: "u1") == nil)
     #expect(custody.lookup(keyId: key.keyId) == nil)
+}
+
+/// A store that calls back into custody during a rotate save is refused: the nested withdraw throws .store
+/// without touching the store, so it can never report success that the pending consent:true save overwrites.
+@Test(arguments: ["pushkey:", "pushbind:"])
+func reentrantWithdrawDuringRotateSaveThrowsAndLeavesTheIndexConsistent(prefix: String) throws {
+    let store = FaultyStore()
+    let custody = NativePushKeyCustody(store: store)
+    let other = NativePushKeyCustody(store: store)
+    let old = try custody.provision(origin: hostA, accountId: "u1")
+    var nested: (any Error)?
+    store.beforeSave = (prefix, {
+        do { try other.withdrawConsent(origin: hostA, accountId: "u1") } catch { nested = error }
+        other.sweepOrphans()
+    })
+    let new = try custody.rotate(origin: hostA, accountId: "u1")
+    #expect(nested as? PushKeyCustodyError == .store)
+    #expect(custody.binding(origin: hostA, accountId: "u1")?.keyId == new.keyId)
+    #expect(custody.lookup(keyId: old.keyId) == nil)
+    #expect(try store.names(prefix: "pushkey:") == [NativePushKeyCustody.keyName(new.keyId)])
+    try custody.withdrawConsent(origin: hostA, accountId: "u1")
+    #expect(custody.binding(origin: hostA, accountId: "u1") == nil)
+}
+
+@Test func concurrentRotateAndWithdrawNeverLeaveAConsentlessKeyUsable() throws {
+    let store = InMemoryPushKeyStore()
+    for _ in 0 ..< 50 {
+        let first = NativePushKeyCustody(store: store)
+        let second = NativePushKeyCustody(store: store)
+        _ = try first.provision(origin: hostA, accountId: "u1")
+        DispatchQueue.concurrentPerform(iterations: 2) { index in
+            if index == 0 {
+                _ = try? first.rotate(origin: hostA, accountId: "u1")
+            } else {
+                #expect((try? second.withdrawConsent(origin: hostA, accountId: "u1")) != nil)
+            }
+        }
+        #expect(first.binding(origin: hostA, accountId: "u1") == nil)
+        #expect(try store.names(prefix: "pushkey:").isEmpty)
+        try first.removeAll()
+    }
 }
 
 @Test func malformedRecordsFailClosedAndAreDeleted() throws {
