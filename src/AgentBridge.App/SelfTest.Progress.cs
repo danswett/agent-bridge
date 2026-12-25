@@ -132,7 +132,7 @@ static partial class SelfTest
                 var stalled = await Until(() => reply.StatusText == "Still sending…", TimeSpan.FromSeconds(8));
                 check(stalled, $"says Still sending… once 3 s pass with nothing heard ({pass}: \"{reply.StatusText}\")");
                 await Draw("still-sending");
-                held.SetResult(new ReplyResult(AnswerOutcome.Delivered));
+                held.SetResult(new ReplyResult(AnswerOutcome.Delivered) { Mode = ReplyMode.Queue });
                 var checkShown = await Until(() => reply.SendCheck, TimeSpan.FromSeconds(5));
                 check(checkShown && reply.StatusText.Length == 0, $"shows Send's check once delivered, nothing on the line ({pass}: \"{reply.StatusText}\")");
                 var polite = await Until(() => ById<TextBlock>(window.Content, "ReplyStatus") is { } line && AutomationProperties.GetLiveSetting(line) == AutomationLiveSetting.Polite, TimeSpan.FromSeconds(3));

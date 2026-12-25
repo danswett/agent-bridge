@@ -507,8 +507,13 @@ public sealed class ReplyViewModel : Observable
 
     // How a delivered reply went (#6850): said when it went urgent, and never silent when a normal
     // reply went urgent because the machine can't queue (a result without "mode" is from an older host: steer).
+    // An agent that queued it (stage "queued") says so first, whatever the mode.
     string UrgentNote(Delivery e)
     {
+        if (e.Stage == "queued" || (e.Result is { ValueKind: JsonValueKind.Object } q && q.TryGetProperty("stage", out var s) && s.ValueKind == JsonValueKind.String && s.GetString() == "queued"))
+        {
+            return "Queued for after the current turn";
+        }
         var steered = !(e.Result is { ValueKind: JsonValueKind.Object } r && r.TryGetProperty("mode", out var m) && m.ValueKind == JsonValueKind.String && m.GetString() == "queue");
         return !steered ? "" : sentUrgent ? "Sent as urgent" : "Sent as urgent: this machine can't queue it";
     }

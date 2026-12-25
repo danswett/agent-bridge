@@ -1860,6 +1860,20 @@ public sealed class CardTests : IAsyncLifetime
         Assert.False(r.Urgent);
     }
 
+    // A host that queued the reply behind the running turn (Claude's enqueue row) without naming a mode did not steer it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_reply_the_agent_queued_says_it_is_queued_not_urgent(bool urgent)
+    {
+        host.On(Ops.SessionReply, _ => new ReplyResult(AnswerOutcome.Delivered) { Stage = ReplyStage.Queued });
+        var r = new ReplyViewModel(Make.Session(), attach: false, deliveries, connection, machineName: "Test PC") { Text = "go", Urgent = urgent };
+
+        r.Send();
+
+        await Wait.UntilAsync(() => r.StatusMark == ReceiptMark.Check, "delivered");
+        Assert.Equal("Queued for after the current turn", r.StatusText);
+    }
     [Fact]
     public async Task A_resent_reply_keeps_the_mode_it_was_sent_with()
     {
