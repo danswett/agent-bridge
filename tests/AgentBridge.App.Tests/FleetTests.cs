@@ -954,6 +954,31 @@ public sealed class FleetTests : IAsyncLifetime
         await Wait.UntilAsync(() => { lock (opened) { return opened.Contains("late"); } }, "the session to open");
     }
 
+    // An offline machine with no cards of its own says when it was last seen (#7700): its row's words move on with
+    // the clock, never staler than the sweep left them, though nothing else on screen is changing.
+    [Fact]
+    public async Task An_offline_machines_last_seen_is_never_staler_than_the_sweep()
+    {
+        await BothMachinesAsync();
+        await remoteHost.SendAsync(Events.SessionRemove, new SessionRemoved("there"));
+        await Wait.UntilAsync(() => Card("there") is null && TestUi.Read(() => main.NeedsYou.Count) == 0, "the other machine's card gone");
+        // Past every card's seconds, so only the row's own clock could wake the sweep.
+        clock.Advance(TimeSpan.FromMinutes(3));
+        Leave();
+        await Wait.UntilAsync(() => Remote().Offline, "the other machine to be offline");
+        var since = Remote().OfflineSince!.Value;
+        TestUi.Read(() => { main.Tick(); return 0; });
+        var until = clock.GetUtcNow() + TimeSpan.FromMinutes(3);
+        while (clock.GetUtcNow() < until)
+        {
+            var wait = TestUi.Read(() => main.NextDue) ?? TimeSpan.FromMinutes(1);
+            clock.Advance(wait < TimeSpan.FromMilliseconds(50) ? TimeSpan.FromMilliseconds(50) : wait);
+            var drawn = Rows().Single(r => r.Key == "remote-id").Facts;
+            Assert.True(MainTests.Fresh(drawn, now => $"Last seen {Words.Ago(since, now)}", clock.GetUtcNow()), $"{drawn} at {clock.GetUtcNow() - since}");
+            TestUi.Read(() => { main.Tick(); return 0; });
+        }
+    }
+
     [Fact]
     public async Task Machines_still_come_and_go_while_this_machines_host_is_away()
     {

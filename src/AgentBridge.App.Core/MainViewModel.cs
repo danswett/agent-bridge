@@ -42,11 +42,12 @@ public sealed partial class MainViewModel : Observable
     readonly Dictionary<Machine, string> capabilities = [];
     Fleet? fleet;
     MachineChoice? selected;
-    // The sweep (#7700): every five seconds on screen; the roster and Slow every so many sweeps.
-    static readonly TimeSpan SweepEvery = TimeSpan.FromSeconds(5);
-    const int SlowEvery = 6;
-    long? sweepAt;
-    int sweeps;
+    // The sweep (#7700): on screen, once something it draws has changed, at most every five seconds;
+    // the roster (while the Fleet page is shown) and Slow on their own times.
+    static readonly TimeSpan SweepEvery = TimeSpan.FromSeconds(5), RosterEvery = TimeSpan.FromSeconds(15), SlowEvery = TimeSpan.FromSeconds(30);
+    long? sweepAt, rosterAt, slowAt;
+    // The wall time the sweep last drew at; what changes after it is what the next sweep must draw.
+    DateTimeOffset? swept;
 
     public MainViewModel(HostConnection host, CardContext cards, UsageViewModel usage, SettingsViewModel? settings = null, ToastPlanner? toasts = null, SessionOrder? order = null)
         : this(new Machine(Machine.LocalKey, host, cards, toasts), usage, settings, order) { }
@@ -71,6 +72,7 @@ public sealed partial class MainViewModel : Observable
             }).Concat(OfflineMachines.Select(m => new SendHistoryIdentity(m.Id, "", "", m.Name)));
         }
         Order = order ?? new SessionOrder(null);
+        Order.Dirtied += Due;
         toldSort = Order.Sort;
         Machines.Add(new MachineChoice(null, "All machines"));
         selected = Machines[0];
@@ -331,6 +333,7 @@ public sealed partial class MainViewModel : Observable
         if (machines.Contains(m)) { return; }
         machines.Add(m);
         m.Cards.Notice = ShowNotice;
+        m.Cards.TimesMoved = Due;
         var sessions = m.Host.Sessions;
         Action<Session> upsert = s => OnUpsert(m, s);
         Action<string> removed = id => OnRemoved(m, id);
@@ -384,8 +387,8 @@ public sealed partial class MainViewModel : Observable
         if (currency.TryGetValue(m, out var was) && was == now) { return; }
         currency[m] = now;
         if (!now.Current && (now.Offline || !now.Connected)) { m.Toasts?.Away(); }
-        // Its toasts held while it was away may be due now.
-        else if (now.Current) { Due(); }
+        // Its toasts held while it was away may be due now; and the sweep, for its rows (#7700).
+        Due();
         foreach (var (c, _) in owner.Where(p => p.Value == m)) { c.CurrentChanged(); }
         SyncNeedsYou();
         RefreshLabels();
@@ -658,9 +661,10 @@ public sealed partial class MainViewModel : Observable
                 // The first list after connecting is a baseline, not news.
                 if (!baselined.Contains(m)) { toasts.Baseline([s]); }
                 else { toasts.Upsert(s); }
-                Due();
             }
             SyncNeedsYou();
+            // Its toast, or a text the sweep draws, may now be due sooner (#7700).
+            Due();
         }
         finally { askedNow = null; }
         if (card.Reply?.Turns.Pending == true) { TurnsSettled?.Invoke(); }
@@ -772,7 +776,11 @@ public sealed partial class MainViewModel : Observable
                 foreach (var h in HeldDue(now)) { Sooner(h); }
                 foreach (var s in SignInDue(now)) { Sooner(s); }
                 if (EverySecond) { Sooner(now + TimeSpan.FromSeconds(1)); }
-                Sooner(now + Time.GetElapsedTime(Time.GetTimestamp(), SweepAt));
+                var stamp = Time.GetTimestamp();
+                // Never sooner than five seconds after the last: no text is staler than that, as before.
+                if (DrawnChange() is { } change) { var floor = now + Time.GetElapsedTime(stamp, SweepAt); Sooner(change > floor ? change : floor); }
+                Sooner(now + Time.GetElapsedTime(stamp, SlowAt));
+                if (fleetShown) { Sooner(now + Time.GetElapsedTime(stamp, RosterAt)); }
             }
             if (next is not { } due) { return null; }
             var wait = due - now;
@@ -785,6 +793,24 @@ public sealed partial class MainViewModel : Observable
 
     // The sweep's next due time, on the monotonic clock: a wall-clock change does not move it.
     long SweepAt => sweepAt ??= Time.GetTimestamp() + Stamp(SweepEvery);
+    long SlowAt => slowAt ??= Time.GetTimestamp() + Stamp(SlowEvery);
+    long RosterAt => rosterAt ??= Time.GetTimestamp() + Stamp(RosterEvery);
+
+    // When the sweep next draws something different (#7700), null when nothing it draws moves with the
+    // clock: each card's ages, the ended rows' "ended 3m ago", and now for Needs you's seconds or an
+    // order to write.
+    DateTimeOffset? SweepChange(DateTimeOffset now)
+    {
+        if (NeedsYou.Count > 0 || Order.Dirty) { return now; }
+        DateTimeOffset? next = null;
+        void Sooner(DateTimeOffset? at) { if (at is { } a && (next is not { } n || a < n)) { next = a; } }
+        foreach (var c in byId.Values) { Sooner(c.NextTimeChange(now)); }
+        if (!needsYouFilter) { foreach (var e in Order.EndedTimes) { Sooner(Words.NextChange(e, now)); } }
+        // An offline machine's row says when it was last seen, cards or none (MachineRows).
+        foreach (var m in machines) { if (m.OfflineSince is { } since) { Sooner(Words.NextChange(since, now)); } }
+        return next;
+    }
+    DateTimeOffset? DrawnChange() => swept is { } s ? SweepChange(s) : Time.GetUtcNow();
     long Stamp(TimeSpan t) => (long)(t.TotalSeconds * Time.TimestampFrequency);
 
     void Due() => DueChanged?.Invoke();
@@ -803,24 +829,25 @@ public sealed partial class MainViewModel : Observable
         SyncBanner();
         if (restarting.Count > 0 || HeldUndrawn(Time.GetUtcNow())) { SyncMachineRows(); }
         var now = Time.GetTimestamp();
-        if (Time.GetElapsedTime(now, SweepAt) > TimeSpan.Zero)
+        // The Fleet page reads the roster while it is shown (F2, #7651).
+        if (fleetShown && Time.GetElapsedTime(now, RosterAt) <= TimeSpan.Zero) { rosterAt = now + Stamp(RosterEvery); _ = ReadRosterAsync(); }
+        if (Time.GetElapsedTime(now, SlowAt) <= TimeSpan.Zero) { slowAt = now + Stamp(SlowEvery); Slow(); }
+        if (Time.GetElapsedTime(now, SweepAt) > TimeSpan.Zero || DrawnChange() is not { } change || change > Time.GetUtcNow())
         {
             // A signed-in hold ends on its second, and a code runs out on its own, not at the next sweep (#902).
             if (signInFlows.Values.Any(f => f.Held) || SignInOverdue(Time.GetUtcNow())) { SyncSignIns(); }
             return;
         }
         sweepAt = now + Stamp(SweepEvery);
-        sweeps++;
-        // The Fleet page reads the roster while it is shown (F2, #7651).
-        if (fleetShown && sweeps % RosterEvery == 0) { _ = ReadRosterAsync(); }
         Sweep();
-        if (sweeps % SlowEvery == 0) { Slow(); }
     }
 
     // Back on screen: every tick's work at once, so nothing drawn is older than it would have been.
     void CatchUp()
     {
         sweepAt = Time.GetTimestamp() + Stamp(SweepEvery);
+        slowAt = Time.GetTimestamp() + Stamp(SlowEvery);
+        rosterAt = Time.GetTimestamp() + Stamp(RosterEvery);
         ReleaseRecent();
         foreach (var m in machines) { m.Toasts?.Tick(); }
         foreach (var o in OfflineMachines) { o.Tick(); }
@@ -833,6 +860,7 @@ public sealed partial class MainViewModel : Observable
 
     void Sweep()
     {
+        swept = Time.GetUtcNow();
         foreach (var c in byId.Values) { c.RefreshTimes(); }
         RefreshEnded();
         RefreshNeedsYou();

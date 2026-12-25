@@ -46,6 +46,8 @@ public sealed class CardContext
     public Func<DateTimeOffset, StatusLine?> Away { get; internal set; } = _ => null;
     // Set by MainViewModel: what an action on a session says once its card has gone (Convert to headless), over every page.
     public Action<string, Tone> Notice { get; internal set; } = (_, _) => { };
+    // Set by MainViewModel: a card's next time change moved sooner than the timer was armed for (a delegate chosen).
+    public Action TimesMoved { get; internal set; } = () => { };
 }
 
 public sealed record ToolRow(StatusGlyph Glyph, string Status, string Name, string? Summary, string When);
@@ -303,7 +305,8 @@ public sealed partial class SessionCardViewModel : Observable
     // When the main agent last wrote what is shown: own.at for its own text beside a delegate's,
     // which moves the session's updatedAt without touching the main agent's answer; else the
     // session's age, as on its row.
-    public string ResponseAgeText => Words.Age(ResponseByDelegate && session.Activity.Own?.At is { } at ? at : session.UpdatedAt, ctx.Time.GetUtcNow());
+    public string ResponseAgeText => Words.Age(ResponseAt, ctx.Time.GetUtcNow());
+    DateTimeOffset ResponseAt => ResponseByDelegate && session.Activity.Own?.At is { } at ? at : session.UpdatedAt;
     // Since when a Not responding session (rule 12) has been silent: when the host last heard from
     // the agent (lastEventAt), else since it said so; null for any other row (#878, ui.md §6.13).
     public DateTimeOffset? SilentSince => View == "stalled" && AuthState.Of(session) is { Kind: AuthState.NotResponding } a ? a.LastEventAt ?? a.Since : null;
@@ -805,6 +808,26 @@ public sealed partial class SessionCardViewModel : Observable
     void OnDelivery(Delivery e)
     {
         if (e.Key == receiptKey) { UpdateReceipt(); }
+    }
+
+    // When RefreshTimes next draws something different (#7700): now for what counts in seconds or isn't
+    // modelled here (a session at work, a machine away, a running delegate, an open queue rail, an
+    // error's "last activity"), else the soonest of its ages and the date in "Started" (next midnight).
+    internal DateTimeOffset? NextTimeChange(DateTimeOffset now)
+    {
+        if (View != "idle" || Away || Queue.RailVisible || AuthState.Of(session) is { Kind: AuthState.Error }) { return now; }
+        var next = Words.NextChange(session.UpdatedAt, now);
+        void Sooner(DateTimeOffset? at) { if (at is { } a && a < next) { next = a; } }
+        Sooner(Words.NextAgeChange(RowAt, now));
+        Sooner(Words.NextAgeChange(ResponseAt, now));
+        if (promptSeen.At is { } prompt) { Sooner(Words.NextAgeChange(prompt, now)); }
+        if (session.StartedAt is not null)
+        {
+            var midnight = TimeZoneInfo.ConvertTime(now, ctx.Time.LocalTimeZone).Date.AddDays(1);
+            Sooner(new DateTimeOffset(midnight, ctx.Time.LocalTimeZone.GetUtcOffset(midnight)));
+        }
+        Sooner(Delegates.NextChange(now));
+        return next;
     }
 
     public void RefreshTimes()
