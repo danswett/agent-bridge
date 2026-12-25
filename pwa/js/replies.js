@@ -72,8 +72,9 @@ export const typedForm = (text) => text.replace(/[\p{Cc}\u2028\u2029]/gu, ' ');
 
 // The note under the box once a reply is accepted (#6850), or '' for none. A steer mode wins; a
 // result stage "queued" without one is the agent's own queue; a host with no mode can't queue, so
-// it steers, never silently.
+// it steers, never silently. A reply left in the inbox gets none: its status says where it went.
 export const urgentNote = (result, urgent) => {
+  if (result?.outcome !== 'delivered') { return ''; }
   const steered = (result?.mode ?? (result?.stage === 'queued' ? 'queue' : 'steer')) === 'steer';
   const agentQueued = !steered && result?.stage === 'queued';
   return agentQueued ? 'Queued for after the current turn' : !steered ? '' : urgent ? 'Sent as urgent' : "Sent as urgent: this machine can't queue it";

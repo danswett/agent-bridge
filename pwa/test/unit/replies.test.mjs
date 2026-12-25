@@ -295,3 +295,9 @@ test('the note says how a reply went: steer wins, only the agent queuing it says
   assert.equal(urgentNote({ outcome: 'delivered', mode: 'steer' }, true), 'Sent as urgent');
   assert.equal(urgentNote({ outcome: 'delivered' }, false), "Sent as urgent: this machine can't queue it");
 });
+
+test('a reply left in the inbox gets no urgent note: the status already says where it went', () => {
+  assert.equal(urgentNote({ outcome: 'queued' }, true), '');
+  assert.equal(urgentNote({ outcome: 'queued' }, false), '');
+  assert.equal(urgentNote({ outcome: 'queued', stage: 'queued' }, false), '');
+});
