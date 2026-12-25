@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -2978,6 +2978,104 @@ public sealed class CardTests : IAsyncLifetime
             Assert.Contains("1,024 KB", card.Question.ReadOnlyNote);
         }
         finally { card.Detach(); }
+    }
+
+    [Fact]
+    public async Task A_cut_question_is_asked_whole_again_on_each_new_connection()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        var asked = 0;
+        var answer = new QuestionResult { Outcome = QuestionProtocol.TooLarge, Bytes = 3 * 1024 * 1024, MaxBytes = 1024 * 1024 };
+        host.On(QuestionProtocol.Op, _ => { Interlocked.Increment(ref asked); return Volatile.Read(ref answer); });
+        var session = Make.Session(question: Make.Choice() with { Truncated = true });
+        var card = new SessionCardViewModel(session, Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question?.ReadOnlyNote.Contains("3,072 KB") == true, "the size");
+
+            // A host updated or restarted may now give it whole: what the last one said is asked again.
+            Volatile.Write(ref answer, new QuestionResult { Question = Make.Choice() with { Message = "Which database? All of it." }, Digest = "abc" });
+            await Reconnect(c, 2);
+            card.Update(session);
+            await Wait.UntilAsync(() => card.Question?.Answerable == true, "the whole question after reconnecting");
+
+            // And a whole once had is not kept past a host that no longer gives it.
+            Volatile.Write(ref answer, new QuestionResult { Outcome = QuestionProtocol.Cut });
+            await Reconnect(c, 3);
+            card.Update(session);
+            await Wait.UntilAsync(() => card.Question?.Answerable == false && card.Question.ReadOnlyNote.Contains("only part"), "cut after reconnecting");
+            Assert.Equal(3, Volatile.Read(ref asked));
+        }
+        finally { card.Detach(); }
+    }
+
+    // Copilot on #9128: a whole that comes back saying something else on a new connection keeps
+    // nothing chosen for what it said, as a question listed whole does.
+    [Fact]
+    public async Task A_whole_question_reworded_on_a_new_connection_keeps_nothing_chosen_for_what_it_said()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        var files = new Field { Name = "files", Title = "Files", Type = FieldType.Multi, Options = [new Option("x", "Keep files"), new Option("y", "Tidy up")] };
+        var answer = new QuestionResult { Question = Make.Form(files), Digest = "one" };
+        host.On(QuestionProtocol.Op, _ => Volatile.Read(ref answer));
+        var session = Make.Session(question: Make.Form(files) with { Truncated = true });
+        var card = new SessionCardViewModel(session, Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question?.Answerable == true, "the whole question");
+            TestUi.Read(() => card.Question!.Fields[0].Options[0].IsSelected = true);
+
+            Volatile.Write(ref answer, new QuestionResult { Question = Make.Form(files with { Options = [new Option("x", "Delete files"), new Option("y", "Tidy up")] }), Digest = "two" });
+            await Reconnect(c, 2);
+            card.Update(session);
+            await Wait.UntilAsync(() => card.Question?.Fields[0].Options[0].Label == "Delete files", "the reworded whole");
+            Assert.DoesNotContain(card.Question!.Fields[0].Options, o => o.IsSelected);
+        }
+        finally { card.Detach(); }
+    }
+
+    // Copilot on #9128: what an earlier connection said, arriving after a later one asked, is not
+    // shown: it would stay, as the later connection is not asked again.
+    [Fact]
+    public async Task What_an_earlier_connection_says_late_does_not_overwrite_a_later_ones()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        var answer = new QuestionResult { Question = Make.Choice() with { Message = "Which database? All of it." }, Digest = "abc" };
+        host.On(QuestionProtocol.Op, _ => Volatile.Read(ref answer));
+        var ui = new HoldingDispatcher();
+        ui.Hold();
+        var session = Make.Session(question: Make.Choice() with { Truncated = true });
+        var card = new SessionCardViewModel(session, new CardContext
+        {
+            Deliveries = deliveries, Folds = new FoldStore(folds), Capabilities = () => c.Capabilities, MachineName = () => "Test PC", Host = c, Time = clock, Ui = ui,
+        });
+        try
+        {
+            await Wait.UntilAsync(() => ui.QueuedCount > 0, "the first connection's answer, held");
+            var late = ui.TakeHeld();
+
+            Volatile.Write(ref answer, new QuestionResult { Outcome = QuestionProtocol.Cut });
+            await Reconnect(c, 2);
+            card.Update(session);
+            await Wait.UntilAsync(() => card.Question?.ReadOnlyNote.Contains("only part") == true, "the second connection's answer");
+            foreach (var a in late) { ui.Post(a); }
+
+            Assert.False(TestUi.Read(() => card.Question!.Answerable));
+        }
+        finally { card.Detach(); }
+    }
+
+    async Task Reconnect(HostConnection c, long number)
+    {
+        await host.StopAsync();
+        host.Start();
+        await Wait.UntilAsync(() => c.ConnectionNumber == number && c.State == LinkState.Connected, "reconnected");
     }
 
     [Fact]
