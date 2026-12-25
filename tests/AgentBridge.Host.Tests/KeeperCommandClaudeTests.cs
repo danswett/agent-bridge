@@ -40,7 +40,7 @@ public sealed class KeeperCommandClaudeTests
 
         Assert.Equal((null, "bad-ack"), KeeperCommand.ReadAck(claudeOnly));
         var both = Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", claude = @"C:\tools\claude.exe" });
-        Assert.Equal((new KeeperHostDetails("acct", @"C:\store", @"C:\tools\copilot.exe", @"C:\tools\claude.exe"), (string?)null), KeeperCommand.ReadAck(both));
+        Assert.Equal((new KeeperHostDetails("acct", @"C:\store", @"C:\tools\copilot.exe", Claude: @"C:\tools\claude.exe"), (string?)null), KeeperCommand.ReadAck(both));
         foreach (var bad in new object?[] { "claude", @"C:\npm\claude.cmd", @"C:\tools\claude.ps1", "", 7, null })
         {
             Assert.Equal((null, "bad-ack"), KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", claude = bad })));

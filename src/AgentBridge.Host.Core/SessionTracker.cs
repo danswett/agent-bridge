@@ -76,6 +76,7 @@ internal sealed class SessionTracker
     public DiscoveredSession Discovered { get; private set; }
     public bool TranscriptRead { get; private set; }
     public bool TranscriptComplete { get; private set; }
+    public DateTimeOffset? LastEventAt => _state.LastEventAt;
 
     // Tests: the transcript being followed.
     internal TranscriptTail? Tail => _tail;
@@ -491,6 +492,7 @@ internal sealed class SessionTracker
         {
             BackgroundUnaged = rawShells != shells ? Protocol.Background.Of(agents, rawShells) : null,
             TurnStartedAt = _state.TurnId is null ? null : _state.TurnStartedAt,
+            LastActivityAt = _state.LastActivityAt,
             Id = d.Id,
             Machine = _hostId,
             Owner = _hostId is null ? null : new(),

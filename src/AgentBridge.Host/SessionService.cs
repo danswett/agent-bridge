@@ -59,6 +59,8 @@ public sealed class SessionService
     // session.pause and session.paused (Pauses): null where this host does not pause sessions.
     public PausedSessions? Paused { get; init; }
     internal Func<string, string?, string?, SessionQueue>? PendingQueue { get; init; }
+    // #8288 row 16: a headless session's history, read from its keeper's transcript; null for a session no keeper owns.
+    internal Func<string, string?, int, HistoryResult?>? HeadlessHistory { get; init; }
     internal OwnerReplyQueue? OwnerReplies { get; init; }
     internal Func<IProtocolChannel, ReplyIntent, OwnerReplyAuthority?>? OwnerAuthority { get; init; }
     // Shared by hello and the relay load handlers; only the composition reads host settings.
@@ -214,6 +216,11 @@ public sealed class SessionService
         finally { if (slot is { } registered) { launcher.ForgetSlotProof(registered); } }
     }
 
+    // #9431: a restarted request's audited start read back, with nothing dispatched or launched.
+    internal Task<LaunchResult> RecoverAgentLaunchAsync(LaunchRequest request, string principal, AgentAuditLog audit, string? grant) =>
+        launcher is null ? Task.FromResult(new LaunchResult(LaunchOutcome.Unconfirmed))
+            : GateLaunchAudit.LaunchAsync(launcher, request, principal, audit, new("local", "agent", principal, null, grant), recoverOnly: true);
+
     // hello's machine.restore (#780): what went with the machine or the host when it last stopped, or
     // null. Set, it offers sessions.restore.
     public Func<RestoreNotice?>? Restore { get; init; }
@@ -359,7 +366,7 @@ public sealed class SessionService
         HandleAsync(channel, op, data, shape, null);
 
     internal async Task<object?> HandleAsync(IProtocolChannel channel, string op, JsonElement data, Func<HelloResult, HelloResult>? shape,
-        AgentAuditLog? actionAudit, GateLaunchIngress? launchIngress = null, Func<ReplyIntent>? replyIntent = null, bool person = false, Func<bool>? personNow = null)
+        AgentAuditLog? actionAudit, GateLaunchIngress? launchIngress = null, Func<ReplyIntent>? replyIntent = null, bool person = false, Func<bool>? personNow = null, Func<bool>? untracedAnswer = null)
     {
         // Asked when it is used, never kept: a pipe that takes a credential (agent.hello) is no longer the person's.
         bool Person() => personNow?.Invoke() ?? person;
@@ -381,7 +388,7 @@ public sealed class SessionService
                     return hello;
                 }
             case Ops.SessionAnswer:
-                return await AnswerAsync(channel, data, actionAudit);
+                return await AnswerAsync(channel, data, actionAudit, untracedAnswer);
             case Ops.SessionReply:
                 return await ReplyAsync(channel, data, replyIntent);
             case Ops.AttachmentStart or Ops.AttachmentChunk or Ops.AttachmentDiscard when attachments is not null:
@@ -508,6 +515,8 @@ public sealed class SessionService
                 return await HistoryAsync(data, Person);
             case ThumbnailProtocol.Op when source.ServesHistory && Thumbnails is not null:
                 return await ThumbnailAsync(data);
+            case QuestionProtocol.Op when answers?.Available == true:
+                return WholeQuestion(data, Person());
             default:
                 return null;
         }
@@ -521,9 +530,12 @@ public sealed class SessionService
         if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("session.history needs a session id"); }
         var request = data.Deserialize<HistoryRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.history needs a session id");
         if (HistoryProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
-        var page = await source.HistoryAsync(request.Id, request.Before, request.Limit ?? HistoryLimits.DefaultTurns);
+        var limit = request.Limit ?? HistoryLimits.DefaultTurns;
+        // A headless session's page is its keeper's, redacted for another reader as any other's is (#8316 review).
+        var headless = HeadlessHistory is { } keeper ? await source.KeptHistoryAsync(request.Id, () => keeper(request.Id, request.Before, limit)) : null;
+        var result = headless ?? await source.HistoryAsync(request.Id, request.Before, limit);
         // Only a reader that asked sees the new fields (#9100): a stricter one never meets them.
-        var result = request.Replies == true && request.Before is null && source.ServesReplies ? source.WithReplies(request.Id, page) : page;
+        if (headless is null && request.Replies == true && request.Before is null && source.ServesReplies) { result = source.WithReplies(request.Id, result); }
         return person() || result.Turns is not { Count: > 0 } turns ? result : result with { Turns = [.. turns.Select(SensitiveFields.ForOthers)] };
     }
 
@@ -533,6 +545,22 @@ public sealed class SessionService
         var request = data.Deserialize<ThumbnailRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.attachment.thumbnail needs a session and a ref");
         if (ThumbnailProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
         return await Thumbnails!.GetAsync(request, before => source.HistoryAsync(request.Session, before, HistoryLimits.MaxTurns));
+    }
+
+    // session.question (#1010): the question as the host holds it, before the listing's budget cut it.
+    // Another reader gets it without Input ([Sensitive]), as session.get sends it, and then with no digest: an answer is
+    // checked against the question as held, Input included, so a digest of the stripped one could never match it.
+    QuestionResult WholeQuestion(JsonElement data, bool person)
+    {
+        if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("session.question needs a session id and a question id"); }
+        var request = data.Deserialize<QuestionRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.question needs a session id and a question id");
+        if (QuestionProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
+        if (source.GetUnbudgeted(request.Id)?.Question is not { } whole || whole.Id != request.Question) { return new() { Outcome = QuestionProtocol.NotAsking }; }
+        if (whole.Truncated == true) { return new() { Outcome = QuestionProtocol.Cut }; }
+        var result = person || whole.Input is null ? new QuestionResult { Question = whole, Digest = QuestionProtocol.Digest(whole) }
+            : new QuestionResult { Question = whole with { Input = null } };
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(result, ProtocolJson.Options).Length;
+        return bytes <= QuestionProtocol.MaxBytes ? result : new() { Outcome = QuestionProtocol.TooLarge, Bytes = bytes, MaxBytes = QuestionProtocol.MaxBytes };
     }
 
     // A channel has one subscription. A second subscribe (a client recovering from a gap)
@@ -680,7 +708,9 @@ public sealed class SessionService
         public int FocusCount;
     }
 
-    async Task<AnswerResult> AnswerAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit)
+    // untraced: whether the local caller is one the host could not trace to a person (CallerKind.Other). Its answer goes under a sender
+    // that says so (AnswerService.Untraced), which an approval to a headless session refuses; anything else it may answer as before.
+    async Task<AnswerResult> AnswerAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit, Func<bool>? untraced = null)
     {
         // A request without an id, question or request UUID fails as a request; anything
         // that can be read gets an outcome.
@@ -705,8 +735,9 @@ public sealed class SessionService
         // A confirmation is checked as coming from the device on the other end of a channel through
         // the relay, and from nowhere else: on this machine's pipe it is none, and refused as such.
         var confirmed = channel is SecureChannel secure && EscapedApprovals is { } escaped ? escaped.For(secure.PeerId, request) : null;
-        var result = audit is null ? await answers.AnswerAsync(request, watch: watch, confirmed: confirmed, sender: channel.PeerId)
-            : await answers.AnswerAuditedAsync(request, Prepare, watch: watch, confirmed: confirmed, sender: channel.PeerId);
+        var sender = untraced?.Invoke() == true ? AnswerService.Untraced(channel.PeerId) : channel.PeerId;
+        var result = audit is null ? await answers.AnswerAsync(request, watch: watch, confirmed: confirmed, sender: sender)
+            : await answers.AnswerAuditedAsync(request, Prepare, watch: watch, confirmed: confirmed, sender: sender);
         // Typed from this device: it needs no notification that the question was answered.
         if (result.Outcome is AnswerOutcome.Delivered or AnswerOutcome.Unconfirmed)
         {
@@ -920,8 +951,8 @@ public sealed class SessionService
         if (source.ServesHistory) { offered.Add(HistoryProtocol.Capability); }
         if (source.ServesHistory && source.ServesReplies) { offered.Add(HistoryProtocol.RepliesCapability); }
         if (source.ServesHistory && Thumbnails is not null) { offered.Add(ThumbnailProtocol.Capability); }
-        if (answers?.Available == true) { offered.Add(Capabilities.SessionsAnswer); }
-        if (answers?.ApprovesPermissions == true) { offered.Add(Capabilities.SessionsApprove); }
+        if (answers?.Available == true) { offered.Add(Capabilities.SessionsAnswer); offered.Add(QuestionProtocol.Capability); }
+        if (answers?.ApprovesPermissions == true) { offered.Add(Capabilities.SessionsApprove); offered.Add(QuestionInputs.Capability); }
         if (replies?.Available == true) { offered.Add(Capabilities.SessionsReply); }
         if (offered.Contains(Capabilities.SessionsAnswer) || offered.Contains(Capabilities.SessionsReply)) { offered.Add(Capabilities.SessionsProgress); }
         if (attachments is not null && replies?.TakesAttachments == true) { offered.Add(Capabilities.SessionsAttach); }

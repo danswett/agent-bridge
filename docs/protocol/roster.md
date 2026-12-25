@@ -69,6 +69,22 @@ for sign-in", `logon` is "Logon only: starts when you sign in", and absent is "O
 Windows app, the PWA and the alert text use the same words. `start` is not a promise that the
 machine will come back, and says nothing about the machine's load, which goes stale as before.
 
+## `presence`: `caps`
+
+A host may list in `hello` what it answers: `"caps": ["receipt"]` (#9133). The relay keeps, for a
+`host` socket only, the known names among the first 8 entries (today only `receipt`: it answers an
+agent-lite receipt probe, [agent-lite.md](agent-lite.md#receipt-lookup-for-an-unconfirmed-send-slices-1-to-3));
+anything else is dropped, and another kind's list is ignored. It repeats them on that host's
+`devices` entry, `"caps": ["receipt"]`, and leaves the field out when none is left, but only in
+the presence sent to a `host` socket whose own `hello` carried a `caps` array: every other reader
+(an app, or a host that sent none) gets the frame exactly as before, with no `caps` member on any
+entry. A reader keeps only the names it knows too. Absent means the host answers none: an older
+host or relay sends no `caps`, so a sender asks it nothing. A host leaves `caps` out of `hello`
+when it lists none, and a relay ignores `hello` members it does not know (`start` and `registry`
+reached older relays the same way), so a relay from before `caps` admits the hello and lists
+nothing. Once #9133's host slice lands, the host lists `receipt` only on its serving connection, whose receiver answers a probe
+(refused while the mode is off) rather than dropping the link.
+
 Proposed, not implemented: #805's draft ([#815](https://github.com/danswett/agent-bridge/pull/815))
 adds an optional `offline` object saying how and why the machine went, and #970 adds `gone`
 inside it once the relay judges that the machine's host has stopped ([host-gone.md](host-gone.md)).
@@ -295,9 +311,46 @@ carries it on the row. Host readers other than the dark shard reader ignore a me
 Relays advertise `rosterReplacesV1`. Only on that connection does a host add optional session `replaces`: the canonical full
 session id the launcher said this launch replaces (`fleet launch --replaces`, MCP `replaces`), recorded with the launch and
 published for the process that launch started. It is never a name, never guessed and never inherited by a resume; anything
-other than a canonical session id rejects the record. Nothing acts on it yet. Like `turn` it is never stamped in
+other than a canonical session id rejects the record. A by-id send follows it (`fleet.find` `followSuccessor`, see
+[agent-operations](agent-operations.md)); nothing else acts on it yet. Each row carries one `replaces` id and a removed
+session leaves the published snapshot, so in X→Y→Z, once Y is removed a send to X answers `notFound` even while Z is live
+(Y still reaches Z); the follow-up `replacesChain` (slice D) carries the lineage on Z's row. Like `turn` it is never stamped in
 `fieldObservedAt`, `fleet list --json` carries it on the row, and it publishes live; the shard flip's reader floor must
 include this member.
+
+### Stop intent (roster cut 16a, dark)
+
+Relays advertise `rosterStopIntentV1` (#5743; design/roster-contract.md "View, identity and lifecycle"). Only on that
+connection, and only once the same host floor as cut 7 is confirmed (passed as off today), does a host add optional session
+`stopIntent`, from the same verified stop journal the session reaper reads (`SessionReaperStopIntents`), read at most every 30
+seconds. A session with no recorded stop is `{"state":"none"}`, explicitly. Otherwise it is `{state, id, revision}`: the
+state of that session's latest `session.stop` row (by journal sequence; `ended` applied, `attempted` started, `unconfirmed`
+for a failed or unconfirmed attempt, `reserved` for an intent written or awaiting confirmation, and for a refused or busy
+stop, whose reservation is never released, so it is never read as free to stop again), the stop operation's id and that
+sequence. A journal the host cannot verify leaves the member out (unknown, never none). The row, and its intent, go when the
+session ends. It grants nothing and authorizes no stop; any other shape rejects the record.
+
+### Activity times
+
+Relays advertise `rosterActivityTimesV1`. Only on that connection does a host add optional session times
+`lastActivityAt` and `lastProgressAt` (roster cut 14, #5728), each the transcript's own event time, never the host's read time
+or a file's modified time. `lastActivityAt` is the newest record of the session's own work: a prompt, a reply or a tool result.
+`lastProgressAt` is the newest time the agent itself answered: its own text, or a tool it asked for (a turn-error notice is not
+one). Either is absent where the host cannot say (an agent whose transcript does not mark its answers leaves `lastProgressAt`
+out), which readers treat as unknown; a malformed time rejects the record. They are evidence only and grant nothing, and like
+`laneHold` they are never stamped in `fieldObservedAt`. `fleet list --json` carries them on the row. Host readers other than
+the dark shard reader ignore members they lack, so they publish live; the shard flip's reader floor must include them.
+
+### Doorbell off
+
+Relays advertise `rosterDoorbellV1`. Only on that connection does a host add optional session
+`doorbell: "doorbellOff:readerUnproven"` (#8544) while mail to the session would ring no doorbell because its reader is not
+proven (the code a send receipt already gives, #8536). It is absent when the reader is proven, when mailbox delivery is off or
+does not cover the session, and when the host cannot tell. That one value is the only one; anything else rejects the record.
+A Codex session never carries it (mailbox delivery never covers Codex); a reader says it has no doorbell at all from
+`agentKind`, which stays behind `rosterExecutionIdentityV1` and so appears only after that flip. It is display only, never grants
+or refuses delivery, and is never stamped in `fieldObservedAt`. `fleet list --json` carries it on a live row only (not an
+offline machine's or a `stale` row); the shard flip's reader floor must include this member.
 
 ### Screen and composer proof
 
@@ -475,22 +528,55 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   serialized UTF-8 JSON as sent, escapes included (a default-encoded `<` is `\u003C`, six bytes), and
   `SessionRegistry.Put` refuses a record over it as `too-large`. This slice is relay ingress only; hosts
   start publishing it with claimed admission (native launcher S9).
-  Session `metadata` now admits only R1's `o` and `displayRole` group from
+  Session `metadata` admits `o` and the advertised groups from
   [the extension contract](fleet-registry-extension.md#encoding-observations-and-rejection).
-  `ready` advertises both `rosterMetadataV1` and `rosterMetadataDisplayRoleV1`.
-  The single observation must describe a person/launcher claim with `untrusted`
-  trust; a known value is `{role,roleId?}` (including `manual`, with a canonical
-  lowercase v4 UUID when present), unknown is null. Duplicate/unknown members,
+  `ready` advertises `rosterMetadataV1` and `rosterMetadataDisplayRoleV1`, so only `displayRole`
+  is admitted. The `name`, `lifecycle`, `launch`, `assignment`, `queue` and `usage` validators land
+  dark (#4969 R2): an unadvertised group refuses the record until the activation slice advertises
+  its capability ([roster-r2-transport.md](../design/roster-r2-transport.md)).
+  `o` holds 1..7 `untrusted` observations, each used by at
+  least one group; only `usage` takes a `partial` one. `displayRole` needs a person or
+  launcher claim and a known value `{role,roleId?}` (including `manual`, with a canonical
+  lowercase v4 UUID when present); `name` needs a person, launcher or host-observed claim,
+  a known `{source}` of `person`/`launcher`/`import`, and the row's top-level `name`;
+  `lifecycle` needs a launcher claim and a known
+  `{class,policyRef,protected,keepAlive,endWhenIdle}`; `launch` needs a launcher claim or
+  host observation and lowercase UUIDs, with each session/activation pair whole and no launcher
+  pair for a person; `assignment` needs any of the three claims, ids (the repository may be an
+  `owner/name` label), a sha `head` (on a ref, only
+  a PR's), at most 4 refs and a branch label that is never a path; `queue` and `usage` are host
+  observations only: `queue` is `{depth,oldestAt}` with `oldestAt` null exactly when depth is 0 and
+  otherwise no later than the observation; `usage` is `{buckets,coverage}` with at most 4 buckets of
+  `{provider,unit,used,scale,windowId}` (tokens/credits, scale 0..9), `partial` coverage exactly when
+  the observation is partial, and no buckets only when coverage is complete. Unknown is null.
+  Every value names its source in its observation; a reader that sees a host observation and a claim
+  disagree takes the observation. No claim authorizes, routes or seats anything. Seat, holder,
+  binding and custody stay out of metadata. Duplicate/unknown members,
   malformed tuples, wrong types, other enrichment groups and over-budget
   metadata refuse the whole record. The enclosing `metadata` key must be
   unescaped. Its budget charges 12 bytes for the canonical key/colon/comma
   plus the raw value's UTF-8 bytes, including value whitespace; surrounding
   formatting whitespace is excluded, but still counts against the raw record cap.
+  Record-level `machineMetadata` uses the same envelope with 1..4 observations and
+  the `identity`, `load`, `connectivity` and `counts` groups: `identity` is a person
+  claim `{role,hostVersion}` (`general`/`agents`/`coordinators`/`ci-only`/`control-plane`,
+  1..64 of `[A-Za-z0-9_.+-]`); the rest are host observations: `load`
+  `{cpuPercent 0..100,cores 1..65535,availableMemoryMiB,totalMemoryMiB}` with available
+  no more than total, `connectivity` `{hostOnline,relayOnline,lastSeen}` with lastSeen no
+  later than the observation, and `counts` `{working,waiting,idle,ending,complete}`. The
+  unescaped key is charged 19 bytes against a 512-byte budget. Machine metadata never
+  overrides relay presence or decides placement. It lands dark too: until the activation
+  slice advertises `rosterMetadataMachineV1`, a record carrying it is refused.
   Existing displayRole/sessionRole stay independent; negotiated readers follow
   the extension's legacy/metadata role conflict rule. No metadata establishes
   routing, holder, grant or action authority.
   This ingress slice preserves metadata internally, but does not publish or
-  expose it to legacy consumers. Negotiated record/frame/session limits are unchanged.
+  expose it to legacy consumers. A host retains every session and machine group it
+  validates, untrusted, on its internal rows; malformed metadata in a baseline or
+  delta refuses that publication until a valid replacement, which never merges an
+  omitted group back from an earlier revision. Shard-carrier rows get the same all-groups check. A host re-reading a
+  record it has re-encoded measures each metadata budget on the shortest encoding, never more than the relay measured.
+  Negotiated record/frame/session limits are unchanged.
   The signed size test measures even 64 nameless rows with the shortest role
   and a canonical role ID at 17,787 bytes (96-character signature reserve);
   maximum names/roles need 23,099. Neither fits the legacy 16 KiB budget.

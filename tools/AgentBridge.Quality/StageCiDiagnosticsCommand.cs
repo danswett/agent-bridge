@@ -10,7 +10,8 @@ static class StageCiDiagnosticsCommand
     const string Usage = """
           stage-ci-diagnostics --kind coverage|selftest --results DIR --out DIR [--retry-results DIR]
               Rebuilds public diagnostics from allowlisted fields into a fresh directory.
-              Never publishes original files, paths, names or free text.
+              Never publishes original files, paths, names or free text, except the
+              demo Launch gallery's PNGs under exact names (gallery-N/, #7717).
         """;
     static void Require(bool condition) { if (!condition) throw new InvalidDataException(); }
 
@@ -148,8 +149,35 @@ static class StageCiDiagnosticsCommand
             var safe = new { failed = failed.GetBoolean(), exitCode = exit.ValueKind == JsonValueKind.Null ? (long?)null : exit.GetInt64(),
                 failedCheckCount = checks.GetArrayLength(), resultPresent = File.Exists(Path.Combine(source, "result.json")) };
             File.WriteAllText(Path.Combine(staging, $"attempt-{i + 1}.json"), JsonSerializer.Serialize(safe));
+            Gallery(source, Path.Combine(staging, $"gallery-{i + 1}"));
             published++;
         }
         Require(published > 0);
+    }
+
+    // The self-test's Launch gallery (#7717) draws the demo host's second machine, so its pictures hold demo data only.
+    // Only these exact names are copied, each a plain file under the cap that starts with the PNG signature.
+    static readonly string[] GalleryNames = [.. from state in new[] { "more-closed", "more-open", "refused", "busy", "unconfirmed" }
+        from theme in new[] { "light", "dark" } select $"result.launch-{state}.{theme}.png"];
+    const int GalleryCap = 8 * 1024 * 1024;
+
+    static void Gallery(string source, string destination)
+    {
+        foreach (var name in GalleryNames)
+        {
+            var path = Path.Combine(source, name);
+            if (!Path.Exists(path)) continue;
+            Require((File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) == 0);
+            byte[] bytes;
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Require(stream.Length is > 8 and <= GalleryCap);
+                bytes = new byte[stream.Length];
+                stream.ReadExactly(bytes);
+            }
+            Require(bytes.AsSpan(0, 8).SequenceEqual(new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A }));
+            Directory.CreateDirectory(destination);
+            File.WriteAllBytes(Path.Combine(destination, name), bytes);
+        }
     }
 }

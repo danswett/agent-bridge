@@ -237,12 +237,12 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(("registered", "acct", @"C:\store", @"C:\tools\copilot.exe"), (ack.GetProperty("result").GetString(),
             ack.GetProperty("account").GetString(), ack.GetProperty("store").GetString(), ack.GetProperty("copilot").GetString()));
         // Without a claude the ack is the one it always was.
-        Assert.Equal(["result", "account", "store", "copilot"], ack.EnumerateObject().Select(p => p.Name));
+        Assert.Equal(["result", "account", "store", "copilot", "forms"], ack.EnumerateObject().Select(p => p.Name));
 
         // CK R2: and a claude only on a host that serves Claude keepers, read back by one as the executable it runs.
         var claude = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details with { Claude = @"C:\tools\claude.exe" });
         var named = JsonSerializer.SerializeToElement(await claude.HandleAsync(new Chan(), Body(request, nonce)));
-        Assert.Equal(["result", "account", "store", "copilot", "claude"], named.EnumerateObject().Select(p => p.Name));
+        Assert.Equal(["result", "account", "store", "copilot", "forms", "claude"], named.EnumerateObject().Select(p => p.Name));
         Assert.Equal(@"C:\tools\claude.exe", KeeperCommand.ReadAck(named).Host!.Claude);
 
         // #8542: beside the claude, the slipgates server the host runs now, resolved on each registration (a shim restaged by an
@@ -254,11 +254,35 @@ public sealed class KeeperRegisterOpTests : IDisposable
         foreach (var shim in new[] { "aa", "bb" })
         {
             var acked = JsonSerializer.SerializeToElement(await withMcp.HandleAsync(new Chan(), Body(request, nonce)));
-            Assert.Equal(["result", "account", "store", "copilot", "claude", "mcp"], acked.EnumerateObject().Select(p => p.Name));
+            Assert.Equal(["result", "account", "store", "copilot", "forms", "claude", "mcp"], acked.EnumerateObject().Select(p => p.Name));
             Assert.Equal(ClaudePermissions.McpConfig(JsonSerializer.SerializeToElement(new { command = $@"C:\p\runtime\mcp\{shim}\agent-bridge-mcp.exe", args = Array.Empty<string>(), env })), KeeperCommand.ReadAck(acked).Host!.ClaudeMcp);
         }
         var noClaude = JsonSerializer.SerializeToElement(await new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details, mcp: () => throw new InvalidOperationException("asked")).HandleAsync(new Chan(), Body(request, nonce)));
-        Assert.Equal(["result", "account", "store", "copilot"], noClaude.EnumerateObject().Select(p => p.Name));
+        Assert.Equal(["result", "account", "store", "copilot", "forms"], noClaude.EnumerateObject().Select(p => p.Name));
+        Assert.True(ack.GetProperty("forms").GetBoolean());
+    }
+
+    // L1: the person's agents.headless.forms, read at each registration, goes on the ack; the keeper protocol version is unchanged.
+    [Fact]
+    public async Task The_ack_carries_the_persons_forms_switch_without_a_version_bump()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var op = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details, forms: () => false);
+        var ack = JsonSerializer.SerializeToElement(await op.HandleAsync(new Chan(), Body(request, nonce)));
+        Assert.Equal(("registered", false), (ack.GetProperty("result").GetString(), ack.GetProperty("forms").GetBoolean()));
+        Assert.Equal(1, KeeperRegisterOp.Version);
+    }
+
+    // #8491 review: with no forms callback, the switch the host details carry goes on the ack.
+    [Fact]
+    public async Task Without_a_forms_callback_the_ack_carries_the_details_forms_switch()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var op = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details with { Forms = false });
+        var ack = JsonSerializer.SerializeToElement(await op.HandleAsync(new Chan(), Body(request, nonce)));
+        Assert.Equal(("registered", false), (ack.GetProperty("result").GetString(), ack.GetProperty("forms").GetBoolean()));
     }
 
     // #7424 (#7313 P3): a keeper from before the version field (a request and a nonce only) is another version, refused as one.
@@ -381,6 +405,18 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Null(KeeperRegisterOp.PipeRelease(Peer([new(4242, started, Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".exe"))])));
         Assert.Null(KeeperRegisterOp.PipeRelease(Peer([new(4242, started, null)])));
         Assert.Null(KeeperRegisterOp.PipeRelease((PipePeer?)null));
+        // #8649 (Q17 on #8618): ProcessChain falls back to the bare image name when the full path cannot be read; a name that is not fully
+        // qualified is never read against the host's working directory. A copy under it keeps the name relative when the image is on another drive.
+        var under = Directory.CreateDirectory(Path.Combine(Environment.CurrentDirectory, Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            File.Copy(image, Path.Combine(under, Path.GetFileName(image)));
+            var relative = Path.GetRelativePath(Environment.CurrentDirectory, Path.Combine(under, Path.GetFileName(image)));
+            Assert.False(Path.IsPathFullyQualified(relative));
+            Assert.Null(KeeperRegisterOp.PipeRelease(Peer([new(4242, started, relative)])));
+        }
+        finally { Directory.Delete(under, true); }
+        Assert.Null(KeeperRegisterOp.PipeRelease(Peer([new(4242, started, Path.GetFileName(image))])));
     }
 
     // #8439 item 3: registration accepts a range of keeper versions; below the oldest accepted or above this host's is refused as another version.
@@ -513,6 +549,40 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(0, ConfigCommands.Run(["config", "unset", "agents.headless.copilot"], root, TextWriter.Null, TextWriter.Null));
         Assert.True(HostSettings.CurrentAgents(root) is { Problem: null, Policy.HeadlessCopilot: true });
         Assert.Equal(1, ConfigCommands.Run(["config", "set", "agents.headless.copilot", "yes"], root, TextWriter.Null, TextWriter.Null));
+    }
+
+    // L1: agents.headless.forms is on unless the person states false or null, set at the machine only; manage.agents.set (the app's agent
+    // switches and every remote press) cannot name it.
+    [Theory]
+    [InlineData("""{"version":1}""", true)]
+    [InlineData("""{"agents":{"headless":{"copilot":true}}}""", true)]
+    [InlineData("""{"agents":{"headless":{"forms":false}}}""", false)]
+    [InlineData("""{"agents":{"headless":{"forms":"false"}}}""", false)]
+    [InlineData("""{"agents":{"headless":{"forms":null}}}""", false)]
+    public void Headless_forms_are_on_unless_the_person_states_false(string config, bool on)
+    {
+        Directory.CreateDirectory(root);
+        File.WriteAllText(Path.Combine(root, HostSettings.FileName), config);
+        Assert.Equal(on, KeeperRegisterOp.FormsOn(HostSettings.CurrentAgents(root)));
+    }
+
+    [Fact]
+    public void A_person_sets_headless_forms_at_the_machine_and_the_agent_switches_cannot()
+    {
+        Directory.CreateDirectory(root);
+        var output = new StringWriter();
+        Assert.Equal(0, ConfigCommands.Run(["config", "set", "agents.headless.forms", "false"], root, output, TextWriter.Null));
+        Assert.Contains("no restart is needed", output.ToString());
+        Assert.False(KeeperRegisterOp.FormsOn(HostSettings.CurrentAgents(root)));
+        Assert.True(HostSettings.CurrentAgents(root).Policy.HeadlessCopilot);
+        Assert.Equal(0, ConfigCommands.Run(["config", "unset", "agents.headless.forms"], root, TextWriter.Null, TextWriter.Null));
+        Assert.True(KeeperRegisterOp.FormsOn(HostSettings.CurrentAgents(root)));
+        Assert.True(ConfigCommands.Writes(["config", "set", "agents.headless.forms", "true"]));
+        foreach (var named in new[] { """{"forms":true}""", """{"headlessForms":true}""", """{"headless":{"forms":true}}""" })
+        {
+            using var args = JsonDocument.Parse(named);
+            Assert.Null(ManageAgents.Parse(args.RootElement).Change);
+        }
     }
 
     // FABLE step 9: the host's stuck-turn cancel is on unless stated false (or null), and config set and unset take it.

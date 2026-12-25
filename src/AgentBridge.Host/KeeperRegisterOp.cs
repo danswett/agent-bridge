@@ -12,17 +12,18 @@ namespace AgentBridge.Host;
 // (session-adoption.md section 4): a keeper spawned before it was turned off, or one replaying its ack after a host restart, still
 // registers. Until the registration is composed with the headless launch path (L3) the op refuses, naming the setting while it is off.
 // What the host tells its registered keeper (none of it secret: the launch's account is applied to the keeper's environment at spawn).
+// Forms (L1, Eng R5 Dec 18) is the person's agents.headless.forms: additive on the ack with no Version bump, and absent means on.
 // Claude: the claude executable, on a host that serves Claude keepers (agents.headless.claude on and an executable a keeper can
 // run); null otherwise, and then not in the ack at all.
 // ClaudeMcp: the --mcp-config text a Claude keeper starts Claude with (ClaudePermissions.McpConfig), read from the ack's "mcp".
-public sealed record KeeperHostDetails(string Account, string Store, string Copilot, string? Claude = null, string? ClaudeMcp = null);
+public sealed record KeeperHostDetails(string Account, string Store, string Copilot, bool Forms = true, string? Claude = null, string? ClaudeMcp = null);
 
 // #8542: this profile's MCP server as the host would register it now, for a Claude keeper to name on Claude's line.
 public sealed record KeeperMcp(string Command, IReadOnlyList<string> Args, IReadOnlyDictionary<string, string> Env);
 
 public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration?> registration, Func<IProtocolChannel, KeeperProcess?>? client = null,
     Func<KeeperHostDetails?>? details = null, Action<Guid, IProtocolChannel, string?>? registered = null, Func<IProtocolChannel, string?>? release = null,
-    Func<KeeperMcp?>? mcp = null)
+    Func<bool>? forms = null, Func<KeeperMcp?>? mcp = null)
 {
     public const string Op = "keeper.register";
     public const string HeadlessOff = "headless-off";
@@ -60,7 +61,10 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
         // L4: the host reaches this keeper on this connection (KeeperChannels).
         registered?.Invoke(request, channel, this.release(channel));
         // A claude this host does not serve is left out of the ack, never sent as null: without it the ack is the one it always was.
-        var ack = new Dictionary<string, object> { ["result"] = "registered", ["account"] = host.Account, ["store"] = host.Store, ["copilot"] = host.Copilot };
+        var ack = new Dictionary<string, object>
+        {
+            ["result"] = "registered", ["account"] = host.Account, ["store"] = host.Store, ["copilot"] = host.Copilot, ["forms"] = forms?.Invoke() ?? host.Forms,
+        };
         if (host.Claude is { } claude)
         {
             ack["claude"] = claude;
@@ -69,6 +73,10 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
         }
         return ack;
     }
+
+    // The person's agents.headless.forms as read now. A config the host cannot read turns forms off: a form opens only on a stated or
+    // default on, never on a file nobody can read.
+    internal static bool FormsOn((AgentPolicy Policy, string? Problem) agents) => agents is { Problem: null, Policy.HeadlessForms: true };
 
     internal static KeeperProcess? PipeClient(IProtocolChannel channel) => PipeClient((channel as LocalChannel)?.Peer);
 
@@ -85,7 +93,8 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
     internal static string? PipeRelease(PipePeer? peer)
     {
         if (peer is not { ProcessId: > 0 } || peer.Ancestry.Processes is not [{ Image: { } image } self, ..] || self.Id != peer.ProcessId) { return null; }
-        try { return File.Exists(image) && System.Diagnostics.FileVersionInfo.GetVersionInfo(image).ProductVersion is { Length: > 0 } v ? v.Split('+')[0] : null; }
+        // Only a fully qualified image: ProcessChain falls back to the bare name, which must never be read against this host's directory (#8649).
+        try { return Path.IsPathFullyQualified(image) && File.Exists(image) && System.Diagnostics.FileVersionInfo.GetVersionInfo(image).ProductVersion is { Length: > 0 } v ? v.Split('+')[0] : null; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
     }
 
