@@ -164,8 +164,8 @@ public sealed class HeldAnswerMemoryTests : IDisposable
         Assert.Equal(AnswerOutcome.Busy, busy.Outcome);
         Assert.Equal(0, settled);
         gate.Release(request.Id, stop);
-        // The prompt was left held: the same request, once the session is free, is settled and its slot given back.
-        Assert.Equal(AnswerOutcome.Delivered, (await answers.HeldAsync(request, "phone", Settle)).Outcome);
+        // The prompt was left held and unclaimed: a retry, under its own request as a busy typed answer's is, settles once the session is free and gives its slot back.
+        Assert.Equal(AnswerOutcome.Delivered, (await answers.HeldAsync(request with { Request = Guid.NewGuid().ToString("D") }, "phone", Settle)).Outcome);
         Assert.Equal(1, settled);
         Assert.True(gate.TryClaim(request.Id, stop));
     }
