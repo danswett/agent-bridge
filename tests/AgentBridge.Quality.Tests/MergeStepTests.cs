@@ -207,6 +207,7 @@ public sealed class MergeStepTests : IDisposable
     }
 
     const string StackRefused = "GraphQL: Pull request #7 is part of a stack and must be merged with the asynchronous merge REST API";
+    static readonly string Pending = "0|{\"status\":\"pending\",\"details\":{\"uuid\":\"u1\",\"expected_head_sha\":\"" + Head + "\",\"merge_method\":\"squash\",\"merge_action\":\"direct_merge\"}}";
 
     // GitHub won't merge a native stack's member synchronously: the merge falls back to merge-async, a squash pinned to the same
     // head, and polls its request until it is merged; its merge commit is handed on as the synchronous merge's is.
@@ -239,13 +240,38 @@ public sealed class MergeStepTests : IDisposable
         Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
     }
 
-    [Fact]
-    public void A_merge_async_still_pending_after_its_polls_is_named()
+    // A request GitHub hands back (a 409 names the one already pending) is adopted only if it is this merge: the judged head, a
+    // squash, a direct merge. Another's, or an "already merged" that doesn't prove the head, is refused, never polled or handed on.
+    [Theory]
+    [InlineData("""1|{"status":"pending","details":{"uuid":"u2","expected_head_sha":"HHH","merge_method":"squash","merge_action":"direct_merge"}}""", "for another head")]
+    [InlineData("""1|{"status":"pending","details":{"uuid":"u2","expected_head_sha":"JJJ","merge_method":"merge","merge_action":"direct_merge"}}""", "for another method")]
+    [InlineData("""1|{"status":"pending","details":{"uuid":"u2"}}""", "that names no head")]
+    [InlineData("""0|{"status":"merged","details":{"sha":"CCC"}}""", "that names no head")]
+    public void A_merge_async_request_that_is_not_this_merge_is_refused_unpolled(string async, string why)
     {
-        var run = Run(failing: "merge", error: StackRefused, async: """0|{"status":"pending","details":{"uuid":"u1"}}""", polls: """{"status":"pending","details":{"uuid":"u1"}}""");
+        var run = Run(failing: "merge", error: StackRefused, list: "7\n8\n",
+            async: async.Replace("HHH", new string('9', 40)).Replace("JJJ", Head).Replace("CCC", Commit));
 
-        Assert.Equal(MergeStepCommand.AsyncPolls, made.Count(m => m.StartsWith("asyncpoll ", StringComparison.Ordinal)));
-        Assert.Equal(Named + $"GitHub refused the merge: merge-async after a stack refusal: still pending after {MergeStepCommand.AsyncPolls} polls (request u1)\n", run.Summary);
+        Assert.DoesNotContain(made, m => m.StartsWith("asyncpoll ", StringComparison.Ordinal));
+        Assert.Contains("merge-async after a stack refusal: a request " + why, run.Summary, StringComparison.Ordinal);
+        Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
+    }
+
+    // A request still pending after its polls, or one that can't be read, may yet merge: the run stops there, failing, with the
+    // request named; no later candidate is merged (its main could move under it) and nothing is handed on.
+    [Theory]
+    [InlineData("""{"status":"pending","details":{"uuid":"u1"}}""", "", MergeStepCommand.AsyncPolls)]
+    [InlineData("""not-json""", "", 1)]
+    [InlineData("""{"status":"pending","details":{"uuid":"u1"}}""", "asyncpoll", 1)]
+    public void A_merge_async_left_in_flight_stops_the_run_and_admits_no_other(string polls, string failing, int count)
+    {
+        var run = Run(failing: "merge " + failing, error: StackRefused, list: "7\n8\n", async: Pending, polls: polls);
+
+        Assert.Equal(1, run.Exit);
+        Assert.Equal(count, made.Count(m => m.StartsWith("asyncpoll ", StringComparison.Ordinal)));
+        Assert.Contains("::error::#7 not merged at " + Head + ": merge in flight, request u1", run.Log, StringComparison.Ordinal);
+        Assert.Equal(1, made.Count(m => m.StartsWith("merge ", StringComparison.Ordinal)));
+        Assert.Contains("merge in flight, request u1", run.Summary, StringComparison.Ordinal);
         Assert.Equal("merged=[]\n", File.ReadAllText(outputs));
     }
 
