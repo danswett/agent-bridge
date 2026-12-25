@@ -213,7 +213,7 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal("sess_1", adapter.SessionId);
         // The runtime's error text never reaches the log, only its code (#8308 review).
         Assert.Equal(["reasoning_effort=xhigh: acp:config-refused: code -32603"], adapter.ConfigRefusals);
-        Assert.Equal(adapter.ConfigRefusals, logged.Where(l => !l.StartsWith("acp: read-only", StringComparison.Ordinal))); // #9730 N7a's note is its own test's
+        Assert.Equal(adapter.ConfigRefusals, logged.Where(l => !l.StartsWith("acp: the runtime did not confirm the read-only", StringComparison.Ordinal))); // #9730 N7a's note is its own test's
         Assert.DoesNotContain(logged, l => l.Contains("SECRET-MARKER", StringComparison.Ordinal));
         Assert.True(await agent.Silent());
     }
@@ -379,7 +379,7 @@ public sealed class CopilotAcpAdapterTests
         await Ready();
         Assert.Equal("sess_1", adapter.SessionId);
         // N7a's initialize fact comes first: Ready's runtime does not echo the read-only shell opt-in.
-        Assert.Equal(["acp: read-only shell commands will each ask for permission (approveReadOnlyShellCommands: absent)",
+        Assert.Equal(["acp: the runtime did not confirm the read-only shell opt-in (approveReadOnlyShellCommands: absent)",
             $"allow_all={(allowAll ? "on" : "off")}: acp:config-not-offered"], logged);
     }
 
@@ -1540,7 +1540,8 @@ public sealed class CopilotAcpAdapterTests
     }
 
     // #9730 N7a (#8288 row 7): read-only shell commands are approved without asking, through Copilot's ACP opt-in; the runtime echoes the
-    // effective value, and a runtime that leaves it off (or does not say) is logged once, as each such command will then ask.
+    // effective value, and a runtime that leaves it off (or does not say) is logged once as not confirming it; whether its commands then ask
+    // depends on the launch (AllowAll passes --allow-all regardless).
     [Theory]
     [InlineData("""{"github.com/copilot":{"approveReadOnlyShellCommands":true}}""", true, null)]
     [InlineData("""{"github.com/copilot":{"approveReadOnlyShellCommands":false}}""", false, "false")]
@@ -2261,7 +2262,7 @@ public sealed class CopilotAcpAdapterTests
         Runtime("assistant.usage", """{"model":"m","inputTokens":-3}""");
         await Synced();
         Assert.Equal(new AcpUsage(1200, 200000, null), adapter.Usage);
-        Assert.Equal(["acp:usage-malformed"], logged.Where(l => !l.StartsWith("acp: read-only", StringComparison.Ordinal))); // #9730 N7a's note is its own test's
+        Assert.Equal(["acp:usage-malformed"], logged.Where(l => !l.StartsWith("acp: the runtime did not confirm the read-only", StringComparison.Ordinal))); // #9730 N7a's note is its own test's
     }
 
     // A caller's long-lived token (a host-lifetime one, say) must not keep an adapter alive: its withdrawal is released once the send leaves the FIFO.

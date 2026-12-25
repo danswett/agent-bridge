@@ -196,7 +196,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // _meta.steering.supported from initialize (Copilot CLI 1.0.128; the pre-standard ACP steering extension): held mail may join a running turn.
     public bool Steers { get; private set; }
     // #9730 N7a: _meta["github.com/copilot"].approveReadOnlyShellCommands as initialize echoed it (CLI 1.0.129): read-only shell commands run
-    // without a permission request. Off, or not said, each one asks.
+    // without a permission request. Off, or not said, the runtime did not confirm it (an AllowAll launch still passes --allow-all).
     public bool ApprovesReadOnlyShell { get; private set; }
     // The agent's session id from session/new (or the loaded one); null until negotiated, and after a failed load. The keeper reports it to
     // the host (keeper.session) before any prompt.
@@ -312,7 +312,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         ApprovesReadOnlyShell = readOnly == JsonValueKind.True;
         if (!ApprovesReadOnlyShell)
         {
-            Log?.Invoke($"acp: read-only shell commands will each ask for permission (approveReadOnlyShellCommands: {(readOnly == JsonValueKind.False ? "false" : "absent")})");
+            Log?.Invoke($"acp: the runtime did not confirm the read-only shell opt-in (approveReadOnlyShellCommands: {(readOnly == JsonValueKind.False ? "false" : "absent")})");
         }
         if (resume is not null)
         {
