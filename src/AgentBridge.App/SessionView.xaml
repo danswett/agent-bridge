@@ -1068,8 +1068,17 @@
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <TextBlock Margin="8,0,0,0" VerticalAlignment="Center" Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" Text="{x:Bind Card.Reply.BytesText, Mode=OneWay}" />
+                            <!-- #6850: normal (off) waits for the session's next turn; urgent steers the reply in now. Off again after each send. -->
+                            <ToggleButton
+                                Grid.Column="3"
+                                Content="Urgent"
+                                MinHeight="32"
+                                AutomationProperties.AutomationId="ReplyUrgent"
+                                ToolTipService.ToolTip="Urgent: the session sees this reply now, not at its next turn"
+                                IsChecked="{x:Bind Card.Reply.Urgent, Mode=TwoWay}" />
                             <Button
                                 Grid.Column="1"
                                 Content="Send again"
@@ -1088,7 +1097,7 @@
                                 <ContentControl Style="{StaticResource AbIconAttach}" Width="16" Height="16" />
                             </Button>
                             <Button
-                                Grid.Column="3"
+                                Grid.Column="4"
                                 Width="32"
                                 Height="32"
                                 Padding="0"

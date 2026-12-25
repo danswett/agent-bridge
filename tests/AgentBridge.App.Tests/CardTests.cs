@@ -1840,6 +1840,43 @@ public sealed class CardTests : IAsyncLifetime
         Assert.Empty(r.Attachments);
     }
 
+    // #6850: normal (queue) is the default; urgent (steer) is the owner's choice, and the receipt says so.
+    [Theory]
+    [InlineData(false, "queue", "queue", "")]
+    [InlineData(true, "steer", "steer", "Sent as urgent")]
+    [InlineData(false, "queue", "steer", "Sent as urgent: this machine can't queue it")]
+    [InlineData(false, "queue", null, "Sent as urgent: this machine can't queue it")]
+    public async Task A_reply_sends_its_chosen_mode_and_says_when_it_went_urgent(bool urgent, string wire, string? used, string said)
+    {
+        host.On(Ops.SessionReply, _ => new ReplyResult(AnswerOutcome.Delivered) { Mode = used switch { "queue" => ReplyMode.Queue, "steer" => ReplyMode.Steer, _ => null } });
+        var r = new ReplyViewModel(Make.Session(), attach: false, deliveries, connection, machineName: "Test PC") { Text = "go", Urgent = urgent };
+
+        r.Send();
+
+        await Wait.UntilAsync(() => r.StatusMark == ReceiptMark.Check, "delivered");
+        Assert.Equal(wire, Assert.Single(host.Sent(Ops.SessionReply)).GetProperty("mode").GetString());
+        Assert.Equal(said, r.StatusText);
+        // The choice is per reply: the next one is normal again.
+        Assert.False(r.Urgent);
+    }
+
+    [Fact]
+    public async Task A_resent_reply_keeps_the_mode_it_was_sent_with()
+    {
+        host.On(Ops.SessionReply, _ => throw new InvalidOperationException("the host failed after reading it"));
+        var r = new ReplyViewModel(Make.Session(), attach: false, deliveries, connection, machineName: "Test PC") { Text = "go", Urgent = true };
+
+        r.Send();
+        await Wait.UntilAsync(() => r.ShowResend, "failed");
+        Assert.False(r.Urgent);
+        host.On(Ops.SessionReply, _ => new ReplyResult(AnswerOutcome.Delivered) { Mode = ReplyMode.Steer });
+        r.Resend();
+
+        await Wait.UntilAsync(() => r.StatusMark == ReceiptMark.Check, "delivered");
+        Assert.All(host.Sent(Ops.SessionReply), s => Assert.Equal("steer", s.GetProperty("mode").GetString()));
+        Assert.Equal("Sent as urgent", r.StatusText);
+    }
+
     [Fact]
     public async Task A_reply_over_the_text_limit_is_refused_where_it_cannot_go_as_a_file()
     {
@@ -1896,7 +1933,7 @@ public sealed class CardTests : IAsyncLifetime
         r.Send();
         Assert.Equal((true, false, false), (r.ShowStatus, r.SendRest, r.SendCheck));
         await Wait.UntilAsync(() => host.Sent(Ops.SessionReply).Count == 1, "the reply");
-        reply.SetResult(new ReplyResult(AnswerOutcome.Delivered));
+        reply.SetResult(new ReplyResult(AnswerOutcome.Delivered) { Mode = ReplyMode.Queue });
 
         await Wait.UntilAsync(() => r.SendCheck && r.StatusMark == ReceiptMark.Check, "Send's check");
         Assert.Equal(("", "", false, true), (r.StatusText, r.Text, r.SendRest, r.ShowStatus));
@@ -1943,7 +1980,7 @@ public sealed class CardTests : IAsyncLifetime
     public async Task A_reply_sent_again_after_typing_keeps_the_lines_room_through_its_check()
     {
         var calls = 0;
-        host.On(Ops.SessionReply, _ => ++calls == 1 ? throw new InvalidOperationException("the host failed") : new ReplyResult(AnswerOutcome.Delivered));
+        host.On(Ops.SessionReply, _ => ++calls == 1 ? throw new InvalidOperationException("the host failed") : new ReplyResult(AnswerOutcome.Delivered) { Mode = ReplyMode.Queue });
         var r = new ReplyViewModel(Make.Session(), attach: false, deliveries, connection, machineName: "Test PC");
 
         r.Text = "carry on";
