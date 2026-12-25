@@ -172,7 +172,7 @@ pulls newer revisions; only `releaseBatch()` calls the store's visual batch call
 Call `pull()` on reconnect or after the write-budget window to drain coalesced edits.
 Wire/union overflow and conflicting tombstone-day metadata fail closed without dropping
 local edits. This adds no adapter, title schema, trust decision or sync activation.
-The Windows port is `src/AgentBridge.App.Core/OrderSync.cs` with the `SessionOrder` sync store.
+The Windows port is `src/AgentBridge.App.Core/OrderSync.cs`; the `SessionOrder` sync store it reconciles follows separately.
 
 W4 wires it on Windows as `pwa/js/order-roam-wire.js` does on the PWA. `OrderRoaming` in
 `src/AgentBridge.App.Core/OrderRoaming.cs` follows the app's relay link and Settings' "Sync session
