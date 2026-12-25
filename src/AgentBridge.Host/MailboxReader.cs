@@ -10,9 +10,10 @@ namespace AgentBridge.Host;
 // A live session whose mailbox can be read: its agent process incarnation and delivery account.
 internal sealed record InboxSession(string Id, SessionProcess Process, string Account);
 
-// One host-pipe reply: a page, or only a closed refusal reason.
+// One host-pipe reply: a page, or only a closed refusal reason. Wait (#9085 S3f): the caller's own id when its session
+// refuses typed input, so `send` can name the `inbox wait` to run.
 internal sealed record InboxReply(string? Text = null, string? Page = null, string? Through = null, bool? More = null,
-    string? Refused = null);
+    string? Refused = null, string? Wait = null);
 
 // docs/design/doorbell-mailbox-delivery.md section 3, host core: bindings, fences, sections, page budget, parts, replay
 // and the commit ack; committed whole-message pages replay after a restart from their journal evidence. Part pages
@@ -56,6 +57,9 @@ internal sealed class MailboxReader
 
     internal MailboxReader(MailboxStore store, DeliveryJournal journal, DeliveryQueueStore queue, Func<DeliveryQueueItem, bool> authorized,
         Func<IReadOnlyList<InboxSession>> live, Action<string> log) : this(store, journal, queue.TryLoad, authorized, live, log) { }
+
+    // #9085 S3f: why a session refuses typed input (elevated), or null; the composition wires the delivery lane's own check.
+    internal Func<string, string?>? TypedRefusal { get; set; }
 
     // Whether a message with no retained offer fence (a restart's recovery) may be read: what the composition wired.
     internal bool Authorized(DeliveryQueueItem item) => authorized(item);
