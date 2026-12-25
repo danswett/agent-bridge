@@ -247,7 +247,15 @@ public sealed class AnswerService : ISessionAnswerer
 
         // Claimed before the broker is given the verdict, as a typed answer is before its first key: one released is then never
         // reported refused for want of a write (the claim keeps it unconfirmed), and one the broker did not take leaves the prompt open.
+        // The session's delivery slot is held throughout, as a typed answer's is, so no verdict reaches the broker during its sessions.stop.
         AnswerResult Held()
+        {
+            if (!gate.TryClaim(request.Id, key)) { return Busy(); }
+            try { return Admitted(); }
+            finally { gate.Release(request.Id, key); }
+        }
+
+        AnswerResult Admitted()
         {
             var at = source?.GetForDelivery(request.Id)?.Question is { } asked && asked.Id == request.Question ? asked.AskedAt : (DateTimeOffset?)null;
             var attempt = AttemptLedger.Key("claude", request.Id, request.Question);
