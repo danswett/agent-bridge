@@ -15,6 +15,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     readonly ConcurrentDictionary<Guid, IProtocolChannel> channels = new();
     // Each connected keeper's last turn report (keeper.turn), with when it came; forgotten with its connection or when its turn ends.
     readonly ConcurrentDictionary<Guid, (KeeperTurn Turn, DateTimeOffset At)> turns = new();
+    // N10b (#9758): each connected keeper's last known usage, with when it came; forgotten with its connection or a report without it.
+    readonly ConcurrentDictionary<Guid, (KeeperUsage Usage, DateTimeOffset At)> usages = new();
     public Action<string> Log { get; init; } = _ => { };
 
     // Each connected keeper's release as the host read it at registration (KeeperRegisterOp.PipeRelease); null when it could not be read.
@@ -44,7 +46,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         {
             lock (gate)
             {
-                if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); releases.TryRemove(request, out var _); }
+                if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); usages.TryRemove(request, out var _); releases.TryRemove(request, out var _); }
                 ending.TryRemove(new(request, channel));
             }
         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
@@ -55,9 +57,12 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     public object Report(IProtocolChannel channel, JsonElement data, DateTimeOffset now)
     {
         // A null turn and since may be written or left out (the writer may omit nulls); nothing else is taken. Other fields, which a newer keeper
-        // may add, are ignored, not refused (#8600), so this host still takes a newer keeper's turn.
-        JsonElement t = default, s = default, e = default;
-        Guid epoch = default;
+        // may add, are ignored, not refused (#8600), so this host still takes a newer keeper's turn. oldest {op, since} is the oldest op waiting
+        // behind the turn (#8600), absent when none: the writer leaves it out, so a null oldest or an empty-GUID op is refused (#9334), and it names
+        // one only behind an open turn holding mail, so an oldest between turns or with nothing held is refused too.
+        JsonElement t = default, s = default, e = default, o = default;
+        Guid epoch = default, oldest = default;
+        DateTimeOffset queued = default;
         if (data.ValueKind != JsonValueKind.Object
             || !data.TryGetProperty("request", out var r) || r.ValueKind != JsonValueKind.String || !Guid.TryParseExact(r.GetString(), "D", out var request)
             || data.TryGetProperty("turn", out t) && t.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)
@@ -68,24 +73,35 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
             || t.ValueKind == JsonValueKind.String && t.GetString() is { Length: 0 or > 64 }
             || s.ValueKind == JsonValueKind.String && !DateTimeOffset.TryParseExact(s.GetString(), "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
             || data.TryGetProperty("epoch", out e) && e.ValueKind is not JsonValueKind.Null
-                && (e.ValueKind != JsonValueKind.String || !Guid.TryParseExact(e.GetString(), "D", out epoch) || epoch == Guid.Empty))
+                && (e.ValueKind != JsonValueKind.String || !Guid.TryParseExact(e.GetString(), "D", out epoch) || epoch == Guid.Empty)
+            || data.TryGetProperty("oldest", out o)
+                && (o.ValueKind != JsonValueKind.Object || t.ValueKind != JsonValueKind.String || held == 0
+                    || !o.TryGetProperty("op", out var op) || op.ValueKind != JsonValueKind.String || !Guid.TryParseExact(op.GetString(), "D", out oldest)
+                    || oldest == Guid.Empty
+                    || !o.TryGetProperty("since", out var q) || q.ValueKind != JsonValueKind.String
+                    || !DateTimeOffset.TryParseExact(q.GetString(), "O", CultureInfo.InvariantCulture, DateTimeStyles.None, out queued)))
         {
-            return Refused("bad-argument", "keeper.turn needs a request, a turn and its start (both null or absent between turns), held and urgent counts, and an optional runtime epoch");
+            return Refused("bad-argument", "keeper.turn needs a request, a turn and its start (both null or absent between turns), held and urgent counts, and an optional runtime epoch and oldest op");
         }
         if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
         { return Refused("not-registered", "no keeper is registered for that request on this connection"); }
+        // N10b (#9758, Eng m906): usage {used, size}, in a turn or between turns. Absent is unknown, never 0, and so is a malformed one: usage only
+        // informs a display, so it never costs the turn report its hold and cancel rest on.
+        if (Usage(data) is { } use) { usages[request] = (use, now); } else { usages.TryRemove(request, out _); }
         turns.TryGetValue(request, out var was);
         if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
         {
             if (turns.TryRemove(request, out var ended)) { Log($"[keeper-turn] launch {request:D} turn {ended.Turn.Turn} ended"); }
             return new { result = "reported" };
         }
-        var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent, epoch == Guid.Empty ? null : epoch);
+        var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent, epoch == Guid.Empty ? null : epoch,
+            o.ValueKind == JsonValueKind.Object ? (oldest, queued) : null);
         turns[request] = (turn, now);
         if (was.Turn?.Turn != id)
         {
             if (was.Turn is { } previous) { Log($"[keeper-turn] launch {request:D} turn {previous.Turn} ended"); }
-            Log($"[keeper-turn] launch {request:D} turn {id} opened {turn.Since.UtcDateTime:HH:mm:ss}Z, {held} held ({urgent} urgent)");
+            var first = turn.Oldest is { } w ? $", the oldest op {w.Op:D} queued {w.Since.UtcDateTime:HH:mm:ss}Z" : "";
+            Log($"[keeper-turn] launch {request:D} turn {id} opened {turn.Since.UtcDateTime:HH:mm:ss}Z, {held} held ({urgent} urgent){first}");
         }
         else if (was.Turn.Held != held || was.Turn.Urgent != urgent) { Log($"[keeper-turn] launch {request:D} turn {id}: {held} held ({urgent} urgent)"); }
         return new { result = "reported" };
@@ -95,6 +111,25 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     // older than KeeperTurnReport.Stale (a keeper that stopped reporting is not believed).
     public (KeeperTurn Turn, DateTimeOffset At)? TurnOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report : null;
+
+    // N10b: a session's context use from its keeper's fresh usage report; null when unknown, with no keeper connected or once stale. Optional on a
+    // roster row, so it never costs the roster (#9772 CCR): with no usage cached the inbox is not asked, and a lookup that fails is unknown.
+    public AgentBridge.Protocol.ContextWindowUse? ContextOf(string session, DateTimeOffset now)
+    {
+        if (usages.IsEmpty) { return null; }
+        Guid? launch;
+        try { launch = launchOf(session); }
+        catch (Exception e) when (e is not OperationCanceledException) { return null; }
+        return launch is { } request && usages.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale
+            ? new(report.Usage.Size, report.Usage.Used, 100.0 * report.Usage.Used / report.Usage.Size, "complete") : null;
+    }
+
+    // Other members, which a newer keeper may add (lastCall, §11.4), are ignored.
+    static KeeperUsage? Usage(JsonElement data) =>
+        data.TryGetProperty("usage", out var u) && u.ValueKind == JsonValueKind.Object
+        && u.TryGetProperty("used", out var a) && a.ValueKind == JsonValueKind.Number && a.TryGetInt64(out var used)
+        && u.TryGetProperty("size", out var b) && b.ValueKind == JsonValueKind.Number && b.TryGetInt64(out var size)
+        && used >= 0 && size > 0 && used <= size ? new(used, size) : null;
 
     // The open turn last reported, however old: what the log names as holding an update.
     public (KeeperTurn Turn, DateTimeOffset At)? ReportedTurnOf(string session) =>

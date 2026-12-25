@@ -20,8 +20,10 @@ internal sealed class StaleSessionPolicy
 
     public StaleSessionDecision Evaluate(SessionHealthIdentity identity, SessionHealthState? previous,
         SessionHealthObservation? observation)
+        => Decide(SessionHealthState.Reduce(identity, previous, observation, clock));
+
+    public StaleSessionDecision Decide(SessionHealthState health)
     {
-        var health = SessionHealthState.Reduce(identity, previous, observation, clock);
         if (health.Evidence != SessionHealthEvidence.Current || health.Age is not { } age)
             return new(health, false, "blocked", "state or age is not current and verified");
         if (age < after) return new(health, false, "none");

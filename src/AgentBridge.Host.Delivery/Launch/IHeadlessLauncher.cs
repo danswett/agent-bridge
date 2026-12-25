@@ -49,7 +49,9 @@ public interface IHeadlessLauncher
 }
 
 // A suspended launch: what its first keeper was spawned with (persisted at that spawn: nothing secret), and its session.
-public sealed record HeadlessSuspended(Guid Key, string Session, string Directory, string? Model, bool AllowAll, int Depth);
+// Effort and context are null when the launch had none (and in a spawn file kept before they were).
+public sealed record HeadlessSuspended(Guid Key, string Session, string Directory, string? Model, bool AllowAll, int Depth,
+    string? Effort = null, string? Context = null);
 
 // What a keeper is started with: the settled launch. Environment is the session's (the account's token included, never logged); Copilot is
 // the CLI the keeper runs over ACP.
@@ -60,6 +62,9 @@ public sealed record HeadlessStart(LaunchRequest Request, Guid Key, string Peer,
     public Action<string>? Committed { get; init; }
     // The keeper is gone without naming a session: nothing was started, and what the launch prepared is given up.
     public Action? Ended { get; init; }
+    // The launch's effort and context (#8288 row 5): the keeper applies them after its session starts. Null: the runtime's default.
+    public string? Effort { get; init; }
+    public string? Context { get; init; }
     // The keeper process started (pid and start time): the launch's agent credential is bound to it (H2).
     public Action<int, DateTimeOffset>? Spawned { get; init; }
     // A remote launch's slot proof (#7338 follow-up), asked again just before the keeper is spawned: a refusal there starts no keeper.

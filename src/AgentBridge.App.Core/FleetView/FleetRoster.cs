@@ -6,12 +6,12 @@ namespace AgentBridge.App.Core.FleetView;
 // What the Fleet page is built from: the account roster only (owner rule, Dec 15; ui.md §6.6, #7650), as fleet.list answers it
 // (agent-operations.md). No host hello, session snapshot or load feed reaches the page's figures.
 public sealed record RosterMachine(string Id, bool Online, string? Name = null, DateTimeOffset? LastSeen = null, bool Complete = false,
-    string? HostVersion = null, IReadOnlyDictionary<string, int>? SessionsByState = null);
+    string? HostVersion = null, IReadOnlyDictionary<string, int>? SessionsByState = null, string? UpdateState = null);
 
 // One session row. Stale: a cached copy from a machine that is offline or has not reported lately, never a current session.
 // SessionId: the full id, only when it is canonical and names this row's node (FleetSessionId.ForNode).
 public sealed record RosterSession(string Machine, string Node, string State, string? Name = null, string? Model = null,
-    string? Effort = null, string? ContextTier = null, bool Stale = false, string? SessionId = null);
+    string? Effort = null, string? ContextTier = null, bool Stale = false, string? AgentKind = null, string? Doorbell = null, string? SessionId = null);
 
 public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnlyList<RosterSession> Sessions)
 {
@@ -20,10 +20,12 @@ public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnl
     // A fleet.list read: one unpaged reply, or every page of one snapshot in order (agent-operations.md "Paging": the same snapshot,
     // count and rows, each index in turn, rows sessions in all). Anything else is a failed read (null), never a shorter fleet: a
     // machine whose sessions sit on a page not read would otherwise show a confirmed zero. An entry without its identifying fields
-    // is left out; a field that is missing or malformed stays unknown.
+    // is left out; a field that is missing or malformed stays unknown. Machines come from the last page: the host re-checks them for
+    // each page, so an earlier page can carry health that has since expired; a page without a machines array is a failed read.
     public static FleetRoster? Read(params JsonElement[] pages)
     {
-        if (pages.Length == 0 || pages.Any(r => r.ValueKind != JsonValueKind.Object)) { return null; }
+        if (pages.Length == 0 || pages.Any(r => r.ValueKind != JsonValueKind.Object
+            || !r.TryGetProperty("machines", out var list) || list.ValueKind != JsonValueKind.Array)) { return null; }
         var paged = pages[0].TryGetProperty("page", out var first);
         if (!paged) { return pages.Length == 1 ? Parse(pages[0], Items(pages[0], "sessions")) : null; }
         if (first.ValueKind != JsonValueKind.Object || Text(first, "snapshot") is not { } snapshot
@@ -34,7 +36,7 @@ public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnl
                 || Count(page, "count") != pages.Length || Count(page, "rows") != rows || Count(page, "index") != i) { return null; }
         }
         var sessions = pages.SelectMany(r => Items(r, "sessions")).ToList();
-        return sessions.Count == rows ? Parse(pages[0], sessions) : null;
+        return sessions.Count == rows ? Parse(pages[^1], sessions) : null;
     }
 
     static int? Count(JsonElement e, string name) =>
@@ -47,7 +49,8 @@ public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnl
         {
             if (Text(m, "machine") is not { } id) { continue; }
             DateTimeOffset? seen = m.TryGetProperty("lastSeen", out var ls) && ls.ValueKind == JsonValueKind.String && ls.TryGetDateTimeOffset(out var at) ? at : null;
-            var version = m.TryGetProperty("health", out var h) && MachineHealth.Read(h)?.HostVersion is { } v && MachineHealth.IsVersion(v.Value) ? v.Value : null;
+            var health = m.TryGetProperty("health", out var h) ? MachineHealth.Read(h) : null;
+            var version = health?.HostVersion is { } v && MachineHealth.IsVersion(v.Value) ? v.Value : null;
             Dictionary<string, int>? counts = null;
             if (m.TryGetProperty("sessionsByState", out var byState) && byState.ValueKind == JsonValueKind.Object)
             {
@@ -59,7 +62,7 @@ public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnl
                 }
             }
             machines.Add(new(id, Text(m, "state") == "online", Text(m, "machineName"), seen,
-                m.TryGetProperty("complete", out var c) && c.ValueKind == JsonValueKind.True, version, counts));
+                m.TryGetProperty("complete", out var c) && c.ValueKind == JsonValueKind.True, version, counts, health?.UpdateState?.Value));
         }
         var sessions = new List<RosterSession>();
         foreach (var s in sessionItems)
@@ -68,6 +71,7 @@ public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnl
             var stale = s.TryGetProperty("stale", out var st) && st.ValueKind == JsonValueKind.True
                 || s.TryGetProperty("machineOnline", out var on) && on.ValueKind == JsonValueKind.False;
             sessions.Add(new(machine, node, Text(s, "state") ?? "unknown", Text(s, "name"), Text(s, "model"), Text(s, "effort"), Text(s, "contextTier"), stale,
+                Text(s, "agentKind"), Text(s, "doorbell") is { } bell && RosterDoorbell.IsCode(bell) ? bell : null,
                 FleetSessionId.ForNode(Text(s, "sessionId"), node)));
         }
         return new(machines, sessions);

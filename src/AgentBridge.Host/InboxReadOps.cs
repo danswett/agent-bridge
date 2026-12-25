@@ -10,16 +10,21 @@ namespace AgentBridge.Host;
 // MailboxReader is the only read path and binds the named session to the caller's ancestry; only inbox.commit acks.
 public sealed class InboxReadOps
 {
-    public const string Read = "inbox.read", Commit = "inbox.commit", Register = "inbox.register";
+    public const string Read = "inbox.read", Commit = "inbox.commit", Register = "inbox.register", Unread = "inbox.unread";
+    // #7699: this host sends an inbox.register event to a registered or waiting reader's pipe when it should register again.
+    public const string SignalCapability = "inbox.register.signal";
     readonly Func<MailboxReader?> reader;
+    readonly InboxReaderAdverts? adverts;
 
     internal InboxReadOps(MailboxReader reader) : this(() => reader) { }
     internal InboxReadOps(Func<MailboxReader?> reader) => this.reader = reader;
     internal MailboxReader? Reader => reader();
     internal InboxReadOps(Func<MailboxReader?> reader, InboxReaderAdverts adverts) : this(reader)
     {
+        this.adverts = adverts;
         ReadBy = adverts.Read;
         adverts.ObserveRegistrations(Readers);
+        adverts.Settled += Signal;
     }
     // #5865: the reader opens with the lane, after the pipe is up (unavailable until then); a successful CLI read proves the
     // incarnation the caller binds to (#6191: not whatever process the session has by the time the advert runs).
@@ -35,7 +40,12 @@ public sealed class InboxReadOps
     {
         if (channel is not LocalChannel local) { return Refuse("unavailable", Register, log); }
         ops?.Readers.RegistrationAttempted(local);
-        if (ops?.reader() is not { } reader) { return Refuse("unavailable", Register, log); }
+        if (ops?.reader() is not { } reader)
+        {
+            // #7699: the mailbox may have opened since the check above, so ask again once the waiter is recorded.
+            if (attributed is not null) { ops?.Readers.Want(local, attributed, null); ops?.Signal(); }
+            return Refuse("unavailable", Register, log);
+        }
         string? session, name; string?[] verbs;
         try
         {
@@ -45,15 +55,26 @@ public sealed class InboxReadOps
                 || !data.TryGetProperty("reader", out var r) || r.ValueKind != JsonValueKind.String
                 || !data.TryGetProperty("verbs", out var v) || v.ValueKind != JsonValueKind.Array || v.GetArrayLength() > 8
                 || v.EnumerateArray().Any(e => e.ValueKind != JsonValueKind.String))
-            { return Refuse("request", Register, log); }
+            { return Forget(ops, local, "request", log); }
             (session, name, verbs) = (s.GetString(), r.GetString(), [.. v.EnumerateArray().Select(e => e.GetString())]);
         }
-        catch (InvalidOperationException) { return Refuse("request", Register, log); }
+        catch (InvalidOperationException) { return Forget(ops, local, "request", log); }
         // The host knows one reader version; anything else is not evidence it can use.
-        if (name != ProvenReaderGate.Capability || !verbs.Contains("read")) { return Refuse("reader", Register, log); }
-        if (attributed is null) { return Refuse("unattributed", Register, log); }
-        if (attributed != session) { return Refuse("session-mismatch", Register, log); }
-        if (reader.Resolve(session, local.Peer?.Ancestry ?? ProcessAncestry.Unknown, out var refused) is not { } bound) { return refused; }
+        if (name != ProvenReaderGate.Capability || !verbs.Contains("read")) { return Forget(ops, local, "reader", log); }
+        if (attributed is null) { return Forget(ops, local, "unattributed", log); }
+        if (attributed != session) { return Forget(ops, local, "session-mismatch", log); }
+        // #7699: a repeat while this pipe's proof is live changes nothing, so it costs no ancestry walk and writes no log. It
+        // re-arms the pipe, as a full registration does, so a later loss of that proof asks it again.
+        if (ops.adverts is { } adverts && ops.Readers.Live(local) is { } live && live.Session == session && adverts.Proven.Contains(live))
+        { ops.Readers.Want(local, session, null); return new { registered = true }; }
+        if (reader.Resolve(session, local.Peer?.Ancestry ?? ProcessAncestry.Unknown, out var refused) is not { } bound)
+        {
+            // A refusal can clear with the incarnation unchanged (an ambiguity resolving), so the pipe waits on binding, not on a
+            // new incarnation; asking again covers a change applied between the bind and recording the waiter.
+            ops.Readers.Want(local, session, null);
+            ops.Signal();
+            return refused;
+        }
         if (!ops.Readers.Add(local, new(new(bound.Id, bound.Process.Id, bound.Process.StartedAt?.UtcTicks ?? 0), name, ["read"])))
         { return Refuse("unavailable", Register, log); }
         log?.Invoke($"inbox reader registered: session={bound.Id}");
@@ -77,6 +98,7 @@ public sealed class InboxReadOps
         catch (InvalidOperationException) { return Refuse("request", op, log); }
         var caller = local.Peer?.Ancestry ?? ProcessAncestry.Unknown;
         if (op == Commit) { return through is null && page is not null ? reader.Commit(session, caller, page) : Refuse("request", op, log); }
+        if (op == Unread) { return through is null && page is null ? reader.Unread(session, caller) : Refuse("request", op, log); }
         if (page is not null) { return through is null ? reader.Replay(session, caller, page) : Refuse("request", op, log); }
         // Capture provenance before serving: the registered pipe may close and lose its entry during the read.
         var cliRead = !ops.Readers.IsMcp(local) && local.IsOpen;
@@ -93,6 +115,29 @@ public sealed class InboxReadOps
         log?.Invoke($"inbox read refused: reason={reason} op={op}");
         return new(Refused: reason);
     }
+
+    // A registration this pipe can never make: no signal will help it.
+    static InboxReply Forget(InboxReadOps? ops, LocalChannel channel, string reason, Action<string>? log)
+    {
+        ops?.Readers.Forget(channel);
+        return Refuse(reason, Register, log);
+    }
+
+    // #7699: ask each reader pipe whose proof is not live to register again, once for each incarnation it can now bind to. The
+    // bind is checked outside the registrations' lock, then each pipe is marked only if no other signal took it meanwhile.
+    internal void Signal()
+    {
+        if (reader() is not { } r || adverts is null) { return; }
+        var proven = adverts.Proven.ToHashSet();
+        var ready = Readers.Due(adverts.Incarnation, proven).Where(d => r.Binds(d.Session, d.Pipe.Peer?.Ancestry ?? ProcessAncestry.Unknown));
+        foreach (var pipe in Readers.Mark([.. ready])) { _ = Ask(pipe); }
+
+        static async Task Ask(LocalChannel pipe)
+        {
+            try { await pipe.SendEventAsync(Register); }
+            catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException) { }
+        }
+    }
 }
 
 // Live inbox-reader registrations, one per pipe. An incarnation stays proven while any of its registered pipes is open, so a
@@ -103,6 +148,8 @@ internal sealed class InboxReaders : IInboxReaderAdverts
     readonly object gate = new();
     readonly Dictionary<LocalChannel, DoorbellTarget> open = [];
     readonly ConditionalWeakTable<LocalChannel, object> mcp = new();
+    // #7699: every open pipe that registered for a session and may yet bind, with the incarnation it was last asked to bind to.
+    readonly Dictionary<LocalChannel, (string Session, DoorbellTarget? Signalled)> owed = [];
 
     public event Action<InboxReaderAdvert>? Advertised;
     public event Action<DoorbellTarget>? Closed;
@@ -111,9 +158,57 @@ internal sealed class InboxReaders : IInboxReaderAdverts
     internal void RegistrationAttempted(LocalChannel channel) => mcp.GetValue(channel, static _ => new());
     internal bool IsMcp(LocalChannel channel) => mcp.TryGetValue(channel, out _);
 
+    internal void Want(LocalChannel channel, string session, DoorbellTarget? signalled)
+    {
+        lock (gate)
+        {
+            if (!channel.IsOpen) { return; }
+            var added = owed.TryAdd(channel, (session, signalled));
+            if (!added) { owed[channel] = (session, signalled); }
+            else { _ = channel.Closed.ContinueWith(_ => Forget(channel), TaskScheduler.Default); }
+        }
+    }
+
+    internal void Forget(LocalChannel channel) { lock (gate) { owed.Remove(channel); } }
+
+    internal DoorbellTarget? Live(LocalChannel channel) { lock (gate) { return open.TryGetValue(channel, out var t) ? t : null; } }
+
+    // The pipes that may be asked now: no live proof, and a live incarnation of their session they have not yet been asked to bind to.
+    internal List<(LocalChannel Pipe, string Session, DoorbellTarget Now)> Due(Func<string, DoorbellTarget?> incarnation, ISet<DoorbellTarget> proven)
+    {
+        List<(LocalChannel, string, DoorbellTarget)> due = [];
+        lock (gate)
+        {
+            foreach (var (channel, (session, signalled)) in owed)
+            {
+                if (open.TryGetValue(channel, out var target) && proven.Contains(target)) { continue; }
+                if (incarnation(session) is not { } now || now == signalled) { continue; }
+                due.Add((channel, session, now));
+            }
+        }
+        return due;
+    }
+
+    // Records each pipe as asked for that incarnation, unless it was already, or re-registered for another session meanwhile.
+    internal List<LocalChannel> Mark(IEnumerable<(LocalChannel Pipe, string Session, DoorbellTarget Now)> due)
+    {
+        List<LocalChannel> asked = [];
+        lock (gate)
+        {
+            foreach (var (channel, session, now) in due)
+            {
+                if (!owed.TryGetValue(channel, out var o) || o.Session != session || o.Signalled == now) { continue; }
+                owed[channel] = (session, now);
+                asked.Add(channel);
+            }
+        }
+        return asked;
+    }
+
     internal bool Add(LocalChannel channel, InboxReaderAdvert advert)
     {
         RegistrationAttempted(channel);
+        Want(channel, advert.Incarnation.Session, null);
         bool added;
         lock (gate)
         {

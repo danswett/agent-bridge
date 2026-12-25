@@ -67,6 +67,25 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal((AnswerOutcome.Queued, "inbox:provider-admitted"), await delivery.ReplyAsync(reply, "phone", default) is var r ? (r.Outcome, r.Reason) : default);
     }
 
+    // #8174 review: a retry of an admitted turn cancel reports its retained outcome even once the host is read-only (it admits nothing new);
+    // a key that is not that caller's cancel of that session is no retry (null); a store that cannot be read is busy, not "no retry".
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void A_cancel_retry_reports_the_first_outcome_even_read_only_and_busy_when_the_store_is_unavailable()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        var delivery = Open(inbox, "s1");
+        var (key, person) = (Guid.NewGuid(), new Origin(OriginKind.Person, "local", null));
+        var queued = new ReplyResult(AnswerOutcome.Queued, ReplyResult.InboxQueued + "cancel-requested");
+        Assert.Equal(queued, delivery.Cancel("s1", key, "acp-turn-1", Guid.NewGuid(), person));
+        readOnly = "refused: read-only";
+        Assert.Equal(queued, delivery.CancelRetry(key, "S1", person));
+        Assert.Null(delivery.CancelRetry(key, "s2", person));
+        Assert.Null(delivery.CancelRetry(key, "s1", new(OriginKind.Agent, "local", "lead")));
+        Assert.Null(delivery.CancelRetry(Guid.NewGuid(), "s1", person));
+        account = null;
+        Assert.Equal(new ReplyResult(AnswerOutcome.Busy, "inbox:unavailable"), delivery.CancelRetry(key, "s1", person));
+    }
+
     // #8075 review: mail the dispatcher holds for good (revision-limit, no-effect retries spent) stays queued but never runs when the turn
     // ends, so it is not said to be held behind that turn.
     [WindowsFact("the inbox store is DPAPI-sealed")]
