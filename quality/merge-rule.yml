@@ -17,6 +17,7 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
+    - { pr: 7723, head: cb81e6f6010494fa96ccdb9e64a20e0f57c0c8bf, reason: "Chief S56 Dec 24 18:36 PT size grant (HA retire H3, sensitive, deletion-heavy: +145/-1383 plus the ha-gate-counters docs fix): 1574 WHOLE, two-family reads (FULL x2 at 8669ee12 plus docs DELTA x2), exact head only, void on growth" }
     - { pr: 9599, head: bc0c79cd9a22cee77d5741ae2531dff02529ac00, reason: "owner A 2026-12-23 14:33 PT; 683 test lines; no split (Chief S56 GO 15:10 PT): non-sensitive Inbox/Keeper, 1039 WHOLE, both families CLEAN, exact head only, void on growth" }
     - { pr: 8495, head: 2c1d0bcfb4d52c35c24ac215077130f8b303b61f, reason: "Chief S55 Dec 21 size grant for the exact head (HA update path removal 1/7): 786 WHOLE, exact head only, void on growth" }
     - { pr: 8458, head: 78b1c2702325d8f7c822bea666529e33d944a185, reason: "QL R11b Dec 21 regrant: +29 real Copilot thread fix (stuck-turn keeper spawn), 1364 WHOLE, two-family reads, exact head only, void on growth" }
@@ -30,7 +31,6 @@ size_cap:
     - { pr: 7772, head: c310c7185c6645b84c3d20c757b34c43c06fbe34, reason: "Chief S54 Dec 15 size grant (relayed by Quality 20:37 PT; replaces the 97553212b grant) for the exact head: pure deletion, +10/-1913 (HA retire H6a: delete the rehearsal soak driver and its host script): 1923 WHOLE, exact head only, void on growth" }
     - { pr: 7780, head: ab02b56cd16510f0565c81aa81419178e5daeb72, reason: "Chief S54 Dec 15 size grant (relayed by Quality 20:37 PT) for the exact head: pure deletion, +27/-9222 (HA retire: delete the host shadow comparison and its tooling): 9249 WHOLE, exact head only, void on growth" }
     - { pr: 7780, head: a09a23d99ce9405aa7cc9025657c5baefdfe08c4, reason: "Chief S54 Dec 15 size grant (m1140, Dec 15 23:29 PT) for the rebased exact head: pure deletion, +41/-9237 (HA retire: delete the host shadow comparison and its tooling), 9278 WHOLE, exact head only, void on growth" }
-    - { pr: 7723, head: 6f28e7d1c1d91bccebee804cabca9db26f48eed0, reason: "Chief S54 size grant for the exact head (sensitive; R7 H3 deletion-heavy), 1485 WHOLE, exact head only, void on growth" }
     - { pr: 7780, head: 7930d5c8b291254753fcc5c6b5a6c77890d493d0, reason: "Chief S55 Dec 21 re-point, deletion-only, 9278 WHOLE, exact head only, void on growth" }
     - { pr: 7723, head: 5602de5a8cf5fb2f5794d5a274a9b5f076c457f8, reason: "Chief S55 Dec 21 re-point, deletion-only, 1485 WHOLE, exact head only, void on growth" }
     - { pr: 7731, head: d24a5da5abd837df5491a5b4f51f9e9360620487, reason: "Chief S54 size grant for the exact head (mostly deletion), 908 WHOLE, exact head only, void on growth" }
