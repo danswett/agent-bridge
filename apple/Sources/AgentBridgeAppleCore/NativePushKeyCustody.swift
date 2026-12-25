@@ -66,7 +66,8 @@ public struct NativePushKeyCustody: Sendable {
 
     /// The consented binding for this account, or nil.
     public func binding(origin: String, accountId: String) -> PushKeyBinding? {
-        guard let index = readIndex(Self.indexName(origin: origin, accountId: accountId)), index.consent else { return nil }
+        let name = Self.indexName(origin: origin, accountId: accountId)
+        guard let index = try? readIndex(name), index.consent else { return nil }
         return lookup(keyId: index.keyId)
     }
 
@@ -89,22 +90,23 @@ public struct NativePushKeyCustody: Sendable {
             try? store.remove(name)
             return nil
         }
-        guard let index = readIndex(record.owner), index.consent, index.keyId == keyId,
+        guard let index = try? readIndex(record.owner), index.consent, index.keyId == keyId,
               index.generation == record.binding.generation else { return nil }
         return record.binding
     }
 
     /// Turns the binding off before deleting it, so a failed delete still leaves no usable key.
+    /// Throws unless the binding is confirmed absent or off; a read fault is never taken as absence.
     public func withdrawConsent(origin: String, accountId: String) throws {
         let name = Self.indexName(origin: origin, accountId: accountId)
-        guard let index = readIndex(name) else { return }
+        guard let index = try readIndex(name) else { return }
         try writeIndex(name, keyId: index.keyId, generation: index.generation, consent: false)
         try? store.remove(Self.keyName(index.keyId))
     }
 
     public func remove(origin: String, accountId: String) throws {
         let name = Self.indexName(origin: origin, accountId: accountId)
-        let index = readIndex(name)
+        let index = try? readIndex(name)
         try mapStore { try store.remove(name) }
         if let index { try? store.remove(Self.keyName(index.keyId)) }
     }
@@ -129,7 +131,7 @@ public struct NativePushKeyCustody: Sendable {
 
     private func replace(origin: String, accountId: String) throws -> PushKeyBinding {
         let owner = Self.indexName(origin: origin, accountId: accountId)
-        let previous = readIndex(owner)
+        let previous = try readIndex(owner)
         let keyId = try freshKeyId()
         let binding = PushKeyBinding(keyId: keyId, generation: (previous?.generation ?? 0) + 1,
                                      authSecret: Self.randomBytes(16), privateKey: P256.KeyAgreement.PrivateKey())
@@ -158,8 +160,10 @@ public struct NativePushKeyCustody: Sendable {
 
     private struct Index { let keyId: Data; let generation: UInt64; let consent: Bool }
 
-    private func readIndex(_ name: String) -> Index? {
-        guard let data = try? store.load(name) else { return nil }
+    private func readIndex(_ name: String) throws -> Index? {
+        let loaded: Data?
+        do { loaded = try store.load(name) } catch { throw PushKeyCustodyError.store }
+        guard let data = loaded else { return nil }
         let bytes = [UInt8](data)
         guard bytes.count == 26, bytes[0] == Self.version, bytes[25] <= 1 else {
             try? store.remove(name)

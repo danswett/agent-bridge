@@ -2,13 +2,21 @@
 import Foundation
 import Testing
 
-/// Wraps the in-memory store so a test can make one name prefix fail to save or remove.
+/// Wraps the in-memory store so a test can make one name prefix fail to load (once), save or remove.
 private final class FaultyStore: PushKeyStore, @unchecked Sendable {
     let inner = InMemoryPushKeyStore()
     var failSave: String?
     var failRemove: String?
+    var failLoadOnce: String?
 
-    func load(_ name: String) throws -> Data? { try inner.load(name) }
+    func load(_ name: String) throws -> Data? {
+        if let failLoadOnce, name.hasPrefix(failLoadOnce) {
+            self.failLoadOnce = nil
+            throw PushKeyCustodyError.store
+        }
+        return try inner.load(name)
+    }
+
     func save(_ data: Data, name: String) throws {
         if let failSave, name.hasPrefix(failSave) { throw PushKeyCustodyError.store }
         try inner.save(data, name: name)
@@ -84,6 +92,27 @@ private let hostB = "https://b.example"
     let custody = NativePushKeyCustody(store: store)
     let key = try custody.provision(origin: hostA, accountId: "u1")
     store.failRemove = "pushkey:"
+    try custody.withdrawConsent(origin: hostA, accountId: "u1")
+    #expect(custody.binding(origin: hostA, accountId: "u1") == nil)
+    #expect(custody.lookup(keyId: key.keyId) == nil)
+}
+
+@Test func withdrawConsentThrowsWhenTheIndexReadFaults() throws {
+    let store = FaultyStore()
+    let custody = NativePushKeyCustody(store: store)
+    let key = try custody.provision(origin: hostA, accountId: "u1")
+    store.failLoadOnce = "pushbind:"
+    do {
+        try custody.withdrawConsent(origin: hostA, accountId: "u1")
+        Issue.record("withdrawConsent reported success on an index read fault")
+    } catch {
+        #expect(String(describing: error) == "push key custody failed")
+    }
+    // The fault was one-shot: the binding is still on, so the caller must retry rather than treat it as withdrawn.
+    #expect(custody.lookup(keyId: key.keyId)?.keyId == key.keyId)
+    store.failLoadOnce = "pushbind:"
+    #expect(throws: PushKeyCustodyError.self) { try custody.rotate(origin: hostA, accountId: "u1") }
+    #expect(custody.binding(origin: hostA, accountId: "u1")?.keyId == key.keyId)
     try custody.withdrawConsent(origin: hostA, accountId: "u1")
     #expect(custody.binding(origin: hostA, accountId: "u1") == nil)
     #expect(custody.lookup(keyId: key.keyId) == nil)
