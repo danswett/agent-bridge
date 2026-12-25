@@ -49,6 +49,8 @@ public sealed record ClaudeOtherScreen(IReadOnlyList<ScreenRow> Rows, int OtherR
 {
     public IReadOnlyList<int> OptionRows { get; init; } = [];
     public int SubmitRow { get; init; } = -1;
+    // The console's output code page from the same read; null when it is not known (#8063).
+    public ConsoleCodePage? CodePage { get; init; }
 }
 
 public static partial class ClaudeOther
@@ -130,6 +132,13 @@ public static partial class ClaudeOther
     {
         var (field, ticked, words, problem) = Words(form, answer);
         if (field is null || words is null) { return (null, problem); }
+        // A console in an East Asian code page may draw an East Asian Ambiguous character two cells wide, and much of what
+        // OneCell admits is Ambiguous; there only printable ASCII is one cell for certain. Proved by the code page, never by a
+        // table of which characters are Ambiguous (#8063). A code page not known keeps OneCell alone: the read-back, which
+        // every send is held to, still stops a wrong submit there, and refusing every accent after a failed read would cost
+        // the common case for a rare one.
+        if (screen.CodePage is { EastAsian: true } && !words.All(c => c is >= ' ' and <= '~'))
+        { return (null, $"\"{field.Name}\": Claude's console is in an East Asian code page, so only plain ASCII can be checked on its screen; answer at the machine"); }
         if (field.Multi && screen.SubmitRow < 0) { return (null, Unseen); }
         var sends = field.Multi ? MultiSends(field, ticked, words, screen, Submit) : ChoiceSends(field, words, screen);
         return (Recorded(field, ticked, words, new KeyPlan(sends)), null);
@@ -334,7 +343,7 @@ public static partial class ClaudeOther
     // space other than the plain one, a control or an unassigned code. Everything else is refused whatever its width:
     // other scripts, arrows, dingbats, emoji, fullwidth and halfwidth forms, surrogates, private use.
     // (Some of what is admitted is East Asian "Ambiguous", which a console in an East Asian code page may draw two cells
-    // wide. That is not refused here; the read-back, which every send is held to, is what stops it there.)
+    // wide. Plan refuses all but printable ASCII there, by the console's code page (#8063).)
     static bool OneCell(char c)
     {
         if (c is >= ' ' and <= '~') { return true; }

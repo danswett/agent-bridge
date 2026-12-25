@@ -37,12 +37,28 @@ public sealed partial class InboxStore
         + (2 * Id + 2 * MaxReasonBytes + 3 * Int + 2 * Cell);
     const long RevisionRows = (Id + 4 * Int + MaxReasonBytes + Cell) + (Id + 2 * Int + Cell) + (Id + 4 * Int + Cell);
     internal const long MetaPerOp = OpRows + MaxRevisions * RevisionRows;
+    // #8568: a settled operation's receipt and history are final, so its charge drops from MetaPerOp to the same row model at the strings'
+    // real sizes (session, envelope, stream origin, receipt and history reasons) and its real revision count. The keeper row keeps its bound,
+    // since a keeper may still finish its journal row after the receipt settles. min() keeps the charge from ever growing.
+    const long RealFixed = OpRows - 4 * MaxNameBytes - MaxEnvelopeBytes - Sealing - MaxReasonBytes, RevisionFixed = RevisionRows - MaxReasonBytes;
+    static readonly string RealSize = $"""
+        ({RealFixed} + 2 * length(CAST(operations.session AS BLOB)) + length(operations.envelope)
+            + coalesce((SELECT length(CAST(s.host AS BLOB)) + coalesce(length(CAST(s.session AS BLOB)), 0) FROM streams s WHERE s.stream = operations.stream), {2 * MaxNameBytes})
+            + coalesce((SELECT length(CAST(r.reason AS BLOB)) FROM receipts r WHERE r.op = operations.id), 0)
+            + (SELECT count(*) * {RevisionFixed} + coalesce(sum(length(CAST(h.reason AS BLOB))), 0) FROM receipt_history h WHERE h.op = operations.id))
+        """;
+    static readonly string RealMeta = $"UPDATE operations SET meta_bytes = min(meta_bytes, {RealSize})";
     const int Answers = 2, Cancels = 2, Gaps = 4;
     const long ReservePayload = Answers * (MaxBody + Sealing);
     internal const long ReserveMetadata = (Answers + Cancels + Gaps) * MetaPerOp;
     // WAL frames are 4120 bytes; a worst-case admission measured 84 (65 body overflow pages, envelope overflow, index/table pages and
     // splits), so 448 KiB (111 frames) keeps margin; a worst-case transition or ack stays well under 64 KiB. Both are pinned by a test.
     internal const long AdmissionWal = 448 << 10, ProgressWal = 64 << 10;
+    // EndSession settles all of a session's open operations in one transaction, so it reserves per open operation: a full contiguous
+    // session measured 40 frames (165 KB); 77 open operations scattered among maximum-envelope rows measured 223 frames (~11 KB each,
+    // every one on pages of its own). Both are pinned by tests (#8306).
+    internal const long EndWal = 128 << 10, EndWalPerOp = 16 << 10;
+    internal static long EndWalFor(long open) => EndWal + open * EndWalPerOp;
     // §4 maintenance reservation, per migration transaction: MigrationBatch rewritten operations rows (leaf, overflow, free-list and
     // pointer-map pages) plus their keeper rows stay inside it; a worst-case batch (largest envelopes) measured 79 frames (325 KB), pinned
     // by a test.
@@ -52,9 +68,9 @@ public sealed partial class InboxStore
     internal const long LaunchWal = 16 << 10;
     // DB charge per store is max(physical, max(used pages, model) + reservations), so a page split inside the model charges nothing. The
     // model is BootstrapDb plus, per operation, its paged body, MetaPerOp and an envelope-overflow page, and Future (twice a revision's row
-    // bytes) per written revision: rows in B-tree pages that stay at least half full. BootstrapDb covers what that misses: 28 B-trees (26
+    // bytes) per written revision: rows in B-tree pages that stay at least half full. BootstrapDb covers what that misses: 29 B-trees (27
     // schema objects, sqlite_schema, sqlite_sequence) each with up to 4 levels of one partly filled page, and the auto_vacuum pointer-map
-    // pages (one per 819, at most 41 under max_page_count), plus MaxLaunches launch rows (request, nonce, keeper identity, time) in half-full pages, the one update-generation row, MaxOwnedSessions sessions rows with their index entries (each name stored twice), and the one transport-lease row: 219 of 220 pages (keeper_schedules rows are charged physically when written). A live receipt reserves Future per unwritten revision, so a
+    // pages (one per 819, at most 41 under max_page_count), plus MaxLaunches launch rows (request, nonce, keeper identity, time) in half-full pages, the one update-generation row, MaxOwnedSessions sessions rows with their index entries (each name stored twice), the one transport-lease row, and MaxLaunches pruned-ended session names in one WITHOUT ROWID table (#8306): 227 of 230 pages (keeper_schedules rows are charged physically when written). A live receipt reserves Future per unwritten revision, so a
     // transition only moves bytes from reservation to model; transitions never refuse. Each session's DB reserve covers its protected
     // answers' paged bodies and every protected answer's and cancel's rows and revisions (OpDb); a retained row keeps its share, acked or
     // not, until GC, and only a body (freed at settle) returns early.
@@ -63,7 +79,7 @@ public sealed partial class InboxStore
     // Free pages hold no model bytes, so they only cap the charge from below (physical size); reservations stack on the model.
     static long Charge(long used, long model, long free, long reserved) => Math.Max(used + free, Math.Max(used, model) + reserved);
     static long Paged(long bytes) => (bytes + Page - 5) / (Page - 4) * Page;
-    internal const long BootstrapDb = 880 << 10, BootstrapWal = 256 << 10, ShmPerStore = 32 << 10;
+    internal const long BootstrapDb = 920 << 10, BootstrapWal = 256 << 10, ShmPerStore = 32 << 10;
     static string Reserved => $"""
         SELECT (SELECT coalesce(sum(payload_bytes), 0) FROM operations), (SELECT coalesce(sum(max(meta_bytes, $8)), 0) FROM operations),
             coalesce(sum(max(0, $0 - p)), 0), coalesce(sum(max(0, $1 - m)), 0),
@@ -200,19 +216,27 @@ public sealed partial class InboxStore
                     ? "backpressure: db" : null;
         }
     }
+    internal long ProgressWaitMs = 30_000;
     // Transitions and acks: wait, without writing, until the WAL plus this writer's worst case fits the cap; the checkpoint is retried each round.
-    T Progress<T>(Func<T> write)
+    T Progress<T>(Func<T> write) => Progress(write, ProgressWal);
+
+    T Progress<T>(Func<T> write, long wal) => Progress(write, () => wal);
+
+    // The reservation is computed under the gate, so it sizes the write that follows.
+    T Progress<T>(Func<T> write, Func<long> wal)
     {
-        var deadline = Environment.TickCount64 + 30_000;
+        var deadline = Environment.TickCount64 + ProgressWaitMs;
         while (true)
         {
             using (new HostGate(host))
             lock (gate)
             {
-                if (Measure().Wal + ProgressWal <= limits.Wal) { return write(); }
+                if (Measure().Wal + wal() <= limits.Wal) { return write(); }
                 WalWaits++;
             }
-            if (!Checkpoint() && Environment.TickCount64 > deadline) { throw new StoreBackpressureException("backpressure: wal-wait"); }
+            // Measure is host-wide but Checkpoint truncates only this store, so a successful checkpoint is no progress (#9483).
+            if (Environment.TickCount64 > deadline) { throw new StoreBackpressureException("backpressure: wal-wait"); }
+            Checkpoint();
             Thread.Sleep(20);
         }
     }
@@ -225,7 +249,7 @@ public sealed partial class InboxStore
     }
 
     // A busy checkpoint is never ignored: it re-arms an independent timer that retries until the WAL is truncated.
-    bool Checkpoint()
+    internal bool Checkpoint()
     {
         lock (gate)
         {
