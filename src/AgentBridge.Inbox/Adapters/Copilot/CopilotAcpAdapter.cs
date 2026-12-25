@@ -793,8 +793,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         catch (AcpException e) when (e.Message != AcpClient.MalformedResponse) { if (Claim(turn)) { await Failed(turn, body, e.Code); } return; }
         // No definitive turn end: the op reconciles and `current` stays set, so one-prompt-per-turn keeps dispatch blocked until exit or close.
         catch (Exception e) when (e is IOException or AcpException or KeyNotFoundException or InvalidOperationException) { if (Claim(turn)) { Lose(turn); turn.End.TrySetResult(null); } return; }
-        if (!Claim(turn)) { return; }
-        await End(turn, stop);
+        if (Take(turn, stop) is not { } orphaned) { return; }
+        await Finish(turn, stop, orphaned);
         _ = PumpAsync();
     }
     // A JSON-RPC error answering session/prompt ends that request, so the turn is over and the next prompt may go (prompt-turn): the session
@@ -847,7 +847,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     async Task End(Turn turn, string? stop)
     {
         Asked[] orphaned;
-        lock (gate)
+        lock (gate) { orphaned = TearDown(turn, stop); }
+        await Finish(turn, stop, orphaned);
+    }
+    // Under gate: in the same hold as the claim of its end, so no model turn's start is read as this turn's once it is taken (Q25 #9644).
+    Asked[] TearDown(Turn turn, string? stop)
+    {
+        Asked[] orphaned;
         {
             // The prompt response is correlated turn evidence; "cancelled" (and an idle that settled the turn without it) ends the turn without
             // proving the input was processed, and an error proves nothing beyond what was seen.
@@ -863,6 +869,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             Emit(stop is null ? "prompt-error" : "turn-end:" + stop, turn, stop is null or "cancelled" or "error" or IdleUnanswered ? null : Processed);
             if (stop is not (null or "error")) { Recovered(); }
         }
+        return orphaned;
+    }
+    async Task Finish(Turn turn, string? stop, Asked[] orphaned)
+    {
         Transcript?.Flush();
         await CloseOrphansAsync(orphaned);
         turn.End.TrySetResult(stop);
@@ -1183,17 +1193,22 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     async Task SettleAsync(Turn turn, int idle, bool aborted)
     {
         try { await after(IdleSettleAfter, turn.Stall.Token); } catch (OperationCanceledException) { return; }
+        var stop = aborted ? "cancelled" : IdleUnanswered;
+        Asked[] orphaned;
         lock (gate)
         {
             if (current != turn || turn.Idles != idle || turn.Claimed) { return; }
             turn.Claimed = turn.Op.IdleSettled = true;
+            orphaned = TearDown(turn, stop);
         }
         if (Settled is { } settled) { await settled(); }
-        await End(turn, aborted ? "cancelled" : IdleUnanswered);
+        await Finish(turn, stop, orphaned);
         _ = PumpAsync();
     }
     // Takes the turn's end for its prompt response, unless its idle already settled it.
     bool Claim(Turn turn) { lock (gate) { return !turn.Claimed && (turn.Claimed = true); } }
+    // Takes it and tears it down in one gate hold (Q25 #9644): null when its idle already settled it.
+    Asked[]? Take(Turn turn, string stop) { lock (gate) { return Claim(turn) ? TearDown(turn, stop) : null; } }
     // A runtime turn keeps its prompt's sender, as history reads it (CopilotParser.Source): a schedule's is Scheduled, a system notice (a shell's
     // completion) a Notification, and an agent's or another's a User turn from them, never all Scheduled (#9828).
     internal static (TurnKind Kind, UserMessageFrom? From) RuntimeSender(string? source) => source switch
