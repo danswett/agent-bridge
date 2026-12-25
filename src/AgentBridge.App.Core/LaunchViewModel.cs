@@ -31,8 +31,16 @@ public sealed record Choice(string Value, string Label, string? Why = null, bool
 // picked as it stopped stays picked, to show such a question read-only.
 public sealed partial class LaunchViewModel : Observable
 {
-    public const string ApproveHint = "Settings > Project folders > Add folder in the Windows app on that machine, then restart its host and reload launch choices";
-    string WorkspaceApprovalHint => machine?.Host.Hello?.Machine.Os == "windows" ? ApproveHint : "agent-bridge-host workspace add <folder> at that machine";
+    const string ApproveHint = "use Approve a folder";
+    // ui.md 6.15 rule 7: this machine's folders are approved here, through Settings; another's only at it. Nothing is approved remotely.
+    bool OnWindows => machine?.Host.Hello?.Machine.Os == "windows";
+    public bool ApprovesHere => machine?.IsLocal == true && OnWindows;
+    string WorkspaceApprovalHint => ApprovesHere ? ApproveHint
+        : OnWindows ? $"approve a folder at {Name}, in the {Product.Name} app's Settings" : $"at {Name}, run: agent-bridge-host workspace add <folder>";
+    public bool ShowApproveFolder { get; private set; }
+    public event Action? ApproveFolderRequested;
+    // Rechecked at the press: Settings > Add folder edits this machine's list, never another's.
+    public void ApproveFolder() { if (ShowApproveFolder && ApprovesHere && !InspectOnly) { ApproveFolderRequested?.Invoke(); } }
     public const string ResumeIncompleteNotice = "Some sessions weren't checked in time. Reload choices to try again.";
     const string Key = "launch";
     const string AgentDefault = "";
@@ -62,6 +70,7 @@ public sealed partial class LaunchViewModel : Observable
     // its machine left before saying what became of it.
     Machine? lastMachine;
     string lastName = "";
+    string? lastAgent;
     Delivery? last;
     string? lost;
     // The machine last picked by hand, picked again when it comes back after dropping out.
@@ -297,7 +306,7 @@ public sealed partial class LaunchViewModel : Observable
     // sends nothing). Ticked by default (owner decision, Dec 15) and ticked again after a launch starts; a failed send leaves it unticked, so
     // the next launch goes as a console session unless the person ticks it again.
     public bool Headless { get => headless; set { if (Set(ref headless, value)) { RaiseHeadless(); } } }
-    void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); }
+    void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); Raise(nameof(ShowFormsOff)); }
     void RaiseShowHeadless() { Raise(nameof(ShowHeadless)); Raise(nameof(ShowHeadlessNeedsAllowAll)); RaiseHeadless(); }
     // #8558: a headless session cannot answer permission prompts, so the host refuses a headless Ask launch; the tick shows only with the
     // permissions the machine names (launch.options headlessPermissions), as the PWA reads them. A host that names none holds it to nothing.
@@ -305,6 +314,8 @@ public sealed partial class LaunchViewModel : Observable
         && options.Workspaces.FirstOrDefault(w => w.Label == workspace?.Value)?.Isolate != true;
     public bool ShowHeadless => HeadlessOffered && (options?.HeadlessPermissions is not { Length: > 0 } needs || permissions?.Value == needs);
     public bool ShowHeadlessNeedsAllowAll => HeadlessOffered && !ShowHeadless;
+    // L1b: beside a ticked Headless tick while the host says the person's agents.headless.forms is off: that session's forms are cancelled.
+    public bool ShowFormsOff => ShowHeadless && headless && options?.HeadlessForms == false;
     public string CountText
     {
         get
@@ -672,6 +683,8 @@ public sealed partial class LaunchViewModel : Observable
     {
         var o = options;
         drawnInspect = InspectOnly;
+        // Set again by the drawing of a form with no folder to launch in, on this machine only (#7964).
+        ShowApproveFolder = false;
         filling = true;
         try
         {
@@ -741,8 +754,9 @@ public sealed partial class LaunchViewModel : Observable
                 var noAgent = o.Agents.Count == 0;
                 var noWorkspace = resumed is null && o.Workspaces.Count == 0;
                 NoteWarns = noAgent || noWorkspace;
+                ShowApproveFolder = noWorkspace && ApprovesHere && !InspectOnly;
                 Note = noAgent ? $"No agent is installed on {Name}: install Copilot, Claude or Codex there."
-                    : noWorkspace ? $"No folder on {Name} is approved for launching yet. Use {WorkspaceApprovalHint}."
+                    : noWorkspace ? ApprovesHere ? $"No approved folders on {Name}." : $"No approved folders on {Name}. {char.ToUpperInvariant(WorkspaceApprovalHint[0])}{WorkspaceApprovalHint[1..]}."
                     : resumeGone ? "The session picked to resume is no longer offered. Pick New session or another session to resume."
                     : brought is { } b ? $"This copies the session's whole conversation, with its checkpoints and files, from {b.From.MachineName} to {Name}, where it opens as a new session in the workspace picked. It stays on {b.From.MachineName} as it was."
                     : resume is { Value: ['@', ..] } ? "Looking for that session on the account's other machines…"
@@ -754,8 +768,8 @@ public sealed partial class LaunchViewModel : Observable
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
             nameof(AgentNote), nameof(WorkspaceNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote), nameof(PermissionsNote),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ResumeIncompleteText), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(FleetNameError), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
-            nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ResumeIncompleteText), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(FleetNameError), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowFormsOff), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(ShowApproveFolder), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);
         }
@@ -808,7 +822,7 @@ public sealed partial class LaunchViewModel : Observable
             // A session from another machine not found (yet) is never launched as a new one.
             ?? (resume is { Value: ['@', ..] } && launch.Transfer is null ? "the session picked on another machine is still being looked for; try again in a moment" : null)
             ?? (launch.Resume is null && launch.Workspace is null
-                ? o.Workspaces.Count > 0 ? "pick a workspace" : $"no workspace is approved on this machine yet; use {WorkspaceApprovalHint}"
+                ? o.Workspaces.Count > 0 ? "pick a workspace" : $"no approved folder on {Name}; {WorkspaceApprovalHint}"
                 : null)
             ?? (launch.Transfer is not null && !TakesTransfers(m) ? "this machine does not take sessions from other machines now" : null)
             ?? (launch.Headless == true && o.Workspaces.FirstOrDefault(w => w.Label == launch.Workspace)?.Isolate == true
@@ -849,6 +863,7 @@ public sealed partial class LaunchViewModel : Observable
         lastVia = via;
         lastSource = from;
         lastName = m.Name;
+        lastAgent = AgentOf(launch.Agent)?.Label;
         last = null;
         mayStartAgentsEdited = false;
         // No request is ever replayed to a host that restarted meanwhile: it remembers requests in
@@ -934,7 +949,7 @@ public sealed partial class LaunchViewModel : Observable
         if (outcome is "started" or "unconfirmed" && !mayStartAgentsEdited) { Set(ref mayStartAgents, true, nameof(MayStartAgents)); }
         if (outcome is "started" or "unconfirmed") { Headless = true; }
         // A refusal unticks it as a failed send does (a full headless store refuses until the host's options say so): the next press is typed.
-        if (outcome == "refused") { Headless = false; }
+        if (outcome == "refused") { Headless = false; if (m == lastMachine) { NextStep(m, d); } }
         if (outcome == "refused" && m == machine && d.Payload is LaunchRequest { Resume: { } refused }) { refusedResume = refused; }
         if (outcome is "started" or "unconfirmed" && m == machine && d.Payload is LaunchRequest { Resume: { } resumed } && resumed == refusedResume) { refusedResume = null; resumeGone = false; }
         if (outcome == "started")
@@ -963,7 +978,7 @@ public sealed partial class LaunchViewModel : Observable
 
     void Show()
     {
-        var (text, tone) = lost is not null ? (lost, Tone.Warn) : last is { } e ? Describe(e, lastName, startedLate: e.Request == startedLate) : ("", Tone.None);
+        var (text, tone) = lost is not null ? (lost, Tone.Warn) : last is { } e ? Describe(e, lastName, startedLate: e.Request == startedLate, agentLabel: lastAgent) : ("", Tone.None);
         // Only a change is news: the status line is announced to screen readers whenever it is
         // raised, and this runs on every update of any machine.
         if (text != StatusText || tone != StatusTone)
@@ -978,7 +993,7 @@ public sealed partial class LaunchViewModel : Observable
 
     // What a launch's progress or outcome says (describeLaunch in the PWA). startedLate: an
     // unconfirmed one whose session has since appeared (LaunchViewModel.Late.cs).
-    public static (string Text, Tone Tone) Describe(Delivery e, string? machineName, bool startedLate = false)
+    public static (string Text, Tone Tone) Describe(Delivery e, string? machineName, bool startedLate = false, string? agentLabel = null)
     {
         var on = string.IsNullOrEmpty(machineName) ? "" : $" on {machineName}";
         switch (e.State)
@@ -998,14 +1013,14 @@ public sealed partial class LaunchViewModel : Observable
         {
             "started" => (Result(e)?.Launched?.Transfer is not null ? $"Session brought over and started{how}. The original is still on its machine." : $"Session started{how}.", Tone.Ok),
             // Also said here when the launch may never have gone (no reply, a host that restarted).
-            "unconfirmed" => ($"Not confirmed whether the session started{(e.Reason is { } r ? $": {Sentence(r)}" : ".")} Check at the machine before launching again.", Tone.Warn),
+            "unconfirmed" => ($"Not confirmed whether the session started{(e.Reason is { } r ? $": {Sentence(r)}" : ".")} Check {NameOr(machineName, "at the machine")} before launching again.", Tone.Warn),
             // A resume the host holds back while its discovery is held (#1064): the waiting form, not a refusal.
             "busy" when e.Payload is LaunchRequest { Resume: not null } && e.Reason is { } w && w.StartsWith("Held:", StringComparison.Ordinal)
                 => ($"{(string.IsNullOrEmpty(machineName) ? "The machine" : machineName)} is still finding its sessions. Try Launch again in a moment.", Tone.Progress),
             "busy" => (BusyText(e.Reason), Tone.Warn),
             "refused" when StillHeadless(e) is { } text => (text, Tone.Warn),
-            "refused" => ($"Not launched: {Sentence(e.Reason ?? "the machine refused it")}", Tone.Bad),
-            _ => ($"Couldn't launch{(e.Reason is { } f ? $": {Sentence(f)}" : ". Check at the machine.")}{Again(e, machineName)}", Tone.Bad),
+            "refused" => (Refused(e, machineName), Tone.Bad),
+            _ => ($"{Failed(e, machineName, agentLabel)}{Again(e, machineName)}", Tone.Bad),
         };
     }
 
@@ -1016,8 +1031,6 @@ public sealed partial class LaunchViewModel : Observable
         var retry = reason.Contains("try again", StringComparison.OrdinalIgnoreCase) ? "" : " Try again in a moment.";
         return $"{prefix}{Sentence(reason)}{retry}";
     }
-
-    static string NameOr(string? name) => string.IsNullOrEmpty(name) ? "The machine" : name;
 
     // Chief S54 (Dec 18, owner P1): a resume of a session its keeper still holds, in plain words. A host from before says only the code, without the session.
     const string ConsoleRetired = "unsupported:console-retired";

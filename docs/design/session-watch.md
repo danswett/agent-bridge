@@ -6,6 +6,8 @@ Part of the fleet-tools-into-Slipgates work (#1232, #1238). Cites
 [fleet-tools-migration-plan.md](https://github.com/danswett/slipgates-fleet/blob/main/docs/fleet-tools-migration-plan.md)
 (no HA fallback, one opt-in flag per tool, a cutover step, no tokens in moved tools).
 **Status: S1 runs R1 and R4 (person only) in the host.** When `sessionWatch.enabled` and push are on, a 60-second loop notifies the person about prompts waiting at least 5 minutes and offers delivered sessions idle at least 30 minutes for ending, with the existing dedupe and episode caps. It reads the roster only and ends nothing. R2, R3, R5, owner-agent delivery, the owner record and the remaining persistence/cutover work below are not activated by S1.
+With `sessionWatch.ownerRules` on (off by default, #6584), the same loop also raises R2 and R3 to the person, never to an agent, for sessions
+whose exact process has an owner record.
 
 The later [session supervisor proposal](session-supervisor.md) places this
 notification-only work alongside role lifecycle policies, with the dry-run
@@ -57,8 +59,9 @@ so a failed clear/replacement cannot make a previous run authoritative, even aft
 reopening the store. A caller without that trusted timestamp has no owner to use.
 The writer uses discovery's session-process start when available (including handoffs),
 otherwise the starter's timestamp; reads never relax the equality check.
-This slice does not wire the new store, end observations or pruning in `Program.cs`, replace the legacy
-`LaunchOwnerLog`, or enable owner-directed notices.
+S1b does not wire the new store, end observations or pruning in `Program.cs`, replace the legacy
+`LaunchOwnerLog`, or enable owner-directed notices. #6584 wires the store, its `Ended` and a start-up `Prune` behind
+`sessionWatch.ownerRules`; off, nothing is recorded or read.
 An observation without an owner record discards R3 tracking, even while the session is live. Restoring the record alone does not
 re-arm R3: the watch must see the session live with an owner again. Any live observation ends its previous missing episode.
 
@@ -75,9 +78,11 @@ re-arm R3: the watch must see the session live with an owner again. Any live obs
 `Attention` (for example a sign-in need) is not R1: it does not set `Waiting`, and it already has its own notice.
 The watch never types into a session and never answers or approves a prompt (#1003 is the separate app path).
 
-**R3 end sources.** A session that leaves the snapshot is explained, and not "missing", by a stop-service or `fleet end` audit line, or by a
-clean process exit the session source observed. A normal exit therefore never alarms. A vanish with none of these is R3. S4 names the exact
-source for the clean exit before it builds; until then R3 stays off.
+**R3 end sources.** A session that leaves the snapshot is explained, and not "missing", by a host end of that exact process (`StopService`
+reports the pid and start of every session it ended, whoever asked: person, Home Assistant, `fleet end` or end-when-idle) or by the agent's
+own clean exit (`ISessionEnds`, as the restore record reads it). An end of another incarnation of the same id explains nothing. An explained
+end closes the owner record (`Ended`). A vanish with none of these is R3, to the person only until agent delivery exists; a kill outside the
+host reads as R3. A session gone while discovery is held raises nothing.
 
 ### "Delivered": the signal that exists
 
@@ -197,6 +202,7 @@ session; S3 cap raised, fallback removed, 2 min gap dropped; S4 end called by th
 | S3a | `watch` credential accessor in `AgentCredentials`, expiry fallback |
 | S3b | Agent digest over `agent.send`: caps, 2 min gap, retry, person fallback |
 | S4 | R3 missing and R4 offer, loop failure notice and heartbeat |
+| #6584 | R2 and R3 to the person behind `sessionWatch.ownerRules`: owner store wired, host-end and clean-exit end sources |
 | S5 | R5 host health |
 
 ## Defaults taken, and the owner decision still needed
