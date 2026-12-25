@@ -96,6 +96,8 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
 
     internal Func<string?>? ReceivingAccount { get; init; }
     internal Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? OwnerRecovery { get; set; }
+    // Test seam: runs as a recovery's open returns, before its targets are read.
+    internal Action<LaneResolution>? RecoveryResolved { get; set; }
     // #5672: the same fence a restored item gets, so a relay offer is held to it at admission and drain too.
     internal Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? Recovery => recovery;
     // The same fence for the admission check only, where a displayed question queues the message; unset, it refuses.
@@ -186,7 +188,11 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     // A scheduler's own doubt is raised with the gate's journal or worker doubt, so these two name every cause.
     internal string UncertainReason => gate.HasUncertainWorker && !JournalUncertain ? "worker" : "journal";
 
-    public LaneResolution Resolve()
+    public LaneResolution Resolve() => Resolve(null);
+
+    // probe: the recovery stamp this open was asked under. A stop that lands after it is stamped did not probe, so the stamp is
+    // rolled back under the same hold of the lock that saw the stop: a wake from calling the stop off must not see it (#7358).
+    LaneResolution Resolve((long Stamp, long? Previous)? probe)
     {
         if (!Enabled()) { return new(LaneStatus.Off); }
         DeliveryLaneScheduler ready;
@@ -194,7 +200,11 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         {
             if (disposed) { return new(LaneStatus.Refused, null, "lane delivery is disposed"); }
             if (scheduler is not null) { return new(LaneStatus.Ready, scheduler); }
-            if (!Accepting) { return new(LaneStatus.Stopped, null, "the lane pump is stopped"); }
+            if (!Accepting)
+            {
+                if (probe is { } p && recoveryProbe == p.Stamp) { recoveryProbe = p.Previous; }
+                return new(LaneStatus.Stopped, null, "the lane pump is stopped");
+            }
             if (refusal is not null) { return new(LaneStatus.Refused, null, refusal); }
             try
             {
@@ -342,10 +352,13 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal string[] RecoverTargets()
     {
         if (recovery is null) { return []; }
+        long now;
+        long? previous;
         lock (sync)
         {
-            if (disposed) { return []; }
-            var now = Time.GetTimestamp();
+            if (disposed || !Accepting) { return []; }
+            now = Time.GetTimestamp();
+            previous = recoveryProbe;
             if (scheduler is null && recoveryProbe is { } at && Time.GetElapsedTime(at, now) < TimeSpan.FromSeconds(30))
             {
                 recoveryWake ??= Time.CreateTimer(_ => RecoverLater(), null,
@@ -360,9 +373,19 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
             lock (sync) { recoveryWake?.Dispose(); recoveryWake = null; }
             foreach (var target in RecoverTargets()) { Raise(Offered, target); }
         }
-        return Resolve().Scheduler?.PendingTargets() ?? [];
+        var resolved = Resolve((now, previous));
+        RecoveryResolved?.Invoke(resolved);
+        return resolved.Scheduler?.PendingTargets() ?? [];
     }
     internal bool Initialized { get { lock (sync) { return recovery is null || scheduler is not null || refusal is not null; } } }
+
+    // Warms the queue's payload files before the first open takes the lock; a failure only loses the warm.
+    internal void Prefetch(Func<bool> stop)
+    {
+        if (Initialized || !Enabled()) { return; }
+        try { DeliveryQueueStore.Prefetch(folder, stop); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"lane start: queued payloads not prefetched ({e.GetType().Name})"); }
+    }
 
     public bool HasPending(string session) { RetryResidues(session); return Built?.HasPending(session) == true; }
     // Convert to headless: turning the lane off does not deliver what a built lane already accepted, so a built lane is counted and fenced

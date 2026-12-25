@@ -123,4 +123,20 @@ public sealed class DeliveryQueueStoreTests : IDisposable
         Assert.Null(recovered);
         Assert.Equal(DeliveryState.Dropped, reopened.State(item.Target, header.Id));
     }
+
+    // The host start's cache warm: a missing queue, or a payload another handle holds, never throws, and a stopping pump ends it.
+    [Fact]
+    public void Prefetch_reads_past_a_held_or_missing_payload_and_stops_when_asked()
+    {
+        DeliveryQueueStore.Prefetch(folder, () => throw new InvalidOperationException("nothing to read"));
+        var queue = Directory.CreateDirectory(Path.Combine(folder, "delivery-queue")).FullName;
+        for (var i = 0; i < 3; i++) { File.WriteAllBytes(Path.Combine(queue, Guid.NewGuid().ToString("N") + ".bin"), new byte[40_000]); }
+        var asked = 0;
+        using (new FileStream(Directory.GetFiles(queue)[1], FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        { DeliveryQueueStore.Prefetch(folder, () => { asked++; return false; }); }
+        Assert.Equal(3, asked);
+        asked = 0;
+        DeliveryQueueStore.Prefetch(folder, () => ++asked > 1);
+        Assert.Equal(2, asked);
+    }
 }

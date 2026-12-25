@@ -1635,7 +1635,7 @@ async Task<int> ServeAsync(HostHandover handover)
         resume.Dispose();
         return null;
     };
-    tail.Run("lane pump", () => lanePump?.Start());
+    tail.Run("lane pump", () => lanePump?.Start(background: true));
     // #8439 part 2: a keeper on an older release than this host's is refreshed at idle, one at a time (HeadlessLauncher.RefreshAsync).
     if (local is not null)
     {

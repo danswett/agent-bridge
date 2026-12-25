@@ -649,6 +649,155 @@ public sealed partial class AgentLiteDeliveryTests
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
 
+    [Fact]
+    public async Task A_background_start_opens_the_lane_off_the_caller_and_still_delivers_the_recovered_backlog()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-warm-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using (var first = DurableComposition(f, folder))
+            { await f.Build(composition: first).DeliverAsync(Envelope("hi"), "hi", default); }
+            f.Status = SessionStatus.Idle;
+            using var release = new ManualResetEventSlim();
+            var waited = false;
+            using var reopened = DurableComposition(f, folder, open: () =>
+            {
+                waited = !release.Wait(TimeSpan.FromSeconds(5));
+                return new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), f.Log.Add, f.Clock);
+            });
+            await using var pump = new DeliveryDispatchPump(reopened, f, f.Log.Add, startHeld: true);
+            pump.Start(background: true);
+            release.Set();
+            await pump.WhenIdleAsync();
+            Assert.False(waited);
+            Assert.Single(f.Typed);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    // A stop that arrives while the background start is still warming the payloads leaves the lane unopened and sends nothing,
+    // and leaves nothing behind to delay the backlog once that stop is called off.
+    [Fact]
+    public async Task A_background_start_stopped_during_its_warm_never_opens_the_lane()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-warm-stop-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using (var first = DurableComposition(f, folder))
+            { await f.Build(composition: first).DeliverAsync(Envelope("hi"), "hi", default); }
+            f.Status = SessionStatus.Idle;
+            DeliveryDispatchPump? pump = null;
+            var stopInWarm = false;
+            var opened = false;
+            using var reopened = DurableComposition(f, folder, open: () =>
+            {
+                opened = true;
+                return new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), f.Log.Add, f.Clock);
+            }, enabled: () =>
+            {
+                // The warm asks whether the lane is on just before it reads the payloads: the stop lands there.
+                if (stopInWarm) { stopInWarm = false; pump!.BeginStop(); }
+                return true;
+            });
+            await using (pump = new DeliveryDispatchPump(reopened, f, f.Log.Add, startHeld: true))
+            {
+                stopInWarm = true;
+                pump.Start(background: true);
+                await pump.WhenIdleAsync();
+                Assert.False(stopInWarm);
+                Assert.False(opened);
+                Assert.Empty(f.Typed);
+                // The stop is called off: the backlog goes now, not after a recovery probe the stopped warm left behind.
+                pump.AbortStop();
+                await pump.WhenIdleAsync();
+                Assert.True(opened);
+                Assert.Single(f.Typed);
+            }
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    // #7358 review: a stop that lands after the warm's own check, as the first wake starts recovery, still keeps the lane closed
+    // and leaves no recovery probe behind to hold back the backlog for 30 s once the stop is called off.
+    [Fact]
+    public async Task A_stop_landing_as_the_first_wake_recovers_keeps_the_lane_closed_and_no_probe_behind()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-warm-gap-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using (var first = DurableComposition(f, folder))
+            { await f.Build(composition: first).DeliverAsync(Envelope("hi"), "hi", default); }
+            f.Status = SessionStatus.Idle;
+            DeliveryDispatchPump? pump = null;
+            var reads = 0;
+            var opened = false;
+            using var reopened = DurableComposition(f, folder, open: () =>
+            {
+                opened = true;
+                return new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), f.Log.Add, f.Clock);
+            }, enabled: () =>
+            {
+                // The first read is the warm's; the second is the open the first wake's recovery asks for.
+                if (++reads == 2) { pump!.BeginStop(); }
+                return true;
+            });
+            await using (pump = new DeliveryDispatchPump(reopened, f, f.Log.Add, startHeld: true))
+            {
+                pump.Start(background: true);
+                await pump.WhenIdleAsync();
+                Assert.True(reads >= 2);
+                Assert.False(opened);
+                Assert.Empty(f.Typed);
+                pump.AbortStop();
+                await pump.WhenIdleAsync();
+                Assert.True(opened);
+                Assert.Single(f.Typed);
+            }
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
+    // #7358 review: the stop's rollback of the recovery probe happens under the lock that saw the stop, so a wake from calling the
+    // stop off, landing as that open returns, recovers the backlog at once rather than finding the abandoned stamp and waiting 30 s.
+    [Fact]
+    public async Task A_stop_called_off_as_a_stopped_recovery_returns_recovers_at_once()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-probe-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using (var first = DurableComposition(f, folder))
+            { await f.Build(composition: first).DeliverAsync(Envelope("hi"), "hi", default); }
+            f.Status = SessionStatus.Idle;
+            var accepting = true;
+            var stopOnOpen = true;
+            using var lane = DurableComposition(f, folder, enabled: () =>
+            {
+                if (stopOnOpen) { stopOnOpen = false; accepting = false; }
+                return true;
+            });
+            lane.ObservePump(() => accepting);
+            string[]? woken = null;
+            lane.RecoveryResolved = resolved =>
+            {
+                if (resolved.Status != LaneStatus.Stopped || woken is not null) { return; }
+                accepting = true;
+                woken = lane.RecoverTargets();
+            };
+            Assert.Empty(lane.RecoverTargets());
+            Assert.NotNull(woken);
+            Assert.NotEmpty(woken);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
     [Theory]
     [InlineData("before")]
     [InlineData("during")]
