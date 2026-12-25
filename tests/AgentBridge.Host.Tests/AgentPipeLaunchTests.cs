@@ -848,6 +848,47 @@ public sealed class AgentPipeLaunchTests : IDisposable
         finally { Directory.Delete(empty, true); }
     }
 
+    // #9431: a launch that started, whose record the host stopped before settling (failed "restarted" on reopen), is matched to its
+    // audited start by a repeat after the restart and settled launched, not told unconfirmed. Without that audit it stays unknown.
+    // Nothing is launched again either way. #9821: one whose record cannot be written then is still told the start it proved.
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task A_repeat_after_a_restart_settles_a_restarted_record_only_from_its_audited_start(bool audited, bool unwritable)
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var caller = Guid.NewGuid().ToString();
+        var pipe = Open(session: caller, depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        launcher.RegisteredSession = Guid.NewGuid().ToString("D");
+        launcher.LateRegistration = true;
+        var body = JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder 9431", "App", "claude", Permissions: "ask"), ProtocolJson.Options);
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await GrantedLaunch(pipe, body)).Result.Outcome);
+        // The host stops after the session's terminal row is written but before its record says launched.
+        var file = Path.Combine(folder, LaunchRequestStore.FileName);
+        var launching = File.ReadAllBytes(file);
+        launcher.RegisterPending!();
+        File.WriteAllBytes(file, launching);
+        if (!audited) { Directory.Delete(Path.Combine(folder, AgentAuditLog.FolderName), true); }
+        var (restarted, _) = LaunchRequestStore.Open(folder, TimeProvider.System);
+        var key9431 = Assert.Single(restarted!.All()).Id;
+        Assert.Equal((LaunchRequestState.Failed, "restarted"), (restarted!.Get(key9431)!.State, restarted.Get(key9431)!.Code));
+        var again = Open(session: caller, depth: 1, grantKey: key, source: source, credentials: pipe.Credentials, store: (restarted, null));
+        // A directory at the record's path fails the store's replace on every OS (a read-only file does not on Linux).
+        if (unwritable) { File.Delete(file); Directory.CreateDirectory(file); }
+        FleetLaunchReceipt repeat;
+        try { repeat = await GrantedLaunch(again, body); }
+        finally { if (unwritable) { Directory.Delete(file); } }
+        Assert.Equal(audited ? (LaunchOutcome.Started, launcher.RegisteredSession) : (LaunchOutcome.Unconfirmed, (string?)null),
+            (repeat.Result.Outcome, repeat.Result.Session));
+        Assert.Equal(audited && !unwritable ? (LaunchRequestState.Launched, launcher.RegisteredSession) : (LaunchRequestState.Failed, (string?)null),
+            (restarted.Get(key9431)!.State, restarted.Get(key9431)!.Session));
+        Assert.Equal(1, launcher.Launches);
+    }
+
     // Owner (Dec 14, superseding #7524's refusal): an ungranted launch whose audit cannot be read or written is never refused for it. It starts
     // through the same audited launcher call and reports started with the audit-pending note.
     [Fact]

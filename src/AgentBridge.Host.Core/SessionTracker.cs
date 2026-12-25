@@ -76,6 +76,7 @@ internal sealed class SessionTracker
     public DiscoveredSession Discovered { get; private set; }
     public bool TranscriptRead { get; private set; }
     public bool TranscriptComplete { get; private set; }
+    public DateTimeOffset? LastEventAt => _state.LastEventAt;
 
     // Tests: the transcript being followed.
     internal TranscriptTail? Tail => _tail;
