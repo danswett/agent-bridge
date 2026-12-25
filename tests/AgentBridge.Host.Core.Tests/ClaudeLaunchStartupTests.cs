@@ -3,7 +3,7 @@ using AgentBridge.Host.Core.Processes;
 using AgentBridge.Protocol;
 using Xunit;
 
-// #9142 (VM6, pid 55840): a Claude the host launched held discovery as unrecognised from the second it started until its session
+// #9142 (one VM, pid 55840): a Claude the host launched held discovery as unrecognised from the second it started until its session
 // registered, minutes later. While the launch is followed (pid and start, before Until, its session not yet listed) its process and
 // that process's direct Claude children hold nothing; an expired or unknown launch holds nothing and claims nothing.
 public class ClaudeLaunchStartupTests
