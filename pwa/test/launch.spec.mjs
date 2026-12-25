@@ -399,12 +399,12 @@ test.describe('on a phone', () => {
     await field(page, 'workspace').selectOption('notes');
     await expect(tick).toBeVisible();
     await expect(tick).toBeChecked();
-    // Ticked, effort hides and is not sent (the headless runtime applies only the model); unticked, it is back.
-    await expect(field(page, 'effort')).toBeHidden();
+    // Ticked or not, effort stays shown and is sent: a headless start applies it as a console one does (#8288, #8424).
+    await expect(field(page, 'effort')).toBeVisible();
     await tick.uncheck();
     await expect(field(page, 'effort')).toBeVisible();
     await tick.check();
-    await expect(field(page, 'effort')).toBeHidden();
+    await expect(field(page, 'effort')).toBeVisible();
     await field(page, 'agent').selectOption('codex');
     await expect(tick).toBeHidden();
     await field(page, 'agent').selectOption('copilot');
@@ -424,11 +424,12 @@ test.describe('on a phone', () => {
     await openPanel(page);
     await field(page, 'workspace').selectOption('notes');
     await expect(tick).toBeChecked();
+    await field(page, 'effort').selectOption('high');
     await field(page, 'prompt').fill('Hello.');
     await launchButton(page).tap();
     await expect(panel(page)).toHaveAttribute('data-launch', 'started');
     const [, , sent] = await log(page);
-    expect(sent).toMatchObject({ agent: 'copilot', workspace: 'notes', headless: true, prompt: 'Hello.' });
+    expect(sent).toMatchObject({ agent: 'copilot', workspace: 'notes', headless: true, effort: 'high', prompt: 'Hello.' });
     await expect(tick).toBeChecked();
   });
 
@@ -535,6 +536,67 @@ test.describe('on a phone', () => {
     expect(sent).toMatchObject({ workspace: 'notes', headless: true });
   });
 
+  test('a refusal naming a model no longer offered says so and focuses Model, in More options opened for it (#7712)', async ({ page }) => {
+    await openDemo(page, '', { more: false });
+    await openPanel(page);
+    await expect(panel(page).locator('.launch-more')).not.toHaveAttribute('open');
+    await page.evaluate(() => window.agentBridgeDemo.scriptLaunches({ outcome: 'refused', reason: "model not offered by Demo machine: 'gpt-x' for Copilot; it offers a" }));
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText("Not launched: Demo machine doesn't offer gpt-x.");
+    await expect(panel(page).locator('.launch-more')).toHaveAttribute('open');
+    await expect(field(page, 'model')).toBeFocused();
+  });
+
+  test('picking another value for the setting a refusal named ends "doesn\'t offer" there; another setting does not (ui.md §6.15 rule 8)', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await page.evaluate(() => window.agentBridgeDemo.scriptLaunches({ outcome: 'refused', reason: "model not offered by Demo machine: 'gpt-x' for Copilot; it offers a" }));
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText("Not launched: Demo machine doesn't offer gpt-x.");
+    await field(page, 'prompt').fill('hello');
+    await expect(status(page)).toHaveText("Not launched: Demo machine doesn't offer gpt-x.");
+    const model = field(page, 'model');
+    const other = await model.evaluate((s) => [...s.options].find((o) => !o.selected)?.value);
+    await model.selectOption(other);
+    await expect(status(page)).toHaveText('');
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    // A redraw from the machine's list does not bring it back.
+    await page.evaluate(() => { const at = new Date().toISOString(); window.agentBridgeDemo.upsert({ id: 'redraw-7968', agent: 'copilot', title: 'Redraw.', cwd: 'C:\\Users\\demo\\repos\\notes', status: 'idle', statusSince: at, startedAt: at, updatedAt: at, processId: 4300, activity: { turnCount: 0 } }); });
+    await expect(status(page)).toHaveText('');
+  });
+  test('a "doesn\'t offer" put away on one machine stays away once another machine\'s is put away too', async ({ page }) => {
+    await openDemo(page, '&machines=2');
+    await openPanel(page);
+    const refuse = async (id, name, model) => {
+      await page.evaluate(([id, name, model]) => window.agentBridgeDemo.machines[id].scriptLaunches([{ outcome: 'refused', reason: `model not offered by ${name}: '${model}' for Copilot; it offers a` }]), [id, name, model]);
+      await launchButton(page).tap();
+      await expect(status(page)).toHaveText(`Not launched: ${name} doesn't offer ${model}.`);
+      const picker = field(page, 'model');
+      await picker.selectOption(await picker.evaluate((s) => [...s.options].find((o) => !o.selected)?.value));
+      await expect(status(page)).toHaveText('');
+    };
+    await refuse('demo', 'Demo machine', 'gpt-x');
+    await field(page, 'machine').selectOption('demo-laptop');
+    await refuse('demo-laptop', 'Laptop', 'gpt-y');
+    await field(page, 'machine').selectOption('demo');
+    await expect(field(page, 'model')).toBeVisible();
+    await expect(status(page)).toHaveText('');
+  });
+  test('a refusal naming an effort the refreshed choices no longer list leaves focus on Launch, not on a hidden picker (#7712)', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await page.evaluate(() => {
+      const h = window.agentBridgeDemo.host;
+      h.launchOptions = { ...h.launchOptions, agents: h.launchOptions.agents.map((a) => ({ ...a, efforts: [] })) };
+      window.agentBridgeDemo.scriptLaunches({ outcome: 'refused', reason: "Unknown effort 'high' for Copilot; it offers nothing" });
+    });
+    await expect(field(page, 'effort')).toBeVisible();
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText("Not launched: Demo machine doesn't offer high.");
+    await expect(field(page, 'effort')).toBeHidden();
+    await expect(launchButton(page)).toBeFocused();
+  });
+
   test('a ticked launch the machine refuses leaves Headless unticked, so the next press is a console session', async ({ page }) => {
     await openDemo(page);
     await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true }; });
@@ -571,6 +633,158 @@ test.describe('on a phone', () => {
     await expect(panel(page).locator('select[name="machine"] option')).toHaveText(["Demo machine — Can't take launches"]);
     await expect(panel(page).locator('.launch-form')).toBeHidden();
     expect(await page.evaluate(() => window.agentBridgeDemo.calls)).not.toContain('launch.options');
+  });
+
+  // Copilot review (#8484): a resume refused as still running headless while the choices are not in yet (a page reloaded with it on its
+  // way) keeps its Open session in view, though the form is hidden, and it opens the session the reply names.
+  test('a resume refused as still running headless before the choices arrive keeps Open session in view', async ({ page }) => {
+    await openDemo(page, '&machines=2');
+    await openPanel(page);
+    await settled(page);
+    const running = '02d9e5d5-6b35-49bd-b083-39572fbff648';
+    await script(page, { outcome: 'refused', reason: 'unsupported:console-retired', session: running });
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
+    await launchButton(page).tap();
+    // Picked again with nothing kept and its choices held: as a page reloaded with the launch on its way.
+    await page.evaluate(() => {
+      const p = window.agentBridgeDemo.page;
+      const was = p.launchTarget.bind(p);
+      window.__held = [];
+      p.launchTarget = (id) => {
+        const t = was(id);
+        return id !== 'demo' ? t : { ...t, cached: () => null, load: () => t.load().then((o) => new Promise((go) => { window.__held.push(() => go(o)); })) };
+      };
+    });
+    await field(page, 'machine').selectOption('demo-laptop');
+    await field(page, 'machine').selectOption('demo');
+    await expect(panel(page).locator('.launch-form')).toBeHidden();
+    await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
+    await expect(status(page)).toHaveText('This session is still running headless. Open it instead.');
+    await expect(panel(page)).toBeVisible();
+    await expect(panel(page).locator('.launch-form')).toBeHidden();
+    await panel(page).getByRole('button', { name: 'Open session' }).tap();
+    await expect(view(page, running)).toBeInViewport();
+    await page.evaluate(() => { for (const go of window.__held.splice(0)) { go(); } });
+  });
+
+  // #8484 review: Open session sits outside the form, so a switch to a machine whose choices are not in yet takes the last machine's away.
+  test('a switch to a machine whose choices are not in yet hides the last machine\'s Open session', async ({ page }) => {
+    await openDemo(page, '&machines=2');
+    await openPanel(page);
+    await settled(page);
+    await script(page, { outcome: 'refused', reason: 'unsupported:console-retired', session: '02d9e5d5-6b35-49bd-b083-39572fbff648' });
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await launchButton(page).tap();
+    await expect(panel(page).getByRole('button', { name: 'Open session' })).toBeVisible();
+    await page.evaluate(() => {
+      const p = window.agentBridgeDemo.page;
+      const was = p.launchTarget.bind(p);
+      window.__held = [];
+      p.launchTarget = (id) => {
+        const t = was(id);
+        return id !== 'demo-laptop' ? t : { ...t, cached: () => null, load: () => t.load().then((o) => new Promise((go) => { window.__held.push(() => go(o)); })) };
+      };
+    });
+    await field(page, 'machine').selectOption('demo-laptop');
+    await expect(panel(page).locator('.launch-form')).toBeHidden();
+    await expect(panel(page).getByRole('button', { name: 'Open session' })).toBeHidden();
+    await expect(status(page)).toHaveText('');
+    await page.evaluate(() => { for (const go of window.__held.splice(0)) { go(); } });
+  });
+
+  // Copilot review (#8484), as the app's: the session a refused resume named, gone from the reloaded list, is not quietly swapped for New
+  // session with its first message still there: Launch sends nothing until New session or another session is picked.
+  test('a refused resume whose session leaves the list waits for a pick before launching again', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await settled(page);
+    await script(page, { outcome: 'refused', reason: 'unsupported:console-retired', session: '02d9e5d5-6b35-49bd-b083-39572fbff648' });
+    await field(page, 'prompt').fill('Carry on with the flaky test.');
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, resumable: [] }; });
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    await expect(field(page, 'resume').locator(`option[value="${RESUMABLE}"]`)).toHaveCount(0);
+    await expect(field(page, 'resume')).toHaveJSProperty('selectedIndex', -1);
+
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Not launched: the session picked to resume is no longer offered; pick New session or another session to resume.');
+    expect(await log(page)).toHaveLength(1);
+    await field(page, 'resume').selectOption('');
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page))[1]).toMatchObject({ prompt: 'Carry on with the flaky test.' });
+  });
+
+  // #8484 review: picking another session after the refused one left the list is the pick the next launch sends.
+  test('a refused resume whose session leaves the list launches the session picked next', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await settled(page);
+    const other = '3b9f6c1d-2e4a-4f7b-8c5d-6a1e2f3b4c5d';
+    await script(page, { outcome: 'refused', reason: 'unsupported:console-retired', session: '02d9e5d5-6b35-49bd-b083-39572fbff648' });
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await page.evaluate((id) => {
+      const h = window.agentBridgeDemo.host;
+      h.launchOptions = { ...h.launchOptions, resumable: [{ ...h.launchOptions.resumable[0], id, title: 'Tidy the docs' }] };
+    }, other);
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    await expect(field(page, 'resume')).toHaveJSProperty('selectedIndex', -1);
+
+    await field(page, 'resume').selectOption(other);
+    await expect(field(page, 'resume')).toHaveValue(other);
+    await launchButton(page).tap();
+    await expect.poll(async () => (await log(page)).length).toBe(2);
+    expect((await log(page))[1]).toMatchObject({ resume: other });
+  });
+
+  // #8484 review: Reload choices can drop the session while its resume is still on its way. The pick is held from the press, not
+  // only from the refusal, so the refusal arriving after it still leaves Resume unpicked.
+  test('a resume whose session leaves a list reloaded before its refusal waits for a pick', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await settled(page);
+    await script(page, { outcome: 'refused', reason: 'unsupported:console-retired', session: '02d9e5d5-6b35-49bd-b083-39572fbff648' });
+    await field(page, 'prompt').fill('Carry on with the flaky test.');
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
+    await launchButton(page).tap();
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, resumable: [] }; });
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(field(page, 'resume').locator(`option[value="${RESUMABLE}"]`)).toHaveCount(0);
+    await expect(field(page, 'resume')).toHaveJSProperty('selectedIndex', -1);
+
+    await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    await expect(field(page, 'resume')).toHaveJSProperty('selectedIndex', -1);
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Not launched: the session picked to resume is no longer offered; pick New session or another session to resume.');
+    expect(await log(page)).toHaveLength(1);
+  });
+
+  // A resume that started has left the list for that reason: the next launch is New session again, not held.
+  test('a resume that started after its session left a reloaded list does not hold the next launch', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await settled(page);
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
+    await launchButton(page).tap();
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; window.__offered = h.launchOptions.resumable; h.launchOptions = { ...h.launchOptions, resumable: [] }; });
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(field(page, 'resume').locator(`option[value="${RESUMABLE}"]`)).toHaveCount(0);
+
+    // The machine decides after the hold, against what it offers then: the session is there to resume.
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, resumable: window.__offered }; h.releaseResponses(); });
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    await openPanel(page);
+    await expect(field(page, 'resume')).toHaveValue('');
+    await field(page, 'prompt').fill('Next one.');
+    await launchButton(page).tap();
+    await expect.poll(async () => (await log(page)).length).toBe(2);
+    expect((await log(page))[1]).toMatchObject({ prompt: 'Next one.' });
   });
 });
 
@@ -629,6 +843,55 @@ test.describe('bringing a session from another machine', () => {
     await expect(field(page, 'resume').locator('option')).toHaveCount(4, { timeout: 10000 });
     await expect(field(page, 'resume')).toHaveValue(RESUMABLE);
   });
+
+  test('a machine that did not answer for its sessions is named, not left looking like it has none', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await expect(field(page, 'resume').locator('option')).toHaveCount(4);
+    await expect(panel(page).locator('.launch-unlisted')).toBeHidden();
+    await page.evaluate(() => { window.agentBridgeDemo.host.remoteSilent = ['Den PC']; });
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(panel(page).locator('.launch-unlisted')).toHaveText('Sessions on Den PC are not listed: it did not answer. Reload choices to try again.');
+    // The machines that did answer stay listed.
+    await expect(field(page, 'resume').locator('option')).toHaveCount(4);
+  });
+
+  test("a machine's sessions show as soon as it answers, not behind one that never does", async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await expect(field(page, 'resume').locator('option')).toHaveCount(4);
+    // Studio PC has since ended one of its sessions; Den PC will not answer for 6 s.
+    await page.evaluate(() => { const { host } = window.agentBridgeDemo; Object.assign(host, { remoteSilent: ['Den PC'], remoteSilentDelayMs: 6000 }); host.remote.resumable = host.remote.resumable.slice(0, 1); });
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(field(page, 'resume').locator('option')).toHaveCount(3, { timeout: 3000 });
+    await expect(panel(page).locator('.launch-unlisted')).toBeHidden();
+    await expect(panel(page).locator('.launch-unlisted')).toHaveText(/^Sessions on Den PC are not listed/, { timeout: 10000 });
+  });
+
+  test('a session picked from a machine that then does not answer stays picked', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await field(page, 'resume').selectOption(`@${STUDIO}/${AWAY}`);
+    await page.evaluate(() => { window.agentBridgeDemo.host.remoteSilent = ['Studio PC']; });
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(panel(page).locator('.launch-unlisted')).toHaveText(/^Sessions on Studio PC are not listed/);
+    await expect(field(page, 'resume')).toHaveValue(`@${STUDIO}/${AWAY}`);
+    // Its other session goes: only the one picked, with its key, is kept until Studio PC says otherwise.
+    await expect(field(page, 'resume').locator('option')).toHaveText(['New session', 'Fix the flaky relay test · agent-bridge', 'Draft the transfer docs · on Studio PC']);
+  });
+
+  for (const heard of ['noticed', 'cacheChanged', 'reopened']) {
+    test(`a machine heard from again (${heard}) is listed again without Reload`, async ({ page }) => {
+      await openDemo(page);
+      await page.evaluate(() => { window.agentBridgeDemo.host.remoteSilent = ['Studio PC']; });
+      await openPanel(page);
+      await expect(panel(page).locator('.launch-unlisted')).toHaveText(/^Sessions on Studio PC are not listed/);
+      await expect(field(page, 'resume').locator('option')).toHaveCount(2);
+      await page.evaluate(([how, id]) => { window.agentBridgeDemo.host.remoteSilent = []; window.agentBridgeDemo.launchPanel[how](id); }, [heard, STUDIO]);
+      await expect(panel(page).locator('.launch-unlisted')).toBeHidden();
+      await expect(field(page, 'resume').locator('option')).toHaveCount(4);
+    });
+  }
   test('a resend after a lost response carries the same signed command', async ({ page }) => {
     await openDemo(page, '&timeout=1000&retry=200');
     await openPanel(page);
@@ -1380,7 +1643,7 @@ test.describe('a launch followed after it was not confirmed', () => {
     await field(page, 'prompt').fill('Add pagination.');
     await field(page, 'fleetName').fill('SG Late');
     await launchButton(page).tap();
-    await expect(status(page)).toHaveText(/^Launched in a new worktree, but not confirmed/);
+    await expect(status(page)).toHaveText(/^Not confirmed whether the session started in a new worktree/);
     await expect(field(page, 'prompt')).toHaveValue('Add pagination.');
 
     await register(page, 'codex');
@@ -1408,7 +1671,7 @@ test.describe('a launch followed after it was not confirmed', () => {
     await field(page, 'agent').selectOption('codex');
     await field(page, 'prompt').fill('Add pagination.');
     await launchButton(page).tap();
-    await expect(status(page)).toHaveText(/^Launched in a new worktree, but not confirmed/);
+    await expect(status(page)).toHaveText(/^Not confirmed whether the session started in a new worktree/);
     await go(page, 'sessions');
 
     await register(page, 'codex');
@@ -1429,11 +1692,11 @@ test.describe('a launch followed after it was not confirmed', () => {
     await script(page, unconfirmed);
     await field(page, 'prompt').fill('Add pagination.');
     await launchButton(page).tap();
-    await expect(status(page)).toHaveText(/^Launched in a new worktree, but not confirmed/);
+    await expect(status(page)).toHaveText(/^Not confirmed whether the session started in a new worktree/);
 
     await register(page, 'copilot');
     await expect(row(page, LATE)).toHaveCount(1);
-    await expect(status(page)).toHaveText(/^Launched in a new worktree, but not confirmed/);
+    await expect(status(page)).toHaveText(/^Not confirmed whether the session started in a new worktree/);
     await expect(field(page, 'prompt')).toHaveValue('Add pagination.');
     await expect(view(page, LATE)).toBeHidden();
   });
@@ -1448,12 +1711,12 @@ test.describe('a launch followed after it was not confirmed', () => {
     await field(page, 'workspace').selectOption('agent-bridge');
     await field(page, 'prompt').fill('Add pagination.');
     await launchButton(page).tap();
-    await expect(status(page)).toHaveText(/^Launched in a new worktree, but not confirmed/);
+    await expect(status(page)).toHaveText(/^Not confirmed whether the session started in a new worktree/);
 
     await register(page, 'codex');
     await expect(row(page, LATE)).toHaveCount(1);
     await page.waitForTimeout(2000);
-    await expect(status(page)).toHaveText(/^Launched in a new worktree, but not confirmed/);
+    await expect(status(page)).toHaveText(/^Not confirmed whether the session started in a new worktree/);
     await expect(field(page, 'prompt')).toHaveValue('Add pagination.');
     await expect(panel(page).locator('.launch-open')).toBeHidden();
     await expect(page.locator('.session-view:visible')).toHaveCount(0);

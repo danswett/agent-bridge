@@ -20,6 +20,7 @@
     <Reference Include="Microsoft.CodeAnalysis.CSharp" HintPath="$(MSBuildBinPath)\Roslyn\bincore\Microsoft.CodeAnalysis.CSharp.dll" />
     <Compile Include="..\..\src\AgentBridge.App\SessionView.EndPin.cs" Link="SessionView.EndPin.cs" />
     <Compile Include="..\..\src\AgentBridge.App\InstallBlockers.cs" Link="InstallBlockers.cs" />
+    <Compile Include="..\..\src\AgentBridge.App\DebugOutputReader.cs" Link="DebugOutputReader.cs" />
     <Compile Include="..\..\src\AgentBridge.App\UpdaterHaltPolicy.cs" Link="UpdaterHaltPolicy.cs" />
     <Compile Include="..\..\src\AgentBridge.Host\ReleaseEligibility.cs" Link="ReleaseEligibility.cs" />
     <Compile Include="..\..\src\AgentBridge.App\SessionView.History.cs" Link="SessionView.History.cs" />
