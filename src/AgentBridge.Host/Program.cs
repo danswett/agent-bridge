@@ -731,7 +731,7 @@ async Task<int> ServeAsync(HostHandover handover)
     {
         _ = push?.NotifyMachine("", machine.Name, $"The record of answers already typed could not be read and was kept as {Path.GetFileName(aside)}; a new one was started. Questions asked before now can be answered only at the machine.", silent: false);
     }
-    // A headless session an app update suspended and its keeper could not resume (its keeper and session are gone, so no row can show it):
+    // A headless session the host suspended (an app update or a stuck turn) and its keeper could not resume (its keeper and session are gone, so no row can show it):
     // the account's devices are told, in the host's words only; the log has its [keeper-resume-failed] line.
     var unresumed = 0;
     headless.ResumeFailed = (_, _) =>
@@ -741,6 +741,8 @@ async Task<int> ServeAsync(HostHandover handover)
         _ = push?.NotifyMachine("", machine.Name, count == 1 ? "A Copilot session could not be resumed after the app update."
             : $"{count} Copilot sessions could not be resumed after the app update.", silent: false);
     };
+    // A stuck turn's recovery not going as it should (Eng R5): the host's own words for the cause; never words from the session.
+    headless.StuckNotice = (session, why) => _ = push?.NotifyMachine("", machine.Name, $"A Copilot session's turn never ended, and {why}. The host keeps trying.", silent: false);
     // Session watch S3 (#6584): R2 and R3 for sessions with a durable owner record, only while sessionWatch.ownerRules is on. Off, nothing is
     // recorded or read and the watch is R1 only, as before.
     var ownerRecords = settings.SessionWatchOwnerRules ? new OwnerRecordStore(identity.Folder, identity.Key, Log) : null;
@@ -1042,6 +1044,8 @@ async Task<int> ServeAsync(HostHandover handover)
         var (band, state) = AgentBridge.Host.Core.Load.LoadBand.Of(record);
         return new(band, state, state == "unavailable" ? null : record.SampledAt, now);
     }
+    // Keeper-turn-never-ends (b): a stuck session suspended for its recovery keeps the row's attention until it runs again.
+    var stuckRecoveries = new KeeperTurnWatch.Recoveries();
     // #9062 B2c: launched records whose assignment binds to the started process's activation; the agent pipe's store once open.
     var fleetLaunches = homeAssistant?.LaunchRequests;
     var fleetAssignments = new AgentBridge.Host.Fleet.FleetAssignments(identity.Folder, hostMeter.Time.For("FleetAssignments"), Log);
@@ -1070,6 +1074,8 @@ async Task<int> ServeAsync(HostHandover handover)
         errors: new AgentBridge.Host.Fleet.DurableSessionErrors(identity.Folder, hostMeter.Time.For("DurableSessionErrors"), Log),
         // Roster cut 7b (#6122): a Copilot execution's CLI version, used only with rosterExecutionIdentityV1 (off today).
         cliVersion: new AgentBridge.Host.Fleet.FleetCliVersions(options.CopilotHome, hostMeter.Time.For("FleetCliVersions")).Of,
+        // Keeper-turn-never-ends (b): a keeper's turn open over an idle runtime raises the row's attention, by KeeperTurnWatch's own test.
+        keeperStuck: s => stuckRecoveries.Holds(s) || KeeperTurnWatch.Stuck(s, () => headless.Channels.OpenTurnSince(s.Id, DateTimeOffset.UtcNow), DateTimeOffset.UtcNow),
         // FABLE-TURNS-REVIEW step 2: mail a headless keeper holds behind its open turn, from its fresh turn report.
         turnHold: id => headless.Channels.TurnOf(id, DateTimeOffset.UtcNow) is { Turn: var t } ? (t.Since, t.Held, t.Urgent) : null,
         // Roster cut 16a (#5743): each session's stop intent from the verified stop journal, used only with rosterStopIntentV1 (off today).
@@ -1576,6 +1582,33 @@ async Task<int> ServeAsync(HostHandover handover)
     startGate.Serving();
     // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
     if (local is not null) { tail.Run("resume suspended", () => launcher.ResumeSuspended(stop.Token)); }
+    // Keeper-turn-never-ends, host side: a keeper whose turn stays open over an idle runtime is ended and its session resumed by a new keeper.
+    if (local is not null)
+    {
+        var stuckTurns = new KeeperTurnWatch(() => source.Snapshot(),
+            (session, now) => headless.Channels.TurnOf(session, now) is { } open ? (headless.KeeperOf(session) ?? "", open.Turn.Turn, open.Turn.Since) : null,
+            async (session, turn, ct) =>
+            {
+                string? cause = null;
+                return await headless.SuspendStuckAsync(session, turn.Turn, ct,
+                    since => source.TurnReading(session) is { } r && KeeperTurnWatch.Stuck(r.Session, since, DateTimeOffset.UtcNow, KeeperTurnWatch.After)
+                        && KeeperTurnWatch.Current(r.Consumed, r.Transcript, r.Anchor),
+                    why => cause = why, turn.Keeper, turn.Since) is { } suspended
+                    ? await Resumed(session, KeeperTurnWatch.ResumeWithBackoffAsync(session, (retry, c) => launcher.ResumeStuckAsync(suspended, retry, c, ServeReadOnly), KeeperTurnWatch.Backoff, Log, ct,
+                        why => _ = push?.NotifyMachine("", machine.Name, "A Copilot session whose turn never ended has not resumed yet. The host keeps trying every 15 minutes.", silent: false)))
+                    : cause is not null ? HeadlessStart.RetryPrefix + cause
+                    : "its keeper no longer reports that turn, its runtime is no longer seen stuck, or it could not be suspended";
+            },
+            log: Log) { ReadOnly = ServeReadOnly };
+        async Task<string?> Resumed(string session, Task<string?> resume)
+        {
+            stuckRecoveries.Suspended(session, DateTimeOffset.UtcNow);
+            var failed = await resume;
+            if (failed is null) { stuckRecoveries.Resumed(session); }
+            return failed;
+        }
+        _ = stuckTurns.RunAsync(TimeSpan.FromMinutes(1), stop.Token);
+    }
     void ResumeAfter(IReadOnlyList<AgentBridge.Inbox.Launch.KeeperProcess> ended) => _ = Task.Run(async () =>
     {
         try { await headless.KeepersEndedAsync(ended, stop.Token); }
