@@ -140,11 +140,15 @@ private let hostB = "https://b.example"
 @Test func concurrentRotateAndWithdrawNeverLeaveAConsentlessKeyUsable() throws {
     let store = InMemoryPushKeyStore()
     for _ in 0 ..< 50 {
-        let first = NativePushKeyCustody(store: store), second = NativePushKeyCustody(store: store)
+        let first = NativePushKeyCustody(store: store)
+        let second = NativePushKeyCustody(store: store)
         _ = try first.provision(origin: hostA, accountId: "u1")
         DispatchQueue.concurrentPerform(iterations: 2) { index in
-            if index == 0 { _ = try? first.rotate(origin: hostA, accountId: "u1") }
-            else { #expect((try? second.withdrawConsent(origin: hostA, accountId: "u1")) != nil) }
+            if index == 0 {
+                _ = try? first.rotate(origin: hostA, accountId: "u1")
+            } else {
+                #expect((try? second.withdrawConsent(origin: hostA, accountId: "u1")) != nil)
+            }
         }
         #expect(first.binding(origin: hostA, accountId: "u1") == nil)
         #expect(try store.names(prefix: "pushkey:").isEmpty)
