@@ -768,6 +768,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     {
         var (op, choice) = (envelope.Fields.OperationId, Encoding.UTF8.GetString(envelope.Fields.Payload.Span));
         JsonElement? content = null;
+        string? selected = null;
         lock (gate) { if (Known(op, envelope) is { } known) { return known; } }
         return Claimed();
 
@@ -786,7 +787,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                         : envelope.Fields.QuestionId != questionId || !questions.TryGetValue(questionId, out asked!) ? Done(Outcome.Stale, "stale:question", RejectedStale)
                         : asked.Turn != Live ? Done(Outcome.Stale, "stale:turn", RejectedStale)
                         : asked.Question.Fields is { } fields ? (content = FormContent(choice, fields)) is null ? Done(Outcome.Refused, "answer:not-the-forms-fields") : null
-                        : !asked.Question.Options.Any(o => o.Id == choice) ? Done(Outcome.Refused, "answer:not-an-offered-option")
+                        : (selected = Offered(choice, asked.Question.Options)) is null ? Done(Outcome.Refused, "answer:not-an-offered-option")
                         : answers.Count >= capacity && !answers.Any(a => a.Value.Result.IsCompleted) ? Done(Outcome.Refused, "backpressure:adapter-capacity")
                         : null);
                     if (early is null)
@@ -809,10 +810,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 try
                 {
                     await (content is { } given ? acp.RespondAsync(asked.NativeId, new AcpElicitationResult("accept", given), AcpJson.Default.AcpElicitationResult, CancellationToken.None)
-                        : acp.RespondAsync(asked.NativeId, new AcpPermissionResult(new("selected", choice)), AcpJson.Default.AcpPermissionResult, CancellationToken.None));
-                    result = new(Outcome.Answered, content is null ? choice : "accept", State: ProviderAdmitted);
+                        : acp.RespondAsync(asked.NativeId, new AcpPermissionResult(new("selected", selected)), AcpJson.Default.AcpPermissionResult, CancellationToken.None));
+                    result = new(Outcome.Answered, content is null ? selected : "accept", State: ProviderAdmitted);
                 }
-                catch (Exception e) when (e is not OutOfMemoryException) { result = new(Outcome.Unknown, choice, "outcome-unknown:" + e.GetType().Name); }
+                catch (Exception e) when (e is not OutOfMemoryException) { result = new(Outcome.Unknown, content is null ? selected : choice, "outcome-unknown:" + e.GetType().Name); }
                 lock (gate)
                 {
                     holdPrompts--;
@@ -1364,6 +1365,23 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // The question a form for this tool call is, in this session: what the host names when it answers the ask_user it read from the events.
     public static Guid FormQuestionId(string session, string toolCall) =>
         new(SHA256.HashData(Encoding.UTF8.GetBytes($"acp-form|{session}|{toolCall}")).AsSpan(0, 16));
+    // The offered option a permission answer selects: its optionId as given, or the host's approval {"decision":"approve"|"deny"} (only that
+    // field) as the offered allow_once or reject_once option (N7c1, #9730). Never an "always" option. Null when it selects none.
+    static string? Offered(string payload, IReadOnlyList<AcpOption> options)
+    {
+        if (options.Any(o => o.Id == payload)) { return payload; }
+        string? decision;
+        try
+        {
+            using var doc = JsonDocument.Parse(payload);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || root.EnumerateObject().Count() != 1 || !root.TryGetProperty("decision", out var d) || d.ValueKind != JsonValueKind.String) { return null; }
+            decision = d.GetString();
+        }
+        catch (JsonException) { return null; }
+        var kind = decision switch { "approve" => "allow_once", "deny" => "reject_once", _ => null };
+        return kind is null ? null : options.FirstOrDefault(o => o.Kind == kind)?.Id;
+    }
     // A form answer's content: a JSON object naming only the form's own fields (any of them; the agent checks it against its schema). Null otherwise.
     static JsonElement? FormContent(string payload, IReadOnlyList<string> fields)
     {
