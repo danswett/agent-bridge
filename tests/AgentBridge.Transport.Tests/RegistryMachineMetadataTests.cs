@@ -10,9 +10,9 @@ namespace AgentBridge.Transport.Tests;
 public sealed class RegistryMachineMetadataTests
 {
     const string At = "2026-12-01T20:00:00Z";
-    const string Machine = $$"""{"o":[[1,"{{At}}","person-claim","untrusted","known"],[2,"{{At}}","host-observed","untrusted","known"]],"identity":[0,{"role":"agents","hostVersion":"0.1.1+abc"}],"load":[1,{"cpuPercent":50,"cores":8,"availableMemoryMiB":8192,"totalMemoryMiB":16384}],"connectivity":[1,{"hostOnline":true,"relayOnline":false,"lastSeen":"2026-12-01T19:59:30Z"}],"counts":[1,{"working":2,"waiting":1,"idle":0,"ending":0,"complete":true}]}""";
+    public const string Machine = $$"""{"o":[[1,"{{At}}","person-claim","untrusted","known"],[2,"{{At}}","host-observed","untrusted","known"]],"identity":[0,{"role":"agents","hostVersion":"0.1.1+abc"}],"load":[1,{"cpuPercent":50,"cores":8,"availableMemoryMiB":8192,"totalMemoryMiB":16384}],"connectivity":[1,{"hostOnline":true,"relayOnline":false,"lastSeen":"2026-12-01T19:59:30Z"}],"counts":[1,{"working":2,"waiting":1,"idle":0,"ending":0,"complete":true}]}""";
 
-    static JsonElement Record(string machine) => JsonDocument.Parse(
+    public static JsonElement Record(string machine) => JsonDocument.Parse(
         $$"""{"v":1,"machine":"machine","epoch":"0123456789abcdef","seq":1,"at":"{{At}}","truncated":false,"sessions":[{"id":"0123456789abcdef","node":"agent_bridge_0123456789abcdef","state":"idle","since":"{{At}}"}],"machineMetadata":{{machine}}}""").RootElement.Clone();
 
     static string? Check(string machine)
