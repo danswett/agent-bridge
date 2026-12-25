@@ -163,6 +163,13 @@ public static partial class LaunchProtocol
     [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,127}$")]
     private static partial Regex Tuning();
 
+    // An effort name as agent-ha-bridge filters one: what the host offers (LaunchService) and all a headless keeper accepts (#8457).
+    // Never a TOML or JSON literal, so as a Codex value it is only ever read as the name.
+    public static bool IsEffort(string? value) => value is not null && EffortName().IsMatch(value) && value is not ("true" or "false" or "inf" or "nan");
+
+    [GeneratedRegex(@"\A[a-z][a-z0-9_-]{0,31}\z")]
+    private static partial Regex EffortName();
+
     public const int MaxRole = 64;
 
     public static bool IsRole(string? value) => value is not null && RoleName().IsMatch(value);

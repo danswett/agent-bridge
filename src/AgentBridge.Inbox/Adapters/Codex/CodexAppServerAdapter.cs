@@ -13,7 +13,7 @@ namespace AgentBridge.Inbox.Adapters.Codex;
 // request_user_input reaches a client however the model called it (seen live Dec 16: a TUI session wrote the call to its rollout
 // only as code-mode JavaScript), is an open question bound to its turn, with its questions and options as data. It is
 // answered by AnswerAsync with the request's own response.
-public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string version = "1", int capacity = CodexAppServerAdapter.Capacity, string? model = null, bool plan = false, string? approvalPolicy = null) : IInboxAdapter
+public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string version = "1", int capacity = CodexAppServerAdapter.Capacity, string? model = null, bool plan = false, string? approvalPolicy = null, string? effort = null) : IInboxAdapter
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
@@ -272,7 +272,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             if (writing is not null || current is not null || quiesced || lost || held.Count == 0) { return; }
             (writing, op) = (held[0], held[0]);
             held.RemoveAt(0); earlyContent.Clear(); earlyEnd.Clear(); secretOnly.Clear();
-            (start, op.Payload) = (new(threadId!, [new("text", Encoding.UTF8.GetString(op.Payload!.Value.Span))], planModel is { } planned ? new("plan", new(planned)) : null), null);
+            (start, op.Payload) = (new(threadId!, [new("text", Encoding.UTF8.GetString(op.Payload!.Value.Span))], planModel is { } planned ? new("plan", new(planned, effort)) : null, effort), null);
         }
         string id;
         try { id = (await rpc.RequestAsync("turn/start", start, CodexJson.Default.CodexTurnStart, default)).GetProperty("turn").GetProperty("id").GetString() ?? throw new KeyNotFoundException(); }

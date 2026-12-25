@@ -114,6 +114,9 @@ public sealed class KeeperMainTests
         var planning = codex with { Model = "gpt-6.1-sol", Plan = true };
         Assert.Equal(planning, KeeperArguments.Parse(planning.ToArguments()));
         Assert.Equal(["--mode", "plan"], planning.ToArguments().TakeLast(2));
+        var effort = planning with { Effort = "xhigh" };
+        Assert.Equal(["--effort", "xhigh", "--agent", "codex", "--mode", "plan"], effort.ToArguments().TakeLast(6));
+        Assert.Equal(effort, KeeperArguments.Parse(effort.ToArguments()));
         // Named, it is still Copilot: the host may write it either way.
         Assert.Equal(copilot, KeeperArguments.Parse([.. copilot.ToArguments(), "--agent", "copilot"]));
     }
@@ -138,6 +141,18 @@ public sealed class KeeperMainTests
         { "mode-twice", "keeper:bad-arguments", Codex("allowAll", "--mode", "plan", "--mode", "plan") },
         { "agent-twice", "keeper:bad-arguments", Codex("allowAll", "--agent", "codex") },
         { "unknown-agent", "keeper:bad-arguments", ["--request", Request.ToString("D"), "--nonce", Nonce.ToString("D"), "--cwd", Cwd, "--permissions", "allowAll", "--agent", "claude"] },
+        // #8457: a Codex effort is only a name the launch tuning offers (LaunchProtocol.IsEffort), so nothing else ever reaches Codex.
+        { "effort-empty", "keeper:bad-arguments", Codex("allowAll", "--effort", "") },
+        { "effort-upper", "keeper:bad-arguments", Codex("allowAll", "--effort", "HIGH") },
+        { "effort-newline", "keeper:bad-arguments", Codex("allowAll", "--effort", "high\nmodel=x") },
+        { "effort-trailing-newline", "keeper:bad-arguments", Codex("allowAll", "--effort", "high\n") },
+        { "effort-json", "keeper:bad-arguments", Codex("allowAll", "--effort", "high\",\"model\":\"x") },
+        { "effort-space", "keeper:bad-arguments", Codex("allowAll", "--effort", "high model_reasoning_summary=none") },
+        { "effort-assign", "keeper:bad-arguments", Codex("allowAll", "--effort", "x=y") },
+        { "effort-flag", "keeper:bad-arguments", Codex("allowAll", "--effort", "-c") },
+        { "effort-bool", "keeper:bad-arguments", Codex("allowAll", "--effort", "true") },
+        { "effort-long", "keeper:bad-arguments", Codex("allowAll", "--effort", new string('h', 33)) },
+        { "effort-twice", "keeper:bad-arguments", Codex("allowAll", "--effort", "high", "--effort", "high") },
     };
 
     [Theory, MemberData(nameof(NotACodexLaunch))]

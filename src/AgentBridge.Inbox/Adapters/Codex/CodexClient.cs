@@ -75,7 +75,9 @@ public sealed record CodexClientInfo(string Name, string Title, string Version);
 public sealed record CodexThreadStart(string Cwd, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Model = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ApprovalPolicy = null);
 public sealed record CodexText(string Type, string Text);
-public sealed record CodexTurnStart(string ThreadId, IReadOnlyList<CodexText> Input, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CodexCollaborationMode? CollaborationMode = null);
+public sealed record CodexTurnStart(string ThreadId, IReadOnlyList<CodexText> Input, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CodexCollaborationMode? CollaborationMode = null,
+    // The launch's effort (#8457), TurnStartParams.effort: "for this turn and subsequent turns". Null leaves the thread's own.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Effort = null);
 // EXPERIMENTAL in the app-server protocol (TurnStartParams.collaborationMode, read from the generated schema and run live Dec 16).
 // The settings' own names are snake_case on the wire; a null effort or instructions means the mode's built-in ones.
 public sealed record CodexCollaborationMode(string Mode, CodexModeSettings Settings);
