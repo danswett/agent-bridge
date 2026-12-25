@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.RegularExpressions;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
 
@@ -59,7 +60,12 @@ internal static class Doorbell
 }
 
 // The bound incarnation: a ring settles or clears only for the process it was typed into.
-internal sealed record DoorbellTarget(string Session, int Pid, long StartedAt);
+internal sealed record DoorbellTarget(string Session, int Pid, long StartedAt)
+{
+    // #8927: a recorded incarnation against a later read of the same process (after a host restart), within SessionProcess.StartSlack.
+    internal bool Same(DoorbellTarget? other) =>
+        other is not null && other.Session == Session && other.Pid == Pid && SessionProcess.SameStart(other.StartedAt, StartedAt);
+}
 
 // Evidence from a safe point under every handoff fence, about the ring's bound incarnation (Ended is the existing
 // targetEnded proof). Null is unknown and keeps a ring pending; Since is when idle, positively empty composer and the
@@ -102,13 +108,19 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
     // Mailbox-default PR2: the probe line under a ring's claim, typing slot and doubt fences, but with no ring record, so it owes no
     // sighting and never parks the lane. A probe left whole in the box with no Enter is submitted first, as a ring's own prefix is;
     // only a `fresh` probe pastes. Chief S54 P0 (Dec 16): a recovery (not fresh) that finds only a start of the probe, or a probe whose
-    // Enter was not taken, clears the composer's own probe words (Cleared). Null: busy, or refused before any key.
+    // Enter was not taken, clears the composer's own probe words (Cleared). #8543 review: an agent has no own-text clear, so its
+    // probe whose Enter went is entered once more on an exact read instead. Null: busy, or refused before any key.
     internal DoorbellKeys? Probe(string session, string text, Func<bool> still, Func<bool> enter, bool fresh = true) => InboxOwns(session) ? null : Claimed<DoorbellKeys?>(session, null, sound =>
         composer.SubmitOwnPrefix(session, text, () => enter() && sound()) switch
         {
             true => DoorbellKeys.Submitted,
             null => DoorbellKeys.Uncertain,
-            false when !fresh => composer.ClearOwn(session, text, () => enter() && sound()) switch { true => DoorbellKeys.Cleared, null => DoorbellKeys.Uncertain, false => null },
+            false when !fresh => composer.ClearOwn(session, text, () => enter() && sound()) switch
+            {
+                true => DoorbellKeys.Cleared,
+                null => DoorbellKeys.Uncertain,
+                false => composer.ReenterOwn(session, text, () => enter() && sound()) switch { true => DoorbellKeys.Submitted, null => DoorbellKeys.Uncertain, false => null },
+            },
             false => composer.CanType(session, text) && still() && sound() ? composer.Type(session, text, () => still() && sound(), () => enter() && sound()) : null,
         });
 
@@ -192,6 +204,16 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
         }
     }
 
+    // A Submitted ring whose keys are done and whose proof window is still open: the pump reads its transcript on a session change.
+    internal bool AwaitingSighting(string session)
+    {
+        lock (store.SessionLock(session))
+        {
+            return journal.Rings(session).FirstOrDefault(r => r.Pending) is { } ring && submitted.ContainsKey(ring.Id) &&
+                lastKey.TryGetValue(ring.Id, out var key) && key != DateTimeOffset.MaxValue && time.GetUtcNow() - key < SubmitProof;
+        }
+    }
+
     // A consumed user message: it settles at most one ring and changes no message state.
     internal bool Sighted(DoorbellTarget target, string consumed, long position)
     {
@@ -200,7 +222,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             var now = time.GetUtcNow();
             var ring = journal.Rings(target.Session).Where(r =>
                 (r.Pending || r.State == "ring-retired" && r.Reason != "not-typed" && now - r.Closed!.Value < LateSighting) && r.Pid == target.Pid &&
-                r.StartedAt == target.StartedAt && position > r.Position && Words(target.Session, r).Contains(consumed))
+                SessionProcess.SameStart(r.StartedAt, target.StartedAt) && position > r.Position && Words(target.Session, r).Contains(consumed))
                 .OrderByDescending(r => r.Pending).FirstOrDefault(); // a reused tag (NextTag) settles the live ring, not a stale retired one
             if (ring is null) { return false; }
             journal.CloseRing(target.Session, ring, "ring-settled");
@@ -217,7 +239,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
             // A rejected ring line or a failed journal write leaves the pending ring unknown: nothing retires or presses Enter.
             if (journal.RingsDamaged || journal.Uncertain) { return "doorbell-parked"; }
             if (journal.Rings(target.Session).FirstOrDefault(r => r.Pending) is not { } ring) { return "clear"; }
-            if (ring.Pid != target.Pid || ring.StartedAt != target.StartedAt) { return "doorbell-parked"; }
+            if (ring.Pid != target.Pid || !SessionProcess.SameStart(ring.StartedAt, target.StartedAt)) { return "doorbell-parked"; }
             if (lane.Ended == true) { journal.CloseRing(target.Session, ring, "ring-retired", "target-ended"); return "target-ended"; }
             // The 120 s window counts from the later of the ring record and its last key, covering a delayed transcript append.
             var since = new[] { lane.Since, ring.At, lastKey.GetValueOrDefault(ring.Id) }.Max();
@@ -336,7 +358,7 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
         {
             if (journal.RingsDamaged || journal.Uncertain) { return "doorbell-parked"; }
             if (journal.Rings(rung.Session).FirstOrDefault(r => r.Pending) is not { } ring) { return "clear"; }
-            if (ring.Pid != rung.Pid || ring.StartedAt != rung.StartedAt || Spent(ring) is not { } from || time.GetUtcNow() - from < ParkBound) { return "doorbell-parked"; }
+            if (ring.Pid != rung.Pid || !SessionProcess.SameStart(ring.StartedAt, rung.StartedAt) || Spent(ring) is not { } from || time.GetUtcNow() - from < ParkBound) { return "doorbell-parked"; }
             journal.CloseRing(rung.Session, ring, "ring-retired", "lane-clear");
             return "park-timeout";
         }

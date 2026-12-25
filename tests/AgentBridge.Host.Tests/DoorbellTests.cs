@@ -137,9 +137,119 @@ public sealed class DoorbellTests : IDisposable
         }
         composer.WidthFits = true;
         Assert.Equal("rung", ringer.Ring(target, 5));
+        // Q12 P2 (#8814): a recorded ring is intent, not notification; only its sighting (ring-settled) closes unrung.
+        Assert.True(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+        Assert.True(ringer.Sighted(target, composer.Typed[^1], 6));
         Assert.False(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
         using var reopened = Journal(lines);
         Assert.False(reopened.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+    }
+
+    // #8822 review: mail a sighted ring announced stays announced when a later, wider pointer is refused for width.
+    [Fact]
+    public void A_width_refusal_after_a_sighted_ring_leaves_the_announced_mail_rung()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        var first = Item(); store.Accept(first, "agent", "normal");
+        Assert.Equal("rung", RingAndSettle(ringer));
+        var second = Item(); store.Accept(second, "agent", "normal");
+        composer.WidthFits = false; time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal("doorbell-width", ringer.Ring(target, ++position));
+        Assert.False(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+        Assert.True(journal.MailboxOutcome(second.Request, S, second.Sender)!.Unrung);
+    }
+
+    // #8822 review: journal times are whole milliseconds and a ring has no journal order, so a ring sighted in the same
+    // millisecond mail expired is a tie. The fixed tie rule: the ring wins, so a tie never hides mail (it reads rung).
+    [Fact]
+    public void A_ring_sighted_in_the_same_millisecond_mail_expired_wins_the_tie_and_the_mail_reads_rung()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        store.Accept(Item(), "agent", "normal");
+        var expired = Item(); store.Accept(expired, "agent", "fyi");
+        composer.WidthFits = false;
+        Assert.Equal("doorbell-width", ringer.Ring(target, ++position));
+        time.Advance(TimeSpan.FromDays(1));
+        Assert.Equal(1, store.Expire(S));
+        store.Accept(Item(), "agent", "normal");
+        composer.WidthFits = true;
+        Assert.Equal("rung", RingAndSettle(ringer));
+        var ring = Assert.Single(journal.Rings(S));
+        var m = journal.Mailbox(S).Single(e => e.Id == expired.Request).M;
+        Assert.True(ring.First <= m && m <= ring.Last);
+        Assert.False(journal.MailboxOutcome(expired.Request, S, expired.Sender)!.Unrung);
+        using var replayed = Journal(lines); Open(replayed);
+        Assert.False(replayed.MailboxOutcome(expired.Request, S, expired.Sender)!.Unrung);
+    }
+
+    // #8822 review: a sidecar loaded after a long downtime is pruned and rewritten, but a range naming unread mail no
+    // sighted ring announced is kept however old.
+    [Theory, InlineData(false), InlineData(true)]
+    public void A_stale_unrung_range_is_pruned_on_load_unless_it_still_names_unannounced_mail(bool announced)
+    {
+        var sidecar = Path.Combine(folder, "mailbox", "unrung.txt");
+        int Ranges() => File.ReadAllLines(sidecar).Count(l => !l.StartsWith("mac ", StringComparison.Ordinal));
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        var mail = Item(); store.Accept(mail, "agent", "normal");
+        composer.WidthFits = false;
+        Assert.Equal("doorbell-width", ringer.Ring(target, ++position));
+        composer.WidthFits = true;
+        if (announced) { Assert.Equal("rung", RingAndSettle(ringer)); }
+        Assert.Equal(1, Ranges());
+        time.Advance(TimeSpan.FromDays(9));
+        using var reopened = Journal(lines); Open(reopened);
+        Assert.Equal(announced ? 0 : 1, Ranges());
+        Assert.Equal(!announced, reopened.MailboxOutcome(mail.Request, S, mail.Sender)!.Unrung);
+    }
+
+    // Q12 (#8822): a ring recorded before its keys that then fails (keys uncertain, or a crash before any key) never notified
+    // anyone, so the mail it covers stays unrung, in this process and after a restart that recovers the ring pending.
+    [Fact]
+    public void A_covering_ring_that_parks_or_is_recovered_pending_leaves_the_mail_unrung()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        var first = Item(); store.Accept(first, "agent", "normal");
+        composer.WidthFits = false;
+        Assert.Equal("doorbell-width", ringer.Ring(target, 1));
+        composer.WidthFits = true; composer.Keys = DoorbellKeys.Uncertain;
+        Assert.Equal("doorbell-parked", ringer.Ring(target, 2));
+        Assert.True(Assert.Single(journal.Rings(S)).Pending);
+        Assert.True(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+        using var recovered = Journal(lines);
+        Open(recovered);
+        Assert.True(Assert.Single(recovered.Rings(S)).Pending);
+        Assert.True(recovered.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+    }
+
+    // Q12 P1 (#8822 at 657e22db): an older host replaying an unrung journal record took it as mailbox damage, and its dispatch then dropped
+    // another session's restored typed enqueue with its payload. Width refusals write no journal byte, so what any older reader parses is
+    // the journal it already knew; read without the sidecar (an older host ignores it), nothing is damaged and the typed enqueue still delivers.
+    [Fact]
+    public async Task A_downgraded_reader_without_the_sidecar_sees_no_damage_and_another_sessions_typed_enqueue_still_delivers()
+    {
+        var b = Item() with { Target = "s2", Address = "s2" };
+        byte[][] before;
+        using (var journal = Journal())
+        {
+            journal.Write(b.Target, new DeliveryHeader(b.Sender.From, b.Request.ToString("D"), null, b.At, "normal", 0), b.Body, DeliveryState.Enqueued);
+            var (store, ringer) = Open(journal);
+            var a = Item(); store.Accept(a, "agent", "normal");
+            before = lines.Select(l => l.ToArray()).ToArray();
+            composer.WidthFits = false;
+            Assert.Equal("doorbell-width", ringer.Ring(target, 1)); Assert.Equal("doorbell-width", ringer.Ring(target, 2));
+            Assert.True(journal.MailboxOutcome(a.Request, S, a.Sender)!.Unrung);
+        }
+        Assert.Equal(before, lines);
+        File.Delete(Path.Combine(folder, "mailbox", "unrung.txt"));
+        using var downgraded = Journal(lines);
+        Assert.False(downgraded.MailboxDamaged);
+        Assert.Equal("mailboxed", Assert.Single(downgraded.Mailbox(S)).State);
+        var typed = new List<string>();
+        var lane = new DeliveryLaneScheduler(downgraded, new DeliveryGate(time), _ => (true, true), (_, h, _) => { typed.Add(h.Id); return Task.CompletedTask; }, _ => { }, time);
+        lane.Restore([b], _ => (() => true, () => false));
+        Assert.True(lane.HasPending("s2"));
+        Assert.Equal(LaneResult.HandedOff, await lane.DeliverNextAsync("s2"));
+        Assert.Equal([b.Request.ToString("D")], typed);
     }
 
     // #6669 slice 2: a console too narrow for the full pointer gets the compact one, which names no id, only when the session's own chain

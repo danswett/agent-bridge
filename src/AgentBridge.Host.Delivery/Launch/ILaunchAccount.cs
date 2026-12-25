@@ -16,4 +16,12 @@ public interface ILaunchAccount
 {
     // expectedLogin is launch.copilotAccount; null asks only for a valid token with quota.
     Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken);
+
+    // auth is launch.copilotAuth (#6893): which credential the child spends.
+    Task<LaunchAccount> CheckAsync(string? expectedLogin, CopilotAuth auth, CancellationToken cancellationToken) => CheckAsync(expectedLogin, cancellationToken);
 }
+
+// launch.copilotAuth (#6893): Auto spends COPILOT_GITHUB_TOKEN when it is set and the Copilot CLI's own
+// sign-in when it is not; Pat and Cli each spend only the one. Either is checked the same way and handed
+// to the child as COPILOT_GITHUB_TOKEN. A token that is set but fails never switches to the sign-in.
+public enum CopilotAuth { Auto, Pat, Cli }

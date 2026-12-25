@@ -62,6 +62,21 @@ public sealed class ResumeTranscriptTests : IDisposable
         Assert.Equal(listed, found);
     }
 
+    // #4795: the resume list titles a Claude session as the host does: a sidechain's or a blank name is not the session's, and control
+    // and bidirectional characters are not shown.
+    [Fact]
+    public void A_Claude_resume_title_skips_sidechain_and_blank_names_and_drops_control_and_bidi_characters()
+    {
+        Write(Path.Combine("claude", "projects", "repo", Id + ".jsonl"),
+            """{"type":"user","message":{"content":"Original prompt"}}""",
+            """{"type":"custom-title","customTitle":"My\u001b[1m \u202Ename\nhere"}""",
+            """{"type":"custom-title","customTitle":"Subagent's name","isSidechain":true}""",
+            """{"type":"custom-title","customTitle":"\u200b\u0001"}""");
+        var store = new ResumableStore(Path.Combine(root, "copilot"), Path.Combine(root, "claude"), Path.Combine(root, "codex"));
+
+        Assert.Equal("My [1m name here", Assert.Single(store.Read(["claude"])).Summary);
+    }
+
     [Fact]
     public void A_nested_user_message_tag_does_not_make_another_Copilot_event_the_first_prompt()
     {

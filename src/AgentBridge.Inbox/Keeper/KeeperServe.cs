@@ -8,6 +8,13 @@ public sealed record KeeperDrainHandle(Func<CancellationToken, Task> Start, Func
 {
     public static KeeperDrainHandle Of(KeeperDrain drain, TimeSpan interval, Action<Exception>? failed = null) =>
         new(drain.OpenAsync, drain.DrainAsync, ct => drain.RunAsync(interval, ct, failed), drain);
+
+    // Work that may send (a loaded session's rearm, #9337) runs first in the start: after the name is committed and the drain is owned.
+    public KeeperDrainHandle Before(Func<CancellationToken, Task> first)
+    {
+        var start = Start;
+        return this with { Start = async ct => { await first(ct); await start(ct); } };
+    }
 }
 
 // L3c of headless launch (inbox-contract §6; Eng's L5 ruling, Dec 13: InboxHost runs in the keeper). What the keeper does once its runtime has
@@ -18,16 +25,19 @@ public sealed record KeeperDrainHandle(Func<CancellationToken, Task> Start, Func
 public static class KeeperServe
 {
     // The host's events to its keeper, on the keeper's own pipe connection.
-    public const string Wake = "keeper.wake", End = "keeper.end";
+    public const string Wake = "keeper.wake", End = "keeper.end", EndIfBetween = KeeperEndIfBetween.Event;
     // Exit codes besides the runtime's own and KeeperMain.Refused.
-    public const int NoSession = 4, Drained = 5, StartFailed = 8, ResumeFailed = 9;
+    public const int NoSession = 4, Drained = 5, StartFailed = 8, ResumeFailed = 9, ModeRefused = 10;
     // The keeper's log line (to its stderr, which the host logs) when the session it was spawned to resume could not be loaded.
     public const string ResumeFailedCode = "[keeper-resume-failed]";
+    // #9322: the keeper's log line when the launch's mode was refused or not offered, so the launch ended before its first prompt.
+    public const string ModeRefusedCode = "[keeper-mode-refused]";
 
     // failed: a drain pass that threw (a wake's, the timer's or the start's, the start's being fatal); the keeper keeps serving otherwise.
     public static async Task<int> RunAsync(Func<CancellationToken, Task> negotiate, Func<string?> sessionId, Task<int> exited,
         Func<string, CancellationToken, Task<string?>> nameSession, Func<string, KeeperDrainHandle?> openDrain, ChannelReader<string> hostEvents,
-        Func<Task> endRuntime, CancellationToken ct = default, Action<Exception>? failed = null, Func<int, int>? runtimeExited = null)
+        Func<Task> endRuntime, CancellationToken ct = default, Action<Exception>? failed = null, Func<int, int>? runtimeExited = null,
+        Func<CancellationToken, Task<bool>>? endIfBetween = null)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         // The host's end is heard from the first moment, including while negotiation or a pass waits on the runtime. Wakes before the drain
@@ -35,7 +45,7 @@ public static class KeeperServe
         Action? wake = null;
         // Outstanding workers only: a wake's pass leaves the set when it finishes, so a long-lived keeper holds no history.
         var passes = new HashSet<Task>();
-        var ended = Listen(hostEvents, () => Volatile.Read(ref wake)?.Invoke(), stop.Token);
+        var ended = Listen(hostEvents, () => Volatile.Read(ref wake)?.Invoke(), endIfBetween, stop.Token);
         KeeperDrainHandle? drain = null;
         var runtimeEnded = false;
         async Task EndRuntime() { if (!runtimeEnded) { runtimeEnded = true; await endRuntime(); } }
@@ -128,10 +138,14 @@ public static class KeeperServe
         catch (OperationCanceledException) { }
     }
 
-    // A headless session's prompt failures in the keeper's log under fixed codes (CopilotAcpAdapter): each error answer, the fault the keeper
-    // raises, and its recovery. The words are ours; the agent's error text is never logged.
-    public static async Task LogFaultsAsync(IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> events, Action<string> log, CancellationToken ct)
+    // A headless session's prompt failures in the keeper's log under fixed codes (CopilotAcpAdapter): each error answer, an answer that could
+    // not be read or never can be (the transport closed), the fault the keeper raises, and its recovery. The words are ours; the agent's error
+    // text is never logged. FABLE-KEEPER-TURN-NEVER-ENDS item 3: after each failure line, the ACP trace's lines since the last such dump
+    // (frame shapes and the runtime's stderr, AcpTrace), so a turn that never ends shows whether the answer was an error, unreadable or absent.
+    public static async Task LogFaultsAsync(IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> events, Action<string> log, CancellationToken ct,
+        Func<long, IReadOnlyList<(long Seq, string Line)>>? trace = null)
     {
+        long dumped = 0;
         try
         {
             await foreach (var e in events.WithCancellation(ct))
@@ -140,12 +154,32 @@ public static class KeeperServe
                 {
                     "prompt-error" => "acp-prompt-error: the prompt goes again after a backoff",
                     "turn-end:error" => "acp-prompt-error: the turn ended on an error",
+                    "unknown" => "acp-prompt-unknown: no readable answer (malformed, or the transport closed)",
                     "fault:prompt-failed" => "acp-prompt-failed: prompts keep failing",
                     "fault:prompt-stalled" => "acp-prompt-stalled: a prompt has shown no progress",
                     "recovered" => "acp-recovered",
                     _ => null,
                 };
-                if (code is not null) { log($"keeper: {code} ({e.TurnId ?? "-"})"); }
+                if (code is null) { continue; }
+                log($"keeper: {code} ({e.TurnId ?? "-"})");
+                if (e.Kind == "recovered" || trace is null) { continue; }
+                foreach (var (seq, line) in trace(dumped)) { log($"keeper: acp-trace: {line}"); dumped = seq; }
+            }
+        }
+        catch (Exception) when (!ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) { }
+    }
+
+    // keeper.attention (#7646 PR 2): the adapter's fault raised to the host as the session's Error attention (acp-prompt-failed or
+    // acp-prompt-stalled), and cleared (null) once it recovers.
+    public static async Task RaiseFaultsAsync(IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> events, Func<string?, CancellationToken, Task> raise, CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var e in events.WithCancellation(ct))
+            {
+                if (e.Kind is "fault:prompt-failed" or "fault:prompt-stalled") { await raise("acp-" + e.Kind["fault:".Length..], ct); }
+                else if (e.Kind == "recovered") { await raise(null, ct); }
             }
         }
         catch (Exception) when (!ct.IsCancellationRequested) { }
@@ -157,8 +191,9 @@ public static class KeeperServe
         try { await started; return true; }
         catch (Exception) { return false; }
     }
-    // True when the host asked the keeper to end; false never (a closed connection leaves the keeper running until cancelled).
-    static async Task<bool> Listen(ChannelReader<string> events, Action wake, CancellationToken ct)
+    // True when the host asked the keeper to end, or to end between turns (#9148) and endIfBetween found none open (it answers the host
+    // either way); false never (a closed connection leaves the keeper running until cancelled). Without endIfBetween that request is ignored.
+    static async Task<bool> Listen(ChannelReader<string> events, Action wake, Func<CancellationToken, Task<bool>>? endIfBetween, CancellationToken ct)
     {
         try
         {
@@ -166,12 +201,20 @@ public static class KeeperServe
             {
                 if (name == End) { return true; }
                 if (name == Wake) { wake(); }
+                if (name == EndIfBetween && endIfBetween is not null && await Asked(endIfBetween, ct)) { return true; }
             }
         }
         // A connection that failed is a lost wake, never an end: the keeper keeps draining on its timer.
         catch (Exception) when (!ct.IsCancellationRequested) { }
         await Task.Delay(Timeout.Infinite, ct);
         return false;
+    }
+
+    // A decision that failed ended nothing: the keeper keeps listening, so the host's keeper.end is still heard.
+    static async Task<bool> Asked(Func<CancellationToken, Task<bool>> endIfBetween, CancellationToken ct)
+    {
+        try { return await endIfBetween(ct); }
+        catch (Exception) when (!ct.IsCancellationRequested) { return false; }
     }
 
     static async Task Pass(Func<Task> pass, Action<Exception>? failed)
