@@ -39,4 +39,57 @@ public sealed class KeeperWatchTests
         var line = KeeperWatch.Check(("acp-turn-9", T0, 17), T0.AddMinutes(123), After, ref reported, (op, T0.AddMinutes(-5)))!;
         Assert.Contains($"has run 123 min with 17 prompt(s) held behind it; the oldest, op {op:D}, has waited 128 min;", line);
     }
+
+    // #8600 (Eng R7b): mail queued past the bound is warned of once per op, whether or not a turn is running; report-only.
+    [Fact]
+    public void An_op_queued_past_the_bound_is_warned_of_once_whatever_the_turn()
+    {
+        var warned = new List<Guid>();
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        string? At(int minutes, Guid? op, int since = 0) =>
+            KeeperWatch.CheckOldest(op is { } o ? (o, T0.AddMinutes(since)) : null, T0.AddMinutes(minutes), After, warned);
+
+        Assert.Null(At(29, a));
+        Assert.Null(At(40, null));
+        Assert.Equal($"{KeeperWatch.OldCode} op {a:D} has been queued 30 min without delivery. "
+            + "End or restart the session if it is stuck.", At(30, a));
+        Assert.Equal([a], warned);
+        Assert.Null(At(90, a));
+        // Once a is delivered, the next oldest gets its own warning at its own bound.
+        Assert.Null(At(100, b, since: 80));
+        Assert.Contains($"op {b:D} has been queued 31 min", At(111, b, since: 80));
+        Assert.Null(At(200, b, since: 80));
+    }
+
+    // Q17 on #8657: an op that stops being the oldest and becomes it again (unsupported, then retried) is not warned of twice.
+    [Fact]
+    public void An_op_that_is_oldest_again_is_not_warned_of_twice()
+    {
+        var warned = new List<Guid>();
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        Assert.NotNull(KeeperWatch.CheckOldest((a, T0), T0.AddMinutes(31), After, warned));
+        Assert.NotNull(KeeperWatch.CheckOldest((b, T0.AddMinutes(1)), T0.AddMinutes(32), After, warned));
+        Assert.Null(KeeperWatch.CheckOldest((a, T0), T0.AddMinutes(33), After, warned));
+        // Bounded: the earliest warned are forgotten first.
+        for (var i = 0; i < KeeperWatch.Remembered; i++) { KeeperWatch.CheckOldest((Guid.NewGuid(), T0), T0.AddMinutes(40), After, warned); }
+        Assert.Equal(KeeperWatch.Remembered, warned.Count);
+        Assert.DoesNotContain(a, warned);
+    }
+
+    // r4988423201 on #8657: the watch itself warns of overdue mail on an idle keeper (no turn running), once across many ticks.
+    [Fact]
+    public async Task The_watch_warns_of_overdue_mail_with_no_turn_running_once()
+    {
+        var op = Guid.NewGuid();
+        var lines = new List<string>();
+        var ticks = 0;
+        using var cts = new CancellationTokenSource();
+        DateTimeOffset Clock() { if (++ticks == 5) { cts.Cancel(); } return T0.AddMinutes(30 + ticks); }
+
+        await KeeperWatch.RunAsync(() => null, Clock, lines.Add, TimeSpan.FromMilliseconds(1), After, cts.Token, () => (op, T0));
+
+        Assert.Equal(5, ticks);
+        var only = Assert.Single(lines);
+        Assert.StartsWith($"{KeeperWatch.OldCode} op {op:D} has been queued 31 min", only);
+    }
 }

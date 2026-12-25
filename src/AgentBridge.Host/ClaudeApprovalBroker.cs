@@ -11,7 +11,7 @@ namespace AgentBridge.Host;
 // prompt is never replaced by a second registration; there is no verdict after the deadline (checked here, not left to the timer); and a command that
 // would be shown cut (over PreviewMax) is never answerable. The text passed in is the exact text SHOWN, after any escaping: the broker does no escaping.
 // Resolve trusts its CALLER for the principal (the sessions.answer path must pass only the authenticated one) and uses the wall clock (TimeProvider) for the deadline.
-// Constructed only through ClaudeApprovalQuestions.ForHost, when permissions.claudeApproval is on (#1003 C1); the hook client is C2.
+// Nothing constructs this yet: no pipe op, no hook, no registration, and the setting stays off.
 internal sealed partial class ClaudeApprovalBroker
 {
     public const int PreviewMax = 300;
@@ -77,14 +77,13 @@ internal sealed partial class ClaudeApprovalBroker
         return entry.Verdict.Task;
     }
 
-    // `shown` is the digest of the command the person was shown; an answer for any other is refused and does not settle the prompt. `registration`,
-    // when given, is the verdict task Register returned for the prompt the answer was for: a later registration of the same request and text is Unknown.
-    public Result Resolve(string principal, string session, string request, string shown, string verdict, Task? registration = null)
+    // `shown` is the digest of the command the person was shown; an answer for any other is refused and does not settle the prompt.
+    public Result Resolve(string principal, string session, string request, string shown, string verdict)
     {
         if (!RelayPerson().IsMatch(principal)) { return Result.Principal; }
         lock (gate)
         {
-            if (!pending.TryGetValue((session, request), out var entry) || registration is not null && registration != entry.Verdict.Task) { return Result.Unknown; }
+            if (!pending.TryGetValue((session, request), out var entry)) { return Result.Unknown; }
             if (time.GetUtcNow() >= entry.Deadline) { pending.Remove((session, request)); End(entry, null); return Result.Unknown; }
             if (!entry.Answerable) { return Result.Truncated; }
             if (!string.Equals(shown, entry.Shown, StringComparison.Ordinal)) { return Result.Shown; }
