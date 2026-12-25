@@ -363,6 +363,18 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         finally { _historyReads.Release(); }
     }
 
+    // Through the same membership check and the same two-read gate as HistoryAsync (#8316 review).
+    public async Task<HistoryResult?> KeptHistoryAsync(string id, Func<HistoryResult?> kept, CancellationToken cancellationToken = default)
+    {
+        lock (_gate)
+        {
+            if (!_entries.ContainsKey(id)) { return HistoryResult.Gone; }
+        }
+        await _historyReads.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try { return await Task.Run(kept, cancellationToken).ConfigureAwait(false); }
+        finally { _historyReads.Release(); }
+    }
+
     public bool ServesReplies => _assistantJournal is not null;
 
     // The newest page is told how many replies with words the session holds and which record is the newest's,

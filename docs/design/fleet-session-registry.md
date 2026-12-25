@@ -439,8 +439,8 @@ not the ENG290 baseline above, not rerun or claimed as new consolidation-head pe
 
 | 5,000 × 100, one-field update | p50 | p95 | p99 | bytes/op |
 |---|---|---|---|---|
-| Before (VM6) | 258 ms | 344 ms | 352 ms | ~101 MB |
-| After (VM6) | 10 ms | 25 ms | 31 ms | 2.3 MB |
+| Before (build VM) | 258 ms | 344 ms | 352 ms | ~101 MB |
+| After (build VM) | 10 ms | 25 ms | 31 ms | 2.3 MB |
 
 ## Native local roster projection
 

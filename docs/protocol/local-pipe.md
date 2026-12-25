@@ -894,6 +894,31 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 | 30 | printed, but not confirmed: the commit was refused or its reply was lost, or the ingest log could not record the print so nothing was committed; a later read serves the page again if it is still unread |
 | 31 | the page could not be printed (including to a pipe whose reader has closed, or to a redirected stdout with no usable handle) and was not committed |
 
+### `inbox.unread` and the `inbox wait` command (#9085)
+
+No doorbell is typed into an elevated session: the host refuses to type into it. Such a session waits on its own mailbox
+instead. `inbox.unread` takes only `session` and binds it to the caller's ancestry as `inbox.read` does:
+
+```json
+{ "id": 7, "op": "inbox.unread", "data": { "session": "<id>" } }
+```
+
+It replies `{ text }`: the exact line a doorbell would type for the session's unread messages, with `r=0` because no ring is
+recorded (`[ab:inbox r=0 n=<n> seq=m<first>-m<last> run: agent-bridge-host inbox read --session-id <short id> --through m<last>]`),
+or `""` when nothing is unread. Like the doorbell (docs/design/doorbell-mailbox-delivery.md), `n` and the `seq` range count
+only the unread messages the next read would show: held ones, which that read only tallies, are left out, so held mail
+alone gives `""`. It reads, expires, commits and proves nothing, so it is not reader proof. Refusals are those of
+`inbox.read`; `page` or `through` is refused `request`.
+
+`agent-bridge-host inbox wait --session-id <id> [--timeout <seconds>] [--profile <name>]` sends `hello`, then asks
+`inbox.unread` every 2 seconds. Once readable mail is unread it prints that line to stdout and exits 0; the agent then runs the
+`inbox read` the line names. The timeout defaults to 600 seconds (1 to 86400) and bounds each request too: a reply after it is not acted on. Exit codes are those of `inbox read`
+(2 usage, 20–29 refusals, 31 print failed), plus:
+
+| Code | Meaning |
+|---|---|
+| 32 | no unread messages before the timeout; nothing printed |
+
 ### `keeper.register` (headless launch, L1a-2b)
 
 How a headless keeper ([inbox-contract.md](inbox-contract.md) §6 and §7.6, launch once) registers for the launch the host spawned it for:
@@ -906,8 +931,10 @@ No credential is asked for: the keeper's identity is the pipe client's process i
 anything in the request or its executable's path (a keeper usually runs from the runtime copy outside the installation, [host-launch.md](../host-launch.md)). The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
 from the process the launch row already holds. `version` is the keeper protocol version; any other than the host's is refused
 `version` (Engineering's L5 condition 3: refused, never half-served). The reply is
-`{ "result": "registered", "account", "store", "copilot" }` (the account id, the store root and the Copilot executable the keeper runs; nothing
+`{ "result": "registered", "account", "store", "copilot", "forms" }` (the account id, the store root and the Copilot executable the keeper runs; nothing
 secret, the launch's account is put in the keeper's environment at spawn) or `{ "result": "refused", "reason", "message" }`.
+`forms` (boolean) is the person's `agents.headless.forms`, read at each registration: when `false` the keeper offers the runtime no forms. It
+is additive, with no `version` change: a keeper reads an ack without it as `true`, and any other type as a bad ack.
 The switch `agents.headless.copilot` admits new launches only: an admitted keeper registers, and replays its ack, while it is off.
 Reasons: `version` (also for a keeper that sends no `version`), `headless-off` (the headless launch path is not composed on this host and `agents.headless.copilot` is off; the message
 names it), `unavailable` (the path is not composed and the switch is on), `bad-argument` (anything but exactly a `request` and a `nonce`, each
@@ -1000,6 +1027,20 @@ every later connection whose ack says the host takes it. A question whose conten
 fit, with one log line naming the question and the reason and nothing of the content. On a connection whose ack did not say so the keeper
 sends exactly the five members. A refusal of a report with `asked`, `bad-argument` included, is logged and not retried: the keeper never
 sends the question again without its content, because a version difference is told by the ack, not guessed from a refusal.
+
+**Closes: the keeper's sending side only.** On a connection whose ack said `"questionContent": true`, and on no other, the keeper also tells
+the host when a question closes or resolves on the runtime, with the five members as it reported them and one flag, never with `asked`:
+
+```json
+{ "id": 4, "op": "keeper.question", "data": { "request": "<launch request id>", "session": "<session id>", "question": "<bridge question UUID>", "epoch": "<runtime epoch UUID>", "turn": "<turn id>", "closed": true } }
+```
+
+It is sent once, only for a question whose open that same connection answered `recorded`, and never before that answer: a question that
+closes while its open is still being tried is sent nothing, and if an open already on its way is then answered `recorded` the close follows
+it. A failed close is tried again each second while that connection is the one the session is named on; a refusal is logged and not retried.
+The keeper cannot tell a reconnect to the same host from one to another host process, so once its session is named on another connection
+nothing is taken as recorded until that connection records the replayed open: a close not yet answered, and the close of a question that
+closed while disconnected, are dropped, not sent to a host that may never have had the open.
 
 ### `inbox.register` (#6156)
 
