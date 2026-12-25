@@ -1396,6 +1396,57 @@ public sealed class PushNotifierTests : IDisposable
         Assert.Empty(Received());
     }
 
+    // #10081: each device gets the watch notices its own filters want: a prompt as a question, an idle, missing or finished
+    // session as that session's finished turn. One pass gives two devices with different filters different digests.
+    [Fact]
+    public async Task Each_device_gets_only_the_watch_notices_its_filters_want()
+    {
+        var a = S("aaaaaaaa-1111", SessionStatus.Waiting, question: Q("q1")) with { StatusSince = T.AddMinutes(-6) };
+        var b = S("bbbbbbbb-2222", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, a, b);
+        Subscribe(Phone, notify: Filters());
+        Subscribe(Laptop, notify: Filters(questions: false, pins: [b.Id]));
+        notifier.NotifyWatch("2 sessions need you", "x", [
+            new WatchNotice(WatchRule.Prompt, a.Id, null, TimeSpan.FromMinutes(6), false) { Since = a.StatusSince, Question = "q1" },
+            new WatchNotice(WatchRule.Idle, b.Id, null, TimeSpan.FromMinutes(21), false) { Since = b.StatusSince }]);
+        await notifier.PumpAsync();
+
+        var received = Received().ToDictionary(r => r.Device, r => r.Notification.GetProperty("body").GetString());
+        Assert.Equal("1 waiting at a prompt: aaaaaaaa", received[Phone]);
+        Assert.Equal("1 idle with work: bbbbbbbb", received[Laptop]);
+    }
+
+    [Fact]
+    public async Task A_device_that_wants_none_of_a_watch_digest_gets_no_push()
+    {
+        var b = S("bbbbbbbb-2222", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, b);
+        Subscribe(Phone, notify: Filters());
+        notifier.NotifyWatch("1 session needs you", "1 idle with work: bbbbbbbb",
+            [new WatchNotice(WatchRule.Idle, b.Id, null, TimeSpan.FromMinutes(21), false) { Since = b.StatusSince }]);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
+    // A queued digest is refreshed against the device's filters too: once the one notice it wants clears, nothing is sent.
+    [Fact]
+    public async Task A_queued_watch_digest_is_dropped_once_the_notices_the_device_wants_have_cleared()
+    {
+        var a = S("aaaaaaaa-1111", SessionStatus.Waiting, question: Q("q1")) with { StatusSince = T.AddMinutes(-6) };
+        var b = S("bbbbbbbb-2222", SessionStatus.Idle) with { StatusSince = T.AddMinutes(-21) };
+        Start(new PushOptions { QuestionDelay = TimeSpan.FromHours(1) }, a, b);
+        Subscribe(Phone, notify: Filters());
+        sender.Connected = false;
+        notifier.NotifyWatch("2 sessions need you", "x", [
+            new WatchNotice(WatchRule.Prompt, a.Id, null, TimeSpan.FromMinutes(6), false) { Since = a.StatusSince, Question = "q1" },
+            new WatchNotice(WatchRule.Idle, b.Id, null, TimeSpan.FromMinutes(21), false) { Since = b.StatusSince }]);
+        source.Sessions.Remove(a);
+        sender.Connected = true;
+        notifier.Attach(sender);
+        await notifier.PumpAsync();
+        Assert.Empty(Received());
+    }
+
     [Fact]
     public async Task A_queued_watch_digest_is_rebuilt_with_only_the_prompts_still_waiting()
     {
