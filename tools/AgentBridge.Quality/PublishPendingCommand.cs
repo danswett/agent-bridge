@@ -14,6 +14,8 @@ static class PublishPendingCommand
     internal static readonly TimeSpan TrainInterval = TimeSpan.FromHours(4);
     // How far behind main's head the train may reach for a green commit (Eng R3, Dec 17).
     static readonly TimeSpan MaxBehind = TimeSpan.FromHours(8);
+    // A compare's workflow files (#9490), or its whole list when GitHub cut it at 300 and one may hide; ci.yml's plan guard reads the same.
+    internal const string WorkflowChanges = """if (.files | length) >= 300 then "over 300 files" else ([.files[].filename | select(startswith(".github/workflows/"))] | join(" ")) end""";
     [QualityCommand("publish-pending", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) =>
         Run(args, output, Execute, () => DateTimeOffset.Now, Thread.Sleep);
@@ -250,9 +252,25 @@ static class PublishPendingCommand
                 continue;
             Call(["api", "-X", "DELETE", $"{root}/git/refs/heads/train/{sha}"], $"deleting train/{sha} failed");
         }
+        // #9490: the train runs main's workflow on the candidate's checkout, so a workflow changed since then passes options the candidate's
+        // tools don't know (8304b85: --first-classes, every shard red). The plan guard refuses it too; here the train waits instead. Checked
+        // before the #9170 fallback so a skewed older candidate can't hold back FULL for a newer FAST-green commit after the change.
+        string? skew = null;
+        if (candidate is not null && candidate != head)
+        {
+            var changed = Call(["api", $"{root}/compare/{candidate}...{head}", "--jq", WorkflowChanges], $"couldn't compare {candidate} with main's head {head}").Trim();
+            if (changed.Length > 0)
+            {
+                skew = $"the train waits: main's workflows changed after {candidate} ({changed}), and a train runs main's workflow on its commit (#9490); it waits for a green commit after them";
+                if (untested is null || untested == candidate || (untested != head &&
+                    Call(["api", $"{root}/compare/{untested}...{head}", "--jq", WorkflowChanges], $"couldn't compare {untested} with main's head {head}").Trim().Length > 0))
+                    return skew;
+                candidate = null;
+            }
+        }
         if (candidate is null)
         {
-            var waits = $"no commit on main's line from its head {head} (R0 {r0.GetValueOrDefault(head, "none")}, R1 {r1.GetValueOrDefault(head, "none")}) {stop} ({behind} commits) has R0 and R1 green; the train waits";
+            var waits = skew ?? $"no commit on main's line from its head {head} (R0 {r0.GetValueOrDefault(head, "none")}, R1 {r1.GetValueOrDefault(head, "none")}) {stop} ({behind} commits) has R0 and R1 green; the train waits";
             // Main's pushed FULL runs stand down for main's newer head, so a busy main gives no commit both rings (no train Dec 19-21).
             // Start FULL by hand on train/<sha> for the newest FAST-green commit and return; a later check dispatches it once green.
             if (untested is null) return waits;
@@ -272,14 +290,16 @@ static class PublishPendingCommand
             if (plan.ValueKind != JsonValueKind.Undefined && Equal(Text(plan, "conclusion"), "success"))
                 return $"the train ran for {candidate} already (run {id}, {Text(run, "conclusion")}); it waits for a newer green commit";
         }
-        var daily = Read($"{root}/actions/workflows/{workflow}/runs?branch=main&event=schedule&status=completed&per_page=1",
-            ".workflow_runs[] | {id, conclusion}", "the daily ring");
-        if (daily.Length > 0 && Text(daily[0], "conclusion") is var ring && (Equal(ring, "failure") || Equal(ring, "timed_out")))
+        var rings = Read($"{root}/actions/workflows/{workflow}/{DailyRing.Schedule}", $".workflow_runs[] | {DailyRing.Select} | {{id, conclusion, created_at}}", "the daily ring")
+            .Concat(Read($"{root}/actions/workflows/{workflow}/{DailyRing.Dispatch}", $".workflow_runs[] | {DailyRing.Select} | {{id, conclusion, created_at}}", "the Ring dispatches"));
+        var (daily, stale) = DailyRing.Newest(rings, r => Text(r, "created_at"), r => Text(r, "conclusion"), now);
+        if (stale is not null) return stale;
+        if (Text(daily!.Value, "conclusion") is var ring && (Equal(ring, "failure") || Equal(ring, "timed_out")))
         {
             // The permanent win-arm64 waiver (#2454): a daily ring red only on those legs isn't red (Dec 15: one
             // app-installer (win-arm64) failure held the train 20 hours). The plan guard reads it the same way.
             var failed = Equal(ring, "failure")
-                ? Read($"{root}/actions/runs/{Number(daily[0], "id")}/jobs?filter=latest&per_page=100", ".jobs[] | {name, conclusion}", "the daily ring's jobs", true)
+                ? Read($"{root}/actions/runs/{Number(daily.Value, "id")}/jobs?filter=latest&per_page=100", ".jobs[] | {name, conclusion}", "the daily ring's jobs", true)
                     .Where(j => Equal(Text(j, "conclusion"), "failure") || Equal(Text(j, "conclusion"), "timed_out")).Select(j => Text(j, "name")).ToList()
                 : [];
             if (failed.Count == 0 || failed.Any(name => !Arm64Waiver.Waivable.Contains(name, StringComparer.Ordinal)))
