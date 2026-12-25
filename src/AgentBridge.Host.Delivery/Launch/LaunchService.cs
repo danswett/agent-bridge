@@ -351,7 +351,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             ended: (session, process) => process.StartedAt is { } at && source.ProcessOf(session) != process && !starter.Running(new Started(process.Id, at)));
         statusLedger = new LaunchStatusLedger(options.StatusFolder, this.log);
         this.attachments = attachments;
-        resumable = new ResumableStore(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.Time);
+        resumable = new ResumableStore(options.CopilotHome, options.ClaudeHome, options.CodexHome);
         var deliveryGate = gate ?? throw new ArgumentNullException(nameof(gate));
         requests = new OutcomeMemory<LaunchResult>(options.Time, options.RememberFor, deliveryGate,
             () => new LaunchResult(LaunchOutcome.Busy, "the host is preparing a departure"));
@@ -2525,7 +2525,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         pending.Add(follow);
                         preparing = follow;
                     }
-                }, plan.Launcher.Kind == AgentKind.Copilot ? processCreation : null);
+                }, plan.Launcher.Kind is AgentKind.Copilot or AgentKind.Claude ? processCreation : null);
                 created = null;
             }
             catch (Exception e)
@@ -2901,14 +2901,32 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             lock (pendingGate)
             {
-                return [.. creatingConsole is { } creating ? new[] { creating } : [], .. pending.Where(p => p.Launcher.Kind == AgentKind.Copilot && !p.Closed && p.RegisteredAt is null && starter.Running(p.Started))
-                    .Select(p => new PendingCopilotLaunch(p.SessionId, p.Started.ProcessId, p.Started.StartedAt,
-                        p.At + ((RemoteFolderTrust && p.Question == StartupQuestion.Trust) || Volatile.Read(ref p.Answering) != 0
-                            ? TimeSpan.FromTicks(Math.Max(options.FollowFor.Ticks, options.TrustFollowFor.Ticks)) : options.FollowFor)))];
+                return [.. creatingConsole is { } creating ? new[] { creating } : [], .. Starting(AgentKind.Copilot)
+                    .Select(p => new PendingCopilotLaunch(p.SessionId, p.Started.ProcessId, p.Started.StartedAt, StartingUntil(p)))];
             }
         }
         finally { processCreation.Release(); }
     }
+
+    // #9142: the same for Claude (SessionSource.PendingClaudeLaunches), with the same fencing and expiry as Copilot's.
+    public IReadOnlyList<PendingClaudeLaunch> PendingClaudeLaunches()
+    {
+        processCreation.Wait();
+        try
+        {
+            lock (pendingGate)
+            {
+                return [.. Starting(AgentKind.Claude).Select(p => new PendingClaudeLaunch(p.SessionId, p.Started.ProcessId, p.Started.StartedAt, StartingUntil(p)))];
+            }
+        }
+        finally { processCreation.Release(); }
+    }
+
+    // Under pendingGate: the launches of a kind still followed, not yet registered, whose process runs.
+    IEnumerable<Pending> Starting(AgentKind kind) => pending.Where(p => p.Launcher.Kind == kind && !p.Closed && p.RegisteredAt is null && starter.Running(p.Started));
+
+    DateTimeOffset StartingUntil(Pending p) => p.At + ((RemoteFolderTrust && p.Question == StartupQuestion.Trust) || Volatile.Read(ref p.Answering) != 0
+        ? TimeSpan.FromTicks(Math.Max(options.FollowFor.Ticks, options.TrustFollowFor.Ticks)) : options.FollowFor);
 
     // Whether a Codex session is new to a launch: not there when it started, and started after.
     bool Candidate(Pending p, string id, out SessionProcess? process)
