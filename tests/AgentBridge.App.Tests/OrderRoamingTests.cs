@@ -376,6 +376,17 @@ public sealed class OrderRoamingTests
         Assert.Equal((one, "1"), (bound, a.Roaming.Account));
     }
 
+    // A switch between reading the relay and its account is read again, so the pair is always one connection's.
+    [Fact]
+    public void A_switch_between_reading_the_relay_and_its_account_is_read_again()
+    {
+        object one = new(), two = new();
+        var relays = new Queue<object?>([one, two, two, two]);
+        var accounts = new Queue<string?>(["2", "2"]);
+        Assert.Equal((two, "2"), OrderRoaming.Connection(() => relays.Dequeue(), () => accounts.Dequeue()));
+        Assert.Equal<(object?, string?)>((null, null), OrderRoaming.Connection<object>(() => null, () => "gone"));
+    }
+
     [Fact]
     public async Task Signing_out_after_the_link_dropped_still_forgets_the_key()
     {
