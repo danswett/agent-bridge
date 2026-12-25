@@ -291,11 +291,34 @@ public sealed class OrderRoaming
     }
 
     // Follows the app's relay link: connected to an account, reconnecting, or signed out.
-    public void Follow(RelayFleetLink link, P256KeyPair key)
+    public void Follow(RelayFleetLink link, P256KeyPair key) =>
+        Follow<RelayClient>(() => link.State, () => Connection(() => link.Relay, () => link.AccountId), relay => new RelayAccountRecords(() => relay),
+            () => IdentityOf(link.DeviceId, key), h => link.Changed += h);
+
+    // The relay and its account as one connection's. The link makes a new relay client for each connection, bound to that
+    // connection's account and never reused, so the same relay read before and after the account means the account is its.
+    internal static (T? Relay, string? Account) Connection<T>(Func<T?> relay, Func<string?> account) where T : class
     {
-        // Each connection's records stay bound to it, so a cycle still in flight after a switch never reaches the next account.
-        void Update() => Saw(link.State, link.Relay, link.AccountId, () => { var relay = link.Relay; return (new RelayAccountRecords(() => relay), IdentityOf(link.DeviceId, key)); });
-        link.Changed += () => post(Update);
+        while (true)
+        {
+            var before = relay();
+            var id = account();
+            if (ReferenceEquals(before, relay())) { return before is null ? (null, null) : (before, id); }
+        }
+    }
+
+    // connection: the link's relay and account, read together; records: the account records bound to one relay.
+    internal void Follow<T>(Func<FleetState> state, Func<(T? Relay, string? Account)> connection, Func<T?, IAccountRecords> records,
+        Func<AccountKeyringIdentity?> identity, Action<Action> changed) where T : class
+    {
+        // One read of the link: the relay compared, the account taken and the records' relay are the same connection's, and
+        // each connection's records stay bound to it, so a cycle still in flight after a switch never reaches the next account.
+        void Update()
+        {
+            var (relay, account) = connection();
+            Saw(state(), relay, account, () => (records(relay), identity()));
+        }
+        changed(() => post(Update));
         post(Update);
     }
 
