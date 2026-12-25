@@ -500,7 +500,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         try
         {
             var (why, from) = ResumeSource(kept.Session);
-            if ((why ?? (from.Request != kept.Key ? "stale-source" : Adopt(kept with { Key = key }, from))) is { } refused) { return refused; }
+            // #10078 review: a key already known (the source's own, or any launch's) is refused before its spawn file is written, which would
+            // overwrite (and, refused, delete) that launch's.
+            why ??= from.Request != kept.Key ? "stale-source" : key == from.Request || Existing()?.Launch(key) is not null ? "known-request" : null;
+            if ((why ?? Adopt(kept with { Key = key }, from)) is { } refused) { return refused; }
             try { File.Delete(SpawnFile(from.Request)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             return null;
         }
