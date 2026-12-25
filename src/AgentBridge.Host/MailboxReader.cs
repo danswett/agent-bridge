@@ -84,9 +84,11 @@ internal sealed class MailboxReader
         var flight = InFlight(bound.Id);
         var unread = journal.Mailbox(bound.Id).Where(e => e.State == "mailboxed" &&
             (e.Parts || flight.Contains(e.Id) || store.Held(bound.Id, e.Id) || !store.Overdue(e)) && Hold(e, bound, out _) < 0).ToArray();
-        if (unread.Length == 0) { return new(Text: ""); }
+        // #9085 S3f: send's own ask (session omitted) also learns whether typed lines can reach its caller at all.
+        var wait = session is null && TypedRefusal?.Invoke(bound.Id) is not null ? bound.Id : null;
+        if (unread.Length == 0) { return new(Text: "", Wait: wait); }
         var line = Doorbell.Format(new(0, Math.Min(unread.Length, 999), unread.Min(e => e.M), unread.Max(e => e.M), bound.Id));
-        return line is null ? Refuse("request", $"session={bound.Id}") : new(Text: line);
+        return line is null ? Refuse("request", $"session={bound.Id}") : new(Text: line, Wait: wait);
     }, byAncestry: session is null);
 
     // Lock order: the store's session lock, then this gate. Under both the caller binds again on a fresh roster, so a

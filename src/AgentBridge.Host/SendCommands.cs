@@ -148,9 +148,14 @@ public static class SendCommands
                 await channel.HelloAsync(cut.Token);
                 reply = await channel.CallAsync(InboxReadOps.Unread, new { }, budget);
             }
-            if (reply.ValueKind == JsonValueKind.Object && reply.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String
+            if (reply.ValueKind != JsonValueKind.Object || reply.TryGetProperty("refused", out _)) { return; }
+            if (reply.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String
                 && text.GetString() is { } line && line.StartsWith("[ab:inbox ", StringComparison.Ordinal) && !line.Any(char.IsControl))
             { error.WriteLine(line); }
+            // #9085 S3f: the caller's own session refuses typed input (elevated), so no [ab:inbox] line is ever typed into it.
+            if (reply.TryGetProperty("wait", out var wait) && wait.ValueKind == JsonValueKind.String && wait.GetString() is { } id
+                && id.Length is > 0 and <= 64 && id.All(c => char.IsAsciiLetterOrDigit(c) || c == '-'))
+            { error.WriteLine($"send: typed [ab:inbox] lines cannot reach this session; run `agent-bridge-host inbox wait --session-id {id}` for its mail"); }
         }
         catch (Exception) { }
     }
