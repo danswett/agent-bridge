@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using AgentBridge.Host.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -217,6 +218,48 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
         Assert.Equal(("none", "busy"), (Verdict(second), Reason(second)));
         Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, Id("echo hi"), Shown("echo hi"), "allow"));
         Assert.Equal("allow", Verdict(await first));
+    }
+
+    // The broker refuses text that is not well-formed (a lone surrogate) with an ArgumentException: that is an ask the hook cannot be answered for, not a host fault.
+    [Fact]
+    public async Task A_command_with_a_lone_surrogate_is_none_bad_event_and_nothing_is_left_waiting()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await using var ch = await ConnectAsync(Serve(on: true));
+        var bad = Event("echo hi").Replace("echo hi", "echo \\ud800");
+
+        var reply = await ch.CallAsync(Op, new { @event = bad });
+
+        Assert.Equal(("none", "bad-event"), (Verdict(reply), Reason(reply)));
+        var ok = ch.CallAsync(Op, new { @event = Event("echo ok") });
+        await Waiting(Id("echo ok"));
+        Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, Id("echo ok"), Shown("echo ok"), "deny"));
+        Assert.Equal("deny", Verdict(await ok));
+    }
+
+    // The event value itself (not the event's inner text) carries the lone surrogate escape, so the host's read of the "event" string throws, not Read's.
+    [Fact]
+    public async Task An_event_value_with_a_lone_surrogate_is_none_bad_event_and_the_connection_still_works()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await using var ch = await ConnectAsync(Serve(on: true));
+        var reply = await ch.CallAsync(Op, new { @event = new RawJson("\"\\ud800\"") });
+
+        Assert.Equal(("none", "bad-event"), (Verdict(reply), Reason(reply)));
+        var ok = ch.CallAsync(Op, new { @event = Event("echo ok") });
+        await Waiting(Id("echo ok"));
+        Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, Session, Id("echo ok"), Shown("echo ok"), "deny"));
+        Assert.Equal("deny", Verdict(await ok));
+    }
+
+    // Written to the wire as given: the serializer would otherwise refuse, or unescape, a lone surrogate.
+    [JsonConverter(typeof(RawJsonConverter))]
+    sealed record RawJson(string Text);
+
+    sealed class RawJsonConverter : JsonConverter<RawJson>
+    {
+        public override RawJson Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) => throw new NotSupportedException();
+        public override void Write(Utf8JsonWriter writer, RawJson value, JsonSerializerOptions options) => writer.WriteRawValue(value.Text, skipInputValidation: true);
     }
 
     [Fact]

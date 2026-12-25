@@ -24,10 +24,12 @@ public sealed class LoadSamplingTests
     }
 
     [Theory]
-    [InlineData(true, false, 5)]
-    [InlineData(false, true, 5)]
-    [InlineData(false, false, 60)]
-    public async Task Disabled_relay_sharing_preserves_HA_and_local_session_collection(bool ha, bool session, int seconds)
+    [InlineData(true, false, false, 5)]
+    [InlineData(false, true, false, 5)]
+    [InlineData(false, false, false, 60)]
+    // #9712 review: the R5 host health watch rejects samples over 30 seconds old, so it keeps the five-second cadence on its own.
+    [InlineData(false, false, true, 5)]
+    public async Task Disabled_relay_sharing_preserves_HA_and_local_session_collection(bool ha, bool session, bool watch, int seconds)
     {
         using var f = new Fixture();
         if (session)
@@ -42,7 +44,7 @@ public sealed class LoadSamplingTests
         {
             LoadEnabled = false, HomeAssistant = HostSettings.Default.HomeAssistant with { Enabled = ha },
         };
-        await using var sampler = HostLoadSampling.Create(settings, source, new Table(), clock);
+        await using var sampler = HostLoadSampling.Create(settings, source, new Table(), clock, watch: watch);
         sampler.Start();
         Assert.Equal(TimeSpan.FromSeconds(seconds), await clock.Armed.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30)));
     }

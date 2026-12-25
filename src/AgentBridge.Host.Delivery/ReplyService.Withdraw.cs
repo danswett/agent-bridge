@@ -66,7 +66,18 @@ public sealed partial class ReplyService
             ConsoleScreen screen;
             try { screen = await injector.ReadScreenAsync(t.Pid); }
             catch (Exception e) { log($"could not read the screen to take back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
-            if (screen.Rows is not { } rows || Find(t.Agent, rows, rows.Count, t.Owned, screen.Cursor) is not { } box) { return "composer-unverified"; }
+            // #9003: Claude's box is proven against what the sends provably wrote, so a dialog phrase inside it is its own words.
+            var reserved = t.Agent == AgentKind.Claude ? t.Owned[..Math.Clamp(t.Typed, 0, t.Owned.Length)] : t.Owned;
+            if (screen.Rows is not { } rows) { return "composer-unverified"; }
+            if (Find(t.Agent, rows, rows.Count, reserved, screen.Cursor) is not { } box)
+            {
+                // #9061 review: a Claude box hidden only by a dialog phrase among its words that are not, character for character,
+                // the start of what was written (the whole plan, or the written start and one character more) is someone else's
+                // now. Reading its words that way only marks that loss; nothing is ever pressed through it.
+                if (t.Agent == AgentKind.Claude && ClaudeComposer.Find(rows, rows.Count, reserved, screen.Cursor, anyWords: true) is { Empty: false } seen
+                    && !seen.BeginsExactly(t.Agent, t.Owned, t.Typed)) { t.Lost = true; return ForeignDraft; }
+                return "composer-unverified";
+            }
             // CCR r4987534367: Codex shows a pasted burst only after buffering it (two to four seconds, docs/host-replies.md), so
             // an empty box it was never pressed on is believed only once it has stayed empty past that.
             if (box.Empty && t.Agent == AgentKind.Codex && !t.Pressed)
@@ -93,7 +104,8 @@ public sealed partial class ReplyService
             InjectionResult result;
             try { result = await ResumeKeysAsync(t.Pid, plan); }
             catch (Exception e) { log($"the injector failed taking back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
-            if (result.Status != InjectionStatus.Typed) { return "composer-unverified"; }
+            // #8624: a press its own fence stopped because the transcript moved meets a moved transcript, never offered again.
+            if (result.Status != InjectionStatus.Typed) { return t.Unchanged() ? "composer-unverified" : TranscriptAdvanced; }
             t.Pressed = true;
             await Task.Delay(options.PollInterval, options.Time);
         }

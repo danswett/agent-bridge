@@ -457,6 +457,21 @@ suites:
     where: ci.yml product
     status: exists
 
+  # #2925: docs Markdown and HTML are no_test_paths, so neither selects quality-tool. This focused suite runs only the
+  # docs machine-name guard on those changes (#9630's review).
+  - id: docs-machine-names
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: ['docs/**/*.md', 'docs/**/*.html', tests/AgentBridge.Quality.Tests/DocsMachineNameGuardTests.cs]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~DocsMachineNameGuardTests"
+    where: ci.yml product
+    status: exists
+
   # #2925: quality-tool has no design triggers, so a canvas-only change doesn't select it. This focused suite runs only
   # the canvas machine-name guard on those changes (#9632's review).
   - id: canvas-machine-names
