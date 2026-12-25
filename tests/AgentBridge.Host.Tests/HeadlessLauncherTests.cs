@@ -634,6 +634,9 @@ public sealed class HeadlessLauncherTests : IDisposable
 
         var reopened = Guid.NewGuid();
         Assert.Equal("stale-source", headless.Reopen(reopened, kept! with { Key = Guid.NewGuid() }));
+        // #10078 review: the source's own request as the new key is refused, its spawn settings left as they were.
+        Assert.Equal("known-request", headless.Reopen(key, kept!));
+        Assert.Equal((kept, (string?)null), headless.Reopenable(session));
         Assert.Null(headless.Reopen(reopened, kept!));
         Assert.True(Store()!.Launch(reopened)!.Suspended);
         Assert.True(Store()!.Launch(key)!.GivenUp);

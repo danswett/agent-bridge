@@ -362,7 +362,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     }
 
     // Plays HeadlessLauncher for a session whose keeper ended: its kept launch, and the adopt and resume it is reopened through.
-    sealed class Reopening(HeadlessSuspended kept) : IHeadlessLauncher
+    sealed class Reopening(HeadlessSuspended kept, Fixture f) : IHeadlessLauncher
     {
         public bool Composed => true;
         public bool AnswersPermissions { get; init; }
@@ -373,7 +373,19 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
         public (HeadlessSuspended? Kept, string? Refusal) Reopenable(string session) { Asked.Add(session); return Refusal is null ? (kept, null) : (null, Refusal); }
         public string? Reopen(Guid key, HeadlessSuspended k) { Reopened.Add((key, k)); return ReopenAnswer; }
-        public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) { Resumed.Add((start, session)); return Task.FromResult(ResumeAnswer); }
+        public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
+        {
+            Resumed.Add((start, session));
+            if (ResumeAnswer is null)
+            {
+                // The new keeper's Copilot loads it and registers, as Playing's does.
+                var started = DateTimeOffset.UtcNow;
+                f.CopilotSession(session, 7100, lockWrite: started.AddSeconds(1));
+                f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", started);
+            }
+            return Task.FromResult(ResumeAnswer);
+        }
+        public bool Owns(Guid key, SessionProcess process) => Resumed is [var (start, _)] && start.Key == key && process.Id == 7100;
     }
 
     // #10076 (owner P1): an update, a crash or a reboot ended a headless session's keeper; its input is still the inbox's. A resume from
@@ -390,12 +402,13 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [InlineData("unapproved", "workspace")]
     [InlineData("resume-fails", "its keeper ended without loading the session")]
     [InlineData("running", LaunchService.StillHeadlessReason)]
+    [InlineData("no-account", "no account (test)")]
     public async Task A_headless_session_whose_keeper_ended_is_reopened_headless(string how, string? expected)
     {
         if (how == "running") { Live(Session, 7400); await source.RefreshAsync(); }
         var ended = Guid.NewGuid();
         var kept = new HeadlessSuspended(ended, Session, how == "unapproved" ? @"C:\elsewhere" : app, "gpt-6.1-sol", how is not ("ask" or "ask-answered"), 2, "xhigh");
-        var reopening = new Reopening(kept)
+        var reopening = new Reopening(kept, f)
         {
             AnswersPermissions = how == "ask-answered",
             Refusal = how == "live" ? "live" : null,
@@ -403,7 +416,9 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             ResumeAnswer = how == "resume-fails" ? expected : null,
         };
         var launcher = Launcher(Config(), headless: reopening, headlessOn: () => how != "off", inputOwnership: new OwnedByInbox(Session),
-            account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+            account: new Account(how == "no-account" ? LaunchAccount.Refuse("no account (test)") : LaunchAccount.Allowed("fake-pat-headless")));
+        var registered = new List<(Guid, string)>();
+        launcher.RequestRegistered += (k, s) => registered.Add((k, s));
 
         var result = how == "restore"
             ? await launcher.ResumeAsync(new ResumeAsk(Session, AgentKind.Copilot, null, RestoreRecorder.RestorePrincipal))
@@ -434,8 +449,13 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             Assert.Equal((reopening.Reopened[0].Key, Session, app, "gpt-6.1-sol", kept.AllowAll, 2, "xhigh"),
                 (start.Key, session, start.Directory, start.Model, start.AllowAll, start.Depth, start.Effort));
             Assert.Equal("fake-pat-headless", start.Environment["COPILOT_GITHUB_TOKEN"]);
+            // #10078 review: its launch record is bound to the new keeper's runtime, and its registration told, only once it loaded.
+            var bound = new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { });
+            Assert.Equal(expected is null, bound.BoundTo(start.Key, Session));
+            Assert.Equal(expected is null ? [(start.Key, Session)] : [], registered);
+            Assert.False(bound.Unfinished(start.Key));
         }
-        else { Assert.True(how is "live" or "off" or "not-adopted" or "ask" or "unapproved" or "running", how); }
+        else { Assert.True(how is "live" or "off" or "not-adopted" or "ask" or "unapproved" or "running" or "no-account", how); }
     }
 
     // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
