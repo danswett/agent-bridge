@@ -22,7 +22,7 @@ public final class InMemoryPushKeyStore: PushKeyStore, @unchecked Sendable {
 }
 
 public enum PushKeyCustodyError: Error, CustomStringConvertible, CustomDebugStringConvertible {
-    case store, malformed, collision
+    case store, malformed, collision, consent
 
     public var description: String { "push key custody failed" }
     public var debugDescription: String { description }
@@ -78,8 +78,11 @@ public struct NativePushKeyCustody: Sendable {
     }
 
     /// Issues a new key pair and secret under a higher generation; the old key stops working at once.
+    /// Throws unless the binding exists with consent on; only provision grants consent.
     public func rotate(origin: String, accountId: String) throws -> PushKeyBinding {
-        try replace(origin: origin, accountId: accountId)
+        let name = Self.indexName(origin: origin, accountId: accountId)
+        guard try readIndex(name)?.consent == true else { throw PushKeyCustodyError.consent }
+        return try replace(origin: origin, accountId: accountId)
     }
 
     /// Index-gated lookup, used by the extension to pick the decryption key.
