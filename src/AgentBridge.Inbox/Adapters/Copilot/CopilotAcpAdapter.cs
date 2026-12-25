@@ -1123,6 +1123,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                     // Q25 #9644: a model turn's start supersedes our turn's idle in this first hold, so no settle can end the turn before the
                     // hold below reads it.
                     if (Text(p, "type") == "assistant.turn_start" && current is { } ours) { (ours.Idles, ours.Ending, started) = (ours.Idles + 1, false, ours); }
+                    // CCR #9644: with nothing of ours writing or running, the runtime's turn is reserved in this hold too, so no prompt is taken
+                    // before the hold below reads it.
+                    else if (Text(p, "type") == "assistant.turn_start" && writing is null && current is null && runtime is null) { Run(); }
                     break;
             }
             if (Background != before) { Emit("background", null, null); }
@@ -1156,14 +1159,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (current is { } mine) { if (mine != started) { Settling(mine, Text(p, "type"), data); } return; }
             switch (Text(p, "type"))
             {
-                case "assistant.turn_start" when runtime is null:
-                    runtime = new($"acp-run-{++runs}", Clock());
-                    var (kind, from) = RuntimeSender(pendingSource);
-                    Transcript?.Begin(kind, pendingPrompt, from);
-                    (pendingPrompt, pendingSource) = (null, null);
-                    Emit("turn-start", null, null, turnId: runtime.Id);
-                    ArmSteer();
-                    return;
+                case "assistant.turn_start" when runtime is null: Run(); return;
                 case "assistant.idle" when runtime is { } r:
                     foreach (var steered in r.Steered) { steered.Now.Settled = true; }
                     orphaned = EndUnderGate(r.Id);
@@ -1177,6 +1173,16 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         Transcript?.Flush();
         _ = Task.Run(async () => { await CloseOrphansAsync(orphaned); await PumpAsync(); });
+    }
+    // Under gate: the runtime's turn begins, with the prompt its user.message carried.
+    void Run()
+    {
+        runtime = new($"acp-run-{++runs}", Clock());
+        var (kind, from) = RuntimeSender(pendingSource);
+        Transcript?.Begin(kind, pendingPrompt, from);
+        (pendingPrompt, pendingSource) = (null, null);
+        Emit("turn-start", null, null, turnId: runtime.Id);
+        ArmSteer();
     }
     // Under gate, while our own prompt runs (#8353 keeper-turn-never-ends). CLI 1.0.128+ answers session/prompt only at session.idle, which
     // waits for the background work the turn left running (an async shell, a background agent) and has been seen never to come (the CLI's own
