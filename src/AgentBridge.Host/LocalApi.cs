@@ -321,6 +321,11 @@ public static class LocalApi
                 if (keeperTurns is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: keeper.turn isn't available on this host"); }
                 return keeperTurns.Report(channel, data, DateTimeOffset.UtcNow);
             }
+            if (op == AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Op)
+            {
+                if (keeperTurns is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: keeper.end-result isn't available on this host"); }
+                return keeperTurns.EndResult(channel, data);
+            }
             // The person's app, or a live lead session's own credential; never a worker, a script or the CLI.
             if (op == TurnCancelOp.Op)
             {

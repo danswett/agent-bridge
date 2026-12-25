@@ -372,6 +372,12 @@ public static class ProtocolVectors
             .Valid("draft-blocked", draftDeferral)
             .Valid("busy", new("busy", T0, T0, 0, false))
             .Valid("other", new("other", T0, T0, 0, false));
+        var stuck = new MailboxStuck("reader-unproven", 2, T0.AddMinutes(-12));
+        f.Record<MailboxStuck>(Host)
+            .Valid("reader-unproven", stuck)
+            .Valid("probe-unfit", new("probe-unfit", 1, T0))
+            .Valid("mailbox-unfiled", new("mailbox-unfiled", int.MaxValue, T0))
+            .Valid("unknown-reason-from-a-newer-host", new("future-reason", 1, T0));
         f.Record<MachineInfo>(Host)
             .Valid("full", Machine)
             .Valid("role", Machine with { Role = "builder" })
@@ -504,6 +510,7 @@ public static class ProtocolVectors
             .Valid("minimal", MinimalSession)
             .Reads("invalid-display-title", Broken(MinimalSession, j => j["displayTitle"] = "bad\u200btitle"))
             .Valid("draft-blocked-queue", MinimalSession with { QueueDeferral = draftDeferral })
+            .Valid("mail-stuck", MinimalSession with { MailboxStuck = stuck })
             .Valid("host-roster-with-unknown-outcomes", MinimalSession with { Machine = MachineId, Owner = new(), Pr = new(), Finished = new(), StartedAt = null })
             .Valid("transcript-file-size", MinimalSession with { TranscriptBytes = 52_428_801, TranscriptObservation = transcriptObservation })
             .Valid("transcript-unavailable", MinimalSession with { TranscriptBytesUnavailable = "not-found", TranscriptObservation = transcriptObservation })
@@ -1148,6 +1155,10 @@ public static class ProtocolVectors
         f.Record<UpdateLeaving>(Host).Valid("leaving", leaving);
         f.Record<UpdateBack>(Host).Valid("back", back);
         f.Record<UpdatePolicy>(Host).Valid("checked", policy);
+        f.Record<UpdateStatusLine>(Host)
+            .Valid("downloading", UpdateStatus.From(state, T0, TimeZoneInfo.Utc)!)
+            .Valid("could-not-switch", new UpdateStatusLine(UpdateStatusKind.CouldNotSwitch,
+                "Could not switch to 0.1.201: Code.exe (pid 42) holds files in the installation. Still on 0.1.200, which works. It tries again at the next update check."));
         f.Record<UpdateState>(Host)
             .Valid("downloading", state)
             .Valid("fleet-facts", new UpdateState
@@ -1157,6 +1168,7 @@ public static class ProtocolVectors
             })
             .Valid("waiting", state with { Phase = UpdatePhase.Waiting, Progress = null, Waiting = "a session is busy" })
             .Valid("no-app", new UpdateState { Unavailable = "the Windows app is not running" })
+            .Valid("stamped-by-the-host", state with { Status = UpdateStatus.From(state, T0, TimeZoneInfo.Utc) })
             .Valid("update-now-offered", offered)
             .Valid("update-now-held-by-the-restart-cap", offered with { CanUpdateNow = false, Busy = null, UpdateNowWhy = UpdateNowWhy.RestartCap, UpdateNowAt = T0.AddHours(6) })
             .Valid("an-update-now-waiting-for-a-turn", state with { Phase = UpdatePhase.Waiting, Progress = null, RequestNow = true, WaitingCode = UpdateWaitingCode.TurnRunning })

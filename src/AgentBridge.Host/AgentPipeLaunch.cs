@@ -225,10 +225,14 @@ public sealed class AgentPipeLaunch
         if (held.Status == EnqueueStatus.Existing)
         {
             // #9431: one a restart left failed "restarted" is matched to its audited start (same launcher id and binding) and settled.
+            // #9821: the start it proved is told even when settling its record cannot be written.
             if (held.Record is { State: LaunchRequestState.Failed, Code: "restarted" }
                 && await sessions.RecoverAgentLaunchAsync(request with { Request = LaunchId(principal, request.Request).ToString("D") },
                     principal, audit, fleet?.Input.Grant.ToString()) is { Outcome: LaunchOutcome.Started, Session: { } recovered })
-            { Save(() => store.Recovered(key, recovered)); }
+            {
+                Save(() => store.Recovered(key, recovered));
+                return new(LaunchOutcome.Started) { Session = recovered };
+            }
             return Told(store.Get(key) ?? held.Record!, LaunchId(principal, request.Request));
         }
         if (held.Status != EnqueueStatus.Added)
