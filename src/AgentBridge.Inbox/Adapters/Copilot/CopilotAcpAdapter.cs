@@ -174,6 +174,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // update replacing the last ("commands" event when it changes). Empty until the agent lists any.
     IReadOnlyList<string> commands = [];
     public IReadOnlyList<string> Commands { get { lock (gate) { return commands; } } }
+    readonly Dictionary<string, IReadOnlyList<string>> earlyCommands = new(StringComparer.Ordinal);
+    IReadOnlyList<string> Listed(JsonElement update) => update.TryGetProperty("availableCommands", out var listed) && listed.ValueKind == JsonValueKind.Array
+        ? [.. listed.EnumerateArray().Select(c => Text(c, "name")?.TrimStart('/')).OfType<string>().Where(n => n.Length > 0).Distinct().Take(capacity)] : [];
+    void ListCommands(IReadOnlyList<string> now) { if (!now.SequenceEqual(commands)) { commands = now; Emit("commands", null, null); } }
     // #8288 row 10 (N10a): the session's usage (AcpUsage), null until the runtime reports any. No event says a change: updates come with every
     // model call and would crowd the turn events out of the log, so the keeper reads it when it reports. A malformed report is dropped, and
     // the first one logged ("acp:usage-malformed").
@@ -356,6 +360,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         lock (gate)
         {
             configuring = id;
+            if (earlyCommands.TryGetValue(id, out var listedEarly)) { ListCommands(listedEarly); }
+            earlyCommands.Clear();
             Advertised(result);
             if (pendingConfig is { } e && e.Of == id) { config = e.Options; }
             permissionAdvertised |= pendingAdvertised.Contains(id);
@@ -1085,13 +1091,20 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             {
                 if (sessionId is null && loading && keptOf == resume) { kept.ApplyReplay(update); } else if (keptOf == sessionId) { kept.Apply(update, keptOf); }
             }
+            // #8425: a new session's commands can be listed before session/new answers, so before its id is known: kept by session until
+            // configuring names it (ConfigureAsync). The latest per session wins; a list never answered for is never applied.
+            if (method == "session/update" && resume is null && sessionId is null && configuring is null && Text(p, "sessionId") is { } unnamed
+                && Text(update, "sessionUpdate") == "available_commands_update" && !abandoned)
+            {
+                if (!earlyCommands.ContainsKey(unnamed) && earlyCommands.Count >= capacity) { earlyCommands.Clear(); }
+                earlyCommands[unnamed] = Listed(update);
+                return;
+            }
             // A load replays the session's commands before sessionId is set, so the session being loaded counts too.
             if (method == "session/update" && Text(p, "sessionId") is { } listing && listing == (sessionId ?? (resumeFailure is null ? resume : null))
                 && Text(update, "sessionUpdate") == "available_commands_update")
             {
-                IReadOnlyList<string> now = update.TryGetProperty("availableCommands", out var listed) && listed.ValueKind == JsonValueKind.Array
-                    ? [.. listed.EnumerateArray().Select(c => Text(c, "name")?.TrimStart('/')).OfType<string>().Where(n => n.Length > 0).Distinct().Take(capacity)] : [];
-                if (!now.SequenceEqual(commands)) { commands = now; Emit("commands", null, null); }
+                ListCommands(Listed(update));
                 return;
             }
             // #8308 review: the session's own updates (its turn's tool calls, content) read while configuring are handled once it is set.
