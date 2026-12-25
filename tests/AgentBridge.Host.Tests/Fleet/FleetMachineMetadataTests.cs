@@ -101,17 +101,53 @@ public sealed class FleetMachineMetadataTests
 
     [Theory]
     [InlineData("{}", null)]
+    [InlineData("""{"fleet":{}}""", null)]
+    [InlineData("""{"fleet":{"machineRole":null}}""", null)]
+    [InlineData("""{"fleet":{"machineRole":"general"}}""", "general")]
+    [InlineData("""{"fleet":{"machineRole":"agents"}}""", "agents")]
     [InlineData("""{"fleet":{"machineRole":"coordinators"}}""", "coordinators")]
     [InlineData("""{"fleet":{"machineRole":"ci-only"}}""", "ci-only")]
-    [InlineData("""{"fleet":{"machineRole":"Agents"}}""", null)]
-    [InlineData("""{"fleet":{"machineRole":""}}""", null)]
-    [InlineData("""{"fleet":{"machineRole":"boss"}}""", null)]
-    [InlineData("""{"fleet":{"machineRole":3}}""", null)]
-    [InlineData("""{"fleet":{"machineRole":null}}""", null)]
-    public void The_person_set_role_is_read_and_a_bad_one_is_unknown_not_a_config_error(string json, string? expected)
+    [InlineData("""{"fleet":{"machineRole":"control-plane"}}""", "control-plane")]
+    public void The_person_set_role_is_read_and_unset_or_null_is_unknown(string json, string? expected)
     {
         var (settings, problem) = HostSettings.Parse(json, "fixture-config");
         Assert.Null(problem);
         Assert.Equal(expected, settings.FleetMachineRole);
+    }
+
+    [Theory]
+    [InlineData("\"boss\"")]
+    [InlineData("\"Agents\"")]
+    [InlineData("\"\"")]
+    [InlineData("3")]
+    [InlineData("true")]
+    [InlineData("""["agents"]""")]
+    [InlineData("""{"role":"agents"}""")]
+    public void Any_other_role_value_is_a_config_problem(string value)
+    {
+        var (_, problem) = HostSettings.Parse("{\"fleet\":{\"machineRole\":" + value + "}}", "fixture-config");
+        Assert.NotNull(problem);
+        Assert.Contains("fleet.machineRole", problem);
+    }
+
+    [Fact]
+    public void Config_set_writes_a_valid_role_and_refuses_an_invalid_one_unwritten()
+    {
+        var folder = Directory.CreateTempSubdirectory("abh-machine-role-").FullName;
+        try
+        {
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            Assert.Equal(0, ConfigCommands.Run(["config", "set", "fleet.machineRole", "ci-only"], folder, output, error));
+            Assert.Equal("ci-only", HostSettings.Load(folder).Settings.FleetMachineRole);
+            var written = File.ReadAllText(Path.Combine(folder, HostSettings.FileName));
+            Assert.Equal(1, ConfigCommands.Run(["config", "set", "fleet.machineRole", "boss"], folder, output, error));
+            Assert.Equal(1, ConfigCommands.Run(["config", "set", "fleet.machineRole", "3"], folder, output, error));
+            Assert.Equal(written, File.ReadAllText(Path.Combine(folder, HostSettings.FileName)));
+            Assert.Contains("fleet.machineRole", error.ToString());
+            Assert.Equal(0, ConfigCommands.Run(["config", "unset", "fleet.machineRole"], folder, output, error));
+            Assert.Null(HostSettings.Load(folder).Settings.FleetMachineRole);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
     }
 }

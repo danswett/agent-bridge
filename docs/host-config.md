@@ -114,7 +114,7 @@ started with, except `launch.workspaces` (below): after `launch.enabled` is turn
 running host still launches for a person's devices and for Home Assistant as before. A launch that asks for a fleet name reads only
 `fleetNames.launchRule` again: it is refused if the file is there but cannot be read or parsed, or `fleetNames` is bad or its
 rule `off`; not for `launch.enabled` off or a deleted file. **Restart the host to apply such a change.**
-The same holds for `permissions.*`, `push`, `delivery.readOnly`, `sessions`, `fleet.share`, `load`, `homeAssistant.*`,
+The same holds for `permissions.*`, `push`, `delivery.readOnly`, `sessions`, `fleet.share`, `fleet.machineRole`, `load`, `homeAssistant.*`,
 `usage`, `security.roster`, `messageDelivery.mailbox`, `messageDelivery.ttlMinutes`, `replies.clearAndSend` and `relayMessages.enabled`.
 
 Read again while the host runs:
@@ -214,12 +214,14 @@ scheduled-task retirement, public publisher identity or rollout permission.
 
 `fleet.machineRole` is the person's own claim of what this machine is for: one of
 `general`, `agents`, `coordinators`, `ci-only` or `control-plane`
-([#4974](https://github.com/danswett/agent-bridge/issues/4974)). A person edits it in
-the profile config; `config set` does not accept this key. It is read, not yet
-published: nothing sends the machine's `machineMetadata` until reader negotiation and
-relay-side omission land ([#8996](https://github.com/danswett/agent-bridge/issues/8996) N3).
-Unset, not a string, or not one of those words means unknown, never empty, and is not
-a config error. It is untrusted and grants no placement, launch or routing right.
+([#4974](https://github.com/danswett/agent-bridge/issues/4974)). Set it with
+`agent-bridge-host config set fleet.machineRole <role>`, which refuses inside an agent
+session and refuses any other value unwritten; restart serve to apply it. Unset or null
+means unknown. Any other value (another word, wrong case, empty, a number, an array or
+an object) is a config problem. It is read, not yet published: nothing sends the
+machine's `machineMetadata` until reader negotiation and relay-side omission land
+([#8996](https://github.com/danswett/agent-bridge/issues/8996) N3). It is untrusted
+evidence and grants no placement, launch or routing right.
 
 ### Role catalog (`fleet.roles`)
 
@@ -430,6 +432,7 @@ and `agentMessaging.allowAllLaunchedTargets` set to `null` turns that grant off 
 | `sessionWatch.enabled` | `true` | Watch this host's sessions for a prompt waiting at least 5 minutes (R1 only), notifying the person through Web Push. Starts nothing when this or `push.enabled` is false; a non-boolean value fails config load. Read when the host starts. No agent delivery, typing, answering or ending sessions. See [session watch](design/session-watch.md) |
 | `sessionWatch.ownerRules` | `false` | Also notify the person when a session an agent launched sits idle 20 minutes without delivering (R2) or vanishes with no host end or clean exit (R3). Records each agent launch's owner under `owner-records`. A non-boolean value fails config load. Read when the host starts. |
 | `fleet.share` | `true` | Share this host's allow-listed session registry with its own account through the relay. `false` publishes an empty list: online with no sessions. Invalid or unreadable configuration disables sharing and reports a configuration problem. Restart-only; change through the existing `config set fleet.share false` command. Names come only from the host-owned fleet-name setting, never titles, prompts or folders |
+| `fleet.machineRole` | unset | The person's claim of this machine's role: `general`, `agents`, `coordinators`, `ci-only` or `control-plane`; unset or null is unknown, anything else a configuration problem. Restart-only; `config set fleet.machineRole <role>`. Read, not yet published ([machine role](#machine-role-fleetmachinerole)) |
 | `fleetNames.launchRule` | `"on"` | `"on"` allows explicit fleet names for new sessions: 1-64 ASCII `A-Za-z0-9 _.+()-` with no surrounding whitespace (`FleetNames.IsValidName` plus the launch trim check; [roster-anchor R3a](design/roster-anchor.md#6-implementation-slices-dependency-order)); `"off"` refuses named launches. Absent means on; any other value or an unreadable file fails closed. In the Windows app, Settings > **Allow fleet names for new sessions** saves this same key through the person-only local settings path. Agent sessions cannot change it. Applies to the next launch without restart; existing names, self-rename refusals and trust are unchanged |
 | `launch.enabled` | `true` | Launching from other devices at all. `false` leaves `sessions.launch` out of `hello` |
 | `launch.hiddenConsole` | `true` | Hide host-launched Windows consoles; a person at the machine can select visible consoles with `agent-bridge-host config set launch.hiddenConsole false`. Restart the host to apply; CLI sign-in stays visible |

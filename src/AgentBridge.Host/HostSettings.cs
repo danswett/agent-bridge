@@ -439,10 +439,11 @@ public sealed record HostSettings(bool RemoteApproval)
                         _ => throw new JsonException("fleet.share is not true or false"),
                     } };
                 }
-                // fleet.machineRole (#4974 R6a): read, not yet published. Unset or not a known role is unknown, never a config error.
-                if (fleet.TryGetProperty("machineRole", out var machineRole))
+                // fleet.machineRole (#4974): unset or null is unknown; any other value than the five roles is a config problem.
+                if (fleet.TryGetProperty("machineRole", out var machineRole) && machineRole.ValueKind != JsonValueKind.Null)
                 {
-                    settings = settings with { FleetMachineRole = AgentBridge.Host.Fleet.FleetMachineMetadata.Role(machineRole.ValueKind == JsonValueKind.String ? machineRole.GetString() : null) };
+                    var role = machineRole.ValueKind == JsonValueKind.String ? AgentBridge.Host.Fleet.FleetMachineMetadata.Role(machineRole.GetString()) : null;
+                    settings = settings with { FleetMachineRole = role ?? throw new JsonException("fleet.machineRole is not one of general, agents, coordinators, ci-only or control-plane") };
                 }
             }
             if (root.TryGetProperty("replies", out var replies) && replies.ValueKind == JsonValueKind.Object && replies.TryGetProperty("clearAndSend", out var clear))
