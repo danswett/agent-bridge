@@ -282,13 +282,13 @@ public sealed partial class SessionCardViewModel : Observable
     public bool Attributed => Voice.Attributed;
     public string Speaker => Attributed ? "Main agent" : AgentName;
     HistoryPart? HeldReply => stored?.ReplyFor(session.Activity.ResponseTurn ?? session.Activity.Turn);
-    public string Response => !string.IsNullOrEmpty(session.Activity.ResponseId) && stored is not null
-        ? (stored.RepliesFor(session.Activity.ResponseTurn ?? session.Activity.Turn) is { Length: > 0 } replies ? replies : Voice.Response ?? "")
+    public string Response => (!string.IsNullOrEmpty(session.Activity.ResponseId) || !string.IsNullOrEmpty(session.Activity.ResponseRef)) && stored is not null
+        ? (stored.RepliesFor(session.Activity.ResponseTurn ?? session.Activity.Turn, session.Activity.ResponseRef, session.Activity.ResponseId) is { Length: > 0 } replies ? replies : Voice.Response ?? "")
         : Voice.Response ?? HeldReply?.Text ?? "";
     // The replies Response joins, each with when it was sent (none for words only the live session holds),
     // so the live turn draws them apart (#4581).
     public IReadOnlyList<(string Text, DateTimeOffset? At)> Replies =>
-        !string.IsNullOrEmpty(session.Activity.ResponseId) && stored?.ReplyPartsFor(session.Activity.ResponseTurn ?? session.Activity.Turn) is { Count: > 1 } parts
+        !string.IsNullOrEmpty(session.Activity.ResponseId) && stored?.ReplyPartsFor(session.Activity.ResponseTurn ?? session.Activity.Turn, session.Activity.ResponseRef, session.Activity.ResponseId) is { Count: > 1 } parts
             ? [.. parts.Select(p => (p.Text!, p.At == default ? null : (DateTimeOffset?)p.At))]
             : [(Response, null)];
     public bool HasResponse => Response.Length > 0;

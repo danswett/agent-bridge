@@ -82,6 +82,402 @@ public sealed class SessionHistoryRepliesTests
         Assert.Equal(["Partial answer"], Replies(history));
     }
 
+    static Session SaidRef(string? id, string text, string? reference) =>
+        Said(id, text) with { Activity = Said(id, text).Activity with { ResponseRef = reference } };
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("r1")]
+    public async Task The_current_card_renders_all_ref_identified_replies_while_history_omits_its_live_turn(string? reference)
+    {
+        await using var connection = HostConnection.ForProfile("not-connected", new LockedDispatcher());
+        var card = Card(connection, SaidRef(null, "First", reference));
+        try
+        {
+            _ = card.Stored;
+            card.Update(SaidRef(null, "First", "r1"));
+            card.Update(SaidRef(null, "Second", "r2"));
+            Assert.Equal(["First", "Second"], Replies(card.Stored!));
+            Assert.Empty(HistoryDraw.Rows(card.Stored!.Turns, card.UserMessage, liveTurn: card.LiveTurn));
+            Assert.Equal("First\n\nSecond", card.Response);
+            card.Update(SaidRef(null, "Second grows", "r2"));
+            Assert.Equal("First\n\nSecond grows", card.Response);
+            card.Update(SaidRef(null, "Legacy", null));
+            Assert.Equal(["First", "Legacy"], Replies(card.Stored));
+            Assert.Equal("Legacy", card.Response);
+        }
+        finally { card.Detach(); }
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData("First reply.", "Second reply, after the tools.")]
+    [InlineData("Done.", "Done.")]
+    public async Task Different_refs_are_two_replies_even_with_equal_words_and_the_same_ref_replays_or_grows_in_place(string first, string second)
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        history.Observe(SaidRef(null, first, "r1"));
+        history.Observe(SaidRef(null, second, "r2"));
+        Assert.Equal([first, second], Replies(history));
+        Assert.Equal(2, history.Turns.Single().Parts.Select(p => p.Id).Distinct().Count());
+        history.Observe(SaidRef(null, second, "r2"));
+        Assert.Equal([first, second], Replies(history));
+        history.Observe(SaidRef(null, second + " And a little more.", "r2"));
+        Assert.Equal([first, second + " And a little more."], Replies(history));
+    }
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Without_a_response_ref_an_id_less_reply_is_the_legacy_single_slot_as_before()
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        history.Observe(SaidRef(null, "Partial", null));
+        history.Observe(SaidRef(null, "Complete answer", null));
+        Assert.Equal(["Complete answer"], Replies(history));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_response_ref_changes_nothing_for_a_reply_that_has_an_id()
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        history.Observe(SaidRef("a", "one", "r1"));
+        history.Observe(SaidRef("a", "one two", "r2"));
+        Assert.Equal(["one two"], Replies(history));
+        history.Observe(SaidRef("b", "Another", "r2"));
+        Assert.Equal(["one two", "Another"], Replies(history));
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData("")]
+    [InlineData(" More.")]
+    public async Task A_live_part_seen_without_a_ref_is_updated_by_the_first_reply_that_has_one_and_then_a_new_ref_is_a_new_part(string suffix)
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        history.Observe(SaidRef(null, "First reply, as an older host said it.", null));
+        history.Observe(SaidRef(null, "First reply, as an older host said it." + suffix, "r1"));
+        Assert.Equal(["First reply, as an older host said it." + suffix], Replies(history));
+        history.Observe(SaidRef(null, "A different reply.", "r2"));
+        Assert.Equal(["First reply, as an older host said it." + suffix, "A different reply."], Replies(history));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_page_that_stores_both_id_less_replies_keeps_each_once_under_its_own_id()
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        history.Observe(SaidRef(null, "First reply.", "r1"));
+        history.Observe(SaidRef(null, "Second reply, after the tools.", "r2"));
+        host.On(HistoryProtocol.Op, (JsonElement d) => new HistoryResult
+        {
+            Turns = [new HistoryTurn { Id = "t1", At = T0, Prompt = new HistoryPrompt { Text = "Question" }, Parts = [
+                new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "First reply.", At = T0 },
+                new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, Text = "Second reply, after the tools.", At = T0.AddSeconds(1) }] }],
+            Start = new HistoryStart { At = T0 },
+        });
+        await history.LoadNewestAsync();
+        Assert.Equal(["a", "b"], history.Turns.Single(t => t.Id == "t1").Parts.Where(p => p.Kind == HistoryPartKind.Response).Select(p => p.Id));
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData("r2", "Second grows", "First\n\nSecond grows", false)]
+    [InlineData("r3", "Second", "First\n\nSecond\n\nSecond", false)]
+    [InlineData("r2", "Cut", "First\n\nSecond", true)]
+    public async Task Adopted_reply_refs_distinguish_streaming_growth_from_a_new_reply_with_the_same_words(string reference, string text, string expected, bool truncated)
+    {
+        await using var host = Serving(() => 0);
+        host.Start();
+        await using var connection = host.Connect();
+        await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+        var card = Card(connection, SaidRef(null, "First", "r1"));
+        try
+        {
+            _ = card.Stored;
+            card.Update(SaidRef(null, "Second", "r2"));
+            host.On(HistoryProtocol.Op, _ => new HistoryResult { Turns = [new HistoryTurn { Id = "t1", At = T0, Parts = [
+                new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "First", At = T0 },
+                new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, Text = "Second", At = T0.AddSeconds(1) }] }] });
+            await card.Stored!.LoadNewestAsync();
+            var update = SaidRef(null, text, reference);
+            card.Update(update with { Activity = update.Activity with { ResponseTruncated = truncated } });
+            Assert.Equal(expected.Split("\n\n"), Replies(card.Stored));
+            Assert.Equal(expected, card.Response);
+            Assert.Equal(["a", "b"], card.Stored.Turns.Single().Parts.Take(2).Select(p => p.Id));
+        }
+        finally { card.Detach(); }
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task The_card_shows_replies_only_up_to_the_current_ref_when_history_stores_a_later_one()
+    {
+        await using var host = Serving(() => 0);
+        host.Start();
+        await using var connection = host.Connect();
+        await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+        var card = Card(connection, SaidRef(null, "First", "r1"));
+        try
+        {
+            _ = card.Stored;
+            card.Update(SaidRef(null, "Second", "r2"));
+            host.On(HistoryProtocol.Op, _ => new HistoryResult { Turns = [new HistoryTurn { Id = "t1", At = T0, Parts = [
+                new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "First", At = T0 },
+                new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, Text = "Second", At = T0.AddSeconds(1) },
+                new HistoryPart { Id = "c", Kind = HistoryPartKind.Response, Text = "Deferred", At = T0.AddSeconds(2) }] }] });
+            await card.Stored!.LoadNewestAsync();
+            card.Update(SaidRef(null, "Second", "r2"));
+            Assert.Equal("First\n\nSecond", card.Response);
+        }
+        finally { card.Detach(); }
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData("r2")]
+    [InlineData(null)]
+    public async Task The_card_shows_identified_replies_only_up_to_the_current_one_when_history_stores_a_later_one(string? reference)
+    {
+        await using var host = Serving(() => 0);
+        host.Start();
+        await using var connection = host.Connect();
+        await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+        var card = Card(connection, SaidRef("a", "First", reference is null ? null : "r1"));
+        try
+        {
+            _ = card.Stored;
+            card.Update(SaidRef("b", "Second", reference));
+            host.On(HistoryProtocol.Op, _ => new HistoryResult { Turns = [new HistoryTurn { Id = "t1", At = T0, Parts = [
+                new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "First", At = T0 },
+                new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, Text = "Second", At = T0.AddSeconds(1) },
+                new HistoryPart { Id = "c", Kind = HistoryPartKind.Response, Text = "Deferred", At = T0.AddSeconds(2) }] }] });
+            await card.Stored!.LoadNewestAsync();
+            card.Update(SaidRef("b", "Second", reference));
+            Assert.Equal("First\n\nSecond", card.Response);
+        }
+        finally { card.Detach(); }
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_current_ref_the_adopted_page_does_not_hold_shows_the_live_reply_not_later_stored_ones()
+    {
+        await using var host = Serving(() => 0);
+        host.Start();
+        await using var connection = host.Connect();
+        await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+        var card = Card(connection, SaidRef(null, "First", "r1"));
+        try
+        {
+            _ = card.Stored;
+            host.On(HistoryProtocol.Op, _ => new HistoryResult { Turns = [new HistoryTurn { Id = "t1", At = T0, Truncated = true, Parts = [
+                new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "First, as stored", At = T0 },
+                new HistoryPart { Id = "c", Kind = HistoryPartKind.Response, Text = "Deferred", At = T0.AddSeconds(2) }] }] });
+            await card.Stored!.LoadNewestAsync();
+            Assert.Equal("", card.Stored.RepliesFor("t1", "r1"));
+            Assert.Equal("First", card.Response);
+        }
+        finally { card.Detach(); }
+    }
+
+    // Replies observed while a page request is held run before the page is merged.
+    static async Task LoadWhileSaying(FakeHost host, SessionHistory history, HistoryTurn page, Action during)
+    {
+        var captured = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(HistoryProtocol.Op, async _ => {
+            captured.TrySetResult();
+            await release.Task;
+            return new HistoryResult { Turns = [page] };
+        });
+        var loading = history.LoadNewestAsync();
+        try
+        {
+            await captured.Task.WaitAsync(FakeHost.Patience);
+            during();
+            release.SetResult();
+            await loading;
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_ref_only_reply_that_grows_into_two_stored_replies_during_a_page_request_is_not_duplicated()
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        history.Observe(SaidRef(null, "One", "r1"));
+        await LoadWhileSaying(host, history, new HistoryTurn { Id = "t1", At = T0, Parts = [
+            new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "One", At = T0 },
+            new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, Text = "Two", At = T0.AddSeconds(1) }] },
+            () => history.Observe(SaidRef(null, "One\n\nTwo", "r1")));
+        Assert.Equal(["One", "Two"], Replies(history));
+        Assert.Equal("One\n\nTwo", history.RepliesFor("t1", "r1"));
+        history.Observe(SaidRef(null, "Next", "r2"));
+        Assert.Equal(["One", "Two", "Next"], Replies(history));
+        Assert.Equal("One\n\nTwo\n\nNext", history.RepliesFor("t1", "r2"));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_ref_only_reply_promoted_and_grown_during_a_page_request_takes_the_page_time_so_a_truncated_update_cannot_cut_it()
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        history.Observe(SaidRef(null, "Done.", "r1"));
+        await LoadWhileSaying(host, history, new HistoryTurn { Id = "t1", At = T0, Parts = [
+            new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "Done.", At = T0 }] },
+            () => history.Observe(SaidRef("a", "Done. More.", "r1")));
+        Assert.Equal(["Done. More."], Replies(history));
+        Assert.Equal(T0, history.Turns.Single().Parts.Single(p => p.Id == "a").At);
+        var cut = SaidRef("a", "Cut", "r1");
+        history.Observe(cut with { Activity = cut.Activity with { ResponseTruncated = true } });
+        Assert.Equal(["Done. More."], Replies(history));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_identified_reply_keeps_its_ref_so_an_id_less_reply_is_told_apart_or_updates_it()
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        history.Observe(SaidRef("a", "Done.", "r1"));
+        history.Observe(SaidRef(null, "Done.", "r2"));
+        Assert.Equal(["Done.", "Done."], Replies(history));
+
+        await using var other = Serving(() => 0);
+        var same = await OpenAsync(other);
+        same.Observe(SaidRef("a", "Done.", "r1"));
+        same.Observe(SaidRef(null, "Done. More.", "r1"));
+        Assert.Equal(["Done. More."], Replies(same));
+        Assert.Equal(["a"], same.Turns.Single().Parts.Select(p => p.Id));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_ref_only_reply_that_gains_its_id_is_promoted_not_duplicated()
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        history.Observe(SaidRef(null, "Done.", "r1"));
+        history.Observe(SaidRef("a", "Done.", "r1"));
+        Assert.Equal(["Done."], Replies(history));
+        Assert.Equal(["a"], history.Turns.Single().Parts.Select(p => p.Id));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_live_slot_freed_at_the_reply_cap_is_not_reused_while_a_page_request_holds_its_old_meaning()
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        for (var n = 1; n <= HistoryLimits.TextsPerTurn; n++) { history.Observe(SaidRef(null, $"Reply {n}", $"r{n}")); }
+        var page = new HistoryTurn { Id = "t1", At = T0, Parts = [.. Enumerable.Range(1, HistoryLimits.TextsPerTurn)
+            .Select(n => new HistoryPart { Id = $"s{n}", Kind = HistoryPartKind.Response, Text = $"Reply {n}", At = T0.AddSeconds(n) })] };
+        var captured = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(HistoryProtocol.Op, async _ => {
+            captured.SetResult();
+            await release.Task;
+            return new HistoryResult { Turns = [page] };
+        });
+        var loading = history.LoadNewestAsync();
+        try
+        {
+            await captured.Task.WaitAsync(FakeHost.Patience);
+            history.Observe(SaidRef(null, "Reply 51", "r51"));
+            history.Observe(SaidRef(null, "Reply 52", "r52"));
+            release.SetResult();
+            await loading;
+            var parts = history.Turns.Single().Parts.Where(p => p.Kind == HistoryPartKind.Response).ToArray();
+            Assert.DoesNotContain(parts, p => p.Id == "s1" && p.Text == "Reply 52");
+            Assert.Equal(["Reply 51", "Reply 52"], parts.TakeLast(2).Select(p => p.Text));
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false, true)]
+    public async Task Replies_received_during_a_page_request_survive_adoption_and_truncation(bool unseenOlder, bool grow, bool textless = false)
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        if (!textless)
+        {
+            history.Observe(SaidRef(null, "First", "r1"));
+            history.Observe(SaidRef(null, "Second", "r2"));
+        }
+        var page = new HistoryTurn { Id = "t1", At = T0, Parts = [
+            new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, Text = "First", At = T0 },
+            new HistoryPart { Id = "c", Kind = HistoryPartKind.Response, Text = "Second", At = T0 }] };
+        if (textless) { page = page with { Parts = [new HistoryPart { Id = "empty", Kind = HistoryPartKind.Response, At = T0 }] }; }
+        if (unseenOlder)
+        {
+            host.On(HistoryProtocol.Op, _ => new HistoryResult { Turns = [page] });
+            await history.LoadNewestAsync();
+            page = page with { Parts = [new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "Done.", At = T0 }, .. page.Parts] };
+        }
+        var captured = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(HistoryProtocol.Op, async _ => {
+            captured.SetResult();
+            await release.Task;
+            return new HistoryResult { Turns = [page] };
+        });
+        var loading = history.LoadNewestAsync();
+        try
+        {
+            await captured.Task.WaitAsync(FakeHost.Patience);
+            history.Observe(SaidRef(null, textless ? "First" : grow ? "Second grows" : unseenOlder ? "Done." : "Second", textless ? "r1" : grow ? "r2" : "r3"));
+            release.SetResult();
+            await loading;
+            if (textless)
+            {
+                host.On(HistoryProtocol.Op, _ => new HistoryResult { Turns = [page with { Parts = [new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "First", At = T0 }] }] });
+                await history.LoadNewestAsync();
+                Assert.Equal(["First"], Replies(history));
+                return;
+            }
+            Assert.Equal(grow ? ["First", "Second grows"] : unseenOlder ? ["Done.", "First", "Second", "Done."] : ["First", "Second", "Second"], Replies(history));
+            var update = SaidRef(null, grow ? "Cut" : "Done. More.", grow ? "r2" : "r3");
+            history.Observe(update with { Activity = update.Activity with { ResponseTruncated = grow } });
+            if (grow) { Assert.Equal(["First", "Second grows"], Replies(history)); }
+            if (unseenOlder) { Assert.Equal("Done.", history.Turns.Single().Parts.Single(p => p.Id == "a").Text); }
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Page_adoption_aligns_only_unambiguous_replies_when_the_earlier_stored_reply_was_not_held(bool ambiguous)
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        history.Observe(SaidRef(null, ambiguous ? "Done." : "First", "r1"));
+        history.Observe(SaidRef(null, "Done.", "r2"));
+        host.On(HistoryProtocol.Op, _ => new HistoryResult { Turns = [new HistoryTurn { Id = "t1", At = T0, Parts = [
+            new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "Done.", At = T0 },
+            new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, Text = ambiguous ? "Done." : "First", At = T0 },
+            new HistoryPart { Id = "c", Kind = HistoryPartKind.Response, Text = "Done.", At = T0 }] }] });
+        await history.LoadNewestAsync();
+        history.Observe(SaidRef(null, "Done. More.", "r2"));
+        Assert.Equal(ambiguous ? ["Done.", "Done.", "Done.", "Done.", "Done. More."] : ["Done.", "First", "Done. More."], Replies(history));
+        Assert.Equal("Done.", history.Turns.Single().Parts.Single(p => p.Id == "a").Text);
+        if (ambiguous) { Assert.Equal("Done.", history.Turns.Single().Parts.Single(p => p.Id == "c").Text); }
+    }
+
     [Fact]
     public async Task The_same_id_updates_one_part()
     {
