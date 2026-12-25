@@ -1787,6 +1787,7 @@ itself, once per launch, however often the question's `id` changes (it does when
 waiting for a folder-trust answer"), nothing the agent said and no folder, opening the machine's Needs you. It is not a new kind and not a planner: nothing
 sends a tap, and a question answered or gone before any device was sent it is forgotten without a notice. No other startup question is notified, and a launch that first asks in its last two minutes of being followed, or is past the [listed cap](v1-launch.md#left-waiting-at-a-question) before its notice went, gets none. It follows the device's own `notify` filters for the `question` kind.
 A device that filters a session's finished turns is still told when a question it was shown is no longer waiting: the host sends it the `resolved` notice, and drops a question not yet sent, when the turn ends.
+A session watch digest (the `question` kind, `needsYou` class) is filtered **per notice** (#10081): a session waiting at a prompt counts as that session's `question`; a session idle with work, missing, or finished counts as that session's `finished` turn; a host notice keeps the digest's own `question` check. Each device's digest is built from only the notices it wants, so two devices can get different digests from one pass; a device that wants none of them gets no digest, and one already queued is dropped. A queued digest is rebuilt against the same filters before it goes.
 
 ### `push.unsubscribe`
 
