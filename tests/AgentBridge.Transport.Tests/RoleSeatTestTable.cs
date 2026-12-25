@@ -12,6 +12,8 @@ internal sealed class RoleSeatTestTable : ISessionLogTable
     public Func<Task>? BeforeSubmit;
     // Runs before each prefix query: a writer committing between a read's fence capture and its rows (pages, in Azure).
     public Func<Task>? BeforeQuery;
+    // Runs before each prefix query with its prefix, so a test can hold one kind of read (the launch index's) in flight.
+    public Func<string, Task>? BeforePrefixQuery;
     public bool Lost;
     public int Submits;
     int version;
@@ -22,6 +24,7 @@ internal sealed class RoleSeatTestTable : ISessionLogTable
     public async Task<IReadOnlyList<TableEntity>> QueryAsync(string partition, string prefix, CancellationToken ct)
     {
         if (BeforeQuery is { } racing) { await racing(); }
+        if (BeforePrefixQuery is { } held) { await held(prefix); }
         return [.. Rows.Where(r => r.Key.Partition == partition && r.Key.Row.StartsWith(prefix, StringComparison.Ordinal)).Select(r => Copy(r.Value))];
     }
 
