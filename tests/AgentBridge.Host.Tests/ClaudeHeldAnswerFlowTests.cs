@@ -21,7 +21,7 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
     readonly Typist typist = new();
     readonly DeliveryGate gate = new();
     string? readOnly;
-    bool person = true; Action? duringIntent; // whether the relay classed the peer a person; what changes while the intent is written
+    bool person = true; Action? duringIntent, onReadOnly; // whether the relay classed the peer a person; what changes while the intent is written
     TestRelay relay = null!;
     SessionSource source = null!;
     Device host = null!;
@@ -59,7 +59,7 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
         }, null))
         {
             ClaudeApprovals = broker,
-            ReadOnlyNow = () => readOnly,
+            ReadOnlyNow = () => { onReadOnly?.Invoke(); return readOnly; },
         };
         host.Hub.Handler = (channel, op, data) => service.HandleAsync(channel, op, data, null, audit, person: person);
     }
@@ -145,6 +145,16 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
     {
         using var fence = await gate.PrepareStopAsync(Patience);
         Assert.Matches(@"^busy\|.*\|\|True$", await StillHeldAfterAsync());
+    }
+
+    [Fact]
+    public async Task With_audit_on_a_prompt_the_session_did_not_list_at_the_first_read_is_stale_however_the_second_reads()
+    {
+        Serve();
+        var verdict = broker.Register(Id, "r-1", "Bash: echo hi")!;
+        var reads = 0; onReadOnly = () => { if (++reads == 2) { source.RefreshAsync().GetAwaiter().GetResult(); } };
+        Assert.Equal("stale", (await AnswerAsync(await OpenAsync(), broker.Held(Id)!.Id, "approve", Guid.NewGuid().ToString())).Outcome);
+        Assert.Equal((false, 0), (verdict.IsCompleted, Rows().Count));
     }
 
     [Fact]
