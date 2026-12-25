@@ -333,6 +333,7 @@ public sealed partial class MainViewModel : Observable
         if (machines.Contains(m)) { return; }
         machines.Add(m);
         m.Cards.Notice = ShowNotice;
+        m.Cards.TimesMoved = Due;
         var sessions = m.Host.Sessions;
         Action<Session> upsert = s => OnUpsert(m, s);
         Action<string> removed = id => OnRemoved(m, id);
@@ -805,6 +806,8 @@ public sealed partial class MainViewModel : Observable
         void Sooner(DateTimeOffset? at) { if (at is { } a && (next is not { } n || a < n)) { next = a; } }
         foreach (var c in byId.Values) { Sooner(c.NextTimeChange(now)); }
         if (!needsYouFilter) { foreach (var e in Order.EndedTimes) { Sooner(Words.NextChange(e, now)); } }
+        // An offline machine's row says when it was last seen, cards or none (MachineRows).
+        foreach (var m in machines) { if (m.OfflineSince is { } since) { Sooner(Words.NextChange(since, now)); } }
         return next;
     }
     DateTimeOffset? DrawnChange() => swept is { } s ? SweepChange(s) : Time.GetUtcNow();
