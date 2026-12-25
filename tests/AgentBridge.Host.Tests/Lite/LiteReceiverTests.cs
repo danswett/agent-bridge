@@ -734,6 +734,21 @@ public class LiteReceiverTests
         Assert.Equal(1, r.Deliver.Calls);
     }
 
+    // #9133 same-answer rule across hosts: a probe signed by another session for a request this receiver delivered answers exactly as a
+    // probe for a request it never saw, so a cross-host lookup cannot learn whether someone else's request id exists.
+    [Fact]
+    public async Task A_probe_for_another_sessions_request_answers_exactly_as_one_never_sent()
+    {
+        using var sent = new Rig();
+        Assert.Equal("delivered", (await sent.Send(sent.Request())).Status);
+        var notYours = await sent.Send(sent.Probe(session: "agent-a9"));
+        using var never = new Rig();
+        var unknown = await never.Send(never.Probe(session: "agent-a9"));
+
+        Assert.Equal("unknown", unknown.Status);
+        Assert.Equal(unknown, notYours);
+    }
+
     // The receiver's durable record says the request was delivered; what it attempted here first is given by `first`.
     sealed class DurablyDelivered(LiteDelivery first) : ILiteDeliver, ILiteReceiptRecord
     {

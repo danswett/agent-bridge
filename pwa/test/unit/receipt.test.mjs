@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ReceiptClock, ReceiptTiming, answeredValue, describeInFlight, receiptText, stopReceipts } from '../../js/ui/receipt.js';
 import { describeReply } from '../../js/ui/reply-view.js';
+import { answerState, describeAnswer } from '../../js/ui/question-view.js';
 
 // The receipt's timing (ui.md §6.5, decided on #617: quiet unless something's wrong), on a mocked
 // clock: nothing in the quiet window, the normal path heard and not seen, a line only for an
@@ -444,5 +445,13 @@ test('a reply queued in a headless session\'s inbox says so, and one queued to b
   }
   for (const reason of [undefined, 'unreadable composer']) {
     assert.equal(queued(reason).text, 'queued, will type when the session is ready', String(reason));
+  }
+});
+
+test('an answer queued in a headless session\'s inbox says so in plain words, never as unconfirmed with the raw reason', () => {
+  for (const reason of ['inbox:queued', 'inbox:provider-admitted']) {
+    const d = describeAnswer({ state: 'done', outcome: 'queued', reason }, 'ULTRA');
+    assert.deepEqual([d.text, d.tone, d.key], ['Queued: the session takes your answer at its next step.', 'progress', 'queued'], reason);
+    assert.equal(answerState({ state: 'done', outcome: 'queued', reason }), 'queued');
   }
 });
