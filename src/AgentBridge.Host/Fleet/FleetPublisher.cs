@@ -15,7 +15,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     Func<string, (DateTimeOffset Since, int Held, int Urgent)?>? turnHold = null,
     Func<string, SessionProcess?, string?>? replaces = null,
     Func<(IReadOnlyDictionary<string, RosterStopIntentValue?> Rows, DateTimeOffset At)?>? stopIntents = null, Func<string, SessionProcess?, string?>? doorbell = null,
-    Func<string, SessionProcess, string, bool>? activated = null, Func<string, ContextWindowUse?>? contextUse = null)
+    Func<string, SessionProcess, string, bool>? activated = null, Func<Session, bool>? keeperStuck = null, Func<string, ContextWindowUse?>? contextUse = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
@@ -207,11 +207,12 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
 
     // Stuck-prompt evidence from state the host already holds (owner decision A1). The kinds are a closed set and carry no question text: a pending
     // question is "question"; an approval is not mapped in this change and a sign-in or error wait has no kind in the registry's vocabulary, so both
-    // are "unknown", never guessed; nothing pending is "none". openAsks counts the prompts waiting.
-    static (object Attention, int OpenAsks) Evidence(Session s)
+    // are "unknown", never guessed; nothing pending is "none". openAsks counts the prompts waiting. Keeper-turn-never-ends (b): a session whose
+    // keeper reports a turn open over an idle runtime (KeeperTurnWatch) reads Idle with nothing asked, so keeperStuck raises it to "unknown".
+    (object Attention, int OpenAsks) Evidence(Session s)
     {
         var kind = s.Question is { } q ? (q.Kind == QuestionKind.Form ? "question" : "unknown")
-            : s.WaitingOn is not null ? "question" : s.Attention is not null ? "unknown" : "none";
+            : s.WaitingOn is not null ? "question" : s.Attention is not null || keeperStuck?.Invoke(s) == true ? "unknown" : "none";
         var asks = s.Question is { } pending ? Math.Max(1, pending.Waiting ?? 1) : s.WaitingOn is not null ? 1 : 0;
         return (new { kind }, asks);
     }
