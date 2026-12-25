@@ -251,6 +251,30 @@ public sealed class ToastPlanner
         }
     }
 
+    // When Tick next has something to raise, or null if nothing will be until a session changes
+    // (#7700): the app, off screen, wakes only for it. A held machine waits for its rows to be
+    // confirmed, which the app hears of.
+    public DateTimeOffset? NextDue()
+    {
+        if (Held()) { return null; }
+        var now = time.GetUtcNow();
+        DateTimeOffset? next = null;
+        void Take(DateTimeOffset at) { if (next is not { } n || at < n) { next = at; } }
+        foreach (var t in sessions.Values)
+        {
+            if (t.Due is { } due && t.Last is not null) { Take(due.At); }
+        }
+        var showing = Enabled() && !WindowActive();
+        foreach (var (key, (_, count)) in SignInGroups())
+        {
+            if (!signIns.TryGetValue(key, out var was)) { Take(now); }
+            // A count that changed while toasts could not show waits, as Tick does, for its hour.
+            else if (was.Count != count && showing) { Take(now); }
+            else { Take(was.At + SignInRepeat); }
+        }
+        return next;
+    }
+
     // Called every second or so: raises what is due.
     public void Tick()
     {
@@ -315,15 +339,18 @@ public sealed class ToastPlanner
     // host's signIn push: at once, then again at most hourly; a change in how many sessions it stops
     // replaces it quietly; withdrawn once none does. A turn that ended on a 401 is idle with the
     // previous answer beside it, and nothing on the desktop said every session had stopped (#800 P0).
-    void SignIns(DateTimeOffset now)
-    {
-        // By the session's own agent, as SignInBanners does: attention.agent is optional, and one that
-        // left it out read as Unknown, merging two agents' sign-ins into one toast.
-        var groups = sessions.Values.Select(t => t.Last).OfType<Session>()
+    Dictionary<string, (AgentKind Agent, int Count)> SignInGroups() =>
+        sessions.Values.Select(t => t.Last).OfType<Session>()
             .Select(s => (Session: s, Attention: AuthState.Of(s)))
             .Where(x => AuthState.NeedsSignIn(x.Attention))
             .GroupBy(x => PushNotice.SignInKey(x.Session.Agent, x.Attention!.Account), StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => (Agent: g.First().Session.Agent, Count: g.Count()), StringComparer.Ordinal);
+
+    void SignIns(DateTimeOffset now)
+    {
+        // By the session's own agent, as SignInBanners does: attention.agent is optional, and one that
+        // left it out read as Unknown, merging two agents' sign-ins into one toast.
+        var groups = SignInGroups();
         foreach (var key in signIns.Keys.Where(k => !groups.ContainsKey(k)).ToList())
         {
             signIns.Remove(key);

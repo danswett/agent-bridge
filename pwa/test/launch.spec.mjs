@@ -178,6 +178,68 @@ test.describe('on a phone', () => {
     expect(sent).toMatchObject({ workspace: 'agent-bridge', model: 'gpt-6-sol', effort: 'high', permissions: 'ask' });
   });
 
+  // #7711 L7e (Q6): the Profile picked is remembered on the machine for that agent; another agent starts from its own, and one no longer
+  // offered falls back to the default with its note and is never sent.
+  test('Launch remembers the profile picked for each agent and says when it is gone', async ({ page }) => {
+    await page.addInitScript(() => {
+      let demo;
+      Object.defineProperty(window, 'agentBridgeDemo', { configurable: true, get: () => demo, set: (v) => {
+        demo = v;
+        const profiles = JSON.parse(sessionStorage.getItem('profiles') ?? '["work","home"]');
+        const agents = v.host.launchOptions.agents.map((a) => (a.id === 'copilot' ? { ...a, profiles, defaults: { ...a.defaults, profile: 'home' } } : { ...a, profiles: ['home'] }));
+        v.host.launchOptions = { ...v.host.launchOptions, agents };
+      } });
+    });
+    await openDemo(page);
+    await openPanel(page);
+    await expect(field(page, 'profile')).toHaveValue('home');
+    await field(page, 'profile').selectOption('work');
+    await field(page, 'agent').selectOption('codex');
+    await expect(field(page, 'profile')).toHaveValue('');
+    const reopen = async () => { await page.reload(); await page.waitForSelector('html[data-demo-ready]'); await openPanel(page); };
+    await reopen();
+    await field(page, 'agent').selectOption('copilot');
+    await expect(field(page, 'profile')).toHaveValue('work');
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveCount(0);
+
+    await page.evaluate(() => sessionStorage.setItem('profiles', '["home"]'));
+    await reopen();
+    await expect(field(page, 'profile')).toHaveValue('home');
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveText(['work is no longer offered on Demo machine. Using the default.']);
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page))[0]).toMatchObject({ agent: 'copilot', profile: 'home' });
+  });
+
+  // #7711 L7e: an agent with no profiles between leaves no old scope behind, so a remembered profile offered again meanwhile comes back.
+  test('A remembered profile offered again while an agent without profiles is picked comes back', async ({ page }) => {
+    await page.addInitScript(() => {
+      let demo;
+      Object.defineProperty(window, 'agentBridgeDemo', { configurable: true, get: () => demo, set: (v) => {
+        demo = v;
+        const profiles = JSON.parse(sessionStorage.getItem('profiles') ?? '["work","home"]');
+        const agents = v.host.launchOptions.agents.map((a) => (a.id === 'copilot' ? { ...a, profiles, defaults: { ...a.defaults, profile: 'home' } } : { ...a, profiles: undefined }));
+        v.host.launchOptions = { ...v.host.launchOptions, agents };
+      } });
+    });
+    await openDemo(page);
+    await openPanel(page);
+    await field(page, 'profile').selectOption('work');
+    await page.evaluate(() => sessionStorage.setItem('profiles', '["home"]'));
+    await page.reload();
+    await page.waitForSelector('html[data-demo-ready]');
+    await openPanel(page);
+    await expect(field(page, 'profile')).toHaveValue('home');
+    await field(page, 'agent').selectOption('codex');
+    await page.evaluate(() => {
+      const h = window.agentBridgeDemo.host;
+      h.launchOptions = { ...h.launchOptions, agents: h.launchOptions.agents.map((a) => (a.id === 'copilot' ? { ...a, profiles: ['work', 'home'] } : a)) };
+    });
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(panel(page).getByRole('button', { name: 'Reload choices' })).toBeEnabled();
+    await field(page, 'agent').selectOption('copilot');
+    await expect(field(page, 'profile')).toHaveValue('work');
+  });
   test('a remembered workspace no longer offered falls back to the configured default, not the first offered (#7961)', async ({ page }) => {
     await page.addInitScript(() => {
       let demo;
