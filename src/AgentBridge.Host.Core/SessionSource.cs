@@ -77,6 +77,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // process may be the session of (#3644). Null where nothing launches (a read-only command).
     public Func<IReadOnlyList<PendingCodexLaunch>>? PendingCodexLaunches { get; set; }
     public Func<IReadOnlyList<PendingCopilotLaunch>>? PendingCopilotLaunches { get; set; }
+    // #9142: the Claude launches this host is still following, whose process (and its direct Claude children) holds nothing until
+    // its session lists or the launch stops being followed.
+    public Func<IReadOnlyList<PendingClaudeLaunch>>? PendingClaudeLaunches { get; set; }
     // #8665: the sessions headless keepers named, by the pid of the `copilot --acp` runtime running under each keeper. ACP session/load (a
     // resume) takes no lock and the runtime's command line names no session, so this is the only link from that runtime to its session.
     public Func<IReadOnlyList<AgentProcess>, IReadOnlyDictionary<int, string>>? HeadlessSessions { get; set; }
@@ -128,6 +131,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public Session Full = null!;
         public bool TranscriptRead;
         public bool TranscriptComplete;
+        public DateTimeOffset? LastEventAt;
         // When the ending override last changed, which a client sees, so UpdatedAt never
         // goes back behind it.
         public DateTimeOffset? Touched;
@@ -255,7 +259,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             if (!_stopSafetyReady || _stopSafetyGeneration % 2 != 0) { return null; }
             return new(_stopSafetyGeneration, _held, [.. Sorted().Select(e =>
                 new SessionStopSafety(e.Full, e.Tracker.Discovered is { ProcessId: { } pid } d
-                    ? new SessionProcess(pid, d.ProcessStartedAt) : null, e.TranscriptRead, e.TranscriptComplete))]);
+                    ? new SessionProcess(pid, d.ProcessStartedAt) : null, e.TranscriptRead, e.TranscriptComplete, e.LastEventAt))]);
         }
     }
 
@@ -677,6 +681,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             entry ??= new Entry(tracker);
             entry.TranscriptRead = tracker.TranscriptRead;
             entry.TranscriptComplete = tracker.TranscriptComplete;
+            entry.LastEventAt = tracker.LastEventAt;
             Commit(entry, full);
         }
         if (unread.Count > 0) { (held, release) = (WithUnread(held, unread), true); }
@@ -874,6 +879,16 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         accounted.UnionWith(observed.SearchHelpers);
         // #9142: and a helper a session's own Claude process started directly (Claude Code's `rg --ant-search-server`), unless it is a session itself.
         accounted.UnionWith(observed.ClaudeChildOf.Where(c => pids.Contains(c.Value) && !pids.Contains(c.Key)).Select(c => c.Key));
+        // #9142: a Claude this host launched holds nothing while the launch is followed (pid and start, before Until, its session not yet
+        // listed), nor do its direct Claude children; read after observing, as Copilot's. An expired or unknown launch claims nothing.
+        if (agent == AgentKind.Claude && PendingClaudeLaunches?.Invoke() is { Count: > 0 } starting)
+        {
+            var now = _time.GetUtcNow();
+            var launched = observed.Processes.Where(p => p.StartedAt is { } born && starting.Any(l => l.ProcessId == p.Id && l.StartedAt == born
+                && now < l.Until && !sessions.Any(s => s.Id == l.SessionId))).Select(p => p.Id).ToHashSet();
+            accounted.UnionWith(launched);
+            accounted.UnionWith(observed.ClaudeChildOf.Where(c => launched.Contains(c.Value) && !pids.Contains(c.Key)).Select(c => c.Key));
+        }
         // The host's own usage probe is nobody's session (#200), and nor is the `claude auth status`
         // it asks before one, though only when this host started it: a person's own run of it holds
         // as any Claude process does.

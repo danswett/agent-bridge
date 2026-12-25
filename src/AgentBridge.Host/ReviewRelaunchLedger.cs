@@ -8,6 +8,8 @@ internal interface IReviewClaimActions
     Task<string?> HeadAsync(ReviewClaimSweeper.Claim claim, CancellationToken ct);
     Task<string?> RelaunchAsync(ReviewClaimSweeper.Claim claim, string prompt, CancellationToken ct);
     Task<bool> EscalateAsync(ReviewClaimSweeper.Claim claim, string text, CancellationToken ct);
+    // Relaunch is not set up (P2b: no agents.reviewClaims.relaunchWorkspace): a release then reads and records nothing more.
+    bool RelaunchOff => false;
 }
 
 internal sealed record ReviewRelaunch(DateTimeOffset RelaunchedAt, DateTimeOffset? EscalatedAt);

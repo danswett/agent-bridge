@@ -50,6 +50,9 @@ namespace AgentBridge.App.Core.FleetView
         public bool FiguresGreyed => health.Figures is not null && health.Greyed;
         public bool HasRunning => card.Running is not null;
         public string RunningLine => card.Running?.Line ?? "";
+        public string? Updates => card.Updates;
+        public bool UpdateOffered => card.UpdateOffered;
+        public string? LaunchWhy => card.LaunchWhy;
 
         // A disclosure, closed by default under 760 px (rule 10); its state is kept while the page is shown, never saved.
         public bool RunningOpen
@@ -233,11 +236,12 @@ namespace AgentBridge.App.Core
             Open(card.Id == LocalMachineId ? Machine.LocalKey : card.Id, row.SessionId, focus: true);
         }
 
-        // The cards in the page's order; a card keeps its disclosure state, and takes its machine's actions from its row.
+        // The cards in the page's order; a card keeps its disclosure state, and takes its machine's actions from its row. A roster asked
+        // for before an account switch shows no cards, as LiveFleetNames takes no names from it.
         void SyncFleetCards()
         {
-            var source = fleetRoster is null ? FleetRoster.Empty : rosterCurrent ? fleetRoster
-                : new FleetRoster([.. fleetRoster.Machines.Select(m => m.Online ? m with { Complete = false, HostVersion = null, SessionsByState = null } : m)], []);
+            var source = fleetRoster is null || rosterAccount != Fleet?.Account ? FleetRoster.Empty : rosterCurrent ? fleetRoster
+                : new FleetRoster([.. fleetRoster.Machines.Select(m => m.Online ? m with { Complete = false, HostVersion = null, SessionsByState = null, UpdateState = null } : m)], []);
             var page = FleetViewModel.Build(source, Time.GetUtcNow(), LocalMachineId, fleetCanRun);
             var want = page.Cards.Select(card =>
             {
