@@ -2525,7 +2525,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         pending.Add(follow);
                         preparing = follow;
                     }
-                }, plan.Launcher.Kind == AgentKind.Copilot ? processCreation : null);
+                }, plan.Launcher.Kind is AgentKind.Copilot or AgentKind.Claude ? processCreation : null);
                 created = null;
             }
             catch (Exception e)
