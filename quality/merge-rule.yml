@@ -17,7 +17,7 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
-    - { pr: 9893, head: 923867c7bd7514e39ac3aba79449dd1dc43aa19f, reason: "Eng R7b Dec 24 under the standing 1123 grant for the #8458 split (S56): part 2, 1031 WHOLE sensitive own layer over #8458, two-family reads, exact head only, void on growth" }
+    - { pr: 8458, head: 372d9f8eedcdd62c56b49ade998d1275f93d8cc5, reason: "Chief S56 Dec 24 21:07 exact-head grant after merge-main (part 1 of the split; part 2 is #9893): 784 WHOLE sensitive (Host.Delivery Launch), two-family reads, exact head only, void on growth" }
     - { pr: 9599, head: bc0c79cd9a22cee77d5741ae2531dff02529ac00, reason: "owner A 2026-12-23 14:33 PT; 683 test lines; no split (Chief S56 GO 15:10 PT): non-sensitive Inbox/Keeper, 1039 WHOLE, both families CLEAN, exact head only, void on growth" }
     - { pr: 8495, head: 2c1d0bcfb4d52c35c24ac215077130f8b303b61f, reason: "Chief S55 Dec 21 size grant for the exact head (HA update path removal 1/7): 786 WHOLE, exact head only, void on growth" }
     - { pr: 8508, head: 6d7eff315a73df6e50c9c0e302d04595cab156e9, reason: "QL R11b Dec 21 grant: real-bug fixes for 6 review threads, 620 WHOLE sensitive, two-family reads, exact head only, void on growth" }
