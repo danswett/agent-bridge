@@ -12,7 +12,7 @@ activating slice updates it in the same PR.
 ## Why
 
 Today the host types every queued message into the session's input box, one batch per safe
-point. On Dec 5 the Chief session on VM4 held about 305 queued messages and was still receiving
+point. On Dec 5 the Chief session held about 305 queued messages and was still receiving
 01:19 PT messages one at a time at 16:40 PT, each costing a model turn and each obsolete on arrival
 ([evidence](https://github.com/danswett/agent-bridge/issues/3574#issuecomment-7448545362)).
 Long typed text is also what gets interrupted and left half-typed, parking the lane (#4791).
@@ -93,9 +93,18 @@ id is not a secret (the roster already shows it) and grants nothing alone: the r
 the caller's process ancestry (section 3). **Q2** keeps the id in the doorbell.
 
 **Narrow consoles (#6412).** Submit proves only one composer row, so the pointer plus cursor must
-fit that row. When a fresh read shows it cannot (a 120-column console), the host types and
-journals nothing, returns `doorbell-width` and logs `doorbell refused: reason=width` once per
-pointer text; the mail stays readable. A wider console or the next pointer rings as usual.
+fit that row. When a fresh read shows it cannot, the host types nothing, returns `doorbell-width`
+and logs `doorbell refused: reason=width` once per pointer text; the mail stays readable. A wider
+console or the next pointer rings as usual. Since #6669 slice 1 it also records the pointer's `m`
+range as unrung, once per new range, in `mailbox\unrung.txt`, a sidecar keyed with the journal's
+HMAC key; a later covering ring closes it only once it is sighted (settled): its record is intent, written before any
+key, so a ring that parks, is recovered pending or retires unsighted leaves it open. While open, the sender's status reads
+`Mailbox: queued; not rung, console too narrow.` (or `expired; ...`), except while a ring is still in flight, `inbox show` adds
+`unrung=width`, and the expiry log adds `unrung=<count>`. Journal times are whole milliseconds and a ring
+has no journal order, so a sighting stamped in the same millisecond as an expiry is a tie; the ring wins,
+so the expired mail reads rung and a tie never hides mail. The journal gains no record, so an older
+host reads it unchanged; an altered or unreadable sidecar is ignored (status only), and ranges older
+than eight days are dropped.
 
 **Ring tag.** The tag makes each ring's text distinct, so a consumed sighting settles only its own
 ring, even when a replacement covers the same range. The host takes the next value, mod 100, that
@@ -402,7 +411,13 @@ incarnation, that the blob's owner flag matches the journal class under admissio
 `owner` carries it), the account and current delivery authority; the owner flag is checked before
 authority. A changed binding's unread message that no page holds and whose recorded incarnation is known and not newer
 than the reader's is dropped once, under the session lock, as `account-changed` (another account) or
-`target-ended`, logged by id; one bound to a newer or unknown pid or start is held. Revoked bindings stay
+`target-ended`, logged by id; one bound to a newer or unknown pid or start is held. A reliable message (no TTL) bound
+to an older incarnation of the same session and account is instead the newer incarnation's to read, once no page of the
+old binding holds it, so an authenticated resume keeps its unread reliable mail (#6760). The production fences judge such
+mail on the live incarnation rather than the filing one, so the ring and the reader neither drop nor hold it as revoked, and its doorbell is owed to
+the live incarnation. Mail filed this run also keeps its offer's own sender trust (the exact key a relay envelope verified, a
+live sender credential), since recovery pins only the sender's host, and stays behind the lane's live switch (#8824). While its payload cannot be read to rebuild that authority (a sharing lock), it is held, never judged on the filing incarnation's fence. A page of such messages is not
+rebuilt after a host restart, so its replay is refused, `last` included, never an older page in its place. Revoked bindings stay
 held for now; anything unverifiable is held, logged by id, and not shown. A page counts the held messages
 it examined by closed reason (`unloadable`, `mismatch`, `incarnation`, `authority`) in one host line,
 `[ab:held=<n>|<reason>=<k>...] Unread messages the host could not verify: not shown, still unread.`,
@@ -656,7 +671,13 @@ of the typed route, not a fallback, so it releases the hold. A hold still standi
 `mailbox stuck: session=<id> reason=reader-unproven|probe-unfit|mailbox-unfiled held=<count> since=<time>`,
 beside the `mailbox hold:` line logged when it starts. The stuck box is also flagged to the Chief: a host
 running the Chief's session (`agents.chiefRole`) offers it one message from `agent-bridge-host` (session,
-reason, held count), at most once per stuck session per hour; other hosts log only until B1 (below) ships. Every host also shows it on the session itself, `mailboxStuck` (reason, the agent and system mail held now, since; [v1-sessions.md](../protocol/v1-sessions.md)), the app's and the PWA's Details row "Mail stuck", gone once the hold ends or holds nothing. A restarted process gets its own probe at once. Owner
+reason, held count), at most once per stuck session per hour; other hosts log only until B1 (below) ships. Every host also shows it on the session itself, `mailboxStuck` (reason, the agent and system mail held now, since; [v1-sessions.md](../protocol/v1-sessions.md)), the app's and the PWA's Details row "Mail stuck", gone once the hold ends or holds nothing.
+Typed words are watched the same way (owner, Dec 14): words waiting on the typed route (queued, a
+parked unconfirmed send, or behind a parked doorbell) behind a box that every look has seen holding text
+at a prompt for 10 minutes log `typed stuck: session=<id> reason=<why> pending=<count> since=<time>` once
+and flag the Chief the same way ("input box stuck ... Clear the box at the machine"), retried until the
+hourly per-session limit takes it; a busy turn is not stuck, and an empty box ends the stretch.
+A restarted process gets its own probe at once. Owner
 words never wait, and a granted urgent agent item, which stays typed even for a proven reader, does
 not wait either. Probe state is in memory, so a restarted host may probe a session once more. No
 `--profile` is named: only the `default` profile activates the mailbox.

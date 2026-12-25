@@ -2312,9 +2312,12 @@ failure nor proof that it is fixed. Cause capture must come from a failing run.
   in the job by `build/app-notices.ps1`; a mismatch still fails the job. The local
   `installed/distribution-evidence.json` records the installer and archive SHA-256 values,
   exact archive file lists, installed file hashes and source identity, but is no longer published.
-  The hosted `app-installer-self-test-<runtime>` artifact contains only `attempt-1.json`,
+  The hosted `app-installer-self-test-<runtime>` artifact contains `attempt-1.json`,
   reconstructed by native `stage-ci-diagnostics` with typed `failed`, `exitCode`,
   `failedCheckCount` and `resultPresent` fields, not the raw self-test or distribution evidence.
+  When the self-test drew the Launch page gallery (#7717), `gallery-1/` also carries those demo-host
+  pictures: only the ten allowlisted `result.launch-<state>.<light|dark>.png` names, each a plain
+  file with a PNG signature and at most 8 MiB, copied byte-for-byte; anything else is refused.
   The native Quality tool's `app-ci-sbom`
   command scans the existing publish folder with Trivy (no PowerShell child), validates its
   notice manifest, paths and SHA-256 inventory, then adds package-declared
