@@ -47,10 +47,10 @@ static partial class CiPlan
     };
     static readonly HashSet<string> Delivery = new(DeliveryNeeds.Keys, StringComparer.Ordinal);
     static readonly string[] ProductRunners = ["ubuntu-latest", "windows-latest", "windows-11-arm"];
-    // A pull request's or main push's whole ring leaves windows-11-arm to the schedule (#1249, #6331 R2).
+    // A pull request's, a main push's or the release train's whole ring leaves windows-11-arm to the schedule (#1249, #6331 R2).
     static string RunnerList(IEnumerable<string> runners) => $"'[{string.Join(",", runners.Select(r => $"\"{r}\""))}]'";
     static readonly string ProductOsBinding =
-        $"${{{{ steps.{WholeRing}.outputs.{WholeRing} == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push') && {RunnerList(ProductRunners.Where(r => r != "windows-11-arm"))} || {RunnerList(ProductRunners)}) || steps.select.outputs.product-os }}}}";
+        $"${{{{ steps.{WholeRing}.outputs.{WholeRing} == 'true' && ((github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.release == 'train') && {RunnerList(ProductRunners.Where(r => r != "windows-11-arm"))} || {RunnerList(ProductRunners)}) || steps.select.outputs.product-os }}}}";
     const string ProductMatrix = "${{ fromJSON(needs.plan.outputs.product-os) }}";
     // Windows x64 runs quality/test-shards-windows.json's nine shards; Linux runs quality/test-shards.json's four.
     internal static int ProductShards(string os) => os == "windows-latest" ? 9 : 4;
