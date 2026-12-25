@@ -13,16 +13,16 @@ sealed class AutoArmConfig
     /// Each receipt context's model prefix: a receipt is clean only when its description starts with
     /// it, then the model's version, then CLEAN and FULL (any ':' or ',' between), and any sha it names
     /// is the head; or CLEAN and DELTA after a CLEAN FULL on an earlier commit (see the three-argument Clean).
-    /// Carry, remerge, partial or qualified reads, Opus and Copilot never count.
+    /// Carry, remerge, partial or qualified reads, Haiku and Copilot never count (claude- admits Sonnet and Opus).
     /// </summary>
     public Dictionary<string, string> ReceiptPrefixes { get; set; } = new(StringComparer.Ordinal)
     {
         ["independent-review"] = "gpt-",
-        ["independent-review-2"] = "claude-sonnet-",
+        ["independent-review-2"] = "claude-",
     };
 
     // Quality's ruling: the context carries the family. The config may restate these, never change them.
-    static readonly string[] Families = ["gpt-", "claude-sonnet-"];
+    static readonly string[] Families = ["gpt-", "claude-"];
 
     public void Validate(MergeRuleConfig config)
     {
@@ -34,7 +34,7 @@ sealed class AutoArmConfig
     }
 
     // Words that make a read less than a FULL read of the head, or not clean at all.
-    static readonly Regex Qualified = new(@"\b(NOT\s+CLEAN|opus|DELTA|REMERGE|CARRY|qualified|own|UNKNOWN|PARTIAL|excluded|permitted)\b",
+    static readonly Regex Qualified = new(@"\b(NOT\s+CLEAN|haiku|DELTA|REMERGE|CARRY|qualified|own|UNKNOWN|PARTIAL|excluded|permitted)\b",
         RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
     static readonly Regex Sha = new(@"\b[0-9a-f]{7,40}\b", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
