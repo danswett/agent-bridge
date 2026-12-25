@@ -29,6 +29,8 @@ public sealed class InboxReadOps
     // #5865: the reader opens with the lane, after the pipe is up (unavailable until then); a successful CLI read proves the
     // incarnation the caller binds to (#6191: not whatever process the session has by the time the advert runs).
     internal Action<DoorbellTarget>? ReadBy { get; init; }
+    // Test seam (#9755): runs when a repeat registration has found its proof live, before it is acknowledged.
+    internal Action? BeforeRepeatAck { get; set; }
 
     // The proven-reader evidence of design section 5 (#6156): what ProvenReaderGate listens to.
     internal InboxReaders Readers { get; } = new();
@@ -64,9 +66,11 @@ public sealed class InboxReadOps
         if (attributed is null) { return Forget(ops, local, "unattributed", log); }
         if (attributed != session) { return Forget(ops, local, "session-mismatch", log); }
         // #7699: a repeat while this pipe's proof is live changes nothing, so it costs no ancestry walk and writes no log. It
-        // re-arms the pipe, as a full registration does, so a later loss of that proof asks it again.
+        // re-arms the pipe, as a full registration does, so a later loss of that proof asks it again. #9755: re-arm before the
+        // proof check, so a loss after the check finds the pipe armed; a loss before it fails the check and the pipe binds again.
+        ops.Readers.Want(local, session!, null);
         if (ops.adverts is { } adverts && ops.Readers.Live(local) is { } live && live.Session == session && adverts.Proven.Contains(live))
-        { ops.Readers.Want(local, session, null); return new { registered = true }; }
+        { ops.BeforeRepeatAck?.Invoke(); return new { registered = true }; }
         if (reader.Resolve(session, local.Peer?.Ancestry ?? ProcessAncestry.Unknown, out var refused) is not { } bound)
         {
             // A refusal can clear with the incarnation unchanged (an ambiguity resolving), so the pipe waits on binding, not on a
