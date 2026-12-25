@@ -28,13 +28,14 @@ public sealed partial class SessionDriver
 
     // A send that failed before its words reached the agent: its words are not to come, so they
     // cannot stand beside a retry's (identical words twice read as ambiguous) or claim a later prompt.
-    // While it is still the send armed, its arm goes too; a newer arm is left as it is. The shown driver does not change.
+    // While it is still the send armed, its arm goes too, and so does a turn already started awaiting its words (Codex's task_started);
+    // a newer arm is left as it is. The shown driver does not change.
     public void Retire(long send)
     {
         lock (gate)
         {
             expectedPrompts.RemoveAll(p => p.Send == send);
-            if (expectedSend == send) { (pendingAt, expected, wordsToCome, armedLabel) = (null, null, false, null); }
+            if (expectedSend == send) { (pendingAt, expected, wordsToCome, armedLabel, awaitingAgentPrompt, awaitingLabel) = (null, null, false, null, false, null); }
         }
     }
 
@@ -63,10 +64,10 @@ public sealed partial class SessionDriver
             var attributed = new List<(string, string?)>();
             if (discarded || expected is not null)
             {
-                // Recheck complete text for late launches too; known agent prompts keep their sender.
+                // Recheck complete text for late launches too; known agent prompts keep their sender. A launch's inbox line is taken off, as Observe does.
                 foreach (var prompt in discarded || openingPrompt is not null ? prompts : fresh)
                 {
-                    if (!discarded && openingPrompt is { } launch && Matches(launch, prompt.Text, cut: false, Words(prompt))) { continue; }
+                    if (!discarded && openingPrompt is { } launch && Matches(launch, InboxLaunchPrompt.Strip(prompt.Text), cut: false)) { continue; }
                     if (!promptAttributions.TryGetValue(prompt.Turn, out var had) || !had.IsAgent) { promptAttributions[prompt.Turn] = (false, null); }
                 }
             }

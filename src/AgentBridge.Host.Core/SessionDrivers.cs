@@ -389,6 +389,8 @@ public sealed partial class SessionDriver
             // another after the one awaited began: which is the arm's cannot be told, so neither is. Nor when prompt evidence was
             // discarded: the person's prompt in the arm's own words may be among the lost.
             if (added > 1 || (waited && added > 0) || discarded) { awaitingAgentPrompt = false; }
+            // A wordless arm cannot tell its own prompt from one the loss hid, so the loss spends it (#10018).
+            if (discarded && expected is null && !wordsToCome) { pendingAt = null; }
             var said = Prompt(full, prompt);
             if (awaitingAgentPrompt && said is not null && said != lastMessage && Sent(full))
             {

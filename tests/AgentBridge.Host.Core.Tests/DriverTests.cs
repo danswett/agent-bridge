@@ -768,6 +768,58 @@ public class DriverTests
         Assert.Equal((UserMessageFrom.Agent, "Fresh"), (history[3].Prompt!.From, history[3].Prompt!.Label));
     }
 
+    // Codex starts the turn before its prompt arrives: a send retired in between leaves nothing awaiting, so the person's prompt is theirs.
+    [Fact]
+    public async Task A_send_retired_after_its_Codex_turn_started_leaves_the_persons_prompt_theirs()
+    {
+        using var f = new Fixture();
+        await using var source = DrivenSource(f, out var drivers, out var events, agent: AgentKind.Codex);
+        Fixture.Append(events, User(AgentKind.Codex, "go", 1), Codex.Event(new { type = "task_complete", last_agent_message = "done" }, 2));
+        await source.RefreshAsync();
+        var driver = drivers.For(Id);
+        var failed = driver.ArmDriver(SessionDrivers.Agent, f.Time.GetUtcNow(), Principal, words: "agent words", label: "failed");
+        Fixture.Append(events, Codex.Event(new { type = "task_started" }, 10));
+        await source.RefreshAsync();
+        driver.Retire(failed);
+        Fixture.Append(events, Codex.Event(new { type = "user_message", message = "the person's own" }, 11));
+        await source.RefreshAsync();
+        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.Null(source.Get(Id)!.Activity.UserMessageLabel);
+    }
+
+    // A mailbox launch opens with its inbox line: the transcript's prompt is still the launch's once that line is taken off.
+    [Fact]
+    public async Task A_mailbox_launch_opening_with_its_inbox_line_keeps_its_sender_through_the_source()
+    {
+        using var f = new Fixture();
+        await using var source = DrivenSource(f, out var drivers, out var events);
+        drivers.For(Id).ArmLaunch(f.Time.GetUtcNow(), "Fix the build", resumed: false, Principal);
+        Fixture.Append(events, Copilot.User(InboxLaunchPrompt.For(Id, "default", "Fix the build"), 1), Copilot.TurnStart(2));
+        await source.RefreshAsync();
+        Assert.Equal((UserMessageFrom.Agent, Principal), (source.Get(Id)!.Activity.UserMessageFrom, source.Get(Id)!.Activity.UserMessageLabel));
+        Assert.Equal(UserMessageFrom.Agent, (await source.HistoryAsync(Id, null, 20)).Turns![0].Prompt!.From);
+    }
+
+    // #10018 item 3: a wordless arm (an attachment-only reply) cannot tell its prompt from one an unreadable prompt hid, so the loss spends it:
+    // the person's readable prompt on a later refresh is theirs.
+    [Fact]
+    public async Task A_wordless_arm_is_spent_by_a_lost_prompt_before_the_persons_next_refresh()
+    {
+        using var f = new Fixture();
+        await using var source = DrivenSource(f, out var drivers, out var events, agent: AgentKind.Claude);
+        Fixture.Append(events, User(AgentKind.Claude, "go", 1));
+        await source.RefreshAsync();
+        drivers.For(Id).ArmDriver(SessionDrivers.Agent, f.Time.GetUtcNow(), Principal, label: "wordless");
+        var lost = System.Text.Json.Nodes.JsonNode.Parse(User(AgentKind.Claude, "attachment", 2))!;
+        lost["message"]!["content"] = 42;
+        Fixture.Append(events, lost.ToJsonString());
+        await source.RefreshAsync();
+        Fixture.Append(events, User(AgentKind.Claude, "the person's own", 3));
+        await source.RefreshAsync();
+        Assert.Null(source.Get(Id)!.Activity.UserMessageFrom);
+        Assert.Null(source.Get(Id)!.Activity.UserMessageLabel);
+    }
+
     // Read again from the start (the file was replaced), a Codex prompt now before the parsed window
     // is known by the same record as before: the agent's stays the agent's.
     [Fact]
