@@ -31,6 +31,9 @@ internal sealed partial class DeliveryLaneScheduler
     readonly List<(string Session, string Text)> flags = [];
     // Incarnations whose probe sits whole in the box without its Enter, to submit as the composer's own text.
     readonly HashSet<DoorbellTarget> leftover = [];
+    // #8543 review Gz5ry: incarnations whose leftover spent its tries with its words still in the box; until the box empties, each
+    // refused fresh probe restarts the Reprobe cooldown.
+    readonly HashSet<DoorbellTarget> blocked = [];
     // Chief S54 P0 (Dec 16): recoveries of a probe whose Enter went but still sits in an idle box past its window, per incarnation.
     readonly Dictionary<DoorbellTarget, int> swept = [];
     const int MaxSweeps = 2;
@@ -76,10 +79,14 @@ internal sealed partial class DeliveryLaneScheduler
     // Under sync: the head is held mail the mailbox could not file (owner words or a granted urgent item at the head are not).
     bool HeldUnfiled(string session) => refile.ContainsKey(session) && Head(session) is { Sender: not DeliveryClass.Owner, Receiver: null };
 
+    // Under sync: the mail a hold holds, its agent and system items; a granted urgent item bypasses the hold and is typed (#7329 review).
+    int Held(string session) => sessions.TryGetValue(session, out var lanes)
+        ? lanes.Urgent.Concat(lanes.Queueable).Count(i => i.Sender != DeliveryClass.Owner && i.Receiver is null) : 0;
+
     // Under sync: logs a hold once when it starts (or its reason changes), and once more if it still stands after StuckAfter.
     void Hold(string session, DoorbellTarget target, string reason, DateTimeOffset now)
     {
-        var count = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Concat(lanes.Queueable).Count(i => i.Sender != DeliveryClass.Owner) : 0;
+        var count = Held(session);
         if (!holds.TryGetValue(session, out var hold) || hold.Target != target || hold.Reason != reason)
         {
             holds[session] = hold = (target, reason, now, false);
@@ -90,6 +97,17 @@ internal sealed partial class DeliveryLaneScheduler
             holds[session] = hold with { Flagged = true };
             Mailbox?.Log?.Invoke($"mailbox stuck: session={session} reason={reason} held={count} since={hold.Since:O}");
             FlagChief(session, reason, count, hold.Since, now);
+        }
+    }
+
+    // The session card's mailboxStuck (Chief S53, HOLD plan B2): a hold flagged stuck, with the mail it holds now; read on each commit.
+    internal MailboxStuck? ReadStuck(string session)
+    {
+        lock (sync)
+        {
+            if (!holds.TryGetValue(session, out var hold) || !hold.Flagged) { return null; }
+            var count = Held(session);
+            return count > 0 ? new(hold.Reason, count, hold.Since) : null;
         }
     }
 
@@ -130,7 +148,7 @@ internal sealed partial class DeliveryLaneScheduler
         lock (sync) { return Head(session) is not null && probed.Keys.Any(k => k.Session == session); }
     }
 
-    // The probe's safe point, under a typed handoff's fences: admitted, no pending ring and an idle prompt of the same live Copilot
+    // The probe's safe point, under a typed handoff's fences: admitted, no pending ring and an idle prompt of the same live Copilot or Claude Code
     // target (the composer pastes only into an empty box). A fresh probe needs the head to be deliverable as typed now (current,
     // unrevoked authority, no lapsed grant: an untrusted relay sender gets no probe either); recovery of a probe left
     // in the box without its Enter needs none, as it runs whatever the head (an owner item must not strand it). Claims the dispatch slot.
@@ -142,12 +160,12 @@ internal sealed partial class DeliveryLaneScheduler
             try
             {
                 if (!admitted || uncertain || gate.HasUncertainWorker || dispatching.Contains(session) || parked.ContainsKey(session) ||
-                    journal.Rings(session).Any(r => r.Pending) || TargetFailure?.Invoke(session) is not null || Adapter(session) != AgentKind.Copilot) { return null; }
+                    journal.Rings(session).Any(r => r.Pending) || TargetFailure?.Invoke(session) is not null || !MailboxRouting.Rings(Adapter(session))) { return null; }
                 // A leftover is a recovery, owed or not: it pastes nothing new, and only its own words get a key. A recovery goes before an
                 // owed fresh probe (#7243 review P1): the fresh one pastes only into an empty box, so it would shadow the recovery forever.
                 var held = Probing(session);
                 if (held is { Target: var seen } && probed.TryGetValue(seen, out var at) && time.GetUtcNow() - at >= ProbeWindow) { looked.Add(seen); }
-                (DoorbellTarget Target, bool Fresh)? probe = Mailbox?.Current?.Invoke(session) is { } live && (leftover.Contains(live) || Unsubmitted(session, live)) ? (live, false)
+                (DoorbellTarget Target, bool Fresh)? probe = Mailbox?.Current?.Invoke(session) is { } live && (leftover.Contains(live) && swept.GetValueOrDefault(live) < MaxSweeps || Unsubmitted(session, live)) ? (live, false)
                     : held is { Owed: true, Target: var owed } ? (owed, !leftover.Contains(owed)) : null;
                 if (probe is not { } p || p.Fresh && !ItemCurrent(session, Head(session)!) ||
                     screen(session) is not { Idle: true }) { return null; }
@@ -181,10 +199,20 @@ internal sealed partial class DeliveryLaneScheduler
                 // A leftover whose words have left an idle box (the person cleared it) is no longer one: an owed probe goes fresh next pass.
                 else if (!fresh && !landed && keys == MailboxDelivery.ProbeKeys.None && screen(session) is { Idle: true, Empty: true }) { leftover.Remove(target); }
                 foreach (var old in swept.Keys.Where(k => k.Session == session && k != target).ToArray()) { swept.Remove(old); }
-                if (landed && keys != MailboxDelivery.ProbeKeys.None) { swept[target] = swept.GetValueOrDefault(target) + 1; }
+                // #8543 review: every recovery spends a try, keyed or not, so one that keys nothing never retries each pass, shadowing
+                // fresh probes; past MaxSweeps the mail waits for Reprobe. A leftover (no window yet) spends one too unless it settled,
+                // so one left without ownership (an interrupted paste, never Entered) is not selected every pass.
+                if (landed || !fresh && keys is not (MailboxDelivery.ProbeKeys.Landed or MailboxDelivery.ProbeKeys.Cleared)) { swept[target] = swept.GetValueOrDefault(target) + 1; }
+                // Its tries spent, a leftover stops being one and its probe's Reprobe cooldown starts now: no selection or wake before it.
+                var spent = !fresh && !landed && leftover.Contains(target) && swept.GetValueOrDefault(target) >= MaxSweeps;
+                if (spent) { leftover.Remove(target); blocked.Add(target); }
+                blocked.RemoveWhere(k => k.Session == session && (k != target || keys != MailboxDelivery.ProbeKeys.None || screen(session) is not { Empty: false }));
+                // #8543 review Gz5ry: a fresh probe refused by the spent leftover's words, still in the box, restarts the cooldown, so the
+                // lane is not retried every pass. (A person's own draft is not blocked: the probe goes as soon as the box empties.)
+                spent |= fresh && blocked.Contains(target);
                 // A probe that does not fit this console, or one a recovery cleared, is tried again at the next Reprobe (the console may
                 // widen); its mail stays held, never typed.
-                if (keys is MailboxDelivery.ProbeKeys.Landed or MailboxDelivery.ProbeKeys.Cleared || fresh && keys == MailboxDelivery.ProbeKeys.Unfit)
+                if (keys is MailboxDelivery.ProbeKeys.Landed or MailboxDelivery.ProbeKeys.Cleared || fresh && keys == MailboxDelivery.ProbeKeys.Unfit || spent)
                 {
                     foreach (var old in probed.Keys.Where(k => k.Session == session).ToArray()) { probed.Remove(old); unfit.Remove(old); looked.Remove(old); }
                     probed[target] = time.GetUtcNow();

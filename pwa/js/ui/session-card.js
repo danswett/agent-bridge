@@ -4,12 +4,13 @@
 // beside the list on a desktop, or pushes it on a phone.
 //
 // The row: the status glyph (aligned to line 1), the title, and the status words (or "Driven
-// by an agent"), lane badge and queued count/oldest age when reported, then the machine with
-// several shown, or else the repository. The activity age trails it, or the new-activity dot
-// does. The model, SHA and pid are in Details.
+// by an agent"), then the machine with several shown, or else the repository; below them, the
+// lane badge and queued count/oldest age when reported. The activity age trails it, or the
+// new-activity dot does. The model, SHA and pid are in Details.
 //
 // The view: a header (title; one meta line of glyph · status · machine · repository; Pin,
-// Details, and the inspector's toggle, or on a phone Back and an overflow menu), then the
+// Details, or at three panes the inspector's toggle in its place (#1247), or on a phone Back and
+// an overflow menu), then the
 // conversation (your last message as a bubble, or a prompt you didn't type as a collapsed line in
 // agent colour (#489), the main agent's label and reply with its
 // reasoning behind "Show reasoning", the question as a Needs you card) over the reply box; and
@@ -28,7 +29,7 @@ import { h } from './dom.js';
 import { displayName } from '../protocol.js';
 import { designIcon, drivenBadge, glyph, setGlyph } from './glyph.js';
 import { ago, localTime } from './time.js';
-import { copyText, renderMarkdown } from '../markdown.js';
+import { copyText } from '../markdown.js';
 import { copyFeedback } from './copy-feedback.js';
 import { ATTENTION_RULES, queueSummary, rowAt, sessionStatus, statusLabel, statusWithoutQueue } from '../status.js';
 import { awayWords, compactionText, detailRows } from '../details-rows.js';
@@ -40,6 +41,7 @@ import { ReplyBox } from './reply-view.js';
 import { EndSession } from './stop-view.js';
 import { SessionWindow } from './session-window.js';
 import { ClearInput, confirmClear } from './clear-input.js';
+import { ToHeadless, confirmHeadless } from './to-headless.js';
 import { SessionInbox, confirmInbox } from './inbox-view.js';
 import { INBOX } from '../inbox.js';
 import { lastSegment, pathView, setFacts } from './meta.js';
@@ -54,13 +56,15 @@ import { UNSUPPORTED_SESSIONS } from '../brand.js';
 import { PromptMemory, disclosureName, promptOrigin } from '../prompt-origin.js';
 import { holdKey } from './hold.js';
 import { CONNECTION_CHANGED } from '../channels.js';
-import { HistoryView, currentReply, liveMessageTimes } from './history-view.js';
+import { HistoryView, currentReplies, drawReplies, liveMessageTimes } from './history-view.js';
 import { holdTimeFocus, setTime, timeRow, timeTicker } from './message-time-view.js';
 import { sentMessage, setSentMessage } from './sent-message.js';
 import { HISTORY, closedQuestionIds } from '../history.js';
 import { MoveStrip } from './move-view.js';
 import { moveView, moves } from '../move.js';
 import { ScrollFollow } from './scroll-follow.js';
+import { jumpText } from './jump-latest.js';
+import { Coalesced, idleFill, replyTurn } from './draw-pace.js';
 
 const AGENT_NAME = { copilot: 'Copilot', claude: 'Claude', codex: 'Codex', unknown: 'Agent' };
 // The original agent-ha-bridge card's list; selection survives redraws and reopening a session.
@@ -413,6 +417,15 @@ export function watchMoves({ holder, controls, also = [], skip = () => false, mo
     },
     // Where they are now, as the place to measure moves from (a new set of answers drawn).
     settle() { was = null; read(false); },
+    // The app scrolled el by `by` where the browser doesn't anchor (WebKit), to keep what a reader
+    // sees in place or to pin the latest: not a scroll to take off, as anchoring isn't. Whatever moved anyway (something
+    // that changed between the top of the view and the answers) is read now. Says whether it moved.
+    kept(el, by) {
+      let i = 0;
+      for (let below = holder; below.parentElement && below.parentElement !== el; below = below.parentElement) { i += 1; }
+      if (was && wasBy[i]) { wasBy[i][0] += by; }
+      return read(true) === true;
+    },
     // Read now, as a click comes (#491): something laid out since the last frame's read (an update
     // in the task just before the click) is found before the click is let through, not a frame
     // later. Nothing the person did is exempt here. Says whether it found a move.
@@ -469,6 +482,7 @@ export class SessionCard {
   #s = null;
   #last = {};
   #columnSize = null;
+  #jumpFrame = 0;
   // Arrival identity survives machine-metadata redraws.
   #arrival = null;
   #history = { loaded: false, loading: false };
@@ -490,6 +504,7 @@ export class SessionCard {
   #stopHost = null;
   #window = null;
   #clear = null;
+  #headless = null;
   #inbox = null;
   #selected = false;
   #pinned = false;
@@ -556,7 +571,7 @@ export class SessionCard {
     Object.assign(this, { hostId, historyStore: history, fetchDetail, fetchDelegate, machineName, machineNameOf, labelled, answering, onSelect, onPin, onBack, layout, viewing });
     this.#stale = stale;
     const n = ++seq;
-    this.ids = { row: `s${n}-row`, glyph: `s${n}-glyph`, unread: `s${n}-unread`, title: `s${n}-title`, conversation: `s${n}-conversation`, tools: `s${n}-tools`, details: `s${n}-details`, tabC: `s${n}-tab-c`, tabD: `s${n}-tab-d`, tabT: `s${n}-tab-t`, delegates: `s${n}-delegates`, delegate: `s${n}-delegate`, prompt: `s${n}-prompt`, events: `s${n}-events` };
+    this.ids = { row: `s${n}-row`, glyph: `s${n}-glyph`, unread: `s${n}-unread`, title: `s${n}-title`, conversation: `s${n}-conversation`, tools: `s${n}-tools`, details: `s${n}-details`, tabC: `s${n}-tab-c`, tabD: `s${n}-tab-d`, tabT: `s${n}-tab-t`, delegates: `s${n}-delegates`, delegate: `s${n}-delegate`, inspector: `s${n}-inspector`, prompt: `s${n}-prompt`, events: `s${n}-events` };
     this.#buildRow();
     this.#buildView();
     this.#stopSpinners = pauseCardSpinners(this.view.ownerDocument, [this.element, this.view]);
@@ -579,13 +594,16 @@ export class SessionCard {
     e.rowLine1 = h('span', { class: 'row-line1' }, e.rowTitle);
     e.rowFacts = h('span', { class: 'row-facts' });
     e.rowQueue = h('span', { class: 'row-queue', hidden: true });
+    // Line 3 (#6851): a parked lane's badge, then the queue, so neither a long status nor a long
+    // machine name can push the badge off the end of line 2.
+    e.rowLane = h('span', { class: 'row-lane', hidden: true });
     e.rowAge = h('time', { class: 'row-age' });
     // Named by #nameRow (ui.md §9.1 A1). The spaces between its lines draw nothing in the grid,
     // but without them the title, the facts and the age read as run-together words
     // ("…AppWaiting on you"), which no name can contain (axe label-content-name-mismatch, #365).
     e.open = h('button', { type: 'button', class: 'row-main', id: this.ids.row, onclick: () => this.onSelect(this) },
       h('span', { class: 'row-glyph' }, e.rowGlyph), ' ',
-      h('span', { class: 'row-text' }, e.rowLine1, ' ', e.rowFacts, ' ', e.rowQueue), ' ',
+      h('span', { class: 'row-text' }, e.rowLine1, ' ', e.rowFacts, ' ', e.rowLane), ' ',
       e.rowAge);
     this.element = h('div', { class: 'session' }, e.open);
   }
@@ -601,7 +619,7 @@ export class SessionCard {
     e.statusLine = h('p', { class: 'status-line' }, e.glyph, e.meta);
     e.pin = h('button', { type: 'button', class: 'icon-button pin', 'aria-pressed': 'false', 'aria-label': 'Pin', title: 'Pin', onclick: () => this.onPin(this, !this.#pinned) }, designIcon('pin', { cls: 'ab-icon-20' }));
     e.detailsButton = h('button', { type: 'button', class: 'icon-button details-button', 'aria-pressed': 'false', 'aria-controls': this.ids.details, 'aria-label': 'Details', title: 'Details', onclick: () => this.showDetails() }, designIcon('inspector', { cls: 'ab-icon-20' }));
-    e.inspectorButton = h('button', { type: 'button', class: 'icon-button inspector-button', 'aria-label': 'Hide inspector', title: 'Hide inspector', onclick: () => this.onInspector?.() }, designIcon('sidebar', { cls: 'ab-icon-20' }));
+    e.inspectorButton = h('button', { type: 'button', class: 'icon-button inspector-button', 'aria-label': 'Hide the inspector', title: 'Hide the inspector', 'aria-expanded': 'true', 'aria-controls': this.ids.inspector, onclick: () => this.onInspector?.() }, designIcon('sidebar', { cls: 'ab-icon-20' }));
     e.more = h('button', { type: 'button', class: 'icon-button more', 'aria-haspopup': 'menu', 'aria-label': 'More', title: 'More', onclick: () => this.#openMore() }, designIcon('more', { cls: 'ab-icon-20' }));
     e.actions = h('div', { class: 'header-actions' }, e.pin, e.detailsButton, e.inspectorButton);
     e.header = h('header', { class: 'session-header' }, h('div', { class: 'header-main' }, e.titleText, e.statusLine), e.actions);
@@ -676,8 +694,6 @@ export class SessionCard {
     e.reasoningText = h('p', { class: 'plain' });
     e.reasoning = h('details', { class: 'reasoning', hidden: true }, h('summary', null, 'Show reasoning'), e.reasoningText);
     e.reasoning.addEventListener('toggle', () => {
-      // Reading a disclosure spends any pending initial-history placement.
-      this.#placed = true;
       e.reasoning.querySelector('summary').textContent = e.reasoning.open ? 'Hide reasoning' : 'Show reasoning';
     });
     e.truncated = h('p', { class: 'note truncated', hidden: true }, 'Earlier text not shown: the response was longer than the machine sends.');
@@ -747,8 +763,11 @@ export class SessionCard {
     if (typeof IntersectionObserver === 'function') {
       new IntersectionObserver((entries) => { this.#questionSeen = entries.at(-1).isIntersecting; this.#syncWaiting(); }, { root: e.scroll }).observe(e.question);
     }
+    e.jump = h('button', { type: 'button', class: 'jump-latest', hidden: true, onclick: () => this.#jump() }, jumpText({}));
+    e.jumpRow = h('div', { class: 'jump-row' }, e.waiting, e.jump);
+    e.scroll.addEventListener('scroll', () => this.#placeJump(), { passive: true });
     e.conversation = h('div', { class: 'conversation', id: this.ids.conversation, role: 'tabpanel', 'aria-labelledby': this.ids.tabC },
-      e.scroll, e.waiting, e.reply, e.replyBar);
+      e.scroll, e.jumpRow, e.reply, e.replyBar);
 
     // The inspector: Details, then Tools.
     e.facts = h('dl', { class: 'facts' });
@@ -764,13 +783,22 @@ export class SessionCard {
       if (!this.#s || !ctx?.capabilities?.includes('sessions.input.clear')) { throw new Error('clearing the input box is no longer available'); }
       return ctx.clearInput(this.#s.id, confirm);
     } });
+    // The page's notice, taken as the request goes: by its outcome the machine (and so answering()) may be gone too.
+    let notice = null;
+    this.#headless = new ToHeadless({ machineName: this.machineName, key: () => (this.#s ? `${this.hostId ?? ''}\n${this.#s.id}` : null), confirm: (signal) => confirmHeadless(this.machineName ?? 'the machine', signal), convert: () => {
+      const ctx = this.answering();
+      if (!this.#s || !ctx?.capabilities?.includes('sessions.to-headless')) { throw new Error('converting to headless is no longer available'); }
+      const title = displayName(this.#s);
+      notice = ctx.report ? (text, tone, speak) => ctx.report(`${title}: ${text}`, tone, speak) : null;
+      return ctx.toHeadless(this.#s.id);
+    }, report: (text, tone, speak) => notice?.(text, tone, speak) });
     this.#inbox = new SessionInbox({ machineName: this.machineName, confirm: (verb, signal) => confirmInbox(verb, this.machineName ?? 'the machine', signal), ask: (verb) => {
       const ctx = this.answering();
       if (!this.#s || !ctx?.capabilities?.includes(INBOX.capability)) { throw new Error('the inbox is no longer available'); }
       return ctx.inbox(verb, this.#s.id);
     } });
     e.details = h('section', { class: 'details', id: this.ids.details, 'aria-labelledby': `${this.ids.details}-h` },
-      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, this.#window.element, this.#clear.element, this.#inbox.element, e.stop);
+      e.detailsHead = h('h3', { class: 'section-head', id: `${this.ids.details}-h`, tabindex: '-1' }, 'Details'), e.facts, this.#window.element, this.#clear.element, this.#headless.element, this.#inbox.element, e.stop);
     e.historyBody = h('div', { class: 'history-body' });
     e.tools = h('section', { class: 'tools-panel', id: this.ids.tools, role: 'tabpanel', 'aria-labelledby': this.ids.tabT },
       h('h3', { class: 'section-head' }, 'Tools'), e.historyBody);
@@ -790,7 +818,7 @@ export class SessionCard {
       idBase: this.ids.delegate,
     });
     // The delegate's pane is in the document only while one is open.
-    e.inspector = h('aside', { class: 'inspector', 'aria-label': 'Inspector' }, e.details, e.delegates, e.tools);
+    e.inspector = h('aside', { class: 'inspector', id: this.ids.inspector, 'aria-label': 'Inspector' }, e.details, e.delegates, e.tools);
 
     // The header floats over the conversation on a phone (CollapsingHeader); the bar first, so Back and
     // More come before the tabs.
@@ -822,9 +850,11 @@ export class SessionCard {
             e.reply.style.removeProperty(property);
           }
         }
+        this.#placeJump();
       });
       this.#columnSize.observe(e.scroll);
       this.#columnSize.observe(e.inspector);
+      this.#columnSize.observe(e.reply);
     }
     this.#follow = new ScrollFollow(e.scroll, {
       input: this.view,
@@ -835,8 +865,11 @@ export class SessionCard {
       canFollow: (revealed) => !this.#s?.question || (!revealed && (!this.#placed || (!this.#touches && !this.#pressing && !this.#hovering))),
       canDefer: () => !!this.historyStore && (!e.user.hidden || !e.prompt.hidden || !e.agentBlock.hidden),
       onFollow: () => this.update(this.#s),
+      onPosition: (state) => this.#syncLatest(state),
+      // Drawn mid-render: placed clear of the answers and the pills under it before the next paint.
+      onUnread: (button) => { this.#unread = button; if (button) { cancelAnimationFrame(this.#jumpFrame); this.#jumpFrame = requestAnimationFrame(() => this.#placeJump()); } },
     });
-    const foot = new CollapsingFoot({ view: this.view, slot: e.reply, bar: e.replyBar, copy: e.replyCopy, scroller: e.scroll });
+    const foot = new CollapsingFoot({ view: this.view, slot: e.reply, bar: e.replyBar, copy: e.replyCopy, scroller: e.scroll, onCoverage: (height) => { const covered = `${height}px`; if (e.jumpRow.style.getPropertyValue('--jump-covered') !== covered) { e.jumpRow.style.setProperty('--jump-covered', covered); this.#placeJump(); } } });
     this.collapse = new CollapsingHeader({ view: this.view, head: e.head, top: e.top, bar: e.bar, scroller: e.scroll, foot });
     this.foot = foot;
     this.#phone?.addEventListener('change', this.#onPhone);
@@ -858,6 +891,7 @@ export class SessionCard {
   }
 
   #movedUnder() {
+    this.#placeJump();
     if (this.#guarded?.isConnected && this.#selected && this.viewing() && this.els.scroll.getClientRects().length) { this.#guard(); }
   }
 
@@ -886,7 +920,8 @@ export class SessionCard {
     this.historyStore?.live(this.hostId, s);
     if (this.#unwatch) { this.#drawTurns(); }
     const e = this.els;
-    const state = sessionStatus(s);
+    const figure = this.#figure(s);
+    const state = sessionStatus(figure);
     for (const el of [this.element, this.view]) {
       el.dataset.id = s.id;
       if (this.hostId) { el.dataset.hostId = this.hostId; }
@@ -927,7 +962,7 @@ export class SessionCard {
     // Rule 7 on a row: "Driven by an agent" in agent colour, in place of the status words; not over
     // rules 10-12 (#800), which say what is wrong. The glyph keeps the driven badge either way.
     const drivenDrawn = rw.driven && !ATTENTION_RULES.has(rw.rule);
-    const queue = stale ? null : queueSummary(s);
+    const queue = queueSummary(figure);
     const laneBadge = stale ? null : s.queueDeferral?.laneError ? 'Lane parked' : s.status === 'errored' ? 'Errored' : null;
     const badgeFirst = !stale && s.status === 'errored';
     const firstFact = drivenDrawn ? 'Driven by an agent' : badgeFirst ? laneBadge : rw.facts[0];
@@ -936,9 +971,10 @@ export class SessionCard {
         ? h('span', { class: 'row-status driver', dataset: { tone: 'agent' }, title: s.driverPrincipal ?? null }, 'Driven by an agent')
         : h('span', { class: `row-status${badgeFirst ? ' badge req' : ''}`, dataset: { tone: rw.tone } }, firstFact);
       const badge = laneBadge && !badgeFirst ? h('span', { class: 'badge req' }, laneBadge) : null;
-      setFacts(e.rowFacts, [status, badge, this.labelled && this.machineName ? h('span', { class: 'machine-label' }, this.machineName) : whereView()]);
+      setFacts(e.rowFacts, [status, this.labelled && this.machineName ? h('span', { class: 'machine-label' }, this.machineName) : whereView()]);
       e.rowQueue.textContent = queue ?? '';
       e.rowQueue.hidden = !queue;
+      e.rowLane.hidden = !setFacts(e.rowLane, [badge, queue ? e.rowQueue : null]);
     }
     // The row's name (ui.md §9.1 A1, #365) starts with the words it draws, in the order drawn:
     // its title, its second line's facts, then its age (#nameRow). What else §9.2's name holds
@@ -948,9 +984,9 @@ export class SessionCard {
     // does, or a driven row needing sign-in reads "Driven by an agent" over "Needs sign-in".
     // A status fact can carry a delegate's name, read without its commas there, as in the
     // glyph's name (§9.2).
-    const remaining = statusWithoutQueue(s, rw);
+    const remaining = statusWithoutQueue(figure, rw);
     this.#rowName = {
-      drawn: [title, aloud(firstFact), badgeFirst ? null : laneBadge, this.labelled && this.machineName ? this.machineName : where, queue],
+      drawn: [title, aloud(firstFact), this.labelled && this.machineName ? this.machineName : where, badgeFirst ? null : laneBadge, queue],
       unsaid: [
         drivenDrawn || badgeFirst ? remaining.spoken : remaining.facts.slice(1).map(aloud).join(' \u00b7 '),
         rw.driven && !drivenDrawn ? 'driven by an agent' : null,
@@ -985,13 +1021,13 @@ export class SessionCard {
     }
 
     this.#renderQuestion(s);
-    this.#syncWaiting();
+    this.#syncLatest();
     this.#renderReply(s);
     this.#renderStop(s);
     // The main agent's own words only (ui.md §1 principle 3); a delegate's are on its own row.
     const voice = liveVoice(displayed);
-    const response = currentReply(this.historyStore?.get(this.hostId, displayed.id), displayed);
-    this.#drawResponse(response);
+    const response = currentReplies(this.historyStore?.get(this.hostId, displayed.id), displayed);
+    this.#drawResponse(response, false, replyTurn(displayed));
     e.response.hidden = !voice.response;
     e.truncated.hidden = !voice.responseTruncated;
     e.dropped.hidden = !voice.responseDropped;
@@ -1015,7 +1051,7 @@ export class SessionCard {
     // The rows, as the shared table sets them. What moves with the clock is drawn again by the
     // tick, in place, so only the rest, and which rows there are, decide a redraw. Started's own time
     // is in the key: another start is another <time>.
-    const rows = detailRows(s, { status: stale ? words.text : null, machine: this.machineName || null, away: !!stale });
+    const rows = detailRows(figure, { status: stale ? words.text : null, machine: this.machineName || null, away: !!stale });
     if (this.#changed('facts', rows.map((r) => (CLOCK_ROWS.has(r.kind) ? [r.kind, r.at] : [r.kind, r.text])))) {
       this.#renderFacts(rows);
     }
@@ -1338,7 +1374,7 @@ export class SessionCard {
   // while the machine is away), changed where they are, so a selection in another row stays.
   #tickFacts(s, now) {
     if (!this.#factCells?.size) { return; }
-    for (const row of detailRows(s, { status: this.#detailsStatus, machine: this.machineName || null, away: this.#detailsAway, now })) {
+    for (const row of detailRows(this.#figure(s), { status: this.#detailsStatus, machine: this.machineName || null, away: this.#detailsAway, now })) {
       const dd = CLOCK_ROWS.has(row.kind) ? this.#factCells.get(row.kind) : null;
       // Started's words are in its <time>, which keeps its datetime and its full timestamp's tooltip.
       const at = row.kind === 'started' ? dd?.firstElementChild ?? dd : dd;
@@ -1364,6 +1400,12 @@ export class SessionCard {
     if (same(stale, this.#stale)) { return; }
     this.#stale = stale ?? null;
     if (this.#s) { this.update(this.#s); }
+  }
+
+  // #6853: the queue figure is the host's word only while its machine is synced. Away, back but
+  // its snapshot still confirming, or in a return's grace, every surface drops it, Details too (#9769).
+  #figure(s) {
+    return this.#stale ? { ...s, queueDeferral: s.queueDeferral && { ...s.queueDeferral, pendingCount: null } } : s;
   }
 
   // ui.md §2.2 (#269), as facts (details-rows.js's awayWords).
@@ -1430,11 +1472,12 @@ export class SessionCard {
     this.view.hidden = !selected;
     if (selected && this.#s) {
       const s = this.#follow.shown ?? this.#s;
-      this.#drawResponse(currentReply(this.historyStore?.get(this.hostId, s.id), s));
+      this.#drawResponse(currentReplies(this.historyStore?.get(this.hostId, s.id), s), true, replyTurn(s));
     }
     if (selected) {
       if (this.#fromRow) {
         this.#placed = false;
+        this.#bottomed = false;
         this.#follow.open();
       }
       this.#openTurns();
@@ -1472,8 +1515,11 @@ export class SessionCard {
     if (this.#delegate && this.#wasInspector && !inspector && !this.layout().wide && this.#tab !== 'delegates') { this.setTab('delegates'); }
     this.#wasInspector = inspector;
     this.#linkDelegatesTab();
-    this.els.inspectorButton.setAttribute('aria-label', inspector ? 'Hide inspector' : 'Show inspector');
-    this.els.inspectorButton.title = this.els.inspectorButton.getAttribute('aria-label');
+    // Named for what it does, as the Windows app's is; expanded says whether the pane is open.
+    const toggle = this.els.inspectorButton;
+    toggle.setAttribute('aria-label', inspector ? 'Hide the inspector' : 'Show the inspector');
+    toggle.title = toggle.getAttribute('aria-label');
+    toggle.setAttribute('aria-expanded', inspector ? 'true' : 'false');
     this.#revealTools();
     this.detail.shown();
   }
@@ -1519,16 +1565,9 @@ export class SessionCard {
     this.collapse?.setPaused(this.#tab !== 'conversation');
   }
 
-  // Details: in the inspector, where it is a pane (shown, if it was hidden); otherwise in place
-  // of the conversation, and the button again goes back.
+  // Details in place of the conversation, and the button again goes back. Only below three panes:
+  // there Details is in the inspector, and the header has only its toggle (#1247).
   showDetails() {
-    if (this.layout().inspector) {
-      // A delegate open holds the inspector in Details' place: it gives way.
-      if (this.#delegate) { this.closeDelegate(); }
-      this.els.details.scrollIntoView({ block: 'nearest' });
-      this.focusDetails();
-      return;
-    }
     const opening = this.#tab !== 'details';
     this.setTab(opening ? 'details' : 'conversation');
     if (opening) { this.focusDetails(); }
@@ -1573,6 +1612,7 @@ export class SessionCard {
     this.#stop?.destroy();
     this.#window?.destroy();
     this.#clear?.destroy();
+    this.#headless?.destroy();
     this.#inbox?.destroy();
     this.#stop = null;
     this.#menu.close(false);
@@ -1582,10 +1622,12 @@ export class SessionCard {
     this.delegates.dispose();
     this.turns.dispose();
     this.#follow.dispose();
+    this.#response.cancel();
     this.#messageTimes.stop();
     this.detail.dispose();
     this.#moves?.stop();
     this.collapse?.destroy();
+    cancelAnimationFrame(this.#jumpFrame);
     this.#phone?.removeEventListener('change', this.#onPhone);
     clearTimeout(this.#history.timer);
     this.#unwatch?.();
@@ -1599,6 +1641,8 @@ export class SessionCard {
   #historyPage = 0;
   #follow;
   #placed = false;
+  // A draw pinned this view; a disclosure read first spends #placed without pinning (#9573).
+  #bottomed = false;
 
   // Read input that reached the scroller before its scroll event was dispatched.
   #sticking() {
@@ -1621,8 +1665,21 @@ export class SessionCard {
     sc.addEventListener('keydown', (ev) => { if (['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' '].includes(ev.key)) { gesture(); } });
     this.els.scroll.addEventListener('scroll', () => {
       this.#sticking();
+      // A placed view that comes back to the bottom may be pinned there again (#9697).
+      if (this.#placed && this.#follow.reading) { this.#bottomed = true; }
       if (performance.now() - gestureAt < 1000) { this.#nearTop(); }
-    }, { passive: true });
+    }, { passive: true });    // Any reasoning disclosure, live or stored, spends a pending initial placement. Opening one moves the
+    // view off the pin; closing one can return it to the bottom with no scroll event (WebKit) (#9697).
+    sc.addEventListener('toggle', (ev) => {
+      if (!ev.target.matches?.('details.reasoning, details.history-reasoning')) { return; }
+      this.#placed = true;
+      this.#bottomed = false;
+      if (!ev.target.open) {
+        this.#follow.read();
+        this.#bottomed = this.#follow.reading;
+      }
+    }, true);
+
     this.#unwatch = this.historyStore.watch(this.hostId, this.#s.id, (_snapshot, change) => {
       if (change.kind === 'newest') { this.#historyPage++; }
       this.#drawTurns();
@@ -1632,16 +1689,19 @@ export class SessionCard {
   }
 
   // Fill an otherwise empty first view with at most one older page, when the browser is idle.
+  // Whether the view is unfilled is layout, read only when idle (#2736), not on every draw.
   #wantEarlier() {
-    if (this.#earlierAsked || !this.#canFillEarlier()) { return; }
-    this.#earlierAsked = true;
-    const go = () => {
-      this.#earlierAsked = false;
-      if (!this.#canFillEarlier()) { return; }
-      this.#earlierFilled = true;
-      this.historyStore.loadEarlier(this.hostId, this.#s.id, { keepLatest: true }).catch(() => {});
-    };
-    if (globalThis.requestIdleCallback) { globalThis.requestIdleCallback(go, { timeout: 500 }); } else { setTimeout(go, 50); }
+    if (this.#earlierAsked) { return; }
+    const sc = this.els.scroll;
+    this.#earlierAsked = idleFill({
+      // Cleared on each check, so the idle check frees the next ask whatever it finds.
+      wanted: () => { this.#earlierAsked = false; return this.#canFillEarlier(); },
+      fits: () => sc.getClientRects().length > 0 && sc.clientHeight > 0 && sc.scrollHeight <= sc.clientHeight + 1,
+      fill: () => {
+        this.#earlierFilled = true;
+        this.historyStore.loadEarlier(this.hostId, this.#s.id, { keepLatest: true }).catch(() => {});
+      },
+    });
   }
   #earlierAsked = false;
   #earlierFilled = false;
@@ -1649,9 +1709,7 @@ export class SessionCard {
   #canFillEarlier() {
     if (!this.#unwatch || this.#earlierFilled || this.turns.pending) { return false; }
     const snapshot = this.historyStore.get(this.hostId, this.#s.id);
-    if (snapshot.phase !== 'ready' || !snapshot.more || snapshot.loading || snapshot.error?.on === 'earlier' || this.#atCap(snapshot)) { return false; }
-    const sc = this.els.scroll;
-    return sc.getClientRects().length > 0 && sc.clientHeight > 0 && sc.scrollHeight <= sc.clientHeight + 1;
+    return snapshot.phase === 'ready' && snapshot.more && !snapshot.loading && snapshot.error?.on !== 'earlier' && !this.#atCap(snapshot);
   }
 
   // Another page would be let go at the newest end to stay within the limit, taking the newest turns
@@ -1686,6 +1744,26 @@ export class SessionCard {
     return shown;
   }
 
+  // Without scroll anchoring (WebKit), what is at the top of a reader's view is kept there across
+  // change(), wherever the change was; a follower, or a browser that anchors, is left alone.
+  #pinRead(change) {
+    const sc = this.els.scroll;
+    const doc = sc.ownerDocument;
+    if (this.#sticking() || browserAnchors(doc) || !sc.getClientRects().length) { change(); return; }
+    const box = sc.getBoundingClientRect();
+    const probe = (doc.elementsFromPoint?.(box.left + box.width / 2, box.top + 1) ?? []).find((el) => el !== sc && sc.contains(el));
+    const at = probe?.getBoundingClientRect().top;
+    change();
+    // A probe hidden by the change has no box; its 0 is not a move (#9574).
+    if (!probe?.isConnected || !sc.contains(probe) || !probe.getClientRects().length) { return; }
+    const moved = probe.getBoundingClientRect().top - at;
+    if (Math.abs(moved) < 1) { return; }
+    const was = sc.scrollTop;
+    const keep = () => { sc.scrollTop = was + moved; };
+    if (this.collapse) { this.collapse.appScroll(keep); } else { keep(); }
+    this.#follow.remember();
+    this.#moves?.kept(sc, sc.scrollTop - was);
+  }
   #drawTurns() {
     const full = this.historyStore.get(this.hostId, this.#s.id);
     const kept = this.#trimClosed(full.turns);
@@ -1701,24 +1779,31 @@ export class SessionCard {
     });
     this.#renderMessageTimes(full);
     const slot = this.els.question;
+    const asked = this.#s.question && this.#s.question.id !== this.#slotQuestion;
     if (this.#s.question) { this.#slotQuestion = this.#s.question.id; } else if (!slot.hasChildNodes()) { this.#slotQuestion = null; }
     const sc = this.els.scroll;
     const readAt = !this.turns.latest && !this.#sticking() ? sc.scrollTop : null;
+    // Only a view already at the bottom is re-pinned there; a reader at the top stays put, and a question just asked is brought into sight instead (#9652).
+    const pinned = this.#sticking() && this.#follow.following && sc.scrollTop > 0 && !asked;
     const records = new Map(this.#closed.map((r) => [r.questionId, r.element]));
     if (this.#receipt && this.#s.question && this.#receipt.questionId !== this.#s.question.id) { records.set(this.#receipt.questionId, this.#receipt.element); }
     const inline = { slot, questionId: this.#slotQuestion, activeId: this.#s.question?.id, records, kept };
-    const current = this.#follow.snapshot({ ...full, turns }, inline);
-    const snapshot = current.more && this.#atCap(full) ? { ...current, more: false, start: { limited: true } } : current;
-    // A scrolled reader keeps frozen message content, but not a stale question placement.
-    const shown = snapshot.turns.map((t) => {
-      const source = turns.find((x) => x.id === t.id);
-      const wanted = source?.parts.filter((p) => p.kind === 'question' && local.some((r) => r.questionId === p.question?.id)) ?? [];
-      const parts = t.parts.filter((p) => p.kind !== 'question' || !local.some((r) => r.questionId === p.question?.id)
-        || wanted.some((q) => q.question.id === p.question.id));
-      parts.push(...wanted.filter((p) => !parts.some((q) => q.kind === 'question' && q.question?.id === p.question.id)));
-      return this.#withQuestionParts(t, parts);
+    // WebKit doesn't anchor: what a reader has at the top stays there while the live exchange and history redraw.
+    let drawn = false;
+    this.#pinRead(() => {
+      const current = this.#follow.snapshot({ ...full, turns }, inline);
+      const snapshot = current.more && this.#atCap(full) ? { ...current, more: false, start: { limited: true } } : current;
+      // A scrolled reader keeps frozen message content, but not a stale question placement.
+      const shown = snapshot.turns.map((t) => {
+        const source = turns.find((x) => x.id === t.id);
+        const wanted = source?.parts.filter((p) => p.kind === 'question' && local.some((r) => r.questionId === p.question?.id)) ?? [];
+        const parts = t.parts.filter((p) => p.kind !== 'question' || !local.some((r) => r.questionId === p.question?.id)
+          || wanted.some((q) => q.question.id === p.question.id));
+        parts.push(...wanted.filter((p) => !parts.some((q) => q.kind === 'question' && q.question?.id === p.question.id)));
+        return this.#withQuestionParts(t, parts);
+      });
+      drawn = this.turns.render({ ...snapshot, turns: shown }, this.#follow.shown?.activity.turn ?? null, inline);
     });
-    const drawn = this.turns.render({ ...snapshot, turns: shown }, this.#follow.shown?.activity.turn ?? null, inline);
     this.#syncStoredLatest();
     // Not in a turn (none holds it, or the history is not drawn): back where the live exchange ends.
     const questionHost = this.#follow.questionHost ?? this.els.stream;
@@ -1751,20 +1836,49 @@ export class SessionCard {
     // a pressed mouse or one resting on the view (ui.md §5.3): the view stays put.
     const held = this.#placed && (this.#touches || this.#pressing || this.#hovering);
     if (this.#sticking() && drawn && sc.getClientRects().length && !held) {
-      this.#follow.after(!this.#placed);
-      if (full.phase !== 'loading' || full.turns.length) { this.#placed = true; }
+      // WebKit re-pins a placed view to the bottom; answers that slide with it are the app's move,
+      // not the reader's scroll, so they take no click for a moment (#9554).
+      // Only a view this draw pinned re-pins: one a disclosure placed first stays put (#9573).
+      const repin = this.#placed && this.#bottomed && pinned && !(this.#s.question && this.collapse?.covered() > 0) && !browserAnchors(sc.ownerDocument);
+      const before = sc.scrollTop;
+      // A scroll the app makes leaves the header as it was.
+      const follow = () => this.#follow.after(!this.#placed || repin);
+      if (repin && this.collapse) { this.collapse.appScroll(follow); } else { follow(); }
+      if (repin && sc.scrollTop !== before) { this.#moves?.kept(sc, sc.scrollTop - before); }
+      if (full.phase !== 'loading' || full.turns.length) {
+        if (!this.#placed) { this.#bottomed = true; }
+        this.#placed = true;
+      }
     }
     // Replacement can move the question after the history anchor aimed its smooth scroll.
+    this.#keepRevealed();
+  }
+
+  // A question being brought into sight stays there, until the reader takes over, whatever is drawn after it.
+  #keepRevealed() {
     const reveal = this.#revealing;
     if (reveal?.view.isConnected) { reveal.view.scrollIntoView({ block: 'nearest', behavior: reveal.behavior }); }
   }
 
   // Its words drawn only while its view shows (#7703 P12): a hidden card's reply streams in
-  // without being parsed, and is drawn as it stands when the view is chosen.
-  #drawResponse(response) {
+  // without being parsed, and is drawn as it stands when the view is chosen. While it streams the
+  // whole reply is parsed again, so it is drawn at most once per 150 ms (#2736); a new turn's reply is
+  // drawn at once, so its prompt is never shown beside the last turn's reply.
+  #drawResponse(response, now, turn) {
     if (!this.#selected) { return; }
-    if (this.#changed('response', response)) { this.els.response.replaceChildren(renderMarkdown(response)); }
+    // The replies are a new list on every render: an equal one is the drawn one, so it neither draws nor holds back the next change.
+    const key = JSON.stringify(response);
+    if (key === this.#replies.key) { response = this.#replies.value; } else { this.#replies = { key, value: response }; }
+    if (now) { this.#response.flush(response, turn); } else { this.#response.set(response, turn); }
   }
+  #replies = { key: null, value: null };
+  #response = new Coalesced((response) => {
+    if (!this.#selected || !this.#changed('response', response)) { return; }
+    drawReplies(this.els.response, response);
+    this.#messageTimes.refresh();
+    // A paced draw can land after a question was revealed, and its taller reply push it back out of sight.
+    this.#keepRevealed();
+  });
 
   // A stored latest turn with questions supplies their order, including after reload. Only words
   // not in that record still need the live exchange below it.
@@ -1773,9 +1887,12 @@ export class SessionCard {
     const s = this.#follow.shown ?? this.#s;
     const t = this.turns.latest;
     const focus = [e.userTime, e.promptAge, e.agentAge].map(holdTimeFocus);
+    // A focused time between two live replies: the stored reply sent then takes it if the live ones hide.
+    const active = e.response.ownerDocument.activeElement;
+    const replyAt = e.response.contains(active) ? active.closest('.reply-break .msg-time')?.dataset.at ?? null : null;
     const voice = liveVoice(s);
-    const response = currentReply(this.historyStore?.get(this.hostId, s.id), s);
-    this.#drawResponse(response);
+    const response = currentReplies(this.historyStore?.get(this.hostId, s.id), s);
+    this.#drawResponse(response, false, replyTurn(s));
     const recorded = (kind) => t?.parts.filter((p) => p.kind === kind && p.text).at(-1)?.text;
     e.user.hidden = !!t || !s.activity.userMessage || !!promptOrigin(s);
     e.prompt.hidden = !!t || !promptOrigin(s);
@@ -1785,8 +1902,14 @@ export class SessionCard {
     e.dropped.hidden = !voice.responseDropped;
     e.agentBlock.hidden = e.response.hidden && e.reasoning.hidden && !voice.responseDropped && !s.activity.currentTool && e.events.hidden;
     e.speaker.hidden = e.agentBlock.hidden;
-    if (t && focus.some(Boolean)) {
-      const stored = [...this.turns.element.children].find((n) => n.dataset.turn === t.id) ?? this.turns.element;
+    const stored = t ? [...this.turns.element.children].find((n) => n.dataset.turn === t.id) ?? this.turns.element : null;
+    if (stored && replyAt && e.response.hidden) {
+      const target = [...stored.querySelectorAll('.history-block .msg-time[data-at]')].find((b) => b.dataset.at === replyAt)
+        ?? [...stored.querySelectorAll('.history-block')].at(-1) ?? stored;
+      if (!target.matches('.msg-time')) { target.tabIndex = -1; }
+      target.focus({ preventScroll: true });
+    }
+    if (stored && focus.some(Boolean)) {
       const prompt = stored.querySelector('.history-prompt, .prompt-origin') ?? stored;
       focus[0]?.(prompt);
       focus[1]?.(prompt);
@@ -1814,6 +1937,8 @@ export class SessionCard {
       held: staleNote(ctx?.stale, this.machineName, 'shown') });
     this.#clear.update({ offered: s.agent === 'copilot' && ctx?.capabilities?.includes('sessions.input.clear') && typeof ctx.clearInput === 'function',
       held: staleNote(ctx?.stale, this.machineName, 'cleared') });
+    this.#headless.update({ offered: s.agent === 'copilot' && ctx?.capabilities?.includes('sessions.to-headless') && typeof ctx.toHeadless === 'function',
+      held: staleNote(ctx?.stale, this.machineName, 'converted') });
     this.#inbox.update({ offered: ctx?.capabilities?.includes(INBOX.capability) && typeof ctx.inbox === 'function',
       held: staleNote(ctx?.stale, this.machineName, 'read') });
     const hostId = ctx?.stops && ctx.capabilities?.includes('sessions.stop') ? ctx.hostId : null;
@@ -1837,7 +1962,7 @@ export class SessionCard {
         this.#reply = null;
       }
       if (hostId) {
-        this.#reply = new ReplyBox({ machineName: this.machineName, replying: { service: ctx.replies, hostId, sessionId: s.id }, attach: ctx.capabilities.includes('sessions.attach'), largeMax: ctx.largeAttachments?.() ?? 0, onGoToQuestion: () => this.#goToQuestion(), onChange: () => this.foot?.changed() });
+        this.#reply = new ReplyBox({ machineName: this.machineName, replying: { service: ctx.replies, hostId, sessionId: s.id }, attach: ctx.capabilities.includes('sessions.attach'), largeMax: ctx.largeAttachments?.() ?? 0, onGoToQuestion: () => this.#goToQuestion(), onChange: () => this.foot?.changed(), onSend: () => this.#jump('auto') });
         if (this.#replyDraft.hostId === hostId) { this.#reply.els.input.value = this.#replyDraft.text; }
       }
       this.#replyHost = hostId;
@@ -2016,8 +2141,66 @@ export class SessionCard {
 
   #questionSeen = true;
 
+  #position = { away: false, count: 0 };
+
+  #syncLatest(state = this.#position) {
+    const e = this.els;
+    this.#position = state;
+    const question = !!this.#s?.question;
+    const text = jumpText({ count: state.count, question });
+    if (e.jump.textContent !== text) { e.jump.textContent = text; }
+    e.jump.toggleAttribute('data-question', question);
+    if (e.jump.hidden === state.away) {
+      if (state.away) { e.jump.hidden = false; enter(e.jump, 'listItem'); } else {
+        if (e.jump === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+        leave(e.jump, 'listItem'); e.jump.hidden = true;
+      }
+    }
+    this.#placeJump();
+    this.#syncWaiting();
+  }
+
+  #placeJump() {
+    cancelAnimationFrame(this.#jumpFrame);
+    const e = this.els;
+    // Each pill keeps clear of the question's answers; the unread button also of the pills under it.
+    let floor = (e.jump.hidden ? null : this.#clearOfAnswers(e.jump)) ?? Infinity;
+    if (this.#unread?.isConnected) {
+      if (!e.waiting.hidden) { floor = Math.min(floor, e.waiting.getBoundingClientRect().top - 8); }
+      this.#clearOfAnswers(this.#unread, floor);
+    }
+    // Footer motion changes position, not size: keep checking until it settles.
+    if (this.view.classList.contains('fanimating')) { this.#jumpFrame = requestAnimationFrame(() => this.#placeJump()); }
+  }
+
+  // Where the pill ends at or under floor, lifted above any answer it would cover; then where a pill over it must end, or null if hidden.
+  #clearOfAnswers(pill, floor = Infinity) {
+    const e = this.els;
+    const rect = pill.getBoundingClientRect(), base = rect.bottom + (parseFloat(pill.style.marginBottom) || 0);
+    let bottom = Math.min(base, floor);
+    const controls = [...e.question.querySelectorAll(`${QUESTION_CONTROLS}, textarea`)].map((el) => el.getBoundingClientRect())
+      .filter((r) => r.width && r.height && r.left < rect.right && r.right > rect.left).sort((a, b) => b.top - a.top);
+    for (const r of controls) { if (r.top < bottom && r.bottom > bottom - rect.height) { bottom = r.top - 8; } }
+    pill.style.marginBottom = `${base - bottom}px`;
+    // A tall question can fill every safe position; its answers take precedence.
+    const hidden = bottom - rect.height < e.scroll.getBoundingClientRect().top + (this.collapse?.covered() ?? 0);
+    if (hidden && pill === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+    pill.style.visibility = hidden ? 'hidden' : '';
+    return hidden ? null : bottom - rect.height - 8;
+  }
+
+  #unread = null;
+
   #syncWaiting() {
-    this.els.waiting.hidden = !this.#s?.question || this.#questionSeen;
+    const e = this.els, hidden = !this.#s?.question || this.#questionSeen || !e.jump.hidden;
+    if (hidden && e.waiting === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+    // Watched, not measured (see the observer): the unread button is placed over it in the next frame.
+    if (e.waiting.hidden !== hidden && this.#unread) { cancelAnimationFrame(this.#jumpFrame); this.#jumpFrame = requestAnimationFrame(() => this.#placeJump()); }
+    e.waiting.hidden = hidden;
+  }
+
+  #jump(behavior = scrollBehavior()) {
+    this.#follow.jump(behavior, () => this.#guard());
   }
 
   #showWaiting() {

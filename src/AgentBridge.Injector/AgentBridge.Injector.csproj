@@ -24,6 +24,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\AgentBridge.Host.Delivery\Windows\ConsoleAttachRetry.cs" Link="ConsoleAttachRetry.cs" />
     <Compile Include="..\AgentBridge.Host.Delivery\Windows\ConsoleLaunchSize.cs" Link="ConsoleLaunchSize.cs" />
     <Compile Include="..\AgentBridge.Host.Delivery\SubmitKey.cs" Link="SubmitKey.cs" />
     <Compile Include="..\AgentBridge.Host.Delivery\Windows\ConsoleKeyInput.cs" Link="ConsoleKeyInput.cs" />
