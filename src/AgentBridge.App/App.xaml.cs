@@ -407,7 +407,8 @@ public partial class App : Application
         dueResume = new ResumeNotifier(() => queue.TryEnqueueGuarded(Arm));
         // A due time is on the wall clock and the timer's wait is not: set forward, what is now due goes now.
         tray.ClockChanged += () => queue.TryEnqueueGuarded(Arm);
-        window.OnScreenChanged += shown => main.OnScreen = shown;
+        // Shown or hidden, the wait changes from a second to a toast's due time or back: armed afresh.
+        window.OnScreenChanged += shown => { try { main.OnScreen = shown; } finally { Arm(); } };
         main.OnScreen = window.IsOpen;
         Arm();
 
