@@ -78,6 +78,32 @@ final class BridgeStore {
     @ObservationIgnored private(set) var order = SessionOrder()
     private var orderRevision = 0
     private(set) var readVersions: [String: String] = [:]
+    /// The scope's order roaming (#759 Phase 1), once the relay identity is known; rebuilt with the order.
+    @ObservationIgnored private var roaming: OrderRoaming?
+    @ObservationIgnored private var roamTask: Task<Void, Never>?
+    private var roamRevision = 0
+    /// The "Sync session order" switch's second line.
+    private(set) var roamStatus = ""
+
+    var canSyncOrder: Bool {
+        _ = roamRevision
+        return roaming != nil
+    }
+
+    /// Off until turned on, per relay and account (the scope's ".orderRoam").
+    var syncOrder: Bool {
+        get {
+            _ = roamRevision
+            return roaming?.enabled ?? false
+        }
+        set {
+            guard let roaming else { return }
+            Task {
+                await roaming.setEnabled(newValue)
+                roamRevision += 1
+            }
+        }
+    }
 
     @ObservationIgnored private var relay: RelayBridge?
     @ObservationIgnored private var relayTask: Task<Void, Never>?
@@ -313,6 +339,7 @@ final class BridgeStore {
         relayTask = nil
         let old = relay
         relay = nil
+        stopRoaming()
         seatReads.cancel()
         if let old {
             Task { await old.disconnect() }
@@ -375,6 +402,7 @@ final class BridgeStore {
     func signOut() {
         let oldOrigin = activeOrigin
         let oldAccount = activeAccountID
+        let leaving = roaming
         cancelSignIn()
         disconnect()
         do {
@@ -382,6 +410,9 @@ final class BridgeStore {
                 try BridgeKeychain.remove("account:\(activeOrigin)")
             }
         } catch { remoteStatus = BridgeShownError.sentence(for: error); return }
+        if let leaving {
+            Task { await leaving.signedOut() }
+        }
         account = nil
         activeAccountID = nil
         roster = []
@@ -422,6 +453,7 @@ final class BridgeStore {
                         identity = NoiseKeyPair()
                         try BridgeKeychain.save(identity.rawRepresentation, name: "identity:\(address):\(account.accountId)")
                     }
+                    makeRoaming(identity: identity)
                     let kind = "app"
                     let connection = try RelayBridge(relay: address, account: account, identity: identity, name: name, kind: kind)
                     relay = connection
@@ -432,6 +464,7 @@ final class BridgeStore {
                     delay = 1
                     remoteStatus = "Signed in as \(account.login)"
                     seatReads.soon()
+                    startRoaming(records: connection, relayAccount: account.accountId)
                     for try await event in events {
                         guard token == generation else { await connection.disconnect(); return }
                         switch event {
@@ -447,6 +480,7 @@ final class BridgeStore {
                     }
                     guard token == generation else { return }
                     relay = nil
+                    stopRoaming()
                     hosts.filter { !$0.isLocal }.forEach { $0.stop() }
                     remoteStatus = BridgeShownError.reconnectingStatus(for: error)
                 }
@@ -788,5 +822,53 @@ final class BridgeStore {
         order.setHolders(roleHolders)
         orderRevision += 1
         readVersions = UserDefaults.standard.dictionary(forKey: preferenceScope + ".read") as? [String: String] ?? [:]
+        stopRoaming()
+        roaming = nil
+        roamStatus = ""
+        roamRevision += 1
+        if let origin = activeOrigin, let accountID = activeAccountID,
+           let bytes = try? BridgeKeychain.load("identity:\(origin):\(accountID)"),
+           let identity = try? NoiseKeyPair(rawRepresentation: bytes)
+        {
+            makeRoaming(identity: identity)
+        }
+    }
+
+    /// One OrderRoaming per scope over its order. Its keys are kept per relay; the switch beside the scope's
+    /// other preferences, so switching account or relay never mixes orders.
+    private func makeRoaming(identity: NoiseKeyPair) {
+        guard roaming == nil, let origin = activeOrigin, let accountID = activeAccountID else { return }
+        let made = OrderRoaming(order: order, account: accountID, device: identity,
+                                keys: KeychainAccountKeyStore(scope: "accountkey:\(origin):"),
+                                prefs: .standard, switchKey: preferenceScope + ".orderRoam")
+        made.onStatus = { [weak self] (line: String) in
+            self?.roamStatus = line
+            self?.roamRevision += 1
+        }
+        made.redraw = { [weak self] in
+            self?.orderRevision += 1
+        }
+        roaming = made
+        roamRevision += 1
+    }
+
+    /// Connected: pull now, then every OrderRoaming.pullEvery. An off switch makes no traffic.
+    private func startRoaming(records: RelayBridge, relayAccount: String) {
+        stopRoaming()
+        guard let roaming else { return }
+        roamTask = Task {
+            await roaming.connected(records: records, relayAccount: relayAccount)
+            while !Task.isCancelled {
+                try? await Task.sleep(for: OrderRoaming.pullEvery)
+                if Task.isCancelled { return }
+                await roaming.tick()
+            }
+        }
+    }
+
+    private func stopRoaming() {
+        roamTask?.cancel()
+        roamTask = nil
+        roaming?.disconnected()
     }
 }

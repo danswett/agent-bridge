@@ -1,3 +1,4 @@
+import AgentBridgeAppleCore
 import SwiftUI
 #if os(macOS)
     import AppKit
@@ -40,6 +41,10 @@ struct ConnectionView: View {
                 Section("GitHub account") {
                     if let account = store.account {
                         Label(account.login, systemImage: "person.crop.circle")
+                        Toggle(OrderRoaming.label, isOn: $store.syncOrder).disabled(!store.canSyncOrder)
+                        if !store.roamStatus.isEmpty {
+                            Text(store.roamStatus).font(.caption).foregroundStyle(.secondary)
+                        }
                         Button("Sign Out", role: .destructive, action: store.signOut)
                     } else if store.isSigningIn {
                         if let code = store.signInCode {
