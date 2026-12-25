@@ -163,6 +163,33 @@ public sealed class InboxReadOpsTests : IDisposable
         Assert.Equal(new InboxReply(Refused: "request"), await Call("inbox.unread", new { session = Canon, page = "last" }, inCanon, ops));
     }
 
+    // #9085 S3d-2: an unproven elevated session's mail is held unfiled and no probe may be typed into it, so `inbox wait` asks
+    // once with prove=reader: the same CLI proof a read gives its bound incarnation, with nothing read, acked or changed in the reply.
+    [Fact]
+    public async Task Unread_with_prove_reader_proves_only_the_callers_own_bound_incarnation_and_changes_nothing_else()
+    {
+        List<DoorbellTarget> by = [];
+        var ops = LocalApi.Handler(null!, null!, null!, logs.Add, mailbox: new InboxReadOps(reader) { ReadBy = by.Add });
+        var inCanon = new ProcessAncestry([new(900, started, "pwsh.exe"), new PeerProcess(44, started, "node.exe")], true);
+        Assert.Equal(new InboxReply(Text: ""), await Call("inbox.unread", new { session = Canon, prove = "reader" }, inCanon, ops));
+        Assert.Equal([new DoorbellTarget(Canon, 44, started.UtcTicks)], by);
+        Offer("agent", "one", session: Canon, pid: 44);
+        var count = lines.Count;
+        Assert.Equal(new InboxReply(Text: "[ab:inbox r=0 n=1 seq=m1-m1 run: agent-bridge-host inbox read --session-id 0f8e2c1a3b4d4e5f --through m1]"),
+            await Call("inbox.unread", new { session = Canon, prove = "reader" }, inCanon, ops));
+        Assert.Equal(count, lines.Count);
+        Assert.Equal(["mailboxed"], journal.Mailbox(Canon).Select(e => e.State));
+        by.Clear();
+        Assert.Equal(new InboxReply(Refused: "session-mismatch"), await Call("inbox.unread", new { session = Canon, prove = "reader" }, with: ops));
+        Assert.Equal(new InboxReply(Refused: "ancestry-unreadable"), await Call("inbox.unread", new { session = Canon, prove = "reader" }, ProcessAncestry.Unknown, ops));
+        Assert.Equal(new InboxReply(Refused: "request"), await Call("inbox.unread", new { prove = "reader" }, inCanon, ops));
+        Assert.Equal(new InboxReply(Refused: "request"), await Call("inbox.unread", new { session = Canon, prove = "yes" }, inCanon, ops));
+        Assert.Equal(new InboxReply(Refused: "request"), await Call("inbox.read", new { session = Canon, prove = "reader" }, inCanon, ops));
+        Assert.Equal(new InboxReply(Refused: "request"), await Call("inbox.commit", new { session = Canon, page = "last", prove = "reader" }, inCanon, ops));
+        await Call("inbox.unread", new { session = Canon }, inCanon, ops);
+        Assert.Empty(by);
+    }
+
     // #9121: unread counts only what a read would show (doorbell-mailbox-delivery.md), so held mail alone rings nothing and
     // `inbox wait` never loops on a read that exits held-only.
     [Fact]

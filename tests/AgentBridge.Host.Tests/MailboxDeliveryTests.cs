@@ -1247,6 +1247,30 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Single(composer.Typed); Assert.Empty(typed);
     }
 
+    // #9085 S3d-2: once its own `inbox wait` proves the reader (no read), a session refusing input has its held mail filed, so the
+    // unread line can wake it; still nothing is typed into it and no ring is recorded.
+    [Fact]
+    public async Task Held_mail_of_a_target_refusing_input_is_filed_once_its_reader_is_proven_with_nothing_typed()
+    {
+        // The payload store protects each held body with DPAPI.
+        if (!OperatingSystem.IsWindows()) { return; }
+        var queues = Path.Combine(folder, "queue");
+        Directory.CreateDirectory(queues);
+        doors.Close(target); bound = _ => target;
+        var rig = Open(queue: new DeliveryQueueStore(queues));
+        refusal = "the session runs as administrator";
+        Assert.Equal(DeliveryOfferState.Queued, Offer(rig).State);
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(rig.Journal.Mailbox(S)); // held in the lane: unproven, and no probe may be typed into it
+        Assert.False(rig.Lane.HasPending(S));
+        doors.Advertise(target); // its own `inbox wait` proved the reader
+        Assert.True(rig.Lane.HasPending(S));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Equal(["mailboxed"], rig.Journal.Mailbox(S).Select(e => e.State));
+        Assert.False(rig.Lane.HasPending(S));
+        Assert.Empty(composer.Typed); Assert.Empty(typed); Assert.Empty(rig.Journal.Rings(S));
+    }
+
     // Audit item 6: typed work behind a ringing doorbell never gets a readiness verdict, so once the ring parks its overdue status
     // must name the park; before, it read "accepted" with no deferral for as long as the ring stayed parked.
     [Fact]
