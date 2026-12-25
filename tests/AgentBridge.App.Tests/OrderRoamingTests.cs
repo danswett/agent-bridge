@@ -19,10 +19,12 @@ public sealed class OrderRoamingTests
         public int Calls, OrderPuts, FailOrderPuts, FailWrapPuts;
         public Func<RecordResult>? Answer;
         public TaskCompletionSource? Hold;
+        public List<TaskCompletionSource<RecordResult>>? OrderGets;
         public async Task<RecordResult> GetAsync(string kind, string id)
         {
             Calls++;
             if (Hold is { } hold) { await hold.Task; }
+            if (kind == "order" && OrderGets is { } gets) { TaskCompletionSource<RecordResult> g = new(); gets.Add(g); return await g.Task; }
             return Answer?.Invoke() ?? (Rows.TryGetValue($"{kind}/{id}", out var r) ? new RecordResult(null, r.Version, r.Body) : new("not-found", 0, null));
         }
         public Task<RecordResult> PutAsync(string kind, string id, long expected, byte[] body)
@@ -402,6 +404,24 @@ public sealed class OrderRoamingTests
         Saw(FleetState.SignedOut);
         await Until(() => !a.HoldsKey);
         Assert.Equal(((string?)null, false, OrderRoamState.Off, Account, false), (a.Roaming.Account, a.Roaming.Enabled, a.Roaming.State, a.Order.Account, a.Roaming.Running));
+    }
+
+    // #9985 item 9: a poll while the last is still in flight waits for it, so a cycle that keeps timing out is reported.
+    [Fact]
+    public async Task A_poll_while_the_last_is_in_flight_lets_its_failure_be_reported()
+    {
+        var a = new Device(time);
+        a.Roaming.SetOptedIn([Account]);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        var gets = records.OrderGets = [];
+        time.Advance(OrderRoaming.PullEvery);
+        await Until(() => gets.Count == 1);
+        time.Advance(OrderRoaming.PullEvery);
+        await Task.Delay(50);
+        gets[0].SetResult(new("transport", 0, null));
+        await Until(() => a.Roaming.State == OrderRoamState.NotFullySynced);
+        foreach (var g in gets.ToArray()) { g.TrySetResult(new("transport", 0, null)); }
     }
 
     // #9985 item 1: each link change is read when it happens, so a sign-out and a reconnect queued together still forget the key.
