@@ -208,9 +208,9 @@ public sealed class RegistryRoleMetadataTests
     public void Usage_coverage_must_match_its_quality(string quality, string usage) =>
         Assert.Equal("bad-record", Direct($$"""{"o":[[1,"{{At}}","host-observed","untrusted","{{quality}}"]],"usage":[0,{{usage}}]}"""));
 
-    // Metadata is untrusted description: only the relay's validator, the host's fleet list and the shard-row check (validity
-    // only, the value discarded) touch it, and no host, relay or protocol code reads the parsed value, so no claim can
-    // authorize, route or seat anything (#4969).
+    // Metadata is untrusted description: only the relay's validator, the host's fleet list, the host's machine-metadata builder
+    // (#4974 R6a, which validates what it built), and the shard-row check (validity only, the value discarded) touch it, and no
+    // host, relay or protocol code reads the parsed value, so no claim can authorize, route or seat anything (#4969).
     [Fact]
     public void No_metadata_claim_reaches_an_authorization_or_routing_decision()
     {
@@ -221,7 +221,7 @@ public sealed class RegistryRoleMetadataTests
             .Select(f => (Name: Path.GetFileName(f), Text: File.ReadAllText(f))).ToArray();
         Assert.Equal(["FleetList.cs", "RelayFleetRoster.Shards.cs", "RosterFieldCatalog.cs", "RosterMachineMetadata.cs", "RosterRoleMetadata.cs"],
             files.Where(f => f.Text.Contains("RosterRoleMetadata", StringComparison.Ordinal)).Select(f => f.Name).Order().ToArray());
-        Assert.Equal(["FleetList.cs", "RosterFields.cs", "RosterMachineMetadata.cs"],
+        Assert.Equal(["FleetList.cs", "FleetMachineMetadata.cs", "RosterFields.cs", "RosterMachineMetadata.cs"],
             files.Where(f => f.Text.Contains("RosterMachineMetadata", StringComparison.Ordinal)).Select(f => f.Name).Order().ToArray());
         Assert.Empty(files.Where(f => System.Text.RegularExpressions.Regex.IsMatch(f.Text, @"(?<!GetEndpoint\(\)\?|Serialization)\.Metadata\b")).Select(f => f.Name));
     }
