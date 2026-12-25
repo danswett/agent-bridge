@@ -348,7 +348,11 @@ sealed class FakeTasks : ILogonTasks
         OnStop?.Invoke();
     }
     public bool Exists(string name) => Registered.ContainsKey(name);
-    public string? Xml(string name) => Registered.GetValueOrDefault(name);
+    // Task names whose definition Task Scheduler fails to read (a COM or Win32 error).
+    public HashSet<string> XmlFails { get; } = [];
+    public string? Xml(string name) => XmlFails.Contains(name)
+        ? throw new System.Runtime.InteropServices.COMException("task read failed", unchecked((int)0x80070005))
+        : Registered.GetValueOrDefault(name);
     // Tasks a person disabled in Task Scheduler.
     public HashSet<string> Disabled { get; } = [];
     public bool IsEnabled(string name) => Exists(name) && !Disabled.Contains(name);

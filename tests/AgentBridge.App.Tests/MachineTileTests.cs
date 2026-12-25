@@ -104,12 +104,16 @@ public sealed class MachineTileTests
     public void Launch_here_hidden_says_why_in_a_line(string status, bool viewOnly, bool held, string? want) =>
         Assert.Equal(want, MachineTile.LaunchWhy(status, viewOnly, held));
 
-    [Theory]
-    [InlineData(1, 1, "1 machine · 1 online")]
-    [InlineData(3, 2, "3 machines · 2 online")]
-    [InlineData(2, 0, "2 machines · 0 online")]
-    public void Fleet_summary_counts_machines_and_online_only(int total, int online, string want) =>
-        Assert.Equal(want, MachineTile.Fleet(total, online));
+    // #8867: the Fleet page draws only the roster's cards; the pre-roster machine rows are gone.
+    [Fact]
+    public void The_fleet_page_lists_only_the_roster_cards()
+    {
+        var page = MainWindow();
+        var list = Assert.Single(page.Descendants(), e => (string?)e.Attribute("AutomationProperties.AutomationId") == "MachineList");
+        Assert.Equal("{x:Bind ViewModel.FleetCards}", (string?)list.Attribute("ItemsSource"));
+        Assert.Null(list.Attribute("Visibility"));
+        Assert.DoesNotContain(page.Descendants(), e => e.Attributes().Any(a => a.Name.LocalName == "DataType" && a.Value == "core:MachineRowViewModel"));
+    }
 
     [Theory]
     [InlineData(899, false)]
