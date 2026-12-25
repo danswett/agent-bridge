@@ -209,12 +209,17 @@ internal static class CopilotDiscovery
             }
             return ResolveResume(own, candidates, p.StartedAt?.UtcDateTime);
         }
-        // The session discovery shows for a relaunch child.
-        string? EffectiveId(int pid)
+        // The session discovery shows for a relaunch child. An unnamed /restart wrapper with no lock of its own is waiting on its child,
+        // so it resolves to what its child does, link by link down a chain (#919).
+        string? EffectiveId(int pid, int depth = 0)
         {
             var p = byPid[pid];
             var named = NamedOf(p);
-            if (named is null) { return candidates.Where(c => c.Pid == pid).OrderByDescending(c => c.TranscriptWrite).FirstOrDefault()?.Id; }
+            if (named is null)
+            {
+                return candidates.Where(c => c.Pid == pid).OrderByDescending(c => c.TranscriptWrite).FirstOrDefault()?.Id
+                    ?? (depth < byPid.Count && childOf.TryGetValue(pid, out var child) ? EffectiveId(child, depth + 1) : null);
+            }
             return Resolve(p, named, out _)?.Id ?? named;
         }
         foreach (var process in processes)

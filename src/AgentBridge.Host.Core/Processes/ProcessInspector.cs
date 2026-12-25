@@ -406,7 +406,7 @@ public sealed partial class SystemProcessInspector : IProcessInspector
                 {
                     if (string.Equals(CommandLine.CopilotSessionId(child.CommandLine), id, StringComparison.OrdinalIgnoreCase)) { relaunches[child.Id] = wrapper.Id; }
                 }
-                else if (string.Equals(CommandLine.CopilotLogDir(child.CommandLine), logDir, StringComparison.OrdinalIgnoreCase)) { restarts[child.Id] = wrapper.Id; }
+                else if (CommandLine.SameLogDir(CommandLine.CopilotLogDir(child.CommandLine), logDir)) { restarts[child.Id] = wrapper.Id; }
             }
         }
         var launchers = new HashSet<int>();
@@ -1079,6 +1079,10 @@ public static partial class CommandLine
         return found?.ToLowerInvariant();
     }
 
+    // #919: as the platform compares paths: /tmp/logs/A and /tmp/logs/a are two dirs on Linux.
+    public static bool SameLogDir(string? a, string? b) =>
+        string.Equals(a, b, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+
     // The --log-dir a Copilot CLI was started with (`--log-dir <dir>` or `--log-dir=<dir>`), read from the options like the
     // session id. An in-place /restart keeps it, tying the restarted child to the copilot still waiting above it (#919).
     // Two different dirs name neither.
@@ -1095,7 +1099,7 @@ public static partial class CommandLine
             else if (options[i].StartsWith("--log-dir=", StringComparison.Ordinal)) { value = options[i]["--log-dir=".Length..]; }
             if (string.IsNullOrWhiteSpace(value)) { continue; }
             value = value.TrimEnd('\\', '/');
-            if (found is not null && !string.Equals(found, value, StringComparison.OrdinalIgnoreCase)) { return null; }
+            if (found is not null && !SameLogDir(found, value)) { return null; }
             found = value;
         }
         return found;

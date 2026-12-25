@@ -184,6 +184,78 @@ public class DiscoveryTests
         Assert.True(source.ProcessOf(A)?.Id == 7100 || source.Held is not null, "A is absent and unheld");
     }
 
+    // #919 positive: an in-place /restart without --session-id, the child back in the wrapper's session. The child owns it and nothing
+    // holds discovery, whichever order the processes are listed in (a SessionSource that ignored CopilotRestartOf would hold).
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_unnamed_restart_shows_its_one_session_in_the_child_and_holds_nothing(bool wrapperFirst)
+    {
+        using var f = new Fixture();
+        var born = Fixture.T0.AddHours(-2);
+        var a = f.CopilotSession(A, lockPid: 7100, lockWrite: born.AddMinutes(1));
+        var again = Path.Combine(f.CopilotHome, "session-state", A, "inuse.42120.lock");
+        File.WriteAllText(again, "42120");
+        File.SetLastWriteTimeUtc(again, born.AddMinutes(31).UtcDateTime);
+        Fixture.Append(a, Copilot.User("restarted", 1));
+        void Wrapper() => f.Processes.Run(AgentKind.Copilot, 7100, "copilot --log-dir D", born);
+        void Child() => f.Processes.Run(AgentKind.Copilot, 42120, "copilot --log-dir D --yolo", born.AddMinutes(30));
+        if (wrapperFirst) { Wrapper(); Child(); } else { Child(); Wrapper(); }
+        f.Processes.Restarts[42120] = 7100;
+        await using var source = f.Source();
+
+        await source.RefreshAsync();
+
+        Assert.Null(source.Held);
+        Assert.Equal(A, Assert.Single(source.Snapshot()).Id);
+        Assert.Equal(42120, source.ProcessOf(A)?.Id);
+    }
+
+    // #919: a chain of unnamed restarts whose middle link holds no lock (7100 -> 42120 -> 50000, A locked by the first and last) is one
+    // session in the last child, not the waiting first wrapper, in every listing order and whichever pid's lock is enumerated first.
+    [Theory]
+    [InlineData(7100, 42120, 50000, true)]
+    [InlineData(7100, 42120, 50000, false)]
+    [InlineData(50000, 42120, 7100, true)]
+    [InlineData(50000, 42120, 7100, false)]
+    public async Task An_unnamed_restart_chain_through_a_lockless_link_is_one_session_in_its_last_child(int top, int middle, int last, bool topFirst)
+    {
+        using var f = new Fixture();
+        var born = Fixture.T0.AddHours(-2);
+        var a = f.CopilotSession(A, lockPid: top, lockWrite: born.AddMinutes(1));
+        var again = Path.Combine(f.CopilotHome, "session-state", A, $"inuse.{last}.lock");
+        File.WriteAllText(again, $"{last}");
+        File.SetLastWriteTimeUtc(again, born.AddMinutes(41).UtcDateTime);
+        Fixture.Append(a, Copilot.User("restarted twice", 1));
+        var runs = new List<Action>
+        {
+            () => f.Processes.Run(AgentKind.Copilot, top, "copilot --log-dir D", born),
+            () => f.Processes.Run(AgentKind.Copilot, middle, "copilot --log-dir D --yolo", born.AddMinutes(20)),
+            () => f.Processes.Run(AgentKind.Copilot, last, "copilot --log-dir D", born.AddMinutes(40)),
+        };
+        if (!topFirst) { runs.Reverse(); }
+        runs.ForEach(r => r());
+        f.Processes.Restarts[middle] = top;
+        f.Processes.Restarts[last] = middle;
+        await using var source = f.Source();
+
+        await source.RefreshAsync();
+
+        Assert.Null(source.Held);
+        Assert.Equal(A, Assert.Single(source.Snapshot()).Id);
+        Assert.Equal(last, source.ProcessOf(A)?.Id);
+    }
+
+    // #919: log dirs compare as the platform's paths do, so /tmp/logs/A and /tmp/logs/a are two dirs on Linux, one on Windows.
+    [Fact]
+    public void Log_dirs_compare_by_the_platforms_path_case()
+    {
+        var windows = OperatingSystem.IsWindows();
+        Assert.Equal(windows, CommandLine.SameLogDir("/tmp/logs/A", "/tmp/logs/a"));
+        Assert.True(CommandLine.SameLogDir("/tmp/logs/a", "/tmp/logs/a"));
+        Assert.Equal(windows, CommandLine.CopilotLogDir("copilot --log-dir /tmp/logs/A --log-dir=/tmp/logs/a") is not null);
+    }
+
     public static IEnumerable<object[]> RelaunchShapes() =>
         from wrapperFirst in new[] { true, false }
         from childLockInA in new[] { true, false }
