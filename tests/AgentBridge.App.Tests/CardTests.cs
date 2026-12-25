@@ -1874,6 +1874,29 @@ public sealed class CardTests : IAsyncLifetime
         await Wait.UntilAsync(() => r.StatusMark == ReceiptMark.Check, "delivered");
         Assert.Equal("Queued for after the current turn", r.StatusText);
     }
+
+    // #6850 item 3: the sent message's own row carries how the host took it, by the PWA's rule (steer wins).
+    [Theory]
+    [InlineData("steer", null, "Urgent")]
+    [InlineData("steer", "queued", "Urgent")]
+    [InlineData("queue", null, "Normal")]
+    [InlineData(null, "queued", "Normal")]
+    [InlineData(null, null, "Urgent")]
+    public async Task A_delivered_reply_is_marked_with_the_mode_the_host_used(string? used, string? stage, string mark)
+    {
+        host.On(Ops.SessionReply, _ => new ReplyResult(AnswerOutcome.Delivered)
+        {
+            Mode = used switch { "queue" => ReplyMode.Queue, "steer" => ReplyMode.Steer, _ => null },
+            Stage = stage is null ? null : ReplyStage.Queued,
+        });
+        var r = new ReplyViewModel(Make.Session(), attach: false, deliveries, connection, machineName: "Test PC") { Text = "go" };
+        Assert.Null(r.Marked);
+
+        r.Send();
+
+        await Wait.UntilAsync(() => r.StatusMark == ReceiptMark.Check, "delivered");
+        Assert.Equal(("go", mark), r.Marked);
+    }
     [Fact]
     public async Task A_resent_reply_keeps_the_mode_it_was_sent_with()
     {

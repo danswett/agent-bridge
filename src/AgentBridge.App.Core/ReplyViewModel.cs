@@ -520,6 +520,20 @@ public sealed class ReplyViewModel : Observable
         return !steered ? "" : sentUrgent ? "Sent as urgent" : "Sent as urgent: this machine can't queue it";
     }
 
+    // The mark on the sent message's own row (#6850), by the same rule as the PWA: the result's mode,
+    // else a result stage "queued" is normal, else (an older host) urgent. Steer wins over a queued stage.
+    static string SentMark(JsonElement r)
+    {
+        if (r.ValueKind != JsonValueKind.Object) { return "Urgent"; }
+        var mode = r.TryGetProperty("mode", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString()
+            : r.TryGetProperty("stage", out var s) && s.ValueKind == JsonValueKind.String && s.GetString() == "queued" ? "queue" : "steer";
+        return mode == "steer" ? "Urgent" : "Normal";
+    }
+
+    // The last delivered reply's words and its mark; the card shows the mark while its row is those words.
+    (string Text, string Mark)? marked;
+    public (string Text, string Mark)? Marked { get => marked; private set => Set(ref marked, value); }
+
     // Each file from wherever the host has got to with it, so one already there costs one
     // small request, and a resend after the host restarted sends it again.
     async Task UploadAsync(Func<string, object?, TimeSpan?, Task<JsonElement>> call, IReadOnlyList<ReplyAttachment> files, Action<long, long> progress)
@@ -628,7 +642,7 @@ public sealed class ReplyViewModel : Observable
                 finally { settingText = false; }
                 foreach (var f in s.Files) { Attachments.Remove(f); }
                 if (longFile is { } l && s.Files.Contains(l)) { longFile = null; }
-                if (e.Outcome == "delivered") { ShowCheck(); ImagesSent?.Invoke(SentImages(e.Result, s.Files)); }
+                if (e.Outcome == "delivered") { ShowCheck(); ImagesSent?.Invoke(SentImages(e.Result, s.Files)); Marked = (s.Body, SentMark(e.Result)); }
                 // Kept to ask again with: a queued reply is text only, and the same words with the same request.
                 else if (s.Files.Count == 0) { queued = (e.Request, s.Body); }
             }
