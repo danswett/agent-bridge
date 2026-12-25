@@ -51,6 +51,9 @@ Apply the current own-account and person-device policy before enrollment/list/
 removal and again before each send, including retries. Preserve current roster
 enforcement modes; this note neither enables enforcement nor bypasses it.
 Agents, service credentials and the local pipe gain no native subscription rights.
+Each apns-push frame names the registration's account, and the relay refuses it
+with a typed `cross-account` unless that equals the authenticated host account;
+this catches host bugs, not a lying host (the Phase 1 own-account boundary).
 Keep one registration per account/device/target, replacing atomically. A delayed
 failure for an old registration cannot remove its replacement.
 List results expose service/name/current/since, never token, keys or endpoint.
