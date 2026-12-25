@@ -51,6 +51,39 @@ public sealed class DueTimerTickTests
         Assert.Equal(["queued", "arm"], (string[])Emit(source).GetMethod("Run")!.Invoke(null, null)!);
     }
 
+    // Shown, the timer must tick each second; hidden, wait for the next toast. A DueChanged re-arm only
+    // moves the wake earlier (Q24, #9888), so a visibility change re-arms it afresh, even if catching up throws.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Showing_or_hiding_the_window_rearms_the_timer_afresh(bool catchUpThrows)
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent; }
+        Assert.NotNull(root);
+        var app = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "App.xaml.cs"))).GetRoot();
+        var wiring = app.DescendantNodes().OfType<AssignmentExpressionSyntax>().SingleOrDefault(a => a.Left.ToString() == "window.OnScreenChanged");
+        Assert.True(wiring is not null, "App does not hand the window's visibility to MainViewModel (window.OnScreenChanged)");
+        var source = $$"""
+            using System;
+            using System.Collections.Generic;
+            public static class Harness {
+                sealed class Main(List<string> calls, bool fail) {
+                    public bool OnScreen { set { calls.Add("onscreen " + value); if (fail) { throw new InvalidOperationException("catch up"); } } }
+                }
+                public static string[] Run(bool fail) {
+                    var calls = new List<string>();
+                    var main = new Main(calls, fail);
+                    void Arm() => calls.Add("arm");
+                    Action<bool> changed = {{wiring!.Right}};
+                    try { changed(false); } catch (InvalidOperationException) { }
+                    return calls.ToArray();
+                }
+            }
+            """;
+        Assert.Equal(["onscreen False", "arm"], (string[])Emit(source).GetMethod("Run")!.Invoke(null, [catchUpThrows])!);
+    }
+
     static Type Compile()
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);

@@ -37,7 +37,6 @@ public partial class App : Application
     Action<string>? trayTip;
     Action? turnsSettled;
     DispatcherTimer? timer;
-    static readonly TimeSpan MinDueWait = TimeSpan.FromMilliseconds(50);
     ResumeNotifier? dueResume;
     AutoUpdater? autoUpdater;
     UpdateReporter? updateReporter;
@@ -393,14 +392,9 @@ public partial class App : Application
         // Due-time, not a fixed tick (#7700): every second while the window is on screen; off
         // screen only when a toast is due, and not at all while none is.
         var tick = timer = new DispatcherTimer();
-        void Arm()
-        {
-            tick.Stop();
-            if (main.NextDue is not { } wait) { return; }
-            // A timer that fires a moment early finds nothing due yet, and waits a little, not a busy loop.
-            tick.Interval = wait < MinDueWait ? MinDueWait : wait;
-            tick.Start();
-        }
+        var due = new DueTimerPolicy(TimeProvider.System, () => main.NextDue, () => tick.IsEnabled,
+            wait => { tick.Interval = wait; tick.Start(); }, tick.Stop);
+        void Arm() => due.Arm(force: true);
         tick.Tick += UiCallbacks.TimerTicks((_, _) =>
         {
             tick.Stop();
@@ -412,12 +406,14 @@ public partial class App : Application
             }
             finally { Arm(); }
         });
-        main.DueChanged += Arm;
+        // Moved earlier only: off screen every session update says NextDue may have changed (Q24, #9888).
+        main.DueChanged += () => due.Arm(force: false);
         // Back from sleep the timer's wait has not counted the time away: what fell due meanwhile goes now.
         dueResume = new ResumeNotifier(() => queue.TryEnqueueGuarded(Arm));
         // A due time is on the wall clock and the timer's wait is not: set forward, what is now due goes now.
         tray.ClockChanged += () => queue.TryEnqueueGuarded(Arm);
-        window.OnScreenChanged += shown => main.OnScreen = shown;
+        // Shown or hidden, the wait changes from a second to a toast's due time or back: armed afresh.
+        window.OnScreenChanged += shown => { try { main.OnScreen = shown; } finally { Arm(); } };
         main.OnScreen = window.IsOpen;
         Arm();
 

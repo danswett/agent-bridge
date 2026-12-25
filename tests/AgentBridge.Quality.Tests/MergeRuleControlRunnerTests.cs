@@ -29,7 +29,7 @@ public class MergeRuleControlRunnerTests
         var route = ((YamlMappingNode)((YamlMappingNode)Document(MergeRule)["jobs"])["evaluate"])["runs-on"].ToString();
         Assert.Equal(RunnerRouting.TrustedControl, Regex.Replace(route, @"\s+", " ").Trim());
         var expression = route[3..^2].Replace("fromJSON('[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-control\"]')", "'ab-ci-control'", StringComparison.Ordinal);
-        foreach (var eventName in new[] { "pull_request_target", "status", "workflow_run", "check_suite", "schedule", "workflow_dispatch" })
+        foreach (var eventName in new[] { "pull_request_target", "status", "workflow_run", "check_suite", "schedule", "workflow_dispatch", "push" })
             foreach (var selfHosted in new[] { "true", "" })
             {
                 string? Runner(string? control) => MergeRuleTests.IfExpression.Value(expression, new Dictionary<string, string?>
@@ -107,7 +107,8 @@ public class MergeRuleControlRunnerTests
     [InlineData("pull_request", "owner/repo/.github/workflows/merge-rule.yml@refs/pull/7/merge", "owner/repo", false, "workflow is not main's merge-rule.yml")]
     [InlineData("pull_request", "owner/repo/.github/workflows/ci.yml@refs/pull/7/merge", "owner/repo", false, "workflow is not main's merge-rule.yml")]
     [InlineData("pull_request", Main, "owner/repo", false, "event pull_request is not one")]
-    [InlineData("push", Main, "owner/repo", false, "event push is not one")]
+    [InlineData("push", Main, "owner/repo", true, "allowed push")]
+    [InlineData("merge_group", Main, "owner/repo", false, "event merge_group is not one")]
     [InlineData("workflow_dispatch", "owner/repo/.github/workflows/merge-rule.yml@refs/heads/topic", "owner/repo", false, "workflow is not main's merge-rule.yml")]
     [InlineData("schedule", "owner/repo/.github/workflows/ci.yml@refs/heads/main", "owner/repo", false, "workflow is not main's merge-rule.yml")]
     [InlineData("status", "other/repo/.github/workflows/merge-rule.yml@refs/heads/main", "other/repo", false, "repository is not owner/repo")]

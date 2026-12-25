@@ -66,8 +66,11 @@ public sealed partial class LaunchFlowTests
         var result = await Launcher(Config(), credentials: credentials).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "phone");
         Assert.Equal((LaunchOutcome.Refused, "the session console runtime is unavailable; repair the host installation before retrying", "start-failed"), (result.Outcome, result.Reason, result.Code));
         Assert.Contains(error, LoggedAbout(": session console runtime is unavailable"));
+        // #6134: the file that failed is named by its leaf; its folder, and the user in it, are not.
+        Assert.Contains(preparing ? "SECRET-denied.dll" : manifest is null ? "'agent-bridge-host.deps.json'" : ": ", LoggedAbout(": session console runtime is unavailable"));
         Assert.DoesNotContain(package, string.Join('\n', logged));
         Assert.DoesNotContain(Recognisable, string.Join('\n', logged));
+        Assert.DoesNotContain("someone", string.Join('\n', logged));
         Assert.Empty(starter.Specs);
         if (preparing) { Assert.Equal(2, credentials.Calls.Count); Assert.Equal("abandon " + credentials.Calls[0].Split(' ')[2], credentials.Calls[1]); }
         else { Assert.Empty(credentials.Calls); }
