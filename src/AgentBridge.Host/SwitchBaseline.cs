@@ -27,7 +27,7 @@ static class SwitchBaseline
         if (sessions.CaptureStopSafety() is not { } pass) { return "discovery has no complete pass"; }
         if (pass.Held is { } held) { return $"discovery cannot account for every session ({held})"; }
         var listed = new List<SwitchHealthFiles.Session>();
-        foreach (var (session, process, _, _) in pass.Sessions)
+        foreach (var (session, process, _, _, _) in pass.Sessions)
         {
             if (string.IsNullOrEmpty(session.Id)) { return "a session without an id"; }
             if (process is not { Id: > 0 } bound || bound.StartedAt is not { UtcTicks: > 0 } started)
