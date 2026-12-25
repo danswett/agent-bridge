@@ -85,6 +85,40 @@ public sealed class SendCommandsTests
         Assert.DoesNotContain("has never read", error.ToString()); // #8562 review: a reader that read, then disconnected, is unproven too
     }
 
+    // #9085 S3b-2: after its result a send asks, with no session, for the caller's own unread mail (bound by ancestry on the host)
+    // and prints that line on stderr; a refusal or failure prints nothing, and stdout and the exit never change.
+    [Theory]
+    [InlineData("text", true)]
+    [InlineData("empty", false)]
+    [InlineData("refused", false)]
+    [InlineData("throws", false)]
+    public async Task Cli_prints_the_callers_own_unread_line_on_stderr_after_the_result_and_is_silent_otherwise(string unread, bool printed)
+    {
+        const string line = "[ab:inbox r=0 n=1 seq=m4-m4 run: agent-bridge-host inbox read --session-id 0f8e2c1a3b4d4e5f --through m4]";
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var asked = 0;
+        Assert.Equal(6, await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-only", (op, _) =>
+        {
+            Assert.NotEqual(InboxReadOps.Unread, op);
+            return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("queued", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+        }, busyRetryDelay: _ => throw new Xunit.Sdk.XunitException("must not retry"), unread: () =>
+        {
+            asked++;
+            Assert.Single(output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries));
+            return unread switch
+            {
+                "text" => Task.FromResult(JsonSerializer.SerializeToElement(new { text = line })),
+                "empty" => Task.FromResult(JsonSerializer.SerializeToElement(new { text = "" })),
+                "refused" => Task.FromResult(JsonSerializer.SerializeToElement(new { refused = "ancestry-ambiguous" })),
+                _ => throw new IOException("fixture"),
+            };
+        }));
+        Assert.Equal(1, asked);
+        Assert.Equal("queued", SingleReply(output).GetProperty("outcome").GetString());
+        Assert.Equal(printed ? line + Environment.NewLine : "", error.ToString());
+    }
+
     [Theory]
     [InlineData("delivered", "acknowledged", 0)]
     [InlineData("refused", "refused", 1)]
