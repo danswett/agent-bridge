@@ -165,7 +165,7 @@ public enum OrderRoamState { Off, Waiting, Synced, NotFullySynced, Unavailable }
 
 // Your order roams on Windows (#759 W4), rule for rule pwa/js/order-roam-wire.js: on and connected, the
 // keyring, then a pull now and every PullEvery, an own edit pushed PushDelay after the last, and what
-// arrives drawn only while the list is quiet. Off or signed out forgets the key and the floors. Each account roams
+// arrives drawn only while the list is quiet. Off or signed out forgets the floors, and the key once its own wrap backs it. Each account roams
 // its own order, only once that account chose it, and off draws this device's own again (SessionOrder.UseAccount, #759 W7). Timers
 // fire off the UI thread, so their work goes through post. The relay sends no record-change push yet,
 // so OnChanged is not wired: the periodic pull stands in for it.
@@ -266,7 +266,8 @@ public sealed class OrderRoaming
 
     public void Tick()
     {
-        if (sync is { } s) { _ = Settle(s.Pull(), run); _ = Serve(run); }
+        // One poll at a time: a pull queued behind the last would loop it and hide that cycle's failure.
+        if (sync is { } s) { if (polling is null or { IsCompleted: true }) { polling = Settle(s.Pull(), run); } _ = Serve(run); }
         else if (Enabled && where is { Account: not null, Identity: not null } && !starting) { Started = Begin(); }
     }
 
@@ -294,8 +295,20 @@ public sealed class OrderRoaming
 
     // Follows the app's relay link: connected to an account, reconnecting, or signed out.
     public void Follow(RelayFleetLink link, P256KeyPair key) =>
-        Follow<RelayClient>(() => link.State, () => link.Connection is { } c ? (c.Relay, c.AccountId) : (null, null), relay => new RelayAccountRecords(() => relay),
+        Follow<RelayClient>(() => link.State, () => Connection(() => link.Relay, () => link.AccountId), relay => new RelayAccountRecords(() => relay),
             () => IdentityOf(link.DeviceId, key), h => link.Changed += h);
+
+    // The relay and its account as one connection's. The link makes a new relay client for each connection, bound to that
+    // connection's account and never reused, so the same relay read before and after the account means the account is its.
+    internal static (T? Relay, string? Account) Connection<T>(Func<T?> relay, Func<string?> account) where T : class
+    {
+        while (true)
+        {
+            var before = relay();
+            var id = account();
+            if (ReferenceEquals(before, relay())) { return before is null ? (null, null) : (before, id); }
+        }
+    }
 
     // connection: the link's relay and account, read together; records: the account records bound to one relay.
     internal void Follow<T>(Func<FleetState> state, Func<(T? Relay, string? Account)> connection, Func<T?, IAccountRecords> records,
@@ -308,7 +321,12 @@ public sealed class OrderRoaming
             var (relay, account) = connection();
             Saw(state(), relay, account, () => (records(relay), identity()));
         }
-        changed(() => post(Update));
+        // Each change is read when it happens, so a sign-out queued behind a reconnect is still seen as one.
+        changed(() =>
+        {
+            var (s, (relay, account)) = (state(), connection());
+            post(() => Saw(s, relay, account, () => (records(relay), identity())));
+        });
         post(Update);
     }
 
@@ -340,12 +358,15 @@ public sealed class OrderRoaming
         // Only the account's own order roams under it: never one kept for another account, nor this device's own (#759 W7).
         Draw(order.UseAccount(account));
         var mine = ++run;
+        // Each pass proves its own wrap afresh: one proved by an earlier connection or pass may not back what this one keeps.
+        backed = null;
         starting = true;
         // Every relay and storage step checks it is still this start's: one turned off, signed out or switched meanwhile
         // publishes nothing and keeps no key (pwa/js/order-roam-wire.js #begin). The relay link follows the next account.
         var guarded = new Guarded(this, mine, account, records);
         AccountKeyringPull got;
-        try { got = await new AccountKeyring(guarded, identity, account, guarded).PullAsync(); }
+        var ring = new AccountKeyring(guarded, identity, account, guarded);
+        try { got = await ring.PullAsync(); }
         catch (Exception e) when (e is not OutOfMemoryException) { got = new(AccountKeyringState.Unavailable, null, "keyring"); }
         if (mine != run) { return; }
         starting = false;
@@ -354,10 +375,12 @@ public sealed class OrderRoaming
             Report(got.State == AccountKeyringState.Waiting ? OrderRoamState.Waiting : OrderRoamState.Unavailable);
             return;
         }
+        if (mine != run) { return; }
+        Backed(ring, epochKey, account);
         if (floors?.Epoch != epochKey.Epoch) { floors = new(epochKey.Epoch); }
         var sealer = new OrderSealer(epochKey, account, identity.DeviceId, floors, time);
         sync = new(new CommitTransport(new OrderTransport(guarded), sealer), sealer, guarded, time);
-        await Settle(sync.Pull(), mine);
+        await (polling = Settle(sync.Pull(), mine));
     }
 
     // A holder's keyring pass while synced, so a device that joins later is wrapped to.
@@ -365,13 +388,26 @@ public sealed class OrderRoaming
     {
         if (serving || where is not { Account: { } account, Identity: { } identity, Records: var records }) { return; }
         serving = true;
+        backed = null;
         try
         {
             var guarded = new Guarded(this, mine, account, records);
-            await new AccountKeyring(guarded, identity, account, guarded).PullAsync();
+            var ring = new AccountKeyring(guarded, identity, account, guarded);
+            if (await ring.PullAsync() is { State: AccountKeyringState.Ready, Key: { } key } && mine == run) { Backed(ring, key, account); }
         }
         catch (Exception e) when (e is not OutOfMemoryException) { }
         finally { serving = false; }
+    }
+
+    // The account whose key this device's own wrap is known to back on the relay (account-key.md §4). Until a pass proves
+    // that wrap opens to the current epoch's key, the kept key may be the only copy (a staged create, a self-wrap that
+    // failed, or a stale or malformed wrap left in its place), so Stop keeps it. Only the last pass's proof counts: each pass clears it first.
+    string? backed;
+    Task? polling;
+
+    void Backed(AccountKeyring ring, AccountEpochKey key, string account)
+    {
+        if (ring.SelfWrapped == key.Epoch) { backed = account; }
     }
 
     sealed class CommitTransport(IOrderTransport inner, OrderSealer sealer) : IOrderTransport
@@ -425,6 +461,8 @@ public sealed class OrderRoaming
             throw new InvalidOperationException("ended");
         }
         public Task DeleteAsync(string key) => Live ? owner.kept.DeleteAsync(key) : throw new InvalidOperationException("ended");
+        // Passes over the same kept store share one gate, whichever adapter reached it.
+        public object Scope => owner.kept.Scope;
 
         public string Read() => store.Read();
         public bool Staged => store.Staged;
@@ -476,7 +514,7 @@ public sealed class OrderRoaming
     void End()
     {
         run++;
-        (starting, sync) = (false, null);
+        (starting, sync, polling) = (false, null, null);
         pushTimer?.Dispose();
         pushTimer = null;
     }
@@ -485,7 +523,9 @@ public sealed class OrderRoaming
     async Task Stop()
     {
         floors = null;
-        if (last is { } account) { await kept.DeleteAsync(AccountKeyring.StoreKey(account)); }
+        var proven = backed == last;
+        backed = null;
+        if (last is { } account && proven) { await kept.DeleteAsync(AccountKeyring.StoreKey(account)); }
     }
 
     void Timers()
