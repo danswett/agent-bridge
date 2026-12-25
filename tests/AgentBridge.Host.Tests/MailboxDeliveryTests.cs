@@ -26,7 +26,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     Action? onMode, onAdapter; // onAdapter: inside the lane's own fence, as it reads the target's adapter
     AgentKind agent = AgentKind.Copilot;
     (bool? Idle, bool? Empty) box = (true, true);
-    long position; bool current = true, revoked, recoverable = true, failAppend, failRemove; Action? onRing; string? failure;
+    long position; bool current = true, revoked, recoverable = true, failAppend, failRemove; Action? onRing; string? failure, refusal;
     int fenced, unfenced; // settings fences open now, and composer reads made outside one
     readonly HashSet<Guid> gone = []; // recovered mail whose own sender's authority is revoked
     readonly HashSet<Guid> unknown = []; // recovered mail whose payload cannot be loaded, so its authority is unknown
@@ -132,6 +132,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             BeginFence = () => { fenced++; return new Fence(() => fenced--); },
             Adapter = _ => { onAdapter?.Invoke(); return agent; },
             TargetFailure = _ => failure,
+            TargetRefusal = _ => refusal,
             Mailbox = mail,
             Flag = (session, text) => flags.Add((session, text)),
             QueueStore = queue,
@@ -1189,6 +1190,28 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal("Mailbox: queued.", rig.Lane.Query(id, S, new("peer")).Reason);
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Single(typed);
+    }
+
+    // #9085 S3c: a session the host may not type into (it runs as administrator) still gets its mail filed, but no doorbell is
+    // tried: no ring record, no key, no pending work. The sender's receipt names why; once input is accepted it rings as before.
+    [Fact]
+    public async Task Mail_for_a_target_refusing_input_is_filed_with_no_doorbell_tried_and_the_receipt_names_why()
+    {
+        var rig = Open();
+        refusal = "the session runs as administrator";
+        var id = Guid.NewGuid();
+        Assert.Equal(DeliveryOfferState.Queued, Offer(rig, id: id).State);
+        Assert.Single(rig.Journal.Mailbox(S));
+        Assert.False(rig.Lane.HasPending(S));
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        Assert.Empty(composer.Typed);
+        Assert.Empty(rig.Journal.Rings(S));
+        Assert.Equal("Mailbox: queued; no doorbell: the session runs as administrator.", rig.Lane.Query(id, S, new("peer")).Reason);
+        refusal = null;
+        Assert.True(rig.Lane.HasPending(S));
+        Assert.Equal("Mailbox: queued.", rig.Lane.Query(id, S, new("peer")).Reason);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        Assert.Single(composer.Typed);
     }
 
     // Audit item 6: typed work behind a ringing doorbell never gets a readiness verdict, so once the ring parks its overdue status
