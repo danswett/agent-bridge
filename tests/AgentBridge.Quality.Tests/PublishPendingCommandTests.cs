@@ -17,7 +17,7 @@ public sealed class PublishPendingCommandTests
         var steps = ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>().ToArray();
         var invoke = steps[^1];
         Assert.Equal("bash", invoke["shell"].ToString());
-        Assert.Equal("dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository \"$REPOSITORY\" --wait-minutes \"$WAIT_MINUTES\" --release-train \"$RELEASE_TRAIN\"",
+        Assert.Equal("dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll publish-pending --repository \"$REPOSITORY\" --wait-minutes \"$WAIT_MINUTES\" --release-train \"$RELEASE_TRAIN\" --train-pool \"$TRAIN_POOL\"",
             invoke["run"].ToString());
         var env = (YamlMappingNode)invoke["env"];
         Assert.Equal("${{ github.token }}", env["GH_TOKEN"].ToString());
@@ -25,6 +25,7 @@ public sealed class PublishPendingCommandTests
         // Woken by main's CI it waits for the window; the schedule and a run by hand check once.
         Assert.Equal("${{ github.event_name == 'workflow_run' && '16' || '0' }}", env["WAIT_MINUTES"].ToString());
         Assert.Equal("${{ vars.AB_CI_RELEASE_TRAIN == 'true' && 'true' || 'false' }}", env["RELEASE_TRAIN"].ToString());
+        Assert.Equal("${{ vars.AB_CI_TRAIN_POOL == 'hosted' && 'hosted' || 'release' }}", env["TRAIN_POOL"].ToString());
         var on = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["on"];
         Assert.Equal(["schedule", "workflow_run", "workflow_dispatch"], on.Children.Keys.Select(k => k.ToString()));
         var ciRun = (YamlMappingNode)on["workflow_run"];
@@ -278,10 +279,10 @@ public sealed class PublishPendingCommandTests
             Daily = Whole(9, "success"), Rings = "", Tagged = Sha, Plan = """{"name":"plan","conclusion":"success"}""", DailyJobs = "", Compare = "ahead", Trains = "",
             Commits = Commit(Head, Sha) + "\n" + Commit(Sha, Older, 6), Workflows = "", Fresh = "-";
         public List<string[]> Calls = [];
-        public string Check(string train = "true")
+        public string Check(string train = "true", string? pool = null)
         {
             using var output = new StringWriter(CultureInfo.InvariantCulture);
-            Assert.Equal(0, PublishPendingCommand.Run(["--repository", "o/r", "--release-train", train], output, Exec, Now));
+            Assert.Equal(0, PublishPendingCommand.Run(["--repository", "o/r", "--release-train", train, .. pool is null ? Array.Empty<string>() : ["--train-pool", pool]], output, Exec, Now));
             return output.ToString().TrimEnd('\r', '\n');
         }
         (int, string) Exec(IReadOnlyList<string> args)
@@ -455,6 +456,13 @@ public sealed class PublishPendingCommandTests
         new Train { Tagged = Head }.Waits($"{Head} is released already as v0.1.19");
         Assert.StartsWith("::warning::nothing re-run this time: main's head is 'main', not a commit", new Train { Main = "main" }.Check());
         Assert.StartsWith("::warning::nothing re-run this time: --release-train takes true or false", new Train().Check("yes"));
+        // The pool (AB_CI_TRAIN_POOL): hosted leaves use_ab_ci off, so nothing of the train waits for the release pool; release is the default.
+        foreach (var (pool, input) in new[] { ("hosted", "inputs[use_ab_ci]=false"), ("release", "inputs[use_ab_ci]=true") })
+        {
+            var t = new Train { Dispatches = Dispatch("Release dev " + Sha, conclusion: "success") }; t.Check(pool: pool);
+            Assert.Equal(input, t.Calls[^1][9]);
+        }
+        Assert.StartsWith("::warning::nothing re-run this time: --train-pool takes release or hosted", new Train().Check(pool: "ab-ci-pr"));
         // Off, the deferred-publish check runs as before and dispatches nothing.
         var off = new Train(); off.Check("false"); Assert.DoesNotContain(off.Calls, c => c.Any(a => a.Contains("dispatches", StringComparison.Ordinal)));
     }

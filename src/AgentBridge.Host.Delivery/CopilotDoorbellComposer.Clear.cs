@@ -48,7 +48,7 @@ internal sealed partial class CopilotDoorbellComposer
     {
         if (AgentBound(session) is ({ } bound, var agent)) { return AgentClearOwn(session, bound, agent, text, fence, incarnation); }
         if (Bound(session) is not ({ } now, { } p)) { return false; }
-        if (incarnation is { } ring && (ring.Pid != p.Id || ring.StartedAt != p.StartedAt!.Value.UtcTicks)) { return false; }
+        if (incarnation is { } ring && !p.Is(ring.Pid, ring.StartedAt)) { return false; }
         if (Read(p.Id) is not { State: { Main: true, Complete: true, Shell: false, Vim: CopilotVimMode.None or CopilotVimMode.Insert } state }
             || !SubmitGuard.Ready(now, state) || state.Content.Length == 0 || !Exact(state, state.Content) || !text.StartsWith(state.Content, StringComparison.Ordinal))
         { return false; }

@@ -209,7 +209,7 @@ public sealed class KeeperDrainTests : IDisposable
 
         var (idle, suspended) = store.SuspendAll([(a.Request, a.Keeper), (b.Request, "keeper-x")]); // b: not that keeper's row
         Assert.Null(idle);
-        Assert.Equal(a.Request, Assert.Single(suspended));
+        Assert.Equal(a.Request, Assert.Single(suspended).Request);
         Assert.Equal((true, true), (store.Launch(a.Request)!.Suspended, store.Launch(b.Request)!.Registered));
         var o = store.Outcome(waiting)!.Value;
         Assert.Equal(LaunchRow.SuspendedCode, store.Transition(waiting, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
@@ -703,6 +703,7 @@ public sealed class KeeperDrainTests : IDisposable
         using var drain = Drain(Store(), runtime: live)!;
         await drain.StartAsync(); // an empty store: start reconciles nothing
         using var replies = Store();
+        Assert.Null(replies.SetOwner("ls", InputOwner.Legacy, InputOwner.Inbox));
         var reply = new InboxReplies("acct", () => replies, _ => { }, () => now);
         var request = new AgentBridge.Protocol.ReplyRequest { Id = "ls", Request = Guid.NewGuid().ToString(), Text = "hello" };
         Assert.Equal(AgentBridge.Protocol.AnswerOutcome.Queued, (await reply.ReplyAsync(request, null, default)).Outcome);
