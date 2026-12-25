@@ -71,11 +71,13 @@ internal sealed class MailboxReader
     });
 
     // #9085 S3: the line a doorbell would type for this binding's unread mail (r=0: no ring is recorded), or "" when there is none.
-    // Nothing is read, expired, acked or proven, so an elevated session can wait on its mailbox with no key typed into it.
+    // Nothing is read, expired or acked, so an elevated session can wait on its mailbox with no key typed into it; `served` (S3d-2)
+    // names the binding a reply came from, for `inbox wait`'s one reader proof.
     // Like the doorbell it counts only what a read would show: held mail, and overdue mail a read expires first, ring nothing.
-    internal InboxReply Unread(string? session, ProcessAncestry caller) => Locked(session, caller, (bound, alive) =>
+    internal InboxReply Unread(string? session, ProcessAncestry caller, Action<InboxSession>? served = null) => Locked(session, caller, (bound, alive) =>
     {
         if (journal.Uncertain) { return Refuse("uncertain", $"session={bound.Id}"); }
+        served?.Invoke(bound);
         var flight = InFlight(bound.Id);
         var unread = journal.Mailbox(bound.Id).Where(e => e.State == "mailboxed" &&
             (e.Parts || flight.Contains(e.Id) || store.Held(bound.Id, e.Id) || !store.Overdue(e)) && Hold(e, bound, out _) < 0).ToArray();

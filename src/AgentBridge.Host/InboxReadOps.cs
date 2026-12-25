@@ -85,25 +85,33 @@ public sealed class InboxReadOps
     internal static InboxReply Handle(InboxReadOps? ops, IProtocolChannel channel, string op, JsonElement data, Action<string>? log)
     {
         if (ops?.reader() is not { } reader || channel is not LocalChannel local) { return Refuse("unavailable", op, log); }
-        string? session, through, page;
+        string? session, through, page, prove;
         try
         {
             if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().GroupBy(p => p.Name).Any(g => g.Count() > 1)
-                || data.EnumerateObject().Any(p => p.Name is not ("session" or "through" or "page") || p.Value.ValueKind != JsonValueKind.String))
+                || data.EnumerateObject().Any(p => p.Name is not ("session" or "through" or "page" or "prove") || p.Value.ValueKind != JsonValueKind.String))
             { return Refuse("request", op, log); }
             string? Field(string name) => data.TryGetProperty(name, out var v) ? v.GetString() : null;
-            (session, through, page) = (Field("session"), Field("through"), Field("page"));
+            (session, through, page, prove) = (Field("session"), Field("through"), Field("page"), Field("prove"));
         }
         // A name or value escaping an unpaired surrogate cannot be decoded.
         catch (InvalidOperationException) { return Refuse("request", op, log); }
         var caller = local.Peer?.Ancestry ?? ProcessAncestry.Unknown;
-        if (op == Commit) { return through is null && page is not null ? reader.Commit(session, caller, page) : Refuse("request", op, log); }
-        if (op == Unread) { return through is null && page is null ? reader.Unread(session, caller) : Refuse("request", op, log); }
-        if (page is not null) { return through is null ? reader.Replay(session, caller, page) : Refuse("request", op, log); }
         // Capture provenance before serving: the registered pipe may close and lose its entry during the read.
         var cliRead = !ops.Readers.IsMcp(local) && local.IsOpen;
-        // #6191: the advert names the binding the read served, never a second lookup that may resolve another incarnation.
         InboxSession? served = null;
+        if (op == Unread)
+        {
+            // #9085 S3d-2: `inbox wait` asks once with prove=reader, for its own named session only: the CLI proof a read gives.
+            if (through is not null || page is not null || prove is not (null or "reader") || prove is not null && session is null) { return Refuse("request", op, log); }
+            var counted = reader.Unread(session, caller, prove is null ? null : b => served = b);
+            if (counted.Refused is null && served is { } proven && cliRead) { ops.ReadBy?.Invoke(new(proven.Id, proven.Process.Id, proven.Process.StartedAt?.UtcTicks ?? 0)); }
+            return counted;
+        }
+        if (prove is not null) { return Refuse("request", op, log); }
+        if (op == Commit) { return through is null && page is not null ? reader.Commit(session, caller, page) : Refuse("request", op, log); }
+        if (page is not null) { return through is null ? reader.Replay(session, caller, page) : Refuse("request", op, log); }
+        // #6191: the advert names the binding the read served, never a second lookup that may resolve another incarnation.
         if (reader.Read(session, caller, through, b => served = b) is var reply && served is { } bound && cliRead)
         { ops.ReadBy?.Invoke(new(bound.Id, bound.Process.Id, bound.Process.StartedAt?.UtcTicks ?? 0)); }
         return reply;
