@@ -254,6 +254,8 @@ internal sealed partial class DeliveryLaneScheduler
                 "delivered" => DeliveryOfferState.Delivered,
                 "targetEnded" => DeliveryOfferState.Dropped,
                 "refused" => record.State == "refused" ? DeliveryOfferState.Refused : DeliveryOfferState.Dropped,
+                // Handed to the adopted session's inbox (InboxAdoption): in its custody, also after a replay that leaves the record unverified.
+                _ when journal.HandedToInbox(request) => DeliveryOfferState.Queued,
                 _ => journal.State(target, record.Header.Id) switch
                 {
                     DeliveryState.Delivered or DeliveryState.Acked => DeliveryOfferState.Delivered,
@@ -268,6 +270,7 @@ internal sealed partial class DeliveryLaneScheduler
             var latest = demoted.Length > 0 && record.State == "demoted" ? null :
                 state == DeliveryOfferState.Unconfirmed && record.Reason is { } typed && (typed == TypedUnconfirmed || typed.StartsWith(TypedUnconfirmed + "; ", StringComparison.Ordinal))
                     ? $"unconfirmed: {TypedUnconfirmed} since {record.RecordedAt:O}{typed[TypedUnconfirmed.Length..]}" : record.Reason;
+            if (journal.HandedToInbox(request)) { latest = "Handed to the session's inbox."; }
             var refusal = state == DeliveryOfferState.Queued ? TargetRefusal?.Invoke(target) : null;
             // A query may see the refusal before dispatch does: the first sighting starts it, and a queued query that sees input accepted ends it.
             if (refusal is not null) { refusedSince.TryAdd(target, time.GetUtcNow()); }

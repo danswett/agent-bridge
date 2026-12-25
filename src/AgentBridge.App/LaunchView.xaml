@@ -200,6 +200,9 @@
                                 ItemTemplate="{StaticResource ChoiceTemplate}"
                                 ItemsSource="{x:Bind ViewModel.Profiles, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Profile, Mode=OneWay}"
                                 SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowProfile), Mode=OneWay}" />
+                            <TextBlock
+                                AutomationProperties.AutomationId="LaunchProfileNote" Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                                Text="{x:Bind ViewModel.ProfileNote, Mode=OneWay}" Visibility="{x:Bind local:Ui.Some(ViewModel.ProfileNote), Mode=OneWay}" />
                             <ComboBox
                                 Tag="model" Header="Model" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchModel"
                                 ItemTemplate="{StaticResource ChoiceTemplate}"
