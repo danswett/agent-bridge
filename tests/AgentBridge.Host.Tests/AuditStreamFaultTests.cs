@@ -60,6 +60,31 @@ public sealed class AuditStreamFaultTests : IDisposable
         var id = Guid.NewGuid();
         Assert.True(new AgentAuditLog(profile, clock, lines.Add).Append(new AgentAuditEntry("local", id.ToString(), "person:local", [], "session.stop",
             id.ToString(), "reserved", Gate: new GateAuditMetadata(1, id, run, 0, "intent", "local", "person-client", id, "none"))));
-        Assert.Contains("agent audit retention skipped: coverage-break or unverifiable chain", lines);
+        Assert.Contains(Skipped, lines);
+    }
+
+    const string Skipped = "agent audit retention skipped: coverage-break, unreadable launches or unverifiable chain";
+
+    // A launches stream that cannot be read could hide a break, so it holds agents retention as a break does.
+    [Fact]
+    public void An_unreadable_launches_stream_holds_retention()
+    {
+        for (var i = 0; i < 3; i++) { Assert.True(Append(false)); Assert.True(Append(true)); }
+        var launches = Directory.GetFiles(Folder, "launches-*.jsonl").Order().Last();
+        var lines = new List<string>();
+        var id = Guid.NewGuid();
+        using (OperatingSystem.IsWindows() ? new FileStream(launches, FileMode.Open, FileAccess.Read, FileShare.None) : null)
+        {
+            if (!OperatingSystem.IsWindows()) { File.SetUnixFileMode(launches, UnixFileMode.None); }
+            try
+            {
+                // Ungated, so the append itself never reads the launches stream; only retention asks it.
+                Assert.True(new AgentAuditLog(profile, clock, lines.Add).Append(new AgentAuditEntry("local", id.ToString(), "person:local", [], "session.stop",
+                    id.ToString(), "accepted")));
+            }
+            finally { if (!OperatingSystem.IsWindows()) { File.SetUnixFileMode(launches, UnixFileMode.UserRead | UnixFileMode.UserWrite); } }
+        }
+        Assert.Contains(lines, l => l.StartsWith("agent audit continuity unavailable", StringComparison.Ordinal));
+        Assert.Contains(Skipped, lines);
     }
 }
