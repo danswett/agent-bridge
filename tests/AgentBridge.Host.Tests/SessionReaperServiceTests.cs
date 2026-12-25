@@ -753,6 +753,101 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Assert.Empty(notices);
         Assert.Equal(SupervisorActionOutcome.Requested,
             await boundary.ExecuteAsync(new(Guid.NewGuid(), Target, SupervisorActionKind.NotifySession), default));
+        Assert.Equal(SupervisorActionOutcome.Requested,
+            await boundary.ExecuteAsync(new(Guid.NewGuid(), Target, SupervisorActionKind.NotifyBacklog), default));
+        Assert.NotEqual(SupervisorNoticeBoundary.Text, SupervisorNoticeBoundary.BacklogText);
+    }
+
+    SessionReaperEvidence Working(SessionHealthIdentity target)
+    {
+        var revision = ++healthRevision;
+        var now = clock.GetUtcNow();
+        return Evidence with { Snapshot = Evidence.Snapshot with { At = now,
+                Sessions = [.. Evidence.Snapshot.Sessions.Select(row => row with { At = now })] },
+            Health = [new(target, new(target, HealthRun, revision, revision, now, now.AddMinutes(1))
+                { Complete = true, Working = true, Since = now })] };
+    }
+    DeliveryBacklog Queue(int depth, string? oldest = "message-a", TimeSpan? age = null, bool available = true, TimeSpan? observed = null)
+    {
+        var now = clock.GetUtcNow() - (observed ?? TimeSpan.Zero);
+        return !available ? new(false, now, Reason: DeliveryBacklogReason.JournalUncertain)
+            : depth == 0 ? new(true, now) : new(true, now, depth, 0, depth, 0, now - (age ?? TimeSpan.FromMinutes(1)),
+                age ?? TimeSpan.FromMinutes(1), OldestId: oldest);
+    }
+    SessionReaperService Backlogged(SessionHealthIdentity target, Func<DeliveryBacklog> queue,
+        Func<SessionReaperSettings>? config = null)
+    {
+        var service = Supervised(() => Working(target), config ?? (() => Acting));
+        service.ReadBacklog = session => { Assert.Equal(target.Session, session); return queue(); };
+        return service;
+    }
+
+    [Fact]
+    public async Task An_overloaded_queue_files_one_notice_per_oldest_message_even_after_a_host_restart()
+    {
+        await using (var first = Backlogged(Target, () => Queue(16)))
+        {
+            await first.CycleAsync();
+            clock.Advance(TimeSpan.FromMinutes(1));
+            await first.CycleAsync();
+            Assert.Contains(log, line => line == "session reaper backlog: notices filed=1");
+        }
+        await using (var second = Backlogged(Target with { HostRun = Guid.NewGuid() }, () => Queue(16)))
+            await second.CycleAsync();
+        Assert.Equal(2, Assert.Single(notices).Value);
+        Assert.Equal(2, audit.Count(entry => entry is { Action: "supervisor.notify-backlog", Outcome: "requested" }));
+    }
+
+    [Fact]
+    public async Task A_drained_queue_ends_the_episode_and_a_new_oldest_message_starts_another()
+    {
+        var queue = Queue(16);
+        await using var service = Backlogged(Target, () => queue);
+        await service.CycleAsync();
+        queue = Queue(0);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await service.CycleAsync();
+        queue = Queue(2, "message-b", TimeSpan.FromMinutes(31));
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await service.CycleAsync();
+        Assert.Equal(2, notices.Count);
+        Assert.All(notices.Values, count => Assert.Equal(1, count));
+    }
+
+    [Theory]
+    [InlineData("stale-off")]
+    [InlineData("actions-off")]
+    [InlineData("unavailable")]
+    [InlineData("old-evidence")]
+    [InlineData("backing-up")]
+    [InlineData("no-oldest")]
+    [InlineData("no-hook")]
+    public async Task No_backlog_notice_without_both_switches_and_current_overloaded_evidence(string missing)
+    {
+        var queue = missing switch
+        {
+            "unavailable" => Queue(16, available: false),
+            "old-evidence" => Queue(16, observed: TimeSpan.FromMinutes(2)),
+            "backing-up" => Queue(6, age: TimeSpan.FromMinutes(11)),
+            "no-oldest" => Queue(16, oldest: null),
+            _ => Queue(16),
+        };
+        await using var service = Backlogged(Target, () => queue, missing switch
+        {
+            "stale-off" => () => Acting with { StalePolicy = false },
+            "actions-off" => () => Acting with { SupervisorActions = false },
+            _ => () => Acting,
+        });
+        var reads = 0;
+        var read = service.ReadBacklog!;
+        service.ReadBacklog = missing == "no-hook" ? null : session => { reads++; return read(session); };
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await service.CycleAsync();
+        Assert.Empty(notices);
+        Assert.Empty(audit);
+        // Either switch off means the backlog is never read, not merely that the adapter refuses.
+        if (missing is "stale-off" or "actions-off") Assert.Equal(0, reads);
     }
 
     async Task<SessionReaperReceipt> Cycle(bool stale, Func<SessionReaperEvidence>? evidence = null)
