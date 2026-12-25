@@ -222,7 +222,6 @@ public sealed class HostSettingsTests : IDisposable
         Assert.False(HostSettings.Default.PhoneSignIn);
         Assert.Equal(on, With(text).Settings.PhoneSignIn);
     }
-
     [Fact]
     public void The_apps_switch_writes_sign_in_from_devices_beside_the_other_permissions()
     {

@@ -697,7 +697,7 @@ code in the message:
 | `session` | the receiver's roster node id: `agent_bridge_` and exactly 16 lowercase hex digits | `badSession` |
 | `text` | not empty, not blank, no control characters except tab, CR and LF | `badText` |
 | `text` | at most 4096 characters (UTF-16 code units, not bytes); CLI `send` and MCP `send_to_agent_session` send longer text whole as an attached `message.md` instead (below) | `textTooLong` |
-| `roleId`, `epoch` | optional, together (send `--role`, R2b): a lowercase role seat id and an epoch from 1, from `fleet.find`'s `seat`, with `sessionId` the holder's full session id for `session`; not authority, only what the relay route asks the relay to admit the put by | `badRoleSeat` |
+| `roleId`, `epoch` | optional, together (send `--role` or `--role-id`, R2b): a lowercase role seat id and an epoch from 1, from `fleet.find`'s `seat`, with `sessionId` the holder's full session id for `session`; not authority, only what the relay route asks the relay to admit the put by | `badRoleSeat` |
 
 A body that isn't an object is refused with `badRequest`. Unknown or offline device IDs return
 `refused` with `noSuchMachine`, naming the ID, before signing or opening a channel. Invalid
@@ -838,9 +838,10 @@ Pipe only. A script credential is refused, as it is for every op except `fleet.l
 **Who can read.** The named `session` and the caller's process ancestry must resolve to the same live
 session. A read without `session` (#6669) resolves the one live session in the caller's ancestry, and only when every
 process from the caller up to that session runs as the host's user at the host's integrity level; otherwise it is refused
-`ancestry-foreign` (a step differs), `ancestry-unreadable` (a step, or the host's own token, could not be read, or no
-session matches) or `ancestry-ambiguous`. It only resolves: its reply is `{ "session": "<id>" }`, and it serves and pins
-nothing (#8847), so the page is served by the read by that id the CLI makes under the session's ingest lock.
+`ancestry-foreign` (a step differs), `ancestry-unreadable` (a step's user, level or start time, or the host's own token,
+could not be read, or no session matches) or `ancestry-ambiguous`. It only resolves: its reply is `{ "session": "<id>" }`, and it serves and pins
+nothing (#8847), so the page is served by the read by that id the CLI makes under the session's ingest lock. A replay
+(`page`) or commit without `session` is refused `request`.
 
 **Reading.** `inbox.read` without `page` serves the next page of unread messages, up to `through`.
 With `page` it replays that earlier page instead. Either way it commits nothing.
@@ -862,7 +863,7 @@ records, and the host's `read` (committed). Whether the model processed a body i
 `{ refused }`. A refusal reason is one of: `unavailable`, `request`, `session-mismatch`,
 `ancestry-unreadable`, `ancestry-ambiguous`, `ancestry-foreign`, `through`, `uncertain`, `pageBudget` or `page`.
 `request` means the data was malformed: a field other than `session`, `through` or `page`, a field
-that isn't a string, `through` sent with `page`, or a commit without a page. A commit for `last` is
+that isn't a string, `through` sent with `page`, a commit without a page, or a replay or commit without `session`. A commit for `last` is
 refused `page`. A refusal returns no messages and commits nothing. Its log line holds ids and the
 reason only, never a body or a sender.
 
@@ -914,6 +915,12 @@ or `""` when nothing is unread. Like the doorbell (docs/design/doorbell-mailbox-
 only the unread messages the next read would show: held ones, which that read only tallies, are left out, so held mail
 alone gives `""`. It reads, expires, commits and proves nothing, so it is not reader proof. Refusals are those of
 `inbox.read`; `page` or `through` is refused `request`.
+
+`session` may be omitted from `inbox.unread` only (#9085 S3b-2): the host then binds the caller by its ancestry alone, with
+the same fail-closed checks (`ancestry-unreadable`, `ancestry-ambiguous`, and `session-mismatch` when no live session is in
+it), and answers only for that session. After printing its result, `agent-bridge-host send` asks this way (2 seconds to
+connect and 2 for the reply) and prints any line on stderr, so a sender sees its own unread mail; a refusal or failure prints nothing, and the
+send's stdout and exit code are unchanged.
 
 `agent-bridge-host inbox wait --session-id <id> [--timeout <seconds>] [--profile <name>]` sends `hello`, then asks
 `inbox.unread` every 2 seconds. Once readable mail is unread it prints that line to stdout and exits 0; the agent then runs the
