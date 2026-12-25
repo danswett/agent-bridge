@@ -20,6 +20,7 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
     readonly ClaudeApprovalBroker broker = new(wait: TimeSpan.FromMinutes(5));
     readonly Typist typist = new();
     string? readOnly;
+    bool person = true; Action? duringIntent; // whether the relay classed the peer a person; what changes while the intent is written
     TestRelay relay = null!;
     SessionSource source = null!;
     Device host = null!;
@@ -50,7 +51,7 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
 
     void Serve(long maxBytes = AgentAuditLog.MaxBytes)
     {
-        var audit = new AgentAuditLog(Profile, maxBytes: maxBytes);
+        var audit = new AgentAuditLog(Profile, maxBytes: maxBytes) { OpenAppendStream = (file, o) => { Interlocked.Exchange(ref duringIntent, null)?.Invoke(); return new(file, o); } };
         var service = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), answers: new AnswerService(source, f.Processes, new NoProbe(), new NoGuard(), typist, new AnswerOptions
         {
             CopilotHome = f.CopilotHome, PlatformSupported = true, AttemptLedgerPath = Path.Combine(f.Root, "profile", "answer-attempts.json"),
@@ -59,7 +60,7 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
             ClaudeApprovals = broker,
             ReadOnlyNow = () => readOnly,
         };
-        host.Hub.Handler = (channel, op, data) => service.HandleAsync(channel, op, data, null, audit);
+        host.Hub.Handler = (channel, op, data) => service.HandleAsync(channel, op, data, null, audit, person: person);
     }
 
     List<AuditCommands.Row> Rows() => Directory.Exists(Profile) ? GateAuditProjection.Load(Profile).Rows : [];
@@ -102,6 +103,35 @@ public sealed class ClaudeHeldAnswerFlowTests : IAsyncLifetime
         Assert.Equal(new[] { "intent", "terminal" }, rows.Select(r => r.Gate!.Phase));
         Assert.Equal(("delivered", "relay"), (rows[1].Outcome, rows[1].Gate!.Path));
         Assert.Equal(0, typist.Calls);
+    }
+
+    async Task<string> StillHeldAfterAsync() // outcome|reason|gate rows|held, of an answer that must leave the prompt held
+    {
+        Serve();
+        var (verdict, question) = await HoldAsync();
+        var (outcome, reason) = await AnswerAsync(await OpenAsync(), question, "approve", Guid.NewGuid().ToString());
+        return $"{outcome}|{reason}|{string.Join(',', Rows().Select(r => r.Gate!.Phase == "intent" ? "intent" : $"terminal:{r.Outcome}"))}|{!verdict.IsCompleted && broker.Held(Id) is not null && typist.Calls == 0}";
+    }
+
+    [Fact]
+    public async Task A_peer_the_relay_did_not_class_as_a_person_is_refused_before_any_intent()
+    {
+        person = false;
+        Assert.Equal("refused|a Claude permission prompt is answered only by a person||True", await StillHeldAfterAsync());
+    }
+
+    [Fact]
+    public async Task A_machine_made_read_only_while_the_intent_is_written_is_refused_and_recorded()
+    {
+        duringIntent = () => readOnly = "read-only now";
+        Assert.Equal("refused|read-only now|intent,terminal:refused|True", await StillHeldAfterAsync());
+    }
+
+    [Fact]
+    public async Task A_session_that_ended_while_the_intent_is_written_is_stale_and_recorded()
+    {
+        duringIntent = () => { f.Processes.Exit(AgentKind.Claude, 900); source.RefreshAsync().GetAwaiter().GetResult(); };
+        Assert.Matches(@"^stale\|the session is no longer asking .*\|intent,terminal:refused\|True$", await StillHeldAfterAsync());
     }
 
     [Fact]
