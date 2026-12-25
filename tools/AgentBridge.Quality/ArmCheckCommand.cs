@@ -13,7 +13,7 @@ sealed class AutoArmConfig
     /// Each receipt context's model prefix: a receipt is clean only when its description starts with
     /// it, then the model's version, then CLEAN and FULL (any ':' or ',' between), and any sha it names
     /// is the head; or CLEAN and DELTA after a CLEAN FULL on an earlier commit (see the three-argument Clean).
-    /// Carry, remerge, partial or qualified reads, Haiku and Copilot never count (claude- admits Sonnet and Opus).
+    /// Carry, remerge, partial or qualified reads and Copilot never count; claude- admits only Sonnet and Opus (see Allowed).
     /// </summary>
     public Dictionary<string, string> ReceiptPrefixes { get; set; } = new(StringComparer.Ordinal)
     {
@@ -23,6 +23,13 @@ sealed class AutoArmConfig
 
     // Quality's ruling: the context carries the family. The config may restate these, never change them.
     static readonly string[] Families = ["gpt-", "claude-"];
+
+    // Owner decision: a positive allowlist per family, so Haiku or any other claude- model never counts.
+    static readonly Dictionary<string, string[]> Allowed = new(StringComparer.Ordinal)
+    {
+        ["gpt-"] = ["gpt-"],
+        ["claude-"] = ["claude-sonnet-", "claude-opus-"],
+    };
 
     public void Validate(MergeRuleConfig config)
     {
@@ -100,7 +107,7 @@ sealed class AutoArmConfig
         }
         var words = tier == "DELTA" ? @"(?:CLEAN[:,]?\s+(?<tier>DELTA)|(?<tier>DELTA)[:,]?\s+CLEAN)" : @"CLEAN[:,]?\s+(?<tier>" + tier + ")";
         if (receipt is not { State: "success", Description: { } text } || !ReceiptPrefixes.TryGetValue(receipt.Context, out var prefix)
-            || Regex.Match(text, @"\A" + Regex.Escape(prefix) + @"[\w.\-]+[:,]?\s+" + words + @"\b(?<rest>.*)\z",
+            || Regex.Match(text, @"\A(?:" + string.Join("|", Allowed[prefix].Select(Regex.Escape)) + @")[\w.\-]+[:,]?\s+" + words + @"\b(?<rest>.*)\z",
                 RegexOptions.CultureInvariant | RegexOptions.Singleline) is not { Success: true } match
             || Qualified.IsMatch(text.Remove(match.Groups["tier"].Index, match.Groups["tier"].Length)))
             return false;

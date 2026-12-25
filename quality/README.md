@@ -2308,7 +2308,7 @@ commit of `history`), each lowered to merge-rule's `size_cap` hard limit for the
 (520 for a sensitive change), never more; on a hold label; and, for a sensitive change (a
 `sensitive_paths` match on a current or previous path, or merge-rule's security marks), unless
 both receipts are clean. Clean is matched positively (fail closed): state success, a description
-starting with the context's `auto_arm.receipt_prefixes` entry (only ever `gpt-` and `claude-`; `claude-` admits Sonnet and Opus, never Haiku),
+starting with the context's `auto_arm.receipt_prefixes` entry (only ever `gpt-` and `claude-`; `claude-` admits only `claude-sonnet-*` and `claude-opus-*`, so Haiku or any other Claude model never counts),
 any version and separator, then `CLEAN FULL`, with any sha it names (`@sha` or `at sha`) a prefix of the
 head, and no `NOT CLEAN`, Haiku, DELTA, REMERGE, CARRY, PARTIAL or other qualifier in any case; Copilot never counts.
 A DELTA read of the head in that same form, `CLEAN DELTA` or `DELTA CLEAN` (#9875, owner A: the review tiers' "a
