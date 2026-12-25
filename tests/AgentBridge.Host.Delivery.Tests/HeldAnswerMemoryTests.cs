@@ -22,7 +22,7 @@ public sealed class HeldAnswerMemoryTests : IDisposable
         }
     }
 
-    async Task<(ISessionAnswerer Answers, Untouched Injector, AnswerRequest Request, ISessionSource Source)> Start(string ledger)
+    async Task<(ISessionAnswerer Answers, Untouched Injector, AnswerRequest Request, ISessionSource Source)> Start(string ledger, DeliveryGate? gate = null)
     {
         var session = "6f1d4a7e-0b1c-4c55-9a51-3d0e4c1a2b77";
         var arguments = System.Text.Json.JsonSerializer.SerializeToElement(new
@@ -35,7 +35,7 @@ public sealed class HeldAnswerMemoryTests : IDisposable
         var source = f.Source();
         await source.RefreshAsync();
         var injector = new Untouched();
-        var answers = new AnswerService(new DeliveryGate(), source, f.Processes, new NoBridge(), new NoGuard(), injector,
+        var answers = new AnswerService(gate ?? new DeliveryGate(), source, f.Processes, new NoBridge(), new NoGuard(), injector,
             new AnswerOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, AttemptLedgerPath = ledger });
         var request = new AnswerRequest
         {
@@ -145,6 +145,29 @@ public sealed class HeldAnswerMemoryTests : IDisposable
             Assert.NotNull(settledAs);
             Assert.Equal(AnswerOutcome.Stale, result.Outcome);
         }
+    }
+
+    // #9517 review: a held verdict holds its session's delivery slot, as a typed answer does, so it never reaches the broker during a sessions.stop.
+    [Fact]
+    public async Task A_held_answer_while_its_session_is_claimed_is_busy_and_leaves_the_prompt_held()
+    {
+        var gate = new DeliveryGate();
+        var (answers, _, request, source) = await Start(Path.Combine(f.Root, "attempts.json"), gate);
+        await using var _ = source as IAsyncDisposable;
+        var stop = Guid.NewGuid();
+        Assert.True(gate.TryClaim(request.Id, stop));
+        var settled = 0;
+        AnswerResult Settle(Guid key) { settled++; Assert.False(gate.TryClaim(request.Id, Guid.NewGuid())); return new(AnswerOutcome.Delivered); }
+
+        var busy = await answers.HeldAsync(request, "phone", Settle);
+
+        Assert.Equal(AnswerOutcome.Busy, busy.Outcome);
+        Assert.Equal(0, settled);
+        gate.Release(request.Id, stop);
+        // The prompt was left held: the same request, once the session is free, is settled and its slot given back.
+        Assert.Equal(AnswerOutcome.Delivered, (await answers.HeldAsync(request, "phone", Settle)).Outcome);
+        Assert.Equal(1, settled);
+        Assert.True(gate.TryClaim(request.Id, stop));
     }
 
     [Theory]
