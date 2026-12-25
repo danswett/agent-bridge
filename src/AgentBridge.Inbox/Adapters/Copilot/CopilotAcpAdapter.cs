@@ -1103,6 +1103,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         var data = p.TryGetProperty("data", out var d) ? d : default;
         var sub = p.TryGetProperty("agentId", out _);
         var malformed = false;
+        Turn? started = null; // our turn, its model turn's start already applied
         lock (gate)
         {
             // #8308: held before anything reads sessionId, so an event read while configuring is replayed whole once it is set.
@@ -1117,7 +1118,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 case "assistant.idle" when !sub: settling = true; break;
                 case "session.idle" when !sub: settling = stirred = false; agents.Clear(); break;
                 // A turn start is a stir too: closure is refused from here, before the section below records the runtime turn.
-                case "user.message" or "assistant.turn_start" when !sub: stirred = true; break;
+                case "user.message" or "assistant.turn_start" when !sub:
+                    stirred = true;
+                    // Q25 #9644: a model turn's start supersedes our turn's idle in this first hold, so no settle can end the turn before the
+                    // hold below reads it.
+                    if (Text(p, "type") == "assistant.turn_start" && current is { } ours) { (ours.Idles, ours.Ending, started) = (ours.Idles + 1, false, ours); }
+                    break;
             }
             if (Background != before) { Emit("background", null, null); }
         }
@@ -1147,7 +1153,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 else if (Text(p, "type") == "assistant.idle" && early) { earlyIdle = Aborted(data); }
                 return;
             }
-            if (current is { } mine) { Settling(mine, Text(p, "type"), data); return; }
+            if (current is { } mine) { if (mine != started) { Settling(mine, Text(p, "type"), data); } return; }
             switch (Text(p, "type"))
             {
                 case "assistant.turn_start" when runtime is null:
