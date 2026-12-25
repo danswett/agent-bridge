@@ -1562,6 +1562,42 @@ public sealed class LaunchPieceTests : IDisposable
         store.Read(["copilot"]);
         Assert.Equal(scans + 2, store.Scans("copilot"));
     }
+    // #10011: a read that could not open a file is not kept, so the next ask reads it again.
+    [Fact]
+    public void A_read_that_failed_to_open_a_file_is_read_again_on_the_next_ask()
+    {
+        var copilot = Path.Combine(root, ".copilot");
+        var id = StoredSession(copilot, 1, "First");
+        using var store = new ResumableStore(copilot, root, root);
+        Quiet(store, "copilot");
+
+        using (new FileStream(Path.Combine(copilot, "session-state", id, "workspace.yaml"), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            store.Changed("copilot");
+            Assert.DoesNotContain(store.Read(["copilot"]), e => e.Id == id);
+        }
+        Assert.Contains(store.Read(["copilot"]), e => e.Id == id);
+    }
+
+    // #10011: a watch whose watcher errored while it was being set up is not trusted, and the next ask watches again.
+    [Fact]
+    public void A_watch_that_errored_while_it_started_is_set_up_again()
+    {
+        var copilot = Path.Combine(root, ".copilot");
+        StoredSession(copilot, 1, "First");
+        using var store = new ResumableStore(copilot, root, root);
+        store.Watching = (agent, watchers) =>
+        {
+            store.Watching = null;
+            foreach (var w in watchers) { w.Dispose(); }
+            store.Lost(agent);
+        };
+        Quiet(store, "copilot");
+
+        var second = StoredSession(copilot, 2, "Second");
+        Assert.Contains(Quiet(store, "copilot"), e => e.Id == second);
+    }
+
     [Fact]
     public void A_store_that_does_not_exist_yet_is_read_on_each_ask_until_it_does()
     {

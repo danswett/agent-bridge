@@ -1,4 +1,4 @@
-﻿using AgentBridge.Host;
+using AgentBridge.Host;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
@@ -24,8 +24,8 @@ public sealed class HeadlessLauncherTests : IDisposable
     InboxStore? Store() => account is null ? null : store ??= InboxStore.Open(root, account, () => storeNow ?? DateTimeOffset.UtcNow);
 
     HeadlessLauncher Open(TimeSpan? wait = null, Func<KeeperProcess, bool>? alive = null, Func<int, AgentBridge.Local.ProcessAncestry>? ancestry = null,
-        Func<KeeperProcess>? starts = null, bool composed = true, Func<DateTimeOffset>? clock = null, DeliveryGate? gate = null) => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, clock: clock, alive: alive, ancestry: ancestry, log: logged.Enqueue)
+        Func<KeeperProcess>? starts = null, bool composed = true, Func<DateTimeOffset>? clock = null, DeliveryGate? gate = null, Func<KeeperProcess, bool>? gone = null) => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, clock: clock, alive: alive, ancestry: ancestry, log: logged.Enqueue, gone: gone)
     { CommitWait = wait ?? TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10), Gate = gate }, composed);
 
     readonly System.Collections.Concurrent.ConcurrentQueue<string> logged = new();
@@ -249,6 +249,23 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(1, Volatile.Read(ref ended));
     }
 
+    // #9757 CCR: Ask runs headless only while the host takes a person's answer to a permission prompt (permissions.remoteApproval),
+    // re-read each time; with it off, or never wired, the launch side treats this path as one that cannot answer.
+    [Fact]
+    public void Answering_permissions_follows_whether_the_host_takes_the_answers()
+    {
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }));
+        Assert.False(headless.AnswersPermissions);
+        var approves = false;
+        headless.ApprovesPermissions = () => approves;
+        Assert.False(headless.AnswersPermissions);
+        approves = true;
+        Assert.True(headless.AnswersPermissions);
+        approves = false;
+        Assert.False(headless.AnswersPermissions);
+    }
+
     // F25 #7807: a keeper still unnamed past KeeperGiveUp (a hung ACP negotiation) is ended, by its own identity, and its launch given up once.
     [Fact]
     public async Task A_keeper_unnamed_past_the_give_up_is_ended_and_its_launch_given_up()
@@ -444,6 +461,73 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal((AgentBridge.Inbox.Launch.LaunchStatus.Refused, "host-restarted"), (restarted.Launch()!.Status(key).Status, restarted.Launch()!.Status(key).Refused));
         Assert.Equal(AgentBridge.Inbox.Store.LaunchRow.GiveUpCode, await restarted.Registration()!.RegisterAsync(key, nonce, Keeper));
         Assert.Single(spawned);
+    }
+
+    // #9855 P1(b): a host restart while a resumed keeper loads its session. A Loading row whose keeper has exited is given up (resume-failed,
+    // the session's error raised); one whose keeper still runs is left loading for it to name its session.
+    [Fact]
+    public async Task After_a_restart_a_loading_resume_whose_keeper_exited_is_given_up_and_a_live_one_is_kept()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (gone, goneSession) = await Suspended(headless);
+        var (live, _) = await Suspended(headless);
+        var dead = new KeeperProcess(4343, DateTimeOffset.UtcNow.AddSeconds(-1));
+        foreach (var (key, keeper) in new[] { (gone, dead), (live, Keeper) })
+        {
+            var n = Guid.NewGuid();
+            Assert.True(Store()!.Resume(key, n));
+            Assert.Null(Store()!.Register(key, n, keeper.Identity));
+            Assert.True(Store()!.Launch(key)!.Loading);
+        }
+        store!.Dispose();
+        store = null;
+
+        var failed = new List<(string, string)>();
+        var restarted = new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, alive: k => k != dead)
+        { SweepDelay = () => Task.CompletedTask };
+        restarted.ResumeFailed = (s, why) => { lock (failed) { failed.Add((s, why)); } };
+        restarted.Recover();
+
+        Assert.True(SpinWait.SpinUntil(() => Store()!.Launch(gone) is { ResumeFailed: true }, TimeSpan.FromSeconds(10)));
+        Assert.True(SpinWait.SpinUntil(() => { lock (failed) { return failed.Count == 1; } }, TimeSpan.FromSeconds(5)));
+        Assert.Equal(goneSession, failed[0].Item1);
+        Assert.True(Store()!.Launch(live)!.Loading);
+    }
+
+    // #9855 P1(a): an update never stops over a keeper still loading a resumed session (it is not connected as registered, so it would
+    // otherwise be skipped and the stop reported complete).
+    [Fact]
+    public async Task An_update_waits_for_a_keeper_still_loading_a_resumed_session()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open(alive: _ => true);
+        var (key, _) = await Suspended(headless);
+        var n = Guid.NewGuid();
+        Assert.True(Store()!.Resume(key, n));
+        Assert.Null(Store()!.Register(key, n, Keeper.Identity));
+
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.SuspendForUpdateAsync());
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
+        Assert.True(Store()!.Launch(key)!.Loading);
+    }
+
+    // #9855 review: a keeper this host cannot read (not alive to Open, not proven gone) still holds an update.
+    [Fact]
+    public async Task An_update_waits_for_a_loading_keeper_it_cannot_read()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var readable = true;
+        var headless = Open(alive: _ => readable, gone: _ => false);
+        var (key, _) = await Suspended(headless);
+        var n = Guid.NewGuid();
+        Assert.True(Store()!.Resume(key, n));
+        Assert.Null(Store()!.Register(key, n, Keeper.Identity));
+        readable = false;
+
+        await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
+        Assert.True(Store()!.Launch(key)!.Loading);
     }
 
     // An app update suspended a committed launch's keeper between turns: after it, the launch is resumed from its kept spawn settings by a
@@ -1071,6 +1155,72 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Empty(busyChannel.Sent);
         Assert.Empty(currentChannel.Sent);
         Assert.Equal((true, true, true), (Store()!.Launch(idle)!.Suspended, Store()!.Launch(busy)!.Registered, Store()!.Launch(current)!.Registered));
+    }
+
+    // #9148: a refresh asks a keeper that said it can be asked to end only between turns, never sends it keeper.end. One that finds a turn
+    // open keeps its session as it was, held from any bulk resume while it is given back, and is tried again at a later refresh; one that
+    // answers ending is resumed alone as before.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task A_refresh_never_ends_a_keeper_that_finds_a_turn_open()
+    {
+        HeadlessLauncher headless = null!;
+        var watch = Guid.Empty;
+        bool? listed = null; // whether a bulk resume would take the session while it is given back
+        var exited = false;
+        headless = Open(alive: _ => { if (watch != Guid.Empty) { listed ??= headless.Suspended().Any(s => s.Key == watch); } return !exited; });
+        var (key, _, _) = await Named(headless);
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel, "1.0.0");
+        var ends = System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends));
+        Assert.NotNull(headless.Channels.Report(channel, ends, DateTimeOffset.UtcNow));
+        void Answer(bool ending, string? turn = null) => Assert.NotNull(headless.Channels.EndResult(channel,
+            System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(key, ending, turn))));
+        var resumed = new List<Guid>();
+        Task Resume(Guid k, CancellationToken _) { resumed.Add(k); return Task.CompletedTask; }
+        string[] asked = [AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Event];
+
+        var refresh = headless.RefreshAsync("1.0.1", Resume, CancellationToken.None);
+        await Until(() => channel.Sent.Count == 1);
+        watch = key;
+        Answer(false, "t4");
+        Assert.Null(await refresh);
+        Assert.False(listed);
+        watch = Guid.Empty;
+        exited = true; // the keeper answers ending next, and exits
+        Assert.Equal(asked, channel.Sent);
+        Assert.Empty(resumed);
+        Assert.True(Store()!.Launch(key)!.Registered);
+        Assert.True(headless.Channels.Live(key));
+
+        channel.Sent.Clear();
+        refresh = headless.RefreshAsync("1.0.1", Resume, CancellationToken.None);
+        await Until(() => channel.Sent.Count == 1);
+        Answer(true);
+        Assert.Equal(key, await refresh);
+        Assert.Equal(asked, channel.Sent);
+        Assert.Equal([key], resumed);
+    }
+
+    // #9801 review: a keeper that does not answer may be ending, so a refresh waits for its exit as after keeper.end and resumes it.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task A_refresh_waits_out_an_unanswered_keeper_as_after_keeper_end()
+    {
+        var up = true;
+        var headless = Open(alive: _ => up);
+        var (key, _, _) = await Named(headless);
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel, "1.0.0");
+        Assert.NotNull(headless.Channels.Report(channel, System.Text.Json.JsonSerializer.SerializeToElement(
+            AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(key, null, ends: AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
+        var resumed = new List<Guid>();
+        Task Resume(Guid k, CancellationToken _) { resumed.Add(k); return Task.CompletedTask; }
+
+        var refresh = headless.RefreshAsync("1.0.1", Resume, CancellationToken.None);
+        await Until(() => channel.Sent.Count == 1);
+        up = false; // it ended before its answer was taken
+        channel.Closing.SetResult();
+        Assert.Equal(key, await refresh);
+        Assert.Equal([key], resumed);
     }
 
     // A keeper never between turns past NeverIdleAfter is reported once and never ended (Eng, #8439: nothing ends an open turn until #8600).
