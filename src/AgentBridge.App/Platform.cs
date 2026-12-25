@@ -29,6 +29,7 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
     UpdateManager? manager;
     UpdateInfo? pending;
     string? source;
+    DiscoveredGithubSource? github;
     readonly DownloadMark mark = new(Path.Combine(Paths.AppData, "update-downloaded.txt"));
     PackageHandoff? Handoff => profileFolder is null ? null : new(mark, Path.Combine(profileFolder, "app-update"));
 
@@ -39,6 +40,7 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
     public string? CheckSource => source is { } key && key.StartsWith('|') ? discovery.Source : null;
     public int? GitHubRemaining => source is { } key && key.StartsWith('|') ? discovery.GitHubRemaining : null;
     public DateTimeOffset? GitHubQuotaAt => source is { } key && key.StartsWith('|') ? discovery.GitHubQuotaAt : null;
+    public string? SkippedPrerelease => source is { } key && key.StartsWith('|') ? github?.Skipped : null;
     public Task<ReleaseProbe?> ProbeAsync() => source is { } key && key.StartsWith('|') ? discovery.ProbeAsync(CancellationToken.None) : Task.FromResult<ReleaseProbe?>(null);
 
     public string? InstalledVersion
@@ -69,8 +71,9 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
         var feed = File.Exists(FeedFile) ? File.ReadAllText(FeedFile).Trim() : "";
         var key = $"{feed}|{prereleases()}";
         if (manager is not null && source == key) { return manager; }
-        IUpdateSource from = feed.Length == 0
-            ? new DiscoveredGithubSource(Repository, prereleases(), discovery, downloader, installed: Installed)
+        github = feed.Length == 0 ? new DiscoveredGithubSource(Repository, prereleases(), discovery, downloader, installed: Installed) : null;
+        IUpdateSource from = github is not null
+            ? github
             : Uri.TryCreate(feed, UriKind.Absolute, out var u) && u.Scheme is "http" or "https"
                 ? new SimpleWebSource(feed, downloader)
                 : new SimpleFileSource(new DirectoryInfo(feed));
@@ -190,6 +193,10 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
             ?? throw new PackageMismatchException($"the release feed gives no checksum for {target.Version}, so its package cannot be verified");
         var file = PackageFile(target) ?? throw new PackageMismatchException("the folder Velopack keeps packages in can't be told, so the package can't be verified");
         DownloadMark.DropMismatch(file, expected);
+        // Velopack's download deletes every other *.nupkg in its folder, a slot's cached package among them (Dec 18,
+        // 2026): those the pointer and ledger name are moved to a name it leaves alone first, or nothing is downloaded.
+        if (VelopackLocator.IsCurrentSet && VelopackLocator.Current.RootAppDir is { Length: > 0 } root && await Task.Run(() => SlotMigration.Relocate(root, log)) is { } why)
+        { throw new IOException($"{target.Version} was not downloaded: {why}"); }
         downloader.Report = (count, total) => ui.Post(() => bytes(count, total));
         try { await from.DownloadUpdatesAsync(release, p => ui.Post(() => progress(p))); }
         finally { downloader.Report = null; }

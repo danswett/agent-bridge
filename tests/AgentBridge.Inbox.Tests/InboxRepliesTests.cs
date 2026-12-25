@@ -19,6 +19,7 @@ public sealed class InboxRepliesTests : IDisposable
     InboxReplies Replies()
     {
         store = OperatingSystem.IsWindows() ? InboxStore.Open(root, "acct", () => now) : InboxStore.Open(root, "acct", () => now, (key, _) => key);
+        store.SetOwner("ls", InputOwner.Legacy, InputOwner.Inbox); // a reply is admitted only to an inbox-owned session (#8306)
         return new("acct", () => store, woken.Add, () => now);
     }
 
@@ -38,10 +39,13 @@ public sealed class InboxRepliesTests : IDisposable
         Assert.Equal([id], store!.Outbox(0).Select(o => o.Op).Distinct());
         var sent = store.Load(id)!;
         Assert.Equal(request.Text, Encoding.UTF8.GetString(sent.Fields.Payload.Span));
-        Assert.Equal((Verb.Append, Schedule.NextTurn), (sent.Fields.Verb, sent.Fields.Schedule));
+        Assert.Equal((Verb.Append, Schedule.NextTurn, MessageClass.Normal), (sent.Fields.Verb, sent.Fields.Schedule, sent.Fields.Class));
+        var urgent = Request() with { Urgent = true }; // the lane scheduler's urgent mail, which a steering adapter takes into a running turn
+        await replies.ReplyAsync(urgent, "phone", default);
+        Assert.Equal(MessageClass.Urgent, store.Load(Guid.Parse(urgent.Request))!.Fields.Class);
         Assert.Equal(new Destination("ls", AddressMode.SuccessorAllowed, null), sent.Fields.Destination);
         Assert.Equal(new Origin(OriginKind.Person, "phone", null), sent.Origin);
-        Assert.Equal(["ls", "ls"], woken);
+        Assert.Equal(["ls", "ls", "ls"], woken);
     }
 
     // headless ask_user Q3: a person's form answer is a targeted Answer to the keeper's epoch, fenced on the reported turn and question at
@@ -244,7 +248,10 @@ public sealed class InboxRepliesTests : IDisposable
         Assert.Equal(new ReplyResult(AnswerOutcome.Queued, "inbox:cancel-requested"), replies.Cancel("ls", key, "acp-turn-1", epoch, lead));
         now = now.AddSeconds(5);
         Assert.Equal(new ReplyResult(AnswerOutcome.Queued, "inbox:cancel-requested"), replies.Cancel("ls", key, "acp-turn-1", epoch, lead));
-        Assert.Equal(new ReplyResult(AnswerOutcome.Refused, "identity-conflict"), replies.Cancel("ls", key, "acp-turn-2", epoch, lead));
+        // A same-key call that fenced a later turn (a lookup race) replays the first for its caller; another caller's is still a conflict.
+        Assert.Equal(new ReplyResult(AnswerOutcome.Queued, "inbox:cancel-requested"), replies.Cancel("ls", key, "acp-turn-2", epoch, lead));
+        Assert.Equal(new ReplyResult(AnswerOutcome.Refused, "identity-conflict"),
+            replies.Cancel("ls", key, "acp-turn-2", epoch, new Origin(OriginKind.Agent, "local", "other")));
 
         var sent = store!.Load(key)!;
         Assert.Equal((Verb.CancelTurn, "acp-turn-1", 0L, 0), (sent.Fields.Verb, sent.Fields.ExpectedTurnId, sent.Fields.ExpectedOwnerRevision, sent.Fields.Payload.Length));

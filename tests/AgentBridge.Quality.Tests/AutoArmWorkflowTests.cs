@@ -55,13 +55,13 @@ public class AutoArmWorkflowTests
     {
         var steps = Steps(Jobs).Select(s => s.Step).ToList();
 
-        Assert.All(steps.Where(s => s.Children.ContainsKey("uses")), s => Assert.Matches(@"\Aactions/(checkout|setup-dotnet|create-github-app-token)@[0-9a-f]{40}\z", Scalar(s, "uses")));
+        Assert.All(steps.Where(s => s.Children.ContainsKey("uses")), s => Assert.Matches(@"\Aactions/(checkout|cache|setup-dotnet|create-github-app-token)@[0-9a-f]{40}\z", Scalar(s, "uses")));
         var checkout = (YamlMappingNode)Assert.Single(steps, s => Uses(s, "actions/checkout"))["with"];
         Assert.Equal(["persist-credentials", "ref"], checkout.Children.Keys.Select(k => k.ToString()).Order(StringComparer.Ordinal));
         Assert.Equal("${{ github.event.repository.default_branch }}", Scalar(checkout, "ref"));
         Assert.DoesNotMatch(@"github\.head_ref|pull_request\.head\.(sha|ref|label)|refs/pull|\bgh pr (checkout|diff)|\bgit (fetch|checkout|clone|pull|switch|worktree|apply)\b|\b(curl|wget)\b", Raw);
         var scripts = steps.Where(s => s.Children.ContainsKey("run")).Select(s => Scalar(s, "run")).ToList();
-        Assert.Equal(2, scripts.Count);
+        Assert.Equal(3, scripts.Count);
         Assert.All(scripts, script => Assert.DoesNotContain("${{", script, StringComparison.Ordinal));
         Assert.All(steps, s => Assert.False(s.Children.ContainsKey("working-directory") || s.Children.ContainsKey("shell")));
     }
@@ -111,7 +111,7 @@ public class AutoArmWorkflowTests
             Scalar(job, "if"), StringComparison.Ordinal);
         Assert.False(((YamlMappingNode)job).Children.ContainsKey("needs"));
         var steps = Steps(Jobs).Select(s => s.Step).ToList();
-        var build = steps.FindIndex(s => s.Children.ContainsKey("run") && Scalar(s, "run").Contains("dotnet build", StringComparison.Ordinal));
+        var build = steps.FindIndex(s => s.Children.ContainsKey("run") && Scalar(s, "run").Contains("dotnet publish", StringComparison.Ordinal));
         Assert.All(steps.Where(s => s.Children.ContainsKey("run")), s => Assert.StartsWith("set -euo pipefail\n", Scalar(s, "run").ReplaceLineEndings("\n"), StringComparison.Ordinal));
         Assert.InRange(build, 0, steps.FindIndex(s => Uses(s, "actions/create-github-app-token")) - 1);
         // A sweep lists same-repository pull requests only; arm-check refuses a fork as well.
@@ -144,6 +144,43 @@ public class AutoArmWorkflowTests
         // Auto arm waits on merge-rule, so merge-rule leaves out its runs from main's copy, by file.
         Assert.Contains(".github/workflows/auto-arm.yml", MergeRuleConfig.Load(Path.Combine(Root, "quality", "merge-rule.yml")).IgnoreWorkflowPaths);
         Assert.Equal("Auto arm", Scalar(Load("auto-arm.yml"), "name"));
+    }
+
+    // CI congestion (Dec 18): only an armed pull request's own event starts a job (to disarm it; an unarmed one arms on the
+    // sweep after its Merge rule run), and only a Merge rule run that passed or failed, so may have posted a verdict, sweeps.
+    [Theory]
+    [InlineData("pull_request_target", "{}", "", true)]
+    [InlineData("pull_request_target", null, "", false)]
+    [InlineData("workflow_run", null, "success", true)]
+    [InlineData("workflow_run", null, "failure", true)]
+    [InlineData("workflow_run", null, "skipped", false)]
+    [InlineData("workflow_run", null, "cancelled", false)]
+    [InlineData("schedule", null, "", true)]
+    [InlineData("workflow_dispatch", null, "", true)]
+    public void Only_an_armed_pull_requests_event_or_a_merge_rule_run_that_judged_starts_a_job(string name, string? autoMerge, string conclusion, bool runs)
+    {
+        var context = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase) { ["vars.AUTO_ARM_ENABLED"] = "true", ["github.event_name"] = name,
+            ["github.event.pull_request.auto_merge"] = autoMerge, ["github.event.workflow_run.conclusion"] = conclusion,
+            ["github.event.pull_request.head.repo.full_name"] = "danswett/agent-bridge", ["github.repository"] = "danswett/agent-bridge" };
+
+        Assert.Equal(runs, MergeRuleTests.IfExpression.Evaluate(Scalar(Jobs["arm"], "if"), context));
+    }
+
+    // Main's built evaluator, as merge-rule.yml caches it (same key, path and build), so a hit builds nothing.
+    [Fact]
+    public void It_restores_merge_rules_built_evaluator_and_builds_only_on_a_miss()
+    {
+        var steps = ((YamlSequenceNode)Jobs["arm"]["steps"]).Children.Cast<YamlMappingNode>().ToList();
+        var cache = Assert.Single(steps, s => Uses(s, "actions/cache"));
+        var key = Assert.Single(File.ReadLines(Path.Combine(Root, ".github", "workflows", "merge-rule.yml")).Select(l => l.Trim())
+            .Where(l => l.StartsWith("key: merge-rule-evaluator-", StringComparison.Ordinal)).Distinct());
+        Assert.Equal(key, "key: " + Scalar(cache["with"], "key"));
+        Assert.Equal("${{ runner.temp }}/merge-rule-evaluator", Scalar(cache["with"], "path"));
+        Assert.All(steps.Skip(steps.IndexOf(cache) + 1).TakeWhile(s => !Uses(s, "actions/create-github-app-token")),
+            s => Assert.Equal("steps.evaluator.outputs.cache-hit != 'true'", Scalar(s, "if")));
+        Assert.Contains("-o \"$RUNNER_TEMP/merge-rule-evaluator\"", Raw, StringComparison.Ordinal);
+        Assert.Contains("\"$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality\" arm-check", Raw, StringComparison.Ordinal);
+        Assert.DoesNotContain("dotnet build", Raw, StringComparison.Ordinal);
     }
 
     // The snapshot query must ask for every field arm-check's clear fixture carries, or a clean pull

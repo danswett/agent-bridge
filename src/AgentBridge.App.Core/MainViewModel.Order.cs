@@ -58,7 +58,7 @@ public sealed partial class MainViewModel
         var at = targets.FindIndex(t => t.Header == id);
         var adjacent = at >= 0 && at + 1 < targets.Count ? targets[at + 1]
             : at > 0 ? targets[at - 1] : targets.FirstOrDefault(t => t.Header != id);
-        var members = byId.Values.Where(c => Order.Groups.GroupOf(KeyOf(c)) == id && !Order.IsPinned(KeyOf(c))).ToHashSet();
+        var members = Moving(id);
         DeleteGroup(id);
         if (Sessions.FirstOrDefault(members.Contains) is { } moved) { FocusRow(moved); }
         else if (adjacent.Header is { } header) { FocusHeader(header, ""); }
@@ -67,6 +67,18 @@ public sealed partial class MainViewModel
         var name = group.Name;
         return members.Count == 0 ? $"{name} deleted" : $"{name} deleted. {members.Count} {(members.Count == 1 ? "session" : "sessions")} moved to Sessions";
     }
+
+    // What Delete group asks first (#6852): nothing when no row would move, so an empty group goes at once.
+    public string? DeleteGroupQuestion(string id)
+    {
+        if (Groups.FirstOrDefault(g => g.Id == id) is not { } group) { return null; }
+        var n = Moving(id).Count;
+        return n == 0 ? null : $"Delete {group.Name}? Its {n} {(n == 1 ? "session moves" : "sessions move")} to Sessions; none end.";
+    }
+
+    // The rows a delete moves to Sessions: the group's members that aren't pinned, whatever the filter shows.
+    HashSet<SessionCardViewModel> Moving(string id) =>
+        byId.Values.Where(c => Order.Groups.GroupOf(KeyOf(c)) == id && !Order.IsPinned(KeyOf(c))).ToHashSet();
 
     SessionCardViewModel? rowFocus;
     bool wantsNewFocus;
