@@ -403,6 +403,26 @@ public sealed class LaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.FleetName == "Copilot bridge 3", "a fresh suggestion past the name just taken");
     }
 
+    // A name this page sent is taken until the roster lists it; from then the roster alone says, so once that session ends the name is free.
+    [Fact]
+    public async Task A_sent_fleet_name_is_free_again_once_the_roster_has_listed_it_and_dropped_it()
+    {
+        ui.Post(() => { launch.FleetName = "SG Gone"; launch.Prompt = "go"; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        ui.Post(() => launch.FleetName = "SG Gone");
+        await Wait.UntilAsync(() => launch.FleetNameError.Contains("already named SG Gone"), "the name sent is taken before the roster lists it");
+
+        // The box stays blank while the roster lists and drops the session: the roster's reads free the name, not the box's check.
+        ui.Post(() => launch.FleetName = "");
+        await RosterLists(("SG Gone", true));
+        await RosterLists();
+        ui.Post(() => launch.FleetName = "SG Gone");
+        Assert.Equal("", TestUi.Read(() => launch.FleetNameError));
+        ui.Post(() => { launch.Prompt = "again"; launch.Launch(); });
+        await Wait.UntilAsync(() => Sent().Count() == 2, "second launch");
+        Assert.Equal("SG Gone", Sent().Last().GetProperty("fleetName").GetString());
+    }
+
     [Fact]
     public async Task An_edited_or_cleared_fleet_name_survives_redraws_and_blank_sends_none()
     {
@@ -1994,6 +2014,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         release.SetResult();
         await reading;
         Assert.Equal("", launch.FleetNameError);
+        Assert.Empty(main.FleetCards); // nor its cards (#7771 review): not the last account's machines or update status
     }
 
     [Fact]

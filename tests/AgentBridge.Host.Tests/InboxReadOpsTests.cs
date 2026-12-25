@@ -163,6 +163,25 @@ public sealed class InboxReadOpsTests : IDisposable
         Assert.Equal(new InboxReply(Refused: "request"), await Call("inbox.unread", new { session = Canon, page = "last" }, inCanon, ops));
     }
 
+    // #9085 S3b-2: `send` names its target, not its caller, so it asks with the session omitted; only unread binds that by
+    // ancestry alone, fails closed as the named bind does, and answers only for the caller's own session.
+    [Fact]
+    public async Task Unread_with_the_session_omitted_binds_the_caller_by_ancestry_alone_and_shows_only_its_own_mail()
+    {
+        var inCanon = new ProcessAncestry([new(900, started, "pwsh.exe"), new PeerProcess(44, started, "node.exe")], true);
+        Offer("agent", "not yours"); Offer("agent", "yours", session: Canon, pid: 44);
+        Assert.Equal(new InboxReply(Text: "[ab:inbox r=0 n=1 seq=m1-m1 run: agent-bridge-host inbox read --session-id 0f8e2c1a3b4d4e5f --through m1]"),
+            await Call("inbox.unread", new { }, inCanon));
+        var inS2 = new ProcessAncestry([new(900, started, "pwsh.exe"), new PeerProcess(43, started, "node.exe")], true);
+        Assert.Equal(new InboxReply(Text: ""), await Call("inbox.unread", new { }, inS2));
+        var both = new ProcessAncestry([new(900, started, "pwsh.exe"), new PeerProcess(44, started, "node.exe"), new PeerProcess(42, started, "node.exe")], true);
+        Assert.Equal(new InboxReply(Refused: "ancestry-ambiguous"), await Call("inbox.unread", new { }, both));
+        Assert.Equal(new InboxReply(Refused: "ancestry-unreadable"), await Call("inbox.unread", new { }, ProcessAncestry.Unknown));
+        Assert.Equal(new InboxReply(Refused: "session-mismatch"), await Call("inbox.unread", new { }, new([new(900, started, "pwsh.exe")], true)));
+        Assert.Equal(new InboxReply(Refused: "session-mismatch"), await Call("inbox.read", new { }, inCanon));
+        Assert.Equal(["mailboxed"], States());
+    }
+
     // #9121: unread counts only what a read would show (doorbell-mailbox-delivery.md), so held mail alone rings nothing and
     // `inbox wait` never loops on a read that exits held-only.
     [Fact]

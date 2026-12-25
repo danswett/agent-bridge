@@ -17,37 +17,136 @@ namespace AgentBridge.Host.Delivery.Launch;
 // A session with nothing to call it by was opened and closed without a prompt, and is left
 // out. Only the newest ScanLimit of each are read: a Claude or Codex session records its folder
 // inside its transcript, so judging whether it is in an approved folder means opening it.
-public sealed class ResumableStore(string copilotHome, string claudeHome, string codexHome, TimeProvider? time = null)
+public sealed class ResumableStore(string copilotHome, string claudeHome, string codexHome) : IDisposable
 {
     public const int ScanLimit = 200;
     const int Ends = 64 * 1024;
 
-    readonly TimeProvider time = time ?? TimeProvider.System;
-    readonly Lock gate = new();
-    (DateTimeOffset At, string Key, IReadOnlyList<ResumeEntry> Entries)? cache;
+    // #7698: each agent's list, read once and kept until a watcher on that agent's store reports a change; no age ends it.
+    // A watcher's error or overflow drops it and the watch, and a store that cannot be watched (not there yet) is read on each ask.
+    sealed class Kept
+    {
+        public readonly Lock Reading = new();
+        public int Version;
+        public IReadOnlyList<ResumeEntry>? Entries;
+        public FileSystemWatcher[]? Watchers;
+        public int Scans;
+    }
 
-    // Every agent's candidates, each list newest first. Kept for a minute: reading them opens
-    // hundreds of files, and a phone opening the launch form twice should not do it twice.
+    readonly Lock gate = new();
+    readonly Dictionary<string, Kept> kept = new(StringComparer.Ordinal) { ["claude"] = new(), ["codex"] = new(), ["copilot"] = new() };
+    bool disposed;
+
+    internal Action<string>? Scanned { get; set; }
+
+    internal int Scans(string agent) => Volatile.Read(ref kept[agent].Scans);
+
+    // Every agent's candidates, each list newest first. Reading them opens hundreds of files, so
+    // concurrent askers wait for the one read and share it, and nothing is read again until it changes.
     public IReadOnlyList<ResumeEntry> Read(IReadOnlyCollection<string> agents)
     {
-        var key = string.Join(",", agents.Order(StringComparer.Ordinal));
+        var entries = new List<ResumeEntry>();
+        foreach (var agent in (string[])["claude", "codex", "copilot"])
+        {
+            if (agents.Contains(agent)) { entries.AddRange(ReadKept(agent)); }
+        }
+        return entries;
+    }
+
+    IReadOnlyList<ResumeEntry> ReadKept(string agent)
+    {
+        var k = kept[agent];
+        lock (k.Reading)
+        {
+            int version;
+            lock (gate)
+            {
+                if (k.Entries is { } entries) { return entries; }
+                version = k.Version;
+            }
+            // Watched before the read, so a change made during it is seen and the read not kept.
+            var watched = Watch(agent, k);
+            Interlocked.Increment(ref k.Scans);
+            IReadOnlyList<ResumeEntry> read = [.. agent switch { "claude" => Claude(), "codex" => Codex(), _ => Copilot() }];
+            Scanned?.Invoke(agent);
+            lock (gate)
+            {
+                if (watched && !disposed && k.Version == version) { k.Entries = read; }
+            }
+            return read;
+        }
+    }
+
+    bool Watch(string agent, Kept k)
+    {
         lock (gate)
         {
-            if (cache is { } c && c.Key == key && time.GetUtcNow() - c.At < TimeSpan.FromMinutes(1)) { return c.Entries; }
+            if (disposed) { return false; }
+            if (k.Watchers is not null) { return true; }
         }
-        var entries = new List<ResumeEntry>();
-        if (agents.Contains("claude")) { entries.AddRange(Claude()); }
-        if (agents.Contains("codex")) { entries.AddRange(Codex()); }
-        if (agents.Contains("copilot")) { entries.AddRange(Copilot()); }
-        lock (gate) { cache = (time.GetUtcNow(), key, entries); }
-        return entries;
+        (string Folder, string Filter, bool Subdirectories)[] roots = agent switch
+        {
+            "claude" => [(Path.Combine(claudeHome, "projects"), "", true)],
+            "codex" => [(Path.Combine(codexHome, "sessions"), "", true), (codexHome, "session_index.jsonl", false)],
+            _ => [(Path.Combine(copilotHome, "session-state"), "", true)],
+        };
+        var watchers = new List<FileSystemWatcher>();
+        try
+        {
+            foreach (var (folder, filter, subdirectories) in roots)
+            {
+                if (!Directory.Exists(folder)) { break; }
+                var w = new FileSystemWatcher(folder, filter)
+                {
+                    IncludeSubdirectories = subdirectories,
+                    InternalBufferSize = 64 * 1024,
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                };
+                watchers.Add(w);
+                w.Changed += (_, _) => Changed(agent);
+                w.Created += (_, _) => Changed(agent);
+                w.Deleted += (_, _) => Changed(agent);
+                w.Renamed += (_, _) => Changed(agent);
+                w.Error += (_, _) => Lost(agent);
+                w.EnableRaisingEvents = true;
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or PlatformNotSupportedException) { }
+        if (watchers.Count == roots.Length)
+        {
+            lock (gate)
+            {
+                if (!disposed && k.Watchers is null) { k.Watchers = [.. watchers]; return true; }
+            }
+        }
+        foreach (var w in watchers) { w.Dispose(); }
+        lock (gate) { return !disposed && k.Watchers is not null; }
+    }
+
+    internal void Changed(string agent)
+    {
+        var k = kept[agent];
+        lock (gate) { k.Version++; k.Entries = null; }
+    }
+
+    internal void Lost(string agent)
+    {
+        var k = kept[agent];
+        FileSystemWatcher[]? watchers;
+        lock (gate) { k.Version++; k.Entries = null; watchers = k.Watchers; k.Watchers = null; }
+        foreach (var w in watchers ?? []) { w.Dispose(); }
     }
 
     public void Forget()
     {
-        lock (gate) { cache = null; }
+        foreach (var agent in kept.Keys) { Changed(agent); }
     }
 
+    public void Dispose()
+    {
+        lock (gate) { disposed = true; }
+        foreach (var agent in kept.Keys) { Lost(agent); }
+    }
     // One session by its id, whatever its age, uncached: a restore after a reboot (#780) names the
     // session it wants, and Read keeps only the newest ScanLimit of each agent, which an older one
     // falls outside.

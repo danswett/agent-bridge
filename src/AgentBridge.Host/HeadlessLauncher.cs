@@ -497,7 +497,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     }
 
     // The launches an app update suspended, each with its spawn settings; one whose settings were not kept is given up here.
-    public IReadOnlyList<HeadlessSuspended> Suspended() => SuspendedWhere(key => !refreshing.ContainsKey(key));
+    // Q25: one an update suspended whose keeper is still alive (ending, or unreached and maybe in a turn) is left out until it has exited.
+    public IReadOnlyList<HeadlessSuspended> Suspended() => SuspendedWhere(key => !refreshing.ContainsKey(key) && !Awaited(key));
     public HeadlessSuspended? Refreshed(Guid key) => SuspendedWhere(k => k == key).FirstOrDefault();
 
     IReadOnlyList<HeadlessSuspended> SuspendedWhere(Func<Guid, bool> take)
@@ -609,12 +610,18 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 throw new TurnsBusyException(loading,
                     $"{loading} headless session{(loading == 1 ? " is" : "s are")} still loading a resumed session", resumed: held is not null);
             }
+            var earlier = StillAwaited([]);
             var keepers = Connected(current);
-            IReadOnlyList<Guid> suspended;
+            IReadOnlyList<KeeperHold> suspended;
             if (held is null)
             {
-                if (keepers.Count == 0) { return new([], true); }
+                if (keepers.Count == 0) { return Earlier(earlier); }
+                // Q25 thread 5052338544: rows are awaited from the moment they are suspended, so no earlier keeper's recovery resumes them
+                // while this attempt's keepers are still being asked to end.
+                var pre = keepers.Where(k => Process(k.Value) is { } keeper && awaited.TryAdd(k.Key, keeper)).Select(k => k.Key).ToList();
                 var (busy, all) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
+                Track(current, all);
+                foreach (var k in pre.Where(k => all.All(h => h.Request != k))) { awaited.TryRemove(k, out _); }
                 if (busy is not null)
                 {
                     var why = $"headless session {busy[..Math.Min(8, busy.Length)]} {InTurn(busy)}";
@@ -637,19 +644,39 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     throw new TurnsBusyException(busy.Count,
                         $"{busy.Count} headless session{(busy.Count == 1 ? "" : "s")} began a turn while the update waited", resumed: true);
                 }
-                foreach (var h in holds) { keepers[h.Request] = h.Keeper; }
-                suspended = [.. holds.Select(h => h.Request)];
+                suspended = [.. holds];
+                Track(current, suspended);
                 foreach (var h in holds) { holding.TryRemove(h.Request, out _); }
                 holds = [];
-                if (suspended.Count == 0) { return new([], true); }
+                if (suspended.Count == 0) { return Earlier(earlier); }
             }
             using var bound = new CancellationTokenSource(EndSend);
-            var sent = await Task.WhenAll(suspended.Select(request => Channels.EndAsync(request, bound.Token)
-                .ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default)));
-            var missed = sent.Count(s => !s);
-            var ended = suspended.Select(request => Process(keepers[request])).OfType<KeeperProcess>().ToList();
+            var sent = await Task.WhenAll(suspended.Select(h => EndForUpdateAsync(h.Request, bound.Token, ct)));
+            if (suspended.Zip(sent).Where(s => s.Second.Open).ToList() is { Count: > 0 } open)
+            {
+                // #9148: a keeper answered that a turn began after the rows were read. Its session is given back as it was; the rest (ending,
+                // unanswered or unreached), and any given back whose link was lost, stay suspended and are resumed together, in one recovery,
+                // once their keepers exit, as after an abandoned stop. The update waits and tries again.
+                var lost = Release(current, [.. open.Select(o => o.First)]) ?? [];
+                Track(current, suspended);
+                // Q25: a retry that finds only turns open, its links kept, raises no recovery (an empty one would resume every session).
+                if ((KeeperProcess[])[.. lost, .. suspended.Except(open.Select(o => o.First)).Select(h => Process(h.Keeper)).OfType<KeeperProcess>()] is { Length: > 0 } recover)
+                {
+                    LinkLost?.Invoke(recover);
+                }
+                var (first, answer) = open[0];
+                var why = $"headless session {first.Session[..Math.Min(8, first.Session.Length)]} found turn {answer.Turn ?? "?"} open"
+                    + (open.Count > 1 ? $" (and {open.Count - 1} more)" : "");
+                log($"not stopping for the update yet: {why}");
+                throw new TurnsBusyException(open.Count, why, resumed: true);
+            }
+            Track(current, suspended);
+            earlier = StillAwaited([.. suspended.Select(h => h.Request)]);
+            var missed = sent.Count(s => !s.Sent);
+            var ended = suspended.Select(h => Process(h.Keeper)).OfType<KeeperProcess>().ToList();
             log(missed == 0 ? $"suspended {ended.Count} headless keeper(s) for the update; the new host resumes their sessions"
                 : $"not stopping for the update yet: {missed} suspended headless keeper(s) could not be asked to end; all are resumed once they have exited");
+            if (earlier.Count > 0) { return Earlier([.. ended, .. earlier]); }
             return new(ended, missed == 0);
         }
         catch (Exception e) when (e is not OutOfMemoryException and not TurnsBusyException)
@@ -659,6 +686,52 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             return null;
         }
         finally { suspending.Release(); }
+    }
+
+    // #9148: a keeper that said it can be asked is asked to end only between turns (KeeperChannels.EndIfBetweenAsync); any other is sent
+    // keeper.end, both within EndSend. Sent: it is ending. Open: it answered that a turn is open; it is not ending. Neither (unreached, no
+    // answer in time, or cancelled): it may be ending, so it stays suspended and is resumed once it exits.
+    // Q25: keepers an update's attempt suspended and left suspended, by launch; a retry is not complete, and no recovery resumes their
+    // sessions, while one is alive (it may be ending or, unreached, still in a turn).
+    readonly ConcurrentDictionary<Guid, KeeperProcess> awaited = new();
+    bool Awaited(Guid key) => awaited.TryGetValue(key, out var keeper) && alive is not null && alive(keeper);
+
+    void Track(InboxStore current, IEnumerable<KeeperHold> suspended)
+    {
+        foreach (var h in suspended)
+        {
+            if (current.Launch(h.Request) is { Suspended: true } && Process(h.Keeper) is { } keeper) { awaited[h.Request] = keeper; }
+            else { awaited.TryRemove(h.Request, out _); }
+        }
+    }
+
+    List<KeeperProcess> StillAwaited(IReadOnlyCollection<Guid> except)
+    {
+        foreach (var key in awaited.Keys.Where(k => !Awaited(k)).ToList()) { awaited.TryRemove(key, out _); }
+        return [.. awaited.Where(e => !except.Contains(e.Key)).Select(e => e.Value)];
+    }
+
+    KeeperSuspension Earlier(List<KeeperProcess> ended)
+    {
+        if (ended.Count == 0) { return new([], true); }
+        log("not stopping for the update yet: headless keepers an earlier attempt suspended have not exited; their sessions resume once they do");
+        return new(ended, false);
+    }
+
+    async Task<(bool Sent, bool Open, string? Turn)> EndForUpdateAsync(Guid request, CancellationToken bound, CancellationToken ct)
+    {
+        try
+        {
+            if (!Channels.EndsBetween(request)) { return (await Channels.EndAsync(request, bound), false, null); }
+            using var within = CancellationTokenSource.CreateLinkedTokenSource(bound, ct);
+            return await Channels.EndIfBetweenAsync(request, within.Token) switch
+            {
+                { Ending: true } => (true, false, null),
+                { Answered: true } a => (false, true, a.Turn),
+                _ => (false, false, null),
+            };
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return (false, false, null); }
     }
 
     // #8439 part 2: taken by an update's suspension and by a refresh, so one keeper at most is refreshed at a time and never beside an update.
@@ -842,6 +915,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // One whose link ended meanwhile (its keeper refused at the old nonce, and exiting) stays suspended and is resumed once it has exited.
     void GiveBack(InboxStore current, IReadOnlyCollection<KeeperHold> holds)
     {
+        if (Release(current, holds) is { } lost) { LinkLost?.Invoke(lost); }
+    }
+    // GiveBack without the notice: the keepers of the sessions left suspended, null if none, for the caller to resume in its own one.
+    List<KeeperProcess>? Release(InboxStore current, IReadOnlyCollection<KeeperHold> holds)
+    {
         var open = Channels.Connected();
         var lost = holds.Where(h => !open.Contains(h.Request) || (alive is { } a && Process(h.Keeper) is { } p && !a(p))).ToList();
         foreach (var h in holds.Except(lost))
@@ -850,9 +928,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             catch (Exception e) when (e is not OutOfMemoryException) { log($"a headless keeper held for the update could not be given back ({e.GetType().Name})"); }
         }
         foreach (var h in holds) { holding.TryRemove(h.Request, out _); }
-        if (lost.Count == 0) { return; }
+        if (lost.Count == 0) { return null; }
         log($"{lost.Count} headless session(s) lost their link while held for the update; they are resumed once their keepers exit");
-        LinkLost?.Invoke([.. lost.Select(h => Process(h.Keeper)).OfType<KeeperProcess>()]);
+        return [.. lost.Select(h => Process(h.Keeper)).OfType<KeeperProcess>()];
     }
     void Holding(IEnumerable<KeeperHold> held) { foreach (var h in held) { holding[h.Request] = 0; } }
 
