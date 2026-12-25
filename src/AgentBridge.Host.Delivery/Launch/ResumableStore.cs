@@ -31,13 +31,18 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
         public IReadOnlyList<ResumeEntry>? Entries;
         public FileSystemWatcher[]? Watchers;
         public int Scans;
+        public int Losses;
     }
 
     readonly Lock gate = new();
     readonly Dictionary<string, Kept> kept = new(StringComparer.Ordinal) { ["claude"] = new(), ["codex"] = new(), ["copilot"] = new() };
     bool disposed;
 
+    // The IO failures the readers below have passed over on this thread; a read that passed any over is not kept (#10011).
+    [ThreadStatic] static int failures;
+
     internal Action<string>? Scanned { get; set; }
+    internal Action<string, FileSystemWatcher[]>? Watching { get; set; }
 
     internal int Scans(string agent) => Volatile.Read(ref kept[agent].Scans);
 
@@ -67,11 +72,12 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
             // Watched before the read, so a change made during it is seen and the read not kept.
             var watched = Watch(agent, k);
             Interlocked.Increment(ref k.Scans);
+            var failed = failures;
             IReadOnlyList<ResumeEntry> read = [.. agent switch { "claude" => Claude(), "codex" => Codex(), _ => Copilot() }];
             Scanned?.Invoke(agent);
             lock (gate)
             {
-                if (watched && !disposed && k.Version == version) { k.Entries = read; }
+                if (watched && !disposed && k.Version == version && failures == failed) { k.Entries = read; }
             }
             return read;
         }
@@ -79,10 +85,12 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
 
     bool Watch(string agent, Kept k)
     {
+        int losses;
         lock (gate)
         {
             if (disposed) { return false; }
             if (k.Watchers is not null) { return true; }
+            losses = k.Losses;
         }
         (string Folder, string Filter, bool Subdirectories)[] roots = agent switch
         {
@@ -110,13 +118,15 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
                 w.Error += (_, _) => Lost(agent);
                 w.EnableRaisingEvents = true;
             }
+            if (watchers.Count == roots.Length) { Watching?.Invoke(agent, [.. watchers]); }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or PlatformNotSupportedException) { }
         if (watchers.Count == roots.Length)
         {
             lock (gate)
             {
-                if (!disposed && k.Watchers is null) { k.Watchers = [.. watchers]; return true; }
+                // A watcher that errored while starting is not trusted.
+                if (!disposed && k.Watchers is null && k.Losses == losses) { k.Watchers = [.. watchers]; return true; }
             }
         }
         foreach (var w in watchers) { w.Dispose(); }
@@ -133,7 +143,7 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
     {
         var k = kept[agent];
         FileSystemWatcher[]? watchers;
-        lock (gate) { k.Version++; k.Entries = null; watchers = k.Watchers; k.Watchers = null; }
+        lock (gate) { k.Version++; k.Losses++; k.Entries = null; watchers = k.Watchers; k.Watchers = null; }
         foreach (var w in watchers ?? []) { w.Dispose(); }
     }
 
@@ -346,7 +356,7 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
         foreach (var p in paths)
         {
             try { list.Add((p, written(p))); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failures++; }
         }
         return list.OrderByDescending(x => x.At).Take(limited ? ScanLimit : int.MaxValue).Select(x => x.Path);
     }
@@ -354,7 +364,7 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
     static IEnumerable<string> SafeDirectories(string root)
     {
         try { return Directory.Exists(root) ? Directory.EnumerateDirectories(root).ToList() : []; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return []; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failures++; return []; }
     }
 
     static IEnumerable<string> SafeFiles(string root, string pattern, bool recurse)
@@ -365,7 +375,7 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
                 ? Directory.EnumerateFiles(root, pattern, new EnumerationOptions { RecurseSubdirectories = recurse, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint }).ToList()
                 : [];
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return []; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failures++; return []; }
     }
 
     // The complete lines in the first and last 64 KiB of a file, without reading the middle:
@@ -394,7 +404,7 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
             stream.Seek(-ends, SeekOrigin.End);
             stream.ReadExactly(tail);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return []; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failures++; return []; }
         read = true;
         return Lines(Encoding.UTF8.GetString(head), dropFirst: false, dropLast: true).Concat(Lines(Encoding.UTF8.GetString(tail), dropFirst: true, dropLast: false));
     }
@@ -429,7 +439,7 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
             if (!File.Exists(path) || new FileInfo(path).Length > 256 * 1024) { return values; }
             text = File.ReadAllText(path);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return values; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failures++; return values; }
         var lines = text.Split('\n');
         for (var i = 0; i < lines.Length; i++)
         {
