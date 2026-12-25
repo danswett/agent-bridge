@@ -575,7 +575,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             if (held is null)
             {
                 if (keepers.Count == 0) { return Earlier(earlier); }
+                // Q25 thread 5052338544: rows are awaited from the moment they are suspended, so no earlier keeper's recovery resumes them
+                // while this attempt's keepers are still being asked to end.
+                var pre = keepers.Where(k => Process(k.Value) is { } keeper && awaited.TryAdd(k.Key, keeper)).Select(k => k.Key).ToList();
                 var (busy, all) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
+                Track(current, all);
+                foreach (var k in pre.Where(k => all.All(h => h.Request != k))) { awaited.TryRemove(k, out _); }
                 if (busy is not null)
                 {
                     var why = $"headless session {busy[..Math.Min(8, busy.Length)]} {InTurn(busy)}";
@@ -599,6 +604,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                         $"{busy.Count} headless session{(busy.Count == 1 ? "" : "s")} began a turn while the update waited", resumed: true);
                 }
                 suspended = [.. holds];
+                Track(current, suspended);
                 foreach (var h in holds) { holding.TryRemove(h.Request, out _); }
                 holds = [];
                 if (suspended.Count == 0) { return Earlier(earlier); }

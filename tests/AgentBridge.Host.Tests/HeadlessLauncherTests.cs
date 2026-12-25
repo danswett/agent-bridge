@@ -69,12 +69,12 @@ public sealed class HeadlessLauncherTests : IDisposable
 
     static string Value(IReadOnlyList<string> arguments, string flag) => arguments[arguments.ToList().IndexOf(flag) + 1];
 
-    async Task<(Guid Key, Guid Nonce, Task<LaunchResult> Launching)> Begin(HeadlessLauncher headless)
+    async Task<(Guid Key, Guid Nonce, Task<LaunchResult> Launching)> Begin(HeadlessLauncher headless, KeeperProcess? keeper = null)
     {
         var key = Guid.NewGuid();
         var launching = headless.LaunchAsync(Start(key), CancellationToken.None);
         var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
-        Assert.Null(await headless.Registration()!.RegisterAsync(key, nonce, Keeper));
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, nonce, keeper ?? Keeper));
         return (key, nonce, launching);
     }
 
@@ -894,6 +894,36 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.True((await headless.SuspendForUpdateAsync())!.Complete);
     }
 
+    // Q25 thread 5052338544: a retry's rows are suspended before its keepers answer; an earlier keeper exiting while that answer is pending
+    // has its recovery resume only its own session, never the retry's, whose keepers still run.
+    [AgentBridge.Transport.Tests.WindowsFact("headless keepers run only on Windows")]
+    public async Task An_earlier_keeper_exiting_while_a_retrys_answer_is_pending_resumes_only_its_own_session()
+    {
+        var first = new KeeperProcess(4343, DateTimeOffset.UtcNow.AddSeconds(-2));
+        var exited = false;
+        var spawning = first;
+        var headless = Open(alive: k => k != first || !Volatile.Read(ref exited), starts: () => spawning);
+        void Ends((Guid Key, string Session, KeeperChannelsTests.Chan Channel) k) => Assert.NotNull(headless.Channels.Report(k.Channel,
+            System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperTurnReport.Payload(k.Key, null, AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Ends)), DateTimeOffset.UtcNow));
+        var silent = await Named(headless, first);
+        Ends(silent);
+        using var cancel = new CancellationTokenSource();
+        var stop = headless.SuspendForUpdateAsync(ct: cancel.Token);
+        await Until(() => silent.Channel.Sent.Count == 1);
+        cancel.Cancel();
+        Assert.False((await stop)!.Complete);
+
+        spawning = Keeper;
+        var later = await Named(headless);
+        Ends(later);
+        stop = headless.SuspendForUpdateAsync();
+        await Until(() => later.Channel.Sent.Count == 1);
+        Volatile.Write(ref exited, true);
+        Assert.Equal([silent.Key], headless.Suspended().Select(s => s.Key));
+        Assert.NotNull(headless.Channels.EndResult(later.Channel,
+            System.Text.Json.JsonSerializer.SerializeToElement(AgentBridge.Inbox.Keeper.KeeperEndIfBetween.Payload(later.Key, true, null))));
+        Assert.True((await stop)!.Complete);
+    }
     // #8864 with the real fence (Q6): a turn still running at a person's press gets the reply it needs delivered while turns are waited for,
     // commits, and the update then fences and suspends every session.
     [Fact]
@@ -984,11 +1014,11 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal([left.Key], headless.Suspended().Select(s => s.Key));
     }
 
-    async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named(HeadlessLauncher headless)
+    async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named(HeadlessLauncher headless, KeeperProcess? keeper = null)
     {
-        var (key, _, launching) = await Begin(headless);
+        var (key, _, launching) = await Begin(headless, keeper);
         var session = Guid.NewGuid().ToString("D");
-        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        Assert.Null(headless.Launch()!.CommitSession(key, (keeper ?? Keeper).Identity, session));
         headless.Committed(key, session);
         await launching;
         var channel = new KeeperChannelsTests.Chan();
