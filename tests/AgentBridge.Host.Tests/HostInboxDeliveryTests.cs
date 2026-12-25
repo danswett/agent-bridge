@@ -566,6 +566,50 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Single(inbox.OrCreate()!.Outbox(0).Select(o => o.Op).Distinct());
     }
 
+    // #8288 row 11: a headless launch's attachments are claimed when its first prompt is held (one not this device's refuses the launch, as
+    // a typed launch's does), and staged and appended with that prompt as one inbox prompt, under the launch's request.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_launchs_attachments_are_claimed_when_its_first_prompt_is_held_and_appended_with_it()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var files = new AttachmentStore(new AttachmentOptions { StagingRoot = staging }, sweep: false);
+        using var delivery = Open(inbox, "s1");
+        var png = new byte[] { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3 };
+        var id = Upload(files, png, "phone", "Screen Shot.png");
+        var launch = Guid.NewGuid();
+        AttachmentRef[] refs = [new() { Id = id }];
+
+        Assert.Equal("this host does not take attachments", delivery.Hold(launch, "what is this?", "phone", refs));
+        delivery.Attachments = files;
+        Assert.NotNull(delivery.Hold(launch, "what is this?", "laptop", refs)); // another device's upload is not this one's to send
+        Assert.Null(delivery.Hold(launch, "what is this?", "phone", refs));
+        Assert.Null(delivery.Hold(launch, "a replay's prompt", "phone", refs)); // a repeat keeps the first hold and its claim
+
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.DeliverFirstPromptAsync(launch, "s1", default))!.Outcome);
+        Assert.Equal(0, files.Count);
+        var body = InboxPrompt.Decode(inbox.OrCreate()!.Load(launch)!.Fields.Payload.Span)!;
+        Assert.Equal("what is this?", body.Text);
+        var file = Assert.Single(body.Files);
+        Assert.Equal(("Screen-Shot.png", png), (file.Name, File.ReadAllBytes(file.Path)));
+        Assert.Empty(logged);
+    }
+
+    // A launch never started lets its held attachments go with its prompt, so they can be sent again.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void A_launch_never_started_releases_its_attachments_with_its_prompt()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var files = new AttachmentStore(new AttachmentOptions { StagingRoot = staging }, sweep: false);
+        using var delivery = Open(inbox);
+        delivery.Attachments = files;
+        AttachmentRef[] refs = [new() { Id = Upload(files, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 9], "phone", "a.png") }];
+        Assert.Null(delivery.Hold(Guid.NewGuid(), "go", "phone", refs));
+        Assert.NotNull(delivery.Hold(Guid.NewGuid(), "go", "phone", refs)); // claimed by the first
+
+        now += HostInboxDelivery.HeldFor + TimeSpan.FromSeconds(1);
+        Assert.Null(delivery.Hold(Guid.NewGuid(), "go", "phone", refs));
+    }
+
     static string Upload(AttachmentStore files, byte[] bytes, string peer, string name)
     {
         var start = new AttachmentStart

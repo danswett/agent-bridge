@@ -189,9 +189,12 @@ test('a launch the machine would refuse is caught before it is sent, in the mach
   assert.equal(checkLaunch({ agent: 'copilot', resume: 'x', prompt: '' }), null);
   assert.match(checkLaunch({ agent: 'gemini' }), /unknown agent 'gemini'/);
   assert.equal(checkLaunch({ agent: 'copilot', workspace: 'B', headless: true }), null);
-  for (const l of [{ agent: 'claude' }, { resume: 'x' }, { transfer: {} }, { oneShot: true }, { attachments: [{ id: REQUEST }] }]) {
+  for (const l of [{ agent: 'claude' }, { resume: 'x' }, { transfer: {} }, { oneShot: true }]) {
     assert.match(checkLaunch({ agent: 'copilot', workspace: 'B', headless: true, ...l }), /headless is only for an explicit new copilot or codex session/);
   }
+  // #8288 row 11: attachments go with a headless launch's first prompt only for a kind whose keeper sends them; any other is refused by name.
+  assert.equal(checkLaunch({ agent: 'copilot', workspace: 'B', headless: true, attachments: [{ id: REQUEST }] }), null);
+  assert.equal(checkLaunch({ agent: 'codex', workspace: 'B', headless: true, attachments: [{ id: REQUEST }] }), "headless codex can't take attachments yet");
   assert.equal(checkLaunch({ agent: 'codex', workspace: 'B', headless: true, plan: true }), null);
   for (const l of [{ agent: 'codex' }, { agent: 'copilot', headless: true }, { agent: 'codex', headless: false }]) {
     assert.equal(checkLaunch({ workspace: 'B', plan: true, ...l }), 'plan is only for a headless codex session');
