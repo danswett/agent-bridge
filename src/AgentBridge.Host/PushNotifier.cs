@@ -1086,6 +1086,9 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
             {
                 case NoticeKind.Question when !t.Removed && s?.Question?.Id == due.Question:
                     Remember(t, due.Question!);
+                    // Grouping is Web Push's alone: a native device has no grouped notice, so it gets
+                    // every question as itself, a burst's included (#9849).
+                    EnqueueNative(s!, NoticeKind.Question, due.Question, due.Queued);
                     // What the host found pending when it started is no burst (#913 rule 3): each was
                     // on devices as itself before the restart, under its own tag, and only its own notice
                     // gets the resolved that withdraws it there (shownOn). Grouped, an answer elsewhere
@@ -1097,7 +1100,6 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                         // One of a burst's still counts in its group while pending, now with this question.
                         if (grouped.ContainsKey(id)) { grouped[id] = due.Question!; }
                         Enqueue(s!, NoticeKind.Question, due.Question, store.All, queued: due.Queued);
-                        EnqueueNative(s!, NoticeKind.Question, due.Question, due.Queued);
                         if (!due.FromStart && !InBurst(now))
                         {
                             (burstUntil, burstLead, burstAlerted) = (now + options.BurstWindow, id, false);
