@@ -149,8 +149,8 @@ the fleet register (renewal or a longer life); this note records the need, not a
 sends the notice to the person instead, saying why. No HA fallback, ever.
 
 **Digest, caps and retry (storm control):** one message per owner per pass, listing session names or node ids and rule and duration, at most 10
-lines then "and N more". The agent path is capped at 4 sends a minute per target (under `LiteDeliver.MaxPerMinute` 6 and the per-sender
-`RateCap`); `busy` and `rate` retry after 60 s, up to 3 times, then fall back to the person. A minimum gap of 2 minutes between digests to one owner keeps
+lines then "and N more". The agent path is capped at 4 sends a minute per target (under `LiteDeliver.MaxPerMinute` 6; the receiver has no per-pair
+rate refusal since #6402); `busy` and `rate` retry after 60 s, up to 3 times, then fall back to the person. A minimum gap of 2 minutes between digests to one owner keeps
 the pair under 60 an hour (4 a minute alone would be 240); overflow goes to the person, never silent. Text uses the launch name or node id only,
 never a hand-started session's title (it can come from prompt text).
 
