@@ -96,6 +96,10 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     sealed class Connection(WebSocket ws, Account account, string deviceId, string name, string kind, string site, string? start = null, bool releaseHint = false, int registryFrameMax = Wire.MaxFrame, bool registryStaleAware = false, bool registryPagesAware = false, bool registryShardsAware = false)
     {
         public string? Start => start;
+        // What a host said in hello that it answers (PeerCaps, #9133); null for any other kind or when it said nothing known.
+        public IReadOnlyList<string>? Caps { get; init; }
+        // Whether this host sent caps itself, and so reads them in presence; no other reader is sent the member (Eng, #9133).
+        public bool ReadsCaps { get; init; }
         public bool ReleaseHint => releaseHint;
         // The largest registry frame this device said it takes in hello (RosterFields.ReaderFrameMax).
         public int RegistryFrameMax => registryFrameMax;
@@ -367,7 +371,11 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             await RefuseAsync(ws, CloseCodes.ProofFailed, "proof-failed");
             return null;
         }
-        return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello), RosterFields.ReaderHandlesStale(hello), RosterFields.ReaderHandlesPages(hello), RosterFields.ReaderHandlesShards(hello));
+        return new Connection(ws, account, Wire.DeviceId(pub), name, kind, site, start, kind == "host" && ReleaseHints.IsCapable(hello), RosterFields.ReaderFrameMax(hello), RosterFields.ReaderHandlesStale(hello), RosterFields.ReaderHandlesPages(hello), RosterFields.ReaderHandlesShards(hello))
+        {
+            Caps = kind == "host" && hello.TryGetProperty("caps", out var cp) ? PeerCaps.Clean(cp) : null,
+            ReadsCaps = kind == "host" && hello.TryGetProperty("caps", out var rc) && rc.ValueKind == JsonValueKind.Array,
+        };
     }
 
     async Task<string> ForwardAsync(Connection conn, ConcurrentDictionary<string, Connection> devices, RelayMessageSocket messageSocket, CancellationToken aborted)
@@ -951,7 +959,7 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
     async Task BroadcastPresenceAsync(string accountId)
     {
         if (!accounts.TryGetValue(accountId, out var devices)) { return; }
-        byte[] message;
+        byte[] message, withCaps;
         long version;
         bool hasRoster;
         Connection[] to;
@@ -962,18 +970,24 @@ public sealed class RelayHub(RelayOptions options, Tokens tokens, PushGateway pu
             version = Interlocked.Increment(ref presenceVersion);
             to = [.. devices.Values];
             var list = to.Select(c => new { id = c.DeviceId, name = c.Name, kind = c.Kind, since = c.Since }).ToArray();
+            // caps only to a host that sent its own, and only where a host listed one: every other reader's frame is unchanged.
+            object[] listCaps = [.. to.Select(c => c.Caps is { } caps
+                ? (object)new { id = c.DeviceId, name = c.Name, kind = c.Kind, since = c.Since, caps }
+                : new { id = c.DeviceId, name = c.Name, kind = c.Kind, since = c.Since })];
             // known: the account's machines that are not here, with when each was last seen. Only
             // with a roster; older clients read devices alone and ignore it.
             var known = roster.Known(accountId, devices.ContainsKey);
             hasRoster = known is not null;
-            object snapshot = known is not null
-                ? new { t = "presence", devices = list, known = known.Select(k => new { id = k.Id, name = k.Name, kind = k.Kind, lastSeen = k.LastSeen, start = k.Start }).ToArray() }
-                : new { t = "presence", devices = list };
-            message = JsonSerializer.SerializeToUtf8Bytes(snapshot);
+            var knownList = known?.Select(k => new { id = k.Id, name = k.Name, kind = k.Kind, lastSeen = k.LastSeen, start = k.Start }).ToArray();
+            object Snapshot(object devicesList) => knownList is not null
+                ? new { t = "presence", devices = devicesList, known = knownList }
+                : new { t = "presence", devices = devicesList };
+            message = JsonSerializer.SerializeToUtf8Bytes(Snapshot(list));
+            withCaps = to.Any(c => c.ReadsCaps) && to.Any(c => c.Caps is not null) ? JsonSerializer.SerializeToUtf8Bytes(Snapshot(listCaps)) : message;
         }
         // A pending device (enforce) is told nothing of the account but that it is pending.
         var pending = JsonSerializer.SerializeToUtf8Bytes(new { t = "presence", devices = Array.Empty<object>(), pending = true });
-        await Task.WhenAll(to.Select(c => c.SendPresenceAsync(c.Pending ? pending : message, version, hasRoster && !c.Pending)));
+        await Task.WhenAll(to.Select(c => c.SendPresenceAsync(c.Pending ? pending : c.ReadsCaps ? withCaps : message, version, hasRoster && !c.Pending)));
     }
 
     static string Clean(string? name)

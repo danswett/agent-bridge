@@ -51,6 +51,7 @@ public sealed partial class DoorParityTests
         }),
         ["resume_agent_session"] = new("fleet resume", "AgentDoorCommands.cs", new() { ["version"] = null, ["request"] = "--request", ["session"] = "--session" }),
         ["wait_for_launch"] = new("launches watch", "AgentDoorCommands.cs", new() { ["request"] = "--request", ["deadline"] = "--deadline" }),
+        ["cancel_turn"] = new(null, null, new() { ["session_id"] = null, ["request_id"] = null }),
     };
 
     // CLI verbs an agent may run that have no MCP tool. Person-only verbs (fleet flags, fleet headless, reply, history) are out of scope.
@@ -58,6 +59,10 @@ public sealed partial class DoorParityTests
 
     // Every CLI flag that is about the CLI itself, not the op.
     static readonly HashSet<string> CliPlumbing = ["--json", "--profile", "--help"];
+
+    // Tools with no CLI verb by the owner's ruling, not gaps: turn.cancel is for the app or a live lead, "never a worker, a script or the
+    // CLI" (owner decision 2, Dec 16, inbox-contract.md; #9034). A verb here would widen that authority.
+    static readonly HashSet<string> NoCliByDesign = ["cancel_turn"];
 
     const int Ceiling = 43;
     static readonly HashSet<string> Gaps =
@@ -205,7 +210,7 @@ public sealed partial class DoorParityTests
         {
             var schema = tools[name];
             if (!schema.SetEquals(door.Args.Keys)) { problems.Add($"{name} schema [{string.Join(",", schema.Order())}] != Doors args [{string.Join(",", door.Args.Keys.Order())}]"); }
-            if (door.Cli is null) { found.Add($"{name}:no-cli"); continue; }
+            if (door.Cli is null) { if (!NoCliByDesign.Contains(name)) { found.Add($"{name}:no-cli"); } continue; }
             if (!Routed(door.Cli, program, Source(door.File!))) { problems.Add($"{name}: Program.cs does not dispatch '{door.Cli}'"); }
             var have = flags(door.File!);
             var used = mapped.TryGetValue(door.File!, out var u) ? u : mapped[door.File!] = [];
@@ -227,6 +232,7 @@ public sealed partial class DoorParityTests
         }
         foreach (var gap in found.Except(Gaps)) { problems.Add($"new gap {gap}: give it the other door, or (only with #6088's owner) list it"); }
         foreach (var gap in Gaps.Except(found)) { problems.Add($"closed gap {gap}: remove it from Gaps and lower Ceiling"); }
+        foreach (var name in NoCliByDesign.Where(n => !doors.TryGetValue(n, out var d) || d.Cli is not null)) { problems.Add($"{name} is listed as no-CLI by design but its Doors row has a CLI verb or is gone"); }
         return (problems, found);
     }
 

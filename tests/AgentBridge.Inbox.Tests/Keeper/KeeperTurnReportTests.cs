@@ -53,4 +53,26 @@ public sealed class KeeperTurnReportTests
         Assert.False(System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, Open)).TryGetProperty("oldest", out _));
         Assert.False(System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null)).TryGetProperty("oldest", out _));
     }
+
+    // #9148: a keeper that ends between turns on request says so in every report, open turn or not; one that does not leaves the field out.
+    [Fact]
+    public void The_report_says_the_keeper_ends_between_turns_only_when_it_does()
+    {
+        var request = Guid.NewGuid();
+        Assert.Equal("if-between", System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, null, KeeperEndIfBetween.Ends)).GetProperty("ends").GetString());
+        Assert.False(System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, Open)).TryGetProperty("ends", out _));
+    }
+
+    // #9148: the answer goes to the host whatever the decision, and a lost answer never undoes an ending.
+    [Fact]
+    public async Task The_keeper_answers_its_decision_and_a_lost_answer_never_undoes_an_ending()
+    {
+        var (request, log, sent) = (Guid.NewGuid(), new List<string>(), new List<string>());
+        Assert.False(await KeeperEndIfBetween.AnswerAsync(request, () => (false, "acp-run-1"),
+            (d, _) => { sent.Add(d.ToJsonString()); return Task.FromResult<string?>(null); }, log.Add, default));
+        Assert.Equal($$"""{"request":"{{request:D}}","result":"turn-open","turn":"acp-run-1"}""", sent.Single());
+        Assert.True(await KeeperEndIfBetween.AnswerAsync(request, () => (true, null), (_, _) => throw new IOException(), log.Add, default));
+        Assert.Equal(["keeper: end-if-between: turn-open (acp-run-1)", "keeper: end-if-between: ending (-)",
+            "keeper: the end-if-between answer was not taken (IOException)"], log);
+    }
 }

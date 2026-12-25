@@ -17,6 +17,7 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
+    - { pr: 9599, head: bc0c79cd9a22cee77d5741ae2531dff02529ac00, reason: "owner A 2026-12-23 14:33 PT; 683 test lines; no split (Chief S56 GO 15:10 PT): non-sensitive Inbox/Keeper, 1039 WHOLE, both families CLEAN, exact head only, void on growth" }
     - { pr: 8495, head: 2c1d0bcfb4d52c35c24ac215077130f8b303b61f, reason: "Chief S55 Dec 21 size grant for the exact head (HA update path removal 1/7): 786 WHOLE, exact head only, void on growth" }
     - { pr: 8458, head: 78b1c2702325d8f7c822bea666529e33d944a185, reason: "QL R11b Dec 21 regrant: +29 real Copilot thread fix (stuck-turn keeper spawn), 1364 WHOLE, two-family reads, exact head only, void on growth" }
     - { pr: 8508, head: 6d7eff315a73df6e50c9c0e302d04595cab156e9, reason: "QL R11b Dec 21 grant: real-bug fixes for 6 review threads, 620 WHOLE sensitive, two-family reads, exact head only, void on growth" }
@@ -154,8 +155,10 @@ hold_labels: [hold, do-not-merge]
 # Mechanical arming's decision (agent-bridge-quality arm-check, quality/README.md): a pull request
 # with a closing reference arms only with this label. A receipt is clean only when its description
 # starts with its context's prefix, the model's version, then "CLEAN FULL" at the head (any sha
-# named must match it; a DELTA, PARTIAL or other qualified read, Opus and Copilot never count);
-# a sensitive change needs both. The prefixes may only restate
+# named must match it; a PARTIAL or other qualified read, Opus and Copilot never count). A "CLEAN DELTA"
+# (or "DELTA CLEAN") at the head counts only after a CLEAN FULL pair (both contexts) on one earlier
+# commit of the pull request's own commit list; one naming OLD..HEAD needs OLD itself clean there,
+# chained back to that pair (#9875); a sensitive change needs both. The prefixes may only restate
 # Quality's ruling below; any other value refuses to load.
 auto_arm:
   last_slice_label: last-slice
