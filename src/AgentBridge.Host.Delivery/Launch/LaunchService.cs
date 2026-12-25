@@ -416,7 +416,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // Resumes between their request and their launch's end, counted per session and held by file for other host processes
-    // (ResumableHold): ResumableRetention leaves them alone.
+    // (ResumableHold): ResumableRetention leaves them alone. A keeper holds its session the same way for as long as it runs it.
     readonly Dictionary<string, int> resuming = new(StringComparer.OrdinalIgnoreCase);
 
     // How long a resume waits out a move before it is refused (tests shorten it).
@@ -431,13 +431,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var release = new Release(() => { shared?.Dispose(); lock (pendingGate) { if (--resuming[id] == 0) { resuming.Remove(id); } } });
         try { shared = await ResumableHold.ShareAsync(options.CopilotHome, id, ct, ResumeHoldWait); }
         catch { release.Dispose(); throw; }
-        if (shared is null)
+        // Retention archives only Copilot sessions (#8734): a Claude or Codex session needs no hold, so the Copilot home cannot refuse it.
+        if (shared is null && !NotCopilotSession(id))
         {
             release.Dispose();
             return (null, HoldRefused(id));
         }
         return (release, null);
     }
+
+    bool NotCopilotSession(string id) => !SessionBundles.Exists(AgentKind.Copilot, Homes, id)
+        && (SessionBundles.Exists(AgentKind.Claude, Homes, id) || SessionBundles.Exists(AgentKind.Codex, Homes, id));
 
     internal static string HoldRefused(string id) =>
         $"session '{id}' could not be held against resumable retention (it may be being archived); nothing was started";

@@ -1587,6 +1587,42 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Single(starter.Specs);
     }
 
+    // #8678 review (fail closed): a resume of a session retention is archiving, whose hold cannot be taken, is refused with why and nothing starts.
+    [Fact]
+    public async Task A_resume_whose_hold_cannot_be_taken_is_refused_and_nothing_starts()
+    {
+        const string Id = "57575757-5757-4575-8575-575757575761";
+        Resumable(Id, app, "Being archived");
+        var launcher = Launcher(Config());
+        launcher.ResumeHoldWait = TimeSpan.FromMilliseconds(100);
+
+        using (ResumableHold.Alone(f.CopilotHome, Id))
+        {
+            var refused = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" }, "phone");
+            Assert.Equal((LaunchOutcome.Refused, LaunchService.HoldRefused(Id)), (refused.Outcome, refused.Reason));
+        }
+        Assert.Empty(starter.Specs);
+        Assert.False(launcher.LaunchHolds(Id));
+    }
+
+    // #8734: retention archives only Copilot sessions, so a Claude session's resume is not refused when the Copilot-home hold cannot be taken.
+    [Fact]
+    public async Task A_Claude_resume_is_not_refused_when_the_copilot_hold_cannot_be_taken()
+    {
+        const string Id = "57575757-5757-4575-8575-575757575762";
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        ClaudeResumable(Id, app, "Plan the release");
+        var launcher = Launcher(Config(c => c with { Permissions = LaunchProtocol.Ask }));
+        launcher.ResumeHoldWait = TimeSpan.FromMilliseconds(100);
+
+        using (ResumableHold.Alone(f.CopilotHome, Id))
+        {
+            // Awaited, a launch waits for its session to appear; that it reached the starter is what is checked.
+            _ = launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "claude", Resume = Id, Permissions = "ask" }, "phone");
+            await WaitAsync(() => Task.FromResult(starter.Specs.Count == 1));
+        }
+    }
+
     // #9067 (owner u74 C1): an agent's ungranted launch starts in an existing folder named by full path, outside every listed workspace;
     // a name that is neither listed nor an existing folder is refused "workspace-unknown"; one inside an agent-excluded workspace stays "scope".
     [Fact]
