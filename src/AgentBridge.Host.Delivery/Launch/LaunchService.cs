@@ -927,8 +927,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Trust = TrustQuestions() is { Count: > 0 } trust ? trust : null,
             ResumableIncomplete = omitted is { Count: >= 1 } ? new ResumableIncomplete(omitted.Count, omitted.Reason) : null,
         };
-        // #8558: a headless session cannot answer permission prompts, so the tick is offered with Allow all only.
-        if (result.Headless == true) { result = result with { HeadlessPermissions = LaunchProtocol.AllowAll }; }
+        // #8558: where a headless session cannot answer permission prompts, the tick is offered with Allow all only (N7c2: else with either).
+        if (result.Headless == true && options.Headless?.AnswersPermissions != true) { result = result with { HeadlessPermissions = LaunchProtocol.AllowAll }; }
         // Within its budget, losing the oldest resumable sessions first, then the longest lists.
         while (ProtocolJson.ByteCount(result) > LaunchProtocol.MaxOptionsBytes && result.Resumable.Count > 0)
         {
@@ -1652,14 +1652,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         : request.Attachments is { Count: > 0 } ? "it has attachments"
         : plan.Role is not null ? "a worker role runs typed (launch.workerMcp)"
         : plan.AgentScope is not null ? "the agent launch scope runs typed"
-        : !plan.AllowAll ? AskTyped
+        : !plan.AllowAll && !options.Headless.AnswersPermissions ? AskTyped
         : request.Profile is not null || request.McpProfiles is { Count: > 0 } ? "a launch profile or MCP profiles"
         // Last: it may open the headless store, so a launch that is typed anyway never touches it.
         : options.Headless.Admits();
 
-    // #8539: a headless session's permission requests are not routed (AnswerService answers only its forms), so an Ask session would wait on
-    // its first prompt for good. Until they are, Ask runs typed by default, and an asked-for headless Ask launch, or converting an Ask
-    // session to headless, is refused.
+    // #8539: on a headless path whose keepers do not answer permission prompts (IHeadlessLauncher.AnswersPermissions), an Ask session would
+    // wait on its first prompt for good. There Ask runs typed by default, and an asked-for headless Ask launch, or converting an Ask session to
+    // headless, is refused. N7c2: where they do, Ask runs headless and each prompt is answered by a person through the inbox (N7c1).
     const string AskTyped = "permissions are ask (a headless session cannot answer permission prompts yet)";
     const string AskCannotAnswer = "a headless session cannot answer permission prompts yet";
     const string AskRefused = AskCannotAnswer + "; launch it with permissions allowAll, or typed; nothing was started";
@@ -1679,7 +1679,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (plan.AgentScope is not null) { return Refused("a headless session cannot be given the agent launch scope yet; nothing was started"); }
         // launch.workerMcp narrows a role's MCP servers by Copilot's command line (#1525), which the keeper's ACP runtime does not take yet.
         if (plan.Role is not null) { return Refused("a headless session cannot take a worker role yet (launch.workerMcp is not applied to it); nothing was started"); }
-        if (!plan.AllowAll) { return Refused(AskRefused); }
+        if (!plan.AllowAll && !headless.AnswersPermissions) { return Refused(AskRefused); }
         var launched = new LaunchedWith
         {
             Agent = plan.Launcher.Id,
@@ -1949,8 +1949,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // Convert to headless (inbox-contract §7.6): a typed Copilot session this host sees is ended at its console and resumed by a keeper that
-    // loads it, in the folder and with the model it ran with, with Allow all (what this host launched it with; a session started by hand
-    // asks, and one that asks is refused: #8539), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
+    // loads it, in the folder and with the model it ran with, and its permissions (Allow all, what this host launched it with; a session
+    // started by hand asks, and one that asks is refused where the keepers cannot answer its prompts: #8539, N7c2), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
     // (StopService.ExitToHeadlessAsync); nothing is typed unless the account check passes first. Null once the keeper loaded the session;
     // otherwise why not. Refused before /exit, the session is untouched; its console gone but not adopted, it is simply ended, resumable at
     // the machine; adopted, a resume that fails is given up as an update's is (the session's error raised). hold, when given, refuses while
@@ -1963,7 +1963,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // Checked before /exit, as a launch is: launching turned off, or no reply path, leaves the console as it is.
         if (!Config.Enabled) { return KillSwitchCode; }
         if (ReplyPathNotReady() is not null) { return "reply-path-not-ready"; }
-        if (!allowAll) { return AskNotConverted; }
+        if (!allowAll && !headless.AnswersPermissions) { return AskNotConverted; }
         if (source.Get(sessionId) is not { Agent: AgentKind.Copilot } session) { return "session-ended"; }
         if (session.Cwd is not { } cwd || !Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) { return "folder-unknown"; }
         var key = Guid.NewGuid();
@@ -2814,7 +2814,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         pending.Add(follow);
                         preparing = follow;
                     }
-                }, plan.Launcher.Kind == AgentKind.Copilot ? processCreation : null);
+                }, plan.Launcher.Kind is AgentKind.Copilot or AgentKind.Claude ? processCreation : null);
                 created = null;
             }
             catch (Exception e)
@@ -3195,14 +3195,32 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             lock (pendingGate)
             {
-                return [.. creatingConsole is { } creating ? new[] { creating } : [], .. pending.Where(p => p.Launcher.Kind == AgentKind.Copilot && !p.Closed && p.RegisteredAt is null && starter.Running(p.Started))
-                    .Select(p => new PendingCopilotLaunch(p.SessionId, p.Started.ProcessId, p.Started.StartedAt,
-                        p.At + ((RemoteFolderTrust && p.Question == StartupQuestion.Trust) || Volatile.Read(ref p.Answering) != 0
-                            ? TimeSpan.FromTicks(Math.Max(options.FollowFor.Ticks, options.TrustFollowFor.Ticks)) : options.FollowFor)))];
+                return [.. creatingConsole is { } creating ? new[] { creating } : [], .. Starting(AgentKind.Copilot)
+                    .Select(p => new PendingCopilotLaunch(p.SessionId, p.Started.ProcessId, p.Started.StartedAt, StartingUntil(p)))];
             }
         }
         finally { processCreation.Release(); }
     }
+
+    // #9142: the same for Claude (SessionSource.PendingClaudeLaunches), with the same fencing and expiry as Copilot's.
+    public IReadOnlyList<PendingClaudeLaunch> PendingClaudeLaunches()
+    {
+        processCreation.Wait();
+        try
+        {
+            lock (pendingGate)
+            {
+                return [.. Starting(AgentKind.Claude).Select(p => new PendingClaudeLaunch(p.SessionId, p.Started.ProcessId, p.Started.StartedAt, StartingUntil(p)))];
+            }
+        }
+        finally { processCreation.Release(); }
+    }
+
+    // Under pendingGate: the launches of a kind still followed, not yet registered, whose process runs.
+    IEnumerable<Pending> Starting(AgentKind kind) => pending.Where(p => p.Launcher.Kind == kind && !p.Closed && p.RegisteredAt is null && starter.Running(p.Started));
+
+    DateTimeOffset StartingUntil(Pending p) => p.At + ((RemoteFolderTrust && p.Question == StartupQuestion.Trust) || Volatile.Read(ref p.Answering) != 0
+        ? TimeSpan.FromTicks(Math.Max(options.FollowFor.Ticks, options.TrustFollowFor.Ticks)) : options.FollowFor);
 
     // Whether a Codex session is new to a launch: not there when it started, and started after.
     bool Candidate(Pending p, string id, out SessionProcess? process)
