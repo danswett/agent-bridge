@@ -136,6 +136,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         _lineAt = at;
         bool visible;
         var applied = true;
+        S.Undated = at is null;
         try { visible = Apply(d.RootElement, at); }
         catch (InvalidOperationException)
         {
@@ -145,7 +146,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
             visible = true;
             applied = false;
         }
-        finally { _line = default; _lineAt = null; }
+        finally { _line = default; _lineAt = null; S.Undated = false; }
         S.Observe(at, before, visible);
         if (!applied) { Malformed = true; }
         if (_mainText is { } text)

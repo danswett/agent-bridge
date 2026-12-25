@@ -1,0 +1,18 @@
+{"Order":100,"Args":[],"Code":2,"Text":"landing-train: usage:","Usage":[
+  "  landing-train --repository OWNER/REPO --repo DIR --login LOGIN --mode shadow|on [--max K]",
+  "                [--deadline MINUTES] [--summary FILE] [--output FILE]",
+  "      One step of the landing train. A candidate is an open pull request into main from this",
+  "      repository's landing/NAME, opened by LOGIN (the train's bot). --mode on: more than one open,",
+  "      every newer one is closed. One open: landing-verdict on it. pending waits. green lands it with",
+  "      landing-land, then closes it. red or void closes it. Closing deletes the branch and comments",
+  "      why. None open: landing-plan's batch, then landing-candidate --publish on, then the pull",
+  "      request. After a red candidate on the same main the next batch is the first half of its",
+  "      members; a member that was red alone is left out until main moves or its head changes.",
+  "      --mode shadow is a dry run: it plans and says which members it would build a candidate",
+  "      for; it writes no branch, opens, closes, comments on and merges nothing, and leaves an open",
+  "      candidate alone. FILE (--summary) gets each line. --max is the batch size (default 8, 1 to",
+  "      50). A candidate still pending MINUTES after it was opened (default 90, 10 to 1440) is",
+  "      closed and marked in its title; its CI run is not cancelled. Its members are built once",
+  "      more; members closed that way twice on one main count as red there (halved, or left out).",
+  "      Exit 1 if GitHub couldn't be read or written."
+]}
