@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 
 /// Named-blob storage for push key custody. A7b adds the Keychain-backed store.
+/// Implementations must not call back into `NativePushKeyCustody`: a nested mutation throws `.store`.
 public protocol PushKeyStore: Sendable {
     func load(_ name: String) throws -> Data?
     func save(_ data: Data, name: String) throws
@@ -51,6 +52,8 @@ public struct NativePushKeyCustody: Sendable {
     private static let version: UInt8 = 1
     /// Serializes compound operations across every instance in the process, so a check and its publish are atomic.
     private static let lock = NSRecursiveLock()
+    /// Thread-local marker for a custody mutation in progress, so a store callback cannot re-enter one.
+    private static let activeKey = "AgentBridgeAppleCore.NativePushKeyCustody.active"
 
     private let store: any PushKeyStore
     private let newKeyId: @Sendable () -> Data
@@ -75,7 +78,7 @@ public struct NativePushKeyCustody: Sendable {
 
     /// Records consent and returns the existing binding, or creates one.
     public func provision(origin: String, accountId: String) throws -> PushKeyBinding {
-        try Self.lock.withLock {
+        try exclusive {
             if let current = binding(origin: origin, accountId: accountId) { return current }
             return try replace(origin: origin, accountId: accountId, rotating: false)
         }
@@ -84,7 +87,7 @@ public struct NativePushKeyCustody: Sendable {
     /// Issues a new key pair and secret under a higher generation; the old key stops working at once.
     /// Throws unless the binding exists with consent on; only provision grants consent.
     public func rotate(origin: String, accountId: String) throws -> PushKeyBinding {
-        try Self.lock.withLock {
+        try exclusive {
             let name = Self.indexName(origin: origin, accountId: accountId)
             guard try readIndex(name)?.consent == true else { throw PushKeyCustodyError.consent }
             return try replace(origin: origin, accountId: accountId, rotating: true)
@@ -107,7 +110,7 @@ public struct NativePushKeyCustody: Sendable {
     /// Turns the binding off before deleting it, so a failed delete still leaves no usable key.
     /// Throws unless the binding is confirmed absent or off; a read fault is never taken as absence.
     public func withdrawConsent(origin: String, accountId: String) throws {
-        try Self.lock.withLock {
+        try exclusive {
             let name = Self.indexName(origin: origin, accountId: accountId)
             guard let index = try readIndex(name) else { return }
             try writeIndex(name, keyId: index.keyId, generation: index.generation, consent: false)
@@ -116,7 +119,7 @@ public struct NativePushKeyCustody: Sendable {
     }
 
     public func remove(origin: String, accountId: String) throws {
-        try Self.lock.withLock {
+        try exclusive {
             let name = Self.indexName(origin: origin, accountId: accountId)
             let index = try? readIndex(name)
             try mapStore { try store.remove(name) }
@@ -125,7 +128,7 @@ public struct NativePushKeyCustody: Sendable {
     }
 
     public func removeAll() throws {
-        try Self.lock.withLock {
+        try exclusive {
             try mapStore {
                 for name in try store.names(prefix: Self.indexPrefix) { try store.remove(name) }
                 for name in try store.names(prefix: Self.keyPrefix) { try store.remove(name) }
@@ -134,15 +137,28 @@ public struct NativePushKeyCustody: Sendable {
     }
 
     /// Deletes key records that no index points at, such as the old key after a failed delete.
+    /// A nested call from a store callback is a no-op: an unpublished key would look like an orphan.
     public func sweepOrphans() {
-        Self.lock.lock()
-        defer { Self.lock.unlock() }
-        guard let names = try? store.names(prefix: Self.keyPrefix) else { return }
-        for name in names {
-            guard let data = try? store.load(name) else { continue }
-            if let record = Self.decodeKey(data), name == Self.keyName(record.binding.keyId),
-               lookup(keyId: record.binding.keyId) != nil { continue }
-            try? store.remove(name)
+        try? exclusive {
+            guard let names = try? store.names(prefix: Self.keyPrefix) else { return }
+            for name in names {
+                guard let data = try? store.load(name) else { continue }
+                if let record = Self.decodeKey(data), name == Self.keyName(record.binding.keyId),
+                   lookup(keyId: record.binding.keyId) != nil { continue }
+                try? store.remove(name)
+            }
+        }
+    }
+
+    /// Runs a mutation under the process-wide lock. A nested mutation on the same thread throws `.store`
+    /// before touching the store, so it can never report a success that the outer operation then overwrites.
+    private func exclusive<T>(_ body: () throws -> T) throws -> T {
+        let thread = Thread.current.threadDictionary
+        guard thread[Self.activeKey] == nil else { throw PushKeyCustodyError.store }
+        return try Self.lock.withLock {
+            thread[Self.activeKey] = true
+            defer { thread.removeObject(forKey: Self.activeKey) }
+            return try body()
         }
     }
 
