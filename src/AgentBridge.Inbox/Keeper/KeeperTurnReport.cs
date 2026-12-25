@@ -9,6 +9,9 @@ namespace AgentBridge.Inbox.Keeper;
 // between turns.
 public sealed record KeeperTurn(string Turn, DateTimeOffset Since, int Held, int Urgent, Guid? Epoch = null, (Guid Op, DateTimeOffset Since)? Oldest = null);
 
+// N10b (#9758): the session's context window use as the runtime last said it (inbox-contract §11.1), in or between turns; null when unknown.
+public sealed record KeeperUsage(long Used, long Size);
+
 // FABLE-TURNS-REVIEW step 1 (inbox-contract §6): the keeper tells its host when a turn opens, while it stays open (held and urgent counts), and
 // when it ends, so the host can show mail held behind a turn instead of a silent "queued". Sent on each change, again over each new connection
 // (a host restart forgets every report), and refreshed every Refresh, open turn or not (#9046), so a report older than Stale means the keeper stopped reporting.
@@ -19,7 +22,7 @@ public static class KeeperTurnReport
 
     // The op's data. oldest is left out, never null, when there is none: a host from before #8660 refuses any field it does not know. ends
     // (#9148): KeeperEndIfBetween.Ends from a keeper that ends between turns on request, left out otherwise.
-    public static JsonObject Payload(Guid request, KeeperTurn? t, string? ends = null)
+    public static JsonObject Payload(Guid request, KeeperTurn? t, KeeperUsage? usage = null, string? ends = null)
     {
         var data = new JsonObject
         {
@@ -28,6 +31,8 @@ public static class KeeperTurnReport
         };
         if (ends is not null) { data["ends"] = ends; }
         if (t?.Oldest is { } o) { data["oldest"] = new JsonObject { ["op"] = o.Op.ToString("D"), ["since"] = o.Since.ToString("O", CultureInfo.InvariantCulture) }; }
+        // N10b (#9758, Eng m906): usage rides here until §11.4 lands, left out when unknown (never 0 or null) as oldest is.
+        if (usage is { } u) { data["usage"] = new JsonObject { ["used"] = u.Used, ["size"] = u.Size }; }
         return data;
     }
 
@@ -42,22 +47,31 @@ public static class KeeperTurnReport
     public static bool Due(KeeperTurn? now, object? channel, (KeeperTurn? Turn, object? Channel, DateTimeOffset At)? last, DateTimeOffset at) =>
         last is not { } l || !ReferenceEquals(l.Channel, channel) || l.Turn != now || at - l.At >= Refresh;
 
-    public static async Task RunAsync(Func<KeeperTurn?> turn, Func<object?> channel, Func<KeeperTurn?, CancellationToken, Task<string?>> send,
-        Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct)
+    // N10b: and a change in the session's usage, in a turn or between turns.
+    public static bool Due(KeeperTurn? now, KeeperUsage? usage, object? channel, (KeeperTurn? Turn, KeeperUsage? Usage, object? Channel, DateTimeOffset At)? last, DateTimeOffset at) =>
+        last is not { } l || l.Usage != usage || Due(now, channel, (l.Turn, l.Channel, l.At), at);
+
+    public static Task RunAsync(Func<KeeperTurn?> turn, Func<object?> channel, Func<KeeperTurn?, CancellationToken, Task<string?>> send,
+        Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct) =>
+        RunAsync(turn, () => null, channel, (t, _, c) => send(t, c), clock, log, every, ct);
+
+    // The usage sent is the one read for the decision, so a change is never lost between them.
+    public static async Task RunAsync(Func<KeeperTurn?> turn, Func<KeeperUsage?> usage, Func<object?> channel,
+        Func<KeeperTurn?, KeeperUsage?, CancellationToken, Task<string?>> send, Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct)
     {
-        (KeeperTurn? Turn, object? Channel, DateTimeOffset At)? last = null;
+        (KeeperTurn? Turn, KeeperUsage? Usage, object? Channel, DateTimeOffset At)? last = null;
         var failing = false;
         try
         {
             while (true)
             {
-                var (now, over, at) = (turn(), channel(), clock());
-                if (over is not null && Due(now, over, last, at))
+                var (now, over, use, at) = (turn(), channel(), usage(), clock());
+                if (over is not null && Due(now, use, over, last, at))
                 {
                     string? refused;
-                    try { refused = await send(now, ct); }
+                    try { refused = await send(now, use, ct); }
                     catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { refused = e.GetType().Name; }
-                    last = refused is null ? (now, over, at) : null;
+                    last = refused is null ? (now, use, over, at) : null;
                     // One line per run of failures, not one a pass: the next change or connection tries again.
                     if (refused is not null && !failing) { log($"keeper: the turn report was not taken ({refused}); retrying"); }
                     failing = refused is not null;
