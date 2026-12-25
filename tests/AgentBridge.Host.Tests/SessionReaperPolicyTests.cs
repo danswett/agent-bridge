@@ -24,6 +24,19 @@ public sealed class SessionReaperPolicyTests
         Assert.False(Assert.Single(Plan(Builder() with { Git = Builder().Git! with { Contained = false } })).Eligible);
     }
 
+    // #6783: a refusal names the real cause; an error is not reported as a question, and it still keeps the session.
+    [Theory]
+    [InlineData("errored", null, null, "errored state")]
+    [InlineData("idle", null, "error", "agent attention (error)")]
+    [InlineData("idle", null, "notresponding", "agent attention (notresponding)")]
+    [InlineData("idle", true, "error", "question or unknown question state")]
+    [InlineData("idle", null, null, "question or unknown question state")]
+    public void An_error_is_refused_as_an_error_not_a_question(string state, bool? asking, string? attention, string reason)
+    {
+        var decision = Assert.Single(Plan(Builder() with { State = state, AskingQuestion = asking, Attention = attention }));
+        Assert.Equal((false, reason), (decision.Eligible, decision.Reason));
+    }
+
     [Theory]
     [InlineData("SG Team Lead")]
     [InlineData("SG Builder KEEP held private")]

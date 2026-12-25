@@ -40,6 +40,7 @@ public sealed class AcpPermissionsTests
     }
 
     [Theory]
+    [InlineData("--allow-all")]
     [InlineData("--allow-all-tools")]
     [InlineData("--allow-tool=shell")]
     [InlineData("--yolo")]
