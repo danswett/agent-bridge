@@ -303,7 +303,11 @@ public sealed partial class HaConnector : IAsyncDisposable
         this.options = options;
         drivers = options.Drivers ?? new SessionDrivers { Arm = options.DriverArm };
         launcher = launch;
-        this.updates = updates;
+        // #8411: no update is checked for, offered or installed through Home Assistant. Whatever updater is handed in
+        // is not kept, so nothing can ask it anything: the machine's update entity only reports the version this host
+        // runs, as current, and the Install and Check buttons an earlier bridge left are withdrawn at each start, as
+        // they were on a host given no updater. The parameter and the code it fed are deleted in the changes after this.
+        this.updates = null;
         this.answer = answer;
         this.reply = reply;
         stopper = stop;
@@ -1218,7 +1222,6 @@ public sealed partial class HaConnector : IAsyncDisposable
             {
                 LoadOnPhones(doc.RootElement);
                 LoadSignIns(doc.RootElement);
-                LoadUpdateAttempt(doc.RootElement);
             }
             return [.. new[] { "retiring", "starting" }
                 .SelectMany(key => doc.RootElement.TryGetProperty(key, out var list) && list.ValueKind == JsonValueKind.Array ? list.EnumerateArray().ToArray() : [])
@@ -1239,8 +1242,7 @@ public sealed partial class HaConnector : IAsyncDisposable
     // Whether it was written (or there is nowhere to write it).
     // Whether the ledger has been read since this connector was made. Until it has (a host that
     // stops while agent-ha-bridge still has the machine, before its first start), writing would
-    // replace what an earlier run left - nodes to retire, phones to clear, an update's outcome
-    // still to tell - with nothing.
+    // replace what an earlier run left - nodes to retire, phones to clear - with nothing.
     bool ledgerLoaded;
 
     bool SaveLedger()
@@ -1260,7 +1262,6 @@ public sealed partial class HaConnector : IAsyncDisposable
                 ["starting"] = new JsonArray([.. starting.Values.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).Select(n => (JsonNode)n)]),
                 ["onPhones"] = OnPhonesLedger(),
                 ["signIn"] = SignInLedger(),
-                ["update"] = UpdateAttemptLedger(),
             });
         }
         try

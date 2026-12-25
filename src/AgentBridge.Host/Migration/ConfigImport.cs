@@ -26,8 +26,7 @@ namespace AgentBridge.Host.Migration;
 //   detailedActivity                            homeAssistant.detailedActivity
 //   homeAssistant.agentUserIds, agentTokenEnvVar homeAssistant.agentUserIds, agentTokenEnvVar
 //   notifications.*, answerButtons.*            homeAssistant.notifications.*, homeAssistant.answerButtons.*
-//   updates.checkForUpdates, checkHours         homeAssistant.updates.checkForUpdates, checkHours (whether,
-//                                               and how often, the host looks for its own releases)
+//   updates.*                                   not carried: no update goes through Home Assistant (#8411)
 //   devBox.keepAwake, intervalMinutes           devBox.keepAwake, intervalMinutes (1.25.0's intervalHours
 //                                               too; at most 30, as agent-ha-bridge ran it)
 //
@@ -52,10 +51,12 @@ public sealed record ConfigImport(string? Text, IReadOnlyList<string> Imported, 
     [
         ("notifications", ["enabled", "service", "tickerCategory"]),
         ("answerButtons", ["enabled", "services", "maxButtons", "icon", "iconColor", "color", "interruptionLevel"]),
-        // Whether the machine's update entity looks for releases, and how often: the rest of
-        // agent-ha-bridge's updates section is about its own install (its repository, its token).
-        ("updates", ["checkForUpdates", "checkHours"]),
+        // #8411: nothing of agent-ha-bridge's updates section is carried. Its check settings were, while this host
+        // looked for its own releases for Home Assistant; an import that still names them gets the one answer below.
+        ("updates", []),
     ];
+    public const string UpdatesNotSupported = "not supported: no update is checked for or installed through Home Assistant";
+    static bool RetiredUpdateKey(string part, string key) => Named(part, "updates") && Named(key, "checkForUpdates", "checkHours");
     static bool Named(string key, params string[] names) => names.Any(n => string.Equals(n, key, StringComparison.OrdinalIgnoreCase));
     static bool Secret(string key) => Secrets.Contains(key, StringComparer.OrdinalIgnoreCase);
 
@@ -211,9 +212,8 @@ public sealed record ConfigImport(string? Text, IReadOnlyList<string> Imported, 
                 };
                 foreach (var (key, value) in target2.ToList()) { Put(section, key, value!.DeepClone(), names[key], $"homeAssistant.{key}"); }
             }
-            // Phone notifications, which the connector sends once it has the machine (stage 5b), and
-            // its update checks (stage 6): the daemon's own settings, by name, in the homeAssistant
-            // section here.
+            // Phone notifications, which the connector sends once it has the machine (stage 5b): the
+            // daemon's own settings, by name, in the homeAssistant section here.
             foreach (var (part, keys) in NotifyKeys)
             {
                 if (ahb.FirstOrDefault(p => Named(p.Key, part)) is not { Value: JsonObject from }) { continue; }
@@ -222,7 +222,11 @@ public sealed record ConfigImport(string? Text, IReadOnlyList<string> Imported, 
                     var known = keys.FirstOrDefault(k => string.Equals(k, key, StringComparison.OrdinalIgnoreCase));
                     if (known is null || value is null)
                     {
-                        if (known is null) { notCarried.Add(Secret($"{part}.{key}") ? $"{part}.{key} (a secret: never copied)" : $"{part}.{key}"); }
+                        if (known is null)
+                        {
+                            notCarried.Add(Secret($"{part}.{key}") ? $"{part}.{key} (a secret: never copied)"
+                                : RetiredUpdateKey(part, key) ? $"{part}.{key} ({UpdatesNotSupported})" : $"{part}.{key}");
+                        }
                         continue;
                     }
                     // One service named alone is a list of one, as agent-ha-bridge reads it (@(...)).

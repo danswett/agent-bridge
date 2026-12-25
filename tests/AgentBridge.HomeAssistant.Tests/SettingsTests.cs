@@ -50,23 +50,20 @@ public sealed class SettingsTests : IDisposable
     }
 
     [Fact]
-    public void Update_checks_are_on_every_half_hour_unless_set_and_a_wrong_setting_turns_the_connector_off()
+    public void An_updates_section_an_older_config_still_carries_is_not_read_whatever_it_holds()
     {
-        var on = Read("""{"enabled":true,"baseUrl":"http://ha.test"}""").Settings;
-        Assert.True(on.CheckForUpdates);
-        Assert.Equal(0.5, on.CheckHours);
-        var (set, none) = Read("""{"enabled":true,"baseUrl":"http://ha.test","updates":{"checkForUpdates":false,"checkHours":4}}""");
-        Assert.Empty(none);
-        Assert.False(set.CheckForUpdates);
-        Assert.Equal(4, set.CheckHours);
-        foreach (var updates in new[] { "true", """{"checkForUpdates":"no"}""", """{"checkHours":0.05}""", """{"checkHours":"1"}""", """{"checkHours":200}""" })
+        // #8411: no update is checked for or installed through Home Assistant. An older config.json may still name
+        // the section, and one that was wrong once turned the connector off; now it changes nothing, valid or not.
+        var plain = Read("""{"enabled":true,"baseUrl":"http://ha.test"}""").Settings;
+        foreach (var updates in new[] { """{"checkForUpdates":true,"checkHours":0.5}""", """{"checkForUpdates":false,"checkHours":4}""", "true", "null",
+            """{"checkForUpdates":"no"}""", """{"checkHours":0.05}""", """{"checkHours":"1"}""", """{"checkHours":200}""", """{"install":true}""" })
         {
             var (settings, problems) = Read($$"""{"enabled":true,"baseUrl":"http://ha.test","updates":{{updates}}}""");
-            Assert.False(settings.Enabled, updates);
-            Assert.Contains(problems, p => p.StartsWith("homeAssistant.updates", StringComparison.Ordinal));
+            Assert.Empty(problems);
+            Assert.True(settings.Enabled, updates);
+            Assert.Equal(plain with { Notify = settings.Notify, AgentUserIds = settings.AgentUserIds }, settings);
         }
     }
-
     [Fact]
     public void A_development_build_only_ever_writes_to_a_home_assistant_said_to_be_disposable()
     {
