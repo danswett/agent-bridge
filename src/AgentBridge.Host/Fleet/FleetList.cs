@@ -286,7 +286,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         JsonElement? healthRecord = null;
         IReadOnlyList<bool>? pageComplete = null;
         // Malformed machine metadata refuses the publication (InvalidDataException), never a partial view.
-        JsonElement? machineMetadata = rec is { ValueKind: JsonValueKind.Object } mr && mr.TryGetProperty(RosterMachineMetadata.Member, out var mm) ? RosterMachineMetadata.Read(mm, reencoded: true) : null;
+        JsonElement? machineMetadata = rec is { ValueKind: JsonValueKind.Object } mr && mr.TryGetProperty(RosterMachineMetadata.Member, out var mm) ? RosterMachineMetadata.Read(mm, retain: true, reencoded: true) : null;
         if (rec is { ValueKind: JsonValueKind.Object } sr && sr.TryGetProperty("view", out _))
         {
             // Cut 6 (#6121): a shard-carrier revision, assembled whole or not at all; incomplete is never a negative answer.
@@ -327,8 +327,8 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         && sq.TryGetInt64(out var seq) && seq >= 1 && r.TryGetProperty("at", out var at) && at.ValueKind == JsonValueKind.String && at.TryGetDateTimeOffset(out var stamp)
             ? (epoch, seq, stamp) : null;
 
-    static JsonElement SessionMetadata(JsonElement metadata, JsonElement row) =>
-        RosterRoleMetadata.Read(metadata, row.TryGetProperty("name", out _), RosterRoleMetadata.Groups, reencoded: true);
+    static JsonElement? SessionMetadata(JsonElement metadata, JsonElement row) =>
+        RosterRoleMetadata.Read(metadata, row.TryGetProperty("name", out _), RosterRoleMetadata.Groups, retain: true, reencoded: true);
 
     // A pure function of the row's bytes, so the reducer may reuse it for an identical row.
     // Relay ingress gates metadata groups by advertisement; the host retains every group it validates (#4969 R2), on rows the
