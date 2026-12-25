@@ -2,17 +2,21 @@ import Foundation
 import Synchronization
 
 /// pwa/js/order-roam-wire.js (OrderRoaming): one account's "Sync session order" switch, off until the person
-/// turns it on. While on and connected it pulls the order record (the caller ticks every `pullEvery`), puts
-/// this device's changes with each pull, and draws a roamed record only while the list is quiet. Phase 1
-/// trusts the relay's same-account admission (account-key.md §6); Phase 2 adds roster admission inside
-/// AccountKeyring (its serve hook), not here.
+/// turns it on. While on and connected it pulls the order record (the caller ticks every `pullEvery` while
+/// in the foreground), pushes this device's own edits `pushDelay` after the last, and draws a roamed record
+/// only while the list is quiet. Phase 1 trusts the relay's same-account admission (account-key.md §6);
+/// Phase 2 adds roster admission inside start (`begin`), not in the UI.
 @MainActor
 public final class OrderRoaming {
     public enum State: Sendable, Equatable {
         case off, waiting, synced, notFullySynced, unavailable
     }
 
+    /// Runs the work after the delay unless the returned cancel runs first: the PWA's setTimeout.
+    public typealias Delay = (Duration, @escaping @MainActor @Sendable () async -> Void) -> () -> Void
+
     public static let pullEvery = Duration.seconds(30)
+    public static let pushDelay = Duration.seconds(1)
     /// The switch's label, as Settings in the PWA words it.
     public static let label = "Sync order, pins and groups across your devices"
 
@@ -29,26 +33,45 @@ public final class OrderRoaming {
     private let device: NoiseKeyPair
     private let keys: any AccountKeyStore
     private let prefs: UserDefaults
-    private let switchKey: String
+    private let prefKey: String?
+    private let delay: Delay
     private var records: (any AccountRecords)?
     private var run: RoamRun?
     private var sync: OrderSync?
     private var keyring: AccountKeyring?
-    private var floors: OrderFloors?
+    private var cancelPush: (() -> Void)?
     private var starting = false
 
     /// order: the order kept for `account`; nil is an order kept under no account, which never roams.
-    /// switchKey: where this account's switch is kept, beside its other preferences.
+    /// prefs: where the switch is kept, under the PWA's key (`switchKey(_:)`). keys: this device's kept key and
+    /// floors, per account. delay: the push's debounce, a test's own clock.
     public init(order: SessionOrder, account: String?, device: NoiseKeyPair, keys: any AccountKeyStore,
-                prefs: UserDefaults, switchKey: String)
+                prefs: UserDefaults, delay: Delay? = nil)
     {
         store = SessionOrderSyncStore(order)
         self.account = account
         self.device = device
         self.keys = keys
         self.prefs = prefs
-        self.switchKey = switchKey
-        enabled = account != nil && prefs.string(forKey: switchKey) == "on"
+        self.delay = delay ?? Self.sleep
+        prefKey = account.map(Self.switchKey)
+        enabled = prefKey.map { prefs.string(forKey: $0) == "on" } ?? false
+        order.onChange = { [weak self] in
+            MainActor.assumeIsolated { self?.edited() }
+        }
+    }
+
+    /// The PWA's localStorage key for an account's switch: "agent-bridge.order-roam:" and the account as JSON.
+    public nonisolated static func switchKey(_ account: String) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        let json = (try? encoder.encode(account)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        return "agent-bridge.order-roam:" + json
+    }
+
+    /// Where this device keeps an account's key and floors (roamStores in order-roam-wire.js).
+    public nonisolated static func storeName(_ name: String, _ account: String) -> String {
+        "order-roam.\(name).\(account)"
     }
 
     public var line: String {
@@ -62,9 +85,9 @@ public final class OrderRoaming {
     /// Turning it on starts at once when connected. Turning it off forgets this device's key and floors
     /// for the account; the record stays for the other devices.
     public func setEnabled(_ on: Bool) async {
-        guard on != enabled, let account else { return }
+        guard on != enabled, let account, let prefKey else { return }
         enabled = on
-        prefs.set(on ? "on" : "off", forKey: switchKey)
+        prefs.set(on ? "on" : "off", forKey: prefKey)
         if on {
             if records != nil { await begin() }
             return
@@ -74,7 +97,8 @@ public final class OrderRoaming {
         await forget(account)
     }
 
-    /// relayAccount: the account the relay serves. A relay of another account, or of none, never roams this order.
+    /// relayAccount: the account the relay serves. A relay of another account, or of none, never roams this
+    /// order (the PWA keys the relay's stores by its account but does not compare it with the order's).
     public func connected(records: any AccountRecords, relayAccount: String?) async {
         end()
         self.records = relayAccount != nil && relayAccount == account ? records : nil
@@ -97,8 +121,9 @@ public final class OrderRoaming {
         if let account { await forget(account) }
     }
 
-    /// Every `pullEvery`: another device's change arrives without a push from the relay, and a holder's
-    /// keyring pass wraps the key to devices that asked since (account-key.md §6 Flow 3).
+    /// On connect and every `pullEvery` while in the foreground: another device's change arrives without a
+    /// push from the relay, and a holder's keyring pass wraps the key to devices that asked since
+    /// (account-key.md §6 Flow 3).
     public func tick() async {
         if let sync, let keyring {
             await settle(sync)
@@ -122,22 +147,39 @@ public final class OrderRoaming {
         return true
     }
 
+    /// The order changed here: push `pushDelay` after the last change. A roamed record drawn is not an edit.
+    private func edited() {
+        guard sync != nil else { return }
+        cancelPush?()
+        cancelPush = delay(Self.pushDelay) { [weak self] in
+            guard let self, let sync else { return }
+            cancelPush = nil
+            await settle(sync)
+        }
+    }
+
     private func begin() async {
         guard let records, let account else { return }
-        let run = RoamRun(records: records, keys: keys)
+        let run = RoamRun(records: records, keys: keys, account: account)
         self.run?.end()
         self.run = run
         starting = true
         let keyring = AccountKeyring(records: run, device: device, account: account, store: run)
         let pulled = try? await keyring.pull()
         guard self.run === run else { return }
-        starting = false
         guard case let .ready(epochKey, epoch)? = pulled else {
+            starting = false
             report(pulled == .waiting ? .waiting : .unavailable)
             return
         }
+        // Phase 2 hook: roster admission of this device and the writers it trusts goes here, before any
+        // record is opened or sealed. Phase 1 trusts the relay's same-account admission (account-key.md §6).
+        let saved = try? await run.get(Self.storeName("floors", account))
+        guard self.run === run else { return }
+        starting = false
+        // Floors kept for another epoch are not this epoch's: it starts fresh, as orderSealer's state() does.
+        let kept = saved.flatMap { OrderFloors(kept: $0) }.flatMap { $0.epoch == epoch ? $0 : nil }
         let context = AccountKeyContext(account: account, generation: AccountKeyP1.generation, epoch: epoch)
-        let kept = floors?.epoch == epoch ? floors : nil
         guard let sealer = try? OrderSealer(epochKey: epochKey, context: context, kind: OrderSync.kind, id: OrderRecord.id,
                                             deviceID: device.deviceID, floors: kept ?? OrderFloors(epoch: epoch))
         else {
@@ -145,6 +187,9 @@ public final class OrderRoaming {
             return
         }
         let sync = OrderSync(records: run, sealer: sealer, order: store)
+        sync.keepFloors = { floors in
+            try await run.put(floors.kept, name: Self.storeName("floors", account))
+        }
         (self.sync, self.keyring) = (sync, keyring)
         await settle(sync)
     }
@@ -164,13 +209,14 @@ public final class OrderRoaming {
     private func end() {
         run?.end()
         run = nil
-        if let sync { floors = sync.floors }
+        cancelPush?()
+        cancelPush = nil
         (sync, keyring, starting) = (nil, nil, false)
     }
 
     private func forget(_ account: String) async {
-        floors = nil
-        try? await keys.delete(AccountKeyP1.storeName(account))
+        try? await keys.delete(Self.storeName("keyring", account))
+        try? await keys.delete(Self.storeName("floors", account))
     }
 
     private func report(_ next: State) {
@@ -178,18 +224,59 @@ public final class OrderRoaming {
         state = next
         if line != before { onStatus(line) }
     }
+
+    private nonisolated static func sleep(_ wait: Duration, _ work: @escaping @MainActor @Sendable () async -> Void) -> () -> Void {
+        let task = Task { @MainActor in
+            try await Task.sleep(for: wait)
+            await work()
+        }
+        return { task.cancel() }
+    }
+}
+
+/// The floors as the PWA keeps them: `{"epoch", "next", "seen": {writer: counter}}`, counters as decimal text.
+extension OrderFloors {
+    private struct Kept: Codable {
+        var epoch: String
+        var next: String
+        var seen: [String: String]
+    }
+
+    init?(kept: Data) {
+        guard let value = try? JSONDecoder().decode(Kept.self, from: kept), let next = UInt64(value.next) else { return nil }
+        var seen: [String: UInt64] = [:]
+        for (writer, counter) in value.seen {
+            guard let counter = UInt64(counter) else { return nil }
+            seen[writer] = counter
+        }
+        self.init(epoch: value.epoch)
+        self.next = next
+        self.seen = seen
+    }
+
+    var kept: Data {
+        let value = Kept(epoch: epoch, next: String(next), seen: seen.mapValues { String($0) })
+        return (try? JSONEncoder().encode(value)) ?? Data()
+    }
 }
 
 /// One start's relay and key-store steps (the run guard in order-roam-wire.js): once ended each throws, so a
-/// start turned off or signed out midway publishes nothing more and keeps no key.
+/// start turned off or signed out midway publishes nothing more and keeps no key. It keeps the account's key under
+/// the PWA's name for it, order-roam.keyring.<account>.
 private final class RoamRun: AccountRecords, AccountKeyStore {
     private let records: any AccountRecords
     private let keys: any AccountKeyStore
+    private let account: String
     private let live = Mutex(true)
 
-    init(records: any AccountRecords, keys: any AccountKeyStore) {
+    init(records: any AccountRecords, keys: any AccountKeyStore, account: String) {
         self.records = records
         self.keys = keys
+        self.account = account
+    }
+
+    private func kept(_ name: String) -> String {
+        name == AccountKeyP1.storeName(account) ? OrderRoaming.storeName("keyring", account) : name
     }
 
     func end() {
@@ -212,16 +299,16 @@ private final class RoamRun: AccountRecords, AccountKeyStore {
 
     func get(_ name: String) async throws -> Data? {
         try check()
-        return try await keys.get(name)
+        return try await keys.get(kept(name))
     }
 
     func put(_ value: Data, name: String) async throws {
         try check()
-        try await keys.put(value, name: name)
+        try await keys.put(value, name: kept(name))
     }
 
     func delete(_ name: String) async throws {
         try check()
-        try await keys.delete(name)
+        try await keys.delete(kept(name))
     }
 }

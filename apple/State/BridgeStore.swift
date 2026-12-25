@@ -90,7 +90,7 @@ final class BridgeStore {
         return roaming != nil
     }
 
-    /// Off until turned on, per relay and account (the scope's ".orderRoam").
+    /// Off until turned on, per account, under the PWA's key (OrderRoaming.switchKey).
     var syncOrder: Bool {
         get {
             _ = roamRevision
@@ -834,13 +834,13 @@ final class BridgeStore {
         }
     }
 
-    /// One OrderRoaming per scope over its order. Its keys are kept per relay; the switch beside the scope's
-    /// other preferences, so switching account or relay never mixes orders.
+    /// One OrderRoaming per scope over its order. Its key and floors are kept per relay and account, the switch
+    /// per account, so switching account or relay never mixes orders.
     private func makeRoaming(identity: NoiseKeyPair) {
         guard roaming == nil, let origin = activeOrigin, let accountID = activeAccountID else { return }
         let made = OrderRoaming(order: order, account: accountID, device: identity,
                                 keys: KeychainAccountKeyStore(scope: "accountkey:\(origin):"),
-                                prefs: .standard, switchKey: preferenceScope + ".orderRoam")
+                                prefs: .standard)
         made.onStatus = { [weak self] (line: String) in
             self?.roamStatus = line
             self?.roamRevision += 1
