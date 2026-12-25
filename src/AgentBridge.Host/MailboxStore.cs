@@ -24,6 +24,7 @@ internal sealed partial class MailboxStore
     // DPAPI adds a header well under this to each blob, so the charged size bounds the stored size.
     const int BlobOverhead = 1024;
     static readonly TimeSpan Retention = TimeSpan.FromDays(7);
+    const string UnrungFile = "unrung.txt";
     // A closed message is kept, and its expiry summarized, only inside the retention window.
     internal DateTimeOffset RetainedSince => time.GetUtcNow() - Retention;
     static readonly Regex SessionId = new(@"\A[A-Za-z0-9-]{1,64}\z", RegexOptions.CultureInvariant);
@@ -67,7 +68,17 @@ internal sealed partial class MailboxStore
         else if (journal.ScratchHistoryAvailable) { OpenIndex(); }
         else { journal.ProtectScratch(OpenIndex); }
         TransactionScratch.Collect(indexFolder, target => target.EndsWith(".json", StringComparison.Ordinal) &&
-            SessionId.IsMatch(target[..^5]), log);
+            SessionId.IsMatch(target[..^5]) || target == UnrungFile, log);
+        // #6669 slice 1: a sidecar, not a journal record, so an older host reading this journal sees nothing new.
+        var unrung = Path.Combine(indexFolder, UnrungFile);
+        string? kept = null;
+        try { kept = File.Exists(unrung) ? File.ReadAllText(unrung) : null; }
+        catch (Exception x) when (x is IOException or UnauthorizedAccessException) { log($"mailbox unrung read failed ({x.GetType().Name}); status only"); }
+        journal.LoadUnrung(kept, text =>
+        {
+            try { TransactionScratch.Write(unrung, System.Text.Encoding.UTF8.GetBytes(text), 1024 * 1024); }
+            catch (Exception x) when (x is IOException or UnauthorizedAccessException) { log($"mailbox unrung write failed ({x.GetType().Name}); status only"); }
+        });
         // A payload saved before a crash or failed append is reclaimed unless its UUID reached the journal,
         // so every retained mailbox blob is journaled and counted against the cap (damaged history keeps every
         // blob; one a rejected record named is uncounted, so the disk floor bounds it). An uncertain journal cannot tell.

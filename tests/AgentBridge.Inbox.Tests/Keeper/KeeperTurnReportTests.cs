@@ -1,3 +1,4 @@
+using AgentBridge.Inbox.Adapters.Copilot;
 using AgentBridge.Inbox.Keeper;
 using Xunit;
 
@@ -108,6 +109,22 @@ public sealed class KeeperTurnReportTests
         // Both optional fields ride one report: the usage (N10b) and the ending (#9148).
         var both = System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(request, Open, new KeeperUsage(1, 2), KeeperEndIfBetween.Ends));
         Assert.Equal(("if-between", 1L), (both.GetProperty("ends").GetString(), both.GetProperty("usage").GetProperty("used").GetInt64()));
+    }
+
+    // #9758 N10c: the usage carries the last call and the total since the keeper started once known, each token count left out while
+    // unknown (never 0 or null); a usage without them is the N10b shape an older host reads.
+    [Fact]
+    public void The_usage_carries_the_last_call_and_the_total_since_the_keeper_started_once_known()
+    {
+        var since = new DateTimeOffset(2026, 12, 24, 9, 0, 0, TimeSpan.Zero);
+        var full = new KeeperUsage(1200, 200000, new AcpCall("m", 10, 2, null, 7), new AcpTotal(3, 30, null, 0, null, since));
+        var usage = System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(Guid.NewGuid(), Open, full)).GetProperty("usage");
+        Assert.Equal("""{"model":"m","inputTokens":10,"outputTokens":2,"cacheWriteTokens":7}""", usage.GetProperty("lastCall").GetRawText());
+        Assert.True(System.Text.Json.Nodes.JsonNode.DeepEquals(System.Text.Json.Nodes.JsonNode.Parse(
+            """{"calls":3,"since":"2026-12-24T09:00:00.0000000+00:00","inputTokens":30,"cacheReadTokens":0}"""), System.Text.Json.Nodes.JsonNode.Parse(usage.GetProperty("total").GetRawText())));
+        var bare = System.Text.Json.JsonSerializer.SerializeToElement(KeeperTurnReport.Payload(Guid.NewGuid(), Open, full with { LastCall = new(null, null, null, null, null), Total = null }));
+        Assert.Equal("""{"used":1200,"size":200000,"lastCall":{}}""", bare.GetProperty("usage").GetRawText());
+        Assert.True(KeeperTurnReport.Due(Open, full with { Total = full.Total! with { Calls = 4 } }, Open, (Open, full, Open, T0), T0));
     }
 
     // #9148: the answer goes to the host whatever the decision, and a lost answer never undoes an ending.
