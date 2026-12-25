@@ -68,6 +68,8 @@ using AgentBridge.Transport;
 //                                               read known audit metadata, without changing the profile
 //   agent-bridge-host inbox read --session-id <id> [--through m<N> | --page <token>|last] [--profile <name>]
 //                                               print this session's unread mailbox page, then commit it
+//   agent-bridge-host inbox readiness [--profile <name>]
+//                                               say whether this host could turn messageDelivery.mailbox on
 //   agent-bridge-host sends list [--since <time>] [--json] [--profile <name>]
 //   agent-bridge-host doctor [--json]
 //                                               report agent.send audit records and per-outcome counts
@@ -137,6 +139,7 @@ if (command == "bundles")
 // Headless launch (L3c): the keeper the host spawns for a headless session; never run by a person.
 if (command == "keeper") { return await KeeperCommand.RunAsync(arguments, Identity.DefaultRoot, Console.Error); }
 if (command == "inbox" && args.ElementAtOrDefault(1) == "read") { return await InboxReadCommand.RunAsync(args, Identity.DefaultRoot, InboxReadCommand.Stdout(), Console.Error); }
+if (command == "inbox" && args.ElementAtOrDefault(1) == "readiness") { return await InboxReadinessCommand.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "inbox" && args.ElementAtOrDefault(1) == "wait") { return await InboxWaitCommand.RunAsync(args, Identity.DefaultRoot, InboxReadCommand.Stdout(), Console.Error); }
 if (command == "inbox" && arguments.ElementAtOrDefault(1) == "clear-ended")
 { return await InboxCommands.ClearEndedAsync(arguments, Identity.DefaultRoot, () => Refused("clear ended sessions' inbox rows"), Console.IsInputRedirected ? null : Console.In, Console.Out, Console.Error); }
