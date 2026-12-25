@@ -1544,6 +1544,27 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn", "turn-start"], await Events(5));
     }
 
+    // Q25 #9644 P1: a model turn's start read as the idle settles its turn is the runtime's turn, never our ended one's, so held mail waits
+    // for its idle.
+    [Fact]
+    public async Task A_model_turn_starting_as_our_idle_settles_holds_mail_until_its_idle()
+    {
+        var (first, _) = await Idled("first");
+        adapter.Settled = async () =>
+        {
+            Runtime("assistant.turn_start", """{"turnId":"1"}""");
+            agent.Say("""{"jsonrpc":"2.0","method":"_ping"}""");
+            while (agent.Pending > 0) { await Task.Delay(5); } // the start was handled before the ping was read
+        };
+        var held = adapter.SendAsync(Env("second"), default);
+        (await clock.Pending(CopilotAcpAdapter.IdleSettleAfter)).SetResult();
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:idle-unanswered", "turn-start"], await Events(5));
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        Runtime("assistant.idle");
+        await Prompted("second");
+        agent.Reply(first, """{"stopReason":"cancelled"}""");
+    }
+
     [Fact]
     public async Task Our_prompts_response_within_the_grace_ends_its_turn_once()
     {
