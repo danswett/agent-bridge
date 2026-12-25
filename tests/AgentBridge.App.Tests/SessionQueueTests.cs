@@ -354,14 +354,14 @@ public sealed class SessionQueueTests
                     ConstructorDeclarationSyntax => true,
                     _ => false,
                 }).Select(member => member is ConstructorDeclarationSyntax ctor && file == "SessionsPage.xaml.cs"
-                    ? ctor.WithBody(SyntaxFactory.Block(ctor.Body!.Statements.Where(s => s.ToString().StartsWith("List.LayoutUpdated +=", StringComparison.Ordinal))))
+                    ? ctor.WithBody(SyntaxFactory.Block(ctor.Body!.Statements.Where(s => s.ToString().StartsWith("List.LayoutUpdated +=", StringComparison.Ordinal) || s.ToString().StartsWith("bindings = new(", StringComparison.Ordinal))))
                     : member))).ToFullString();
             }
             var sources = new[]
             {
                 "namespace AgentBridge.App { " + Slice("SessionRow.xaml.cs", "CardProperty", "Card", "attached", "parked", "words",
-                    "listVisible", "ListVisible", "SyncQueueVisibility", "OnCard", "Unpark", "Park", "Attach", "Detach") + " }",
-                "namespace AgentBridge.App { " + Slice("SessionsPage.xaml.cs", "OnRowRecycled", "OnLaneShown", "RowsUnder", "IsCurrentRow", "SyncQueueRows") + " }",
+                    "listVisible", "ListVisible", "SyncQueueVisibility", "OnCard", "Unpark", "hidden", "Hidden", "Park", "Attach", "Detach") + " }",
+                "namespace AgentBridge.App { " + Slice("SessionsPage.xaml.cs", "OnRowRecycled", "bindings", "ShowOnScreen", "OnLaneShown", "RowsUnder", "IsCurrentRow", "SyncQueueRows") + " }",
                 Stubs,
                 """
                 global using System;
@@ -475,6 +475,7 @@ public sealed class SessionQueueTests
                 }
                 public sealed partial class SessionsPage
                 {
+                    readonly FakeBindings Bindings = new();
                     public PaneLayoutViewModel Layout = new();
                     public readonly ListViewBase List = new();
                     readonly Guard laneGuard = new();
