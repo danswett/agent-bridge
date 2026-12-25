@@ -131,6 +131,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public Session Full = null!;
         public bool TranscriptRead;
         public bool TranscriptComplete;
+        public long? TranscriptConsumed;
+        public byte[]? TranscriptAnchor;
         public DateTimeOffset? LastEventAt;
         // When the ending override last changed, which a client sees, so UpdatedAt never
         // goes back behind it.
@@ -326,6 +328,20 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             if (!_entries.TryGetValue(id, out var e)) { return null; }
             var d = e.Tracker.Discovered;
             return new SessionFiles(d.Agent, d.TranscriptPath, d.Registration?.Path);
+        }
+    }
+
+    // Q8's read of #8458 (P1-1): the session together with how far the same committed pass parsed its transcript
+    // (KeeperTurnWatch.Current), taken under the stop-safety fence so both come from one pass. Null while a pass is running, or when that
+    // pass did not read the whole transcript successfully. The session is the committed, unbudgeted one (#8458 HsmcQ): the listed form's budget
+    // can drop running sub-agents.
+    public (Session Session, long Consumed, string? Transcript, byte[]? Anchor)? TurnReading(string id)
+    {
+        lock (_gate)
+        {
+            if (!_stopSafetyReady || _stopSafetyGeneration % 2 != 0 || !_entries.TryGetValue(id, out var e)) { return null; }
+            if (!e.TranscriptRead || !e.TranscriptComplete || e.TranscriptConsumed is not { } consumed) { return null; }
+            return (e.Full, consumed, e.Tracker.Discovered.TranscriptPath, e.TranscriptAnchor);
         }
     }
 
@@ -681,6 +697,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             entry ??= new Entry(tracker);
             entry.TranscriptRead = tracker.TranscriptRead;
             entry.TranscriptComplete = tracker.TranscriptComplete;
+            entry.TranscriptConsumed = tracker.TranscriptConsumed;
+            entry.TranscriptAnchor = tracker.TranscriptAnchor;
             entry.LastEventAt = tracker.LastEventAt;
             Commit(entry, full);
         }

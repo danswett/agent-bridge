@@ -1751,6 +1751,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: resuming suspended sessions stopped: {e.GetType().Name}"); }
     }
 
+    // Keeper-turn-never-ends, host side (KeeperTurnWatch): one launch suspended for a turn that never ended is resumed as after an update.
+    // Null once the keeper loaded the session; otherwise why not, and the launch was given up, or (retry) kept suspended: HeadlessStart.RetryPrefix.
+    // readOnly (ServeReadOnly) is read on every try, after the account check, just before the keeper is spawned: read-only, it stays suspended.
+    public Task<string?> ResumeStuckAsync(HeadlessSuspended s, bool retry, CancellationToken ct, Func<string?>? readOnly = null) =>
+        options.Headless is { } headless ? ResumeOneAsync(headless, s, "after its turn never ended", ct, retry: retry, readOnly: readOnly) : Task.FromResult<string?>("headless-unavailable");
+
     // #8439 part 2: the one launch whose keeper a refresh suspended, resumed as an update's is (its account and credential made again).
     public async Task ResumeRefreshedAsync(Guid key, CancellationToken ct)
     {
@@ -1773,11 +1779,23 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // runtime that resumed it since is left alone and the launch given up rather than loaded beside it. The keeper's own spawn and ACP
     // initialize still come after it.
     const string HeldPrefix = "held: ";
-    async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null)
+    async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null,
+        bool retry = false, Func<string?>? readOnly = null)
     {
 
         var account = await CheckAccount(s.Key, ct);
-        if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
+        if (account.Refusal is { } refused)
+        {
+            // A stuck turn's resume is tried again (an account out of interactions or a token not yet set comes back); never a give-up (Eng R5).
+            if (retry) { log($"launch {Short(s.Key)}: not resumed yet, {refused}"); return HeadlessStart.RetryPrefix + refused; }
+            headless.GiveUpResume(s.Key, s.Session, refused);
+            return refused;
+        }
+        if (readOnly?.Invoke() is { } serving)
+        {
+            log($"launch {Short(s.Key)}: not resumed yet, the host serves read-only ({serving})");
+            return HeadlessStart.RetryPrefix + $"the host serves read-only ({serving})";
+        }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
             locator.ChildPath(), ReplyUrl());
         environment[Launchers.SessionVariable] = "launched";
@@ -1793,7 +1811,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var start = new HeadlessStart(new() { Request = s.Key.ToString("D") }, s.Key, "", s.Directory, "", s.Model, s.AllowAll, environment)
         {
             Committed = session => { if (credentials is not null) { _ = NameWithRetryAsync(s.Key, session, provisional); } },
-            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth, Effort = s.Effort, Context = s.Context,
+            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth, Retry = retry, Effort = s.Effort, Context = s.Context,
         };
         if (held?.Invoke() is { } holder)
         {
