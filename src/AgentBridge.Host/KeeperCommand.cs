@@ -110,7 +110,7 @@ public static class KeeperCommand
                     // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1), with the oldest op
                     // waiting and since when (#8600), and the session's context use once the runtime says both its parts (N10b, #9758).
                     _ = KeeperTurnReport.RunAsync(() => Behind(adapter.TurnReport, Backlog),
-                        () => adapter.Usage is { Used: { } used, Size: { } size } ? new KeeperUsage(used, size) : null,
+                        () => adapter.Usage is { Used: { } used, Size: { } size } u ? new KeeperUsage(used, size, u.LastCall, u.Total) : null,
                         () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
                         async (t, u, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t, u, KeeperEndIfBetween.Ends), ct: c), "reported"),
                         () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
