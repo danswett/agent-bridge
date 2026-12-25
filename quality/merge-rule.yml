@@ -116,7 +116,7 @@ size_cap:
     - { pr: 8593, head: 10553db6e71584908ddce1343f6e3ed8bf18a8b3, reason: "QL R11b Dec 22 size grant for the exact head: 520 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 7183, head: cc020a6daae523dca84fdd65f904b8816252b886, reason: "QL R11b Dec 22 size grant for the exact head: 620 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 7202, head: 67cb3f3f5a2dc58f5b3ad924c3084c97fefb83f4, reason: "QL R11b Dec 22 size grant for the exact head: 510 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
-    - { pr: 6190, head: 50cbc20d7136595236f4c3ae25871e285f25d1dd, reason: "QL R11b Dec 22 size grant for the exact head: 722 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 6190, head: 9910e49be70b3b8da0075a428cb9040530a48f73, reason: "Eng R7b Dec 25 size grant for the P1-fix head (QL 12/24 P1s + red tests, +721/-56, 12 files): 777 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8837, head: 75da6309dc68b234e0d14677d67d537520cbbcfa, reason: "QL R11b Dec 22 size grant for the exact head: 685 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 7723, head: 159ea4e72be9baaa1bc603accc976be25621e08a, reason: "S56 Dec 22 size grant for the exact head: 1526 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 7343, head: 790dff7086d7adfe789232c4a87da16bbffffc61, reason: "QL R11b Dec 22 size grant for the exact head: 611 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
@@ -157,7 +157,7 @@ hold_labels: [hold, do-not-merge]
 # Mechanical arming's decision (agent-bridge-quality arm-check, quality/README.md): a pull request
 # with a closing reference arms only with this label. A receipt is clean only when its description
 # starts with its context's prefix, the model's version, then "CLEAN FULL" at the head (any sha
-# named must match it; a PARTIAL or other qualified read, Opus and Copilot never count). A "CLEAN DELTA"
+# named must match it; a PARTIAL or other qualified read, Haiku and Copilot never count; claude- admits only claude-sonnet-* and claude-opus-*). A "CLEAN DELTA"
 # (or "DELTA CLEAN") at the head counts only after a CLEAN FULL pair (both contexts) on one earlier
 # commit of the pull request's own commit list; one naming OLD..HEAD needs OLD itself clean there,
 # chained back to that pair (#9875); a sensitive change needs both. The prefixes may only restate
@@ -166,7 +166,7 @@ auto_arm:
   last_slice_label: last-slice
   receipt_prefixes:
     independent-review: gpt-
-    independent-review-2: claude-sonnet-
+    independent-review-2: claude-
 
 # The independent review's receipt: a commit status with this context on the exact head, whose
 # latest from one of these accounts is success (AGENTS.md says how to post it). A status binds to

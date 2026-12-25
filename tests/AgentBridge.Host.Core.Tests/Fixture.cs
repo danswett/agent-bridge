@@ -32,7 +32,7 @@ internal sealed class Fixture : IDisposable
     // dated about T0 while the clock reads an hour later, so each working session would read as
     // stalled.
     public SessionSourceOptions Options(long tailBytes = 4 * 1024 * 1024, bool watch = false, long maxSkim = 512L * 1024 * 1024, bool remoteApproval = true,
-        Action<string>? log = null, Action<string>? afterRegistrationRead = null, string? stateFile = null, IReadOnlyList<string>? codexRoots = null, TimeSpan? stalledAfter = null, IReadOnlyList<string>? probeRoots = null, IReadOnlyCollection<AgentKind>? phoneSignIn = null, Func<bool>? phoneSignInPinned = null) => new()
+        Action<string>? log = null, Action<string>? afterRegistrationRead = null, string? stateFile = null, IReadOnlyList<string>? codexRoots = null, TimeSpan? stalledAfter = null, IReadOnlyList<string>? probeRoots = null, IReadOnlyCollection<AgentKind>? phoneSignIn = null, Func<bool>? phoneSignInPinned = null, Func<string, HeldApproval?>? claudeApprovals = null) => new()
     {
         CopilotHome = CopilotHome,
         ClaudeHome = ClaudeHome,
@@ -52,11 +52,12 @@ internal sealed class Fixture : IDisposable
         UsageProbeRoots = probeRoots ?? [],
         PhoneSignIn = phoneSignIn ?? [],
         PhoneSignInPinned = phoneSignInPinned ?? (() => false),
+        ClaudeApprovals = claudeApprovals,
     };
 
     public SessionSource Source(long tailBytes = 4 * 1024 * 1024, long maxSkim = 512L * 1024 * 1024, bool remoteApproval = true,
-        Action<string>? log = null, Action<string>? afterRegistrationRead = null, SessionDrivers? drivers = null, string? stateFile = null, IReadOnlyList<string>? codexRoots = null, TimeSpan? stalledAfter = null, IReadOnlyList<string>? probeRoots = null, IReadOnlyCollection<AgentKind>? phoneSignIn = null, Func<bool>? phoneSignInPinned = null) =>
-        new(Options(tailBytes, maxSkim: maxSkim, remoteApproval: remoteApproval, log: log, afterRegistrationRead: afterRegistrationRead, stateFile: stateFile, codexRoots: codexRoots, stalledAfter: stalledAfter, probeRoots: probeRoots, phoneSignIn: phoneSignIn, phoneSignInPinned: phoneSignInPinned), Processes, Time, drivers);
+        Action<string>? log = null, Action<string>? afterRegistrationRead = null, SessionDrivers? drivers = null, string? stateFile = null, IReadOnlyList<string>? codexRoots = null, TimeSpan? stalledAfter = null, IReadOnlyList<string>? probeRoots = null, IReadOnlyCollection<AgentKind>? phoneSignIn = null, Func<bool>? phoneSignInPinned = null, Func<string, HeldApproval?>? claudeApprovals = null) =>
+        new(Options(tailBytes, maxSkim: maxSkim, remoteApproval: remoteApproval, log: log, afterRegistrationRead: afterRegistrationRead, stateFile: stateFile, codexRoots: codexRoots, stalledAfter: stalledAfter, probeRoots: probeRoots, phoneSignIn: phoneSignIn, phoneSignInPinned: phoneSignInPinned, claudeApprovals: claudeApprovals), Processes, Time, drivers);
 
     // session-state/<id>/ with workspace.yaml and, optionally, inuse.<pid>.lock. Returns
     // the events.jsonl path (not created).
