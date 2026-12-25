@@ -87,7 +87,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     // An open session/request_permission or elicitation/create: the agent's request id, to answer it, its tool call (for resolution
     // evidence), the turn it was asked in (closed at that turn's end) and what is shown. A form's Question has Fields; a permission's has Options.
-    sealed record Asked(JsonElement NativeId, string? ToolCall, string Turn, AcpQuestion Question);
+    sealed record Asked(JsonElement NativeId, string? ToolCall, string Turn, AcpQuestion Question, JsonElement? Form = null);
     // What the turn's tool calls said of themselves (title, kind), so an id-only permission request still shows what it would allow.
     readonly Dictionary<string, (string? Title, string? Kind, string? Turn)> tools = [];
     // Questions answered or closed in the live turn: a replayed request never reopens one. Scoped to the turn (cleared at its end, so a
@@ -779,7 +779,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                         ?? (envelope.Origin.Kind != OriginKind.Person ? Done(Outcome.Refused, "answer-requires-person")
                         : envelope.Fields.QuestionId != questionId || !questions.TryGetValue(questionId, out asked!) ? Done(Outcome.Stale, "stale:question", RejectedStale)
                         : asked.Turn != Live ? Done(Outcome.Stale, "stale:turn", RejectedStale)
-                        : asked.Question.Fields is { } fields ? (content = FormContent(choice, fields)) is null ? Done(Outcome.Refused, "answer:not-the-forms-fields") : null
+                        : asked.Form is { } form ? (content = FormContent(choice, form)) is null ? Done(Outcome.Refused, "answer:not-the-forms-fields") : null
                         : !asked.Question.Options.Any(o => o.Id == choice) ? Done(Outcome.Refused, "answer:not-an-offered-option")
                         : answers.Count >= capacity && !answers.Any(a => a.Value.Result.IsCompleted) ? Done(Outcome.Refused, "backpressure:adapter-capacity")
                         : null);
@@ -1316,8 +1316,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             return;
         }
         var (message, toolCall) = (Text(p, "message"), Text(p, "toolCallId"));
-        var schema = p.TryGetProperty("requestedSchema", out var rs) && rs.ValueKind == JsonValueKind.Object && rs.TryGetProperty("properties", out var props)
-            && props.ValueKind == JsonValueKind.Object ? props.EnumerateObject().Select(x => x.Name).ToArray() : [];
+        var form = FormSchema(p);
+        var schema = form is { } f ? f.GetProperty("properties").EnumerateObject().Select(x => x.Name).ToArray() : [];
         lock (gate)
         {
             if (lost) { return; }
@@ -1338,24 +1338,65 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 _ = Close(id, form: true).ContinueWith(_ => { }, TaskScheduler.Default);
                 return;
             }
-            questions[qid] = new(id, toolCall, turn, new(qid, message, "form", [], schema));
+            questions[qid] = new(id, toolCall, turn, new(qid, message, "form", [], schema), form);
             Emit("question", current ?? writing, null, qid, turnId: turn);
         }
     }
     // The question a form for this tool call is, in this session: what the host names when it answers the ask_user it read from the events.
     public static Guid FormQuestionId(string session, string toolCall) =>
         new(SHA256.HashData(Encoding.UTF8.GetBytes($"acp-form|{session}|{toolCall}")).AsSpan(0, 16));
-    // A form answer's content: a JSON object naming only the form's own fields (any of them; the agent checks it against its schema). Null otherwise.
-    static JsonElement? FormContent(string payload, IReadOnlyList<string> fields)
+    // N6 (#8288 row 6): the RFD's restricted schema (https://agentclientprotocol.com/rfds/elicitation): an object with one or more flat fields,
+    // each a string (free, or one of enum/oneOf), number, integer, boolean, or an array choosing among items' enum/anyOf, and required naming
+    // only its fields. Anything else (a nested object, an unknown or "_" type) has no known control, so the form is not shown. Null then.
+    static JsonElement? FormSchema(JsonElement p) =>
+        p.TryGetProperty("requestedSchema", out var rs) && Text(rs, "type") == "object" && rs.TryGetProperty("properties", out var props)
+        && props.ValueKind == JsonValueKind.Object && props.EnumerateObject().Any() && props.EnumerateObject().All(x => Field(x.Value))
+        && (!rs.TryGetProperty("required", out var req) || req.ValueKind == JsonValueKind.Array
+            && req.EnumerateArray().All(r => r.ValueKind == JsonValueKind.String && props.TryGetProperty(r.GetString()!, out _)))
+            ? rs.Clone() : null;
+    static bool Field(JsonElement f) => Text(f, "type") switch
+    {
+        "string" => Choices(f) is not { Count: 0 },
+        "number" or "integer" or "boolean" => true,
+        "array" => f.TryGetProperty("items", out var items) && Choices(items) is { Count: > 0 },
+        _ => false,
+    };
+    // A field's offered values: enum's strings, or oneOf/anyOf's string consts; null when it offers none (free text), empty when malformed.
+    static HashSet<string>? Choices(JsonElement f)
+    {
+        if (f.ValueKind != JsonValueKind.Object) { return []; }
+        var (list, key) = f.TryGetProperty("enum", out var e) ? (e, (string?)null) : f.TryGetProperty("oneOf", out var o) ? (o, "const")
+            : f.TryGetProperty("anyOf", out var a) ? (a, "const") : (default, null);
+        if (list.ValueKind == JsonValueKind.Undefined) { return null; }
+        if (list.ValueKind != JsonValueKind.Array) { return []; }
+        var values = list.EnumerateArray().Select(v => key is null ? v : v.ValueKind == JsonValueKind.Object && v.TryGetProperty(key, out var c) ? c : default)
+            .ToList();
+        return values.Count > 0 && values.All(v => v.ValueKind == JsonValueKind.String) ? values.Select(v => v.GetString()!).ToHashSet(StringComparer.Ordinal) : [];
+    }
+    // A form answer's content: a JSON object naming only the form's own fields, every required one, each value fitting its field. Null otherwise.
+    static JsonElement? FormContent(string payload, JsonElement form)
     {
         try
         {
             using var doc = JsonDocument.Parse(payload);
-            return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.EnumerateObject().All(x => fields.Contains(x.Name))
-                ? doc.RootElement.Clone() : null;
+            var (answer, props) = (doc.RootElement, form.GetProperty("properties"));
+            return answer.ValueKind == JsonValueKind.Object
+                && answer.EnumerateObject().All(x => props.TryGetProperty(x.Name, out var f) && Fits(f, x.Value))
+                && (!form.TryGetProperty("required", out var req) || req.EnumerateArray().All(r => answer.TryGetProperty(r.GetString()!, out _)))
+                ? answer.Clone() : null;
         }
         catch (JsonException) { return null; }
     }
+    static bool Fits(JsonElement f, JsonElement v) => Text(f, "type") switch
+    {
+        "string" => v.ValueKind == JsonValueKind.String && (Choices(f) is not { } offered || offered.Contains(v.GetString()!)),
+        "number" => v.ValueKind == JsonValueKind.Number,
+        "integer" => v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out _),
+        "boolean" => v.ValueKind is JsonValueKind.True or JsonValueKind.False,
+        "array" => v.ValueKind == JsonValueKind.Array && Choices(f.GetProperty("items")) is { } offered
+            && v.EnumerateArray().All(x => x.ValueKind == JsonValueKind.String && offered.Contains(x.GetString()!)),
+        _ => false,
+    };
     // A question closed without an answer: a permission is "cancelled" (its tool does not run), a form is "cancel".
     Task Close(JsonElement id, bool form) => form
         ? acp.RespondAsync(id, new AcpElicitationResult("cancel"), AcpJson.Default.AcpElicitationResult, CancellationToken.None)
