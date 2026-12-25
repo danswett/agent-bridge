@@ -16,6 +16,7 @@ private final class FaultyStore: PushKeyStore, @unchecked Sendable {
         }
         return try inner.load(name)
     }
+
     func save(_ data: Data, name: String) throws {
         if let failSave, name.hasPrefix(failSave) { throw PushKeyCustodyError.store }
         try inner.save(data, name: name)
