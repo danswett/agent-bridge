@@ -370,6 +370,12 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
 
     public void NotifyWatch(string title, string body, IReadOnlyList<WatchNotice>? notices = null) => NotifyNeedsYou(WatchKey, title, body, notices);
 
+    // Whether the watch now explains a vanish (WatchOwners.Ended): a queued R3 it explains is never sent (#6584).
+    public Func<string, bool>? MissingExplained { get; set; }
+
+    // Whether a queued R5 host notice's condition still holds (HostHealthNotices.StillTrue); a cleared one is never sent (#6579).
+    public Func<WatchNotice, bool>? HostStillTrue { get; set; }
+
     // FABLE-TURNS-REVIEW step 2 (HeldMailNotice): mail held behind a headless turn past ten minutes, in the watch digest's class and
     // kind but its own slot, so neither replaces the other. A newer notice takes in the turns of one still waiting for that device, so a
     // turn is never lost by the replacement.
@@ -437,8 +443,9 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         {
             Title = title,
             Body = body,
-            Navigate = notices?.FirstOrDefault(n => n.Rule == WatchRule.Finished) is { } finished
-                ? PushNotice.NavigateMachine(sub.App, machine.Id, clearViewRouting: true) + $"&session={Uri.EscapeDataString(finished.Session)}"
+            // A finished session first, else an idle one (R2): neither is in Needs you, so each opens its session.
+            Navigate = (notices?.FirstOrDefault(n => n.Rule == WatchRule.Finished) ?? notices?.FirstOrDefault(n => n.Rule == WatchRule.Idle)) is { } open
+                ? PushNotice.NavigateMachine(sub.App, machine.Id, clearViewRouting: true) + $"&session={Uri.EscapeDataString(open.Session)}"
                 : PushNotice.NavigateNeedsYou(sub.App, machine.Id),
             Tag = PushNotice.Tag(machine.Id, key),
             Data = new PushNoticeData { Kind = NoticeKind.Question, Machine = machine.Id, Session = "", Class = NotificationClass.NeedsYou, At = at },
@@ -463,14 +470,17 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     bool RefreshWatch(Outgoing outgoing, PushSubscriber sub)
     {
         if (outgoing.Watch is not { } notices) { return true; } // The separate "watch stopped" notice has no session episode.
-        var current = source.Held is null ? notices.Where(n => source.Get(n.Session) is { } s
-            && s.StatusSince == n.Since && (n.Rule switch
-            {
-                WatchRule.Prompt => s.Status == SessionStatus.Waiting && s.Question?.Id == n.Question,
-                WatchRule.Finished => s.Status == SessionStatus.Idle && s.Question is null && !Failed(s)
-                    && sessions.GetValueOrDefault(s.Id)?.FailedWatchEpisode != n.Since,
-                _ => false,
-            })).ToArray() : [];
+        // Each notice is kept only while what it says is still true: the same prompt, the same idle episode (R2), still gone (R3), still finished (R4).
+        // R5 host notices (#6579) are about the machine, not discovery: each is kept while its host condition still holds.
+        var current = notices.Where(n => n.Rule == WatchRule.Host ? HostStillTrue?.Invoke(n) != false : source.Held is null && (n.Rule, source.Get(n.Session)) switch
+        {
+            (WatchRule.Missing, var s) => s is null && MissingExplained?.Invoke(n.Session) != true,
+            (WatchRule.Idle, var s) => s is { Status: SessionStatus.Idle } && s.StatusSince == n.Since,
+            (WatchRule.Prompt, var s) => s is { Status: SessionStatus.Waiting } && s.StatusSince == n.Since && s.Question?.Id == n.Question,
+            (WatchRule.Finished, { } s) => s.Status == SessionStatus.Idle && s.StatusSince == n.Since && s.Question is null && !Failed(s)
+                && sessions.GetValueOrDefault(s.Id)?.FailedWatchEpisode != n.Since,
+            _ => false,
+        }).ToArray();
         if (WatchDigest.Compose(current, WatchDigest.SessionLabel) is not { } digest) { return false; }
         outgoing.Watch = current;
         outgoing.Plain = WatchMessage(sub, WatchKey, digest.Title, digest.Body, outgoing.Created, current);

@@ -850,11 +850,12 @@ public sealed class AgentPipeLaunchTests : IDisposable
 
     // #9431: a launch that started, whose record the host stopped before settling (failed "restarted" on reopen), is matched to its
     // audited start by a repeat after the restart and settled launched, not told unconfirmed. Without that audit it stays unknown.
-    // Nothing is launched again either way.
+    // Nothing is launched again either way. #9821: one whose record cannot be written then is still told the start it proved.
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task A_repeat_after_a_restart_settles_a_restarted_record_only_from_its_audited_start(bool audited)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task A_repeat_after_a_restart_settles_a_restarted_record_only_from_its_audited_start(bool audited, bool unwritable)
     {
         using var key = P256KeyPair.Generate();
         var source = new FleetPublisherTests.Source();
@@ -876,10 +877,14 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var key9431 = Assert.Single(restarted!.All()).Id;
         Assert.Equal((LaunchRequestState.Failed, "restarted"), (restarted!.Get(key9431)!.State, restarted.Get(key9431)!.Code));
         var again = Open(session: caller, depth: 1, grantKey: key, source: source, credentials: pipe.Credentials, store: (restarted, null));
-        var repeat = await GrantedLaunch(again, body);
+        // A directory at the record's path fails the store's replace on every OS (a read-only file does not on Linux).
+        if (unwritable) { File.Delete(file); Directory.CreateDirectory(file); }
+        FleetLaunchReceipt repeat;
+        try { repeat = await GrantedLaunch(again, body); }
+        finally { if (unwritable) { Directory.Delete(file); } }
         Assert.Equal(audited ? (LaunchOutcome.Started, launcher.RegisteredSession) : (LaunchOutcome.Unconfirmed, (string?)null),
             (repeat.Result.Outcome, repeat.Result.Session));
-        Assert.Equal(audited ? (LaunchRequestState.Launched, launcher.RegisteredSession) : (LaunchRequestState.Failed, (string?)null),
+        Assert.Equal(audited && !unwritable ? (LaunchRequestState.Launched, launcher.RegisteredSession) : (LaunchRequestState.Failed, (string?)null),
             (restarted.Get(key9431)!.State, restarted.Get(key9431)!.Session));
         Assert.Equal(1, launcher.Launches);
     }
