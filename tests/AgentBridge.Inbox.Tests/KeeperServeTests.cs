@@ -252,6 +252,26 @@ public sealed class KeeperServeTests
         { foreach (var e in all) { await Task.Yield(); yield return e; } }
     }
 
+    // #10060 (inbox-contract C6 (1)): the adapter going down (its unknown) zeroes Unshown, so it is re-read then too and the code is cleared,
+    // with a question open and no turn end ever coming.
+    [Fact]
+    public async Task The_adapter_going_down_re_reads_unshown_and_clears_the_code()
+    {
+        var counts = new Queue<int>([1, 0]);
+        var raised = new List<string?>();
+        await KeeperServe.RaiseFaultsAsync(Events(
+            new(1, "turn-start", Guid.NewGuid(), "t1", null, AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted),
+            new(2, "question", null, "t1", Guid.NewGuid(), null),
+            new(3, "request-unopened:not-shown-whole", null, "t1", Guid.NewGuid(), null),
+            new(4, "unknown", null, "t1", null, null),
+            new(5, "question-closed", null, "t1", Guid.NewGuid(), null)), (code, _) => { raised.Add(code); return Task.CompletedTask; }, default, _ => Task.FromResult(counts.Dequeue()));
+        Assert.Equal(["claude-request-unshown", null], raised);
+        Assert.Empty(counts);
+
+        static async IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> Events(params AgentBridge.Inbox.Contract.RuntimeEvent[] all)
+        { foreach (var e in all) { await Task.Yield(); yield return e; } }
+    }
+
     // Only on change: a keeper started again, or a re-read giving the count already shown, sends nothing.
     [Fact]
     public async Task A_restart_or_a_re_read_with_an_unchanged_unshown_count_sends_nothing()
