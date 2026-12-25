@@ -27,6 +27,10 @@ public interface IHeadlessLauncher
     // Whether the inbox side that delivers a first prompt is bound; until then a new headless launch is refused and not advertised.
     bool Composed { get; }
 
+    // N7c2: whether this path's keepers report their permission prompts to be answered through the inbox (N7c1). A path that does not
+    // runs Allow all only (#8539): an Ask session would wait on its first prompt for good.
+    bool AnswersPermissions => false;
+
     // After an app update (inbox-contract §7.6): the launches whose keepers it suspended, with what each was spawned with.
     IReadOnlyList<HeadlessSuspended> Suspended() => [];
     // #8439 part 2: the one launch a keeper refresh suspended, which Suspended leaves out so only the refresh resumes it.

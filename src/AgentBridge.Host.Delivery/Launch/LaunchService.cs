@@ -78,6 +78,12 @@ public interface ISessionLauncher
     event Action<Guid>? RequestNotStarted { add { } remove { } }
     // Following ended; the session, if observed, may still be live without a ready window.
     event Action<Guid, string?>? RequestFollowingEnded { add { } remove { } }
+    // #7698 S2: what launch.options answers changed, with its version now. Gathered over NoticeDelay, and raised outside any lock.
+    event Action<int>? OptionsChanged { add { } remove { } }
+    // #7698 S2b: how many channels watch now; config.json is watched only while that is above zero.
+    void Watched(int count) { }
+    // Whether this launcher tells every change to launch.options, so hello may announce LaunchProtocol.Notice.
+    bool Notices => false;
 
     // The agents launches started that still run, registered or not: whatever runs inside one
     // is an agent's, and may not manage the host (§6.3 invariant 13).
@@ -193,6 +199,11 @@ public sealed class LaunchServiceOptions
     // is checked one at a time and a git check can take 30 s, so without it the call outlasted a
     // client's 90 s deadline and the Launch form never loaded. Sessions not checked by then are left out.
     public TimeSpan OptionsBudget { get; init; } = TimeSpan.FromSeconds(60);
+    // #7698 S2: how long changes are gathered into one launch.options.changed notice. Above zero.
+    public TimeSpan NoticeDelay { get; init; } = TimeSpan.FromSeconds(2);
+    // #7698 S2b: the folder holding the person's config.json; while a channel watches, a write to it is rechecked after ConfigSettle.
+    public string? ConfigFolder { get; init; }
+    public TimeSpan ConfigSettle { get; init; } = TimeSpan.FromSeconds(1);
 
     // Test-only: runs before each folder is checked, where a test holds the pass as a stuck git would.
     internal Action<string?, CancellationToken>? BeforeFolderCheck { get; init; }
@@ -358,8 +369,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         trustAnswers = new OutcomeMemory<TrustAnswerResult>(options.Time, options.RememberFor, deliveryGate,
             () => new TrustAnswerResult(TrustAnswerOutcome.Refused, "the host is preparing a departure"));
         remoteFolderTrust = options.Config.RemoteFolderTrust;
-        TrustDevices = options.Config.RemoteFolderTrustDevices;
+        trustDevices = new HashSet<string>(options.Config.RemoteFolderTrustDevices, StringComparer.Ordinal);
         queue = new(options.Time, options.Config.QueueMax, options.Config.QueueWait);
+        if (source is not null)
+        {
+            source.Changed += (_, change) => { if (Moved(change)) { OptionsStale(); } };
+        }
     }
 
     LaunchConfig Config => options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config;
@@ -499,7 +514,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public bool RemoteFolderTrust
     {
         get => Volatile.Read(ref remoteFolderTrust);
-        set => Volatile.Write(ref remoteFolderTrust, value);
+        set
+        {
+            var was = Volatile.Read(ref remoteFolderTrust);
+            Volatile.Write(ref remoteFolderTrust, value);
+            if (was != value) { OptionsStale(); }
+        }
     }
 
     bool remoteFolderTrust;
@@ -511,7 +531,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public IReadOnlyCollection<string> TrustDevices
     {
         get => Volatile.Read(ref trustDevices);
-        set => Volatile.Write(ref trustDevices, new HashSet<string>(value, StringComparer.Ordinal));
+        set
+        {
+            var now = new HashSet<string>(value, StringComparer.Ordinal);
+            if (!Interlocked.Exchange(ref trustDevices, now).ToHashSet(StringComparer.Ordinal).SetEquals(now)) { OptionsStale(); }
+        }
     }
 
     IReadOnlyCollection<string> trustDevices = new HashSet<string>(StringComparer.Ordinal);
@@ -527,7 +551,164 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     internal async Task<Resolved> OptionsResolvedAsync(CancellationToken cancellationToken = default)
     {
         using var budget = new CancellationTokenSource(options.OptionsBudget, options.Time);
-        return await ResolveAsync(cancellationToken, logged: true, budget.Token);
+        int before;
+        lock (versionGate) { before = optionsVersion; }
+        var resolved = await ResolveAsync(cancellationToken, logged: true, budget.Token);
+        return resolved with { Options = resolved.Options with { Version = Compared(before, resolved.Options) } };
+    }
+
+    int Compared(int before, LaunchOptions answer)
+    {
+        var content = System.Text.Json.JsonSerializer.Serialize(answer, ProtocolJson.Options);
+        lock (versionGate)
+        {
+            // Moved while this was read: stamped as it was asked, so the notice of the move makes a client ask again.
+            if (optionsVersion != before) { return before; }
+            if (answered is not null && answered != content) { OptionsStale(); }
+            answered = content;
+            return optionsVersion;
+        }
+    }
+
+    // #7698 S2b: what no event marks (an agent put on PATH, git approval, input ownership) is found when launch.options is next
+    // asked, never on a timer (#7698 bans fixed max-age rescans); config.json is read again ConfigSettle after it is written while
+    // any channel watches. A read that fails or leaves sessions out changes nothing. The watch stops with the last watcher.
+    bool watching;
+    ITimer? settle;
+    FileSystemWatcher? configWatch;
+    int rechecks;
+
+    internal bool Rechecking => Volatile.Read(ref rechecks) > 0;
+
+    internal bool ConfigSettling { get { lock (versionGate) { return settle is not null; } } }
+
+    // #7698 S3 turns this on, announcing LaunchProtocol.Notice in hello; until then the notice is sent but not advertised.
+    public bool Notices => false;
+
+    public void Watched(int count)
+    {
+        lock (versionGate)
+        {
+            if (count > 0 && !watching)
+            {
+                watching = true;
+                configWatch = WatchConfig();
+            }
+            else if (count <= 0 && watching)
+            {
+                settle?.Dispose();
+                configWatch?.Dispose();
+                (watching, settle, configWatch) = (false, null, null);
+            }
+        }
+    }
+
+    FileSystemWatcher? WatchConfig()
+    {
+        if (options.ConfigFolder is not { } folder) { return null; }
+        try
+        {
+            var watch = new FileSystemWatcher(folder, "config.json") { NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName };
+            FileSystemEventHandler written = (_, _) => Settle();
+            watch.Changed += written;
+            watch.Created += written;
+            watch.Deleted += written;
+            watch.Renamed += (_, _) => Settle();
+            watch.EnableRaisingEvents = true;
+            return watch;
+        }
+        catch (Exception e) when (e is IOException or ArgumentException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            log($"launch.options: config.json is not watched ({e.GetType().Name}); its changes are found when launch.options is next asked");
+            return null;
+        }
+    }
+
+    void Settle()
+    {
+        lock (versionGate)
+        {
+            if (!watching) { return; }
+            settle?.Dispose();
+            settle = options.Time.CreateTimer(_ => _ = RecheckAsync(), null, options.ConfigSettle, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    // One read at a time; a recheck asked for during one runs once more after it, so a write it may have missed is read.
+    internal async Task RecheckAsync()
+    {
+        if (Interlocked.Increment(ref rechecks) > 1) { return; }
+        while (true)
+        {
+            try
+            {
+                using var budget = new CancellationTokenSource(options.OptionsBudget, options.Time);
+                int before;
+                lock (versionGate) { before = optionsVersion; }
+                var resolved = await ResolveAsync(CancellationToken.None, budget: budget.Token);
+                if (resolved.Omitted is null) { Compared(before, resolved.Options); }
+            }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"launch.options: a recheck failed: {e.GetType().Name}"); }
+            if (Interlocked.CompareExchange(ref rechecks, 0, 1) == 1) { return; }
+            Interlocked.Exchange(ref rechecks, 1);
+        }
+    }
+
+    // #7698 S2: launch.options' version (docs/protocol/v1-launch.md, Change notice). An evented input bumps it at once; each ask
+    // also compares its answer with the last one and bumps when it differs, which catches an input not evented yet (#7698 S2b).
+    public event Action<int>? OptionsChanged;
+    readonly Lock versionGate = new();
+    int optionsVersion = 1;
+    string? answered;
+    ITimer? notice;
+    readonly Dictionary<string, string?> models = new(StringComparer.Ordinal);
+
+    internal void OptionsStale()
+    {
+        lock (versionGate)
+        {
+            optionsVersion++;
+            answered = null;
+            notice ??= options.Time.CreateTimer(_ => Notify(), null, options.NoticeDelay, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    void Notify()
+    {
+        int version;
+        lock (versionGate) { notice?.Dispose(); notice = null; version = optionsVersion; }
+        try { OptionsChanged?.Invoke(version); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch.options: a change notice failed: {e.GetType().Name}"); }
+    }
+
+    // #7698 S2b: a change no event marks, at the time it is due (a trust question stops making the machine busy after TrustBusyFor).
+    readonly List<ITimer> due = [];
+
+    void StaleAt(DateTimeOffset at)
+    {
+        lock (versionGate)
+        {
+            ITimer? timer = null;
+            timer = options.Time.CreateTimer(_ =>
+            {
+                lock (versionGate) { if (timer is not null && due.Remove(timer)) { timer.Dispose(); } }
+                OptionsStale();
+            }, null, (at - options.Time.GetUtcNow()).Add(TimeSpan.FromMilliseconds(1)) is { Ticks: > 0 } wait ? wait : TimeSpan.FromMilliseconds(1), Timeout.InfiniteTimeSpan);
+            due.Add(timer);
+        }
+    }
+
+    // A session that came, went or changed model: the resumable list and each agent's models follow the live sessions.
+    bool Moved(SessionChange change)
+    {
+        lock (versionGate)
+        {
+            if (change.Kind == SessionChangeKind.Removed) { return models.Remove(change.Id); }
+            var model = change.Session?.Model;
+            if (models.TryGetValue(change.Id, out var was) && was == model) { return false; }
+            models[change.Id] = model;
+            return true;
+        }
     }
 
     // Resumable sessions left out because their folders were not checked in time.
@@ -634,8 +815,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Trust = TrustQuestions() is { Count: > 0 } trust ? trust : null,
             ResumableIncomplete = omitted is { Count: >= 1 } ? new ResumableIncomplete(omitted.Count, omitted.Reason) : null,
         };
-        // #8558: a headless session cannot answer permission prompts, so the tick is offered with Allow all only.
-        if (result.Headless == true) { result = result with { HeadlessPermissions = LaunchProtocol.AllowAll }; }
+        // #8558: where a headless session cannot answer permission prompts, the tick is offered with Allow all only (N7c2: else with either).
+        if (result.Headless == true && options.Headless?.AnswersPermissions != true) { result = result with { HeadlessPermissions = LaunchProtocol.AllowAll }; }
         // Within its budget, losing the oldest resumable sessions first, then the longest lists.
         while (ProtocolJson.ByteCount(result) > LaunchProtocol.MaxOptionsBytes && result.Resumable.Count > 0)
         {
@@ -1363,14 +1544,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         : request.Attachments is { Count: > 0 } ? "it has attachments"
         : plan.Role is not null ? "a worker role runs typed (launch.workerMcp)"
         : plan.AgentScope is not null ? "the agent launch scope runs typed"
-        : !plan.AllowAll ? AskTyped
+        : !plan.AllowAll && !options.Headless.AnswersPermissions ? AskTyped
         : request.Profile is not null || request.McpProfiles is { Count: > 0 } ? "a launch profile or MCP profiles"
         // Last: it may open the headless store, so a launch that is typed anyway never touches it.
         : options.Headless.Admits();
 
-    // #8539: a headless session's permission requests are not routed (AnswerService answers only its forms), so an Ask session would wait on
-    // its first prompt for good. Until they are, Ask runs typed by default, and an asked-for headless Ask launch, or converting an Ask
-    // session to headless, is refused.
+    // #8539: on a headless path whose keepers do not answer permission prompts (IHeadlessLauncher.AnswersPermissions), an Ask session would
+    // wait on its first prompt for good. There Ask runs typed by default, and an asked-for headless Ask launch, or converting an Ask session to
+    // headless, is refused. N7c2: where they do, Ask runs headless and each prompt is answered by a person through the inbox (N7c1).
     const string AskTyped = "permissions are ask (a headless session cannot answer permission prompts yet)";
     const string AskCannotAnswer = "a headless session cannot answer permission prompts yet";
     const string AskRefused = AskCannotAnswer + "; launch it with permissions allowAll, or typed; nothing was started";
@@ -1390,7 +1571,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (plan.AgentScope is not null) { return Refused("a headless session cannot be given the agent launch scope yet; nothing was started"); }
         // launch.workerMcp narrows a role's MCP servers by Copilot's command line (#1525), which the keeper's ACP runtime does not take yet.
         if (plan.Role is not null) { return Refused("a headless session cannot take a worker role yet (launch.workerMcp is not applied to it); nothing was started"); }
-        if (!plan.AllowAll) { return Refused(AskRefused); }
+        if (!plan.AllowAll && !headless.AnswersPermissions) { return Refused(AskRefused); }
         var launched = new LaunchedWith
         {
             Agent = plan.Launcher.Id,
@@ -1678,8 +1859,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // Convert to headless (inbox-contract §7.6): a typed Copilot session this host sees is ended at its console and resumed by a keeper that
-    // loads it, in the folder and with the model it ran with, with Allow all (what this host launched it with; a session started by hand
-    // asks, and one that asks is refused: #8539), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
+    // loads it, in the folder and with the model it ran with, and its permissions (Allow all, what this host launched it with; a session
+    // started by hand asks, and one that asks is refused where the keepers cannot answer its prompts: #8539, N7c2), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
     // (StopService.ExitToHeadlessAsync); nothing is typed unless the account check passes first. Null once the keeper loaded the session;
     // otherwise why not. Refused before /exit, the session is untouched; its console gone but not adopted, it is simply ended, resumable at
     // the machine; adopted, a resume that fails is given up as an update's is (the session's error raised). hold, when given, refuses while
@@ -1692,7 +1873,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // Checked before /exit, as a launch is: launching turned off, or no reply path, leaves the console as it is.
         if (!Config.Enabled) { return KillSwitchCode; }
         if (ReplyPathNotReady() is not null) { return "reply-path-not-ready"; }
-        if (!allowAll) { return AskNotConverted; }
+        if (!allowAll && !headless.AnswersPermissions) { return AskNotConverted; }
         if (source.Get(sessionId) is not { Agent: AgentKind.Copilot } session) { return "session-ended"; }
         if (session.Cwd is not { } cwd || !Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) { return "folder-unknown"; }
         var key = Guid.NewGuid();
@@ -2741,12 +2922,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                         // it names are one value, so nobody ever sees one with the other's words.
                         var was = p.Trust;
                         p.Trust = was is not null && StartupQuestions.SameQuestion(read, was.Screen) ? was with { Screen = read } : new TrustSnapshot(Guid.NewGuid().ToString(), read);
+                        if (p.Trust.Id != was?.Id) { OptionsStale(); }
                     }
                     if (question != p.Question && !p.Closed)
                     {
                         // Before the question is listed: when it first asked is what its one notice is kept by.
                         if (question == StartupQuestion.Trust) { p.TrustAt ??= now; }
                         p.Question = question;
+                        OptionsStale();
+                        if (p.TrustAt is { } asked) { StaleAt(asked + options.TrustBusyFor); }
                         if (question == StartupQuestion.Trust)
                         {
                             p.TrustAt ??= now;
@@ -2822,6 +3006,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             lock (pendingGate)
             {
                 pending.Remove(p);
+                OptionsStale();
                 if (asking is not null) { leftAsking.Add((p, asking)); full = leftAsking.Count > options.MostLeftListed; }
                 if (unready is not null && alive is not null && !p.RegisteredLate)
                 {
@@ -2989,6 +3174,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 lost = !pending.Remove(p);
                 if (!lost)
                 {
+                    OptionsStale();
                     p.Ready = true;
                     p.RegisteredLate = true;
                     neverReady.Remove(sessionId);
@@ -3514,6 +3700,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 // Quit can come back after this with the question it read, and set it again (#416).
                 p.Closed = true;
                 p.Question = StartupQuestion.None;
+                OptionsStale();
                 return new TrustAnswerResult(TrustAnswerOutcome.Declined, $"{label} was not trusted with {p.Where}, and closed; nothing was launched");
             }
         }
