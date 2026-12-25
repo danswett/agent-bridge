@@ -1097,7 +1097,9 @@ async Task<int> ServeAsync(HostHandover handover)
         stopIntents: AgentBridge.Host.Reaping.SessionReaperStopIntents.Cached(agentAudit, TimeProvider.System),
         // #9062 B2c: bound when the activation is minted, so only with rosterDurableErrorV1 (off today); read by nothing yet.
         activated: (id, process, activation) =>
-            fleetLaunches is not { } launches || AgentBridge.Host.Fleet.FleetLaunchBinding.Settle(fleetAssignments, launches.All(), launches.OwnProcess, id, process, activation));
+            fleetLaunches is not { } launches || AgentBridge.Host.Fleet.FleetLaunchBinding.Settle(fleetAssignments, launches.All(), launches.OwnProcess, id, process, activation),
+        // N10b (#9758): a headless session's context use, from its keeper's fresh usage report.
+        contextUse: id => headless.Channels.ContextOf(id, DateTimeOffset.UtcNow));
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetPublication.Published = rosterStats.Published;
     fleetNames.Committed += fleetPublication.MetadataCommitted;
