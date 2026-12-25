@@ -17,7 +17,7 @@
 import { h, icon } from './dom.js';
 import { designIcon } from './glyph.js';
 import { utf8Bytes } from '../answers.js';
-import { LongReply, ReplyLimits, checkReply, longReply, replyRequest } from '../replies.js';
+import { LongReply, ReplyLimits, checkReply, longReply, replyRequest, urgentNote } from '../replies.js';
 import { AttachmentLimits, describeSize, prepareAttachment } from '../attachments.js';
 import { CANCELLED } from '../reply-service.js';
 import { replyReturnSends, replyReturnHint } from './reply-return.js';
@@ -638,12 +638,8 @@ export class ReplyBox {
     if (entry?.state === 'done' && this.#sent?.request === entry.request) {
       const accepted = ['delivered', 'queued'].includes(entry.outcome);
       if (accepted) {
-        // The agent's own stage comes first: queued by the agent is queued, whatever the mode says.
-        // Otherwise queued unless it says otherwise: a host that can't queue steers, never silently.
-        const agentQueued = entry.detail?.stage === 'queued';
-        const steered = !agentQueued && (entry.detail?.mode ?? 'steer') === 'steer';
-        e.urgentNote.textContent = agentQueued ? 'Queued for after the current turn' : !steered ? '' : this.#sent.urgent ? 'Sent as urgent' : "Sent as urgent: this machine can't queue it";
-        e.urgentNote.hidden = !agentQueued && !steered;
+        e.urgentNote.textContent = urgentNote(entry.detail, this.#sent.urgent);
+        e.urgentNote.hidden = !e.urgentNote.textContent;
         // Accepted: what went comes out of the box, and only that. Anything typed while it was
         // on its way stays; a box no longer beginning with it has been rewritten, and is kept.
         const value = e.input.value;

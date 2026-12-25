@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LongReply, ReplyLimits, checkReply, longReply, longReplyNote, replyRequest, typedForm } from '../../js/replies.js';
+import { LongReply, ReplyLimits, checkReply, longReply, longReplyNote, replyRequest, typedForm, urgentNote } from '../../js/replies.js';
 import { ReplyService } from '../../js/reply-service.js';
 import { HostClient, HostError } from '../../js/host-client.js';
 import { readReplyResult } from '../../js/protocol.js';
@@ -285,4 +285,13 @@ test('a reply carries its mode, and a result keeps only queue or steer', () => {
   // An agent's own queue (stage "queued") survives on a delivered reply.
   assert.equal(readReplyResult({ outcome: 'delivered', stage: 'queued' }).stage, 'queued');
   assert.equal(readReplyResult({ outcome: 'delivered', stage: 'typed' }).stage, null);
+});
+
+test('the note says how a reply went: steer wins, only the agent queuing it says queued', () => {
+  assert.equal(urgentNote({ outcome: 'delivered', mode: 'steer', stage: 'queued' }, true), 'Sent as urgent');
+  assert.equal(urgentNote({ outcome: 'delivered', stage: 'queued' }, true), 'Queued for after the current turn');
+  assert.equal(urgentNote({ outcome: 'delivered', mode: 'queue', stage: 'queued' }, false), 'Queued for after the current turn');
+  assert.equal(urgentNote({ outcome: 'delivered', mode: 'queue' }, false), '');
+  assert.equal(urgentNote({ outcome: 'delivered', mode: 'steer' }, true), 'Sent as urgent');
+  assert.equal(urgentNote({ outcome: 'delivered' }, false), "Sent as urgent: this machine can't queue it");
 });

@@ -69,3 +69,12 @@ export const replyRequest = ({ sessionId, request, text, attachments = [], mode 
 // What the host will type: every control character and line or paragraph separator is a
 // space, so a reply always arrives as one line (InjectableText.Collapse in C#).
 export const typedForm = (text) => text.replace(/[\p{Cc}\u2028\u2029]/gu, ' ');
+
+// The note under the box once a reply is accepted (#6850), or '' for none. A steer mode wins; a
+// result stage "queued" without one is the agent's own queue; a host with no mode can't queue, so
+// it steers, never silently.
+export const urgentNote = (result, urgent) => {
+  const steered = (result?.mode ?? (result?.stage === 'queued' ? 'queue' : 'steer')) === 'steer';
+  const agentQueued = !steered && result?.stage === 'queued';
+  return agentQueued ? 'Queued for after the current turn' : !steered ? '' : urgent ? 'Sent as urgent' : "Sent as urgent: this machine can't queue it";
+};
