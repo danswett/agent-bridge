@@ -264,7 +264,8 @@ public sealed class OrderRoaming
 
     public void Tick()
     {
-        if (sync is { } s) { _ = Settle(s.Pull(), run); _ = Serve(run); }
+        // One poll at a time: a pull queued behind the last would loop it and hide that cycle's failure.
+        if (sync is { } s) { if (polling is null or { IsCompleted: true }) { polling = Settle(s.Pull(), run); } _ = Serve(run); }
         else if (Enabled && where is { Account: not null, Identity: not null } && !starting) { _ = Begin(); }
     }
 
@@ -372,7 +373,7 @@ public sealed class OrderRoaming
         if (floors?.Epoch != epochKey.Epoch) { floors = new(epochKey.Epoch); }
         var sealer = new OrderSealer(epochKey, account, identity.DeviceId, floors, time);
         sync = new(new CommitTransport(new OrderTransport(guarded), sealer), sealer, guarded, time);
-        await Settle(sync.Pull(), mine);
+        await (polling = Settle(sync.Pull(), mine));
     }
 
     // A holder's keyring pass while synced, so a device that joins later is wrapped to.
@@ -395,6 +396,7 @@ public sealed class OrderRoaming
     // The account whose key this device's own wrap is known to back on the relay (account-key.md §4). Until a pass sees
     // that wrap, the kept key may be the only copy (a staged create, or a self-wrap that failed), so Stop keeps it.
     string? backed;
+    Task? polling;
 
     async Task Backed(Guarded guarded, AccountKeyringIdentity identity, string account, int mine)
     {
@@ -491,7 +493,7 @@ public sealed class OrderRoaming
     void End()
     {
         run++;
-        (starting, sync) = (false, null);
+        (starting, sync, polling) = (false, null, null);
         pushTimer?.Dispose();
         pushTimer = null;
     }
