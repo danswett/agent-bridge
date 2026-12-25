@@ -23,6 +23,8 @@ internal sealed unsafe partial class OnScreenWatch : IDisposable
     // Hooked only while covered: any window moving or reordering may uncover it.
     nint moves, reorders;
 
+    // Every one of its events hooked: only then is it told of each change, and Cloaked or Covered ever set.
+    public bool Watched { get; }
     public bool Cloaked { get; private set; }
     public bool Covered { get; private set; }
     // Cloaked or covered changed; raised on the UI thread, which hooked the events.
@@ -37,13 +39,15 @@ internal sealed unsafe partial class OnScreenWatch : IDisposable
         Hook(SystemMinimizeStart, SystemMinimizeEnd);
         Hook(ObjectDestroy, ObjectHide);
         Hook(ObjectCloaked, ObjectUncloaked);
+        Watched = hooks.Count == 5;
         Refresh();
     }
 
     // Worked out again, quietly: for the window's own shown, hidden, minimised or restored.
     public void Refresh()
     {
-        var shown = IsWindowVisible(hwnd) && !IsIconic(hwnd);
+        // Unwatched, nothing would say it was uncloaked or uncovered: it counts as seen.
+        var shown = Watched && IsWindowVisible(hwnd) && !IsIconic(hwnd);
         var cloaked = shown && IsCloaked(hwnd);
         var covered = shown && !cloaked && IsCovered();
         Cloaked = cloaked;

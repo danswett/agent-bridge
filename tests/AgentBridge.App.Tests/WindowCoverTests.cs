@@ -13,7 +13,20 @@ public sealed class WindowCoverTests
     [InlineData(true, false, true, false, false)] // cloaked, on another desktop
     [InlineData(true, false, false, true, false)] // wholly covered
     public void Each_state_feeds_the_one_signal(bool visible, bool minimised, bool cloaked, bool covered, bool seen) =>
-        Assert.Equal(seen, WindowCover.OnScreen(visible, minimised, cloaked, covered));
+        Assert.Equal(seen, WindowCover.OnScreen(visible, minimised, watched: true, cloaked, covered));
+
+    // A window whose events could not all be hooked has nothing to say it was uncloaked or uncovered: what it last
+    // read counts for nothing, and it is seen while shown, so updates never stop with nothing to start them again.
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    public void Unwatched_a_cloaked_or_covered_reading_counts_as_seen(bool cloaked, bool covered, bool seen)
+    {
+        Assert.Equal(seen, WindowCover.OnScreen(visible: true, minimised: false, watched: false, cloaked, covered));
+        Assert.False(WindowCover.OnScreen(visible: false, minimised: false, watched: false, cloaked, covered));
+        Assert.False(WindowCover.OnScreen(visible: true, minimised: true, watched: false, cloaked, covered));
+    }
 
     [Fact]
     public void A_window_wholly_under_one_window_or_several_together_is_covered()

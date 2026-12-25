@@ -8,8 +8,10 @@ public static class WindowCover
     // Past this many pieces left uncovered the window is taken as seen rather than worked out further.
     const int MostPieces = 256;
 
-    public static bool OnScreen(bool visible, bool minimised, bool cloaked, bool covered) =>
-        visible && !minimised && !cloaked && !covered;
+    // Cloaked and covered count only while watched, every window event hooked: else nothing would say when they
+    // end, and a window taken for unseen would never be updated again.
+    public static bool OnScreen(bool visible, bool minimised, bool watched, bool cloaked, bool covered) =>
+        visible && !minimised && (!watched || (!cloaked && !covered));
 
     // Wholly under the windows above it: nothing of it is left once each one's rectangle is taken away.
     public static bool Covered(PixelRect window, IEnumerable<PixelRect> above)

@@ -506,7 +506,7 @@ public sealed partial class MainWindow : Window
         var minimised = AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized };
         open = AppWindow.IsVisible && !minimised;
         watch?.Refresh();
-        var shown = WindowCover.OnScreen(AppWindow.IsVisible, minimised, watch?.Cloaked == true, watch?.Covered == true);
+        var shown = WindowCover.OnScreen(AppWindow.IsVisible, minimised, watch?.Watched == true, watch?.Cloaked == true, watch?.Covered == true);
         var was = seen;
         seen = shown;
         if (was != shown) { OnScreenChanged?.Invoke(shown); }
