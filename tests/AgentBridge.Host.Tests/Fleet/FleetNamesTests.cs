@@ -103,16 +103,21 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
     {
         var events = Path.Combine(fixture.CopilotHome, "session-state", Id, "events.jsonl");
         Fixture.Append(events, Copilot.User("go", 5), Copilot.TurnStart(6), Copilot.ToolStart("q1", "ask_user", new { message = "Which?" }, 7));
-        bool? open = null;
+        (bool, DateTimeOffset)? open = null;
         var asked = new List<(string, string)>();
         source.KeeperFormOpen = (id, question) => { asked.Add((id, question)); return open; };
+        var after = DateTimeOffset.UtcNow.AddYears(1);
         await source.RefreshAsync();
         Assert.Equal((SessionStatus.Waiting, "q1"), (source.Get(Id)!.Status, source.Get(Id)!.Question?.Id));
         Assert.Contains((Id, "q1"), asked);
-        open = true;
+        open = (true, after);
         await source.KeeperQuestionChangedAsync(Id);
         Assert.Equal((SessionStatus.Waiting, "q1"), (source.Get(Id)!.Status, source.Get(Id)!.Question?.Id));
-        open = false;
+        // A report before the form was asked may not have seen it yet: the event log's stands.
+        open = (false, DateTimeOffset.UnixEpoch);
+        await source.KeeperQuestionChangedAsync(Id);
+        Assert.Equal((SessionStatus.Waiting, "q1"), (source.Get(Id)!.Status, source.Get(Id)!.Question?.Id));
+        open = (false, after);
         await source.KeeperQuestionChangedAsync(Id);
         var s = source.Get(Id)!;
         Assert.Equal((SessionStatus.Working, null, null), (s.Status, s.Question, s.WaitingOn));

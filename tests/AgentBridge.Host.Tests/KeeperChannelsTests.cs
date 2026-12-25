@@ -347,7 +347,7 @@ public sealed class KeeperChannelsTests
         }
 
         channels.Report(keeper, With(null, $"\"{q:D}\""), now);
-        Assert.Equal(q, channels.OpenQuestionOf(Session, now));
+        Assert.Equal((q, now), channels.OpenQuestionReportOf(Session, now));
 
         // N8 (#8288 row 8): a change in it is said, so the list is made again; the same again is not.
         var changed = new List<Guid>();
