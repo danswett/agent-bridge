@@ -40,7 +40,7 @@ export const Events = Object.freeze({
   helloChanged: 'hello.changed',
 });
 
-export const Capabilities = Object.freeze({ helloChanged: 'hello.changed', sessionsRead: 'sessions.read', sessionsPatch: 'sessions.patch', sessionsHandles: 'sessions.handles', sessionsAnswer: 'sessions.answer', sessionsReply: 'sessions.reply', sessionsAttach: 'sessions.attach', sessionsAttachBlob: 'sessions.attach.blob', sessionsStop: 'sessions.stop', sessionsApprove: 'sessions.approve', sessionsProgress: 'sessions.progress', sessionsFocus: 'sessions.focus', sessionsHistory: 'sessions.history', push: 'push' });
+export const Capabilities = Object.freeze({ helloChanged: 'hello.changed', sessionsRead: 'sessions.read', sessionsPatch: 'sessions.patch', sessionsHandles: 'sessions.handles', sessionsAnswer: 'sessions.answer', sessionsReply: 'sessions.reply', sessionsAttach: 'sessions.attach', sessionsAttachBlob: 'sessions.attach.blob', sessionsStop: 'sessions.stop', sessionsApprove: 'sessions.approve', sessionsProgress: 'sessions.progress', sessionsFocus: 'sessions.focus', sessionsHistory: 'sessions.history', sessionsHistoryReplies: 'sessions.history.replies', push: 'push' });
 
 export const Outcomes = Object.freeze(['delivered', 'unconfirmed', 'stale', 'busy', 'refused']);
 
@@ -374,6 +374,13 @@ export function readSession(raw) {
       oldestPendingAt: str(s.queueDeferral.oldestPendingAt),
       oldestAgeSeconds: num(s.queueDeferral.oldestAgeSeconds),
     } : null,
+    // A whole held count and a readable time, else none: the row (details-rows.js) shows nothing it can't say.
+    mailboxStuck: obj(s.mailboxStuck) && Number.isSafeInteger(s.mailboxStuck.held) && s.mailboxStuck.held > 0 &&
+      str(s.mailboxStuck.since) && !Number.isNaN(Date.parse(s.mailboxStuck.since)) ? {
+      reason: str(s.mailboxStuck.reason) ?? '',
+      held: s.mailboxStuck.held,
+      since: s.mailboxStuck.since,
+    } : null,
   };
 }
 
@@ -413,7 +420,8 @@ export const TimingStages = Object.freeze(['typed', 'recorded', 'confirmed']);
 export const AnswerStages = Object.freeze(['typed', 'recorded']);
 export function readAnswerResult(raw) {
   const r = obj(raw) ?? {};
-  const outcome = readOutcome(r.outcome);
+  // queued: a headless session's inbox holds it (v1-sessions.md); its session's next step takes it.
+  const outcome = r.outcome === 'queued' ? 'queued' : readOutcome(r.outcome);
   const stage = outcome === 'unconfirmed' && r.stage != null ? tolerant(AnswerStages, 'typed')(r.stage) : null;
   const code = resultAnswerReason(outcome, r.code);
   const timings = Object.entries(obj(r.timings) ?? {}).filter(([what, ms]) => TimingStages.includes(what) && Number.isFinite(ms) && ms >= 0);
@@ -430,7 +438,6 @@ export function readReplyAttachmentBinding(raw) {
 
 export function readReplyResult(raw) {
   const result = readAnswerResult(raw);
-  if (raw?.outcome === 'queued') { result.outcome = 'queued'; result.stage = null; }
   const bindings = Array.isArray(raw?.attachments) ? raw.attachments.map(readReplyAttachmentBinding) : null;
   return { ...result, ...(bindings && bindings.every(Boolean) ? { attachments: bindings } : {}) };
 }

@@ -429,6 +429,10 @@ public sealed record Session
     // Host-only, never sent here: when activity.turn's record was written, the fleet roster's turn.startedAt (#5728). Null with no turn id.
     [JsonIgnore]
     public DateTimeOffset? TurnStartedAt { get; init; }
+    // Host-only, never sent here: the newest record of the session's own work (a prompt, a reply, a tool result), the fleet roster's
+    // lastActivityAt (#5728). AnsweredAt is its lastProgressAt.
+    [JsonIgnore]
+    public DateTimeOffset? LastActivityAt { get; init; }
     // Host-only, never sent here: the title a person gave the session (Copilot's workspace.yaml name with user_named: true,
     // Claude's custom title), never one made from the conversation. The fleet roster publishes it as the session's name when
     // no fleet name is set (owner P0, Dec 13 19:05).
@@ -508,10 +512,15 @@ public sealed record Session
     // Opt-in session.get only: not part of list pages or subscriptions.
     public SessionQueue? Queue { get; init; }
     public QueueDeferral? QueueDeferral { get; init; }
+    // The host's mailbox has held this session's agent and system mail, untyped, past its stuck time (owner HOLD). Absent otherwise.
+    public MailboxStuck? MailboxStuck { get; init; }
 
     // The list and event form: everything but the tool history.
     public Session WithoutHistory() => Activity.History is null ? this : this with { Activity = Activity with { History = null } };
 }
+
+// session.mailboxStuck (v1-sessions.md): why the hold stands (reader-unproven, probe-unfit, mailbox-unfiled), the mail held now and since when.
+public sealed record MailboxStuck(string Reason, int Held, DateTimeOffset Since);
 
 public sealed record QueueDeferral(string Reason, DateTimeOffset Since, DateTimeOffset OldestPendingAt,
     long OldestAgeSeconds, bool DraftBlocked)
@@ -698,6 +707,10 @@ public sealed record Question
     [Strict(Strictness.Security)]
     public IReadOnlyList<Field> Fields { get; init; } = [];
     public required DateTimeOffset AskedAt { get; init; }
+    // Set by the host when the line that asked it carried no time, so AskedAt is only when the host
+    // read it: a healed answer ledger then takes the question as asked by its floor. Never sent.
+    [JsonIgnore]
+    public bool AskedAtGuessed { get; init; }
     // Set when the host had to cut the message or drop the fields to fit the size budget;
     // a client then says to answer at the machine instead.
     [Strict(Strictness.Security)]
@@ -893,6 +906,13 @@ public sealed record AnswerRequest
     // With Approve on a question that has Escaped: the command the person's device signed when they
     // pressed the confirmation (EscapedApproval). Only a host's relay channel acts on one.
     public SignedCommand? Confirm { get; init; }
+    // The Digest of the whole question (session.question) the person answered, when the one listed
+    // was cut to fit: the host then checks the answer against that whole question (#1010). Sent only
+    // to a host offering sessions.question.
+    public string? Whole { get; init; }
+    // With Approve on a question that has Input: QuestionInputs.Shown of the Input the client showed the person. Without it, or for
+    // other text, the host refuses Approve (P6a): a client that does not render Input must not approve what the person never saw.
+    public string? InputShown { get; init; }
 }
 
 public sealed record AnswerResult(AnswerOutcome Outcome, string? Reason = null, AnswerStage? Stage = null)
@@ -1085,6 +1105,9 @@ public sealed record ReplyResult(AnswerOutcome Outcome, string? Reason = null)
     public ReplyRefusal Refusal { get; init; }
     [JsonIgnore]
     public ReplyKeyDisposition KeyDisposition { get; init; }
+    // #8437: refused because a file could not be claimed, staged or mentioned (an agent's send with files says attachmentFailed). Host-only.
+    [JsonIgnore]
+    public bool AttachmentFailed { get; init; }
     // Refusal is advice to callers, not part of the result's identity.
     public bool Equals(ReplyResult? other) => other is not null && Outcome == other.Outcome && Reason == other.Reason && Mode == other.Mode && Stage == other.Stage && Equals(Timings, other.Timings) && Equals(Attachments, other.Attachments) && Equals(Cleared, other.Cleared);
     public override int GetHashCode() => HashCode.Combine(Outcome, Reason, Mode, Stage, Timings, Attachments, Cleared);

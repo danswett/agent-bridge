@@ -49,7 +49,8 @@ public sealed class FleetCardsTests : IAsyncLifetime
         machines = new object[]
         {
             new { machine = Here, state = "online", machineName = "Studio", complete = true },
-            new { machine = There, state = "online", machineName = "Lab", complete = true },
+            new { machine = There, state = "online", machineName = "Lab", complete = true,
+                health = new { updateState = new { value = "pending", observedAt = DateTimeOffset.UtcNow } } },
             new { machine = Away, state = "offline", machineName = "Laptop", complete = false, lastSeen = "2026-12-15T21:58:00Z" },
         },
         sessions,
@@ -73,12 +74,14 @@ public sealed class FleetCardsTests : IAsyncLifetime
         Assert.Equal("Offline · last seen 2m ago", main.FleetCards[2].HealthText);
         Assert.Same(main.MachineRows.Single(r => r.Key == Machine.LocalKey), main.FleetCards[1].Actions);
 
-        // A read that fails keeps the same cards, with nothing confirmed and no rows.
+        // A read that fails keeps the same cards, with nothing confirmed and no rows; its update is not reported, and offers nothing.
         var lab = main.FleetCards[0];
+        Assert.Equal(("Update available", true), (lab.Updates, lab.UpdateOffered));
         roster = _ => throw new HostErrorException("refused: fleet.list is for an agent connection that has passed agent.hello");
         await main.ReadRosterAsync();
         Assert.Same(lab, main.FleetCards[0]);
         Assert.Equal((FleetViewModel.NotConfirmed, FleetViewModel.NotConfirmed), (lab.Line2, lab.RunningLine));
+        Assert.Equal((FleetViewModel.UpdatesNotReported, false), (lab.Updates, lab.UpdateOffered));
         Assert.Empty(lab.RunningRows);
         Assert.Equal("Last seen 2m ago", main.FleetCards[2].Line2);
     }
@@ -103,7 +106,6 @@ public sealed class FleetCardsTests : IAsyncLifetime
         gate.SetResult();
         await second;
         Assert.Equal(["Lab", "Studio", "Laptop"], main.FleetCards.Select(c => c.Name));
-        Assert.True(main.FleetCardsShown);
         Assert.Single(asked);
     }
 
@@ -215,33 +217,28 @@ public sealed class FleetCardsTests : IAsyncLifetime
         Assert.Equal((0, 0), (rows.Count, lab.PreviewSlots));
     }
 
-    // #7737 review: this app's connection makes an ordinary hello, so the host refuses fleet.list (FleetList.Authorize). The page keeps
-    // its machine rows and their summary until a roster is read; once one has been, a refusal keeps the cards, nothing confirmed.
+    // #8867: the roster is the page's only source, so there is no machine-row fallback. Until a roster is read the page has no cards
+    // and no summary (never the machine rows' count); once one has been, a refused read keeps the cards, nothing confirmed.
     [Fact]
-    public async Task A_refused_roster_keeps_the_machine_rows_until_one_is_read()
+    public async Task Until_a_roster_is_read_the_page_has_no_cards_and_no_summary()
     {
-        roster = _ => throw new HostErrorException("refused: fleet.list is for an agent connection that has passed agent.hello");
-        var raised = new List<string?>();
-        main.PropertyChanged += (_, e) => raised.Add(e.PropertyName);
+        roster = _ => throw new HostErrorException("refused: fleet.list");
         await main.ReadRosterAsync();
         Assert.Single(asked);
-        Assert.False(main.FleetCardsShown);
         Assert.Empty(main.FleetCards);
         Assert.NotEmpty(main.MachineRows);
-        Assert.Equal(main.FleetSummary, main.FleetPageSummary);
-        Assert.DoesNotContain(nameof(MainViewModel.FleetCardsShown), raised);
+        Assert.Equal("", main.FleetPageSummary);
 
         var refused = roster;
         roster = _ => Page(0, 1, 1, null, [S(Here, 1)]);
         await main.ReadRosterAsync();
-        Assert.True(main.FleetCardsShown);
-        Assert.Contains(nameof(MainViewModel.FleetCardsShown), raised);
         Assert.Equal(3, main.FleetCards.Count);
+        Assert.Equal("3 machines · 2 online", main.FleetPageSummary);
 
         roster = refused;
         await main.ReadRosterAsync();
-        Assert.True(main.FleetCardsShown);
         Assert.Equal(3, main.FleetCards.Count);
+        Assert.Equal("3 machines · 2 online", main.FleetPageSummary);
     }
 
     // Rule 5 (#7737 review): a Needs you row opens its session as the lane does (§6.1), by the roster's full session id; a row
