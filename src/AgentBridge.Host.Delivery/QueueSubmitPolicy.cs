@@ -32,15 +32,16 @@ internal static class QueueSubmitPolicy
         return new Restore(() => busyQueue.Value = prior);
     }
 
+    // #6805, owner Dec 11: the person's normal message to a working Copilot is enqueued at once, whatever copilotBusyQueue says.
     public static bool CanEnqueue(AgentKind agent, DeliveryTerminalKind kind, bool owner = false) =>
         Inputs.GetValueOrDefault(agent)?.Enqueue is not null &&
-        (Capabilities.GetValueOrDefault((agent, kind), QueueCapability.Unknown) == QueueCapability.Verified || (agent == AgentKind.Copilot && busyQueue.Value));
+        (Capabilities.GetValueOrDefault((agent, kind), QueueCapability.Unknown) == QueueCapability.Verified || (agent == AgentKind.Copilot && (busyQueue.Value || owner)));
 
     // The one key choice for agent messages and doorbell rings: an urgent send to a busy session that can queue steers (Enter) at
-    // most once a minute per session, and queues (Ctrl+Q for Copilot) after that.
+    // most once a minute per session, and queues (Ctrl+Q for Copilot) after that. The owner's urgent send keeps its steer.
     public static SubmitKey? Choose(SteerBudget steers, string session, AgentKind agent, DeliveryTerminalKind kind, bool? idle, bool? empty, bool urgent = false, bool owner = false)
     {
-        var key = Select(agent, kind, idle, empty, urgent);
+        var key = Select(agent, kind, idle, empty, urgent, owner);
         if (!urgent || idle != false || key is null || !CanEnqueue(agent, kind)) { return key; }
         return steers.TrySpend(session) ? key : Inputs[agent].Enqueue;
     }
@@ -52,7 +53,7 @@ internal static class QueueSubmitPolicy
         if (!Inputs.TryGetValue(agent, out var input) || empty != true || idle is null) { return null; }
         if (urgent) { return input.Steer; }
         if (idle == true) { return SubmitKey.Enter; }
-        return CanEnqueue(agent, kind) ? input.Enqueue : null;
+        return CanEnqueue(agent, kind, owner) ? input.Enqueue : null;
     }
 }
 
