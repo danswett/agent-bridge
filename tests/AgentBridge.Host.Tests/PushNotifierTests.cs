@@ -1096,12 +1096,108 @@ public sealed class PushNotifierTests : IDisposable
         Subscribe(Phone);
 
         notifier.NotifyWatch("1 session needs you", "1 waiting at a prompt: a");
-        notifier.NotifyHeld("Urgent mail is held behind a turn", "Held over 10 min: b");
+        notifier.NotifyHeld([new("b", "t1", true)]);
         await After(TimeSpan.FromSeconds(1));
 
         var sent = Received();
         Assert.Equal(["1 session needs you", "Urgent mail is held behind a turn"], sent.Select(r => r.Notification.GetProperty("title").GetString()).Order());
         Assert.All(sent, r => Assert.Equal(("question", "high"), (Kind(r.Notification), r.Urgency)));
+    }
+
+    // Loop report review: a held-mail notice waiting offline goes only for the turns still holding mail, and none if all have moved on.
+    [Fact]
+    public async Task A_queued_held_mail_notice_names_only_turns_still_holding_mail_and_is_dropped_when_none_do()
+    {
+        Start();
+        Subscribe(Phone);
+        var holding = new HashSet<(string, string)> { ("aaaaaaaa", "t1"), ("bbbbbbbb", "t2") };
+        notifier.StillHeld = d => holding.Contains((d.Session, d.Turn));
+        sender.Connected = false;
+        notifier.NotifyHeld([new("aaaaaaaa", "t1", true), new("bbbbbbbb", "t2", false)]);
+        holding.Remove(("aaaaaaaa", "t1"));
+        sender.Connected = true;
+        await notifier.PumpAsync();
+        var notice = Assert.Single(Received()).Notification;
+        Assert.Equal(("A turn may be looping", "Mail held over 10 min, may be looping: bbbbbbbb"),
+            (notice.GetProperty("title").GetString(), notice.GetProperty("body").GetString()));
+
+        sender.Connected = false;
+        notifier.NotifyHeld([new("bbbbbbbb", "t2", true)]);
+        holding.Clear();
+        sender.Connected = true;
+        await notifier.PumpAsync();
+        Assert.Single(Received());
+        Assert.Equal(0, notifier.Pending);
+    }
+
+    // Loop report review: a queued notice that named a turn urgent is downgraded once that turn's urgent mail has drained but other mail stays.
+    [Fact]
+    public async Task A_queued_held_mail_notice_is_downgraded_when_a_turn_no_longer_holds_urgent_mail()
+    {
+        Start();
+        Subscribe(Phone);
+        var urgent = true;
+        notifier.StillHeld = d => (d.Session, d.Turn) == ("aaaaaaaa", "t1");
+        notifier.StillUrgent = _ => urgent;
+        sender.Connected = false;
+        notifier.NotifyHeld([new("aaaaaaaa", "t1", true)]);
+        urgent = false;
+        sender.Connected = true;
+        await notifier.PumpAsync();
+
+        var notice = Assert.Single(Received()).Notification;
+        Assert.Equal(("A turn may be looping", "Mail held over 10 min, may be looping: aaaaaaaa"),
+            (notice.GetProperty("title").GetString(), notice.GetProperty("body").GetString()));
+    }
+
+    // Loop report review: a newer held-mail notice takes in the turns of one not yet sent, urgent first, so none is lost.
+    [Fact]
+    public async Task A_newer_held_mail_notice_merges_the_turns_of_one_not_yet_sent()
+    {
+        Start();
+        Subscribe(Phone);
+        sender.Connected = false;
+        notifier.NotifyHeld([new("aaaaaaaa", "t1", false)]);
+        notifier.NotifyHeld([new("bbbbbbbb", "t2", true)]);
+        Assert.Equal(1, notifier.Pending);
+        sender.Connected = true;
+        await notifier.PumpAsync();
+
+        var notice = Assert.Single(Received()).Notification;
+        Assert.Equal(("Urgent mail is held behind a turn", "Held over 10 min: bbbbbbbb; Mail held over 10 min, may be looping: aaaaaaaa"),
+            (notice.GetProperty("title").GetString(), notice.GetProperty("body").GetString()));
+    }
+
+    // #8151 review: a held-mail notice that fails while a newer one for the device is already waiting has its turns taken into
+    // that one, so a turn the loop report has marked told is never lost.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_held_mail_notice_that_fails_in_flight_hands_its_turns_to_the_newer_one_waiting(bool relayDown)
+    {
+        Start();
+        Subscribe(Phone);
+        var first = true;
+        sender.Respond = _ =>
+        {
+            if (!first) { return new PushResult(201, null); }
+            first = false;
+            notifier.NotifyHeld([new("bbbbbbbb", "t2", false)]);
+            return relayDown ? throw new IOException("relay connection ended") : new PushResult(503, "busy");
+        };
+        notifier.NotifyHeld([new("aaaaaaaa", "t1", true)]);
+        await notifier.PumpAsync();
+        if (relayDown)
+        {
+            notifier.Attach(sender);
+            await notifier.PumpAsync();
+        }
+        await After(TimeSpan.FromSeconds(30));
+
+        var notice = Assert.Single(Received()).Notification;
+        Assert.Equal(("Urgent mail is held behind a turn", "Held over 10 min: aaaaaaaa; Mail held over 10 min, may be looping: bbbbbbbb"),
+            (notice.GetProperty("title").GetString(), notice.GetProperty("body").GetString()));
+        Assert.Equal(0, notifier.Pending);
     }
 
     async Task QueuePromptWatch()
