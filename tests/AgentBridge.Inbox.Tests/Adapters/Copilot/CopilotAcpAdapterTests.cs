@@ -1136,7 +1136,7 @@ public sealed class CopilotAcpAdapterTests
     }
 
     // Live-shaped (CLI 1.0.125): the agent's own request id space, a tool call and three offered options.
-    void AskPermission(string id = "0", string session = "sess_1") => agent.Say($$$"""{"jsonrpc":"2.0","id":{{{id}}},"method":"session/request_permission","params":{"sessionId":"{{{session}}}","toolCall":{"toolCallId":"toolu_1","title":"Set-Content probe.txt hi","kind":"execute","status":"pending"},"options":[{"optionId":"allow_once","kind":"allow_once","name":"Allow once"},{"optionId":"allow_always","kind":"allow_always","name":"Always allow"},{"optionId":"reject_once","kind":"reject_once","name":"Deny"}]}}""");
+    void AskPermission(string id = "0", string session = "sess_1", string toolCall = "toolu_1") => agent.Say($$$"""{"jsonrpc":"2.0","id":{{{id}}},"method":"session/request_permission","params":{"sessionId":"{{{session}}}","toolCall":{"toolCallId":"{{{toolCall}}}","title":"Set-Content probe.txt hi","kind":"execute","status":"pending"},"options":[{"optionId":"allow_once","kind":"allow_once","name":"Allow once"},{"optionId":"allow_always","kind":"allow_always","name":"Always allow"},{"optionId":"reject_once","kind":"reject_once","name":"Deny"}]}}""");
     static Envelope Answer(Guid question, string option, OriginKind origin = OriginKind.Person, Guid? op = null) => Encoding.UTF8.GetBytes(option) is var bytes ? Envelope.Create(new(1, op ?? Guid.NewGuid(), "acct",
         new("ls", AddressMode.Exact, Guid.NewGuid()), Guid.Empty, 1, 1, Verb.Answer, MessageClass.Normal, Schedule.NextEligibleBoundary, "t", 0, question, "text/plain", bytes.Length,
         Convert.ToHexString(SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "corr", null, null), new(origin, "pc", null)) : null!;
@@ -1207,6 +1207,49 @@ public sealed class CopilotAcpAdapterTests
         var kinds = await adapter.SubscribeAsync(0, default).Select(e => e.Kind).TakeWhile(k => k != "unknown").ToListAsync().AsTask().WaitAsync(HangGuard);
         Assert.Contains("question-answered", kinds);
         Assert.DoesNotContain("question-resolved", kinds);
+    }
+
+    // N7c1 part 2 (#9730): a permission request's bridge question id is PermissionQuestionId(session, toolCallId), so the host can address it
+    // from the tool call it read in the session's events. Scoped to the session: the same tool call id in another session is another question.
+    [Fact]
+    public async Task A_permission_requests_question_id_is_derived_from_its_session_and_tool_call()
+    {
+        await Working();
+        AskPermission();
+        var q = await Asked();
+        Assert.Equal(CopilotAcpAdapter.PermissionQuestionId("sess_1", "toolu_1"), q);
+        Assert.NotEqual(CopilotAcpAdapter.PermissionQuestionId("sess_2", "toolu_1"), q);
+        Assert.NotEqual(CopilotAcpAdapter.FormQuestionId("sess_1", "toolu_1"), q);
+    }
+
+    // A request naming no tool call cannot be addressed by the host: it is denied ("cancelled") and asks nothing.
+    [Theory]
+    [InlineData("""{"title":"Set-Content probe.txt hi","kind":"execute"}""")]
+    [InlineData("""{"toolCallId":"","title":"Set-Content probe.txt hi","kind":"execute"}""")]
+    public async Task A_permission_request_with_no_tool_call_is_denied_and_asks_nothing(string toolCall)
+    {
+        await Working();
+        agent.Say($$$$"""{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"sess_1","toolCall":{{{{toolCall}}}},"options":[{"optionId":"allow_once","kind":"allow_once","name":"Allow once"}]}}""");
+        var response = await agent.Next();
+        Assert.Equal((0, "cancelled"), (response.GetProperty("id").GetInt32(), response.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
+        Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+    }
+
+    // Another request for the same tool call, open or answered, cannot be told apart by the host: it is denied, and the first stays as it was.
+    [Fact]
+    public async Task A_second_permission_request_for_the_same_tool_call_is_denied()
+    {
+        await Working();
+        AskPermission("0");
+        var q = await Asked();
+        AskPermission("1");
+        var response = await agent.Next();
+        Assert.Equal((1, "cancelled"), (response.GetProperty("id").GetInt32(), response.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
+        Assert.Equal(new HashSet<Guid> { q }, (await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+        Assert.Equal(Outcome.Answered, (await adapter.AnswerAsync(q, Answer(q, "reject_once"), default)).Outcome);
+        Assert.Equal(0, (await agent.Next()).GetProperty("id").GetInt32());
+        AskPermission("2");
+        Assert.Equal((2, "cancelled"), await agent.Next() is var again ? (again.GetProperty("id").GetInt32(), again.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()) : default);
     }
 
     // N7c1 (#9730): the host answers an approval as the form {"decision":"approve"|"deny"}; it selects the offered allow_once or reject_once
@@ -1540,7 +1583,7 @@ public sealed class CopilotAcpAdapterTests
         await agent.Next(); // the closed question's "cancelled"
         await adapter.SendAsync(Env("second"), default);
         await Prompted("second");
-        AskPermission("7");
+        AskPermission("7", toolCall: "toolu_2");
         var second = (await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "question").Skip(1).FirstAsync().AsTask().WaitAsync(HangGuard)).QuestionId!.Value;
         Assert.NotEqual(first, second);
         Assert.Equal(Outcome.Stale, (await adapter.AnswerAsync(first, Answer(first, "allow_once"), default)).Outcome);

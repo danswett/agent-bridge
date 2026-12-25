@@ -211,7 +211,8 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     {
         locator.Installed["claude"] = @"C:\fake\claude.exe";
         var launcher = Launcher(Config(), wait: TimeSpan.FromMilliseconds(100));
-        starter.BeforeStart = () =>
+        // The console's connection, which the real starter waits on before it takes the creation fence (SessionConsole.ExchangeAsync).
+        starter.Connecting = _ =>
         {
             Assert.True(Task.Run(() =>
             {
@@ -224,6 +225,25 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "claude", Workspace = "App" }, "phone");
         Assert.NotEqual(LaunchOutcome.Failed, result.Outcome);
         Assert.Single(starter.Specs);
+    }
+
+    // #9142 (#9968 CCR P1): a Claude start is fenced as a Copilot one is: discovery reading the launches still starting waits from the
+    // client's creation through its register, so it never sees the suspended Claude before the launch follows it.
+    [Fact]
+    public async Task Discovery_inside_a_claude_start_waits_for_its_register_and_then_sees_the_launch()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        var launcher = Launcher(Config(), wait: TimeSpan.FromMilliseconds(100));
+        Task<IReadOnlyList<PendingClaudeLaunch>>? read = null;
+        starter.BeforeStart = () =>
+        {
+            read = Task.Run(launcher.PendingClaudeLaunches);
+            Assert.False(read.Wait(TimeSpan.FromMilliseconds(200)));
+        };
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "claude", Workspace = "App" }, "phone");
+        Assert.NotEqual(LaunchOutcome.Failed, result.Outcome);
+        Assert.Equal(starter.Pids[0], Assert.Single(await read!.WaitAsync(Patience)).ProcessId);
     }
 
     [Theory]
