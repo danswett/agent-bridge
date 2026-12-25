@@ -190,8 +190,8 @@ own (empty if new), so signing in to another account never uploads the last one'
 comes back when it signs in again. Switching off draws this device's own order again. An order
 saved before W7 is this device's own and is never uploaded. The switch is each account's own choice
 (`SyncOrderAccounts`): it is on only while an account that chose it is connected, and the old global
-setting counts for no account. The app starts following the relay here, now that the order is
-scoped. Known gaps:
+setting counts for no account. Known gaps:
+- The app does not start it yet. Activation waits for https://github.com/danswett/agent-bridge/issues/10024, so a key no wrap backs yet is never replaced by another relay's.
 - The relay has no record-change push yet, so `OnChanged` is not wired.
 - The floors are kept in memory only; the clock keeps a restarted device's counters ahead.
 
